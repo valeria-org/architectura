@@ -1,0 +1,1166 @@
+language asem 1.0;
+module arm64.neon_fp_compare_mac;
+import "fp_mask_compare.asem";
+
+pattern FCMEQ {
+    let source_a = read operand 1 : bits<mul(elem_bits,lane_count)>;
+    let source_b = read operand 2 : bits<mul(elem_bits,lane_count)>;
+    let control = read reg FPCR : bits<32>;
+    static if is_vector {
+        let relevant_mask = const 4294967291 : bits<32>;
+        let relevant = binop and(control,relevant_mask) : bits<32>;
+    } else {
+        static if operand_is_immediate(2) {
+            let relevant_mask = const 4294967291 : bits<32>;
+            let relevant = binop and(control,relevant_mask) : bits<32>;
+        } else { let relevant = binop or(control,control) : bits<32>; }
+    }
+    static if elem_bits_eq(16) {
+        let relevant_mask = const 4294967292 : bits<32>;
+        let relevant = binop and(relevant,relevant_mask) : bits<32>;
+    }
+    opaque (effective) = round_controls(relevant) : bits<3>;
+    let ah = trunc(effective) : bits<1>;
+    let one3 = const 1 : bits<3>;
+    let two3 = const 2 : bits<3>;
+    let merge_wide = binop lshr(effective,one3) : bits<3>;
+    let merging = trunc(merge_wide) : bits<1>;
+    let fiz_wide = binop lshr(effective,two3) : bits<3>;
+    let fiz = trunc(fiz_wide) : bits<1>;
+    let status_zero = const 0 : bits<32>;
+    let fz_shift = const 24 : bits<32>;
+    let fz_wide = binop lshr(control,fz_shift) : bits<32>;
+    let fz = trunc(fz_wide) : bits<1>;
+    let no_ah = unop not(ah) : bits<1>;
+    let fz = binop and(fz,no_ah) : bits<1>;
+    static if elem_bits_eq(16) {
+        let fz16_shift = const 19 : bits<32>;
+        let fz16_wide = binop lshr(control,fz16_shift) : bits<32>;
+        let flush = trunc(fz16_wide) : bits<1>;
+    } else { let flush = binop or(fz,fiz) : bits<1>; }
+
+    let full = const 0 : bits<128>;
+    let trace = const 0 : bits<256>;
+    let raised = const 0 : bits<32>;
+    static for lane in 0 .. lane_count {
+    let a = vec_extract(source_a,lane) : bits<elem_bits>;
+    let b = vec_extract(source_b,lane) : bits<elem_bits>;
+    let zero = const 0 : bits<elem_bits>;
+    let sign_mask = const shl(1,sub(elem_bits,1)) : bits<elem_bits>;
+    let mag_mask = const mask(sub(elem_bits,1)) : bits<elem_bits>;
+    let infinity = const shl(mask(add(5,mul(3,div(elem_bits,32)))),sub(elem_bits,add(6,mul(3,div(elem_bits,32))))) : bits<elem_bits>;
+    let quiet = const shl(1,sub(sub(elem_bits,add(6,mul(3,div(elem_bits,32)))),1)) : bits<elem_bits>;
+    let sign_a = binop and(a,sign_mask) : bits<elem_bits>;
+    let sign_b = binop and(b,sign_mask) : bits<elem_bits>;
+    let negative_a = cmp ne(sign_a,zero);
+    let different_signs = cmp ne(sign_a,sign_b);
+    let original_a = binop and(a,mag_mask) : bits<elem_bits>;
+    let original_b = binop and(b,mag_mask) : bits<elem_bits>;
+    let nan_a = cmp ugt(original_a,infinity);
+    let nan_b = cmp ugt(original_b,infinity);
+    let unordered = binop or(nan_a,nan_b) : bits<1>;
+    let ordered = unop not(unordered) : bits<1>;
+    let exp_a = binop and(a,infinity) : bits<elem_bits>;
+    let exp_b = binop and(b,infinity) : bits<elem_bits>;
+    let exp_zero_a = cmp eq(exp_a,zero);
+    let exp_zero_b = cmp eq(exp_b,zero);
+    let nonzero_a = cmp ne(original_a,zero);
+    let nonzero_b = cmp ne(original_b,zero);
+    let sub_a = binop and(exp_zero_a,nonzero_a) : bits<1>;
+    let sub_b = binop and(exp_zero_b,nonzero_b) : bits<1>;
+    let flush_a = binop and(sub_a,flush) : bits<1>;
+    let flush_b = binop and(sub_b,flush) : bits<1>;
+    let mag_a = select(flush_a,zero,original_a);
+    let mag_b = select(flush_b,zero,original_b);
+    let zero_a = cmp eq(mag_a,zero);
+    let zero_b = cmp eq(mag_b,zero);
+    let both_zero = binop and(zero_a,zero_b) : bits<1>;
+    let equal_magnitudes = cmp eq(mag_a,mag_b);
+    let same_signs = unop not(different_signs) : bits<1>;
+    let equal = binop and(equal_magnitudes,same_signs) : bits<1>;
+    let equal = binop or(equal,both_zero) : bits<1>;
+    let equal = binop and(equal,ordered) : bits<1>;
+    let mag_lt = cmp ult(mag_a,mag_b);
+    let mag_gt = cmp ugt(mag_a,mag_b);
+    let same_sign_lt = select(negative_a,mag_gt,mag_lt);
+    let less = select(different_signs,negative_a,same_sign_lt);
+    let not_both_zero = unop not(both_zero) : bits<1>;
+    let less = binop and(less,not_both_zero) : bits<1>;
+    let less = binop and(less,ordered) : bits<1>;
+    let carry = unop not(less) : bits<1>;
+    let quiet_a = binop and(a,quiet) : bits<elem_bits>;
+    let quiet_b = binop and(b,quiet) : bits<elem_bits>;
+    let signaling_a = cmp eq(quiet_a,zero);
+    let signaling_b = cmp eq(quiet_b,zero);
+    let snan_a = binop and(nan_a,signaling_a) : bits<1>;
+    let snan_b = binop and(nan_b,signaling_b) : bits<1>;
+    let invalid = binop or(snan_a,snan_b) : bits<1>;
+
+    let status_ioc = const 1 : bits<32>;
+    let status_idc = const 128 : bits<32>;
+    let primary_stage = select(invalid,status_ioc,status_zero);
+    static if elem_bits_eq(16) {
+        let first_stage = const 0 : bits<32>;
+        let second_stage = const 0 : bits<32>;
+        let final_stage = const 0 : bits<32>;
+    } else {
+        // Ordinary FZ IDC happens while each input is unpacked, before NaNs.
+        let first_idc = binop and(sub_a,fz) : bits<1>;
+        let second_idc = binop and(sub_b,fz) : bits<1>;
+
+
+        let first_stage = select(first_idc,status_idc,status_zero);
+        let second_stage = select(second_idc,status_idc,status_zero);
+        // Under AH, FPProcessDenorms occurs once, only after a non-NaN compare.
+        let any_sub = binop or(sub_a,sub_b) : bits<1>;
+        let no_fiz = unop not(fiz) : bits<1>;
+        let final_idc = binop and(any_sub,no_fiz) : bits<1>;
+        let final_idc = binop and(final_idc,ah) : bits<1>;
+        let final_idc = binop and(final_idc,ordered) : bits<1>;
+
+        let final_stage = select(final_idc,status_idc,status_zero);
+    }
+
+    let test = binop or(equal,equal) : bits<1>;
+    let raised_inputs = binop or(first_stage,second_stage) : bits<32>;
+    let raised_primary = binop or(primary_stage,final_stage) : bits<32>;
+    let lane_raised = binop or(raised_inputs,raised_primary) : bits<32>;
+    let raised = binop or(raised,lane_raised) : bits<32>;
+    let byte1 = const 8 : bits<32>;
+    let byte2 = const 16 : bits<32>;
+    let byte3 = const 24 : bits<32>;
+    let second_trace = binop shl(second_stage,byte1) : bits<32>;
+    let primary_trace = binop shl(primary_stage,byte2) : bits<32>;
+    let final_trace = binop shl(final_stage,byte3) : bits<32>;
+    let lane_trace = binop or(first_stage,second_trace) : bits<32>;
+    let lane_trace = binop or(lane_trace,primary_trace) : bits<32>;
+    let lane_trace = binop or(lane_trace,final_trace) : bits<32>;
+    let trace = vec_insert(trace,lane_trace,lane);
+    let mask = sext(test) : bits<elem_bits>;
+    let full = vec_insert(full,mask,lane);
+
+    }
+    opaque () = fcmeq_effects(source_a,source_b,trace) : bits<128>;
+    let enable_shift = const 8 : bits<32>;
+    let enables = binop lshr(control,enable_shift) : bits<32>;
+    let enabled_raised = binop and(raised,enables) : bits<32>;
+    let untrapped = cmp eq(enabled_raised,status_zero);
+    let old_fpsr = read reg FPSR : bits<32>;
+    let new_fpsr = binop or(old_fpsr,raised) : bits<32>;
+    let changed = cmp ne(old_fpsr,new_fpsr);
+    let write_status = binop and(untrapped,changed) : bits<1>;
+    when write_status { write reg FPSR <- new_fpsr : bits<32>; }
+    static if is_vector {
+        write operand 0 <- full;
+    } else {
+        static if operand_is_immediate(2) {
+            write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+        } else {
+            let parent = read decoded operand 2 parent bits<128>;
+            let mask = vec_extract(full,0) : bits<elem_bits>;
+            let merged = vec_insert(parent,mask,0);
+            let full = select(merging,merged,full);
+            write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+        }
+    }
+    finish fallthrough;
+
+}
+
+pattern FCMGT {
+    let source_a = read operand 1 : bits<mul(elem_bits,lane_count)>;
+    let source_b = read operand 2 : bits<mul(elem_bits,lane_count)>;
+    let control = read reg FPCR : bits<32>;
+    static if is_vector {
+        let relevant_mask = const 4294967291 : bits<32>;
+        let relevant = binop and(control,relevant_mask) : bits<32>;
+    } else {
+        static if operand_is_immediate(2) {
+            let relevant_mask = const 4294967291 : bits<32>;
+            let relevant = binop and(control,relevant_mask) : bits<32>;
+        } else { let relevant = binop or(control,control) : bits<32>; }
+    }
+    static if elem_bits_eq(16) {
+        let relevant_mask = const 4294967292 : bits<32>;
+        let relevant = binop and(relevant,relevant_mask) : bits<32>;
+    }
+    opaque (effective) = round_controls(relevant) : bits<3>;
+    let ah = trunc(effective) : bits<1>;
+    let one3 = const 1 : bits<3>;
+    let two3 = const 2 : bits<3>;
+    let merge_wide = binop lshr(effective,one3) : bits<3>;
+    let merging = trunc(merge_wide) : bits<1>;
+    let fiz_wide = binop lshr(effective,two3) : bits<3>;
+    let fiz = trunc(fiz_wide) : bits<1>;
+    let status_zero = const 0 : bits<32>;
+    let fz_shift = const 24 : bits<32>;
+    let fz_wide = binop lshr(control,fz_shift) : bits<32>;
+    let fz = trunc(fz_wide) : bits<1>;
+    let no_ah = unop not(ah) : bits<1>;
+    let fz = binop and(fz,no_ah) : bits<1>;
+    static if elem_bits_eq(16) {
+        let fz16_shift = const 19 : bits<32>;
+        let fz16_wide = binop lshr(control,fz16_shift) : bits<32>;
+        let flush = trunc(fz16_wide) : bits<1>;
+    } else { let flush = binop or(fz,fiz) : bits<1>; }
+
+    let full = const 0 : bits<128>;
+    let trace = const 0 : bits<256>;
+    let raised = const 0 : bits<32>;
+    static for lane in 0 .. lane_count {
+    let a = vec_extract(source_a,lane) : bits<elem_bits>;
+    let b = vec_extract(source_b,lane) : bits<elem_bits>;
+    let zero = const 0 : bits<elem_bits>;
+    let sign_mask = const shl(1,sub(elem_bits,1)) : bits<elem_bits>;
+    let mag_mask = const mask(sub(elem_bits,1)) : bits<elem_bits>;
+    let infinity = const shl(mask(add(5,mul(3,div(elem_bits,32)))),sub(elem_bits,add(6,mul(3,div(elem_bits,32))))) : bits<elem_bits>;
+    let quiet = const shl(1,sub(sub(elem_bits,add(6,mul(3,div(elem_bits,32)))),1)) : bits<elem_bits>;
+    let sign_a = binop and(a,sign_mask) : bits<elem_bits>;
+    let sign_b = binop and(b,sign_mask) : bits<elem_bits>;
+    let negative_a = cmp ne(sign_a,zero);
+    let different_signs = cmp ne(sign_a,sign_b);
+    let original_a = binop and(a,mag_mask) : bits<elem_bits>;
+    let original_b = binop and(b,mag_mask) : bits<elem_bits>;
+    let nan_a = cmp ugt(original_a,infinity);
+    let nan_b = cmp ugt(original_b,infinity);
+    let unordered = binop or(nan_a,nan_b) : bits<1>;
+    let ordered = unop not(unordered) : bits<1>;
+    let exp_a = binop and(a,infinity) : bits<elem_bits>;
+    let exp_b = binop and(b,infinity) : bits<elem_bits>;
+    let exp_zero_a = cmp eq(exp_a,zero);
+    let exp_zero_b = cmp eq(exp_b,zero);
+    let nonzero_a = cmp ne(original_a,zero);
+    let nonzero_b = cmp ne(original_b,zero);
+    let sub_a = binop and(exp_zero_a,nonzero_a) : bits<1>;
+    let sub_b = binop and(exp_zero_b,nonzero_b) : bits<1>;
+    let flush_a = binop and(sub_a,flush) : bits<1>;
+    let flush_b = binop and(sub_b,flush) : bits<1>;
+    let mag_a = select(flush_a,zero,original_a);
+    let mag_b = select(flush_b,zero,original_b);
+    let zero_a = cmp eq(mag_a,zero);
+    let zero_b = cmp eq(mag_b,zero);
+    let both_zero = binop and(zero_a,zero_b) : bits<1>;
+    let equal_magnitudes = cmp eq(mag_a,mag_b);
+    let same_signs = unop not(different_signs) : bits<1>;
+    let equal = binop and(equal_magnitudes,same_signs) : bits<1>;
+    let equal = binop or(equal,both_zero) : bits<1>;
+    let equal = binop and(equal,ordered) : bits<1>;
+    let mag_lt = cmp ult(mag_a,mag_b);
+    let mag_gt = cmp ugt(mag_a,mag_b);
+    let same_sign_lt = select(negative_a,mag_gt,mag_lt);
+    let less = select(different_signs,negative_a,same_sign_lt);
+    let not_both_zero = unop not(both_zero) : bits<1>;
+    let less = binop and(less,not_both_zero) : bits<1>;
+    let less = binop and(less,ordered) : bits<1>;
+    let carry = unop not(less) : bits<1>;
+    let quiet_a = binop and(a,quiet) : bits<elem_bits>;
+    let quiet_b = binop and(b,quiet) : bits<elem_bits>;
+    let signaling_a = cmp eq(quiet_a,zero);
+    let signaling_b = cmp eq(quiet_b,zero);
+    let snan_a = binop and(nan_a,signaling_a) : bits<1>;
+    let snan_b = binop and(nan_b,signaling_b) : bits<1>;
+    let invalid = binop or(unordered,unordered) : bits<1>;
+
+    let status_ioc = const 1 : bits<32>;
+    let status_idc = const 128 : bits<32>;
+    let primary_stage = select(invalid,status_ioc,status_zero);
+    static if elem_bits_eq(16) {
+        let first_stage = const 0 : bits<32>;
+        let second_stage = const 0 : bits<32>;
+        let final_stage = const 0 : bits<32>;
+    } else {
+        // Ordinary FZ IDC happens while each input is unpacked, before NaNs.
+        let first_idc = binop and(sub_a,fz) : bits<1>;
+        let second_idc = binop and(sub_b,fz) : bits<1>;
+
+
+        let first_stage = select(first_idc,status_idc,status_zero);
+        let second_stage = select(second_idc,status_idc,status_zero);
+        // Under AH, FPProcessDenorms occurs once, only after a non-NaN compare.
+        let any_sub = binop or(sub_a,sub_b) : bits<1>;
+        let no_fiz = unop not(fiz) : bits<1>;
+        let final_idc = binop and(any_sub,no_fiz) : bits<1>;
+        let final_idc = binop and(final_idc,ah) : bits<1>;
+        let final_idc = binop and(final_idc,ordered) : bits<1>;
+
+        let final_stage = select(final_idc,status_idc,status_zero);
+    }
+
+    let not_equal = unop not(equal) : bits<1>;
+    let test = binop and(carry,not_equal) : bits<1>;
+    let test = binop and(test,ordered) : bits<1>;
+    let raised_inputs = binop or(first_stage,second_stage) : bits<32>;
+    let raised_primary = binop or(primary_stage,final_stage) : bits<32>;
+    let lane_raised = binop or(raised_inputs,raised_primary) : bits<32>;
+    let raised = binop or(raised,lane_raised) : bits<32>;
+    let byte1 = const 8 : bits<32>;
+    let byte2 = const 16 : bits<32>;
+    let byte3 = const 24 : bits<32>;
+    let second_trace = binop shl(second_stage,byte1) : bits<32>;
+    let primary_trace = binop shl(primary_stage,byte2) : bits<32>;
+    let final_trace = binop shl(final_stage,byte3) : bits<32>;
+    let lane_trace = binop or(first_stage,second_trace) : bits<32>;
+    let lane_trace = binop or(lane_trace,primary_trace) : bits<32>;
+    let lane_trace = binop or(lane_trace,final_trace) : bits<32>;
+    let trace = vec_insert(trace,lane_trace,lane);
+    let mask = sext(test) : bits<elem_bits>;
+    let full = vec_insert(full,mask,lane);
+
+    }
+    opaque () = fcmgt_effects(source_a,source_b,trace) : bits<128>;
+    let enable_shift = const 8 : bits<32>;
+    let enables = binop lshr(control,enable_shift) : bits<32>;
+    let enabled_raised = binop and(raised,enables) : bits<32>;
+    let untrapped = cmp eq(enabled_raised,status_zero);
+    let old_fpsr = read reg FPSR : bits<32>;
+    let new_fpsr = binop or(old_fpsr,raised) : bits<32>;
+    let changed = cmp ne(old_fpsr,new_fpsr);
+    let write_status = binop and(untrapped,changed) : bits<1>;
+    when write_status { write reg FPSR <- new_fpsr : bits<32>; }
+    static if is_vector {
+        write operand 0 <- full;
+    } else {
+        static if operand_is_immediate(2) {
+            write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+        } else {
+            let parent = read decoded operand 2 parent bits<128>;
+            let mask = vec_extract(full,0) : bits<elem_bits>;
+            let merged = vec_insert(parent,mask,0);
+            let full = select(merging,merged,full);
+            write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+        }
+    }
+    finish fallthrough;
+
+}
+
+pattern FCMGE {
+    let source_a = read operand 1 : bits<mul(elem_bits,lane_count)>;
+    let source_b = read operand 2 : bits<mul(elem_bits,lane_count)>;
+    let control = read reg FPCR : bits<32>;
+    static if is_vector {
+        let relevant_mask = const 4294967291 : bits<32>;
+        let relevant = binop and(control,relevant_mask) : bits<32>;
+    } else {
+        static if operand_is_immediate(2) {
+            let relevant_mask = const 4294967291 : bits<32>;
+            let relevant = binop and(control,relevant_mask) : bits<32>;
+        } else { let relevant = binop or(control,control) : bits<32>; }
+    }
+    static if elem_bits_eq(16) {
+        let relevant_mask = const 4294967292 : bits<32>;
+        let relevant = binop and(relevant,relevant_mask) : bits<32>;
+    }
+    opaque (effective) = round_controls(relevant) : bits<3>;
+    let ah = trunc(effective) : bits<1>;
+    let one3 = const 1 : bits<3>;
+    let two3 = const 2 : bits<3>;
+    let merge_wide = binop lshr(effective,one3) : bits<3>;
+    let merging = trunc(merge_wide) : bits<1>;
+    let fiz_wide = binop lshr(effective,two3) : bits<3>;
+    let fiz = trunc(fiz_wide) : bits<1>;
+    let status_zero = const 0 : bits<32>;
+    let fz_shift = const 24 : bits<32>;
+    let fz_wide = binop lshr(control,fz_shift) : bits<32>;
+    let fz = trunc(fz_wide) : bits<1>;
+    let no_ah = unop not(ah) : bits<1>;
+    let fz = binop and(fz,no_ah) : bits<1>;
+    static if elem_bits_eq(16) {
+        let fz16_shift = const 19 : bits<32>;
+        let fz16_wide = binop lshr(control,fz16_shift) : bits<32>;
+        let flush = trunc(fz16_wide) : bits<1>;
+    } else { let flush = binop or(fz,fiz) : bits<1>; }
+
+    let full = const 0 : bits<128>;
+    let trace = const 0 : bits<256>;
+    let raised = const 0 : bits<32>;
+    static for lane in 0 .. lane_count {
+    let a = vec_extract(source_a,lane) : bits<elem_bits>;
+    let b = vec_extract(source_b,lane) : bits<elem_bits>;
+    let zero = const 0 : bits<elem_bits>;
+    let sign_mask = const shl(1,sub(elem_bits,1)) : bits<elem_bits>;
+    let mag_mask = const mask(sub(elem_bits,1)) : bits<elem_bits>;
+    let infinity = const shl(mask(add(5,mul(3,div(elem_bits,32)))),sub(elem_bits,add(6,mul(3,div(elem_bits,32))))) : bits<elem_bits>;
+    let quiet = const shl(1,sub(sub(elem_bits,add(6,mul(3,div(elem_bits,32)))),1)) : bits<elem_bits>;
+    let sign_a = binop and(a,sign_mask) : bits<elem_bits>;
+    let sign_b = binop and(b,sign_mask) : bits<elem_bits>;
+    let negative_a = cmp ne(sign_a,zero);
+    let different_signs = cmp ne(sign_a,sign_b);
+    let original_a = binop and(a,mag_mask) : bits<elem_bits>;
+    let original_b = binop and(b,mag_mask) : bits<elem_bits>;
+    let nan_a = cmp ugt(original_a,infinity);
+    let nan_b = cmp ugt(original_b,infinity);
+    let unordered = binop or(nan_a,nan_b) : bits<1>;
+    let ordered = unop not(unordered) : bits<1>;
+    let exp_a = binop and(a,infinity) : bits<elem_bits>;
+    let exp_b = binop and(b,infinity) : bits<elem_bits>;
+    let exp_zero_a = cmp eq(exp_a,zero);
+    let exp_zero_b = cmp eq(exp_b,zero);
+    let nonzero_a = cmp ne(original_a,zero);
+    let nonzero_b = cmp ne(original_b,zero);
+    let sub_a = binop and(exp_zero_a,nonzero_a) : bits<1>;
+    let sub_b = binop and(exp_zero_b,nonzero_b) : bits<1>;
+    let flush_a = binop and(sub_a,flush) : bits<1>;
+    let flush_b = binop and(sub_b,flush) : bits<1>;
+    let mag_a = select(flush_a,zero,original_a);
+    let mag_b = select(flush_b,zero,original_b);
+    let zero_a = cmp eq(mag_a,zero);
+    let zero_b = cmp eq(mag_b,zero);
+    let both_zero = binop and(zero_a,zero_b) : bits<1>;
+    let equal_magnitudes = cmp eq(mag_a,mag_b);
+    let same_signs = unop not(different_signs) : bits<1>;
+    let equal = binop and(equal_magnitudes,same_signs) : bits<1>;
+    let equal = binop or(equal,both_zero) : bits<1>;
+    let equal = binop and(equal,ordered) : bits<1>;
+    let mag_lt = cmp ult(mag_a,mag_b);
+    let mag_gt = cmp ugt(mag_a,mag_b);
+    let same_sign_lt = select(negative_a,mag_gt,mag_lt);
+    let less = select(different_signs,negative_a,same_sign_lt);
+    let not_both_zero = unop not(both_zero) : bits<1>;
+    let less = binop and(less,not_both_zero) : bits<1>;
+    let less = binop and(less,ordered) : bits<1>;
+    let carry = unop not(less) : bits<1>;
+    let quiet_a = binop and(a,quiet) : bits<elem_bits>;
+    let quiet_b = binop and(b,quiet) : bits<elem_bits>;
+    let signaling_a = cmp eq(quiet_a,zero);
+    let signaling_b = cmp eq(quiet_b,zero);
+    let snan_a = binop and(nan_a,signaling_a) : bits<1>;
+    let snan_b = binop and(nan_b,signaling_b) : bits<1>;
+    let invalid = binop or(unordered,unordered) : bits<1>;
+
+    let status_ioc = const 1 : bits<32>;
+    let status_idc = const 128 : bits<32>;
+    let primary_stage = select(invalid,status_ioc,status_zero);
+    static if elem_bits_eq(16) {
+        let first_stage = const 0 : bits<32>;
+        let second_stage = const 0 : bits<32>;
+        let final_stage = const 0 : bits<32>;
+    } else {
+        // Ordinary FZ IDC happens while each input is unpacked, before NaNs.
+        let first_idc = binop and(sub_a,fz) : bits<1>;
+        let second_idc = binop and(sub_b,fz) : bits<1>;
+
+
+        let first_stage = select(first_idc,status_idc,status_zero);
+        let second_stage = select(second_idc,status_idc,status_zero);
+        // Under AH, FPProcessDenorms occurs once, only after a non-NaN compare.
+        let any_sub = binop or(sub_a,sub_b) : bits<1>;
+        let no_fiz = unop not(fiz) : bits<1>;
+        let final_idc = binop and(any_sub,no_fiz) : bits<1>;
+        let final_idc = binop and(final_idc,ah) : bits<1>;
+        let final_idc = binop and(final_idc,ordered) : bits<1>;
+
+        let final_stage = select(final_idc,status_idc,status_zero);
+    }
+
+    let test = binop and(carry,ordered) : bits<1>;
+    let raised_inputs = binop or(first_stage,second_stage) : bits<32>;
+    let raised_primary = binop or(primary_stage,final_stage) : bits<32>;
+    let lane_raised = binop or(raised_inputs,raised_primary) : bits<32>;
+    let raised = binop or(raised,lane_raised) : bits<32>;
+    let byte1 = const 8 : bits<32>;
+    let byte2 = const 16 : bits<32>;
+    let byte3 = const 24 : bits<32>;
+    let second_trace = binop shl(second_stage,byte1) : bits<32>;
+    let primary_trace = binop shl(primary_stage,byte2) : bits<32>;
+    let final_trace = binop shl(final_stage,byte3) : bits<32>;
+    let lane_trace = binop or(first_stage,second_trace) : bits<32>;
+    let lane_trace = binop or(lane_trace,primary_trace) : bits<32>;
+    let lane_trace = binop or(lane_trace,final_trace) : bits<32>;
+    let trace = vec_insert(trace,lane_trace,lane);
+    let mask = sext(test) : bits<elem_bits>;
+    let full = vec_insert(full,mask,lane);
+
+    }
+    opaque () = fcmge_effects(source_a,source_b,trace) : bits<128>;
+    let enable_shift = const 8 : bits<32>;
+    let enables = binop lshr(control,enable_shift) : bits<32>;
+    let enabled_raised = binop and(raised,enables) : bits<32>;
+    let untrapped = cmp eq(enabled_raised,status_zero);
+    let old_fpsr = read reg FPSR : bits<32>;
+    let new_fpsr = binop or(old_fpsr,raised) : bits<32>;
+    let changed = cmp ne(old_fpsr,new_fpsr);
+    let write_status = binop and(untrapped,changed) : bits<1>;
+    when write_status { write reg FPSR <- new_fpsr : bits<32>; }
+    static if is_vector {
+        write operand 0 <- full;
+    } else {
+        static if operand_is_immediate(2) {
+            write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+        } else {
+            let parent = read decoded operand 2 parent bits<128>;
+            let mask = vec_extract(full,0) : bits<elem_bits>;
+            let merged = vec_insert(parent,mask,0);
+            let full = select(merging,merged,full);
+            write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+        }
+    }
+    finish fallthrough;
+
+}
+
+pattern FCMLT {
+    let source_a = read operand 1 : bits<mul(elem_bits,lane_count)>;
+    let source_b = read operand 2 : bits<mul(elem_bits,lane_count)>;
+    let control = read reg FPCR : bits<32>;
+    static if is_vector {
+        let relevant_mask = const 4294967291 : bits<32>;
+        let relevant = binop and(control,relevant_mask) : bits<32>;
+    } else {
+        static if operand_is_immediate(2) {
+            let relevant_mask = const 4294967291 : bits<32>;
+            let relevant = binop and(control,relevant_mask) : bits<32>;
+        } else { let relevant = binop or(control,control) : bits<32>; }
+    }
+    static if elem_bits_eq(16) {
+        let relevant_mask = const 4294967292 : bits<32>;
+        let relevant = binop and(relevant,relevant_mask) : bits<32>;
+    }
+    opaque (effective) = round_controls(relevant) : bits<3>;
+    let ah = trunc(effective) : bits<1>;
+    let one3 = const 1 : bits<3>;
+    let two3 = const 2 : bits<3>;
+    let merge_wide = binop lshr(effective,one3) : bits<3>;
+    let merging = trunc(merge_wide) : bits<1>;
+    let fiz_wide = binop lshr(effective,two3) : bits<3>;
+    let fiz = trunc(fiz_wide) : bits<1>;
+    let status_zero = const 0 : bits<32>;
+    let fz_shift = const 24 : bits<32>;
+    let fz_wide = binop lshr(control,fz_shift) : bits<32>;
+    let fz = trunc(fz_wide) : bits<1>;
+    let no_ah = unop not(ah) : bits<1>;
+    let fz = binop and(fz,no_ah) : bits<1>;
+    static if elem_bits_eq(16) {
+        let fz16_shift = const 19 : bits<32>;
+        let fz16_wide = binop lshr(control,fz16_shift) : bits<32>;
+        let flush = trunc(fz16_wide) : bits<1>;
+    } else { let flush = binop or(fz,fiz) : bits<1>; }
+
+    let full = const 0 : bits<128>;
+    let trace = const 0 : bits<256>;
+    let raised = const 0 : bits<32>;
+    static for lane in 0 .. lane_count {
+    // These zero forms unpack zero before the source.
+    let a = vec_extract(source_b,lane) : bits<elem_bits>;
+    let b = vec_extract(source_a,lane) : bits<elem_bits>;
+    let zero = const 0 : bits<elem_bits>;
+    let sign_mask = const shl(1,sub(elem_bits,1)) : bits<elem_bits>;
+    let mag_mask = const mask(sub(elem_bits,1)) : bits<elem_bits>;
+    let infinity = const shl(mask(add(5,mul(3,div(elem_bits,32)))),sub(elem_bits,add(6,mul(3,div(elem_bits,32))))) : bits<elem_bits>;
+    let quiet = const shl(1,sub(sub(elem_bits,add(6,mul(3,div(elem_bits,32)))),1)) : bits<elem_bits>;
+    let sign_a = binop and(a,sign_mask) : bits<elem_bits>;
+    let sign_b = binop and(b,sign_mask) : bits<elem_bits>;
+    let negative_a = cmp ne(sign_a,zero);
+    let different_signs = cmp ne(sign_a,sign_b);
+    let original_a = binop and(a,mag_mask) : bits<elem_bits>;
+    let original_b = binop and(b,mag_mask) : bits<elem_bits>;
+    let nan_a = cmp ugt(original_a,infinity);
+    let nan_b = cmp ugt(original_b,infinity);
+    let unordered = binop or(nan_a,nan_b) : bits<1>;
+    let ordered = unop not(unordered) : bits<1>;
+    let exp_a = binop and(a,infinity) : bits<elem_bits>;
+    let exp_b = binop and(b,infinity) : bits<elem_bits>;
+    let exp_zero_a = cmp eq(exp_a,zero);
+    let exp_zero_b = cmp eq(exp_b,zero);
+    let nonzero_a = cmp ne(original_a,zero);
+    let nonzero_b = cmp ne(original_b,zero);
+    let sub_a = binop and(exp_zero_a,nonzero_a) : bits<1>;
+    let sub_b = binop and(exp_zero_b,nonzero_b) : bits<1>;
+    let flush_a = binop and(sub_a,flush) : bits<1>;
+    let flush_b = binop and(sub_b,flush) : bits<1>;
+    let mag_a = select(flush_a,zero,original_a);
+    let mag_b = select(flush_b,zero,original_b);
+    let zero_a = cmp eq(mag_a,zero);
+    let zero_b = cmp eq(mag_b,zero);
+    let both_zero = binop and(zero_a,zero_b) : bits<1>;
+    let equal_magnitudes = cmp eq(mag_a,mag_b);
+    let same_signs = unop not(different_signs) : bits<1>;
+    let equal = binop and(equal_magnitudes,same_signs) : bits<1>;
+    let equal = binop or(equal,both_zero) : bits<1>;
+    let equal = binop and(equal,ordered) : bits<1>;
+    let mag_lt = cmp ult(mag_a,mag_b);
+    let mag_gt = cmp ugt(mag_a,mag_b);
+    let same_sign_lt = select(negative_a,mag_gt,mag_lt);
+    let less = select(different_signs,negative_a,same_sign_lt);
+    let not_both_zero = unop not(both_zero) : bits<1>;
+    let less = binop and(less,not_both_zero) : bits<1>;
+    let less = binop and(less,ordered) : bits<1>;
+    let carry = unop not(less) : bits<1>;
+    let quiet_a = binop and(a,quiet) : bits<elem_bits>;
+    let quiet_b = binop and(b,quiet) : bits<elem_bits>;
+    let signaling_a = cmp eq(quiet_a,zero);
+    let signaling_b = cmp eq(quiet_b,zero);
+    let snan_a = binop and(nan_a,signaling_a) : bits<1>;
+    let snan_b = binop and(nan_b,signaling_b) : bits<1>;
+    let invalid = binop or(unordered,unordered) : bits<1>;
+
+    let status_ioc = const 1 : bits<32>;
+    let status_idc = const 128 : bits<32>;
+    let primary_stage = select(invalid,status_ioc,status_zero);
+    static if elem_bits_eq(16) {
+        let first_stage = const 0 : bits<32>;
+        let second_stage = const 0 : bits<32>;
+        let final_stage = const 0 : bits<32>;
+    } else {
+        // Ordinary FZ IDC happens while each input is unpacked, before NaNs.
+        let first_idc = binop and(sub_a,fz) : bits<1>;
+        let second_idc = binop and(sub_b,fz) : bits<1>;
+
+
+        let first_stage = select(first_idc,status_idc,status_zero);
+        let second_stage = select(second_idc,status_idc,status_zero);
+        // Under AH, FPProcessDenorms occurs once, only after a non-NaN compare.
+        let any_sub = binop or(sub_a,sub_b) : bits<1>;
+        let no_fiz = unop not(fiz) : bits<1>;
+        let final_idc = binop and(any_sub,no_fiz) : bits<1>;
+        let final_idc = binop and(final_idc,ah) : bits<1>;
+        let final_idc = binop and(final_idc,ordered) : bits<1>;
+
+        let final_stage = select(final_idc,status_idc,status_zero);
+    }
+
+    let not_equal = unop not(equal) : bits<1>;
+    let test = binop and(carry,not_equal) : bits<1>;
+    let test = binop and(test,ordered) : bits<1>;
+    let raised_inputs = binop or(first_stage,second_stage) : bits<32>;
+    let raised_primary = binop or(primary_stage,final_stage) : bits<32>;
+    let lane_raised = binop or(raised_inputs,raised_primary) : bits<32>;
+    let raised = binop or(raised,lane_raised) : bits<32>;
+    let byte1 = const 8 : bits<32>;
+    let byte2 = const 16 : bits<32>;
+    let byte3 = const 24 : bits<32>;
+    let second_trace = binop shl(second_stage,byte1) : bits<32>;
+    let primary_trace = binop shl(primary_stage,byte2) : bits<32>;
+    let final_trace = binop shl(final_stage,byte3) : bits<32>;
+    let lane_trace = binop or(first_stage,second_trace) : bits<32>;
+    let lane_trace = binop or(lane_trace,primary_trace) : bits<32>;
+    let lane_trace = binop or(lane_trace,final_trace) : bits<32>;
+    let trace = vec_insert(trace,lane_trace,lane);
+    let mask = sext(test) : bits<elem_bits>;
+    let full = vec_insert(full,mask,lane);
+
+    }
+    opaque () = fcmlt_effects(source_a,source_b,trace) : bits<128>;
+    let enable_shift = const 8 : bits<32>;
+    let enables = binop lshr(control,enable_shift) : bits<32>;
+    let enabled_raised = binop and(raised,enables) : bits<32>;
+    let untrapped = cmp eq(enabled_raised,status_zero);
+    let old_fpsr = read reg FPSR : bits<32>;
+    let new_fpsr = binop or(old_fpsr,raised) : bits<32>;
+    let changed = cmp ne(old_fpsr,new_fpsr);
+    let write_status = binop and(untrapped,changed) : bits<1>;
+    when write_status { write reg FPSR <- new_fpsr : bits<32>; }
+    static if is_vector {
+        write operand 0 <- full;
+    } else {
+        static if operand_is_immediate(2) {
+            write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+        } else {
+            let parent = read decoded operand 2 parent bits<128>;
+            let mask = vec_extract(full,0) : bits<elem_bits>;
+            let merged = vec_insert(parent,mask,0);
+            let full = select(merging,merged,full);
+            write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+        }
+    }
+    finish fallthrough;
+
+}
+
+pattern FCMLE {
+    let source_a = read operand 1 : bits<mul(elem_bits,lane_count)>;
+    let source_b = read operand 2 : bits<mul(elem_bits,lane_count)>;
+    let control = read reg FPCR : bits<32>;
+    static if is_vector {
+        let relevant_mask = const 4294967291 : bits<32>;
+        let relevant = binop and(control,relevant_mask) : bits<32>;
+    } else {
+        static if operand_is_immediate(2) {
+            let relevant_mask = const 4294967291 : bits<32>;
+            let relevant = binop and(control,relevant_mask) : bits<32>;
+        } else { let relevant = binop or(control,control) : bits<32>; }
+    }
+    static if elem_bits_eq(16) {
+        let relevant_mask = const 4294967292 : bits<32>;
+        let relevant = binop and(relevant,relevant_mask) : bits<32>;
+    }
+    opaque (effective) = round_controls(relevant) : bits<3>;
+    let ah = trunc(effective) : bits<1>;
+    let one3 = const 1 : bits<3>;
+    let two3 = const 2 : bits<3>;
+    let merge_wide = binop lshr(effective,one3) : bits<3>;
+    let merging = trunc(merge_wide) : bits<1>;
+    let fiz_wide = binop lshr(effective,two3) : bits<3>;
+    let fiz = trunc(fiz_wide) : bits<1>;
+    let status_zero = const 0 : bits<32>;
+    let fz_shift = const 24 : bits<32>;
+    let fz_wide = binop lshr(control,fz_shift) : bits<32>;
+    let fz = trunc(fz_wide) : bits<1>;
+    let no_ah = unop not(ah) : bits<1>;
+    let fz = binop and(fz,no_ah) : bits<1>;
+    static if elem_bits_eq(16) {
+        let fz16_shift = const 19 : bits<32>;
+        let fz16_wide = binop lshr(control,fz16_shift) : bits<32>;
+        let flush = trunc(fz16_wide) : bits<1>;
+    } else { let flush = binop or(fz,fiz) : bits<1>; }
+
+    let full = const 0 : bits<128>;
+    let trace = const 0 : bits<256>;
+    let raised = const 0 : bits<32>;
+    static for lane in 0 .. lane_count {
+    // These zero forms unpack zero before the source.
+    let a = vec_extract(source_b,lane) : bits<elem_bits>;
+    let b = vec_extract(source_a,lane) : bits<elem_bits>;
+    let zero = const 0 : bits<elem_bits>;
+    let sign_mask = const shl(1,sub(elem_bits,1)) : bits<elem_bits>;
+    let mag_mask = const mask(sub(elem_bits,1)) : bits<elem_bits>;
+    let infinity = const shl(mask(add(5,mul(3,div(elem_bits,32)))),sub(elem_bits,add(6,mul(3,div(elem_bits,32))))) : bits<elem_bits>;
+    let quiet = const shl(1,sub(sub(elem_bits,add(6,mul(3,div(elem_bits,32)))),1)) : bits<elem_bits>;
+    let sign_a = binop and(a,sign_mask) : bits<elem_bits>;
+    let sign_b = binop and(b,sign_mask) : bits<elem_bits>;
+    let negative_a = cmp ne(sign_a,zero);
+    let different_signs = cmp ne(sign_a,sign_b);
+    let original_a = binop and(a,mag_mask) : bits<elem_bits>;
+    let original_b = binop and(b,mag_mask) : bits<elem_bits>;
+    let nan_a = cmp ugt(original_a,infinity);
+    let nan_b = cmp ugt(original_b,infinity);
+    let unordered = binop or(nan_a,nan_b) : bits<1>;
+    let ordered = unop not(unordered) : bits<1>;
+    let exp_a = binop and(a,infinity) : bits<elem_bits>;
+    let exp_b = binop and(b,infinity) : bits<elem_bits>;
+    let exp_zero_a = cmp eq(exp_a,zero);
+    let exp_zero_b = cmp eq(exp_b,zero);
+    let nonzero_a = cmp ne(original_a,zero);
+    let nonzero_b = cmp ne(original_b,zero);
+    let sub_a = binop and(exp_zero_a,nonzero_a) : bits<1>;
+    let sub_b = binop and(exp_zero_b,nonzero_b) : bits<1>;
+    let flush_a = binop and(sub_a,flush) : bits<1>;
+    let flush_b = binop and(sub_b,flush) : bits<1>;
+    let mag_a = select(flush_a,zero,original_a);
+    let mag_b = select(flush_b,zero,original_b);
+    let zero_a = cmp eq(mag_a,zero);
+    let zero_b = cmp eq(mag_b,zero);
+    let both_zero = binop and(zero_a,zero_b) : bits<1>;
+    let equal_magnitudes = cmp eq(mag_a,mag_b);
+    let same_signs = unop not(different_signs) : bits<1>;
+    let equal = binop and(equal_magnitudes,same_signs) : bits<1>;
+    let equal = binop or(equal,both_zero) : bits<1>;
+    let equal = binop and(equal,ordered) : bits<1>;
+    let mag_lt = cmp ult(mag_a,mag_b);
+    let mag_gt = cmp ugt(mag_a,mag_b);
+    let same_sign_lt = select(negative_a,mag_gt,mag_lt);
+    let less = select(different_signs,negative_a,same_sign_lt);
+    let not_both_zero = unop not(both_zero) : bits<1>;
+    let less = binop and(less,not_both_zero) : bits<1>;
+    let less = binop and(less,ordered) : bits<1>;
+    let carry = unop not(less) : bits<1>;
+    let quiet_a = binop and(a,quiet) : bits<elem_bits>;
+    let quiet_b = binop and(b,quiet) : bits<elem_bits>;
+    let signaling_a = cmp eq(quiet_a,zero);
+    let signaling_b = cmp eq(quiet_b,zero);
+    let snan_a = binop and(nan_a,signaling_a) : bits<1>;
+    let snan_b = binop and(nan_b,signaling_b) : bits<1>;
+    let invalid = binop or(unordered,unordered) : bits<1>;
+
+    let status_ioc = const 1 : bits<32>;
+    let status_idc = const 128 : bits<32>;
+    let primary_stage = select(invalid,status_ioc,status_zero);
+    static if elem_bits_eq(16) {
+        let first_stage = const 0 : bits<32>;
+        let second_stage = const 0 : bits<32>;
+        let final_stage = const 0 : bits<32>;
+    } else {
+        // Ordinary FZ IDC happens while each input is unpacked, before NaNs.
+        let first_idc = binop and(sub_a,fz) : bits<1>;
+        let second_idc = binop and(sub_b,fz) : bits<1>;
+
+
+        let first_stage = select(first_idc,status_idc,status_zero);
+        let second_stage = select(second_idc,status_idc,status_zero);
+        // Under AH, FPProcessDenorms occurs once, only after a non-NaN compare.
+        let any_sub = binop or(sub_a,sub_b) : bits<1>;
+        let no_fiz = unop not(fiz) : bits<1>;
+        let final_idc = binop and(any_sub,no_fiz) : bits<1>;
+        let final_idc = binop and(final_idc,ah) : bits<1>;
+        let final_idc = binop and(final_idc,ordered) : bits<1>;
+
+        let final_stage = select(final_idc,status_idc,status_zero);
+    }
+
+    let test = binop and(carry,ordered) : bits<1>;
+    let raised_inputs = binop or(first_stage,second_stage) : bits<32>;
+    let raised_primary = binop or(primary_stage,final_stage) : bits<32>;
+    let lane_raised = binop or(raised_inputs,raised_primary) : bits<32>;
+    let raised = binop or(raised,lane_raised) : bits<32>;
+    let byte1 = const 8 : bits<32>;
+    let byte2 = const 16 : bits<32>;
+    let byte3 = const 24 : bits<32>;
+    let second_trace = binop shl(second_stage,byte1) : bits<32>;
+    let primary_trace = binop shl(primary_stage,byte2) : bits<32>;
+    let final_trace = binop shl(final_stage,byte3) : bits<32>;
+    let lane_trace = binop or(first_stage,second_trace) : bits<32>;
+    let lane_trace = binop or(lane_trace,primary_trace) : bits<32>;
+    let lane_trace = binop or(lane_trace,final_trace) : bits<32>;
+    let trace = vec_insert(trace,lane_trace,lane);
+    let mask = sext(test) : bits<elem_bits>;
+    let full = vec_insert(full,mask,lane);
+
+    }
+    opaque () = fcmle_effects(source_a,source_b,trace) : bits<128>;
+    let enable_shift = const 8 : bits<32>;
+    let enables = binop lshr(control,enable_shift) : bits<32>;
+    let enabled_raised = binop and(raised,enables) : bits<32>;
+    let untrapped = cmp eq(enabled_raised,status_zero);
+    let old_fpsr = read reg FPSR : bits<32>;
+    let new_fpsr = binop or(old_fpsr,raised) : bits<32>;
+    let changed = cmp ne(old_fpsr,new_fpsr);
+    let write_status = binop and(untrapped,changed) : bits<1>;
+    when write_status { write reg FPSR <- new_fpsr : bits<32>; }
+    static if is_vector {
+        write operand 0 <- full;
+    } else {
+        static if operand_is_immediate(2) {
+            write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+        } else {
+            let parent = read decoded operand 2 parent bits<128>;
+            let mask = vec_extract(full,0) : bits<elem_bits>;
+            let merged = vec_insert(parent,mask,0);
+            let full = select(merging,merged,full);
+            write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+        }
+    }
+    finish fallthrough;
+
+}
+
+pattern FACGE {
+    let source_a = read operand 1 : bits<mul(elem_bits,lane_count)>;
+    let source_b = read operand 2 : bits<mul(elem_bits,lane_count)>;
+    let control = read reg FPCR : bits<32>;
+    static if is_vector {
+        let relevant_mask = const 4294967291 : bits<32>;
+        let relevant = binop and(control,relevant_mask) : bits<32>;
+    } else {
+        static if operand_is_immediate(2) {
+            let relevant_mask = const 4294967291 : bits<32>;
+            let relevant = binop and(control,relevant_mask) : bits<32>;
+        } else { let relevant = binop or(control,control) : bits<32>; }
+    }
+    static if elem_bits_eq(16) {
+        let relevant_mask = const 4294967292 : bits<32>;
+        let relevant = binop and(relevant,relevant_mask) : bits<32>;
+    }
+    opaque (effective) = round_controls(relevant) : bits<3>;
+    let ah = trunc(effective) : bits<1>;
+    let one3 = const 1 : bits<3>;
+    let two3 = const 2 : bits<3>;
+    let merge_wide = binop lshr(effective,one3) : bits<3>;
+    let merging = trunc(merge_wide) : bits<1>;
+    let fiz_wide = binop lshr(effective,two3) : bits<3>;
+    let fiz = trunc(fiz_wide) : bits<1>;
+    let status_zero = const 0 : bits<32>;
+    let fz_shift = const 24 : bits<32>;
+    let fz_wide = binop lshr(control,fz_shift) : bits<32>;
+    let fz = trunc(fz_wide) : bits<1>;
+    let no_ah = unop not(ah) : bits<1>;
+    let fz = binop and(fz,no_ah) : bits<1>;
+    static if elem_bits_eq(16) {
+        let fz16_shift = const 19 : bits<32>;
+        let fz16_wide = binop lshr(control,fz16_shift) : bits<32>;
+        let flush = trunc(fz16_wide) : bits<1>;
+    } else { let flush = binop or(fz,fiz) : bits<1>; }
+
+    let full = const 0 : bits<128>;
+    let trace = const 0 : bits<256>;
+    let raised = const 0 : bits<32>;
+    static for lane in 0 .. lane_count {
+    let a = vec_extract(source_a,lane) : bits<elem_bits>;
+    let b = vec_extract(source_b,lane) : bits<elem_bits>;
+    let zero = const 0 : bits<elem_bits>;
+    let sign_mask = const shl(1,sub(elem_bits,1)) : bits<elem_bits>;
+    let mag_mask = const mask(sub(elem_bits,1)) : bits<elem_bits>;
+    let infinity = const shl(mask(add(5,mul(3,div(elem_bits,32)))),sub(elem_bits,add(6,mul(3,div(elem_bits,32))))) : bits<elem_bits>;
+    let quiet = const shl(1,sub(sub(elem_bits,add(6,mul(3,div(elem_bits,32)))),1)) : bits<elem_bits>;
+    let sign_a = binop and(a,sign_mask) : bits<elem_bits>;
+    let sign_b = binop and(b,sign_mask) : bits<elem_bits>;
+    let negative_a = const 0 : bits<1>;
+    let different_signs = const 0 : bits<1>;
+    let original_a = binop and(a,mag_mask) : bits<elem_bits>;
+    let original_b = binop and(b,mag_mask) : bits<elem_bits>;
+    let nan_a = cmp ugt(original_a,infinity);
+    let nan_b = cmp ugt(original_b,infinity);
+    let unordered = binop or(nan_a,nan_b) : bits<1>;
+    let ordered = unop not(unordered) : bits<1>;
+    let exp_a = binop and(a,infinity) : bits<elem_bits>;
+    let exp_b = binop and(b,infinity) : bits<elem_bits>;
+    let exp_zero_a = cmp eq(exp_a,zero);
+    let exp_zero_b = cmp eq(exp_b,zero);
+    let nonzero_a = cmp ne(original_a,zero);
+    let nonzero_b = cmp ne(original_b,zero);
+    let sub_a = binop and(exp_zero_a,nonzero_a) : bits<1>;
+    let sub_b = binop and(exp_zero_b,nonzero_b) : bits<1>;
+    let flush_a = binop and(sub_a,flush) : bits<1>;
+    let flush_b = binop and(sub_b,flush) : bits<1>;
+    let mag_a = select(flush_a,zero,original_a);
+    let mag_b = select(flush_b,zero,original_b);
+    let zero_a = cmp eq(mag_a,zero);
+    let zero_b = cmp eq(mag_b,zero);
+    let both_zero = binop and(zero_a,zero_b) : bits<1>;
+    let equal_magnitudes = cmp eq(mag_a,mag_b);
+    let same_signs = unop not(different_signs) : bits<1>;
+    let equal = binop and(equal_magnitudes,same_signs) : bits<1>;
+    let equal = binop or(equal,both_zero) : bits<1>;
+    let equal = binop and(equal,ordered) : bits<1>;
+    let mag_lt = cmp ult(mag_a,mag_b);
+    let mag_gt = cmp ugt(mag_a,mag_b);
+    let same_sign_lt = select(negative_a,mag_gt,mag_lt);
+    let less = select(different_signs,negative_a,same_sign_lt);
+    let not_both_zero = unop not(both_zero) : bits<1>;
+    let less = binop and(less,not_both_zero) : bits<1>;
+    let less = binop and(less,ordered) : bits<1>;
+    let carry = unop not(less) : bits<1>;
+    let quiet_a = binop and(a,quiet) : bits<elem_bits>;
+    let quiet_b = binop and(b,quiet) : bits<elem_bits>;
+    let signaling_a = cmp eq(quiet_a,zero);
+    let signaling_b = cmp eq(quiet_b,zero);
+    let snan_a = binop and(nan_a,signaling_a) : bits<1>;
+    let snan_b = binop and(nan_b,signaling_b) : bits<1>;
+    let invalid = binop or(unordered,unordered) : bits<1>;
+
+    let status_ioc = const 1 : bits<32>;
+    let status_idc = const 128 : bits<32>;
+    let primary_stage = select(invalid,status_ioc,status_zero);
+    static if elem_bits_eq(16) {
+        let first_stage = const 0 : bits<32>;
+        let second_stage = const 0 : bits<32>;
+        let final_stage = const 0 : bits<32>;
+    } else {
+        // Ordinary FZ IDC happens while each input is unpacked, before NaNs.
+        let first_idc = binop and(sub_a,fz) : bits<1>;
+        let second_idc = binop and(sub_b,fz) : bits<1>;
+
+
+        let first_stage = select(first_idc,status_idc,status_zero);
+        let second_stage = select(second_idc,status_idc,status_zero);
+        // Under AH, FPProcessDenorms occurs once, only after a non-NaN compare.
+        let any_sub = binop or(sub_a,sub_b) : bits<1>;
+        let no_fiz = unop not(fiz) : bits<1>;
+        let final_idc = binop and(any_sub,no_fiz) : bits<1>;
+        let final_idc = binop and(final_idc,ah) : bits<1>;
+        let final_idc = binop and(final_idc,ordered) : bits<1>;
+
+        let final_stage = select(final_idc,status_idc,status_zero);
+    }
+
+    let test = binop and(carry,ordered) : bits<1>;
+    let raised_inputs = binop or(first_stage,second_stage) : bits<32>;
+    let raised_primary = binop or(primary_stage,final_stage) : bits<32>;
+    let lane_raised = binop or(raised_inputs,raised_primary) : bits<32>;
+    let raised = binop or(raised,lane_raised) : bits<32>;
+    let byte1 = const 8 : bits<32>;
+    let byte2 = const 16 : bits<32>;
+    let byte3 = const 24 : bits<32>;
+    let second_trace = binop shl(second_stage,byte1) : bits<32>;
+    let primary_trace = binop shl(primary_stage,byte2) : bits<32>;
+    let final_trace = binop shl(final_stage,byte3) : bits<32>;
+    let lane_trace = binop or(first_stage,second_trace) : bits<32>;
+    let lane_trace = binop or(lane_trace,primary_trace) : bits<32>;
+    let lane_trace = binop or(lane_trace,final_trace) : bits<32>;
+    let trace = vec_insert(trace,lane_trace,lane);
+    let mask = sext(test) : bits<elem_bits>;
+    let full = vec_insert(full,mask,lane);
+
+    }
+    opaque () = facge_effects(source_a,source_b,trace) : bits<128>;
+    let enable_shift = const 8 : bits<32>;
+    let enables = binop lshr(control,enable_shift) : bits<32>;
+    let enabled_raised = binop and(raised,enables) : bits<32>;
+    let untrapped = cmp eq(enabled_raised,status_zero);
+    let old_fpsr = read reg FPSR : bits<32>;
+    let new_fpsr = binop or(old_fpsr,raised) : bits<32>;
+    let changed = cmp ne(old_fpsr,new_fpsr);
+    let write_status = binop and(untrapped,changed) : bits<1>;
+    when write_status { write reg FPSR <- new_fpsr : bits<32>; }
+    static if is_vector {
+        write operand 0 <- full;
+    } else {
+        static if operand_is_immediate(2) {
+            write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+        } else {
+            let parent = read decoded operand 2 parent bits<128>;
+            let mask = vec_extract(full,0) : bits<elem_bits>;
+            let merged = vec_insert(parent,mask,0);
+            let full = select(merging,merged,full);
+            write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+        }
+    }
+    finish fallthrough;
+
+}
+
+pattern FACGT {
+    let source_a = read operand 1 : bits<mul(elem_bits,lane_count)>;
+    let source_b = read operand 2 : bits<mul(elem_bits,lane_count)>;
+    let control = read reg FPCR : bits<32>;
+    static if is_vector {
+        let relevant_mask = const 4294967291 : bits<32>;
+        let relevant = binop and(control,relevant_mask) : bits<32>;
+    } else {
+        static if operand_is_immediate(2) {
+            let relevant_mask = const 4294967291 : bits<32>;
+            let relevant = binop and(control,relevant_mask) : bits<32>;
+        } else { let relevant = binop or(control,control) : bits<32>; }
+    }
+    static if elem_bits_eq(16) {
+        let relevant_mask = const 4294967292 : bits<32>;
+        let relevant = binop and(relevant,relevant_mask) : bits<32>;
+    }
+    opaque (effective) = round_controls(relevant) : bits<3>;
+    let ah = trunc(effective) : bits<1>;
+    let one3 = const 1 : bits<3>;
+    let two3 = const 2 : bits<3>;
+    let merge_wide = binop lshr(effective,one3) : bits<3>;
+    let merging = trunc(merge_wide) : bits<1>;
+    let fiz_wide = binop lshr(effective,two3) : bits<3>;
+    let fiz = trunc(fiz_wide) : bits<1>;
+    let status_zero = const 0 : bits<32>;
+    let fz_shift = const 24 : bits<32>;
+    let fz_wide = binop lshr(control,fz_shift) : bits<32>;
+    let fz = trunc(fz_wide) : bits<1>;
+    let no_ah = unop not(ah) : bits<1>;
+    let fz = binop and(fz,no_ah) : bits<1>;
+    static if elem_bits_eq(16) {
+        let fz16_shift = const 19 : bits<32>;
+        let fz16_wide = binop lshr(control,fz16_shift) : bits<32>;
+        let flush = trunc(fz16_wide) : bits<1>;
+    } else { let flush = binop or(fz,fiz) : bits<1>; }
+
+    let full = const 0 : bits<128>;
+    let trace = const 0 : bits<256>;
+    let raised = const 0 : bits<32>;
+    static for lane in 0 .. lane_count {
+    let a = vec_extract(source_a,lane) : bits<elem_bits>;
+    let b = vec_extract(source_b,lane) : bits<elem_bits>;
+    let zero = const 0 : bits<elem_bits>;
+    let sign_mask = const shl(1,sub(elem_bits,1)) : bits<elem_bits>;
+    let mag_mask = const mask(sub(elem_bits,1)) : bits<elem_bits>;
+    let infinity = const shl(mask(add(5,mul(3,div(elem_bits,32)))),sub(elem_bits,add(6,mul(3,div(elem_bits,32))))) : bits<elem_bits>;
+    let quiet = const shl(1,sub(sub(elem_bits,add(6,mul(3,div(elem_bits,32)))),1)) : bits<elem_bits>;
+    let sign_a = binop and(a,sign_mask) : bits<elem_bits>;
+    let sign_b = binop and(b,sign_mask) : bits<elem_bits>;
+    let negative_a = const 0 : bits<1>;
+    let different_signs = const 0 : bits<1>;
+    let original_a = binop and(a,mag_mask) : bits<elem_bits>;
+    let original_b = binop and(b,mag_mask) : bits<elem_bits>;
+    let nan_a = cmp ugt(original_a,infinity);
+    let nan_b = cmp ugt(original_b,infinity);
+    let unordered = binop or(nan_a,nan_b) : bits<1>;
+    let ordered = unop not(unordered) : bits<1>;
+    let exp_a = binop and(a,infinity) : bits<elem_bits>;
+    let exp_b = binop and(b,infinity) : bits<elem_bits>;
+    let exp_zero_a = cmp eq(exp_a,zero);
+    let exp_zero_b = cmp eq(exp_b,zero);
+    let nonzero_a = cmp ne(original_a,zero);
+    let nonzero_b = cmp ne(original_b,zero);
+    let sub_a = binop and(exp_zero_a,nonzero_a) : bits<1>;
+    let sub_b = binop and(exp_zero_b,nonzero_b) : bits<1>;
+    let flush_a = binop and(sub_a,flush) : bits<1>;
+    let flush_b = binop and(sub_b,flush) : bits<1>;
+    let mag_a = select(flush_a,zero,original_a);
+    let mag_b = select(flush_b,zero,original_b);
+    let zero_a = cmp eq(mag_a,zero);
+    let zero_b = cmp eq(mag_b,zero);
+    let both_zero = binop and(zero_a,zero_b) : bits<1>;
+    let equal_magnitudes = cmp eq(mag_a,mag_b);
+    let same_signs = unop not(different_signs) : bits<1>;
+    let equal = binop and(equal_magnitudes,same_signs) : bits<1>;
+    let equal = binop or(equal,both_zero) : bits<1>;
+    let equal = binop and(equal,ordered) : bits<1>;
+    let mag_lt = cmp ult(mag_a,mag_b);
+    let mag_gt = cmp ugt(mag_a,mag_b);
+    let same_sign_lt = select(negative_a,mag_gt,mag_lt);
+    let less = select(different_signs,negative_a,same_sign_lt);
+    let not_both_zero = unop not(both_zero) : bits<1>;
+    let less = binop and(less,not_both_zero) : bits<1>;
+    let less = binop and(less,ordered) : bits<1>;
+    let carry = unop not(less) : bits<1>;
+    let quiet_a = binop and(a,quiet) : bits<elem_bits>;
+    let quiet_b = binop and(b,quiet) : bits<elem_bits>;
+    let signaling_a = cmp eq(quiet_a,zero);
+    let signaling_b = cmp eq(quiet_b,zero);
+    let snan_a = binop and(nan_a,signaling_a) : bits<1>;
+    let snan_b = binop and(nan_b,signaling_b) : bits<1>;
+    let invalid = binop or(unordered,unordered) : bits<1>;
+
+    let status_ioc = const 1 : bits<32>;
+    let status_idc = const 128 : bits<32>;
+    let primary_stage = select(invalid,status_ioc,status_zero);
+    static if elem_bits_eq(16) {
+        let first_stage = const 0 : bits<32>;
+        let second_stage = const 0 : bits<32>;
+        let final_stage = const 0 : bits<32>;
+    } else {
+        // Ordinary FZ IDC happens while each input is unpacked, before NaNs.
+        let first_idc = binop and(sub_a,fz) : bits<1>;
+        let second_idc = binop and(sub_b,fz) : bits<1>;
+
+
+        let first_stage = select(first_idc,status_idc,status_zero);
+        let second_stage = select(second_idc,status_idc,status_zero);
+        // Under AH, FPProcessDenorms occurs once, only after a non-NaN compare.
+        let any_sub = binop or(sub_a,sub_b) : bits<1>;
+        let no_fiz = unop not(fiz) : bits<1>;
+        let final_idc = binop and(any_sub,no_fiz) : bits<1>;
+        let final_idc = binop and(final_idc,ah) : bits<1>;
+        let final_idc = binop and(final_idc,ordered) : bits<1>;
+
+        let final_stage = select(final_idc,status_idc,status_zero);
+    }
+
+    let not_equal = unop not(equal) : bits<1>;
+    let test = binop and(carry,not_equal) : bits<1>;
+    let test = binop and(test,ordered) : bits<1>;
+    let raised_inputs = binop or(first_stage,second_stage) : bits<32>;
+    let raised_primary = binop or(primary_stage,final_stage) : bits<32>;
+    let lane_raised = binop or(raised_inputs,raised_primary) : bits<32>;
+    let raised = binop or(raised,lane_raised) : bits<32>;
+    let byte1 = const 8 : bits<32>;
+    let byte2 = const 16 : bits<32>;
+    let byte3 = const 24 : bits<32>;
+    let second_trace = binop shl(second_stage,byte1) : bits<32>;
+    let primary_trace = binop shl(primary_stage,byte2) : bits<32>;
+    let final_trace = binop shl(final_stage,byte3) : bits<32>;
+    let lane_trace = binop or(first_stage,second_trace) : bits<32>;
+    let lane_trace = binop or(lane_trace,primary_trace) : bits<32>;
+    let lane_trace = binop or(lane_trace,final_trace) : bits<32>;
+    let trace = vec_insert(trace,lane_trace,lane);
+    let mask = sext(test) : bits<elem_bits>;
+    let full = vec_insert(full,mask,lane);
+
+    }
+    opaque () = facgt_effects(source_a,source_b,trace) : bits<128>;
+    let enable_shift = const 8 : bits<32>;
+    let enables = binop lshr(control,enable_shift) : bits<32>;
+    let enabled_raised = binop and(raised,enables) : bits<32>;
+    let untrapped = cmp eq(enabled_raised,status_zero);
+    let old_fpsr = read reg FPSR : bits<32>;
+    let new_fpsr = binop or(old_fpsr,raised) : bits<32>;
+    let changed = cmp ne(old_fpsr,new_fpsr);
+    let write_status = binop and(untrapped,changed) : bits<1>;
+    when write_status { write reg FPSR <- new_fpsr : bits<32>; }
+    static if is_vector {
+        write operand 0 <- full;
+    } else {
+        static if operand_is_immediate(2) {
+            write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+        } else {
+            let parent = read decoded operand 2 parent bits<128>;
+            let mask = vec_extract(full,0) : bits<elem_bits>;
+            let merged = vec_insert(parent,mask,0);
+            let full = select(merging,merged,full);
+            write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+        }
+    }
+    finish fallthrough;
+
+}

@@ -1,0 +1,938 @@
+language asem 1.0;
+module x86.knc_gather;
+import "mxcsr.asem";
+import "choices.asem";
+
+// Knights Corner (Intel Xeon Phi x100) VSIB gathers, scatters and gather /
+// scatter prefetches. Reference: Intel Xeon Phi Coprocessor Instruction Set
+// Architecture Reference Manual, 327364-001 (cited as "KNC ISA"), chapter 6
+// pages 297-311 (VGATHERDPD..VGATHERPF1DPS), 484-489 (VPGATHERDD/DQ),
+// 530-535 (VPSCATTERDD/DQ) and 595-609 (VSCATTERDPD..VSCATTERPF1DPS).
+//
+// Every program here is routed only from MVEX encodings (`KNC_<MNEMONIC>`
+// rows). The decoder refuses `k0` (no write mask: #UD per every page) and, for
+// the four gathers, a destination equal to the VSIB index register (iced marks
+// it invalid; the manual raises #GP(0) there — a decoder-side residual, not
+// modelled in this unit).
+//
+// Element addresses: mvt[n] = BASE_ADDR + SignExtend(VINDEX[32n+31:32n]) *
+// SCALE + disp (disp8*N already scaled by the decoder). Index elements are
+// always doublewords; the 8-element (64-bit) forms use the low eight.
+//
+// SELECT_SUBSET (every gather / scatter / non-hint prefetch page): the
+// instruction operates on `ktemp`, a subset of the active write-mask bits,
+// with exactly two guarantees — `ktemp` is a subset of k1 (identity
+// included) and it contains the least significant set bit of k1. Which
+// further elements are included is hardware freedom (it depends on cache
+// line grouping, KNC ISA §4.5.3), so it is a declared `unspecified` choice
+// per execution: ktemp = k1 & (choice | lowest_set_bit(k1)). Each element in
+// `ktemp` is processed and its k1 bit cleared; the other elements are left
+// untouched, which is what makes the `vgatherdps ..; jknzd` loop idiom
+// necessary. Choice keys: 9192 gathers, 9193 scatters, 9194 prefetches.
+//
+// Per-element faults (64-bit mode exception lists): an element in `ktemp`
+// whose linear address is not aligned to the element size in memory (before
+// up-conversion for gathers, after down-conversion for scatters) raises
+// #GP(0); page faults come from the element's own access. Elements outside
+// `ktemp` neither access memory nor fault. Elements complete in ascending
+// order, each publishing its destination element / memory element and its
+// k1 bit before the next (`commit`). Scatter writes to overlapping
+// addresses are ordered LSB to MSB, which the ascending order realizes; the
+// manual lets non-overlapping writes complete in any order, which is the
+// `canonical_prefix` progress contract (the committed prefix is visible, later
+// elements of the same execution may also have completed).
+//
+// The prefetches never fault ("the memory access will be considered as
+// completed (destination mask updated) and the exception ignored"); the
+// *HINT forms "may be dropped" and modify no architectural state, including
+// the write mask.
+
+// MVEX.EH on a gather/scatter (KNC ISA §3.7, Tables 3.6/3.7): a cache-policy
+// hint for one element access. It carries no data and never faults; it is
+// emitted per element, predicated on that element being processed.
+opaque intrinsic knc_element_eviction_hint {
+    identity: "x86.knc.element_eviction_hint";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, predicate);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: prefetch;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: never;
+        }
+    };
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// FetchL1cacheLine / FetchL2cacheLine(pointer, exclusive, evicthintpre) of
+// VGATHERPF0DPS, VGATHERPF1DPS, VSCATTERPF0DPS and VSCATTERPF1DPS for one
+// element. Input 2 selects the request: bit 0 = L2 (T1) instead of L1 (T0),
+// bit 1 = exclusive (request for ownership, scatter prefetches), bit 2 =
+// MVEX.EH. The line fill, the TLB access bit it sets and any suppressed
+// memory exception are cache/paging state outside the model; it never
+// faults.
+opaque intrinsic knc_vsib_prefetch {
+    identity: "x86.knc.vsib_prefetch";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, predicate, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: prefetch;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: never;
+        }
+    };
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// HintPointer(pointer) of the *PF0HINT* forms for one element: a performance
+// hint that a gather (input 2 = 0) or scatter (input 2 = 1) with these
+// sources will follow. It "may be speculative, and may be dropped or specify
+// invalid addresses without causing problems or memory related faults".
+opaque intrinsic knc_vsib_prefetch_hint {
+    identity: "x86.knc.vsib_prefetch_hint";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, predicate, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: prefetch;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: never;
+        }
+    };
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// ── Shared VSIB element machinery ────────────────────────────────────────
+
+// ktemp = SELECT_SUBSET(k1) over the instruction's `lane_mask` elements, from
+// the caller's `mask` (k1) and `subset` (the declared choice, zero-extended).
+// `ktemp` is the set of elements this execution processes.
+fragment knc_select_subset(mask: value, lane_mask: value, subset: value) -> (ktemp) {
+    let live = binop and(mask, lane_mask) : bits<64>;
+    let live_negated = unop neg(live) : bits<64>;
+    let lowest = binop and(live, live_negated) : bits<64>;
+    let chosen = binop or(subset, lowest) : bits<64>;
+    let ktemp = binop and(live, chosen) : bits<64>;
+}
+
+// mvt[lane] for a VSIB memory operand 1 (gathers).
+fragment knc_vsib_address_op1(index: value, base: value) -> (lane_address) {
+    let index_element = vec_extract(index, lane) : bits<32>;
+    let signed_index = vec_resize signed(index_element) from(32) lanes(addr_width, 1);
+    let scale = const mem_scale(1) : bits<addr_width>;
+    let scaled_index = binop mul(signed_index, scale) : bits<addr_width>;
+    let base_address = binop add(base, scaled_index) : bits<addr_width>;
+    let displacement = const mem_disp(1) : bits<addr_width>;
+    let lane_address = binop add(base_address, displacement) : bits<addr_width>;
+}
+
+// mvt[lane] for a VSIB memory operand 0 (scatters and prefetches).
+fragment knc_vsib_address_op0(index: value, base: value) -> (lane_address) {
+    let index_element = vec_extract(index, lane) : bits<32>;
+    let signed_index = vec_resize signed(index_element) from(32) lanes(addr_width, 1);
+    let scale = const mem_scale(0) : bits<addr_width>;
+    let scaled_index = binop mul(signed_index, scale) : bits<addr_width>;
+    let base_address = binop add(base, scaled_index) : bits<addr_width>;
+    let displacement = const mem_disp(0) : bits<addr_width>;
+    let lane_address = binop add(base_address, displacement) : bits<addr_width>;
+}
+
+// `active` = ktemp[lane]; `lane_one` = the lane's k1 bit.
+fragment knc_lane_active(ktemp: value) -> (active, lane_one) {
+    let lane_bit = const lane : bits<64>;
+    let lane_shifted = binop lshr(ktemp, lane_bit) : bits<64>;
+    let active = trunc(lane_shifted) : bits<1>;
+    let lane_one = const 1 : bits<64>;
+    let lane_one = binop shl(lane_one, lane_bit) : bits<64>;
+}
+
+// #GP(0) when a processed element's address is not aligned to `align_mask + 1`
+// bytes (the element's size in memory).
+fragment knc_lane_alignment(lane_address: value, align_mask: value, address_zero: value, active: value) {
+    let misalignment = binop and(lane_address, align_mask) : bits<addr_width>;
+    let misaligned = cmp ne(misalignment, address_zero);
+    let unaligned_active = binop and(misaligned, active) : bits<1>;
+    fault GP_UNALIGNED when unaligned_active;
+}
+
+// The element's MVEX.EH cache hint, then k1[lane] = 0 if it was processed
+// (k1 is re-read: earlier elements of this execution already cleared theirs).
+fragment knc_lane_complete(lane_address: value, active: value, ktemp: value, lane_one: value) {
+    static if mvex_eviction_hint {
+        opaque () = knc_element_eviction_hint(lane_address, active) : bits<1>;
+    }
+    let lane_done = binop and(ktemp, lane_one) : bits<64>;
+    let current_mask = read write_mask : bits<64>;
+    let cleared_mask = binop andnot(current_mask, lane_done) : bits<64>;
+    write write_mask <- cleared_mask : bits<64>;
+}
+
+// ── Gathers ──────────────────────────────────────────────────────────────
+
+// VPGATHERDD (KNC ISA p.484): zmm1[n] = UpConvLoadi32(mvt[n]) for n in ktemp.
+// Ui32 (Table 2.9 / page table): none (4 bytes), {uint8}/{sint8} (1 byte,
+// zero/sign-extended), {uint16}/{sint16} (2 bytes). Integer up-conversion
+// raises nothing.
+template knc_gather_i32() {
+    transaction progressive;
+    progress canonical_prefix;
+    let base = memory_base operand 1;
+    let index = memory_index operand 1;
+    let mask = read write_mask : bits<64>;
+    let lane_mask = const 65535 : bits<64>;
+    let subset_bits = choose KNC_GATHER_SUBSET;
+    let subset = zext(subset_bits) : bits<64>;
+    let ktemp = knc_select_subset(mask, lane_mask, subset);
+    let address_zero = const 0 : bits<addr_width>;
+    let result = read operand 0 : bits<512>;
+    static for lane in 0 .. 16 {
+        let lane_address = knc_vsib_address_op1(index, base);
+        let (active, lane_one) = knc_lane_active(ktemp);
+        static if mvex_uint8 {
+            let align_mask = const 0 : bits<addr_width>;
+        } else {
+            static if mvex_sint8 {
+                let align_mask = const 0 : bits<addr_width>;
+            } else {
+                static if mvex_uint16 {
+                    let align_mask = const 1 : bits<addr_width>;
+                } else {
+                    static if mvex_sint16 {
+                        let align_mask = const 1 : bits<addr_width>;
+                    } else {
+                        let align_mask = const 3 : bits<addr_width>;
+                    }
+                }
+            }
+        }
+        expand knc_lane_alignment(lane_address, align_mask, address_zero, active);
+        static if mvex_uint8 {
+            let raw8 = load_cond(lane_address, active) : bits<8>;
+            let element = zext(raw8) : bits<32>;
+        } else {
+            static if mvex_sint8 {
+                let raw8 = load_cond(lane_address, active) : bits<8>;
+                let element = sext(raw8) : bits<32>;
+            } else {
+                static if mvex_uint16 {
+                    let raw16 = load_cond(lane_address, active) : bits<16>;
+                    let element = zext(raw16) : bits<32>;
+                } else {
+                    static if mvex_sint16 {
+                        let raw16 = load_cond(lane_address, active) : bits<16>;
+                        let element = sext(raw16) : bits<32>;
+                    } else {
+                        let element = load_cond(lane_address, active) : bits<32>;
+                    }
+                }
+            }
+        }
+        let old_element = vec_extract(result, lane) : bits<32>;
+        let selected = select(active, element, old_element);
+        let result = vec_insert(result, selected, lane);
+        write operand 0 <- result;
+        expand knc_lane_complete(lane_address, active, ktemp, lane_one);
+        commit;
+    }
+    finish fallthrough;
+}
+
+// VGATHERDPS (KNC ISA p.300): zmm1[n] = UpConvLoadf32(mvt[n]) for n in ktemp.
+// Uf32: none (4 bytes), {float16} (2 bytes; exact, Invalid on an sNaN which
+// is returned quieted, KNC ISA Tables 4.1 and C.2), {uint8}/{sint8} (1 byte),
+// {uint16}/{sint16} (2 bytes; exact integer-to-float32, raises nothing). No
+// DAZ (Table C.3: vgatherdps NO/NO). MXCSR.IE is folded per element, before
+// the element completes.
+template knc_gather_f32() {
+    transaction progressive;
+    progress canonical_prefix;
+    let base = memory_base operand 1;
+    let index = memory_index operand 1;
+    let mask = read write_mask : bits<64>;
+    let lane_mask = const 65535 : bits<64>;
+    let subset_bits = choose KNC_GATHER_SUBSET;
+    let subset = zext(subset_bits) : bits<64>;
+    let ktemp = knc_select_subset(mask, lane_mask, subset);
+    let address_zero = const 0 : bits<addr_width>;
+    let result = read operand 0 : bits<512>;
+    static for lane in 0 .. 16 {
+        let lane_address = knc_vsib_address_op1(index, base);
+        let (active, lane_one) = knc_lane_active(ktemp);
+        static if mvex_float16 {
+            let align_mask = const 1 : bits<addr_width>;
+        } else {
+            static if mvex_uint8 {
+                let align_mask = const 0 : bits<addr_width>;
+            } else {
+                static if mvex_sint8 {
+                    let align_mask = const 0 : bits<addr_width>;
+                } else {
+                    static if mvex_uint16 {
+                        let align_mask = const 1 : bits<addr_width>;
+                    } else {
+                        static if mvex_sint16 {
+                            let align_mask = const 1 : bits<addr_width>;
+                        } else {
+                            let align_mask = const 3 : bits<addr_width>;
+                        }
+                    }
+                }
+            }
+        }
+        expand knc_lane_alignment(lane_address, align_mask, address_zero, active);
+        static if mvex_float16 {
+            let raw16 = load_cond(lane_address, active) : bits<16>;
+            let element = fp_convert(raw16) from bits<16> to bits<32> status(conv_step);
+            let invalid_bit = const 1 : bits<32>;
+            let kept = binop and(conv_step, invalid_bit) : bits<32>;
+            let quiet = const 0 : bits<32>;
+            let raised = select(active, kept, quiet);
+            expand accumulate_mxcsr_status(raised);
+        } else {
+            static if mvex_uint8 {
+                let raw8 = load_cond(lane_address, active) : bits<8>;
+                let element = int_to_fp unsigned(raw8) : bits<32>;
+            } else {
+                static if mvex_sint8 {
+                    let raw8 = load_cond(lane_address, active) : bits<8>;
+                    let element = int_to_fp signed(raw8) : bits<32>;
+                } else {
+                    static if mvex_uint16 {
+                        let raw16 = load_cond(lane_address, active) : bits<16>;
+                        let element = int_to_fp unsigned(raw16) : bits<32>;
+                    } else {
+                        static if mvex_sint16 {
+                            let raw16 = load_cond(lane_address, active) : bits<16>;
+                            let element = int_to_fp signed(raw16) : bits<32>;
+                        } else {
+                            let element = load_cond(lane_address, active) : bits<32>;
+                        }
+                    }
+                }
+            }
+        }
+        let old_element = vec_extract(result, lane) : bits<32>;
+        let selected = select(active, element, old_element);
+        let result = vec_insert(result, selected, lane);
+        write operand 0 <- result;
+        expand knc_lane_complete(lane_address, active, ktemp, lane_one);
+        commit;
+    }
+    finish fallthrough;
+}
+
+// VPGATHERDQ (p.487) / VGATHERDPD (p.297): eight 64-bit elements, no
+// conversion (Ui64/Uf64 only "no conversion"), raw 8-byte loads raising no
+// FP exception (VGATHERDPD: "SIMD Floating-Point Exceptions: None"). After
+// the loop `k1[15:8] = 0`.
+template knc_gather_64() {
+    transaction progressive;
+    progress canonical_prefix;
+    let base = memory_base operand 1;
+    let index = memory_index operand 1;
+    let mask = read write_mask : bits<64>;
+    let lane_mask = const 255 : bits<64>;
+    let subset_bits = choose KNC_GATHER_SUBSET : bits<8>;
+    let subset = zext(subset_bits) : bits<64>;
+    let ktemp = knc_select_subset(mask, lane_mask, subset);
+    let address_zero = const 0 : bits<addr_width>;
+    let result = read operand 0 : bits<512>;
+    static for lane in 0 .. 8 {
+        let lane_address = knc_vsib_address_op1(index, base);
+        let (active, lane_one) = knc_lane_active(ktemp);
+        let align_mask = const 7 : bits<addr_width>;
+        expand knc_lane_alignment(lane_address, align_mask, address_zero, active);
+        let element = load_cond(lane_address, active) : bits<64>;
+        let old_element = vec_extract(result, lane) : bits<64>;
+        let selected = select(active, element, old_element);
+        let result = vec_insert(result, selected, lane);
+        write operand 0 <- result;
+        expand knc_lane_complete(lane_address, active, ktemp, lane_one);
+        commit;
+    }
+    let low_byte = const 255 : bits<64>;
+    let final_mask = read write_mask : bits<64>;
+    let final_mask = binop and(final_mask, low_byte) : bits<64>;
+    write write_mask <- final_mask : bits<64>;
+    finish fallthrough;
+}
+
+// ── Scatters ─────────────────────────────────────────────────────────────
+
+// VPSCATTERDD (KNC ISA p.530): MemStore(mvt[n]) = DownConvStorei32(zmm1[n])
+// for n in ktemp. Di32 (Table 2.12): none (4 bytes), uint32->uint8,
+// sint32->sint8 (1 byte), uint32->uint16, sint32->sint16 (2 bytes). An
+// in-range element converts exactly; the manual does not define the stored
+// value of an element outside the target range (saturation vs truncation is
+// unspecified), so that value is a declared `unspecified` choice. Integer
+// down-conversion raises nothing.
+template knc_scatter_i32() {
+    transaction progressive;
+    progress canonical_prefix;
+    let base = memory_base operand 0;
+    let index = memory_index operand 0;
+    let source = read operand 1 : bits<512>;
+    let mask = read write_mask : bits<64>;
+    let lane_mask = const 65535 : bits<64>;
+    let subset_bits = choose KNC_SCATTER_SUBSET;
+    let subset = zext(subset_bits) : bits<64>;
+    let ktemp = knc_select_subset(mask, lane_mask, subset);
+    let address_zero = const 0 : bits<addr_width>;
+    static for lane in 0 .. 16 {
+        let lane_address = knc_vsib_address_op0(index, base);
+        let (active, lane_one) = knc_lane_active(ktemp);
+        let source_element = vec_extract(source, lane) : bits<32>;
+        static if mvex_uint8 {
+            let align_mask = const 0 : bits<addr_width>;
+        } else {
+            static if mvex_sint8 {
+                let align_mask = const 0 : bits<addr_width>;
+            } else {
+                static if mvex_uint16 {
+                    let align_mask = const 1 : bits<addr_width>;
+                } else {
+                    static if mvex_sint16 {
+                        let align_mask = const 1 : bits<addr_width>;
+                    } else {
+                        let align_mask = const 3 : bits<addr_width>;
+                    }
+                }
+            }
+        }
+        expand knc_lane_alignment(lane_address, align_mask, address_zero, active);
+        static if mvex_uint8 {
+            let range_max = const 255 : bits<32>;
+            let in_range = cmp ule(source_element, range_max);
+            let exact8 = trunc(source_element) : bits<8>;
+            let unspecified8 = choose unspecified : bits<8>;
+            let stored8 = select(in_range, exact8, unspecified8);
+            store_cond(lane_address, stored8, active);
+        } else {
+            static if mvex_sint8 {
+                let range_bias = const 128 : bits<32>;
+                let biased = binop add(source_element, range_bias) : bits<32>;
+                let range_max = const 255 : bits<32>;
+                let in_range = cmp ule(biased, range_max);
+                let exact8 = trunc(source_element) : bits<8>;
+                let unspecified8 = choose unspecified : bits<8>;
+                let stored8 = select(in_range, exact8, unspecified8);
+                store_cond(lane_address, stored8, active);
+            } else {
+                static if mvex_uint16 {
+                    let range_max = const 65535 : bits<32>;
+                    let in_range = cmp ule(source_element, range_max);
+                    let exact16 = trunc(source_element) : bits<16>;
+                    let unspecified16 = choose unspecified : bits<16>;
+                    let stored16 = select(in_range, exact16, unspecified16);
+                    store_cond(lane_address, stored16, active);
+                } else {
+                    static if mvex_sint16 {
+                        let range_bias = const 32768 : bits<32>;
+                        let biased = binop add(source_element, range_bias) : bits<32>;
+                        let range_max = const 65535 : bits<32>;
+                        let in_range = cmp ule(biased, range_max);
+                        let exact16 = trunc(source_element) : bits<16>;
+                        let unspecified16 = choose unspecified : bits<16>;
+                        let stored16 = select(in_range, exact16, unspecified16);
+                        store_cond(lane_address, stored16, active);
+                    } else {
+                        store_cond(lane_address, source_element, active);
+                    }
+                }
+            }
+        }
+        expand knc_lane_complete(lane_address, active, ktemp, lane_one);
+        commit;
+    }
+    finish fallthrough;
+}
+
+// VSCATTERDPS (KNC ISA p.598): MemStore(mvt[n]) = DownConvStoref32(zmm1[n])
+// for n in ktemp. Df32 (Table 2.12, all conversions use MXCSR.RC):
+// - none: the raw 4-byte element, no FP operation, no exception.
+// - {float16}: IEEE narrowing under MXCSR.RC; Invalid (sNaN, returned
+//   quieted per Table 4.1), Overflow, Underflow, Precision, Denormal
+//   (Table C.2). No flush-to-zero (Table C.3: vscatterdps FZ "NO").
+// - {uint8}/{sint8}/{uint16}/{sint16}: round to integer under MXCSR.RC.
+//   Invalid on NaN or a rounded value outside the target range (Table C.3
+//   ranges are exactly "rounds into range"); Precision only for an in-range
+//   non-integer input (Table C.2); never Denormal. The stored value of an
+//   invalid element is not defined by the manual: a declared `unspecified`
+//   choice.
+// MXCSR sticky flags are folded per processed element before it completes.
+template knc_scatter_f32() {
+    transaction progressive;
+    progress canonical_prefix;
+    let base = memory_base operand 0;
+    let index = memory_index operand 0;
+    let source = read operand 1 : bits<512>;
+    let mask = read write_mask : bits<64>;
+    let lane_mask = const 65535 : bits<64>;
+    let subset_bits = choose KNC_SCATTER_SUBSET;
+    let subset = zext(subset_bits) : bits<64>;
+    let ktemp = knc_select_subset(mask, lane_mask, subset);
+    let address_zero = const 0 : bits<addr_width>;
+    static for lane in 0 .. 16 {
+        let lane_address = knc_vsib_address_op0(index, base);
+        let (active, lane_one) = knc_lane_active(ktemp);
+        let source_element = vec_extract(source, lane) : bits<32>;
+        static if mvex_float16 {
+            let align_mask = const 1 : bits<addr_width>;
+        } else {
+            static if mvex_uint8 {
+                let align_mask = const 0 : bits<addr_width>;
+            } else {
+                static if mvex_sint8 {
+                    let align_mask = const 0 : bits<addr_width>;
+                } else {
+                    static if mvex_uint16 {
+                        let align_mask = const 1 : bits<addr_width>;
+                    } else {
+                        static if mvex_sint16 {
+                            let align_mask = const 1 : bits<addr_width>;
+                        } else {
+                            let align_mask = const 3 : bits<addr_width>;
+                        }
+                    }
+                }
+            }
+        }
+        expand knc_lane_alignment(lane_address, align_mask, address_zero, active);
+        static if mvex_float16 {
+            let half = fp_convert_ex(source_element) from bits<32> to bits<16> round(control_reg MXCSR) status(conv_step);
+            store_cond(lane_address, half, active);
+            let quiet = const 0 : bits<32>;
+            let raised = select(active, conv_step, quiet);
+            expand accumulate_mxcsr_status(raised);
+        } else {
+            static if mvex_uint8 {
+                let range_bias = const 0 : bits<32>;
+                let range_max = const 255 : bits<32>;
+                expand knc_downconv_f32_int8(source_element, range_bias, range_max, active, lane_address);
+            } else {
+                static if mvex_sint8 {
+                    let range_bias = const 128 : bits<32>;
+                    let range_max = const 255 : bits<32>;
+                    expand knc_downconv_f32_int8(source_element, range_bias, range_max, active, lane_address);
+                } else {
+                    static if mvex_uint16 {
+                        let range_bias = const 0 : bits<32>;
+                        let range_max = const 65535 : bits<32>;
+                        expand knc_downconv_f32_int16(source_element, range_bias, range_max, active, lane_address);
+                    } else {
+                        static if mvex_sint16 {
+                            let range_bias = const 32768 : bits<32>;
+                            let range_max = const 65535 : bits<32>;
+                            expand knc_downconv_f32_int16(source_element, range_bias, range_max, active, lane_address);
+                        } else {
+                            store_cond(lane_address, source_element, active);
+                        }
+                    }
+                }
+            }
+        }
+        expand knc_lane_complete(lane_address, active, ktemp, lane_one);
+        commit;
+    }
+    finish fallthrough;
+}
+
+// Float32 -> 8/16-bit integer DownConv of `source_element` for one element
+// (caller binds the target range as [-range_bias, range_max - range_bias]):
+// round to a 32-bit integer under MXCSR.RC, Invalid on NaN / out-of-range
+// (the 32-bit conversion's own Invalid or a rounded value outside the target
+// range), Precision only when valid; the invalid element's stored value is a
+// declared `unspecified` choice. Stored only when `active`; MXCSR folded.
+fragment knc_downconv_f32_int_status(source_element: value, range_bias: value, range_max: value, active: value) -> (rounded, invalid_element, raised) {
+    let rounded = fp_to_int_ex signed(source_element) : bits<32> round(control_reg MXCSR) status(conv_step);
+    let biased = binop add(rounded, range_bias) : bits<32>;
+    let out_of_range = cmp ugt(biased, range_max);
+    let invalid_bit = const 1 : bits<32>;
+    let step_invalid = binop and(conv_step, invalid_bit) : bits<32>;
+    let no_status = const 0 : bits<32>;
+    let step_invalid_set = cmp ne(step_invalid, no_status);
+    let invalid_element = binop or(out_of_range, step_invalid_set) : bits<1>;
+    let inexact_bit = const 16 : bits<32>;
+    let step_inexact = binop and(conv_step, inexact_bit) : bits<32>;
+    let element_status = select(invalid_element, invalid_bit, step_inexact);
+    let raised = select(active, element_status, no_status);
+}
+
+fragment knc_downconv_f32_int8(source_element: value, range_bias: value, range_max: value, active: value, lane_address: value) {
+    let (rounded, invalid_element, raised) = knc_downconv_f32_int_status(source_element, range_bias, range_max, active);
+    let exact8 = trunc(rounded) : bits<8>;
+    let unspecified8 = choose unspecified : bits<8>;
+    let stored8 = select(invalid_element, unspecified8, exact8);
+    store_cond(lane_address, stored8, active);
+    expand accumulate_mxcsr_status(raised);
+}
+
+fragment knc_downconv_f32_int16(source_element: value, range_bias: value, range_max: value, active: value, lane_address: value) {
+    let (rounded, invalid_element, raised) = knc_downconv_f32_int_status(source_element, range_bias, range_max, active);
+    let exact16 = trunc(rounded) : bits<16>;
+    let unspecified16 = choose unspecified : bits<16>;
+    let stored16 = select(invalid_element, unspecified16, exact16);
+    store_cond(lane_address, stored16, active);
+    expand accumulate_mxcsr_status(raised);
+}
+
+// VPSCATTERDQ (p.533) / VSCATTERDPD (p.595): eight 64-bit elements, no
+// conversion (Di64/Df64 only "no conversion"), raw 8-byte stores raising no
+// FP exception. After the loop `k1[15:8] = 0`.
+template knc_scatter_64() {
+    transaction progressive;
+    progress canonical_prefix;
+    let base = memory_base operand 0;
+    let index = memory_index operand 0;
+    let source = read operand 1 : bits<512>;
+    let mask = read write_mask : bits<64>;
+    let lane_mask = const 255 : bits<64>;
+    let subset_bits = choose KNC_SCATTER_SUBSET : bits<8>;
+    let subset = zext(subset_bits) : bits<64>;
+    let ktemp = knc_select_subset(mask, lane_mask, subset);
+    let address_zero = const 0 : bits<addr_width>;
+    static for lane in 0 .. 8 {
+        let lane_address = knc_vsib_address_op0(index, base);
+        let (active, lane_one) = knc_lane_active(ktemp);
+        let align_mask = const 7 : bits<addr_width>;
+        expand knc_lane_alignment(lane_address, align_mask, address_zero, active);
+        let source_element = vec_extract(source, lane) : bits<64>;
+        store_cond(lane_address, source_element, active);
+        expand knc_lane_complete(lane_address, active, ktemp, lane_one);
+        commit;
+    }
+    let low_byte = const 255 : bits<64>;
+    let final_mask = read write_mask : bits<64>;
+    let final_mask = binop and(final_mask, low_byte) : bits<64>;
+    write write_mask <- final_mask : bits<64>;
+    finish fallthrough;
+}
+
+// ── Prefetches ───────────────────────────────────────────────────────────
+
+// VGATHERPF0DPS (p.303, L1), VGATHERPF1DPS (p.310, L2), VSCATTERPF0DPS
+// (p.601, L1 exclusive), VSCATTERPF1DPS (p.608, L2 exclusive): one cache-line
+// fetch per ktemp element, k1[n] = 0 for each. Never faults; the Uf32/Df32
+// selector only scales disp8*N (decoder) and has no other effect.
+template knc_vsib_prefetch_lines(kind: width) {
+    let base = memory_base operand 0;
+    let index = memory_index operand 0;
+    let mask = read write_mask : bits<64>;
+    let lane_mask = const 65535 : bits<64>;
+    let subset_bits = choose KNC_PREFETCH_SUBSET;
+    let subset = zext(subset_bits) : bits<64>;
+    let ktemp = knc_select_subset(mask, lane_mask, subset);
+    static if mvex_eviction_hint {
+        let request = const add(kind, 4) : bits<3>;
+    } else {
+        let request = const kind : bits<3>;
+    }
+    static for lane in 0 .. 16 {
+        let lane_address = knc_vsib_address_op0(index, base);
+        let (active, lane_one) = knc_lane_active(ktemp);
+        opaque () = knc_vsib_prefetch(lane_address, active, request) : bits<1>;
+    }
+    let remaining = binop andnot(mask, ktemp) : bits<64>;
+    write write_mask <- remaining : bits<64>;
+    finish fallthrough;
+}
+
+// VGATHERPF0HINTDPS/DPD (pp.306/308), VSCATTERPF0HINTDPS/DPD (pp.604/606):
+// HintPointer(mvt[n]) for every n with k1[n] set (no SELECT_SUBSET); no
+// architectural state changes, including the write mask; never faults.
+template knc_vsib_prefetch_hints(lanes: width, intent: width) {
+    let base = memory_base operand 0;
+    let index = memory_index operand 0;
+    let ktemp = read write_mask : bits<64>;
+    let request = const intent : bits<1>;
+    static for lane in 0 .. lanes {
+        let lane_address = knc_vsib_address_op0(index, base);
+        let (active, lane_one) = knc_lane_active(ktemp);
+        opaque () = knc_vsib_prefetch_hint(lane_address, active, request) : bits<1>;
+    }
+    finish fallthrough;
+}
+
+program KNC_VPGATHERDD route "KNC_VPGATHERDD" = knc_gather_i32();
+program KNC_VGATHERDPS route "KNC_VGATHERDPS" = knc_gather_f32();
+program KNC_VPGATHERDQ route "KNC_VPGATHERDQ" = knc_gather_64();
+program KNC_VGATHERDPD route "KNC_VGATHERDPD" = knc_gather_64();
+program KNC_VPSCATTERDD route "KNC_VPSCATTERDD" = knc_scatter_i32();
+program KNC_VSCATTERDPS route "KNC_VSCATTERDPS" = knc_scatter_f32();
+program KNC_VPSCATTERDQ route "KNC_VPSCATTERDQ" = knc_scatter_64();
+program KNC_VSCATTERDPD route "KNC_VSCATTERDPD" = knc_scatter_64();
+program KNC_VGATHERPF0DPS route "KNC_VGATHERPF0DPS" = knc_vsib_prefetch_lines(0);
+program KNC_VGATHERPF1DPS route "KNC_VGATHERPF1DPS" = knc_vsib_prefetch_lines(1);
+program KNC_VSCATTERPF0DPS route "KNC_VSCATTERPF0DPS" = knc_vsib_prefetch_lines(2);
+program KNC_VSCATTERPF1DPS route "KNC_VSCATTERPF1DPS" = knc_vsib_prefetch_lines(3);
+program KNC_VGATHERPF0HINTDPS route "KNC_VGATHERPF0HINTDPS" = knc_vsib_prefetch_hints(16, 0);
+program KNC_VGATHERPF0HINTDPD route "KNC_VGATHERPF0HINTDPD" = knc_vsib_prefetch_hints(8, 0);
+program KNC_VSCATTERPF0HINTDPS route "KNC_VSCATTERPF0HINTDPS" = knc_vsib_prefetch_hints(16, 1);
+program KNC_VSCATTERPF0HINTDPD route "KNC_VSCATTERPF0HINTDPD" = knc_vsib_prefetch_hints(8, 1);
+
+// ── Machine-code forms (KNC; 64-bit only, 16-bit k write masks, no {z}) ──
+// Each form's `mvex` fields list the MVEX.SSS memory conversions it admits
+// (with the width of the memory access each performs), its register
+// swizzles, and what MVEX.EH means on memory (KNC ISA reference, MVEX
+// SSS/EH tables); the programs select the transform from the decoded
+// instruction.
+
+form VPGATHERDD_ZMM_K1_MVT for KNC_VPGATHERDD {
+    decoder "MVEX_Vpgatherdd_zmm_k1_mvt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read mem any : bits<32>;
+    vsib operand 1 index bits<32> vector bits<512>;
+    mask operand 0 : bits<16> required zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    mvex operand 1 convert(none bits<32>, uint8 bits<8>, sint8 bits<8>, uint16 bits<16>, sint16 bits<16>);
+    mvex eviction_hint optional;
+}
+form VPGATHERDQ_ZMM_K1_MVT for KNC_VPGATHERDQ {
+    decoder "MVEX_Vpgatherdq_zmm_k1_mvt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read mem any : bits<64>;
+    vsib operand 1 index bits<32> vector bits<512>;
+    mask operand 0 : bits<16> required zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    mvex operand 1 convert(none bits<64>);
+    mvex eviction_hint optional;
+}
+form VGATHERDPS_ZMM_K1_MVT for KNC_VGATHERDPS {
+    decoder "MVEX_Vgatherdps_zmm_k1_mvt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read mem any : bits<32>;
+    vsib operand 1 index bits<32> vector bits<512>;
+    mask operand 0 : bits<16> required zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 1 convert(none bits<32>, float16 bits<16>, uint8 bits<8>, sint8 bits<8>, uint16 bits<16>, sint16 bits<16>);
+    mvex eviction_hint optional;
+}
+form VGATHERDPD_ZMM_K1_MVT for KNC_VGATHERDPD {
+    decoder "MVEX_Vgatherdpd_zmm_k1_mvt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read mem any : bits<64>;
+    vsib operand 1 index bits<32> vector bits<512>;
+    mask operand 0 : bits<16> required zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    mvex operand 1 convert(none bits<64>);
+    mvex eviction_hint optional;
+}
+form VPSCATTERDD_MVT_K1_ZMM for KNC_VPSCATTERDD {
+    decoder "MVEX_Vpscatterdd_mvt_k1_zmm";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg vector : bits<512>;
+    vsib operand 0 index bits<32> vector bits<512>;
+    mask operand 0 : bits<16> required zeroing forbidden;
+    memory operand 0 write may_fault may_alias nonatomic;
+    mvex operand 0 convert(none bits<32>, uint8 bits<8>, sint8 bits<8>, uint16 bits<16>, sint16 bits<16>);
+    mvex eviction_hint optional;
+}
+form VPSCATTERDQ_MVT_K1_ZMM for KNC_VPSCATTERDQ {
+    decoder "MVEX_Vpscatterdq_mvt_k1_zmm";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    vsib operand 0 index bits<32> vector bits<512>;
+    mask operand 0 : bits<16> required zeroing forbidden;
+    memory operand 0 write may_fault may_alias nonatomic;
+    mvex operand 0 convert(none bits<64>);
+    mvex eviction_hint optional;
+}
+form VSCATTERDPS_MVT_K1_ZMM for KNC_VSCATTERDPS {
+    decoder "MVEX_Vscatterdps_mvt_k1_zmm";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg vector : bits<512>;
+    vsib operand 0 index bits<32> vector bits<512>;
+    mask operand 0 : bits<16> required zeroing forbidden;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 0 convert(none bits<32>, float16 bits<16>, uint8 bits<8>, sint8 bits<8>, uint16 bits<16>, sint16 bits<16>);
+    mvex eviction_hint optional;
+}
+form VSCATTERDPD_MVT_K1_ZMM for KNC_VSCATTERDPD {
+    decoder "MVEX_Vscatterdpd_mvt_k1_zmm";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    vsib operand 0 index bits<32> vector bits<512>;
+    mask operand 0 : bits<16> required zeroing forbidden;
+    memory operand 0 write may_fault may_alias nonatomic;
+    mvex operand 0 convert(none bits<64>);
+    mvex eviction_hint optional;
+}
+form VGATHERPF0HINTDPS_MVT_K1 for KNC_VGATHERPF0HINTDPS {
+    decoder "MVEX_Vgatherpf0hintdps_mvt_k1";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 address mem any : bits<32>;
+    vsib operand 0 index bits<32> vector bits<512>;
+    mvex operand 0 convert(none bits<32>, float16 bits<16>, uint8 bits<8>, sint8 bits<8>, uint16 bits<16>, sint16 bits<16>);
+    mvex eviction_hint optional;
+}
+form VGATHERPF0HINTDPD_MVT_K1 for KNC_VGATHERPF0HINTDPD {
+    decoder "MVEX_Vgatherpf0hintdpd_mvt_k1";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 address mem any : bits<64>;
+    vsib operand 0 index bits<32> vector bits<512>;
+    mvex operand 0 convert(none bits<64>);
+    mvex eviction_hint optional;
+}
+form VGATHERPF0DPS_MVT_K1 for KNC_VGATHERPF0DPS {
+    decoder "MVEX_Vgatherpf0dps_mvt_k1";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 address mem any : bits<32>;
+    vsib operand 0 index bits<32> vector bits<512>;
+    mvex operand 0 convert(none bits<32>, float16 bits<16>, uint8 bits<8>, sint8 bits<8>, uint16 bits<16>, sint16 bits<16>);
+    mvex eviction_hint optional;
+}
+form VGATHERPF1DPS_MVT_K1 for KNC_VGATHERPF1DPS {
+    decoder "MVEX_Vgatherpf1dps_mvt_k1";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 address mem any : bits<32>;
+    vsib operand 0 index bits<32> vector bits<512>;
+    mvex operand 0 convert(none bits<32>, float16 bits<16>, uint8 bits<8>, sint8 bits<8>, uint16 bits<16>, sint16 bits<16>);
+    mvex eviction_hint optional;
+}
+form VSCATTERPF0HINTDPS_MVT_K1 for KNC_VSCATTERPF0HINTDPS {
+    decoder "MVEX_Vscatterpf0hintdps_mvt_k1";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 address mem any : bits<32>;
+    vsib operand 0 index bits<32> vector bits<512>;
+    mvex operand 0 convert(none bits<32>, float16 bits<16>, uint8 bits<8>, sint8 bits<8>, uint16 bits<16>, sint16 bits<16>);
+    mvex eviction_hint optional;
+}
+form VSCATTERPF0HINTDPD_MVT_K1 for KNC_VSCATTERPF0HINTDPD {
+    decoder "MVEX_Vscatterpf0hintdpd_mvt_k1";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 address mem any : bits<64>;
+    vsib operand 0 index bits<32> vector bits<512>;
+    mvex operand 0 convert(none bits<64>);
+    mvex eviction_hint optional;
+}
+form VSCATTERPF0DPS_MVT_K1 for KNC_VSCATTERPF0DPS {
+    decoder "MVEX_Vscatterpf0dps_mvt_k1";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 address mem any : bits<32>;
+    vsib operand 0 index bits<32> vector bits<512>;
+    mvex operand 0 convert(none bits<32>, float16 bits<16>, uint8 bits<8>, sint8 bits<8>, uint16 bits<16>, sint16 bits<16>);
+    mvex eviction_hint optional;
+}
+form VSCATTERPF1DPS_MVT_K1 for KNC_VSCATTERPF1DPS {
+    decoder "MVEX_Vscatterpf1dps_mvt_k1";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 address mem any : bits<32>;
+    vsib operand 0 index bits<32> vector bits<512>;
+    mvex operand 0 convert(none bits<32>, float16 bits<16>, uint8 bits<8>, sint8 bits<8>, uint16 bits<16>, sint16 bits<16>);
+    mvex eviction_hint optional;
+}

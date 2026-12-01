@@ -1,0 +1,210 @@
+language asem 1.0;
+module x86.atomic_alu;
+
+// The sequentially-consistent, access-indivisible full-system event of a
+// LOCKed x86 read-modify-write; the other locked units import it.
+atomic event x86_atomic_event {
+    memory_operand: 0;
+    ordering: sequentially_consistent;
+    unit: access;
+    scope: system;
+    domain: full_system;
+    interleaving: event_indivisible;
+    reservation: none;
+}
+
+// The atomic event owns the memory write.  AtomicRmw returns the pre-update
+// value, which is the value needed by the architectural flag relation.
+template locked_add() {
+    let addr = effective_address operand 0;
+    let value = read operand 1 : bits<dst_width>;
+    let old = atomic_rmw add(addr, value) using x86_atomic_event : bits<dst_width>;
+    let result = binop entry(old, value) : bits<dst_width>;
+    emit_flags entry(result: result, a: old, b: value) : bits<dst_width>;
+    finish fallthrough;
+}
+
+template locked_sub() {
+    let addr = effective_address operand 0;
+    let value = read operand 1 : bits<dst_width>;
+    let old = atomic_rmw sub(addr, value) using x86_atomic_event : bits<dst_width>;
+    let result = binop entry(old, value) : bits<dst_width>;
+    emit_flags entry(result: result, a: old, b: value) : bits<dst_width>;
+    finish fallthrough;
+}
+
+template locked_and() {
+    let addr = effective_address operand 0;
+    let value = read operand 1 : bits<dst_width>;
+    let old = atomic_rmw and(addr, value) using x86_atomic_event : bits<dst_width>;
+    let result = binop entry(old, value) : bits<dst_width>;
+    emit_flags entry(result: result, a: old, b: value) : bits<dst_width>;
+    finish fallthrough;
+}
+
+template locked_or() {
+    let addr = effective_address operand 0;
+    let value = read operand 1 : bits<dst_width>;
+    let old = atomic_rmw or(addr, value) using x86_atomic_event : bits<dst_width>;
+    let result = binop entry(old, value) : bits<dst_width>;
+    emit_flags entry(result: result, a: old, b: value) : bits<dst_width>;
+    finish fallthrough;
+}
+
+template locked_xor() {
+    let addr = effective_address operand 0;
+    let value = read operand 1 : bits<dst_width>;
+    let old = atomic_rmw xor(addr, value) using x86_atomic_event : bits<dst_width>;
+    let result = binop entry(old, value) : bits<dst_width>;
+    emit_flags entry(result: result, a: old, b: value) : bits<dst_width>;
+    finish fallthrough;
+}
+
+// NOT changes no flags and the atomic RMW event performs the only memory write.
+template locked_not() {
+    let addr = effective_address operand 0;
+    let value = const -1 : bits<dst_width>;
+    let old = atomic_rmw not(addr, value) using x86_atomic_event : bits<dst_width>;
+    finish fallthrough;
+}
+
+template locked_neg() {
+    let addr = effective_address operand 0;
+    let zero = const 0 : bits<dst_width>;
+    let old = atomic_rmw neg(addr, zero) using x86_atomic_event : bits<dst_width>;
+    let result = unop neg(old) : bits<dst_width>;
+    emit_flags sub(result: result, a: zero, b: old) : bits<dst_width>;
+    finish fallthrough;
+}
+
+// INC and DEC preserve the incoming carry flag.  Materialize it before the
+// entry-driven flag engine, which otherwise computes a new carry internally.
+template locked_inc() {
+    let cf = read flag carry;
+    let cf_snapshot = snapshot(cf) : bits<1>;
+    let addr = effective_address operand 0;
+    let one = const 1 : bits<dst_width>;
+    let old = atomic_rmw add(addr, one) using x86_atomic_event : bits<dst_width>;
+    let result = binop entry(old, one) : bits<dst_width>;
+    emit_flags entry(result: result, a: old, b: one) : bits<dst_width>;
+    write flag carry <- cf_snapshot;
+    finish fallthrough;
+}
+
+template locked_dec() {
+    let cf = read flag carry;
+    let cf_snapshot = snapshot(cf) : bits<1>;
+    let addr = effective_address operand 0;
+    let one = const 1 : bits<dst_width>;
+    let old = atomic_rmw sub(addr, one) using x86_atomic_event : bits<dst_width>;
+    let result = binop entry(old, one) : bits<dst_width>;
+    emit_flags entry(result: result, a: old, b: one) : bits<dst_width>;
+    write flag carry <- cf_snapshot;
+    finish fallthrough;
+}
+
+program ATOMIC_ADD atomic route "ADD" = locked_add();
+program ATOMIC_SUB atomic route "SUB" = locked_sub();
+program ATOMIC_AND atomic route "AND" = locked_and();
+program ATOMIC_OR atomic route "OR"  = locked_or();
+program ATOMIC_XOR atomic route "XOR" = locked_xor();
+program ATOMIC_NOT atomic route "NOT" = locked_not();
+program ATOMIC_NEG atomic route "NEG" = locked_neg();
+program ATOMIC_INC atomic route "INC" = locked_inc();
+program ATOMIC_DEC atomic route "DEC" = locked_dec();
+
+// Bounded catalog shard: legacy LOCK memory realizations in 64-bit mode.  The
+// atomic event remains the owner of memory ordering and the indivisible
+// read-modify-write; these forms only describe admission shape.
+//
+// Every form here states `prefix lock required`. Without it the lowering
+// defaults the prefix contract to *forbidden*, which is exactly backwards for a
+// LOCK realization: the LOCK-prefixed encodings these programs exist for were
+// rejected, while a plain non-LOCK store matched the atomic program. The
+// non-LOCK encodings of the same decoder identities keep the ordinary,
+// non-atomic realization (`prefix lock forbidden`, the omitted default).
+form ATOMIC_ADD_RM64_R64 for ATOMIC_ADD {
+    decoder "Add_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    prefix lock required;
+}
+
+form ATOMIC_SUB_RM64_R64 for ATOMIC_SUB {
+    decoder "Sub_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    prefix lock required;
+}
+
+form ATOMIC_AND_RM64_R64 for ATOMIC_AND {
+    decoder "And_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    prefix lock required;
+}
+
+form ATOMIC_OR_RM64_R64 for ATOMIC_OR {
+    decoder "Or_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    prefix lock required;
+}
+
+form ATOMIC_XOR_RM64_R64 for ATOMIC_XOR {
+    decoder "Xor_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    prefix lock required;
+}
+
+form ATOMIC_NOT_M64 for ATOMIC_NOT {
+    decoder "Not_rm64";
+    family legacy;
+    modes(64);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    prefix lock required;
+}
+
+form ATOMIC_NEG_M64 for ATOMIC_NEG {
+    decoder "Neg_rm64";
+    family legacy;
+    modes(64);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    prefix lock required;
+}
+
+form ATOMIC_INC_M64 for ATOMIC_INC {
+    decoder "Inc_rm64";
+    family legacy;
+    modes(64);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    prefix lock required;
+}
+
+form ATOMIC_DEC_M64 for ATOMIC_DEC {
+    decoder "Dec_rm64";
+    family legacy;
+    modes(64);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    prefix lock required;
+}

@@ -1,0 +1,40 @@
+[package]
+name = "archsem-arm64"
+version = "0.1.0"
+description = "AArch64 architecture definitions and instruction semantics for archsem"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/archsem-arm64"
+
+[dependencies]
+archsem-core = { workspace = true }
+# Optional real AArch64 decoder. The exact reviewed API is selected from
+# crates.io so downstream users do not need a git dependency; Cargo.lock and
+# the decoder-catalog fingerprints retain the upgrade review gate.
+farm64 = { workspace = true, optional = true }
+
+[features]
+default = []
+farm64 = ["dep:farm64"]
+
+[dev-dependencies]
+archsem-ir.workspace = true
+archsem-record.workspace = true
+
+[[example]]
+name = "code_sweep"
+required-features = ["farm64"]
+
+[[example]]
+name = "semantic_probe"
+required-features = ["farm64"]
+
+[package.metadata.docs.rs]
+all-features = true

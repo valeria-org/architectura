@@ -1,0 +1,483 @@
+language asem 1.0;
+module arm64.sve_fp_reduce;
+import "sve_common.asem";
+import "fp_common.asem";
+// SVE FADDV/FMAXV/FMINV/FMAXNMV/FMINNMV, the 128-bit-segment FADDQV/FMAXQV/
+// FMINQV/FMAXNMQV/FMINNMQV and the strictly ordered FADDA. Arm 2026-03
+// pseudocode: FPReduce/FPReducePredicated, ReducePredicated and FPAdd:
+// https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+// Inactive and above-VL leaves take the operation's identity. The topology
+// binding keeps the architecture-owned reduction order explicit, including
+// lengths for which FPReducePredicated's power-of-two assertion cannot be
+// applied; it supplies node indices, never result values.
+
+// Inputs: selector, VL and element width. Returns one validated 4096-bit
+// plan: 127 postorder node records (low/high input and output indices in
+// bytes 0/1/2, bit 24 enables the node) and the root index in record 127.
+// Indices name a packed bank: leaves first, then one fresh value per node.
+opaque intrinsic reduction_plan {
+    identity: "aarch64.sve.fp.reduction.plan";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+// Inputs: selector, VL, element width, Pg, raw Z source, initial scalar
+// addend, 128 ordered ARM status records (32 bits each) and the plan. Returns
+// the cumulative FPSR mask, preserving FPSR until the graph commits it when
+// no enabled exception occurs. FADDA has a zero plan and lane order.
+opaque intrinsic reduction_effects {
+    identity: "aarch64.sve.fp.reduction.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// Sixteen u32 postorder records over the VL/128 segment leaves: records
+// 0..14 hold input A/B and output indices in bytes 0/1/2 with the enable in
+// bit 24; record 15 is the root index. The binding validates the exact
+// topology for the selected VL and provides indices, never values.
+opaque intrinsic quad_reduction_plan {
+    identity: "aarch64.sve.fp.quad.reduction.plan";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+// Inputs: selector, VL, element width, Pg, source, old accumulator, column,
+// status trace and plan. Delivers the column's node exceptions in plan order;
+// the program commits cumulative FPSR after each column, Vd last.
+opaque intrinsic quad_reduction_effects {
+    identity: "aarch64.sve.fp.quad.reduction.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// Extract the `ew`-bit element `index` from wide storage through typed
+// 512-bit chunks (eight chunks for 4096-bit storage, four for 2048, one for
+// 512). The temporaries persist for reuse.
+fragment storage_element(source: value, index: bits<16>, ew: const, eight: const, four: const)
+        -> (element, width, offset, k, chunk_index, k_mask, chunk_offset, shift, chunk, part,
+            hit, candidate, shifted) {
+    let width = const ew : bits<16>;
+    let offset = binop mul(index, width) : bits<16>;
+    let k = const 9 : bits<16>;
+    let chunk_index = binop lshr(offset, k) : bits<16>;
+    let k_mask = const 511 : bits<16>;
+    let chunk_offset = binop and(offset, k_mask) : bits<16>;
+    let shift = zext(chunk_offset) : bits<512>;
+    let chunk = vec_extract(source, 0) : bits<512>;
+    static if eight {
+        static for p in { 1, 2, 3, 4, 5, 6, 7 } {
+            let part = const p : bits<16>;
+            let hit = cmp eq(chunk_index, part);
+            let candidate = vec_extract(source, p) : bits<512>;
+            let chunk = select(hit, candidate, chunk);
+        }
+    }
+    static if four {
+        static for p in { 1, 2, 3 } {
+            let part = const p : bits<16>;
+            let hit = cmp eq(chunk_index, part);
+            let candidate = vec_extract(source, p) : bits<512>;
+            let chunk = select(hit, candidate, chunk);
+        }
+    }
+    let shifted = binop lshr(chunk, shift) : bits<512>;
+    let element = trunc(shifted) : bits<ew>;
+}
+
+// The same extraction from a single 512-bit chunk.
+fragment chunk_element(source: value, index: bits<16>, ew: const)
+        -> (element, width, offset, k, chunk_index, k_mask, chunk_offset, shift, chunk, shifted) {
+    let width = const ew : bits<16>;
+    let offset = binop mul(index, width) : bits<16>;
+    let k = const 9 : bits<16>;
+    let chunk_index = binop lshr(offset, k) : bits<16>;
+    let k_mask = const 511 : bits<16>;
+    let chunk_offset = binop and(offset, k_mask) : bits<16>;
+    let shift = zext(chunk_offset) : bits<512>;
+    let chunk = vec_extract(source, 0) : bits<512>;
+    let shifted = binop lshr(chunk, shift) : bits<512>;
+    let element = trunc(shifted) : bits<ew>;
+}
+
+// Write `value` into element `index` of the bank when `enable` is set.
+fragment insert_node(bank: value, index: bits<16>, value: bits<ew>, enable: bits<1>, ew: const,
+                     limit: const) -> (width, offset, k, chunk_index, shift, field, one, mask, part,
+                                       hit, chunk, merged) {
+    let width = const ew : bits<16>;
+    let offset = binop mul(index, width) : bits<16>;
+    let k = const 9 : bits<16>;
+    let chunk_index = binop lshr(offset, k) : bits<16>;
+    let k = const 511 : bits<16>;
+    let shift = binop and(offset, k) : bits<16>;
+    let k = const limit : bits<16>;
+    let shift = binop umin(shift, k) : bits<16>;
+    let shift = zext(shift) : bits<512>;
+    let field = zext(value) : bits<512>;
+    let field = binop shl(field, shift) : bits<512>;
+    let one = const 1 : bits<512>;
+    let mask = const ew : bits<512>;
+    let mask = binop shl(one, mask) : bits<512>;
+    let mask = binop sub(mask, one) : bits<512>;
+    let mask = binop shl(mask, shift) : bits<512>;
+    let mask = unop not(mask) : bits<512>;
+    static for p in { 0, 1, 2, 3, 4, 5, 6, 7 } {
+        let part = const p : bits<16>;
+        let hit = cmp eq(chunk_index, part);
+        let hit = binop and(hit, enable) : bits<1>;
+        let chunk = vec_extract(bank, p) : bits<512>;
+        let merged = binop and(chunk, mask) : bits<512>;
+        let merged = binop or(merged, field) : bits<512>;
+        let merged = select(hit, merged, chunk);
+        let bank = vec_insert(bank, merged, p);
+    }
+}
+
+// The reduction operation on two elements.
+fragment reduce_op(a: bits<ew>, b: bits<ew>, ew: const, add: const, max: const,
+                   min: const, maxnm: const) -> (result, status) {
+    static if add {
+        let result = fp_binop_ex add(a, b) : bits<ew> round(control_reg FPCR) status(status);
+    } else {
+        static if max {
+            let result = fp_binop_ex max(a, b) : bits<ew> round(control_reg FPCR) status(status);
+        } else {
+            static if min {
+                let result = fp_binop_ex min(a, b) : bits<ew> round(control_reg FPCR) status(status);
+            } else {
+                static if maxnm {
+                    let result = fp_binop_ex maxnm(a, b) : bits<ew> round(control_reg FPCR) status(status);
+                } else {
+                    let result = fp_binop_ex minnm(a, b) : bits<ew> round(control_reg FPCR) status(status);
+                }
+            }
+        }
+    }
+}
+
+// Vd: the scalar result in element 0, zeroed above it within VL; the upper
+// storage bytes follow the zero-upper choice. The loop temporaries reuse the
+// caller's lane storage.
+// `value` may be a scalar or a 128-bit quad; the scalar may alias `keep`.
+fragment write_simd_result(value: value, vl: bits<16>, index: value, below: value,
+                           keep: value) -> (parent, result, pl, zero_upper, new_byte, old_byte, byte) {
+    let parent = read decoded operand 0 parent bits<2048> zero_extend;
+    let result = const 0 : bits<2048>;
+    let result = vec_insert(result, value, 0);
+    let pl = const 3 : bits<16>;
+    let pl = binop lshr(vl, pl) : bits<16>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    static for lane in 0 .. 256 {
+        let index = const lane : bits<16>;
+        let below = cmp ult(index, pl);
+        let keep = binop or(below, zero_upper) : bits<1>;
+        let new_byte = vec_extract(result, lane) : bits<8>;
+        let old_byte = vec_extract(parent, lane) : bits<8>;
+        let byte = select(keep, new_byte, old_byte);
+        let result = vec_insert(result, byte, lane);
+    }
+    write decoded operand 0 <- result : bits<2048> parent bits<2048> zero_extend;
+}
+
+// Tree reductions (FADDV, FMAXV, FMINV, FMAXNMV, FMINNMV): every leaf in the
+// bank (inactive ones replaced by the identity), then the plan's nodes.
+// identity: the operation's identity value; nan_identity: the default-NaN
+// identity FMAXNM/FMINNM use under AH (nm != 0).
+template tree_reduce(bits: width, lanes: width, stride: width, selector: width, identity: width,
+                     nm: width, nan_identity: width, limit: width, add: width, max: width,
+                     min: width, maxnm: width) @identity("aarch64.sve.fp.reduction") @no_hoist {
+    let access = const 0 : bits<8>;
+    expand sve_vl_query(access) -> (vl);
+    let zn = read operand 2 : bits<2048>;
+    let pg = read operand 1 : bits<256>;
+    let esize = const bits : bits<16>;
+    let elements = binop udiv(vl, esize) : bits<16>;
+    let code = const selector : bits<8>;
+    let trace = const 0 : bits<4096>;
+    let plan = const 0 : bits<4096>;
+    let bank = const 0 : bits<4096>;
+    let fill = const 0 : bits<bits>;
+    let initial = const 0 : bits<bits>;
+    let acc = snapshot(initial) : bits<bits>;
+    let fill = const identity : bits<bits>;
+    static if nm {
+        // The FPCR read reuses the status-record storage.
+        expand effective_ah() -> (record, ah);
+        let record = const nan_identity : bits<bits>;
+        let fill = select(ah, record, fill);
+    }
+    opaque (plan) = reduction_plan(code, vl, esize) : bits<4096>;
+    static for lane in 0 .. lanes {
+        let node = const lane : bits<16>;
+        let enable = cmp ult(node, elements);
+        let governing = vec_extract(pg, mul(lane, stride)) : bits<1>;
+        let enable = binop and(enable, governing) : bits<1>;
+        let low = vec_extract(zn, lane) : bits<bits>;
+        let low = select(enable, low, fill);
+        let bank = vec_insert(bank, low, lane);
+    }
+    static for lane in 0 .. 127 {
+        let node = vec_extract(plan, lane) : bits<32>;
+        let low_index = vec_extract(node, 0) : bits<8>;
+        let high_index = vec_extract(node, 1) : bits<8>;
+        let out_index = vec_extract(node, 2) : bits<8>;
+        let enable = vec_extract(node, 24) : bits<1>;
+        let low_index = zext(low_index) : bits<16>;
+        let high_index = zext(high_index) : bits<16>;
+        let out_index = zext(out_index) : bits<16>;
+        expand storage_element(bank, low_index, bits, 1, 0)
+            -> (low, width, offset, k, chunk_index, k_mask, chunk_offset, shift, chunk, part, hit,
+                candidate, shifted);
+        expand storage_element(bank, high_index, bits, 1, 0)
+            -> (high, width, offset, k, chunk_index, k_mask, chunk_offset, shift, chunk, part, hit,
+                candidate, shifted);
+        expand reduce_op(low, high, bits, add, max, min, maxnm) -> (acc, status);
+        expand lane_status(status, enable, trace) -> (scratch, record, record_high);
+        expand insert_node(bank, out_index, acc, enable, bits, limit)
+            -> (node_width, node_offset, node_k, node_chunk, node_shift, field, one, mask, node_part,
+                node_hit, node_chunk_value, merged);
+    }
+    let node = vec_extract(plan, 127) : bits<32>;
+    let low_index = trunc(node) : bits<8>;
+    let low_index = zext(low_index) : bits<16>;
+    expand storage_element(bank, low_index, bits, 1, 0)
+        -> (acc, width, offset, k, chunk_index, k_mask, chunk_offset, shift, chunk, part, hit,
+            candidate, shifted);
+    opaque (cumulative) = reduction_effects(code, vl, esize, pg, zn, initial, trace, plan) : bits<32>;
+    let fpsr = read reg FPSR : bits<32>;
+    let fpsr = binop or(fpsr, cumulative) : bits<32>;
+    write reg FPSR <- fpsr : bits<32>;
+    expand write_simd_result(acc, vl, low, high, acc)
+        -> (parent, result, pl, zero_upper, new_byte, old_byte, byte);
+    finish fallthrough;
+}
+
+// FADDA: strictly ordered accumulation from the scalar Vdn over the active
+// lanes in element order.
+template ordered_add(bits: width, lanes: width, stride: width) @identity("aarch64.sve.fp.reduction") @no_hoist {
+    let access = const 1 : bits<8>;
+    expand sve_vl_query(access) -> (vl);
+    let zn = read operand 3 : bits<2048>;
+    let pg = read operand 1 : bits<256>;
+    let esize = const bits : bits<16>;
+    let elements = binop udiv(vl, esize) : bits<16>;
+    let code = const 5 : bits<8>;
+    let trace = const 0 : bits<4096>;
+    let plan = const 0 : bits<4096>;
+    let bank = const 0 : bits<4096>;
+    let fill = const 0 : bits<bits>;
+    let initial = read operand 2 : bits<bits>;
+    let acc = snapshot(initial) : bits<bits>;
+    static for lane in 0 .. lanes {
+        let node = const lane : bits<16>;
+        let enable = cmp ult(node, elements);
+        let governing = vec_extract(pg, mul(lane, stride)) : bits<1>;
+        let enable = binop and(enable, governing) : bits<1>;
+        let low = vec_extract(zn, lane) : bits<bits>;
+        let high = fp_binop_ex add(acc, low) : bits<bits> round(control_reg FPCR) status(status);
+        let acc = select(enable, high, acc);
+        expand lane_status(status, enable, trace) -> (scratch, record, record_high);
+    }
+    opaque (cumulative) = reduction_effects(code, vl, esize, pg, zn, initial, trace, plan) : bits<32>;
+    let fpsr = read reg FPSR : bits<32>;
+    let fpsr = binop or(fpsr, cumulative) : bits<32>;
+    write reg FPSR <- fpsr : bits<32>;
+    expand write_simd_result(acc, vl, low, high, acc)
+        -> (parent, result, pl, zero_upper, new_byte, old_byte, byte);
+    finish fallthrough;
+}
+
+// Segment reductions (FADDQV, FMAXQV, FMINQV, FMAXNMQV, FMINNMQV): for each
+// element column of the 128-bit segments, reduce the VL/128 segment values
+// by the plan's tree, commit that column's status, and place the result in
+// the column of Vd.
+template quad_reduce(bits: width, columns: width, segment_lanes: width, stride: width,
+                     selector: width, identity: width, nm: width, nan_identity: width, limit: width,
+                     add: width, max: width, min: width, maxnm: width)
+        @identity("aarch64.sve.fp.quad.reduction") @no_hoist {
+    let access = const 0 : bits<8>;
+    expand sve_vl_query(access) -> (vl);
+    let zn = read operand 2 : bits<2048>;
+    let pg = read operand 1 : bits<256>;
+    let pg_wide = zext(pg) : bits<512>;
+    let esize = const bits : bits<16>;
+    let segments = const 128 : bits<16>;
+    let segments = binop udiv(vl, segments) : bits<16>;
+    let code = const selector : bits<8>;
+    let fill = const identity : bits<bits>;
+    let initial = const 0 : bits<bits>;
+    let columns_result = const 0 : bits<128>;
+    opaque (plan) = quad_reduction_plan(code, vl, esize) : bits<512>;
+    static if nm {
+        // The FPCR read reuses the status-record storage.
+        expand effective_ah() -> (record, ah);
+        let record = const nan_identity : bits<bits>;
+        let fill = select(ah, record, fill);
+    }
+    static for column in 0 .. columns {
+        let column_index = const column : bits<16>;
+        let bank = const 0 : bits<4096>;
+        let trace = const 0 : bits<4096>;
+        static for lane in 0 .. 16 {
+            let node = const lane : bits<16>;
+            let enable = cmp ult(node, segments);
+            let low_index = const segment_lanes : bits<16>;
+            let node = binop mul(node, low_index) : bits<16>;
+            let node = binop add(node, column_index) : bits<16>;
+            let element_index = snapshot(node) : bits<16>;
+            let low_index = const stride : bits<16>;
+            let node = binop mul(node, low_index) : bits<16>;
+            expand chunk_element(pg_wide, node, 1)
+                -> (governing, width, offset, k, chunk_index, k_mask, chunk_offset, shift, chunk,
+                    shifted);
+            let enable = binop and(enable, governing) : bits<1>;
+            expand storage_element(zn, element_index, bits, 0, 1)
+                -> (acc, width, offset, k, chunk_index, k_mask, chunk_offset, shift, chunk, part,
+                    hit, candidate, shifted);
+            let acc = select(enable, acc, fill);
+            let bank = vec_insert(bank, acc, lane);
+        }
+        static for lane in 0 .. 15 {
+            let node = vec_extract(plan, lane) : bits<32>;
+            let low_index = vec_extract(node, 0) : bits<8>;
+            let high_index = vec_extract(node, 1) : bits<8>;
+            let out_index = vec_extract(node, 2) : bits<8>;
+            let enable = vec_extract(node, 24) : bits<1>;
+            let low_index = zext(low_index) : bits<16>;
+            let high_index = zext(high_index) : bits<16>;
+            let out_index = zext(out_index) : bits<16>;
+            expand storage_element(bank, low_index, bits, 1, 0)
+                -> (low, width, offset, k, chunk_index, k_mask, chunk_offset, shift, chunk, part, hit,
+                    candidate, shifted);
+            expand storage_element(bank, high_index, bits, 1, 0)
+                -> (high, width, offset, k, chunk_index, k_mask, chunk_offset, shift, chunk, part,
+                    hit, candidate, shifted);
+            expand reduce_op(low, high, bits, add, max, min, maxnm) -> (acc, status);
+            expand lane_status(status, enable, trace) -> (scratch, record, record_high);
+            expand insert_node(bank, out_index, acc, enable, bits, limit)
+                -> (node_width, node_offset, node_k, node_chunk, node_shift, field, one, mask,
+                    node_part, node_hit, node_chunk_value, merged);
+        }
+        let node = vec_extract(plan, 15) : bits<32>;
+        let low_index = trunc(node) : bits<8>;
+        let low_index = zext(low_index) : bits<16>;
+        expand storage_element(bank, low_index, bits, 1, 0)
+            -> (acc, width, offset, k, chunk_index, k_mask, chunk_offset, shift, chunk, part, hit,
+                candidate, shifted);
+        let columns_result = vec_insert(columns_result, acc, column);
+        opaque (cumulative) = quad_reduction_effects(code, vl, esize, pg, zn, initial, column_index,
+                                                     trace, plan) : bits<32>;
+        let fpsr = read reg FPSR : bits<32>;
+        let fpsr = binop or(fpsr, cumulative) : bits<32>;
+        write reg FPSR <- fpsr : bits<32>;
+    }
+    expand write_simd_result(columns_result, vl, low, high, acc)
+        -> (parent, result, pl, zero_upper, new_byte, old_byte, byte);
+    finish fallthrough;
+}
+
+
+program FADDV_H @slots(96) route "FADDV.h" = tree_reduce(16, 128, 2, 0, 0, 0, 0, 496, 1, 0, 0, 0);
+program FMAXV_H @slots(96) route "FMAXV.h" = tree_reduce(16, 128, 2, 1, 64512, 0, 0, 496, 0, 1, 0, 0);
+program FMINV_H @slots(96) route "FMINV.h" = tree_reduce(16, 128, 2, 2, 31744, 0, 0, 496, 0, 0, 1, 0);
+program FMAXNMV_H @slots(96) route "FMAXNMV.h" = tree_reduce(16, 128, 2, 3, 32256, 1, 65024, 496, 0, 0, 0, 1);
+program FMINNMV_H @slots(96) route "FMINNMV.h" = tree_reduce(16, 128, 2, 4, 32256, 1, 65024, 496, 0, 0, 0, 0);
+program FADDA_H @slots(96) route "FADDA.h" = ordered_add(16, 128, 2);
+program FADDV_S @slots(96) route "FADDV.s" = tree_reduce(32, 64, 4, 0, 0, 0, 0, 480, 1, 0, 0, 0);
+program FMAXV_S @slots(96) route "FMAXV.s" = tree_reduce(32, 64, 4, 1, 4286578688, 0, 0, 480, 0, 1, 0, 0);
+program FMINV_S @slots(96) route "FMINV.s" = tree_reduce(32, 64, 4, 2, 2139095040, 0, 0, 480, 0, 0, 1, 0);
+program FMAXNMV_S @slots(96) route "FMAXNMV.s" = tree_reduce(32, 64, 4, 3, 2143289344, 1, 4290772992, 480, 0, 0, 0, 1);
+program FMINNMV_S @slots(96) route "FMINNMV.s" = tree_reduce(32, 64, 4, 4, 2143289344, 1, 4290772992, 480, 0, 0, 0, 0);
+program FADDA_S @slots(96) route "FADDA.s" = ordered_add(32, 64, 4);
+program FADDV_D @slots(96) route "FADDV.d" = tree_reduce(64, 32, 8, 0, 0, 0, 0, 448, 1, 0, 0, 0);
+program FMAXV_D @slots(96) route "FMAXV.d" = tree_reduce(64, 32, 8, 1, -4503599627370496, 0, 0, 448, 0, 1, 0, 0);
+program FMINV_D @slots(96) route "FMINV.d" = tree_reduce(64, 32, 8, 2, 9218868437227405312, 0, 0, 448, 0, 0, 1, 0);
+program FMAXNMV_D @slots(96) route "FMAXNMV.d" = tree_reduce(64, 32, 8, 3, 9221120237041090560, 1, -2251799813685248, 448, 0, 0, 0, 1);
+program FMINNMV_D @slots(96) route "FMINNMV.d" = tree_reduce(64, 32, 8, 4, 9221120237041090560, 1, -2251799813685248, 448, 0, 0, 0, 0);
+program FADDA_D @slots(96) route "FADDA.d" = ordered_add(64, 32, 8);
+program FADDQV_H @slots(97) route "FADDQV.h" = quad_reduce(16, 8, 8, 2, 0, 0, 0, 0, 496, 1, 0, 0, 0);
+program FMAXQV_H @slots(97) route "FMAXQV.h" = quad_reduce(16, 8, 8, 2, 1, 64512, 0, 0, 496, 0, 1, 0, 0);
+program FMINQV_H @slots(97) route "FMINQV.h" = quad_reduce(16, 8, 8, 2, 2, 31744, 0, 0, 496, 0, 0, 1, 0);
+program FMAXNMQV_H @slots(97) route "FMAXNMQV.h" = quad_reduce(16, 8, 8, 2, 3, 32256, 1, 65024, 496, 0, 0, 0, 1);
+program FMINNMQV_H @slots(97) route "FMINNMQV.h" = quad_reduce(16, 8, 8, 2, 4, 32256, 1, 65024, 496, 0, 0, 0, 0);
+program FADDQV_S @slots(97) route "FADDQV.s" = quad_reduce(32, 4, 4, 4, 0, 0, 0, 0, 480, 1, 0, 0, 0);
+program FMAXQV_S @slots(97) route "FMAXQV.s" = quad_reduce(32, 4, 4, 4, 1, 4286578688, 0, 0, 480, 0, 1, 0, 0);
+program FMINQV_S @slots(97) route "FMINQV.s" = quad_reduce(32, 4, 4, 4, 2, 2139095040, 0, 0, 480, 0, 0, 1, 0);
+program FMAXNMQV_S @slots(97) route "FMAXNMQV.s" = quad_reduce(32, 4, 4, 4, 3, 2143289344, 1, 4290772992, 480, 0, 0, 0, 1);
+program FMINNMQV_S @slots(97) route "FMINNMQV.s" = quad_reduce(32, 4, 4, 4, 4, 2143289344, 1, 4290772992, 480, 0, 0, 0, 0);
+program FADDQV_D @slots(97) route "FADDQV.d" = quad_reduce(64, 2, 2, 8, 0, 0, 0, 0, 448, 1, 0, 0, 0);
+program FMAXQV_D @slots(97) route "FMAXQV.d" = quad_reduce(64, 2, 2, 8, 1, -4503599627370496, 0, 0, 448, 0, 1, 0, 0);
+program FMINQV_D @slots(97) route "FMINQV.d" = quad_reduce(64, 2, 2, 8, 2, 9218868437227405312, 0, 0, 448, 0, 0, 1, 0);
+program FMAXNMQV_D @slots(97) route "FMAXNMQV.d" = quad_reduce(64, 2, 2, 8, 3, 9221120237041090560, 1, -2251799813685248, 448, 0, 0, 0, 1);
+program FMINNMQV_D @slots(97) route "FMINNMQV.d" = quad_reduce(64, 2, 2, 8, 4, 9221120237041090560, 1, -2251799813685248, 448, 0, 0, 0, 0);

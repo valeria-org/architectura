@@ -1,0 +1,127 @@
+language asem 1.0;
+module arm64.tindex_transition;
+// FEAT_S1POE2/TEV TCHANGEF/TCHANGEB (register and immediate) and TENTER,
+// from the 2026.06 Future Architecture XML. Operand 0 is the raw instruction
+// word, operand 1 the register source (or 0 for the immediate forms) and
+// operand 2 the result register. Validation, index commit, GPR commit and the
+// balanced-change/speculation-barrier events stay separate opaque steps, so
+// an exception raised by `prepare` never commits Xt. The guest binding
+// (archsem_arm64::tindex::TIndexState) resolves the transition tables.
+opaque intrinsic prepare {
+    identity: "aarch64.tindex.prepare";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (registers, flags, memory, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, opaque_primitive);
+    };
+}
+
+opaque intrinsic commit {
+    identity: "aarch64.tindex.commit";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (registers, flags, memory, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, opaque_primitive);
+    };
+}
+
+opaque intrinsic synchronize {
+    identity: "aarch64.tindex.synchronize";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (registers, flags, memory, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, opaque_primitive);
+    };
+}
+
+opaque intrinsic enter {
+    identity: "aarch64.tindex.enter";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (registers, flags, memory, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, opaque_primitive);
+    };
+}
+
+fragment transition_inputs {
+    let word = read operand 0 : bits<32>;
+    let source = read operand 1 : bits<64>;
+    let pc = const insn_addr : bits<64>;
+    let return_pc = const next_addr : bits<64>;
+}
+
+// Read-only ordered checks yield the old index, the target and the barrier
+// flag; the commit, Xt write and BalancedTIndexChange (then the optional
+// SpeculationBarrier) follow in architectural order.
+pattern TCHANGE @identity("aarch64.tindex.change.program") {
+    expand transition_inputs;
+    opaque (previous, target, barrier) = prepare(word, source, pc, return_pc) : bits<64>;
+    opaque () = commit(word, previous, target) : bits<64>;
+    write operand 2 <- previous;
+    opaque () = synchronize(word, barrier) : bits<64>;
+    finish fallthrough;
+}
+
+// Exception_TENTER: the intrinsic validates and returns the exception target;
+// the preferred return address is PC+4.
+pattern TENTER @slots(7) @identity("aarch64.tindex.enter.program") {
+    expand transition_inputs;
+    opaque (vector) = enter(word, source, pc, return_pc) : bits<64>;
+    jump indirect(vector);
+}

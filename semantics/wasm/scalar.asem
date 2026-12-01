@@ -1,0 +1,765 @@
+language asem 1.0;
+module wasm.scalar;
+
+// Scalar WebAssembly value transformations.  The decoder assigns stack-slot
+// registers; these programs own the integer/FP transformation itself.
+
+template ibin<Op: binop>(w: width) {
+    let lhs = read operand 0 : bits<w>;
+    let rhs = read operand 1 : bits<w>;
+    let value = binop Op(lhs, rhs) : bits<w>;
+    write operand 2 <- value;
+    finish fallthrough;
+}
+
+// WebAssembly's integer division is partial: `div`/`rem` trap on a zero
+// divisor, and `div_s` additionally traps on the one signed quotient that is
+// not representable (`MIN / -1`). Modelling those traps is also what discharges
+// the verifier's `NonZeroDivisor` / `RepresentableSignedQuotient` obligations —
+// a bare `binop sdiv` leaves them unproven and the program is rejected.
+fault WASM_INTEGER_DIVIDE_BY_ZERO = "integer divide by zero" trigger div_by_zero class trap;
+fault WASM_INTEGER_OVERFLOW = "integer overflow" trigger overflow class trap;
+
+template idiv_u(w: width) {
+    let lhs = read operand 0 : bits<w>;
+    let rhs = read operand 1 : bits<w>;
+    let zero = const 0 : bits<w>;
+    let by_zero = cmp eq(rhs, zero);
+    fault WASM_INTEGER_DIVIDE_BY_ZERO when by_zero;
+    let one = const 1 : bits<w>;
+    // Unreachable once the fault above has fired; present so the divisor is
+    // provably nonzero on the path that reaches the division.
+    let divisor = select(by_zero, one, rhs);
+    let value = binop udiv(lhs, divisor) : bits<w>;
+    write operand 2 <- value;
+    finish fallthrough;
+}
+
+template irem_u(w: width) {
+    let lhs = read operand 0 : bits<w>;
+    let rhs = read operand 1 : bits<w>;
+    let zero = const 0 : bits<w>;
+    let by_zero = cmp eq(rhs, zero);
+    fault WASM_INTEGER_DIVIDE_BY_ZERO when by_zero;
+    let one = const 1 : bits<w>;
+    let divisor = select(by_zero, one, rhs);
+    let value = binop urem(lhs, divisor) : bits<w>;
+    write operand 2 <- value;
+    finish fallthrough;
+}
+
+template idiv_s(w: width) {
+    let lhs = read operand 0 : bits<w>;
+    let rhs = read operand 1 : bits<w>;
+    let zero = const 0 : bits<w>;
+    let by_zero = cmp eq(rhs, zero);
+    fault WASM_INTEGER_DIVIDE_BY_ZERO when by_zero;
+    let minimum = const shl(1, sub(w, 1)) : bits<w>;
+    let all_ones = const mask(w) : bits<w>;
+    let lhs_is_minimum = cmp eq(lhs, minimum);
+    let rhs_is_minus_one = cmp eq(rhs, all_ones);
+    let overflows = binop and(lhs_is_minimum, rhs_is_minus_one) : bits<1>;
+    fault WASM_INTEGER_OVERFLOW when overflows;
+    let one = const 1 : bits<w>;
+    // Sanitize the divisor twice, each time against the comparison itself, so
+    // the verifier can chain the two proofs: never zero, and never -1. Both
+    // substituted paths have already faulted (zero) or are corrected below
+    // (-1), so neither changes a result the instruction can actually produce.
+    let nonzero = select(by_zero, one, rhs);
+    let divisor = select(rhs_is_minus_one, one, nonzero);
+    let quotient = binop sdiv(lhs, divisor) : bits<w>;
+    // `x / -1` is `-x`, which is exactly the case the sanitized divisor no
+    // longer computes. `MIN / -1` has already trapped, so the one input where
+    // `-x` is not the answer cannot reach here.
+    let negated = binop sub(zero, lhs) : bits<w>;
+    let value = select(rhs_is_minus_one, negated, quotient);
+    write operand 2 <- value;
+    finish fallthrough;
+}
+
+template irem_s(w: width) {
+    let lhs = read operand 0 : bits<w>;
+    let rhs = read operand 1 : bits<w>;
+    let zero = const 0 : bits<w>;
+    let by_zero = cmp eq(rhs, zero);
+    fault WASM_INTEGER_DIVIDE_BY_ZERO when by_zero;
+    let all_ones = const mask(w) : bits<w>;
+    let rhs_is_minus_one = cmp eq(rhs, all_ones);
+    let one = const 1 : bits<w>;
+    let nonzero = select(by_zero, one, rhs);
+    // `MIN % -1` is 0 in WebAssembly and does not trap, but the quotient it
+    // implies is unrepresentable. `x % 1` is 0 for every `x`, exactly like
+    // `x % -1`, so substituting 1 keeps the result exact and the operation
+    // total.
+    let divisor = select(rhs_is_minus_one, one, nonzero);
+    let value = binop srem(lhs, divisor) : bits<w>;
+    write operand 2 <- value;
+    finish fallthrough;
+}
+
+// Rotates take their count modulo the width for the same reason shifts do; the
+// verifier groups them under the same obligation.
+template irotate<Op: binop>(w: width) {
+    let lhs = read operand 0 : bits<w>;
+    let rhs = read operand 1 : bits<w>;
+    let mask = const sub(w, 1) : bits<w>;
+    let count = binop and(rhs, mask) : bits<w>;
+    let value = binop Op(lhs, count) : bits<w>;
+    write operand 2 <- value;
+    finish fallthrough;
+}
+
+template iun<Op: unop>(w: width) {
+    let source = read operand 0 : bits<w>;
+    let value = unop Op(source) : bits<w>;
+    write operand 1 <- value;
+    finish fallthrough;
+}
+
+template icmp_eq(w: width) {
+    let lhs = read operand 0 : bits<w>;
+    let rhs = read operand 1 : bits<w>;
+    let value = cmp eq(lhs, rhs);
+    write operand 2 <- value;
+    finish fallthrough;
+}
+
+template icmp_ne(w: width) {
+    let lhs = read operand 0 : bits<w>;
+    let rhs = read operand 1 : bits<w>;
+    let value = cmp ne(lhs, rhs);
+    write operand 2 <- value;
+    finish fallthrough;
+}
+
+template icmp_slt(w: width) {
+    let lhs = read operand 0 : bits<w>;
+    let rhs = read operand 1 : bits<w>;
+    let value = cmp slt(lhs, rhs);
+    write operand 2 <- value;
+    finish fallthrough;
+}
+
+template icmp_sgt(w: width) {
+    let lhs = read operand 0 : bits<w>;
+    let rhs = read operand 1 : bits<w>;
+    let value = cmp sgt(lhs, rhs);
+    write operand 2 <- value;
+    finish fallthrough;
+}
+
+template icmp_sle(w: width) {
+    let lhs = read operand 0 : bits<w>;
+    let rhs = read operand 1 : bits<w>;
+    let value = cmp sle(lhs, rhs);
+    write operand 2 <- value;
+    finish fallthrough;
+}
+
+template icmp_sge(w: width) {
+    let lhs = read operand 0 : bits<w>;
+    let rhs = read operand 1 : bits<w>;
+    let value = cmp sge(lhs, rhs);
+    write operand 2 <- value;
+    finish fallthrough;
+}
+
+template icmp_ult(w: width) {
+    let lhs = read operand 0 : bits<w>;
+    let rhs = read operand 1 : bits<w>;
+    let value = cmp ult(lhs, rhs);
+    write operand 2 <- value;
+    finish fallthrough;
+}
+
+template icmp_ugt(w: width) {
+    let lhs = read operand 0 : bits<w>;
+    let rhs = read operand 1 : bits<w>;
+    let value = cmp ugt(lhs, rhs);
+    write operand 2 <- value;
+    finish fallthrough;
+}
+
+template icmp_ule(w: width) {
+    let lhs = read operand 0 : bits<w>;
+    let rhs = read operand 1 : bits<w>;
+    let value = cmp ule(lhs, rhs);
+    write operand 2 <- value;
+    finish fallthrough;
+}
+
+template icmp_uge(w: width) {
+    let lhs = read operand 0 : bits<w>;
+    let rhs = read operand 1 : bits<w>;
+    let value = cmp uge(lhs, rhs);
+    write operand 2 <- value;
+    finish fallthrough;
+}
+
+template ieqz(w: width) {
+    let source = read operand 0 : bits<w>;
+    let zero = const 0 : bits<w>;
+    let value = cmp eq(source, zero);
+    write operand 1 <- value;
+    finish fallthrough;
+}
+
+template fcmp_eq(w: width) {
+    let lhs = read operand 0 : bits<w>;
+    let rhs = read operand 1 : bits<w>;
+    let predicate = fp_compare oeq(lhs, rhs) : bits<w>;
+    let zero = const 0 : bits<1>;
+    let value = cmp ne(predicate, zero);
+    write operand 2 <- value;
+    finish fallthrough;
+}
+
+template fcmp_ne(w: width) {
+    let lhs = read operand 0 : bits<w>;
+    let rhs = read operand 1 : bits<w>;
+    let predicate = fp_compare une(lhs, rhs) : bits<w>;
+    let zero = const 0 : bits<1>;
+    let value = cmp ne(predicate, zero);
+    write operand 2 <- value;
+    finish fallthrough;
+}
+
+template fcmp_lt(w: width) {
+    let lhs = read operand 0 : bits<w>;
+    let rhs = read operand 1 : bits<w>;
+    let predicate = fp_compare olt(lhs, rhs) : bits<w>;
+    let zero = const 0 : bits<1>;
+    let value = cmp ne(predicate, zero);
+    write operand 2 <- value;
+    finish fallthrough;
+}
+
+template fcmp_gt(w: width) {
+    let lhs = read operand 0 : bits<w>;
+    let rhs = read operand 1 : bits<w>;
+    let predicate = fp_compare ogt(lhs, rhs) : bits<w>;
+    let zero = const 0 : bits<1>;
+    let value = cmp ne(predicate, zero);
+    write operand 2 <- value;
+    finish fallthrough;
+}
+
+template fcmp_le(w: width) {
+    let lhs = read operand 0 : bits<w>;
+    let rhs = read operand 1 : bits<w>;
+    let predicate = fp_compare ole(lhs, rhs) : bits<w>;
+    let zero = const 0 : bits<1>;
+    let value = cmp ne(predicate, zero);
+    write operand 2 <- value;
+    finish fallthrough;
+}
+
+template fcmp_ge(w: width) {
+    let lhs = read operand 0 : bits<w>;
+    let rhs = read operand 1 : bits<w>;
+    let predicate = fp_compare oge(lhs, rhs) : bits<w>;
+    let zero = const 0 : bits<1>;
+    let value = cmp ne(predicate, zero);
+    write operand 2 <- value;
+    finish fallthrough;
+}
+
+template sign_extend(small: width, large: width) {
+    let source = read operand 0 : bits<large>;
+    let narrow = trunc(source) : bits<small>;
+    let value = sext(narrow) : bits<large>;
+    write operand 1 <- value;
+    finish fallthrough;
+}
+
+template integer_wrap() {
+    let source = read operand 0 : bits<64>;
+    let value = trunc(source) : bits<32>;
+    write operand 1 <- value;
+    finish fallthrough;
+}
+
+template integer_extend_signed() {
+    let source = read operand 0 : bits<32>;
+    let value = sext(source) : bits<64>;
+    write operand 1 <- value;
+    finish fallthrough;
+}
+
+template integer_extend_unsigned() {
+    let source = read operand 0 : bits<32>;
+    let value = zext(source) : bits<64>;
+    write operand 1 <- value;
+    finish fallthrough;
+}
+
+template fp_to_integer_signed(source: width, result: width) {
+    let value = read operand 0 : bits<source>;
+    let converted = fp_to_int_ex signed(value) : bits<result> round(static zero);
+    write operand 1 <- converted;
+    finish fallthrough;
+}
+
+template fp_to_integer_unsigned(source: width, result: width) {
+    let value = read operand 0 : bits<source>;
+    let converted = fp_to_int_ex unsigned(value) : bits<result> round(static zero);
+    write operand 1 <- converted;
+    finish fallthrough;
+}
+
+template integer_to_fp_signed(source: width, result: width) {
+    let value = read operand 0 : bits<source>;
+    let converted = int_to_fp signed(value) : bits<result>;
+    write operand 1 <- converted;
+    finish fallthrough;
+}
+
+template integer_to_fp_unsigned(source: width, result: width) {
+    let value = read operand 0 : bits<source>;
+    let converted = int_to_fp unsigned(value) : bits<result>;
+    write operand 1 <- converted;
+    finish fallthrough;
+}
+
+template fp_convert_value(source: width, result: width) {
+    let value = read operand 0 : bits<source>;
+    let converted = fp_convert(value) from bits<source> to bits<result>;
+    write operand 1 <- converted;
+    finish fallthrough;
+}
+
+opaque intrinsic wasm_i32_trunc_sat_f32_s {
+    identity: "wasm.i32.trunc_sat_f32_s";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value);
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic wasm_i32_trunc_sat_f32_u {
+    identity: "wasm.i32.trunc_sat_f32_u";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value);
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic wasm_i32_trunc_sat_f64_s {
+    identity: "wasm.i32.trunc_sat_f64_s";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value);
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic wasm_i32_trunc_sat_f64_u {
+    identity: "wasm.i32.trunc_sat_f64_u";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value);
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic wasm_i64_trunc_sat_f32_s {
+    identity: "wasm.i64.trunc_sat_f32_s";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value);
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic wasm_i64_trunc_sat_f32_u {
+    identity: "wasm.i64.trunc_sat_f32_u";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value);
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic wasm_i64_trunc_sat_f64_s {
+    identity: "wasm.i64.trunc_sat_f64_s";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value);
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic wasm_i64_trunc_sat_f64_u {
+    identity: "wasm.i64.trunc_sat_f64_u";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value);
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+template fp_min(w: width) {
+    let lhs = read operand 0 : bits<w>;
+    let rhs = read operand 1 : bits<w>;
+    let value = fp_binop min(lhs, rhs) : bits<w>;
+    write operand 2 <- value;
+    finish fallthrough;
+}
+
+template fp_max(w: width) {
+    let lhs = read operand 0 : bits<w>;
+    let rhs = read operand 1 : bits<w>;
+    let value = fp_binop max(lhs, rhs) : bits<w>;
+    write operand 2 <- value;
+    finish fallthrough;
+}
+
+template fp_copysign(w: width) {
+    let lhs = read operand 0 : bits<w>;
+    let rhs = read operand 1 : bits<w>;
+    let sign_mask = const shl(1, sub(w, 1)) : bits<w>;
+    let magnitude = binop andnot(lhs, sign_mask) : bits<w>;
+    let sign = binop and(rhs, sign_mask) : bits<w>;
+    let value = binop or(magnitude, sign) : bits<w>;
+    write operand 2 <- value;
+    finish fallthrough;
+}
+
+template fp_abs(w: width) {
+    let source = read operand 0 : bits<w>;
+    let value = fp_unop abs(source) : bits<w>;
+    write operand 1 <- value;
+    finish fallthrough;
+}
+
+template fp_neg(w: width) {
+    let source = read operand 0 : bits<w>;
+    let value = fp_unop neg(source) : bits<w>;
+    write operand 1 <- value;
+    finish fallthrough;
+}
+
+template fp_sqrt(w: width) {
+    let source = read operand 0 : bits<w>;
+    let value = fp_unop sqrt(source) : bits<w>;
+    write operand 1 <- value;
+    finish fallthrough;
+}
+
+template fp_ceil(w: width) {
+    let source = read operand 0 : bits<w>;
+    let value = fp_unop_ex round(source) : bits<w> round(static up);
+    write operand 1 <- value;
+    finish fallthrough;
+}
+
+template fp_floor(w: width) {
+    let source = read operand 0 : bits<w>;
+    let value = fp_unop_ex round(source) : bits<w> round(static down);
+    write operand 1 <- value;
+    finish fallthrough;
+}
+
+template fp_trunc(w: width) {
+    let source = read operand 0 : bits<w>;
+    let value = fp_unop_ex round(source) : bits<w> round(static zero);
+    write operand 1 <- value;
+    finish fallthrough;
+}
+
+template fp_nearest(w: width) {
+    let source = read operand 0 : bits<w>;
+    let value = fp_unop_ex round(source) : bits<w> round(static nearest);
+    write operand 1 <- value;
+    finish fallthrough;
+}
+
+program I32_EQZ route "I32_EQZ" = ieqz(32);
+program I64_EQZ route "I64_EQZ" = ieqz(64);
+
+program I32_CLZ route "I32_CLZ" = iun<clz>(32);
+program I32_CTZ route "I32_CTZ" = iun<ctz>(32);
+program I32_POPCNT route "I32_POPCNT" = iun<popcnt>(32);
+program I64_CLZ route "I64_CLZ" = iun<clz>(64);
+program I64_CTZ route "I64_CTZ" = iun<ctz>(64);
+program I64_POPCNT route "I64_POPCNT" = iun<popcnt>(64);
+
+program I32_DIV_S route "I32_DIV_S" = idiv_s(32);
+program I32_DIV_U route "I32_DIV_U" = idiv_u(32);
+program I32_REM_S route "I32_REM_S" = irem_s(32);
+program I32_REM_U route "I32_REM_U" = irem_u(32);
+program I32_ROTL route "I32_ROTL" = irotate<rol>(32);
+program I32_ROTR route "I32_ROTR" = irotate<ror>(32);
+program I64_DIV_S route "I64_DIV_S" = idiv_s(64);
+program I64_DIV_U route "I64_DIV_U" = idiv_u(64);
+program I64_REM_S route "I64_REM_S" = irem_s(64);
+program I64_REM_U route "I64_REM_U" = irem_u(64);
+program I64_ROTL route "I64_ROTL" = irotate<rol>(64);
+program I64_ROTR route "I64_ROTR" = irotate<ror>(64);
+
+program I32_GT_S route "I32_GT_S" = icmp_sgt(32);
+program I32_GT_U route "I32_GT_U" = icmp_ugt(32);
+program I32_LE_S route "I32_LE_S" = icmp_sle(32);
+program I32_LE_U route "I32_LE_U" = icmp_ule(32);
+program I32_GE_S route "I32_GE_S" = icmp_sge(32);
+program I32_GE_U route "I32_GE_U" = icmp_uge(32);
+program I64_GT_S route "I64_GT_S" = icmp_sgt(64);
+program I64_GT_U route "I64_GT_U" = icmp_ugt(64);
+program I64_LE_S route "I64_LE_S" = icmp_sle(64);
+program I64_LE_U route "I64_LE_U" = icmp_ule(64);
+program I64_GE_S route "I64_GE_S" = icmp_sge(64);
+program I64_GE_U route "I64_GE_U" = icmp_uge(64);
+
+program F32_EQ route "F32_EQ" = fcmp_eq(32);
+program F32_NE route "F32_NE" = fcmp_ne(32);
+program F32_LT route "F32_LT" = fcmp_lt(32);
+program F32_GT route "F32_GT" = fcmp_gt(32);
+program F32_LE route "F32_LE" = fcmp_le(32);
+program F32_GE route "F32_GE" = fcmp_ge(32);
+program F64_EQ route "F64_EQ" = fcmp_eq(64);
+program F64_NE route "F64_NE" = fcmp_ne(64);
+program F64_LT route "F64_LT" = fcmp_lt(64);
+program F64_GT route "F64_GT" = fcmp_gt(64);
+program F64_LE route "F64_LE" = fcmp_le(64);
+program F64_GE route "F64_GE" = fcmp_ge(64);
+
+program I32_EXTEND8_S route "I32_EXTEND8_S" = sign_extend(8, 32);
+program I32_EXTEND16_S route "I32_EXTEND16_S" = sign_extend(16, 32);
+program I64_EXTEND8_S route "I64_EXTEND8_S" = sign_extend(8, 64);
+program I64_EXTEND16_S route "I64_EXTEND16_S" = sign_extend(16, 64);
+program I64_EXTEND32_S route "I64_EXTEND32_S" = sign_extend(32, 64);
+program I32_WRAP_I64 route "I32_WRAP_I64" = integer_wrap();
+program I64_EXTEND_I32_S route "I64_EXTEND_I32_S" = integer_extend_signed();
+program I64_EXTEND_I32_U route "I64_EXTEND_I32_U" = integer_extend_unsigned();
+
+program I32_TRUNC_F32_S route "I32_TRUNC_F32_S" = fp_to_integer_signed(32, 32);
+program I32_TRUNC_F32_U route "I32_TRUNC_F32_U" = fp_to_integer_unsigned(32, 32);
+program I32_TRUNC_F64_S route "I32_TRUNC_F64_S" = fp_to_integer_signed(64, 32);
+program I32_TRUNC_F64_U route "I32_TRUNC_F64_U" = fp_to_integer_unsigned(64, 32);
+program I64_TRUNC_F32_S route "I64_TRUNC_F32_S" = fp_to_integer_signed(32, 64);
+program I64_TRUNC_F32_U route "I64_TRUNC_F32_U" = fp_to_integer_unsigned(32, 64);
+program I64_TRUNC_F64_S route "I64_TRUNC_F64_S" = fp_to_integer_signed(64, 64);
+program I64_TRUNC_F64_U route "I64_TRUNC_F64_U" = fp_to_integer_unsigned(64, 64);
+
+program F32_CONVERT_I32_S route "F32_CONVERT_I32_S" = integer_to_fp_signed(32, 32);
+program F32_CONVERT_I32_U route "F32_CONVERT_I32_U" = integer_to_fp_unsigned(32, 32);
+program F32_CONVERT_I64_S route "F32_CONVERT_I64_S" = integer_to_fp_signed(64, 32);
+program F32_CONVERT_I64_U route "F32_CONVERT_I64_U" = integer_to_fp_unsigned(64, 32);
+program F32_DEMOTE_F64 route "F32_DEMOTE_F64" = fp_convert_value(64, 32);
+program F64_CONVERT_I32_S route "F64_CONVERT_I32_S" = integer_to_fp_signed(32, 64);
+program F64_CONVERT_I32_U route "F64_CONVERT_I32_U" = integer_to_fp_unsigned(32, 64);
+program F64_CONVERT_I64_S route "F64_CONVERT_I64_S" = integer_to_fp_signed(64, 64);
+program F64_CONVERT_I64_U route "F64_CONVERT_I64_U" = integer_to_fp_unsigned(64, 64);
+program F64_PROMOTE_F32 route "F64_PROMOTE_F32" = fp_convert_value(32, 64);
+
+program I32_REINTERPRET_F32 route "I32_REINTERPRET_F32" = copy_value(32);
+program I64_REINTERPRET_F64 route "I64_REINTERPRET_F64" = copy_value(64);
+program F32_REINTERPRET_I32 route "F32_REINTERPRET_I32" = copy_value(32);
+program F64_REINTERPRET_I64 route "F64_REINTERPRET_I64" = copy_value(64);
+
+template copy_value(w: width) {
+    let value = read operand 0 : bits<w>;
+    write operand 1 <- value;
+    finish fallthrough;
+}
+
+template trunc_sat_i32_f32_s() {
+    let source = read operand 0 : bits<32>;
+    opaque (value) = wasm_i32_trunc_sat_f32_s(source) : bits<32>;
+    write operand 1 <- value;
+    finish fallthrough;
+}
+
+template trunc_sat_i32_f32_u() {
+    let source = read operand 0 : bits<32>;
+    opaque (value) = wasm_i32_trunc_sat_f32_u(source) : bits<32>;
+    write operand 1 <- value;
+    finish fallthrough;
+}
+
+template trunc_sat_i32_f64_s() {
+    let source = read operand 0 : bits<64>;
+    opaque (value) = wasm_i32_trunc_sat_f64_s(source) : bits<32>;
+    write operand 1 <- value;
+    finish fallthrough;
+}
+
+template trunc_sat_i32_f64_u() {
+    let source = read operand 0 : bits<64>;
+    opaque (value) = wasm_i32_trunc_sat_f64_u(source) : bits<32>;
+    write operand 1 <- value;
+    finish fallthrough;
+}
+
+template trunc_sat_i64_f32_s() {
+    let source = read operand 0 : bits<32>;
+    opaque (value) = wasm_i64_trunc_sat_f32_s(source) : bits<64>;
+    write operand 1 <- value;
+    finish fallthrough;
+}
+
+template trunc_sat_i64_f32_u() {
+    let source = read operand 0 : bits<32>;
+    opaque (value) = wasm_i64_trunc_sat_f32_u(source) : bits<64>;
+    write operand 1 <- value;
+    finish fallthrough;
+}
+
+template trunc_sat_i64_f64_s() {
+    let source = read operand 0 : bits<64>;
+    opaque (value) = wasm_i64_trunc_sat_f64_s(source) : bits<64>;
+    write operand 1 <- value;
+    finish fallthrough;
+}
+
+template trunc_sat_i64_f64_u() {
+    let source = read operand 0 : bits<64>;
+    opaque (value) = wasm_i64_trunc_sat_f64_u(source) : bits<64>;
+    write operand 1 <- value;
+    finish fallthrough;
+}
+
+program I32_TRUNC_SAT_F32_S route "I32_TRUNC_SAT_F32_S" = trunc_sat_i32_f32_s();
+program I32_TRUNC_SAT_F32_U route "I32_TRUNC_SAT_F32_U" = trunc_sat_i32_f32_u();
+program I32_TRUNC_SAT_F64_S route "I32_TRUNC_SAT_F64_S" = trunc_sat_i32_f64_s();
+program I32_TRUNC_SAT_F64_U route "I32_TRUNC_SAT_F64_U" = trunc_sat_i32_f64_u();
+program I64_TRUNC_SAT_F32_S route "I64_TRUNC_SAT_F32_S" = trunc_sat_i64_f32_s();
+program I64_TRUNC_SAT_F32_U route "I64_TRUNC_SAT_F32_U" = trunc_sat_i64_f32_u();
+program I64_TRUNC_SAT_F64_S route "I64_TRUNC_SAT_F64_S" = trunc_sat_i64_f64_s();
+program I64_TRUNC_SAT_F64_U route "I64_TRUNC_SAT_F64_U" = trunc_sat_i64_f64_u();
+
+program F32_ABS route "F32_ABS" = fp_abs(32);
+program F32_NEG route "F32_NEG" = fp_neg(32);
+program F32_CEIL route "F32_CEIL" = fp_ceil(32);
+program F32_FLOOR route "F32_FLOOR" = fp_floor(32);
+program F32_TRUNC route "F32_TRUNC" = fp_trunc(32);
+program F32_NEAREST route "F32_NEAREST" = fp_nearest(32);
+program F32_SQRT route "F32_SQRT" = fp_sqrt(32);
+program F64_ABS route "F64_ABS" = fp_abs(64);
+program F64_NEG route "F64_NEG" = fp_neg(64);
+program F64_CEIL route "F64_CEIL" = fp_ceil(64);
+program F64_FLOOR route "F64_FLOOR" = fp_floor(64);
+program F64_TRUNC route "F64_TRUNC" = fp_trunc(64);
+program F64_NEAREST route "F64_NEAREST" = fp_nearest(64);
+program F64_SQRT route "F64_SQRT" = fp_sqrt(64);
+
+program F32_MIN route "F32_MIN" = fp_min(32);
+program F32_MAX route "F32_MAX" = fp_max(32);
+program F32_COPYSIGN route "F32_COPYSIGN" = fp_copysign(32);
+program F64_MIN route "F64_MIN" = fp_min(64);
+program F64_MAX route "F64_MAX" = fp_max(64);
+program F64_COPYSIGN route "F64_COPYSIGN" = fp_copysign(64);

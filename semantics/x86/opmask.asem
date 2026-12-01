@@ -1,0 +1,279 @@
+language asem 1.0;
+module x86.opmask;
+
+// Narrow AVX-512 opmask (K-register) semantics.
+//
+// iced reports every K register as 64 bits, so the suffix-width B/W/D forms must
+// read and compute at their true width, then widen back to the register before
+// writing. The widening is a zero-extension, which is what clears the upper mask
+// bits and drops any ADD carry-out — the two things the narrow width is for. It
+// has to be written here: the form's `bits<8>` is an admission contract the
+// runtime never consults, so without the `zext` the write handed a narrow value
+// to a 64-bit register and the upper bits were never described at all. The
+// 64-bit Q forms stay on the generic table path and are intentionally not
+// defined here, which is also why the `zext` always strictly widens.
+//
+// This file is the single hand-authored source for these programs. `archsemc`
+// lowers each `program` to the canonical archsem-core SemProgramBuilder, runs the
+// authoritative semantic verifier, and emits Rust that is byte-identical (from
+// the module doc onward) to archsem-x86/src/generated/opmask_programs.rs.
+
+// dst <- Op(operand1, operand2) at width `w`.
+template binary_to_dest<Op: binop>(w: width) {
+    let lhs    = read operand 1 : bits<w>;
+    let rhs    = read operand 2 : bits<w>;
+    let narrow = binop Op(lhs, rhs) : bits<w>;
+    let result = zext(narrow) : bits<64>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// dst <- Op(operand2, operand1) at width `w`. KANDN computes `~src1 & src2`,
+// which is archsem's AndNot with the operands reversed (AndNot(a, b) = a & ~b).
+template binary_reversed_to_dest<Op: binop>(w: width) {
+    let lhs    = read operand 2 : bits<w>;
+    let rhs    = read operand 1 : bits<w>;
+    let narrow = binop Op(lhs, rhs) : bits<w>;
+    let result = zext(narrow) : bits<64>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// dst <- Op(operand1) at width `w`.
+template unary_to_dest<Op: unop>(w: width) {
+    let src    = read operand 1 : bits<w>;
+    let narrow = unop Op(src) : bits<w>;
+    let result = zext(narrow) : bits<64>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program KANDB  route "KANDB"  = binary_to_dest<and>(8);
+program KANDW  route "KANDW"  = binary_to_dest<and>(16);
+program KANDD  route "KANDD"  = binary_to_dest<and>(32);
+program KANDNB route "KANDNB" = binary_reversed_to_dest<andnot>(8);
+program KANDNW route "KANDNW" = binary_reversed_to_dest<andnot>(16);
+program KANDND route "KANDND" = binary_reversed_to_dest<andnot>(32);
+program KORB   route "KORB"   = binary_to_dest<or>(8);
+program KORW   route "KORW"   = binary_to_dest<or>(16);
+program KORD   route "KORD"   = binary_to_dest<or>(32);
+program KXORB  route "KXORB"  = binary_to_dest<xor>(8);
+program KXORW  route "KXORW"  = binary_to_dest<xor>(16);
+program KXORD  route "KXORD"  = binary_to_dest<xor>(32);
+program KNOTB  route "KNOTB"  = unary_to_dest<not>(8);
+program KNOTW  route "KNOTW"  = unary_to_dest<not>(16);
+program KNOTD  route "KNOTD"  = unary_to_dest<not>(32);
+program KXNORB route "KXNORB" = binary_to_dest<xnor>(8);
+program KXNORW route "KXNORW" = binary_to_dest<xnor>(16);
+program KXNORD route "KXNORD" = binary_to_dest<xnor>(32);
+program KADDB  route "KADDB"  = binary_to_dest<add>(8);
+program KADDW  route "KADDW"  = binary_to_dest<add>(16);
+program KADDD  route "KADDD"  = binary_to_dest<add>(32);
+
+form KANDB_KR_KR_KR for KANDB {
+    decoder "VEX_Kandb_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<8>;
+    operand 1 read reg mask : bits<8>;
+    operand 2 read reg mask : bits<8>;
+}
+form KANDW_KR_KR_KR for KANDW {
+    decoder "VEX_Kandw_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512f);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<16>;
+    operand 1 read reg mask : bits<16>;
+    operand 2 read reg mask : bits<16>;
+}
+form KANDD_KR_KR_KR for KANDD {
+    decoder "VEX_Kandd_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<32>;
+    operand 1 read reg mask : bits<32>;
+    operand 2 read reg mask : bits<32>;
+}
+form KANDNB_KR_KR_KR for KANDNB {
+    decoder "VEX_Kandnb_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<8>;
+    operand 1 read reg mask : bits<8>;
+    operand 2 read reg mask : bits<8>;
+}
+form KANDNW_KR_KR_KR for KANDNW {
+    decoder "VEX_Kandnw_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512f);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<16>;
+    operand 1 read reg mask : bits<16>;
+    operand 2 read reg mask : bits<16>;
+}
+form KANDND_KR_KR_KR for KANDND {
+    decoder "VEX_Kandnd_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<32>;
+    operand 1 read reg mask : bits<32>;
+    operand 2 read reg mask : bits<32>;
+}
+form KORB_KR_KR_KR for KORB {
+    decoder "VEX_Korb_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<8>;
+    operand 1 read reg mask : bits<8>;
+    operand 2 read reg mask : bits<8>;
+}
+form KORW_KR_KR_KR for KORW {
+    decoder "VEX_Korw_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512f);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<16>;
+    operand 1 read reg mask : bits<16>;
+    operand 2 read reg mask : bits<16>;
+}
+form KORD_KR_KR_KR for KORD {
+    decoder "VEX_Kord_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<32>;
+    operand 1 read reg mask : bits<32>;
+    operand 2 read reg mask : bits<32>;
+}
+form KXORB_KR_KR_KR for KXORB {
+    decoder "VEX_Kxorb_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<8>;
+    operand 1 read reg mask : bits<8>;
+    operand 2 read reg mask : bits<8>;
+}
+form KXORW_KR_KR_KR for KXORW {
+    decoder "VEX_Kxorw_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512f);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<16>;
+    operand 1 read reg mask : bits<16>;
+    operand 2 read reg mask : bits<16>;
+}
+form KXORD_KR_KR_KR for KXORD {
+    decoder "VEX_Kxord_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<32>;
+    operand 1 read reg mask : bits<32>;
+    operand 2 read reg mask : bits<32>;
+}
+form KNOTB_KR_KR for KNOTB {
+    decoder "VEX_Knotb_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<8>;
+    operand 1 read reg mask : bits<8>;
+}
+form KNOTW_KR_KR for KNOTW {
+    decoder "VEX_Knotw_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512f);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<16>;
+    operand 1 read reg mask : bits<16>;
+}
+form KNOTD_KR_KR for KNOTD {
+    decoder "VEX_Knotd_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<32>;
+    operand 1 read reg mask : bits<32>;
+}
+form KXNORB_KR_KR_KR for KXNORB {
+    decoder "VEX_Kxnorb_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<8>;
+    operand 1 read reg mask : bits<8>;
+    operand 2 read reg mask : bits<8>;
+}
+form KXNORW_KR_KR_KR for KXNORW {
+    decoder "VEX_Kxnorw_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512f);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<16>;
+    operand 1 read reg mask : bits<16>;
+    operand 2 read reg mask : bits<16>;
+}
+form KXNORD_KR_KR_KR for KXNORD {
+    decoder "VEX_Kxnord_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<32>;
+    operand 1 read reg mask : bits<32>;
+    operand 2 read reg mask : bits<32>;
+}
+form KADDB_KR_KR_KR for KADDB {
+    decoder "VEX_Kaddb_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<8>;
+    operand 1 read reg mask : bits<8>;
+    operand 2 read reg mask : bits<8>;
+}
+form KADDW_KR_KR_KR for KADDW {
+    decoder "VEX_Kaddw_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<16>;
+    operand 1 read reg mask : bits<16>;
+    operand 2 read reg mask : bits<16>;
+}
+form KADDD_KR_KR_KR for KADDD {
+    decoder "VEX_Kaddd_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<32>;
+    operand 1 read reg mask : bits<32>;
+    operand 2 read reg mask : bits<32>;
+}

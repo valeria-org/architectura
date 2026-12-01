@@ -1,0 +1,57 @@
+language asem 1.0;
+module x86.bound;
+
+// BOUND r16, m16&16 / BOUND r32, m32&32 (invalid in 64-bit mode, where 62h is
+// the EVEX escape).
+//
+// SDM Vol. 2A BOUND: the memory operand holds two signed operand-size bounds,
+// the lower at the effective address and the upper immediately after it. The
+// array index in the register operand is compared, signed, against both:
+//
+//     IF (ArrayIndex < LowerBound OR ArrayIndex > UpperBound)
+//         THEN #BR;
+//     FI;
+//
+// #BR is a fault (vector 5): the saved instruction pointer is the BOUND itself.
+// Nothing else is written -- no register, no flag -- so the only outcomes are
+// the fall-through and the conditional fault, which is exactly the
+// conditional-terminal shape INTO uses for #OF.
+//
+// Both bounds are read with one access of the full m16&16 / m32&32 operand
+// (`dst_width_x2` bits) and split, so the program performs the same single
+// memory read the decoded operand describes.
+fault BOUND_RANGE = "#BR" trigger bound_range class fault;
+
+template bound() {
+    let index  = read operand 0 : bits<dst_width>;
+    let bounds = read operand 1 : bits<dst_width_x2>;
+    let lower  = trunc(bounds) : bits<dst_width>;
+    let shift  = const dst_width : bits<dst_width_x2>;
+    let high   = binop lshr(bounds, shift) : bits<dst_width_x2>;
+    let upper  = trunc(high) : bits<dst_width>;
+    let below  = cmp slt(index, lower);
+    let above  = cmp sgt(index, upper);
+    let out_of_range = binop or(below, above) : bits<1>;
+    trap BOUND_RANGE payload vector implicit(5) : bits<8> when out_of_range;
+}
+
+program BOUND route "BOUND" = bound();
+
+form BOUND_R16_M1616 for BOUND {
+    decoder "Bound_r16_m1616";
+    family legacy;
+    modes(16, 32);
+    lowering trap;
+    operand 0 read reg gpr : bits<16>;
+    operand 1 read mem any : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form BOUND_R32_M3232 for BOUND {
+    decoder "Bound_r32_m3232";
+    family legacy;
+    modes(16, 32);
+    lowering trap;
+    operand 0 read reg gpr : bits<32>;
+    operand 1 read mem any : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}

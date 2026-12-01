@@ -1,0 +1,22 @@
+language asem 1.0;
+module x86.xlat;
+import "registers.asem";
+
+// iced exposes DS:[(R|E)BX + zero_extend(AL)] as one byte memory operand.
+// The decoded address supplies address-size wrapping and segment overrides.
+// Only AL is written; the other accumulator bits and all flags are preserved.
+template xlat() {
+    let value = read operand 0 : bits<8>;
+    write reg RAX <- value : bits<8>;
+    finish fallthrough;
+}
+
+program XLATB route "XLATB" = xlat();
+
+form XLATB_M8 for XLATB {
+    decoder "Xlat_m8";
+    family legacy;
+    modes(16, 32, 64);
+    operand 0 read mem any : bits<8>;
+    implicit "RAX" reg write gpr : bits<8>;
+}

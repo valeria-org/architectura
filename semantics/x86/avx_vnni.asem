@@ -1,0 +1,1149 @@
+language asem 1.0;
+module x86.avx_vnni;
+
+// AVX-512 VNNI dot-product accumulate streams. These templates preserve the
+// handwritten VPDPWSSD/VPDPWSSDS and VPDPB* programs: three width-generic
+// source reads, a zero vector scratch, per-dword lane accumulation, explicit
+// element extraction/extension/product steps, and masked dword writeback.
+
+template avx_vnni_word<Op: binop>() {
+    let destination = read operand 0 : bits<operand_width(0)>;
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    static if has_broadcast {
+        let rhs = read operand 2 : bits<32>;
+        let rhs = vec_broadcast(rhs) lanes(32, shr(operand_width(0), 5));
+    } else {
+        let rhs = read operand 2 : bits<operand_width(0)>;
+    }
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let accumulator = vec_extract(destination, lane) : bits<32>;
+        let lhs_elem = vec_extract(lhs, mul(lane, 2)) : bits<16>;
+        let lhs_extended = sext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, mul(lane, 2)) : bits<16>;
+        let rhs_extended = sext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let accumulator = binop Op(accumulator, product) : bits<32>;
+
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 2), 1)) : bits<16>;
+        let lhs_extended = sext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 2), 1)) : bits<16>;
+        let rhs_extended = sext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let accumulator = binop Op(accumulator, product) : bits<32>;
+        let result = vec_insert(result, accumulator, lane);
+    }
+    write masked operand 0 <- result lanes(32, shr(operand_width(0), 5));
+    finish fallthrough;
+}
+
+template avx_vnni_bytes_unsigned_signed<Op: binop>() {
+    let destination = read operand 0 : bits<operand_width(0)>;
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    static if has_broadcast {
+        let rhs = read operand 2 : bits<32>;
+        let rhs = vec_broadcast(rhs) lanes(32, shr(operand_width(0), 5));
+    } else {
+        let rhs = read operand 2 : bits<operand_width(0)>;
+    }
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let accumulator = vec_extract(destination, lane) : bits<32>;
+        let lhs_elem = vec_extract(lhs, mul(lane, 4)) : bits<8>;
+        let lhs_extended = zext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, mul(lane, 4)) : bits<8>;
+        let rhs_extended = sext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let accumulator = binop Op(accumulator, product) : bits<32>;
+
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 4), 1)) : bits<8>;
+        let lhs_extended = zext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 4), 1)) : bits<8>;
+        let rhs_extended = sext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let accumulator = binop Op(accumulator, product) : bits<32>;
+
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 4), 2)) : bits<8>;
+        let lhs_extended = zext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 4), 2)) : bits<8>;
+        let rhs_extended = sext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let accumulator = binop Op(accumulator, product) : bits<32>;
+
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 4), 3)) : bits<8>;
+        let lhs_extended = zext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 4), 3)) : bits<8>;
+        let rhs_extended = sext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let accumulator = binop Op(accumulator, product) : bits<32>;
+        let result = vec_insert(result, accumulator, lane);
+    }
+    write masked operand 0 <- result lanes(32, shr(operand_width(0), 5));
+    finish fallthrough;
+}
+
+template avx_vnni_bytes_signed_signed<Op: binop>() {
+    let destination = read operand 0 : bits<operand_width(0)>;
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    let rhs = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let accumulator = vec_extract(destination, lane) : bits<32>;
+        let lhs_elem = vec_extract(lhs, mul(lane, 4)) : bits<8>;
+        let lhs_extended = sext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, mul(lane, 4)) : bits<8>;
+        let rhs_extended = sext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let accumulator = binop Op(accumulator, product) : bits<32>;
+
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 4), 1)) : bits<8>;
+        let lhs_extended = sext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 4), 1)) : bits<8>;
+        let rhs_extended = sext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let accumulator = binop Op(accumulator, product) : bits<32>;
+
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 4), 2)) : bits<8>;
+        let lhs_extended = sext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 4), 2)) : bits<8>;
+        let rhs_extended = sext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let accumulator = binop Op(accumulator, product) : bits<32>;
+
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 4), 3)) : bits<8>;
+        let lhs_extended = sext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 4), 3)) : bits<8>;
+        let rhs_extended = sext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let accumulator = binop Op(accumulator, product) : bits<32>;
+        let result = vec_insert(result, accumulator, lane);
+    }
+    write masked operand 0 <- result lanes(32, shr(operand_width(0), 5));
+    finish fallthrough;
+}
+
+template avx_vnni_bytes_signed_unsigned<Op: binop>() {
+    let destination = read operand 0 : bits<operand_width(0)>;
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    let rhs = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let accumulator = vec_extract(destination, lane) : bits<32>;
+        let lhs_elem = vec_extract(lhs, mul(lane, 4)) : bits<8>;
+        let lhs_extended = sext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, mul(lane, 4)) : bits<8>;
+        let rhs_extended = zext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let accumulator = binop Op(accumulator, product) : bits<32>;
+
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 4), 1)) : bits<8>;
+        let lhs_extended = sext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 4), 1)) : bits<8>;
+        let rhs_extended = zext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let accumulator = binop Op(accumulator, product) : bits<32>;
+
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 4), 2)) : bits<8>;
+        let lhs_extended = sext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 4), 2)) : bits<8>;
+        let rhs_extended = zext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let accumulator = binop Op(accumulator, product) : bits<32>;
+
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 4), 3)) : bits<8>;
+        let lhs_extended = sext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 4), 3)) : bits<8>;
+        let rhs_extended = zext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let accumulator = binop Op(accumulator, product) : bits<32>;
+        let result = vec_insert(result, accumulator, lane);
+    }
+    write masked operand 0 <- result lanes(32, shr(operand_width(0), 5));
+    finish fallthrough;
+}
+
+// The `…S` forms do NOT saturate each partial accumulation. The SDM computes one
+// exact wide sum — `dest.dword[j] + p1 + p2 [+ p3 + p4]` — and applies a single
+// SIGNED_DWORD_SATURATE to it, so an intermediate that overflows and is brought
+// back into range by a later product must still produce that in-range result.
+// A 64-bit accumulator holds every intermediate exactly: the widened dest is at
+// most 2^31 and each word product at most 2^30 (each byte product at most 2^15).
+template avx_vnni_word_sat() {
+    let destination = read operand 0 : bits<operand_width(0)>;
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    static if has_broadcast {
+        let rhs = read operand 2 : bits<32>;
+        let rhs = vec_broadcast(rhs) lanes(32, shr(operand_width(0), 5));
+    } else {
+        let rhs = read operand 2 : bits<operand_width(0)>;
+    }
+    let result = const 0 : bits<operand_width(0)>;
+    let sat_hi = const 2147483647 : bits<64>;
+    let sat_lo = const -2147483648 : bits<64>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let accumulator = vec_extract(destination, lane) : bits<32>;
+        let wide = sext(accumulator) : bits<64>;
+
+        let lhs_elem = vec_extract(lhs, mul(lane, 2)) : bits<16>;
+        let lhs_extended = sext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, mul(lane, 2)) : bits<16>;
+        let rhs_extended = sext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let product_wide = sext(product) : bits<64>;
+        let wide = binop add(wide, product_wide) : bits<64>;
+
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 2), 1)) : bits<16>;
+        let lhs_extended = sext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 2), 1)) : bits<16>;
+        let rhs_extended = sext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let product_wide = sext(product) : bits<64>;
+        let wide = binop add(wide, product_wide) : bits<64>;
+
+        let out_of_range = cmp sgt(wide, sat_hi);
+        let wide = select(out_of_range, sat_hi, wide);
+        let out_of_range = cmp slt(wide, sat_lo);
+        let wide = select(out_of_range, sat_lo, wide);
+        let accumulator = trunc(wide) : bits<32>;
+        let result = vec_insert(result, accumulator, lane);
+    }
+    write masked operand 0 <- result lanes(32, shr(operand_width(0), 5));
+    finish fallthrough;
+}
+
+template avx_vnni_bytes_unsigned_signed_sat() {
+    let destination = read operand 0 : bits<operand_width(0)>;
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    static if has_broadcast {
+        let rhs = read operand 2 : bits<32>;
+        let rhs = vec_broadcast(rhs) lanes(32, shr(operand_width(0), 5));
+    } else {
+        let rhs = read operand 2 : bits<operand_width(0)>;
+    }
+    let result = const 0 : bits<operand_width(0)>;
+    let sat_hi = const 2147483647 : bits<64>;
+    let sat_lo = const -2147483648 : bits<64>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let accumulator = vec_extract(destination, lane) : bits<32>;
+        let wide = sext(accumulator) : bits<64>;
+
+        let lhs_elem = vec_extract(lhs, mul(lane, 4)) : bits<8>;
+        let lhs_extended = zext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, mul(lane, 4)) : bits<8>;
+        let rhs_extended = sext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let product_wide = sext(product) : bits<64>;
+        let wide = binop add(wide, product_wide) : bits<64>;
+
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 4), 1)) : bits<8>;
+        let lhs_extended = zext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 4), 1)) : bits<8>;
+        let rhs_extended = sext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let product_wide = sext(product) : bits<64>;
+        let wide = binop add(wide, product_wide) : bits<64>;
+
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 4), 2)) : bits<8>;
+        let lhs_extended = zext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 4), 2)) : bits<8>;
+        let rhs_extended = sext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let product_wide = sext(product) : bits<64>;
+        let wide = binop add(wide, product_wide) : bits<64>;
+
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 4), 3)) : bits<8>;
+        let lhs_extended = zext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 4), 3)) : bits<8>;
+        let rhs_extended = sext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let product_wide = sext(product) : bits<64>;
+        let wide = binop add(wide, product_wide) : bits<64>;
+
+        let out_of_range = cmp sgt(wide, sat_hi);
+        let wide = select(out_of_range, sat_hi, wide);
+        let out_of_range = cmp slt(wide, sat_lo);
+        let wide = select(out_of_range, sat_lo, wide);
+        let accumulator = trunc(wide) : bits<32>;
+        let result = vec_insert(result, accumulator, lane);
+    }
+    write masked operand 0 <- result lanes(32, shr(operand_width(0), 5));
+    finish fallthrough;
+}
+
+program VPDPWSSD route "VPDPWSSD"  = avx_vnni_word<add>();
+program VPDPWSSDS route "VPDPWSSDS" = avx_vnni_word_sat();
+program VPDPBUSD route "VPDPBUSD"  = avx_vnni_bytes_unsigned_signed<add>();
+program VPDPBUSDS route "VPDPBUSDS" = avx_vnni_bytes_unsigned_signed_sat();
+program VPDPBSSD route "VPDPBSSD"  = avx_vnni_bytes_signed_signed<add>();
+program VPDPBSUD route "VPDPBSUD"  = avx_vnni_bytes_signed_unsigned<add>();
+
+form VPDPBUSD_XMM_XMM_XMMM128 for VPDPBUSD {
+    decoder "VEX_Vpdpbusd_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPDPBUSD_YMM_YMM_YMMM256 for VPDPBUSD {
+    decoder "VEX_Vpdpbusd_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VPDPBUSDS_XMM_XMM_XMMM128 for VPDPBUSDS {
+    decoder "VEX_Vpdpbusds_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPDPBUSDS_YMM_YMM_YMMM256 for VPDPBUSDS {
+    decoder "VEX_Vpdpbusds_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VPDPWSSD_XMM_XMM_XMMM128 for VPDPWSSD {
+    decoder "VEX_Vpdpwssd_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPDPWSSD_YMM_YMM_YMMM256 for VPDPWSSD {
+    decoder "VEX_Vpdpwssd_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VPDPWSSDS_XMM_XMM_XMMM128 for VPDPWSSDS {
+    decoder "VEX_Vpdpwssds_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPDPWSSDS_YMM_YMM_YMMM256 for VPDPWSSDS {
+    decoder "VEX_Vpdpwssds_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VPDPBSSD_XMM_XMM_XMMM128 for VPDPBSSD {
+    decoder "VEX_Vpdpbssd_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni_int8);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPDPBSSD_YMM_YMM_YMMM256 for VPDPBSSD {
+    decoder "VEX_Vpdpbssd_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni_int8);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VPDPBSUD_XMM_XMM_XMMM128 for VPDPBSUD {
+    decoder "VEX_Vpdpbsud_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni_int8);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPDPBSUD_YMM_YMM_YMMM256 for VPDPBSUD {
+    decoder "VEX_Vpdpbsud_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni_int8);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+
+template avx_vnni_bytes_unsigned_unsigned() {
+    let destination = read operand 0 : bits<operand_width(0)>;
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    let rhs = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let accumulator = vec_extract(destination, lane) : bits<32>;
+        let lhs_elem = vec_extract(lhs, mul(lane, 4)) : bits<8>;
+        let lhs_extended = zext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, mul(lane, 4)) : bits<8>;
+        let rhs_extended = zext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let accumulator = binop add(accumulator, product) : bits<32>;
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 4), 1)) : bits<8>;
+        let lhs_extended = zext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 4), 1)) : bits<8>;
+        let rhs_extended = zext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let accumulator = binop add(accumulator, product) : bits<32>;
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 4), 2)) : bits<8>;
+        let lhs_extended = zext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 4), 2)) : bits<8>;
+        let rhs_extended = zext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let accumulator = binop add(accumulator, product) : bits<32>;
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 4), 3)) : bits<8>;
+        let lhs_extended = zext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 4), 3)) : bits<8>;
+        let rhs_extended = zext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let accumulator = binop add(accumulator, product) : bits<32>;
+        let result = vec_insert(result, accumulator, lane);
+    }
+    write masked operand 0 <- result lanes(32, shr(operand_width(0), 5));
+    finish fallthrough;
+}
+
+template avx_vnni_bytes_unsigned_unsigned_sat() {
+    let destination = read operand 0 : bits<operand_width(0)>;
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    let rhs = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    let sat_hi = const 4294967295 : bits<64>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let accumulator = vec_extract(destination, lane) : bits<32>;
+        let wide = zext(accumulator) : bits<64>;
+        let lhs_elem = vec_extract(lhs, mul(lane, 4)) : bits<8>;
+        let lhs_extended = zext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, mul(lane, 4)) : bits<8>;
+        let rhs_extended = zext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let product_wide = zext(product) : bits<64>;
+        let wide = binop add(wide, product_wide) : bits<64>;
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 4), 1)) : bits<8>;
+        let lhs_extended = zext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 4), 1)) : bits<8>;
+        let rhs_extended = zext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let product_wide = zext(product) : bits<64>;
+        let wide = binop add(wide, product_wide) : bits<64>;
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 4), 2)) : bits<8>;
+        let lhs_extended = zext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 4), 2)) : bits<8>;
+        let rhs_extended = zext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let product_wide = zext(product) : bits<64>;
+        let wide = binop add(wide, product_wide) : bits<64>;
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 4), 3)) : bits<8>;
+        let lhs_extended = zext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 4), 3)) : bits<8>;
+        let rhs_extended = zext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let product_wide = zext(product) : bits<64>;
+        let wide = binop add(wide, product_wide) : bits<64>;
+        let out_of_range = cmp ugt(wide, sat_hi);
+        let wide = select(out_of_range, sat_hi, wide);
+        let accumulator = trunc(wide) : bits<32>;
+        let result = vec_insert(result, accumulator, lane);
+    }
+    write masked operand 0 <- result lanes(32, shr(operand_width(0), 5));
+    finish fallthrough;
+}
+
+template avx_vnni_bytes_signed_signed_sat() {
+    let destination = read operand 0 : bits<operand_width(0)>;
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    let rhs = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    let sat_hi = const 2147483647 : bits<64>;
+    let sat_lo = const -2147483648 : bits<64>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let accumulator = vec_extract(destination, lane) : bits<32>;
+        let wide = sext(accumulator) : bits<64>;
+        let lhs_elem = vec_extract(lhs, mul(lane, 4)) : bits<8>;
+        let lhs_extended = sext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, mul(lane, 4)) : bits<8>;
+        let rhs_extended = sext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let product_wide = sext(product) : bits<64>;
+        let wide = binop add(wide, product_wide) : bits<64>;
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 4), 1)) : bits<8>;
+        let lhs_extended = sext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 4), 1)) : bits<8>;
+        let rhs_extended = sext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let product_wide = sext(product) : bits<64>;
+        let wide = binop add(wide, product_wide) : bits<64>;
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 4), 2)) : bits<8>;
+        let lhs_extended = sext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 4), 2)) : bits<8>;
+        let rhs_extended = sext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let product_wide = sext(product) : bits<64>;
+        let wide = binop add(wide, product_wide) : bits<64>;
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 4), 3)) : bits<8>;
+        let lhs_extended = sext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 4), 3)) : bits<8>;
+        let rhs_extended = sext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let product_wide = sext(product) : bits<64>;
+        let wide = binop add(wide, product_wide) : bits<64>;
+        let out_of_range = cmp sgt(wide, sat_hi);
+        let wide = select(out_of_range, sat_hi, wide);
+        let out_of_range = cmp slt(wide, sat_lo);
+        let wide = select(out_of_range, sat_lo, wide);
+        let accumulator = trunc(wide) : bits<32>;
+        let result = vec_insert(result, accumulator, lane);
+    }
+    write masked operand 0 <- result lanes(32, shr(operand_width(0), 5));
+    finish fallthrough;
+}
+
+template avx_vnni_bytes_signed_unsigned_sat() {
+    let destination = read operand 0 : bits<operand_width(0)>;
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    let rhs = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    let sat_hi = const 2147483647 : bits<64>;
+    let sat_lo = const -2147483648 : bits<64>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let accumulator = vec_extract(destination, lane) : bits<32>;
+        let wide = sext(accumulator) : bits<64>;
+        let lhs_elem = vec_extract(lhs, mul(lane, 4)) : bits<8>;
+        let lhs_extended = sext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, mul(lane, 4)) : bits<8>;
+        let rhs_extended = zext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let product_wide = sext(product) : bits<64>;
+        let wide = binop add(wide, product_wide) : bits<64>;
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 4), 1)) : bits<8>;
+        let lhs_extended = sext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 4), 1)) : bits<8>;
+        let rhs_extended = zext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let product_wide = sext(product) : bits<64>;
+        let wide = binop add(wide, product_wide) : bits<64>;
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 4), 2)) : bits<8>;
+        let lhs_extended = sext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 4), 2)) : bits<8>;
+        let rhs_extended = zext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let product_wide = sext(product) : bits<64>;
+        let wide = binop add(wide, product_wide) : bits<64>;
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 4), 3)) : bits<8>;
+        let lhs_extended = sext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 4), 3)) : bits<8>;
+        let rhs_extended = zext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let product_wide = sext(product) : bits<64>;
+        let wide = binop add(wide, product_wide) : bits<64>;
+        let out_of_range = cmp sgt(wide, sat_hi);
+        let wide = select(out_of_range, sat_hi, wide);
+        let out_of_range = cmp slt(wide, sat_lo);
+        let wide = select(out_of_range, sat_lo, wide);
+        let accumulator = trunc(wide) : bits<32>;
+        let result = vec_insert(result, accumulator, lane);
+    }
+    write masked operand 0 <- result lanes(32, shr(operand_width(0), 5));
+    finish fallthrough;
+}
+
+template avx_vnni_word_unsigned_unsigned() {
+    let destination = read operand 0 : bits<operand_width(0)>;
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    let rhs = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let accumulator = vec_extract(destination, lane) : bits<32>;
+        let lhs_elem = vec_extract(lhs, mul(lane, 2)) : bits<16>;
+        let lhs_extended = zext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, mul(lane, 2)) : bits<16>;
+        let rhs_extended = zext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let accumulator = binop add(accumulator, product) : bits<32>;
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 2), 1)) : bits<16>;
+        let lhs_extended = zext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 2), 1)) : bits<16>;
+        let rhs_extended = zext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let accumulator = binop add(accumulator, product) : bits<32>;
+        let result = vec_insert(result, accumulator, lane);
+    }
+    write masked operand 0 <- result lanes(32, shr(operand_width(0), 5));
+    finish fallthrough;
+}
+
+template avx_vnni_word_unsigned_signed() {
+    let destination = read operand 0 : bits<operand_width(0)>;
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    let rhs = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let accumulator = vec_extract(destination, lane) : bits<32>;
+        let lhs_elem = vec_extract(lhs, mul(lane, 2)) : bits<16>;
+        let lhs_extended = zext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, mul(lane, 2)) : bits<16>;
+        let rhs_extended = sext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let accumulator = binop add(accumulator, product) : bits<32>;
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 2), 1)) : bits<16>;
+        let lhs_extended = zext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 2), 1)) : bits<16>;
+        let rhs_extended = sext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let accumulator = binop add(accumulator, product) : bits<32>;
+        let result = vec_insert(result, accumulator, lane);
+    }
+    write masked operand 0 <- result lanes(32, shr(operand_width(0), 5));
+    finish fallthrough;
+}
+
+template avx_vnni_word_signed_unsigned() {
+    let destination = read operand 0 : bits<operand_width(0)>;
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    let rhs = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let accumulator = vec_extract(destination, lane) : bits<32>;
+        let lhs_elem = vec_extract(lhs, mul(lane, 2)) : bits<16>;
+        let lhs_extended = sext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, mul(lane, 2)) : bits<16>;
+        let rhs_extended = zext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let accumulator = binop add(accumulator, product) : bits<32>;
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 2), 1)) : bits<16>;
+        let lhs_extended = sext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 2), 1)) : bits<16>;
+        let rhs_extended = zext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let accumulator = binop add(accumulator, product) : bits<32>;
+        let result = vec_insert(result, accumulator, lane);
+    }
+    write masked operand 0 <- result lanes(32, shr(operand_width(0), 5));
+    finish fallthrough;
+}
+
+template avx_vnni_word_unsigned_unsigned_sat() {
+    let destination = read operand 0 : bits<operand_width(0)>;
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    let rhs = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    let sat_hi = const 4294967295 : bits<64>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let accumulator = vec_extract(destination, lane) : bits<32>;
+        let wide = zext(accumulator) : bits<64>;
+        let lhs_elem = vec_extract(lhs, mul(lane, 2)) : bits<16>;
+        let lhs_extended = zext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, mul(lane, 2)) : bits<16>;
+        let rhs_extended = zext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let product_wide = zext(product) : bits<64>;
+        let wide = binop add(wide, product_wide) : bits<64>;
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 2), 1)) : bits<16>;
+        let lhs_extended = zext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 2), 1)) : bits<16>;
+        let rhs_extended = zext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let product_wide = zext(product) : bits<64>;
+        let wide = binop add(wide, product_wide) : bits<64>;
+        let out_of_range = cmp ugt(wide, sat_hi);
+        let wide = select(out_of_range, sat_hi, wide);
+        let accumulator = trunc(wide) : bits<32>;
+        let result = vec_insert(result, accumulator, lane);
+    }
+    write masked operand 0 <- result lanes(32, shr(operand_width(0), 5));
+    finish fallthrough;
+}
+
+template avx_vnni_word_unsigned_signed_sat() {
+    let destination = read operand 0 : bits<operand_width(0)>;
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    let rhs = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    let sat_hi = const 2147483647 : bits<64>;
+    let sat_lo = const -2147483648 : bits<64>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let accumulator = vec_extract(destination, lane) : bits<32>;
+        let wide = sext(accumulator) : bits<64>;
+        let lhs_elem = vec_extract(lhs, mul(lane, 2)) : bits<16>;
+        let lhs_extended = zext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, mul(lane, 2)) : bits<16>;
+        let rhs_extended = sext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let product_wide = sext(product) : bits<64>;
+        let wide = binop add(wide, product_wide) : bits<64>;
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 2), 1)) : bits<16>;
+        let lhs_extended = zext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 2), 1)) : bits<16>;
+        let rhs_extended = sext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let product_wide = sext(product) : bits<64>;
+        let wide = binop add(wide, product_wide) : bits<64>;
+        let out_of_range = cmp sgt(wide, sat_hi);
+        let wide = select(out_of_range, sat_hi, wide);
+        let out_of_range = cmp slt(wide, sat_lo);
+        let wide = select(out_of_range, sat_lo, wide);
+        let accumulator = trunc(wide) : bits<32>;
+        let result = vec_insert(result, accumulator, lane);
+    }
+    write masked operand 0 <- result lanes(32, shr(operand_width(0), 5));
+    finish fallthrough;
+}
+
+template avx_vnni_word_signed_unsigned_sat() {
+    let destination = read operand 0 : bits<operand_width(0)>;
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    let rhs = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    let sat_hi = const 2147483647 : bits<64>;
+    let sat_lo = const -2147483648 : bits<64>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let accumulator = vec_extract(destination, lane) : bits<32>;
+        let wide = sext(accumulator) : bits<64>;
+        let lhs_elem = vec_extract(lhs, mul(lane, 2)) : bits<16>;
+        let lhs_extended = sext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, mul(lane, 2)) : bits<16>;
+        let rhs_extended = zext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let product_wide = sext(product) : bits<64>;
+        let wide = binop add(wide, product_wide) : bits<64>;
+        let lhs_elem = vec_extract(lhs, add(mul(lane, 2), 1)) : bits<16>;
+        let lhs_extended = sext(lhs_elem) : bits<32>;
+        let rhs_elem = vec_extract(rhs, add(mul(lane, 2), 1)) : bits<16>;
+        let rhs_extended = zext(rhs_elem) : bits<32>;
+        let product = binop mul(lhs_extended, rhs_extended) : bits<32>;
+        let product_wide = sext(product) : bits<64>;
+        let wide = binop add(wide, product_wide) : bits<64>;
+        let out_of_range = cmp sgt(wide, sat_hi);
+        let wide = select(out_of_range, sat_hi, wide);
+        let out_of_range = cmp slt(wide, sat_lo);
+        let wide = select(out_of_range, sat_lo, wide);
+        let accumulator = trunc(wide) : bits<32>;
+        let result = vec_insert(result, accumulator, lane);
+    }
+    write masked operand 0 <- result lanes(32, shr(operand_width(0), 5));
+    finish fallthrough;
+}
+
+program VPDPBUUD route "VPDPBUUD"  = avx_vnni_bytes_unsigned_unsigned();
+program VPDPBUUDS route "VPDPBUUDS" = avx_vnni_bytes_unsigned_unsigned_sat();
+program VPDPBSSDS route "VPDPBSSDS" = avx_vnni_bytes_signed_signed_sat();
+program VPDPBSUDS route "VPDPBSUDS" = avx_vnni_bytes_signed_unsigned_sat();
+program VPDPWUUD route "VPDPWUUD"  = avx_vnni_word_unsigned_unsigned();
+program VPDPWUSD route "VPDPWUSD"  = avx_vnni_word_unsigned_signed();
+program VPDPWSUD route "VPDPWSUD"  = avx_vnni_word_signed_unsigned();
+program VPDPWUUDS route "VPDPWUUDS" = avx_vnni_word_unsigned_unsigned_sat();
+program VPDPWUSDS route "VPDPWUSDS" = avx_vnni_word_unsigned_signed_sat();
+program VPDPWSUDS route "VPDPWSUDS" = avx_vnni_word_signed_unsigned_sat();
+
+form VPDPBUUD_XMM_XMM_XMMM128 for VPDPBUUD {
+    decoder "VEX_Vpdpbuud_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni_int8);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPDPBUUD_YMM_YMM_YMMM256 for VPDPBUUD {
+    decoder "VEX_Vpdpbuud_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni_int8);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VPDPBUUDS_XMM_XMM_XMMM128 for VPDPBUUDS {
+    decoder "VEX_Vpdpbuuds_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni_int8);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPDPBUUDS_YMM_YMM_YMMM256 for VPDPBUUDS {
+    decoder "VEX_Vpdpbuuds_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni_int8);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VPDPBSSDS_XMM_XMM_XMMM128 for VPDPBSSDS {
+    decoder "VEX_Vpdpbssds_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni_int8);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPDPBSSDS_YMM_YMM_YMMM256 for VPDPBSSDS {
+    decoder "VEX_Vpdpbssds_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni_int8);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VPDPBSUDS_XMM_XMM_XMMM128 for VPDPBSUDS {
+    decoder "VEX_Vpdpbsuds_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni_int8);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPDPBSUDS_YMM_YMM_YMMM256 for VPDPBSUDS {
+    decoder "VEX_Vpdpbsuds_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni_int8);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VPDPWUUD_XMM_XMM_XMMM128 for VPDPWUUD {
+    decoder "VEX_Vpdpwuud_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni_int16);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPDPWUUD_YMM_YMM_YMMM256 for VPDPWUUD {
+    decoder "VEX_Vpdpwuud_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni_int16);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VPDPWUSD_XMM_XMM_XMMM128 for VPDPWUSD {
+    decoder "VEX_Vpdpwusd_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni_int16);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPDPWUSD_YMM_YMM_YMMM256 for VPDPWUSD {
+    decoder "VEX_Vpdpwusd_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni_int16);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VPDPWSUD_XMM_XMM_XMMM128 for VPDPWSUD {
+    decoder "VEX_Vpdpwsud_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni_int16);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPDPWSUD_YMM_YMM_YMMM256 for VPDPWSUD {
+    decoder "VEX_Vpdpwsud_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni_int16);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VPDPWUUDS_XMM_XMM_XMMM128 for VPDPWUUDS {
+    decoder "VEX_Vpdpwuuds_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni_int16);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPDPWUUDS_YMM_YMM_YMMM256 for VPDPWUUDS {
+    decoder "VEX_Vpdpwuuds_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni_int16);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VPDPWUSDS_XMM_XMM_XMMM128 for VPDPWUSDS {
+    decoder "VEX_Vpdpwusds_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni_int16);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPDPWUSDS_YMM_YMM_YMMM256 for VPDPWUSDS {
+    decoder "VEX_Vpdpwusds_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni_int16);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VPDPWSUDS_XMM_XMM_XMMM128 for VPDPWSUDS {
+    decoder "VEX_Vpdpwsuds_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni_int16);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPDPWSUDS_YMM_YMM_YMMM256 for VPDPWSUDS {
+    decoder "VEX_Vpdpwsuds_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx_vnni_int16);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form EVEX_VPDPBUSD_XMM_K1Z_XMM_XMMM128B32 for VPDPBUSD {
+    decoder "EVEX_Vpdpbusd_xmm_k1z_xmm_xmmm128b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512_vnni);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VPDPBUSD_YMM_K1Z_YMM_YMMM256B32 for VPDPBUSD {
+    decoder "EVEX_Vpdpbusd_ymm_k1z_ymm_ymmm256b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512_vnni);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VPDPBUSD_ZMM_K1Z_ZMM_ZMMM512B32 for VPDPBUSD {
+    decoder "EVEX_Vpdpbusd_zmm_k1z_zmm_zmmm512b32";
+    family evex;
+    modes(32, 64);
+    features(avx512_vnni);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VPDPBUSDS_XMM_K1Z_XMM_XMMM128B32 for VPDPBUSDS {
+    decoder "EVEX_Vpdpbusds_xmm_k1z_xmm_xmmm128b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512_vnni);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VPDPBUSDS_YMM_K1Z_YMM_YMMM256B32 for VPDPBUSDS {
+    decoder "EVEX_Vpdpbusds_ymm_k1z_ymm_ymmm256b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512_vnni);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VPDPBUSDS_ZMM_K1Z_ZMM_ZMMM512B32 for VPDPBUSDS {
+    decoder "EVEX_Vpdpbusds_zmm_k1z_zmm_zmmm512b32";
+    family evex;
+    modes(32, 64);
+    features(avx512_vnni);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VPDPWSSD_XMM_K1Z_XMM_XMMM128B32 for VPDPWSSD {
+    decoder "EVEX_Vpdpwssd_xmm_k1z_xmm_xmmm128b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512_vnni);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VPDPWSSD_YMM_K1Z_YMM_YMMM256B32 for VPDPWSSD {
+    decoder "EVEX_Vpdpwssd_ymm_k1z_ymm_ymmm256b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512_vnni);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VPDPWSSD_ZMM_K1Z_ZMM_ZMMM512B32 for VPDPWSSD {
+    decoder "EVEX_Vpdpwssd_zmm_k1z_zmm_zmmm512b32";
+    family evex;
+    modes(32, 64);
+    features(avx512_vnni);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VPDPWSSDS_XMM_K1Z_XMM_XMMM128B32 for VPDPWSSDS {
+    decoder "EVEX_Vpdpwssds_xmm_k1z_xmm_xmmm128b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512_vnni);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VPDPWSSDS_YMM_K1Z_YMM_YMMM256B32 for VPDPWSSDS {
+    decoder "EVEX_Vpdpwssds_ymm_k1z_ymm_ymmm256b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512_vnni);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VPDPWSSDS_ZMM_K1Z_ZMM_ZMMM512B32 for VPDPWSSDS {
+    decoder "EVEX_Vpdpwssds_zmm_k1z_zmm_zmmm512b32";
+    family evex;
+    modes(32, 64);
+    features(avx512_vnni);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}

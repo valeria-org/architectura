@@ -1,0 +1,232 @@
+language asem 1.0;
+module x86.avx_packed_unop;
+
+// AVX/EVEX packed integer unary operations. Each route preserves the
+// width-generic source/scratch stream, static lane count, and masked writeback
+// of the handwritten `avx_packed_unop!` family in archsem-x86/src/programs.rs.
+
+template avx_packed_unop<Op: unop>(elem_bits: width, log2_lanes: width) {
+    // EVEX embedded broadcast: when EVEX.b selects it, the memory source is a
+    // single element replicated across every lane.
+    static if has_broadcast {
+        let broadcast_scalar = read operand 1 : bits<elem_bits>;
+        let source = vec_broadcast(broadcast_scalar) lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    } else {
+        let source = read operand 1 : bits<operand_width(0)>;
+    }
+    let scratch = vec_unop Op(source) lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    write masked operand 0 <- scratch lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    finish fallthrough;
+}
+
+program VPLZCNTD route "VPLZCNTD" = avx_packed_unop<clz>(32, 5);
+program VPLZCNTQ route "VPLZCNTQ" = avx_packed_unop<clz>(64, 6);
+program VPOPCNTB route "VPOPCNTB" = avx_packed_unop<popcnt>(8, 3);
+program VPOPCNTW route "VPOPCNTW" = avx_packed_unop<popcnt>(16, 4);
+program VPOPCNTD route "VPOPCNTD" = avx_packed_unop<popcnt>(32, 5);
+program VPOPCNTQ route "VPOPCNTQ" = avx_packed_unop<popcnt>(64, 6);
+
+form VPLZCNTD_XMM_K1Z_XMMM128 for VPLZCNTD {
+    decoder "EVEX_Vplzcntd_xmm_k1z_xmmm128b32";
+    family evex;
+    modes(32, 64);
+    features(avx512cd, avx512vl);
+    lowering vector_unary;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    alternative operand 1 mem any : bits<32>;
+    evex_b broadcast operand 1 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form VPLZCNTD_YMM_K1Z_YMMM256 for VPLZCNTD {
+    decoder "EVEX_Vplzcntd_ymm_k1z_ymmm256b32";
+    family evex;
+    modes(32, 64);
+    features(avx512cd, avx512vl);
+    lowering vector_unary;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    alternative operand 1 mem any : bits<32>;
+    evex_b broadcast operand 1 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form VPLZCNTD_ZMM_K1Z_ZMMM512 for VPLZCNTD {
+    decoder "EVEX_Vplzcntd_zmm_k1z_zmmm512b32";
+    family evex;
+    modes(32, 64);
+    features(avx512cd);
+    lowering vector_unary;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    alternative operand 1 mem any : bits<32>;
+    evex_b broadcast operand 1 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form VPLZCNTQ_XMM_K1Z_XMMM128 for VPLZCNTQ {
+    decoder "EVEX_Vplzcntq_xmm_k1z_xmmm128b64";
+    family evex;
+    modes(32, 64);
+    features(avx512cd, avx512vl);
+    lowering vector_unary;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    alternative operand 1 mem any : bits<64>;
+    evex_b broadcast operand 1 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form VPLZCNTQ_YMM_K1Z_YMMM256 for VPLZCNTQ {
+    decoder "EVEX_Vplzcntq_ymm_k1z_ymmm256b64";
+    family evex;
+    modes(32, 64);
+    features(avx512cd, avx512vl);
+    lowering vector_unary;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    alternative operand 1 mem any : bits<64>;
+    evex_b broadcast operand 1 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form VPLZCNTQ_ZMM_K1Z_ZMMM512 for VPLZCNTQ {
+    decoder "EVEX_Vplzcntq_zmm_k1z_zmmm512b64";
+    family evex;
+    modes(32, 64);
+    features(avx512cd);
+    lowering vector_unary;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    alternative operand 1 mem any : bits<64>;
+    evex_b broadcast operand 1 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form VPOPCNTB_XMM_K1Z_XMMM128 for VPOPCNTB {
+    decoder "EVEX_Vpopcntb_xmm_k1z_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512bitalg, avx512vl);
+    lowering vector_unary;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form VPOPCNTB_YMM_K1Z_YMMM256 for VPOPCNTB {
+    decoder "EVEX_Vpopcntb_ymm_k1z_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512bitalg, avx512vl);
+    lowering vector_unary;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form VPOPCNTB_ZMM_K1Z_ZMMM512 for VPOPCNTB {
+    decoder "EVEX_Vpopcntb_zmm_k1z_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512bitalg);
+    lowering vector_unary;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form VPOPCNTW_XMM_K1Z_XMMM128 for VPOPCNTW {
+    decoder "EVEX_Vpopcntw_xmm_k1z_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512bitalg, avx512vl);
+    lowering vector_unary;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form VPOPCNTW_YMM_K1Z_YMMM256 for VPOPCNTW {
+    decoder "EVEX_Vpopcntw_ymm_k1z_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512bitalg, avx512vl);
+    lowering vector_unary;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form VPOPCNTW_ZMM_K1Z_ZMMM512 for VPOPCNTW {
+    decoder "EVEX_Vpopcntw_zmm_k1z_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512bitalg);
+    lowering vector_unary;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form VPOPCNTD_XMM_K1Z_XMMM128 for VPOPCNTD {
+    decoder "EVEX_Vpopcntd_xmm_k1z_xmmm128b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vpopcntdq, avx512vl);
+    lowering vector_unary;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    alternative operand 1 mem any : bits<32>;
+    evex_b broadcast operand 1 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form VPOPCNTD_YMM_K1Z_YMMM256 for VPOPCNTD {
+    decoder "EVEX_Vpopcntd_ymm_k1z_ymmm256b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vpopcntdq, avx512vl);
+    lowering vector_unary;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    alternative operand 1 mem any : bits<32>;
+    evex_b broadcast operand 1 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form VPOPCNTD_ZMM_K1Z_ZMMM512 for VPOPCNTD {
+    decoder "EVEX_Vpopcntd_zmm_k1z_zmmm512b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vpopcntdq);
+    lowering vector_unary;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    alternative operand 1 mem any : bits<32>;
+    evex_b broadcast operand 1 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form VPOPCNTQ_XMM_K1Z_XMMM128 for VPOPCNTQ {
+    decoder "EVEX_Vpopcntq_xmm_k1z_xmmm128b64";
+    family evex;
+    modes(32, 64);
+    features(avx512vpopcntdq, avx512vl);
+    lowering vector_unary;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    alternative operand 1 mem any : bits<64>;
+    evex_b broadcast operand 1 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form VPOPCNTQ_YMM_K1Z_YMMM256 for VPOPCNTQ {
+    decoder "EVEX_Vpopcntq_ymm_k1z_ymmm256b64";
+    family evex;
+    modes(32, 64);
+    features(avx512vpopcntdq, avx512vl);
+    lowering vector_unary;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    alternative operand 1 mem any : bits<64>;
+    evex_b broadcast operand 1 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form VPOPCNTQ_ZMM_K1Z_ZMMM512 for VPOPCNTQ {
+    decoder "EVEX_Vpopcntq_zmm_k1z_zmmm512b64";
+    family evex;
+    modes(32, 64);
+    features(avx512vpopcntdq);
+    lowering vector_unary;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    alternative operand 1 mem any : bits<64>;
+    evex_b broadcast operand 1 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+}

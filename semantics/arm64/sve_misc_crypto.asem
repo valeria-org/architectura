@@ -1,0 +1,625 @@
+language asem 1.0;
+module arm64.sve_misc_crypto;
+import "sve_common.asem";
+// SVE2 crypto and integer matrix multiply applied to each 128-bit segment:
+// AESE/AESD/AESMC/AESIMC, SM4E/SM4EKEY, EOR3/BCAX/RAX1, SMMLA/UMMLA/USMMLA.
+// Arm 2026-03 pseudocode: https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+// Each segment runs the Advanced SIMD round on the segment's 128 bits. All
+// sources are captured before any segment commits; segments beyond VL follow
+// the SVE upper-storage choice.
+
+opaque intrinsic aes2_access {
+    identity: "aarch64.sve.aes2.access";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// VL:u16, segment:u16, encoded index:u8 -> source key segment:u16. Index 0
+// at VL128, index modulo 2 at VL256, otherwise the encoded quarter-group key.
+// For a non-power-of-two VL whose selected key falls beyond VL the guest
+// must provide the architectural topology; no wraparound is invented. The
+// result selects captured storage and never carries a cryptographic value.
+opaque intrinsic aes2_key_index {
+    identity: "aarch64.sve.aes2.key_index";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+// Current SVE vector length in bits, clamped to 128..2048, queried with the
+// instruction's access kind (0 SVE, 1 SVE matrix multiply/SM4, 3 SVE AES).
+// Unlike `sve_common.asem`'s `sve_vl_query`, the bounds share one fresh
+// `limit` local; the checked-in programs keep that slot layout.
+fragment sve_vl_query_limit(access: value) -> (vl) {
+    static for once in 0 .. 1 {
+        opaque (vl) = vector_length(access) : bits<16>;
+        let limit = const 128 : bits<16>;
+        let vl = binop umax(vl, limit) : bits<16>;
+        let limit = const 2048 : bits<16>;
+        let vl = binop umin(vl, limit) : bits<16>;
+    }
+}
+
+// Active 128-bit segments and the SVE upper-storage choice for segments
+// beyond VL (zeroed, or the old destination kept).
+fragment segment_frame(vl: value) -> (segments, zero, zero_upper) {
+    let seven = const 7 : bits<16>;
+    let segments = binop lshr(vl, seven) : bits<16>;
+    let zero = const 0 : bits<128>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+}
+
+// Commit one segment's result into the captured destination vector.
+fragment commit_segment(zd: value, result: value, segments: value, zero: value, zero_upper: value, seg: const) {
+    let index = const seg : bits<16>;
+    let active = cmp ult(index, segments);
+    let old = vec_extract(zd, seg) : bits<128>;
+    let kept = select(zero_upper, zero, old);
+    let kept = select(active, result, kept);
+    let zd = vec_insert(zd, kept, seg);
+}
+
+// SubBytes(ShiftRows(vd EOR vn)) or, with `inverse`, InvSubBytes(InvShiftRows(..)).
+// ShiftRows takes result byte i from state byte 5*i mod 16 (inverse: 13*i).
+fragment aes_sub_shift(vd: value, vn: value, inverse: const) -> (result) {
+    let state = binop xor(vd, vn) : bits<128>;
+    let result = const 0 : bits<128>;
+    static for i in 0 .. 16 {
+        static if inverse {
+            let byte = vec_extract(state, and(mul(i, 13), 15)) : bits<8>;
+            let byte = lut aes_inv_sbox(byte) : bits<8>;
+        } else {
+            let byte = vec_extract(state, and(mul(i, 5), 15)) : bits<8>;
+            let byte = lut aes_sbox(byte) : bits<8>;
+        }
+        let result = vec_insert(result, byte, i);
+    }
+}
+
+// GF(2^8) doubling: xtime(a) = (a << 1) ^ (0x1b if a[7] else 0).
+fragment xtime(a: value, zero8: value, one: value, seven: value, poly: value) -> (doubled) {
+    let hi = binop lshr(a, seven) : bits<8>;
+    let reduce = binop sub(zero8, hi) : bits<8>;
+    let doubled = binop shl(a, one) : bits<8>;
+    let reduce = binop and(poly, reduce) : bits<8>;
+    let doubled = binop xor(doubled, reduce) : bits<8>;
+}
+
+// MixColumns: output column bytes are
+// 2s0^3s1^s2^s3, s0^2s1^3s2^s3, s0^s1^2s2^3s3, 3s0^s1^s2^2s3.
+fragment aes_mix_columns(src: value) -> (result) {
+    let zero8 = const 0 : bits<8>;
+    let one = const 1 : bits<8>;
+    let seven = const 7 : bits<8>;
+    let poly = const 27 : bits<8>;
+    let twice = const 0 : bits<128>;
+    static for i in 0 .. 16 {
+        let a = vec_extract(src, i) : bits<8>;
+        expand xtime(a, zero8, one, seven, poly) -> (x2);
+        let twice = vec_insert(twice, x2, i);
+    }
+    let result = const 0 : bits<128>;
+    static for col in 0 .. 4 {
+        let s0 = vec_extract(src, mul(col, 4)) : bits<8>;
+        let s1 = vec_extract(src, add(mul(col, 4), 1)) : bits<8>;
+        let s2 = vec_extract(src, add(mul(col, 4), 2)) : bits<8>;
+        let s3 = vec_extract(src, add(mul(col, 4), 3)) : bits<8>;
+        let e0 = vec_extract(twice, mul(col, 4)) : bits<8>;
+        let e1 = vec_extract(twice, add(mul(col, 4), 1)) : bits<8>;
+        let e2 = vec_extract(twice, add(mul(col, 4), 2)) : bits<8>;
+        let e3 = vec_extract(twice, add(mul(col, 4), 3)) : bits<8>;
+        let t = binop xor(e0, e1) : bits<8>;
+        let t = binop xor(t, s1) : bits<8>;
+        let t = binop xor(t, s2) : bits<8>;
+        let t = binop xor(t, s3) : bits<8>;
+        let result = vec_insert(result, t, mul(col, 4));
+        let t = binop xor(s0, e1) : bits<8>;
+        let t = binop xor(t, e2) : bits<8>;
+        let t = binop xor(t, s2) : bits<8>;
+        let t = binop xor(t, s3) : bits<8>;
+        let result = vec_insert(result, t, add(mul(col, 4), 1));
+        let t = binop xor(s0, s1) : bits<8>;
+        let t = binop xor(t, e2) : bits<8>;
+        let t = binop xor(t, e3) : bits<8>;
+        let t = binop xor(t, s3) : bits<8>;
+        let result = vec_insert(result, t, add(mul(col, 4), 2));
+        let t = binop xor(e0, s0) : bits<8>;
+        let t = binop xor(t, s1) : bits<8>;
+        let t = binop xor(t, s2) : bits<8>;
+        let t = binop xor(t, e3) : bits<8>;
+        let result = vec_insert(result, t, add(mul(col, 4), 3));
+    }
+}
+
+// InvMixColumns with e = 0x0e, b = 0x0b, d = 0x0d, n9 = 0x09 multiples; output
+// column = e0^b1^d2^n3, n0^e1^b2^d3, d0^n1^e2^b3, b0^d1^n2^e3.
+fragment aes_inv_mix_columns(src: value) -> (result) {
+    let zero8 = const 0 : bits<8>;
+    let one = const 1 : bits<8>;
+    let seven = const 7 : bits<8>;
+    let poly = const 27 : bits<8>;
+    let vec_e = const 0 : bits<128>;
+    let vec_b = const 0 : bits<128>;
+    let vec_d = const 0 : bits<128>;
+    let vec_n9 = const 0 : bits<128>;
+    static for i in 0 .. 16 {
+        let a = vec_extract(src, i) : bits<8>;
+        expand xtime(a, zero8, one, seven, poly) -> (x2);
+        expand xtime(x2, zero8, one, seven, poly) -> (x4);
+        expand xtime(x4, zero8, one, seven, poly) -> (x8);
+        let e = binop xor(x8, x4) : bits<8>;
+        let e = binop xor(e, x2) : bits<8>;
+        let b = binop xor(x8, x2) : bits<8>;
+        let b = binop xor(b, a) : bits<8>;
+        let d = binop xor(x8, x4) : bits<8>;
+        let d = binop xor(d, a) : bits<8>;
+        let n9 = binop xor(x8, a) : bits<8>;
+        let vec_e = vec_insert(vec_e, e, i);
+        let vec_b = vec_insert(vec_b, b, i);
+        let vec_d = vec_insert(vec_d, d, i);
+        let vec_n9 = vec_insert(vec_n9, n9, i);
+    }
+    let result = const 0 : bits<128>;
+    static for col in 0 .. 4 {
+        let p0 = vec_extract(vec_e, mul(col, 4)) : bits<8>;
+        let p1 = vec_extract(vec_b, add(mul(col, 4), 1)) : bits<8>;
+        let p2 = vec_extract(vec_d, add(mul(col, 4), 2)) : bits<8>;
+        let p3 = vec_extract(vec_n9, add(mul(col, 4), 3)) : bits<8>;
+        let t = binop xor(p0, p1) : bits<8>;
+        let t = binop xor(t, p2) : bits<8>;
+        let t = binop xor(t, p3) : bits<8>;
+        let result = vec_insert(result, t, mul(col, 4));
+        let p0 = vec_extract(vec_n9, mul(col, 4)) : bits<8>;
+        let p1 = vec_extract(vec_e, add(mul(col, 4), 1)) : bits<8>;
+        let p2 = vec_extract(vec_b, add(mul(col, 4), 2)) : bits<8>;
+        let p3 = vec_extract(vec_d, add(mul(col, 4), 3)) : bits<8>;
+        let t = binop xor(p0, p1) : bits<8>;
+        let t = binop xor(t, p2) : bits<8>;
+        let t = binop xor(t, p3) : bits<8>;
+        let result = vec_insert(result, t, add(mul(col, 4), 1));
+        let p0 = vec_extract(vec_d, mul(col, 4)) : bits<8>;
+        let p1 = vec_extract(vec_n9, add(mul(col, 4), 1)) : bits<8>;
+        let p2 = vec_extract(vec_e, add(mul(col, 4), 2)) : bits<8>;
+        let p3 = vec_extract(vec_b, add(mul(col, 4), 3)) : bits<8>;
+        let t = binop xor(p0, p1) : bits<8>;
+        let t = binop xor(t, p2) : bits<8>;
+        let t = binop xor(t, p3) : bits<8>;
+        let result = vec_insert(result, t, add(mul(col, 4), 2));
+        let p0 = vec_extract(vec_b, mul(col, 4)) : bits<8>;
+        let p1 = vec_extract(vec_d, add(mul(col, 4), 1)) : bits<8>;
+        let p2 = vec_extract(vec_n9, add(mul(col, 4), 2)) : bits<8>;
+        let p3 = vec_extract(vec_e, add(mul(col, 4), 3)) : bits<8>;
+        let t = binop xor(p0, p1) : bits<8>;
+        let t = binop xor(t, p2) : bits<8>;
+        let t = binop xor(t, p3) : bits<8>;
+        let result = vec_insert(result, t, add(mul(col, 4), 3));
+    }
+}
+
+// AESE/AESD Zdn.B, Zdn.B, Zm.B: one AES SubBytes/ShiftRows step per segment.
+template aes_round(inverse: width) {
+    let access = const 3 : bits<8>;
+    expand sve_vl_query_limit(access) -> (vl);
+    expand segment_frame(vl) -> (segments, zero, zero_upper);
+    let zd = read operand 0 : bits<2048>;
+    let zm = read operand 2 : bits<2048>;
+    static for seg in 0 .. 16 {
+        let vd = vec_extract(zd, seg) : bits<128>;
+        let vm = vec_extract(zm, seg) : bits<128>;
+        expand aes_sub_shift(vd, vm, inverse) -> (result);
+        expand commit_segment(zd, result, segments, zero, zero_upper, seg);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+program AESE_SVE @identity("aarch64.sve.crypto.aese") route "AESE.sve" = aes_round(0);
+program AESD_SVE @identity("aarch64.sve.crypto.aesd") route "AESD.sve" = aes_round(1);
+
+// AESMC/AESIMC Zdn.B: (Inv)MixColumns per segment.
+template aes_mix(inverse: width) {
+    let access = const 3 : bits<8>;
+    expand sve_vl_query_limit(access) -> (vl);
+    expand segment_frame(vl) -> (segments, zero, zero_upper);
+    let zd = read operand 0 : bits<2048>;
+    let zn = read operand 1 : bits<2048>;
+    static for seg in 0 .. 16 {
+        let src = vec_extract(zn, seg) : bits<128>;
+        static if inverse {
+            expand aes_inv_mix_columns(src) -> (result);
+        } else {
+            expand aes_mix_columns(src) -> (result);
+        }
+        expand commit_segment(zd, result, segments, zero, zero_upper, seg);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+program AESMC_SVE @identity("aarch64.sve.crypto.aesmc") route "AESMC.sve" = aes_mix(0);
+program AESIMC_SVE @identity("aarch64.sve.crypto.aesimc") route "AESIMC.sve" = aes_mix(1);
+
+// SM4E Zdn.S, Zdn.S, Zm.S and SM4EKEY Zd.S, Zn.S, Zm.S: four SM4 rounds per
+// segment. X[i+4] = X[i] ^ L(Sbox(X[i+1] ^ X[i+2] ^ X[i+3] ^ rk[i])) with the
+// encryption L(B) = B ^ rol(B,2) ^ rol(B,10) ^ rol(B,18) ^ rol(B,24), or the
+// key-schedule L'(B) = B ^ rol(B,13) ^ rol(B,23).
+template sm4(key: width) {
+    let access = const 1 : bits<8>;
+    expand sve_vl_query_limit(access) -> (vl);
+    expand segment_frame(vl) -> (segments, zero, zero_upper);
+    let zd = read operand 0 : bits<2048>;
+    static if key {
+        let zn = read operand 1 : bits<2048>;
+    }
+    let zm = read operand 2 : bits<2048>;
+    static for seg in 0 .. 16 {
+        static if key {
+            let result = vec_extract(zn, seg) : bits<128>;
+        } else {
+            let result = vec_extract(zd, seg) : bits<128>;
+        }
+        let round_keys = vec_extract(zm, seg) : bits<128>;
+        let r2 = const 2 : bits<32>;
+        let r10 = const 10 : bits<32>;
+        let r18 = const 18 : bits<32>;
+        let r24 = const 24 : bits<32>;
+        let r13 = const 13 : bits<32>;
+        let r23 = const 23 : bits<32>;
+        static for i in 0 .. 4 {
+            let x = vec_extract(result, and(add(i, 1), 3)) : bits<32>;
+            let x2 = vec_extract(result, and(add(i, 2), 3)) : bits<32>;
+            let x3 = vec_extract(result, and(add(i, 3), 3)) : bits<32>;
+            let rk = vec_extract(round_keys, i) : bits<32>;
+            let x = binop xor(x, x2) : bits<32>;
+            let x = binop xor(x, x3) : bits<32>;
+            let x = binop xor(x, rk) : bits<32>;
+            let sboxed = const 0 : bits<32>;
+            static for byte in 0 .. 4 {
+                let b = vec_extract(x, byte) : bits<8>;
+                let b = lut sm4_sbox(b) : bits<8>;
+                let sboxed = vec_insert(sboxed, b, byte);
+            }
+            let mixed = binop or(sboxed, sboxed) : bits<32>;
+            static if key {
+                let rotated = binop rol(sboxed, r13) : bits<32>;
+                let mixed = binop xor(mixed, rotated) : bits<32>;
+                let rotated = binop rol(sboxed, r23) : bits<32>;
+                let mixed = binop xor(mixed, rotated) : bits<32>;
+            } else {
+                let rotated = binop rol(sboxed, r2) : bits<32>;
+                let mixed = binop xor(mixed, rotated) : bits<32>;
+                let rotated = binop rol(sboxed, r10) : bits<32>;
+                let mixed = binop xor(mixed, rotated) : bits<32>;
+                let rotated = binop rol(sboxed, r18) : bits<32>;
+                let mixed = binop xor(mixed, rotated) : bits<32>;
+                let rotated = binop rol(sboxed, r24) : bits<32>;
+                let mixed = binop xor(mixed, rotated) : bits<32>;
+            }
+            let x0 = vec_extract(result, i) : bits<32>;
+            let x0 = binop xor(x0, mixed) : bits<32>;
+            let result = vec_insert(result, x0, i);
+        }
+        expand commit_segment(zd, result, segments, zero, zero_upper, seg);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+program SM4E_SVE @identity("aarch64.sve.crypto.sm4e") route "SM4E.sve" = sm4(0);
+program SM4EKEY_SVE @identity("aarch64.sve.crypto.sm4ekey") route "SM4EKEY.sve" = sm4(1);
+
+// EOR3 Zdn.D, Zdn.D, Zm.D, Zk.D: Zdn ^ Zm ^ Zk.
+pattern EOR3_SVE @identity("aarch64.sve.crypto.eor3") {
+    let access = const 0 : bits<8>;
+    expand sve_vl_query_limit(access) -> (vl);
+    expand segment_frame(vl) -> (segments, zero, zero_upper);
+    let zd = read operand 0 : bits<2048>;
+    let zn = read operand 1 : bits<2048>;
+    let zm = read operand 2 : bits<2048>;
+    let zk = read operand 3 : bits<2048>;
+    static for seg in 0 .. 16 {
+        let n = vec_extract(zn, seg) : bits<128>;
+        let m = vec_extract(zm, seg) : bits<128>;
+        let k = vec_extract(zk, seg) : bits<128>;
+        let result = binop xor(n, m) : bits<128>;
+        let result = binop xor(result, k) : bits<128>;
+        expand commit_segment(zd, result, segments, zero, zero_upper, seg);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// BCAX Zdn.D, Zdn.D, Zm.D, Zk.D: Zdn ^ (Zm & ~Zk).
+pattern BCAX_SVE @identity("aarch64.sve.crypto.bcax") {
+    let access = const 0 : bits<8>;
+    expand sve_vl_query_limit(access) -> (vl);
+    expand segment_frame(vl) -> (segments, zero, zero_upper);
+    let zd = read operand 0 : bits<2048>;
+    let zn = read operand 1 : bits<2048>;
+    let zm = read operand 2 : bits<2048>;
+    let zk = read operand 3 : bits<2048>;
+    static for seg in 0 .. 16 {
+        let n = vec_extract(zn, seg) : bits<128>;
+        let m = vec_extract(zm, seg) : bits<128>;
+        let k = vec_extract(zk, seg) : bits<128>;
+        let cleared = binop andnot(m, k) : bits<128>;
+        let result = binop xor(n, cleared) : bits<128>;
+        expand commit_segment(zd, result, segments, zero, zero_upper, seg);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// RAX1 Zd.D, Zn.D, Zm.D: Zn ^ rol(Zm, 1) per 64-bit element.
+pattern RAX1_SVE @identity("aarch64.sve.crypto.rax1") {
+    let access = const 0 : bits<8>;
+    expand sve_vl_query_limit(access) -> (vl);
+    expand segment_frame(vl) -> (segments, zero, zero_upper);
+    let zd = read operand 0 : bits<2048>;
+    let zn = read operand 1 : bits<2048>;
+    let zm = read operand 2 : bits<2048>;
+    static for seg in 0 .. 16 {
+        let n = vec_extract(zn, seg) : bits<128>;
+        let m = vec_extract(zm, seg) : bits<128>;
+        let one = const 1 : bits<64>;
+        let result = const 0 : bits<128>;
+        static for lane in 0 .. 2 {
+            let n_lane = vec_extract(n, lane) : bits<64>;
+            let m_lane = vec_extract(m, lane) : bits<64>;
+            let rotated = binop rol(m_lane, one) : bits<64>;
+            let rotated = binop xor(n_lane, rotated) : bits<64>;
+            let result = vec_insert(result, rotated, lane);
+        }
+        expand commit_segment(zd, result, segments, zero, zero_upper, seg);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// SMMLA/UMMLA/USMMLA Zda.S, Zn.B, Zm.B: per segment, the 2x2 int32 matrix
+// Zda += Zn (2x8 bytes, signed per `signed_n`) * Zm^T (2x8 bytes, `signed_m`).
+template mmla(signed_n: width, signed_m: width) {
+    let access = const 1 : bits<8>;
+    expand sve_vl_query_limit(access) -> (vl);
+    expand segment_frame(vl) -> (segments, zero, zero_upper);
+    let zd = read operand 0 : bits<2048>;
+    let zn = read operand 1 : bits<2048>;
+    let zm = read operand 2 : bits<2048>;
+    static for seg in 0 .. 16 {
+        let acc = vec_extract(zd, seg) : bits<128>;
+        let n = vec_extract(zn, seg) : bits<128>;
+        let m = vec_extract(zm, seg) : bits<128>;
+        let result = zext(acc) : bits<128>;
+        static for cell in 0 .. 4 {
+            let row = vec_extract(n, shr(cell, 1)) : bits<64>;
+            let col = vec_extract(m, and(cell, 1)) : bits<64>;
+            let sum = vec_extract(acc, cell) : bits<32>;
+            static for k in 0 .. 8 {
+                let a = vec_extract(row, k) : bits<8>;
+                let b = vec_extract(col, k) : bits<8>;
+                static if signed_n {
+                    let a = sext(a) : bits<32>;
+                } else {
+                    let a = zext(a) : bits<32>;
+                }
+                static if signed_m {
+                    let b = sext(b) : bits<32>;
+                } else {
+                    let b = zext(b) : bits<32>;
+                }
+                let product = binop mul(a, b) : bits<32>;
+                let sum = binop add(sum, product) : bits<32>;
+            }
+            let result = vec_insert(result, sum, cell);
+        }
+        let result = zext(result) : bits<128>;
+        expand commit_segment(zd, result, segments, zero, zero_upper, seg);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+program SMMLA_SVE @identity("aarch64.sve.crypto.smmla") route "SMMLA.sve" = mmla(1, 1);
+program UMMLA_SVE @identity("aarch64.sve.crypto.ummla") route "UMMLA.sve" = mmla(0, 0);
+program USMMLA_SVE @identity("aarch64.sve.crypto.usmmla") route "USMMLA.sve" = mmla(0, 1);
+
+// ---------------------------------------------------------------------------
+// SVE2.2 AES2 group rounds AESE/AESD/AESEMC/AESDIMC {Zdn1-ZdnN}, {..}, Zm.Q[imm]
+// and PMULL/PMLAL {Zd1-Zd2}, Zn.D, Zm.D over a vector group of N (2 or 4)
+// registers. Every group source is captured before any register commits.
+
+// Commit one segment of group register `out`. The inactive value is the
+// register's own captured segment (`state`).
+fragment commit_group_segment(out: value, result: value, state: value, index: value, segments: value, zero: value, zero_upper: value, seg: const) {
+    let active = cmp ult(index, segments);
+    let kept = select(zero_upper, zero, state);
+    let result = select(active, result, kept);
+    let out = vec_insert(out, result, seg);
+}
+
+// One AES2 group register: per segment, the selected key segment feeds
+// AESE/AESD and, with `mix`, (Inv)MixColumns of that round's result.
+fragment aes2_register(src: value, out: value, keys: value, vl_copy: value, selector: value, segments: value, zero: value, zero_upper: value, inverse: const, mix: const) {
+    static for seg in 0 .. 16 {
+        let index = const seg : bits<16>;
+        let state = vec_extract(src, seg) : bits<128>;
+        opaque (key_seg) = aes2_key_index(vl_copy, index, selector) : bits<16>;
+        expand sve_dynamic_element_compact(keys, key_seg, 128) -> (key);
+        let vd = snapshot(state) : bits<128>;
+        let vn = snapshot(key) : bits<128>;
+        expand aes_sub_shift(vd, vn, inverse) -> (round);
+        let result = snapshot(round) : bits<128>;
+        static if mix {
+            let src_mix = snapshot(result) : bits<128>;
+            static if inverse {
+                expand aes_inv_mix_columns(src_mix) -> (mixed);
+            } else {
+                expand aes_mix_columns(src_mix) -> (mixed);
+            }
+            let result = snapshot(mixed) : bits<128>;
+        }
+        expand commit_group_segment(out, result, state, index, segments, zero, zero_upper, seg);
+    }
+}
+
+// Shared group prologue: access check, VL and segment frame.
+fragment group_frame() -> (vl_copy, segments) {
+    opaque () = aes2_access() : bits<1>;
+    let access = const 3 : bits<8>;
+    expand sve_vl_query_limit(access) -> (vl);
+    let vl_copy = snapshot(vl) : bits<16>;
+    let segments = const 7 : bits<16>;
+    let segments = binop lshr(vl_copy, segments) : bits<16>;
+}
+
+template aes2(inverse: width, mix: width, four: width, index: width) @identity("aarch64.sve.aes2.group") {
+    expand group_frame() -> (vl_copy, segments);
+    let selector = const index : bits<8>;
+    let zero = const 0 : bits<128>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    let z0 = read operand 0 : bits<2048>;
+    let out0 = snapshot(z0) : bits<2048>;
+    let z1 = read operand 1 : bits<2048>;
+    let out1 = snapshot(z1) : bits<2048>;
+    static if four {
+        let z2 = read operand 2 : bits<2048>;
+        let out2 = snapshot(z2) : bits<2048>;
+        let z3 = read operand 3 : bits<2048>;
+        let out3 = snapshot(z3) : bits<2048>;
+        let keys = read operand 8 : bits<2048>;
+    } else {
+        let keys = read operand 4 : bits<2048>;
+    }
+    expand aes2_register(z0, out0, keys, vl_copy, selector, segments, zero, zero_upper, inverse, mix);
+    expand aes2_register(z1, out1, keys, vl_copy, selector, segments, zero, zero_upper, inverse, mix);
+    static if four {
+        expand aes2_register(z2, out2, keys, vl_copy, selector, segments, zero, zero_upper, inverse, mix);
+        expand aes2_register(z3, out3, keys, vl_copy, selector, segments, zero, zero_upper, inverse, mix);
+    }
+    write operand 0 <- out0;
+    write operand 1 <- out1;
+    static if four {
+        write operand 2 <- out2;
+        write operand 3 <- out3;
+    }
+    finish fallthrough;
+}
+
+// One PMULL/PMLAL group register `part`: per segment, the 64x64 -> 128-bit
+// carry-less product of doubleword 2*seg+part of Zn and Zm, accumulated into
+// the destination segment for PMLAL.
+fragment pmull_register(src: value, out: value, zn: value, zm: value, segments: value, zero: value, zero_upper: value, part: const, accumulate: const) {
+    static for seg in 0 .. 16 {
+        let index = const seg : bits<16>;
+        let state = vec_extract(src, seg) : bits<128>;
+        let a = vec_extract(zn, add(mul(seg, 2), part)) : bits<64>;
+        let b = vec_extract(zm, add(mul(seg, 2), part)) : bits<64>;
+        let a = zext(a) : bits<128>;
+        let result = const 0 : bits<128>;
+        static for bit in 0 .. 64 {
+            let take = vec_extract(b, bit) : bits<1>;
+            let amount = const bit : bits<128>;
+            let term = binop shl(a, amount) : bits<128>;
+            let none = const 0 : bits<128>;
+            let term = select(take, term, none);
+            let result = binop xor(result, term) : bits<128>;
+        }
+        static if accumulate {
+            let result = binop xor(result, state) : bits<128>;
+        }
+        expand commit_group_segment(out, result, state, index, segments, zero, zero_upper, seg);
+    }
+}
+
+template pmull2(accumulate: width, index: width) @identity("aarch64.sve.aes2.group") {
+    expand group_frame() -> (vl_copy, segments);
+    let selector = const index : bits<8>;
+    let zero = const 0 : bits<128>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    let z0 = read operand 0 : bits<2048>;
+    let out0 = snapshot(z0) : bits<2048>;
+    let z1 = read operand 1 : bits<2048>;
+    let out1 = snapshot(z1) : bits<2048>;
+    let zn = read operand 2 : bits<2048>;
+    let zm = read operand 3 : bits<2048>;
+    expand pmull_register(z0, out0, zn, zm, segments, zero, zero_upper, 0, accumulate);
+    expand pmull_register(z1, out1, zn, zm, segments, zero, zero_upper, 1, accumulate);
+    write operand 0 <- out0;
+    write operand 1 <- out1;
+    finish fallthrough;
+}
+
+program AESE_X2_I0 route "AESE.x2.i0" = aes2(0, 0, 0, 0);
+program AESE_X2_I1 route "AESE.x2.i1" = aes2(0, 0, 0, 1);
+program AESE_X2_I2 route "AESE.x2.i2" = aes2(0, 0, 0, 2);
+program AESE_X2_I3 route "AESE.x2.i3" = aes2(0, 0, 0, 3);
+program AESE_X4_I0 route "AESE.x4.i0" = aes2(0, 0, 1, 0);
+program AESE_X4_I1 route "AESE.x4.i1" = aes2(0, 0, 1, 1);
+program AESE_X4_I2 route "AESE.x4.i2" = aes2(0, 0, 1, 2);
+program AESE_X4_I3 route "AESE.x4.i3" = aes2(0, 0, 1, 3);
+program AESD_X2_I0 route "AESD.x2.i0" = aes2(1, 0, 0, 0);
+program AESD_X2_I1 route "AESD.x2.i1" = aes2(1, 0, 0, 1);
+program AESD_X2_I2 route "AESD.x2.i2" = aes2(1, 0, 0, 2);
+program AESD_X2_I3 route "AESD.x2.i3" = aes2(1, 0, 0, 3);
+program AESD_X4_I0 route "AESD.x4.i0" = aes2(1, 0, 1, 0);
+program AESD_X4_I1 route "AESD.x4.i1" = aes2(1, 0, 1, 1);
+program AESD_X4_I2 route "AESD.x4.i2" = aes2(1, 0, 1, 2);
+program AESD_X4_I3 route "AESD.x4.i3" = aes2(1, 0, 1, 3);
+program AESEMC_X2_I0 route "AESEMC.x2.i0" = aes2(0, 1, 0, 0);
+program AESEMC_X2_I1 route "AESEMC.x2.i1" = aes2(0, 1, 0, 1);
+program AESEMC_X2_I2 route "AESEMC.x2.i2" = aes2(0, 1, 0, 2);
+program AESEMC_X2_I3 route "AESEMC.x2.i3" = aes2(0, 1, 0, 3);
+program AESEMC_X4_I0 route "AESEMC.x4.i0" = aes2(0, 1, 1, 0);
+program AESEMC_X4_I1 route "AESEMC.x4.i1" = aes2(0, 1, 1, 1);
+program AESEMC_X4_I2 route "AESEMC.x4.i2" = aes2(0, 1, 1, 2);
+program AESEMC_X4_I3 route "AESEMC.x4.i3" = aes2(0, 1, 1, 3);
+program AESDIMC_X2_I0 route "AESDIMC.x2.i0" = aes2(1, 1, 0, 0);
+program AESDIMC_X2_I1 route "AESDIMC.x2.i1" = aes2(1, 1, 0, 1);
+program AESDIMC_X2_I2 route "AESDIMC.x2.i2" = aes2(1, 1, 0, 2);
+program AESDIMC_X2_I3 route "AESDIMC.x2.i3" = aes2(1, 1, 0, 3);
+program AESDIMC_X4_I0 route "AESDIMC.x4.i0" = aes2(1, 1, 1, 0);
+program AESDIMC_X4_I1 route "AESDIMC.x4.i1" = aes2(1, 1, 1, 1);
+program AESDIMC_X4_I2 route "AESDIMC.x4.i2" = aes2(1, 1, 1, 2);
+program AESDIMC_X4_I3 route "AESDIMC.x4.i3" = aes2(1, 1, 1, 3);
+program PMULL_X2_I0 route "PMULL.x2.i0" = pmull2(0, 0);
+program PMULL_X2_I1 route "PMULL.x2.i1" = pmull2(0, 1);
+program PMULL_X2_I2 route "PMULL.x2.i2" = pmull2(0, 2);
+program PMULL_X2_I3 route "PMULL.x2.i3" = pmull2(0, 3);
+program PMLAL_X2_I0 route "PMLAL.x2.i0" = pmull2(1, 0);
+program PMLAL_X2_I1 route "PMLAL.x2.i1" = pmull2(1, 1);
+program PMLAL_X2_I2 route "PMLAL.x2.i2" = pmull2(1, 2);
+program PMLAL_X2_I3 route "PMLAL.x2.i3" = pmull2(1, 3);

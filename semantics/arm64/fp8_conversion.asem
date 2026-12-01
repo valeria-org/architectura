@@ -1,0 +1,779 @@
+language asem 1.0;
+module arm64.fp8_conversion;
+import "sve_common.asem";
+import "fp_common.asem";
+import "sme_common.asem";
+// FP8 conversions (FEAT_FP8): Advanced SIMD FCVTN/FCVTN2 and F1CVTL{2},
+// F2CVTL{2}, BF1CVTL{2}, BF2CVTL{2}; SVE2 F1CVT/F2CVT/BF1CVT/BF2CVT{LT},
+// FCVTN, BFCVTN, FCVTNB/FCVTNT; SME2 FCVT/FCVTN/BFCVT narrowing and
+// F1CVT{L}/F2CVT{L}/BF1CVT{L}/BF2CVT{L} widening multi-vector forms.
+// Arm 2026-03 pseudocode FP8ConvertFP / FPConvertFP8: FPMR selects the
+// E5M2/E4M3 formats (F8S1/F8S2/F8D), the signed narrowing scale (NSCALE) or
+// widening scale (LSCALE/LSCALE2) and OSC saturation. Values are exact
+// integer dataflow: positive FP8 values and rounding midpoints are binary32
+// constants, and a seven-step binary search performs RNE narrowing without
+// host floating point. ARM status is traced per element; the effects
+// boundary orders it as the pseudocode does and delivers enabled exceptions.
+// Decoder plumbing selects `<MNEMONIC>.<form>` (source arrangement, `z`, or
+// `x2`/`x4`).
+
+// Selector 0 fixed Advanced SIMD, 1 SVE2/SME2 vector forms, 2 SME_F8F16:
+// CheckFPMREnabled before the corresponding FP/vector access check.
+opaque intrinsic access {
+    identity: "aarch64.fp8.access";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// Shape metadata, VL, effective FPCR/FPMR, four sources, four old
+// destinations and four 8192-bit ARM-status traces. The binding reorders the
+// traces into the pseudocode's source-pair/element order, then returns the
+// FPSR mask or traps. No numerical result crosses this boundary.
+opaque intrinsic effects {
+    identity: "aarch64.fp8.convert.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// Positive E5M2/E4M3 values as exact binary32 words, by code 0..127 (NaN
+// and infinity codes as +infinity), and the RNE midpoints between
+// consecutive codes.
+table E5M2_VALUES : bits<32> = {
+    0x0, 0x37800000, 0x38000000, 0x38400000, 0x38800000, 0x38a00000, 0x38c00000, 0x38e00000,
+    0x39000000, 0x39200000, 0x39400000, 0x39600000, 0x39800000, 0x39a00000, 0x39c00000, 0x39e00000,
+    0x3a000000, 0x3a200000, 0x3a400000, 0x3a600000, 0x3a800000, 0x3aa00000, 0x3ac00000, 0x3ae00000,
+    0x3b000000, 0x3b200000, 0x3b400000, 0x3b600000, 0x3b800000, 0x3ba00000, 0x3bc00000, 0x3be00000,
+    0x3c000000, 0x3c200000, 0x3c400000, 0x3c600000, 0x3c800000, 0x3ca00000, 0x3cc00000, 0x3ce00000,
+    0x3d000000, 0x3d200000, 0x3d400000, 0x3d600000, 0x3d800000, 0x3da00000, 0x3dc00000, 0x3de00000,
+    0x3e000000, 0x3e200000, 0x3e400000, 0x3e600000, 0x3e800000, 0x3ea00000, 0x3ec00000, 0x3ee00000,
+    0x3f000000, 0x3f200000, 0x3f400000, 0x3f600000, 0x3f800000, 0x3fa00000, 0x3fc00000, 0x3fe00000,
+    0x40000000, 0x40200000, 0x40400000, 0x40600000, 0x40800000, 0x40a00000, 0x40c00000, 0x40e00000,
+    0x41000000, 0x41200000, 0x41400000, 0x41600000, 0x41800000, 0x41a00000, 0x41c00000, 0x41e00000,
+    0x42000000, 0x42200000, 0x42400000, 0x42600000, 0x42800000, 0x42a00000, 0x42c00000, 0x42e00000,
+    0x43000000, 0x43200000, 0x43400000, 0x43600000, 0x43800000, 0x43a00000, 0x43c00000, 0x43e00000,
+    0x44000000, 0x44200000, 0x44400000, 0x44600000, 0x44800000, 0x44a00000, 0x44c00000, 0x44e00000,
+    0x45000000, 0x45200000, 0x45400000, 0x45600000, 0x45800000, 0x45a00000, 0x45c00000, 0x45e00000,
+    0x46000000, 0x46200000, 0x46400000, 0x46600000, 0x46800000, 0x46a00000, 0x46c00000, 0x46e00000,
+    0x47000000, 0x47200000, 0x47400000, 0x47600000, 0x7f800000, 0x7f800000, 0x7f800000, 0x7f800000,
+};
+table E4M3_VALUES : bits<32> = {
+    0x0, 0x3b000000, 0x3b800000, 0x3bc00000, 0x3c000000, 0x3c200000, 0x3c400000, 0x3c600000,
+    0x3c800000, 0x3c900000, 0x3ca00000, 0x3cb00000, 0x3cc00000, 0x3cd00000, 0x3ce00000, 0x3cf00000,
+    0x3d000000, 0x3d100000, 0x3d200000, 0x3d300000, 0x3d400000, 0x3d500000, 0x3d600000, 0x3d700000,
+    0x3d800000, 0x3d900000, 0x3da00000, 0x3db00000, 0x3dc00000, 0x3dd00000, 0x3de00000, 0x3df00000,
+    0x3e000000, 0x3e100000, 0x3e200000, 0x3e300000, 0x3e400000, 0x3e500000, 0x3e600000, 0x3e700000,
+    0x3e800000, 0x3e900000, 0x3ea00000, 0x3eb00000, 0x3ec00000, 0x3ed00000, 0x3ee00000, 0x3ef00000,
+    0x3f000000, 0x3f100000, 0x3f200000, 0x3f300000, 0x3f400000, 0x3f500000, 0x3f600000, 0x3f700000,
+    0x3f800000, 0x3f900000, 0x3fa00000, 0x3fb00000, 0x3fc00000, 0x3fd00000, 0x3fe00000, 0x3ff00000,
+    0x40000000, 0x40100000, 0x40200000, 0x40300000, 0x40400000, 0x40500000, 0x40600000, 0x40700000,
+    0x40800000, 0x40900000, 0x40a00000, 0x40b00000, 0x40c00000, 0x40d00000, 0x40e00000, 0x40f00000,
+    0x41000000, 0x41100000, 0x41200000, 0x41300000, 0x41400000, 0x41500000, 0x41600000, 0x41700000,
+    0x41800000, 0x41900000, 0x41a00000, 0x41b00000, 0x41c00000, 0x41d00000, 0x41e00000, 0x41f00000,
+    0x42000000, 0x42100000, 0x42200000, 0x42300000, 0x42400000, 0x42500000, 0x42600000, 0x42700000,
+    0x42800000, 0x42900000, 0x42a00000, 0x42b00000, 0x42c00000, 0x42d00000, 0x42e00000, 0x42f00000,
+    0x43000000, 0x43100000, 0x43200000, 0x43300000, 0x43400000, 0x43500000, 0x43600000, 0x43700000,
+    0x43800000, 0x43900000, 0x43a00000, 0x43b00000, 0x43c00000, 0x43d00000, 0x43e00000, 0x7f800000,
+};
+table E5M2_MIDPOINTS : bits<32> = {
+    0x37000000, 0x37c00000, 0x38200000, 0x38600000, 0x38900000, 0x38b00000, 0x38d00000, 0x38f00000,
+    0x39100000, 0x39300000, 0x39500000, 0x39700000, 0x39900000, 0x39b00000, 0x39d00000, 0x39f00000,
+    0x3a100000, 0x3a300000, 0x3a500000, 0x3a700000, 0x3a900000, 0x3ab00000, 0x3ad00000, 0x3af00000,
+    0x3b100000, 0x3b300000, 0x3b500000, 0x3b700000, 0x3b900000, 0x3bb00000, 0x3bd00000, 0x3bf00000,
+    0x3c100000, 0x3c300000, 0x3c500000, 0x3c700000, 0x3c900000, 0x3cb00000, 0x3cd00000, 0x3cf00000,
+    0x3d100000, 0x3d300000, 0x3d500000, 0x3d700000, 0x3d900000, 0x3db00000, 0x3dd00000, 0x3df00000,
+    0x3e100000, 0x3e300000, 0x3e500000, 0x3e700000, 0x3e900000, 0x3eb00000, 0x3ed00000, 0x3ef00000,
+    0x3f100000, 0x3f300000, 0x3f500000, 0x3f700000, 0x3f900000, 0x3fb00000, 0x3fd00000, 0x3ff00000,
+    0x40100000, 0x40300000, 0x40500000, 0x40700000, 0x40900000, 0x40b00000, 0x40d00000, 0x40f00000,
+    0x41100000, 0x41300000, 0x41500000, 0x41700000, 0x41900000, 0x41b00000, 0x41d00000, 0x41f00000,
+    0x42100000, 0x42300000, 0x42500000, 0x42700000, 0x42900000, 0x42b00000, 0x42d00000, 0x42f00000,
+    0x43100000, 0x43300000, 0x43500000, 0x43700000, 0x43900000, 0x43b00000, 0x43d00000, 0x43f00000,
+    0x44100000, 0x44300000, 0x44500000, 0x44700000, 0x44900000, 0x44b00000, 0x44d00000, 0x44f00000,
+    0x45100000, 0x45300000, 0x45500000, 0x45700000, 0x45900000, 0x45b00000, 0x45d00000, 0x45f00000,
+    0x46100000, 0x46300000, 0x46500000, 0x46700000, 0x46900000, 0x46b00000, 0x46d00000, 0x46f00000,
+    0x47100000, 0x47300000, 0x47500000, 0x47700000, 0x7f800000, 0x7f800000, 0x7f800000, 0x7f800000,
+};
+table E4M3_MIDPOINTS : bits<32> = {
+    0x3a800000, 0x3b400000, 0x3ba00000, 0x3be00000, 0x3c100000, 0x3c300000, 0x3c500000, 0x3c700000,
+    0x3c880000, 0x3c980000, 0x3ca80000, 0x3cb80000, 0x3cc80000, 0x3cd80000, 0x3ce80000, 0x3cf80000,
+    0x3d080000, 0x3d180000, 0x3d280000, 0x3d380000, 0x3d480000, 0x3d580000, 0x3d680000, 0x3d780000,
+    0x3d880000, 0x3d980000, 0x3da80000, 0x3db80000, 0x3dc80000, 0x3dd80000, 0x3de80000, 0x3df80000,
+    0x3e080000, 0x3e180000, 0x3e280000, 0x3e380000, 0x3e480000, 0x3e580000, 0x3e680000, 0x3e780000,
+    0x3e880000, 0x3e980000, 0x3ea80000, 0x3eb80000, 0x3ec80000, 0x3ed80000, 0x3ee80000, 0x3ef80000,
+    0x3f080000, 0x3f180000, 0x3f280000, 0x3f380000, 0x3f480000, 0x3f580000, 0x3f680000, 0x3f780000,
+    0x3f880000, 0x3f980000, 0x3fa80000, 0x3fb80000, 0x3fc80000, 0x3fd80000, 0x3fe80000, 0x3ff80000,
+    0x40080000, 0x40180000, 0x40280000, 0x40380000, 0x40480000, 0x40580000, 0x40680000, 0x40780000,
+    0x40880000, 0x40980000, 0x40a80000, 0x40b80000, 0x40c80000, 0x40d80000, 0x40e80000, 0x40f80000,
+    0x41080000, 0x41180000, 0x41280000, 0x41380000, 0x41480000, 0x41580000, 0x41680000, 0x41780000,
+    0x41880000, 0x41980000, 0x41a80000, 0x41b80000, 0x41c80000, 0x41d80000, 0x41e80000, 0x41f80000,
+    0x42080000, 0x42180000, 0x42280000, 0x42380000, 0x42480000, 0x42580000, 0x42680000, 0x42780000,
+    0x42880000, 0x42980000, 0x42a80000, 0x42b80000, 0x42c80000, 0x42d80000, 0x42e80000, 0x42f80000,
+    0x43080000, 0x43180000, 0x43280000, 0x43380000, 0x43480000, 0x43580000, 0x43680000, 0x43780000,
+    0x43880000, 0x43980000, 0x43a80000, 0x43b80000, 0x43c80000, 0x43d80000, 0x43e80000, 0x7f800000,
+};
+// The format-selected lookup tables: E4M3 when FPMR selects it, else E5M2.
+fragment fp8_tables(e4m3: value) -> (midpoints, values) {
+    let midpoints = const 0 : bits<4096>;
+    let alternate = const 0 : bits<4096>;
+    static for code in { 0 .. 128 } {
+        let low = const E5M2_MIDPOINTS[code] : bits<32>;
+        let high = const E4M3_MIDPOINTS[code] : bits<32>;
+        let midpoints = vec_insert(midpoints, low, code);
+        let alternate = vec_insert(alternate, high, code);
+    }
+    let midpoints = select(e4m3, alternate, midpoints);
+    let values = const 0 : bits<4096>;
+    let alternate = const 0 : bits<4096>;
+    static for code in { 0 .. 128 } {
+        let low = const E5M2_VALUES[code] : bits<32>;
+        let high = const E4M3_VALUES[code] : bits<32>;
+        let values = vec_insert(values, low, code);
+        let alternate = vec_insert(alternate, high, code);
+    }
+    let values = select(e4m3, alternate, values);
+}
+
+// Element `index` of `esize` bits from `storage`-bit storage, read through
+// typed 512-bit chunks (`wide`: 4096-bit lookup tables, else 2048-bit Z).
+fragment storage_element(source: value, index: value, esize: const, wide: const) -> (element) {
+    let size = const esize : bits<16>;
+    let bit_offset = binop mul(index, size) : bits<16>;
+    let shift = const 9 : bits<16>;
+    let part_index = binop lshr(bit_offset, shift) : bits<16>;
+    let low = const 511 : bits<16>;
+    let within = binop and(bit_offset, low) : bits<16>;
+    let within_wide = zext(within) : bits<512>;
+    let window = vec_extract(source, 0) : bits<512>;
+    static if wide {
+        static for part in { 1, 2, 3, 4, 5, 6, 7 } {
+            let which = const part : bits<16>;
+            let hit = cmp eq(part_index, which);
+            let candidate = vec_extract(source, part) : bits<512>;
+            let window = select(hit, candidate, window);
+        }
+    } else {
+        static for part in { 1, 2, 3 } {
+            let which = const part : bits<16>;
+            let hit = cmp eq(part_index, which);
+            let candidate = vec_extract(source, part) : bits<512>;
+            let window = select(hit, candidate, window);
+        }
+    }
+    let shifted = binop lshr(window, within_wide) : bits<512>;
+    let element = trunc(shifted) : bits<esize>;
+}
+
+// Unpack a positive binary32 threshold into its significand (with the
+// hidden bit) and unbiased exponent.
+fragment threshold(word: value) -> (threshold_sig, threshold_exp) {
+    let k = const 8388607 : bits<32>;
+    let threshold_sig = binop and(word, k) : bits<32>;
+    let k = const 8388608 : bits<32>;
+    let threshold_sig = binop or(threshold_sig, k) : bits<32>;
+    let k = const 23 : bits<32>;
+    let threshold_exp = binop lshr(word, k) : bits<32>;
+    let threshold_exp = trunc(threshold_exp) : bits<16>;
+    let k = const 127 : bits<16>;
+    let threshold_exp = binop sub(threshold_exp, k) : bits<16>;
+}
+
+// Compare the positive normalized (sig, exp) against the threshold.
+fragment compare(sig: value, exp: value, threshold_sig: value, threshold_exp: value) -> (greater, equal, probe) {
+    let greater = cmp sgt(exp, threshold_exp);
+    let equal = cmp eq(exp, threshold_exp);
+    let probe = cmp ugt(sig, threshold_sig);
+    let probe = binop and(probe, equal) : bits<1>;
+    let greater = binop or(greater, probe) : bits<1>;
+    let probe = cmp eq(sig, threshold_sig);
+    let equal = binop and(equal, probe) : bits<1>;
+}
+
+// FPConvertFP8 of `a` (half, bfloat or single): exact unpack, NSCALE, then
+// RNE (or OSC-saturating) narrowing by binary search over the positive FP8
+// midpoints; ah/ufe/osc/format/scale come from FPCR and FPMR.
+fragment narrow_element(a: value, ah: value, ufe: value, format: value, scale: value, osc: value, midpoints: value, values: value) -> (result, status) {
+    let sig = zext(a) : bits<32>;
+    let sign = vec_extract(a, lit(sub(bits, 1))) : bits<1>;
+    let tmp = const lit(sub(shl(1, frac), 1)) : bits<32>;
+    let sig = binop and(sig, tmp) : bits<32>;
+    let exp = zext(a) : bits<32>;
+    let tmp = const frac : bits<32>;
+    let exp = binop lshr(exp, tmp) : bits<32>;
+    let tmp = const lit(sub(shl(1, expbits), 1)) : bits<32>;
+    let exp = binop and(exp, tmp) : bits<32>;
+    let nan = cmp eq(exp, tmp);
+    let tmp = const 0 : bits<32>;
+    let infinite = cmp eq(sig, tmp);
+    let infinite = binop and(infinite, nan) : bits<1>;
+    let snan = cmp ne(sig, tmp);
+    let nan = binop and(nan, snan) : bits<1>;
+    let snan = vec_extract(a, lit(sub(frac, 1))) : bits<1>;
+    let snan = unop not(snan) : bits<1>;
+    let snan = binop and(snan, nan) : bits<1>;
+    let zero = cmp eq(sig, tmp);
+    let tmp = cmp eq(exp, tmp);
+    let zero = binop and(zero, tmp) : bits<1>;
+    // Normalize: hidden bit unless subnormal, align to binary32, then shift
+    // the leading one to bit 23 and unbias with NSCALE applied.
+    let aux = const lit(shl(1, frac)) : bits<32>;
+    let ext = const 0 : bits<32>;
+    let aux = select(tmp, ext, aux);
+    let sig = binop or(sig, aux) : bits<32>;
+    let aux = const 1 : bits<32>;
+    let exp = binop umax(exp, aux) : bits<32>;
+    let aux = const lit(sub(23, frac)) : bits<32>;
+    let sig = binop shl(sig, aux) : bits<32>;
+    let aux = const 1 : bits<32>;
+    let aux = binop umax(sig, aux) : bits<32>;
+    let aux = unop clz(aux) : bits<32>;
+    let ext = const 8 : bits<32>;
+    let aux = binop sub(aux, ext) : bits<32>;
+    let ext = const 31 : bits<32>;
+    let aux = binop and(aux, ext) : bits<32>;
+    let sig = binop shl(sig, aux) : bits<32>;
+    let aux = trunc(aux) : bits<16>;
+    let exp = trunc(exp) : bits<16>;
+    let ext = const bias : bits<16>;
+    let exp = binop sub(exp, ext) : bits<16>;
+    let exp = binop sub(exp, aux) : bits<16>;
+    let exp = binop add(exp, scale) : bits<16>;
+    // Binary search for the first midpoint above the input; exact ties
+    // choose the even code. E4M3 has 127 finite codes, E5M2 124.
+    let tmp = const 1 : bits<16>;
+    let e4m3 = cmp eq(format, tmp);
+    let lo = const 0 : bits<16>;
+    let hi = const 124 : bits<16>;
+    let tmp = const 127 : bits<16>;
+    let hi = select(e4m3, tmp, hi);
+    static for step in { 0, 1, 2, 3, 4, 5, 6 } {
+        let mid = binop add(lo, hi) : bits<16>;
+        let tmp = const 1 : bits<16>;
+        let mid = binop lshr(mid, tmp) : bits<16>;
+        expand storage_element(midpoints, mid, 32, 1) -> (word);
+        expand threshold(word) -> (threshold_sig, threshold_exp);
+        expand compare(sig, exp, threshold_sig, threshold_exp) -> (greater, equal, probe);
+        let probe = vec_extract(mid, 0) : bits<1>;
+        let probe = binop and(probe, equal) : bits<1>;
+        let greater = binop or(greater, probe) : bits<1>;
+        let equal = cmp ult(lo, hi);
+        let greater = binop and(greater, equal) : bits<1>;
+        let tmp = const 1 : bits<16>;
+        let tmp = binop add(mid, tmp) : bits<16>;
+        let lo = select(greater, tmp, lo);
+        let hi = select(greater, hi, mid);
+    }
+    let tmp = const 124 : bits<16>;
+    let aux = const 127 : bits<16>;
+    let tmp = select(e4m3, aux, tmp);
+    let overflow = cmp uge(lo, tmp);
+    expand storage_element(values, lo, 32, 1) -> (word);
+    expand threshold(word) -> (threshold_sig, threshold_exp);
+    expand compare(sig, exp, threshold_sig, threshold_exp) -> (greater, equal, probe);
+    let inexact = unop not(equal) : bits<1>;
+    let inexact = binop or(inexact, overflow) : bits<1>;
+    // Overflow saturates to the largest finite code under OSC, else infinity
+    // (E5M2) or the NaN-adjacent maximum (E4M3 has no infinity).
+    let tmp = const 124 : bits<16>;
+    let aux = const 127 : bits<16>;
+    let tmp = select(e4m3, aux, tmp);
+    let aux = const 1 : bits<16>;
+    let aux = binop sub(tmp, aux) : bits<16>;
+    let tmp = select(osc, aux, tmp);
+    let lo = select(overflow, tmp, lo);
+    let lo = select(infinite, tmp, lo);
+    let aux = const 0 : bits<16>;
+    let lo = select(zero, aux, lo);
+    let result = trunc(lo) : bits<8>;
+    let tmp = zext(sign) : bits<8>;
+    let aux = const 7 : bits<8>;
+    let tmp = binop shl(tmp, aux) : bits<8>;
+    let result = binop or(result, tmp) : bits<8>;
+    // NaN: the format's default NaN, negative under FPCR.AH.
+    let tmp = const 126 : bits<8>;
+    let aux = const 127 : bits<8>;
+    let tmp = select(e4m3, aux, tmp);
+    let aux = zext(ah) : bits<8>;
+    let ext = const 7 : bits<8>;
+    let aux = binop shl(aux, ext) : bits<8>;
+    let tmp = binop or(tmp, aux) : bits<8>;
+    let result = select(nan, tmp, result);
+    // Reserved F8D formats produce 0xFF and IOC.
+    let tmp = const 1 : bits<16>;
+    let bad_format = cmp ugt(format, tmp);
+    let tmp = const 255 : bits<8>;
+    let result = select(bad_format, tmp, result);
+    // Underflow before rounding, or after unconstrained rounding under AH.
+    let threshold_exp = const -14 : bits<16>;
+    let tmp = const -6 : bits<16>;
+    let threshold_exp = select(e4m3, tmp, threshold_exp);
+    let tiny = cmp slt(exp, threshold_exp);
+    let word = const 945815552 : bits<32>;
+    let tmp = const 1013972992 : bits<32>;
+    let word = select(e4m3, tmp, word);
+    expand threshold(word) -> (threshold_sig, threshold_exp);
+    expand compare(sig, exp, threshold_sig, threshold_exp) -> (greater, equal, probe);
+    let greater = binop or(greater, equal) : bits<1>;
+    let greater = unop not(greater) : bits<1>;
+    let tiny = select(ah, greater, tiny);
+    let tmp = binop or(inexact, ufe) : bits<1>;
+    let tiny = binop and(tiny, tmp) : bits<1>;
+    // ARM status: IOC 0, OFC 2, UFC 3, IXC 4.
+    let status = zext(snan) : bits<32>;
+    let tmp = zext(overflow) : bits<32>;
+    let aux = const 2 : bits<32>;
+    let tmp = binop shl(tmp, aux) : bits<32>;
+    let status = binop or(status, tmp) : bits<32>;
+    let tmp = zext(inexact) : bits<32>;
+    let aux = const 4 : bits<32>;
+    let tmp = binop shl(tmp, aux) : bits<32>;
+    let status = binop or(status, tmp) : bits<32>;
+    let tmp = zext(tiny) : bits<32>;
+    let aux = const 3 : bits<32>;
+    let tmp = binop shl(tmp, aux) : bits<32>;
+    let status = binop or(status, tmp) : bits<32>;
+    let tmp = binop or(nan, infinite) : bits<1>;
+    let tmp = binop or(tmp, zero) : bits<1>;
+    let aux = zext(snan) : bits<32>;
+    let status = select(tmp, aux, status);
+    let aux = const 1 : bits<32>;
+    let status = select(bad_format, aux, status);
+}
+
+// FP8ConvertFP of the byte `a` to half (or bfloat): table lookup of the
+// exact positive value, LSCALE, then exact (bfloat) or RNE-subnormal (half)
+// packing. Reserved formats produce the default NaN and IOC.
+fragment widen_element(a: value, ah: value, ufe: value, format: value, scale: value, values: value) -> (result, status) {
+    let sign = vec_extract(a, 7) : bits<1>;
+    let tmp = const 127 : bits<8>;
+    let tmp = binop and(a, tmp) : bits<8>;
+    let tmp = zext(tmp) : bits<16>;
+    let aux = const 1 : bits<16>;
+    let e4m3 = cmp eq(format, aux);
+    let aux = const 124 : bits<16>;
+    let infinite = cmp eq(tmp, aux);
+    let ext = const 0 : bits<1>;
+    let infinite = select(e4m3, ext, infinite);
+    let aux = const 124 : bits<16>;
+    let nan = cmp ugt(tmp, aux);
+    let aux = const 127 : bits<16>;
+    let ext = cmp eq(tmp, aux);
+    let nan = select(e4m3, ext, nan);
+    let snan = vec_extract(a, 1) : bits<1>;
+    let snan = unop not(snan) : bits<1>;
+    let ext = const 1 : bits<1>;
+    let snan = select(e4m3, ext, snan);
+    let snan = binop and(snan, nan) : bits<1>;
+    let aux = const 0 : bits<16>;
+    let zero = cmp eq(tmp, aux);
+    let aux = const 1 : bits<16>;
+    let bad_format = cmp ugt(format, aux);
+    expand storage_element(values, tmp, 32, 1) -> (word);
+    expand threshold(word) -> (threshold_sig, threshold_exp);
+    let threshold_exp = binop add(threshold_exp, scale) : bits<16>;
+    static if bfloat {
+        let tmp = const 127 : bits<16>;
+        let threshold_exp = binop add(threshold_exp, tmp) : bits<16>;
+        let result = zext(threshold_exp) : bits<16>;
+        let tmp = const 7 : bits<16>;
+        let result = binop shl(result, tmp) : bits<16>;
+        let tmp = const 16 : bits<32>;
+        let threshold_sig = binop lshr(threshold_sig, tmp) : bits<32>;
+        let threshold_sig = trunc(threshold_sig) : bits<16>;
+        let tmp = const 127 : bits<16>;
+        let threshold_sig = binop and(threshold_sig, tmp) : bits<16>;
+        let result = binop or(result, threshold_sig) : bits<16>;
+        let status = const 0 : bits<32>;
+    } else {
+        // Half: biased exponent, subnormal shift with RNE, then IXC/UFC.
+        let tmp = const 15 : bits<16>;
+        let threshold_exp = binop add(threshold_exp, tmp) : bits<16>;
+        let tmp = const 0 : bits<16>;
+        let tiny = cmp sle(threshold_exp, tmp);
+        let tmp = const 1 : bits<16>;
+        let aux = binop sub(tmp, threshold_exp) : bits<16>;
+        let tmp = const 0 : bits<16>;
+        let aux = binop smax(aux, tmp) : bits<16>;
+        let tmp = const 13 : bits<16>;
+        let aux = binop add(aux, tmp) : bits<16>;
+        let aux = zext(aux) : bits<128>;
+        let tmp = const 127 : bits<128>;
+        let aux = binop umin(aux, tmp) : bits<128>;
+        let threshold_sig = zext(threshold_sig) : bits<128>;
+        let kept = binop lshr(threshold_sig, aux) : bits<128>;
+        let tmp = const 1 : bits<128>;
+        let rest = binop shl(tmp, aux) : bits<128>;
+        let rest = binop sub(rest, tmp) : bits<128>;
+        let rest = binop and(rest, threshold_sig) : bits<128>;
+        let ext = binop sub_sat_u(aux, tmp) : bits<128>;
+        let ext = binop shl(tmp, ext) : bits<128>;
+        let greater = cmp ugt(rest, ext);
+        let equal = cmp eq(rest, ext);
+        let probe = vec_extract(kept, 0) : bits<1>;
+        let equal = binop and(equal, probe) : bits<1>;
+        let greater = binop or(greater, equal) : bits<1>;
+        let greater = zext(greater) : bits<128>;
+        let kept = binop add(kept, greater) : bits<128>;
+        let tmp = const 0 : bits<128>;
+        let inexact = cmp ne(rest, tmp);
+        let tmp = const 0 : bits<16>;
+        let threshold_exp = binop smax(threshold_exp, tmp) : bits<16>;
+        let result = zext(threshold_exp) : bits<16>;
+        let tmp = const 10 : bits<16>;
+        let result = binop shl(result, tmp) : bits<16>;
+        let kept = trunc(kept) : bits<16>;
+        let tmp = const 1023 : bits<16>;
+        let ext = binop and(kept, tmp) : bits<16>;
+        let kept = select(tiny, kept, ext);
+        let result = binop or(result, kept) : bits<16>;
+        let tmp = binop or(inexact, ufe) : bits<1>;
+        let tiny = binop and(tiny, tmp) : bits<1>;
+        let status = zext(inexact) : bits<32>;
+        let tmp = const 4 : bits<32>;
+        let status = binop shl(status, tmp) : bits<32>;
+        let tmp = zext(tiny) : bits<32>;
+        let aux = const 3 : bits<32>;
+        let tmp = binop shl(tmp, aux) : bits<32>;
+        let status = binop or(status, tmp) : bits<32>;
+    }
+    // Specials: infinity, zero, the sign, then the default NaN.
+    let tmp = const infinity : bits<16>;
+    let result = select(infinite, tmp, result);
+    let tmp = const 0 : bits<16>;
+    let result = select(zero, tmp, result);
+    let tmp = zext(sign) : bits<16>;
+    let aux = const 15 : bits<16>;
+    let tmp = binop shl(tmp, aux) : bits<16>;
+    let result = binop or(result, tmp) : bits<16>;
+    let tmp = zext(ah) : bits<16>;
+    let tmp = binop shl(tmp, aux) : bits<16>;
+    let aux = const default_nan : bits<16>;
+    let tmp = binop or(tmp, aux) : bits<16>;
+    let nan = binop or(nan, bad_format) : bits<1>;
+    let result = select(nan, tmp, result);
+    let tmp = binop or(nan, infinite) : bits<1>;
+    let tmp = binop or(tmp, zero) : bits<1>;
+    let aux = zext(snan) : bits<32>;
+    let status = select(tmp, aux, status);
+    let aux = const 1 : bits<32>;
+    let status = select(bad_format, aux, status);
+}
+
+// One destination register: per element, locate the source element (by
+// source pair for narrowings, by half/top position for widenings), convert
+// it, merge inactive or past-VL elements and record the ARM status.
+fragment convert_register(dest: value, next: value, trace: value, n0: value, n1: value, n2: value, n3: value, d0: value, elements: value, per_source: value, zero_upper: value, zero_element: value, ah: value, ufe: value, format: value, scale: value, osc: value, midpoints: value, values: value, reg: const) {
+    static for lane in 0 .. max {
+        let index = const lane : bits<16>;
+        static if narrow {
+            static if interleaved {
+                let tmp = const nsrc : bits<16>;
+                let pick = binop urem(index, tmp) : bits<16>;
+                let tmp = binop udiv(index, tmp) : bits<16>;
+            } else {
+                let pick = binop udiv(index, per_source) : bits<16>;
+                let tmp = binop urem(index, per_source) : bits<16>;
+            }
+            let window = snapshot(n0) : bits<2048>;
+            static if src2 {
+                let aux = const 1 : bits<16>;
+                let hit = cmp eq(pick, aux);
+                let window = select(hit, n1, window);
+            }
+            static if src4 {
+                let aux = const 1 : bits<16>;
+                let hit = cmp eq(pick, aux);
+                let window = select(hit, n1, window);
+                let aux = const 2 : bits<16>;
+                let hit = cmp eq(pick, aux);
+                let window = select(hit, n2, window);
+                let aux = const 3 : bits<16>;
+                let hit = cmp eq(pick, aux);
+                let window = select(hit, n3, window);
+            }
+            expand storage_element(window, tmp, bits, 0) -> (a);
+            expand narrow_element(a, ah, ufe, format, scale, osc, midpoints, values) -> (result, status);
+        } else {
+            static if fixed {
+                let tmp = const mul(top, 8) : bits<16>;
+                let tmp = binop add(tmp, index) : bits<16>;
+            }
+            static if sve {
+                let tmp = const 2 : bits<16>;
+                let tmp = binop mul(index, tmp) : bits<16>;
+                let aux = const top : bits<16>;
+                let tmp = binop add(tmp, aux) : bits<16>;
+            }
+            static if sme {
+                static if interleaved {
+                    let tmp = const 2 : bits<16>;
+                    let tmp = binop mul(index, tmp) : bits<16>;
+                    let aux = const reg : bits<16>;
+                    let tmp = binop add(tmp, aux) : bits<16>;
+                } else {
+                    let tmp = const reg : bits<16>;
+                    let tmp = binop mul(tmp, elements) : bits<16>;
+                    let tmp = binop add(tmp, index) : bits<16>;
+                }
+            }
+            expand storage_element(n0, tmp, 8, 0) -> (a);
+            expand widen_element(a, ah, ufe, format, scale, values) -> (result, status);
+        }
+        static if pair16 {
+            // SVE FCVTNB/FCVTNT write one byte of each halfword; FCVTNT
+            // keeps the bottom byte, FCVTNB zeroes the top byte.
+            static if top {
+                let old = vec_extract(d0, lane) : bits<16>;
+            } else {
+                let old = const 0 : bits<16>;
+            }
+            let result = vec_insert(old, result, top);
+        }
+        let active = cmp ult(index, elements);
+        let tmp = const 0 : bits<32>;
+        let status = select(active, status, tmp);
+        let trace = vec_insert(trace, status, lane);
+        static if wide_top {
+            let next = vec_insert(next, result, add(lane, 8));
+        } else {
+            let old = vec_extract(dest, lane) : bits<cell>;
+            let old = select(zero_upper, zero_element, old);
+            let result = select(active, result, old);
+            let next = vec_insert(next, result, lane);
+        }
+    }
+    static if fill {
+        // Advanced SIMD FCVTN with a 64-bit result zeroes the upper half.
+        static for lane in 0 .. fill {
+            let result = const 0 : bits<8>;
+            let next = vec_insert(next, result, add(lane, max));
+        }
+    }
+}
+
+// Parameters: mode flags (fixed/SVE/SME2); narrowing; the source format
+// width for narrowings (16 for widenings) and bfloat; F2/BF2 (second FP8
+// format); the element cell; source count, its x2/x4 flags and either; two
+// destinations; interleaved and top/second-half; the Advanced SIMD source
+// extent (else 0); storage width; elements per destination and the zero-fill
+// count; FCVTN2.4s and 16-bit-cell flags; the FPMR scale field width; the
+// narrowing source's fraction/exponent widths and bias; the widening result's
+// infinity and default NaN.
+template convert(fixed: width, sve: width, sme: width, narrow: width, bits: width, bfloat: width, second: width, cell: width, nsrc: width, src2: width, src4: width, several: width, dst2: width, interleaved: width, top: width, extent: width, storage: width, max: width, fill: width, wide_top: width, pair16: width, scale_width: width, frac: width, expbits: width, bias: width, infinity: width, default_nan: width) @identity("aarch64.fp8.convert") @no_hoist {
+    let sel = const lit(add(sve, mul(2, sme))) : bits<8>;
+    opaque () = access(sel) : bits<1>;
+    static if sme {
+        // SME2 vector forms: streaming SME2 with SME_F8F16, then SVL.
+        let sel = const 4162 : bits<16>;
+        let streaming = read reg SM : bits<1>;
+        let za = read reg ZA_EN : bits<1>;
+        opaque (vl) = storage_access(sel, streaming, za) : bits<16>;
+        let sel = const 128 : bits<16>;
+        let vl = binop umax(vl, sel) : bits<16>;
+        let sel = const 2048 : bits<16>;
+        let vl = binop umin(vl, sel) : bits<16>;
+    }
+    static if sve {
+        let sel = const 9 : bits<8>;
+        static for once in 0 .. 1 {
+            opaque (vl) = vector_length(sel) : bits<16>;
+            let sel = const 128 : bits<16>;
+            let vl = binop umax(vl, sel) : bits<16>;
+            let sel = const 2048 : bits<16>;
+            let vl = binop umin(vl, sel) : bits<16>;
+        }
+    }
+    static if fixed {
+        let vl = const 128 : bits<16>;
+    }
+    // Effective FPCR, FPMR fields and the format-selected lookup tables.
+    let fpcr = read reg FPCR : bits<32>;
+    opaque (fpcr) = bfloat_controls(fpcr) : bits<32>;
+    let fpmr = read reg FPMR : bits<64>;
+    let ah = vec_extract(fpcr, 1) : bits<1>;
+    let ufe = vec_extract(fpcr, 11) : bits<1>;
+    let osc = vec_extract(fpmr, 15) : bits<1>;
+    static if narrow {
+        let k = const 6 : bits<64>;
+    } else {
+        let k = const lit(mul(second, 3)) : bits<64>;
+    }
+    let format = binop lshr(fpmr, k) : bits<64>;
+    let format = trunc(format) : bits<3>;
+    let format = zext(format) : bits<16>;
+    static if narrow {
+        let k = const 24 : bits<64>;
+    } else {
+        let k = const lit(add(16, mul(second, 16))) : bits<64>;
+    }
+    let scale = binop lshr(fpmr, k) : bits<64>;
+    let scale = trunc(scale) : bits<scale_width>;
+    static if narrow {
+        let scale = sext(scale) : bits<16>;
+    } else {
+        let scale = zext(scale) : bits<16>;
+        let scale = unop neg(scale) : bits<16>;
+    }
+    let k = const 1 : bits<16>;
+    let e4m3 = cmp eq(format, k);
+    expand fp8_tables(e4m3) -> (midpoints, values);
+    let elements = const cell : bits<16>;
+    let elements = binop udiv(vl, elements) : bits<16>;
+    let source_extent = const extent : bits<16>;
+    static if fixed {
+    } else {
+        let source_extent = snapshot(vl) : bits<16>;
+    }
+    static if narrow {
+        let per_source = const bits : bits<16>;
+    } else {
+        let per_source = const 8 : bits<16>;
+    }
+    let per_source = binop udiv(source_extent, per_source) : bits<16>;
+    let zero_element = const 0 : bits<cell>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    // Sources follow the destinations in operand order; Advanced SIMD sources
+    // are widened into zeroed scalable storage. Absent registers are zero.
+    static if dst2 {
+        let n0 = read operand 2 : bits<storage>;
+    } else {
+        let n0 = read operand 1 : bits<storage>;
+    }
+    static if fixed {
+        let wide = const 0 : bits<2048>;
+        let wide = vec_insert(wide, n0, 0);
+        let n0 = snapshot(wide) : bits<2048>;
+    }
+    let d0 = read operand 0 : bits<storage>;
+    let t0 = const 0 : bits<8192>;
+    static if several {
+        static if dst2 {
+            let n1 = read operand 3 : bits<storage>;
+        } else {
+            let n1 = read operand 2 : bits<storage>;
+        }
+        static if fixed {
+            let wide = const 0 : bits<2048>;
+            let wide = vec_insert(wide, n1, 0);
+            let n1 = snapshot(wide) : bits<2048>;
+        }
+    } else {
+        let n1 = const 0 : bits<2048>;
+    }
+    static if dst2 {
+        let d1 = read operand 1 : bits<storage>;
+    } else {
+        let d1 = const 0 : bits<storage>;
+    }
+    let t1 = const 0 : bits<8192>;
+    static if src4 {
+        let n2 = read operand 3 : bits<storage>;
+    } else {
+        let n2 = const 0 : bits<2048>;
+    }
+    let d2 = const 0 : bits<storage>;
+    let t2 = const 0 : bits<8192>;
+    static if src4 {
+        let n3 = read operand 4 : bits<storage>;
+    } else {
+        let n3 = const 0 : bits<2048>;
+    }
+    let d3 = const 0 : bits<storage>;
+    let t3 = const 0 : bits<8192>;
+    let next0 = snapshot(d0) : bits<storage>;
+    expand convert_register(d0, next0, t0, n0, n1, n2, n3, d0, elements, per_source, zero_upper, zero_element, ah, ufe, format, scale, osc, midpoints, values, 0);
+    static if dst2 {
+        let next1 = snapshot(d1) : bits<storage>;
+        expand convert_register(d1, next1, t1, n0, n1, n2, n3, d0, elements, per_source, zero_upper, zero_element, ah, ufe, format, scale, osc, midpoints, values, 1);
+    }
+    // FPSR update and guest FP-exception delivery, then the commits.
+    let shape = const lit(add(add(add(narrow, shl(bfloat, 1)), add(shl(second, 2), shl(interleaved, 3))), add(shl(top, 4), shl(add(sve, mul(2, sme)), 8)))) : bits<16>;
+    let source_bits = const bits : bits<16>;
+    let cell_bits = const cell : bits<16>;
+    let registers = const lit(add(nsrc, shl(add(1, dst2), 8))) : bits<16>;
+    opaque (raised) = effects(shape, vl, source_bits, cell_bits, registers, source_extent, fpcr, fpmr, n0, n1, n2, n3, d0, d1, d2, d3, t0, t1, t2, t3) : bits<32>;
+    let fpsr = read reg FPSR : bits<32>;
+    let fpsr = binop or(fpsr, raised) : bits<32>;
+    write reg FPSR <- fpsr : bits<32>;
+    write operand 0 <- next0;
+    static if dst2 {
+        write operand 1 <- next1;
+    }
+    finish fallthrough;
+}
+
+// Advanced SIMD: <MNEMONIC>.<source arrangement>.
+program FCVTN_4H route "FCVTN.4h" = convert(1, 0, 0, 1, 16, 0, 0, 8, 2, 1, 0, 1, 0, 0, 0, 64, 128, 8, 8, 0, 0, 5, 10, 5, 15, 0, 0);
+program FCVTN_8H route "FCVTN.8h" = convert(1, 0, 0, 1, 16, 0, 0, 8, 2, 1, 0, 1, 0, 0, 0, 128, 128, 16, 0, 0, 0, 5, 10, 5, 15, 0, 0);
+program FCVTN_4S route "FCVTN.4s" = convert(1, 0, 0, 1, 32, 0, 0, 8, 2, 1, 0, 1, 0, 0, 0, 128, 128, 8, 8, 0, 0, 8, 23, 8, 127, 0, 0);
+program FCVTN2_4S route "FCVTN2.4s" = convert(1, 0, 0, 1, 32, 0, 0, 8, 2, 1, 0, 1, 0, 0, 1, 128, 128, 8, 0, 1, 0, 8, 23, 8, 127, 0, 0);
+program F1CVTL_8B route "F1CVTL.8b" = convert(1, 0, 0, 0, 16, 0, 0, 16, 1, 0, 0, 0, 0, 0, 0, 64, 128, 8, 0, 0, 0, 4, 0, 0, 0, 0x7c00, 0x7e00);
+program F1CVTL2_16B route "F1CVTL2.16b" = convert(1, 0, 0, 0, 16, 0, 0, 16, 1, 0, 0, 0, 0, 0, 1, 128, 128, 8, 0, 0, 0, 4, 0, 0, 0, 0x7c00, 0x7e00);
+program F2CVTL_8B route "F2CVTL.8b" = convert(1, 0, 0, 0, 16, 0, 1, 16, 1, 0, 0, 0, 0, 0, 0, 64, 128, 8, 0, 0, 0, 4, 0, 0, 0, 0x7c00, 0x7e00);
+program F2CVTL2_16B route "F2CVTL2.16b" = convert(1, 0, 0, 0, 16, 0, 1, 16, 1, 0, 0, 0, 0, 0, 1, 128, 128, 8, 0, 0, 0, 4, 0, 0, 0, 0x7c00, 0x7e00);
+program BF1CVTL_8B route "BF1CVTL.8b" = convert(1, 0, 0, 0, 16, 1, 0, 16, 1, 0, 0, 0, 0, 0, 0, 64, 128, 8, 0, 0, 0, 6, 0, 0, 0, 0x7f80, 0x7fc0);
+program BF1CVTL2_16B route "BF1CVTL2.16b" = convert(1, 0, 0, 0, 16, 1, 0, 16, 1, 0, 0, 0, 0, 0, 1, 128, 128, 8, 0, 0, 0, 6, 0, 0, 0, 0x7f80, 0x7fc0);
+program BF2CVTL_8B route "BF2CVTL.8b" = convert(1, 0, 0, 0, 16, 1, 1, 16, 1, 0, 0, 0, 0, 0, 0, 64, 128, 8, 0, 0, 0, 6, 0, 0, 0, 0x7f80, 0x7fc0);
+program BF2CVTL2_16B route "BF2CVTL2.16b" = convert(1, 0, 0, 0, 16, 1, 1, 16, 1, 0, 0, 0, 0, 0, 1, 128, 128, 8, 0, 0, 0, 6, 0, 0, 0, 0x7f80, 0x7fc0);
+
+// SVE2: <MNEMONIC>.z.
+program F1CVT_Z route "F1CVT.z" = convert(0, 1, 0, 0, 16, 0, 0, 16, 1, 0, 0, 0, 0, 0, 0, 0, 2048, 128, 0, 0, 0, 4, 0, 0, 0, 0x7c00, 0x7e00);
+program F1CVTLT_Z route "F1CVTLT.z" = convert(0, 1, 0, 0, 16, 0, 0, 16, 1, 0, 0, 0, 0, 0, 1, 0, 2048, 128, 0, 0, 0, 4, 0, 0, 0, 0x7c00, 0x7e00);
+program F2CVT_Z route "F2CVT.z" = convert(0, 1, 0, 0, 16, 0, 1, 16, 1, 0, 0, 0, 0, 0, 0, 0, 2048, 128, 0, 0, 0, 4, 0, 0, 0, 0x7c00, 0x7e00);
+program F2CVTLT_Z route "F2CVTLT.z" = convert(0, 1, 0, 0, 16, 0, 1, 16, 1, 0, 0, 0, 0, 0, 1, 0, 2048, 128, 0, 0, 0, 4, 0, 0, 0, 0x7c00, 0x7e00);
+program BF1CVT_Z route "BF1CVT.z" = convert(0, 1, 0, 0, 16, 1, 0, 16, 1, 0, 0, 0, 0, 0, 0, 0, 2048, 128, 0, 0, 0, 6, 0, 0, 0, 0x7f80, 0x7fc0);
+program BF1CVTLT_Z route "BF1CVTLT.z" = convert(0, 1, 0, 0, 16, 1, 0, 16, 1, 0, 0, 0, 0, 0, 1, 0, 2048, 128, 0, 0, 0, 6, 0, 0, 0, 0x7f80, 0x7fc0);
+program BF2CVT_Z route "BF2CVT.z" = convert(0, 1, 0, 0, 16, 1, 1, 16, 1, 0, 0, 0, 0, 0, 0, 0, 2048, 128, 0, 0, 0, 6, 0, 0, 0, 0x7f80, 0x7fc0);
+program BF2CVTLT_Z route "BF2CVTLT.z" = convert(0, 1, 0, 0, 16, 1, 1, 16, 1, 0, 0, 0, 0, 0, 1, 0, 2048, 128, 0, 0, 0, 6, 0, 0, 0, 0x7f80, 0x7fc0);
+program FCVTN_Z route "FCVTN.z" = convert(0, 1, 0, 1, 16, 0, 0, 8, 2, 1, 0, 1, 0, 1, 0, 0, 2048, 256, 0, 0, 0, 5, 10, 5, 15, 0, 0);
+program BFCVTN_Z route "BFCVTN.z" = convert(0, 1, 0, 1, 16, 1, 0, 8, 2, 1, 0, 1, 0, 1, 0, 0, 2048, 256, 0, 0, 0, 8, 7, 8, 127, 0, 0);
+program FCVTNB_Z route "FCVTNB.z" = convert(0, 1, 0, 1, 32, 0, 0, 16, 2, 1, 0, 1, 0, 1, 0, 0, 2048, 128, 0, 0, 1, 8, 23, 8, 127, 0, 0);
+program FCVTNT_Z route "FCVTNT.z" = convert(0, 1, 0, 1, 32, 0, 0, 16, 2, 1, 0, 1, 0, 1, 1, 0, 2048, 128, 0, 0, 1, 8, 23, 8, 127, 0, 0);
+
+// SME2 multi-vector: <MNEMONIC>.x2/.x4.
+program FCVT_X2 route "FCVT.x2" = convert(0, 0, 1, 1, 16, 0, 0, 8, 2, 1, 0, 1, 0, 0, 0, 0, 2048, 256, 0, 0, 0, 5, 10, 5, 15, 0, 0);
+program FCVT_X4 route "FCVT.x4" = convert(0, 0, 1, 1, 32, 0, 0, 8, 4, 0, 1, 1, 0, 0, 0, 0, 2048, 256, 0, 0, 0, 8, 23, 8, 127, 0, 0);
+program FCVTN_X4 route "FCVTN.x4" = convert(0, 0, 1, 1, 32, 0, 0, 8, 4, 0, 1, 1, 0, 1, 0, 0, 2048, 256, 0, 0, 0, 8, 23, 8, 127, 0, 0);
+program BFCVT_X2 route "BFCVT.x2" = convert(0, 0, 1, 1, 16, 1, 0, 8, 2, 1, 0, 1, 0, 0, 0, 0, 2048, 256, 0, 0, 0, 8, 7, 8, 127, 0, 0);
+program F1CVT_X2 route "F1CVT.x2" = convert(0, 0, 1, 0, 16, 0, 0, 16, 1, 0, 0, 0, 1, 0, 0, 0, 2048, 128, 0, 0, 0, 4, 0, 0, 0, 0x7c00, 0x7e00);
+program F1CVTL_X2 route "F1CVTL.x2" = convert(0, 0, 1, 0, 16, 0, 0, 16, 1, 0, 0, 0, 1, 1, 0, 0, 2048, 128, 0, 0, 0, 4, 0, 0, 0, 0x7c00, 0x7e00);
+program F2CVT_X2 route "F2CVT.x2" = convert(0, 0, 1, 0, 16, 0, 1, 16, 1, 0, 0, 0, 1, 0, 0, 0, 2048, 128, 0, 0, 0, 4, 0, 0, 0, 0x7c00, 0x7e00);
+program F2CVTL_X2 route "F2CVTL.x2" = convert(0, 0, 1, 0, 16, 0, 1, 16, 1, 0, 0, 0, 1, 1, 0, 0, 2048, 128, 0, 0, 0, 4, 0, 0, 0, 0x7c00, 0x7e00);
+program BF1CVT_X2 route "BF1CVT.x2" = convert(0, 0, 1, 0, 16, 1, 0, 16, 1, 0, 0, 0, 1, 0, 0, 0, 2048, 128, 0, 0, 0, 6, 0, 0, 0, 0x7f80, 0x7fc0);
+program BF1CVTL_X2 route "BF1CVTL.x2" = convert(0, 0, 1, 0, 16, 1, 0, 16, 1, 0, 0, 0, 1, 1, 0, 0, 2048, 128, 0, 0, 0, 6, 0, 0, 0, 0x7f80, 0x7fc0);
+program BF2CVT_X2 route "BF2CVT.x2" = convert(0, 0, 1, 0, 16, 1, 1, 16, 1, 0, 0, 0, 1, 0, 0, 0, 2048, 128, 0, 0, 0, 6, 0, 0, 0, 0x7f80, 0x7fc0);
+program BF2CVTL_X2 route "BF2CVTL.x2" = convert(0, 0, 1, 0, 16, 1, 1, 16, 1, 0, 0, 0, 1, 1, 0, 0, 2048, 128, 0, 0, 0, 6, 0, 0, 0, 0x7f80, 0x7fc0);

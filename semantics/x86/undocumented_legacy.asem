@@ -1,0 +1,249 @@
+language asem 1.0;
+module x86.undocumented_legacy;
+import "registers.asem";
+
+// Instructions iced decodes only under an opt-in decoder personality that
+// belong to a single research chip, to undocumented debug microcode, or to
+// the 8086/8088 alone.
+//
+// CL1INVMB (`0F 0A`, `DecoderOptions::CL1INVMB`, iced 16/32-bit):
+//   Intel Labs Single-chip Cloud Computer (SCC, 48 P54C cores). Sources: SCC
+//   External Architecture Specification rev. 1.1, section 4.2.1 and section
+//   10.1.1 "Instruction CL1INVMB"; SCC Programmer's Guide rev. 0.61. "The
+//   instruction CL1INVMB invalidates all lines in the L1 cache that contain
+//   message buffer data" (lines tagged MPBT, a memory type selected by the PMB
+//   bit 7 of the page-table entry). "The MESI state of the cache line goes to
+//   INVALID in any case. If the line was modified, the data will not be
+//   written back into memory before invalidation; the data are lost." It has
+//   no operands and no register or flag effect. What it does to memory --
+//   discarding unwritten MPBT stores and making later MPBT loads observe the
+//   message-passing buffer, which other cores write without coherence -- is
+//   a function of the L1 tag state and of other cores, so it is a structured
+//   opaque boundary with `memory: unknown` and no register edges. The SCC
+//   documents no fault for it; that is left `unknown`.
+//
+// RDUDBG / WRUDBG (`0F 0E` / `0F 0F`, `DecoderOptions::UDBG`, iced
+// 16/32/64-bit): undocumented Intel microarchitecture-debug read/write.
+// Source: M. Ermolov, D. Sklyarov, M. Goryachy, "Undocumented x86
+// instructions to control the CPU at the microarchitecture level in modern
+// Intel processors" (chip-red-pill/udbgInstr, 2021), sections 2-3, from the
+// Goldmont microcode (MSROM entries U0b58 / U0660):
+//   * udbgrd: RCX is the command selecting the source (CRBUS, System Agent
+//     register, URAM, I/O port of 8/16/32/64 bits, staging buffer), RAX the
+//     address within it. RDX receives up to 64 bits of read data and RBX its
+//     high 32 bits (for the System Agent command, the bus response code
+//     instead): `rdx := ZEROEXT_DSZ64(tmp10)`, `rbx := SHR_DSZ64(tmp10, 32)`.
+//   * udbgwr: RCX command, RAX address, RDX:RBX the data (RBX the bus opcode
+//     for command C8h). RBX receives the bus response for the System Agent
+//     commands and RDX for the PCU IOSF-SB command; otherwise both keep their
+//     input value. Command D8h calls an arbitrary MSROM address with the
+//     architectural registers (other than RCX and RAX) passed through, so a
+//     write may change any register, flag or memory.
+//   * Both raise #UD unless enabled by MSR 1E6h bit 9 on a processor in the
+//     Red Unlock debug state (or from the #MC handler); the paper reports
+//     they are decoded in every mode.
+// The data come from microarchitectural state outside the architectural
+// model, so both are structured opaque boundaries: the sourced register
+// edges are explicit, the flags are not documented and are declared as a
+// conservative clobber, and the #UD gate is declared as a possible fault. The
+// registers are the 64-bit ones in 64-bit mode and their 32-bit halves
+// elsewhere, as for every implicit-GPR instruction.
+//
+// POP CS (`0F` on the 8086/8088 only; from the 80186/80286 on `0F` is the
+// two-byte escape): decoded by `IcedX86DecoderWithOptions::POP_CS`, the 8086
+// decoder personality, in 16-bit mode only. Source: K. Shirriff, "Undocumented
+// 8086 instructions, explained by the microcode" (righto.com, 2023): the POP
+// sreg microcode is selected by the opcode pattern 000??111, which matches
+// `0F` as well as 07/17/1F, so `0F` runs the common sequence "SP -> IND;
+// R SS,P2 (read from the stack, IND + 2); IND -> SP; OPR -> N" with N = CS:
+// the selector is popped from SS:SP, SP advances by two, and CS is replaced
+// while IP is not -- execution continues at the next instruction's IP in the
+// new code segment, so it is a far transfer. The 8086 has no protected mode
+// and no invalid-opcode trap. Under the default flat segmentation model the
+// CS selector is written and the transfer is `mode dynamic` (the linear
+// target is a function of the new CS); under
+// `SegmentationModel::Architectural` the native route in `segmentation.rs`
+// additionally loads the real-address-mode CS base `selector << 4`.
+// The same source notes that segment pops do not flush the 8086's prefetch
+// queue, so bytes already prefetched after POP CS still execute from the old
+// segment. That is the prefetch-queue staleness the model leaves out for
+// every 8086 instruction (as for self-modifying code): instruction fetch here
+// is architectural, from CS:IP after the instruction retires.
+
+opaque intrinsic scc_cl1invmb {
+    identity: "x86.scc.cl1invmb";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic udbg_read {
+    identity: "x86.intel.udbgrd";
+    revision: 0;
+    reason: external_environment;
+    // The command (RCX) and the address (RAX).
+    inputs: (state_selector, value);
+    // The read data (RDX) and its high half or bus response (RBX).
+    outputs: (value unknown, value unknown);
+    registers: (all_flags conservative_clobber);
+    memory: none;
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, registers, flags, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_flag_detail, missing_fault_detail);
+    };
+}
+
+opaque intrinsic udbg_write {
+    identity: "x86.intel.udbgwr";
+    revision: 0;
+    reason: external_environment;
+    // The command (RCX), the address (RAX), and the data RDX:RBX.
+    inputs: (state_selector, value, value, value);
+    // RDX and RBX after the write: a bus response or the input value.
+    outputs: (value unknown, value unknown);
+    registers: (all_registers read, all_registers conservative_clobber, all_flags conservative_clobber);
+    memory: unknown;
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, registers, flags, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_flag_detail, missing_fault_detail);
+    };
+}
+
+template cl1invmb() {
+    opaque () = scc_cl1invmb() : bits<1>;
+    finish fallthrough;
+}
+
+template rdudbg() {
+    static if long_mode {
+        let command = read reg RCX : bits<64>;
+        let address = read reg RAX : bits<64>;
+        opaque (data, high) = udbg_read(command, address) : bits<64>;
+        write reg RDX <- data : bits<64>;
+        write reg RBX <- high : bits<64>;
+    } else {
+        let command = read reg RCX : bits<32>;
+        let address = read reg RAX : bits<32>;
+        opaque (data, high) = udbg_read(command, address) : bits<32>;
+        write reg RDX <- data : bits<32>;
+        write reg RBX <- high : bits<32>;
+    }
+    finish fallthrough;
+}
+
+template wrudbg() {
+    static if long_mode {
+        let command = read reg RCX : bits<64>;
+        let address = read reg RAX : bits<64>;
+        let data_low = read reg RDX : bits<64>;
+        let data_high = read reg RBX : bits<64>;
+        opaque (new_rdx, new_rbx) = udbg_write(command, address, data_low, data_high) : bits<64>;
+        write reg RDX <- new_rdx : bits<64>;
+        write reg RBX <- new_rbx : bits<64>;
+    } else {
+        let command = read reg RCX : bits<32>;
+        let address = read reg RAX : bits<32>;
+        let data_low = read reg RDX : bits<32>;
+        let data_high = read reg RBX : bits<32>;
+        opaque (new_rdx, new_rbx) = udbg_write(command, address, data_low, data_high) : bits<32>;
+        write reg RDX <- new_rdx : bits<32>;
+        write reg RBX <- new_rbx : bits<32>;
+    }
+    finish fallthrough;
+}
+
+// 8086 POP CS. The stack is 16-bit (`addr_width` is 16 in the only mode the
+// form admits); the IP does not change, so the continuation offset is the
+// next instruction's 16-bit IP under the new CS.
+template pop_cs() {
+    let sp = read reg stack_pointer : bits<addr_width>;
+    let selector = load(sp) : bits<16>;
+    let slot = const 2 : bits<addr_width>;
+    let new_sp = binop add(sp, slot) : bits<addr_width>;
+    write reg stack_pointer <- new_sp : bits<addr_width>;
+    write operand 0 <- selector;
+    let next_ip = const next_addr : bits<16>;
+    let target = zext(next_ip) : bits<64>;
+    jump indirect(target) mode dynamic;
+}
+
+program CL1INVMB route "CL1INVMB" = cl1invmb();
+program RDUDBG route "RDUDBG" = rdudbg();
+program WRUDBG route "WRUDBG" = wrudbg();
+program POP_CS route "POP_CS" = pop_cs();
+
+form CL1INVMB for CL1INVMB {
+    decoder "Cl1invmb";
+    family legacy;
+    modes(16, 32);
+    lowering system;
+}
+form RDUDBG for RDUDBG {
+    decoder "Rdudbg";
+    family legacy;
+    modes(16, 32, 64);
+    lowering privileged_system;
+    implicit "RCX" reg read gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RDX" reg write gpr : bits<64>;
+    implicit "RBX" reg write gpr : bits<64>;
+}
+form WRUDBG for WRUDBG {
+    decoder "Wrudbg";
+    family legacy;
+    modes(16, 32, 64);
+    lowering privileged_system;
+    implicit "RCX" reg read gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "RBX" reg read_write gpr : bits<64>;
+    implicit "REGISTERS" state read_write;
+}
+form POPW_CS for POP_CS {
+    decoder "Popw_CS";
+    family legacy;
+    modes(16);
+    lowering control_transfer;
+    operand 0 write reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}

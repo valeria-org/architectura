@@ -1,0 +1,643 @@
+language asem 1.0;
+module x86.x87_control_remaining;
+import "registers.asem";
+
+// The x87 transcendental routes FSIN/FCOS/F2XM1/FPATAN/FYL2X/FYL2XP1/FSINCOS/
+// FPTAN (and the `.ir` expansions selected by `OpaqueExpansion::math`).  Every
+// other x87 mnemonic is owned by the exact `archsem-x86/src/x87_exact.rs`
+// routes.  The x87 register stack is dynamically selected by TOP, so the
+// hidden stack dataflow is represented by typed opaque operation-family
+// descriptors; TOP, the C2 range bit, tags, and push/pop ordering remain
+// explicit in the Asem stream.
+//
+// Audit boundary:
+// - Numeric transcendental results remain opaque because the language has no
+//   IEEE x87 transcendental, precision-exception, or argument-reduction
+//   primitive.
+// - FSIN/FCOS/FSINCOS/FPTAN's argument range check is exact at the state level:
+//   C2 is the range classifier's output, and the same bit (inverted) gates the
+//   ST(0) overwrite, the push, and the TOP commit, so an out-of-range operand
+//   changes nothing but C2.
+// - Stack intrinsics: `x87.stack.read` and `x87.stack.write` are the
+//   unconditional TOP-relative accessors; `x87.stack.write_cond` is the
+//   predicated write the range gate above needs, and is a no-op when its
+//   predicate is 0.
+
+// Deliver a pending unmasked x87 exception as #MF before executing any
+// transcendental instruction.
+fragment pending_mf() {
+    let cw = read reg FPCW : bits<16>;
+    let sw = read reg FPSW : bits<16>;
+    let masks = cw[5:0];
+    let open = binop xor(masks, (const 0x3f : bits<6>)) : bits<6>;
+    let pending_bits = binop and(sw[5:0], open) : bits<6>;
+    let pending = cmp ne(pending_bits, (const 0 : bits<6>));
+    fault MF when pending;
+}
+
+// Keep FPSW[13:11] synchronized with X87_TOP whenever TOP changes.
+fragment sync_fpsw_top(new_top: bits<8>) {
+    write field FPSW.TOP <- (new_top[2:0]);
+}
+
+// Architectural 2-bit x87 tag for an 80-bit value: 00 valid normal, 01 zero,
+// 10 special (NaN, infinity, denormal, pseudo-denormal, unnormal).
+fragment tag_of_80(v: bits<80>) -> (tag) {
+    let exp_raw = vec_extract(v, 4) : bits<16>;
+    let exp_mask = const 0x7fff : bits<16>;
+    let exp = binop and(exp_raw, exp_mask) : bits<16>;
+    let sig = trunc(v) : bits<64>;
+    let zero16 = const 0 : bits<16>;
+    let zero64 = const 0 : bits<64>;
+    let exp_zero = cmp eq(exp, zero16);
+    let exp_max = cmp eq(exp, exp_mask);
+    let sig_zero = cmp eq(sig, zero64);
+    let is_zero = binop and(exp_zero, sig_zero) : bits<1>;
+    let j_set = cmp slt(sig, zero64);
+    let not_exp_zero = unop not(exp_zero) : bits<1>;
+    let not_exp_max = unop not(exp_max) : bits<1>;
+    let mid_exp = binop and(not_exp_zero, not_exp_max) : bits<1>;
+    let is_normal = binop and(mid_exp, j_set) : bits<1>;
+    let tag_valid = const 0 : bits<16>;
+    let tag_zero = const 1 : bits<16>;
+    let tag_special = const 2 : bits<16>;
+    let non_normal = select(is_zero, tag_zero, tag_special);
+    let tag = select(is_normal, tag_valid, non_normal);
+}
+
+// Update the 2-bit tag for physical slot `slot_idx` in FPTW when `enable` is 1.
+fragment write_tag_cond(slot_idx: bits<8>, v: bits<80>, enable: bits<1>) {
+    expand tag_of_80(v) -> (tag);
+    let one8 = const 1 : bits<8>;
+    let shift8 = binop shl(slot_idx, one8) : bits<8>;
+    let shift16 = zext(shift8) : bits<16>;
+    let three = const 3 : bits<16>;
+    let field_mask = binop shl(three, shift16) : bits<16>;
+    let field_val = binop shl(tag, shift16) : bits<16>;
+    let old_tw = read reg FPTW : bits<16>;
+    let cleared = binop andnot(old_tw, field_mask) : bits<16>;
+    let updated = binop or(cleared, field_val) : bits<16>;
+    let committed_tw = select(enable, updated, old_tw);
+    write reg FPTW <- committed_tw : bits<16>;
+}
+
+opaque intrinsic x87_stack_read {
+    identity: "x87.stack.read";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value);
+    outputs: (value unknown);
+    registers: (all_registers read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, registers, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic x87_stack_write {
+    identity: "x87.stack.write";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value);
+    outputs: ();
+    registers: (all_registers conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, registers, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic x87_stack_write_cond {
+    identity: "x87.stack.write_cond";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value, predicate);
+    outputs: ();
+    registers: (all_registers conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, registers, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic x87_trig_range {
+    identity: "x87.transcendental.range";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value);
+    outputs: (value unknown);
+    registers: (all_registers read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, registers, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic x87_unary {
+    identity: "x87.transcendental.unary";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value);
+    outputs: (value unknown);
+    registers: (all_registers read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, registers, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic x87_binary {
+    identity: "x87.transcendental.binary";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value, value);
+    outputs: (value unknown);
+    registers: (all_registers read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, registers, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic x87_split {
+    identity: "x87.transcendental.split";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value);
+    outputs: (value unknown, value unknown);
+    registers: (all_registers read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, registers, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+template fsin() {
+    expand pending_mf();
+    let top = read reg X87_TOP : bits<8>;
+    let mask = const 7 : bits<8>;
+    let index = binop and(top, mask) : bits<8>;
+    opaque (value) = x87_stack_read(index) : bits<80>;
+    opaque (out_of_range) = x87_trig_range(value) : bits<1>;
+    // Out of range the architecture leaves ST(0) alone, so the result write is
+    // predicated rather than unconditional.
+    let in_range = unop not(out_of_range) : bits<1>;
+    let operation = const 0 : bits<8>;
+    opaque (result) = x87_unary(value, operation) : bits<80>;
+    opaque () = x87_stack_write_cond(index, result, in_range) : bits<1>;
+    write field FPSW.C2 <- out_of_range;
+    expand write_tag_cond(index, result, in_range);
+    finish fallthrough;
+}
+
+template fcos() {
+    expand pending_mf();
+    let top = read reg X87_TOP : bits<8>;
+    let mask = const 7 : bits<8>;
+    let index = binop and(top, mask) : bits<8>;
+    opaque (value) = x87_stack_read(index) : bits<80>;
+    opaque (out_of_range) = x87_trig_range(value) : bits<1>;
+    // Out of range the architecture leaves ST(0) alone, so the result write is
+    // predicated rather than unconditional.
+    let in_range = unop not(out_of_range) : bits<1>;
+    let operation = const 1 : bits<8>;
+    opaque (result) = x87_unary(value, operation) : bits<80>;
+    opaque () = x87_stack_write_cond(index, result, in_range) : bits<1>;
+    write field FPSW.C2 <- out_of_range;
+    expand write_tag_cond(index, result, in_range);
+    finish fallthrough;
+}
+
+template f2xm1() {
+    expand pending_mf();
+    let top = read reg X87_TOP : bits<8>;
+    let mask = const 7 : bits<8>;
+    let index = binop and(top, mask) : bits<8>;
+    opaque (value) = x87_stack_read(index) : bits<80>;
+    let operation = const 2 : bits<8>;
+    opaque (result) = x87_unary(value, operation) : bits<80>;
+    opaque () = x87_stack_write(index, result) : bits<1>;
+    let always = const 1 : bits<1>;
+    expand write_tag_cond(index, result, always);
+    finish fallthrough;
+}
+
+template fpatan() {
+    expand pending_mf();
+    let top = read reg X87_TOP : bits<8>;
+    let mask = const 7 : bits<8>;
+    let index = binop and(top, mask) : bits<8>;
+    let one = const 1 : bits<8>;
+    let second_raw = binop add(top, one) : bits<8>;
+    let second_index = binop and(second_raw, mask) : bits<8>;
+    opaque (lhs) = x87_stack_read(index) : bits<80>;
+    opaque (rhs) = x87_stack_read(second_index) : bits<80>;
+    let operation = const 0 : bits<8>;
+    opaque (result) = x87_binary(rhs, lhs, operation) : bits<80>;
+    opaque () = x87_stack_write(second_index, result) : bits<1>;
+    let always = const 1 : bits<1>;
+    expand write_tag_cond(second_index, result, always);
+    let next_top = binop add(top, one) : bits<8>;
+    let popped_top = binop and(next_top, mask) : bits<8>;
+    // The pop marks the vacated slot — old ST(0) — empty (11b) in the packed tag
+    // word.
+    let tag_shift = binop shl(index, one) : bits<8>;
+    let tag_shift_wide = zext(tag_shift) : bits<16>;
+    let empty = const 3 : bits<16>;
+    let empty_mask = binop shl(empty, tag_shift_wide) : bits<16>;
+    let tags = read reg FPTW : bits<16>;
+    let new_tags = binop or(tags, empty_mask) : bits<16>;
+    write reg FPTW <- new_tags : bits<16>;
+    write reg X87_TOP <- popped_top : bits<8>;
+    expand sync_fpsw_top(popped_top);
+    finish fallthrough;
+}
+
+template fyl2x() {
+    expand pending_mf();
+    let top = read reg X87_TOP : bits<8>;
+    let mask = const 7 : bits<8>;
+    let index = binop and(top, mask) : bits<8>;
+    let one = const 1 : bits<8>;
+    let second_raw = binop add(top, one) : bits<8>;
+    let second_index = binop and(second_raw, mask) : bits<8>;
+    opaque (lhs) = x87_stack_read(index) : bits<80>;
+    opaque (rhs) = x87_stack_read(second_index) : bits<80>;
+    let operation = const 1 : bits<8>;
+    opaque (result) = x87_binary(rhs, lhs, operation) : bits<80>;
+    opaque () = x87_stack_write(second_index, result) : bits<1>;
+    let always = const 1 : bits<1>;
+    expand write_tag_cond(second_index, result, always);
+    let next_top = binop add(top, one) : bits<8>;
+    let popped_top = binop and(next_top, mask) : bits<8>;
+    // The pop marks the vacated slot — old ST(0) — empty (11b) in the packed tag
+    // word.
+    let tag_shift = binop shl(index, one) : bits<8>;
+    let tag_shift_wide = zext(tag_shift) : bits<16>;
+    let empty = const 3 : bits<16>;
+    let empty_mask = binop shl(empty, tag_shift_wide) : bits<16>;
+    let tags = read reg FPTW : bits<16>;
+    let new_tags = binop or(tags, empty_mask) : bits<16>;
+    write reg FPTW <- new_tags : bits<16>;
+    write reg X87_TOP <- popped_top : bits<8>;
+    expand sync_fpsw_top(popped_top);
+    finish fallthrough;
+}
+
+template fyl2xp1() {
+    expand pending_mf();
+    let top = read reg X87_TOP : bits<8>;
+    let mask = const 7 : bits<8>;
+    let index = binop and(top, mask) : bits<8>;
+    let one = const 1 : bits<8>;
+    let second_raw = binop add(top, one) : bits<8>;
+    let second_index = binop and(second_raw, mask) : bits<8>;
+    opaque (lhs) = x87_stack_read(index) : bits<80>;
+    opaque (rhs) = x87_stack_read(second_index) : bits<80>;
+    let operation = const 2 : bits<8>;
+    opaque (result) = x87_binary(rhs, lhs, operation) : bits<80>;
+    opaque () = x87_stack_write(second_index, result) : bits<1>;
+    let always = const 1 : bits<1>;
+    expand write_tag_cond(second_index, result, always);
+    let next_top = binop add(top, one) : bits<8>;
+    let popped_top = binop and(next_top, mask) : bits<8>;
+    // The pop marks the vacated slot — old ST(0) — empty (11b) in the packed tag
+    // word.
+    let tag_shift = binop shl(index, one) : bits<8>;
+    let tag_shift_wide = zext(tag_shift) : bits<16>;
+    let empty = const 3 : bits<16>;
+    let empty_mask = binop shl(empty, tag_shift_wide) : bits<16>;
+    let tags = read reg FPTW : bits<16>;
+    let new_tags = binop or(tags, empty_mask) : bits<16>;
+    write reg FPTW <- new_tags : bits<16>;
+    write reg X87_TOP <- popped_top : bits<8>;
+    expand sync_fpsw_top(popped_top);
+    finish fallthrough;
+}
+
+template fsincos() {
+    expand pending_mf();
+    let top = read reg X87_TOP : bits<8>;
+    let mask = const 7 : bits<8>;
+    let index = binop and(top, mask) : bits<8>;
+    opaque (input) = x87_stack_read(index) : bits<80>;
+    opaque (out_of_range) = x87_trig_range(input) : bits<1>;
+    // Out of range: ST(0) keeps its value, the cosine is not pushed, and TOP
+    // does not move.  All commits (values, tags, TOP) are predicated on `in_range`.
+    let in_range = unop not(out_of_range) : bits<1>;
+    let operation = const 0 : bits<8>;
+    opaque (first, second) = x87_split(input, operation) : bits<80>;
+    opaque () = x87_stack_write_cond(index, first, in_range) : bits<1>;
+    let one = const 1 : bits<8>;
+    let pushed = binop sub(top, one) : bits<8>;
+    let next_top = binop and(pushed, mask) : bits<8>;
+    opaque () = x87_stack_write_cond(next_top, second, in_range) : bits<1>;
+    write field FPSW.C2 <- out_of_range;
+    expand write_tag_cond(index, first, in_range);
+    expand write_tag_cond(next_top, second, in_range);
+    let committed_top = select(in_range, next_top, top);
+    write reg X87_TOP <- committed_top : bits<8>;
+    expand sync_fpsw_top(committed_top);
+    finish fallthrough;
+}
+
+template fptan() {
+    expand pending_mf();
+    let top = read reg X87_TOP : bits<8>;
+    let mask = const 7 : bits<8>;
+    let index = binop and(top, mask) : bits<8>;
+    opaque (input) = x87_stack_read(index) : bits<80>;
+    opaque (out_of_range) = x87_trig_range(input) : bits<1>;
+    // Out of range: ST(0) keeps its value, the 1.0 is not pushed, and TOP does
+    // not move.  All commits (values, tags, TOP) are predicated on `in_range`.
+    let in_range = unop not(out_of_range) : bits<1>;
+    let operation = const 3 : bits<8>;
+    opaque (tangent) = x87_unary(input, operation) : bits<80>;
+    opaque () = x87_stack_write_cond(index, tangent, in_range) : bits<1>;
+    let one = const 1 : bits<8>;
+    let pushed = binop sub(top, one) : bits<8>;
+    let next_top = binop and(pushed, mask) : bits<8>;
+    let one_int = const 1 : bits<32>;
+    let one_fp = int_to_fp signed(one_int) : bits<80>;
+    opaque () = x87_stack_write_cond(next_top, one_fp, in_range) : bits<1>;
+    write field FPSW.C2 <- out_of_range;
+    expand write_tag_cond(index, tangent, in_range);
+    expand write_tag_cond(next_top, one_fp, in_range);
+    let committed_top = select(in_range, next_top, top);
+    write reg X87_TOP <- committed_top : bits<8>;
+    expand sync_fpsw_top(committed_top);
+    finish fallthrough;
+}
+
+template fsin_ir() {
+    expand pending_mf();
+    let top = read reg X87_TOP : bits<8>;
+    let mask = const 7 : bits<8>;
+    let index = binop and(top, mask) : bits<8>;
+    opaque (value) = x87_stack_read(index) : bits<80>;
+    opaque (out_of_range) = x87_trig_range(value) : bits<1>;
+    let in_range = unop not(out_of_range) : bits<1>;
+    let result = fp_unop sin(value) : bits<80>;
+    opaque () = x87_stack_write_cond(index, result, in_range) : bits<1>;
+    write field FPSW.C2 <- out_of_range;
+    expand write_tag_cond(index, result, in_range);
+    finish fallthrough;
+}
+
+template fcos_ir() {
+    expand pending_mf();
+    let top = read reg X87_TOP : bits<8>;
+    let mask = const 7 : bits<8>;
+    let index = binop and(top, mask) : bits<8>;
+    opaque (value) = x87_stack_read(index) : bits<80>;
+    opaque (out_of_range) = x87_trig_range(value) : bits<1>;
+    let in_range = unop not(out_of_range) : bits<1>;
+    let result = fp_unop cos(value) : bits<80>;
+    opaque () = x87_stack_write_cond(index, result, in_range) : bits<1>;
+    write field FPSW.C2 <- out_of_range;
+    expand write_tag_cond(index, result, in_range);
+    finish fallthrough;
+}
+
+template f2xm1_ir() {
+    expand pending_mf();
+    let top = read reg X87_TOP : bits<8>;
+    let mask = const 7 : bits<8>;
+    let index = binop and(top, mask) : bits<8>;
+    opaque (value) = x87_stack_read(index) : bits<80>;
+    let result = fp_unop exp2m1(value) : bits<80>;
+    opaque () = x87_stack_write(index, result) : bits<1>;
+    let always = const 1 : bits<1>;
+    expand write_tag_cond(index, result, always);
+    finish fallthrough;
+}
+
+template fsincos_ir() {
+    expand pending_mf();
+    let top = read reg X87_TOP : bits<8>;
+    let mask = const 7 : bits<8>;
+    let index = binop and(top, mask) : bits<8>;
+    opaque (input) = x87_stack_read(index) : bits<80>;
+    opaque (out_of_range) = x87_trig_range(input) : bits<1>;
+    let in_range = unop not(out_of_range) : bits<1>;
+    let sine = fp_unop sin(input) : bits<80>;
+    let cosine = fp_unop cos(input) : bits<80>;
+    opaque () = x87_stack_write_cond(index, sine, in_range) : bits<1>;
+    let one = const 1 : bits<8>;
+    let pushed = binop sub(top, one) : bits<8>;
+    let next_top = binop and(pushed, mask) : bits<8>;
+    opaque () = x87_stack_write_cond(next_top, cosine, in_range) : bits<1>;
+    write field FPSW.C2 <- out_of_range;
+    expand write_tag_cond(index, sine, in_range);
+    expand write_tag_cond(next_top, cosine, in_range);
+    let committed_top = select(in_range, next_top, top);
+    write reg X87_TOP <- committed_top : bits<8>;
+    expand sync_fpsw_top(committed_top);
+    finish fallthrough;
+}
+
+template fptan_ir() {
+    expand pending_mf();
+    let top = read reg X87_TOP : bits<8>;
+    let mask = const 7 : bits<8>;
+    let index = binop and(top, mask) : bits<8>;
+    opaque (input) = x87_stack_read(index) : bits<80>;
+    opaque (out_of_range) = x87_trig_range(input) : bits<1>;
+    let in_range = unop not(out_of_range) : bits<1>;
+    let tangent = fp_unop tan(input) : bits<80>;
+    opaque () = x87_stack_write_cond(index, tangent, in_range) : bits<1>;
+    let one = const 1 : bits<8>;
+    let pushed = binop sub(top, one) : bits<8>;
+    let next_top = binop and(pushed, mask) : bits<8>;
+    let one_int = const 1 : bits<32>;
+    let one_fp = int_to_fp signed(one_int) : bits<80>;
+    opaque () = x87_stack_write_cond(next_top, one_fp, in_range) : bits<1>;
+    write field FPSW.C2 <- out_of_range;
+    expand write_tag_cond(index, tangent, in_range);
+    expand write_tag_cond(next_top, one_fp, in_range);
+    let committed_top = select(in_range, next_top, top);
+    write reg X87_TOP <- committed_top : bits<8>;
+    expand sync_fpsw_top(committed_top);
+    finish fallthrough;
+}
+
+program FSIN route "FSIN" = fsin();
+program FCOS route "FCOS" = fcos();
+program F2XM1 route "F2XM1" = f2xm1();
+program FPATAN route "FPATAN" = fpatan();
+program FYL2X route "FYL2X" = fyl2x();
+program FYL2XP1 route "FYL2XP1" = fyl2xp1();
+program FSINCOS route "FSINCOS" = fsincos();
+program FPTAN route "FPTAN" = fptan();
+program FSIN_IR route "FSIN.ir" = fsin_ir();
+program FCOS_IR route "FCOS.ir" = fcos_ir();
+program F2XM1_IR route "F2XM1.ir" = f2xm1_ir();
+program FSINCOS_IR route "FSINCOS.ir" = fsincos_ir();
+program FPTAN_IR route "FPTAN.ir" = fptan_ir();
+form FSIN_ST0 for FSIN {
+    decoder "Fsin";
+    family legacy;
+    modes(16, 32, 64);
+    lowering x87_unary;
+    implicit "ST0" reg read_write x87 : bits<80>;
+    implicit "X87_TOP" reg read x87 : bits<8>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read x87 : bits<16>;
+    implicit "FPTW" reg read_write x87 : bits<16>;
+    implicit "FPSW_C2" flag write : bits<1>;
+}
+form FCOS_ST0 for FCOS {
+    decoder "Fcos";
+    family legacy;
+    modes(16, 32, 64);
+    lowering x87_unary;
+    implicit "ST0" reg read_write x87 : bits<80>;
+    implicit "X87_TOP" reg read x87 : bits<8>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read x87 : bits<16>;
+    implicit "FPTW" reg read_write x87 : bits<16>;
+    implicit "FPSW_C2" flag write : bits<1>;
+}
+form F2XM1_ST0 for F2XM1 {
+    decoder "F2xm1";
+    family legacy;
+    modes(16, 32, 64);
+    lowering x87_transcendental;
+    implicit "ST0" reg read_write x87 : bits<80>;
+    implicit "X87_TOP" reg read x87 : bits<8>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read x87 : bits<16>;
+    implicit "FPTW" reg read_write x87 : bits<16>;
+}
+form FPATAN_ST0_ST1 for FPATAN {
+    decoder "Fpatan";
+    family legacy;
+    modes(16, 32, 64);
+    lowering x87_transcendental_pop;
+    implicit "ST0" reg read x87 : bits<80>;
+    implicit "ST1" reg read_write x87 : bits<80>;
+    implicit "X87_TOP" reg read_write x87 : bits<8>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg read_write x87 : bits<16>;
+}
+form FYL2X_ST0_ST1 for FYL2X {
+    decoder "Fyl2x";
+    family legacy;
+    modes(16, 32, 64);
+    lowering x87_transcendental_pop;
+    implicit "ST0" reg read x87 : bits<80>;
+    implicit "ST1" reg read_write x87 : bits<80>;
+    implicit "X87_TOP" reg read_write x87 : bits<8>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg read_write x87 : bits<16>;
+}
+form FYL2XP1_ST0_ST1 for FYL2XP1 {
+    decoder "Fyl2xp1";
+    family legacy;
+    modes(16, 32, 64);
+    lowering x87_transcendental_pop;
+    implicit "ST0" reg read x87 : bits<80>;
+    implicit "ST1" reg read_write x87 : bits<80>;
+    implicit "X87_TOP" reg read_write x87 : bits<8>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg read_write x87 : bits<16>;
+}
+form FSINCOS_ST0 for FSINCOS {
+    decoder "Fsincos";
+    family legacy;
+    modes(16, 32, 64);
+    lowering x87_transcendental_push;
+    implicit "ST0" reg read_write x87 : bits<80>;
+    implicit "ST1" reg write x87 : bits<80>;
+    implicit "X87_TOP" reg read_write x87 : bits<8>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg read_write x87 : bits<16>;
+    implicit "FPSW_C2" flag write : bits<1>;
+}
+form FPTAN_ST0 for FPTAN {
+    decoder "Fptan";
+    family legacy;
+    modes(16, 32, 64);
+    lowering x87_transcendental_push;
+    implicit "ST0" reg read_write x87 : bits<80>;
+    implicit "ST1" reg write x87 : bits<80>;
+    implicit "X87_TOP" reg read_write x87 : bits<8>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg read_write x87 : bits<16>;
+    implicit "FPSW_C2" flag write : bits<1>;
+}

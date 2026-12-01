@@ -1,0 +1,117 @@
+language asem 1.0;
+module arm64.crc_and_flags;
+
+// Reflected CRC polynomials. Only the low data-width bits participate.
+template crc(bits: width, polynomial: width) {
+    let accumulator = read operand 1 : bits<32>;
+    let source = read operand 2 : bits<operand_width(2)>;
+    let source = trunc(source) : bits<bits>;
+    let one = const 1 : bits<32>;
+    let data_one = const 1 : bits<bits>;
+    let poly = const polynomial : bits<32>;
+    let zero = const 0 : bits<32>;
+    static for bit in 0 .. bits {
+        let data_bit = trunc(source) : bits<1>;
+        let crc_bit = trunc(accumulator) : bits<1>;
+        let feedback = binop xor(data_bit, crc_bit) : bits<1>;
+        let accumulator = binop lshr(accumulator, one) : bits<32>;
+        let divisor = select(feedback, poly, zero);
+        let accumulator = binop xor(accumulator, divisor) : bits<32>;
+        let source = binop lshr(source, data_one) : bits<bits>;
+    }
+    write operand 0 <- accumulator;
+    finish fallthrough;
+}
+program CRC32B route "CRC32B" = crc(8, 3988292384);
+program CRC32H route "CRC32H" = crc(16, 3988292384);
+program CRC32W route "CRC32W" = crc(32, 3988292384);
+program CRC32X route "CRC32X" = crc(64, 3988292384);
+program CRC32CB route "CRC32CB" = crc(8, 2197175160);
+program CRC32CH route "CRC32CH" = crc(16, 2197175160);
+program CRC32CW route "CRC32CW" = crc(32, 2197175160);
+program CRC32CX route "CRC32CX" = crc(64, 2197175160);
+
+pattern CFINV {
+    let carry = read flag carry;
+    let inverted = unop not(carry) : bits<1>;
+    write flag carry <- inverted;
+    finish fallthrough;
+}
+pattern AXFLAG {
+    let z = read flag zero;
+    let c = read flag carry;
+    let v = read flag overflow;
+    let new_z = binop or(z, v) : bits<1>;
+    let not_v = unop not(v) : bits<1>;
+    let new_c = binop and(c, not_v) : bits<1>;
+    let zero = const 0 : bits<1>;
+    write flag sign <- zero;
+    write flag zero <- new_z;
+    write flag carry <- new_c;
+    write flag overflow <- zero;
+    finish fallthrough;
+}
+pattern XAFLAG {
+    let z = read flag zero;
+    let c = read flag carry;
+    let not_c = unop not(c) : bits<1>;
+    let not_z = unop not(z) : bits<1>;
+    let new_n = binop and(not_c, not_z) : bits<1>;
+    let new_z = binop and(z, c) : bits<1>;
+    let new_c = binop or(z, c) : bits<1>;
+    let new_v = binop and(not_c, z) : bits<1>;
+    write flag sign <- new_n;
+    write flag zero <- new_z;
+    write flag carry <- new_c;
+    write flag overflow <- new_v;
+    finish fallthrough;
+}
+pattern RMIF {
+    let source = read operand 0 : bits<64>;
+    let shift = const imm_of_operand(1) : bits<64>;
+    let rotated = binop ror(source, shift) : bits<64>;
+    static if operand_imm_bit(2, 3) {
+        let position = const 3 : bits<64>;
+        let shifted = binop lshr(rotated, position) : bits<64>;
+        let value = trunc(shifted) : bits<1>;
+        write flag sign <- value;
+    }
+    static if operand_imm_bit(2, 2) {
+        let position = const 2 : bits<64>;
+        let shifted = binop lshr(rotated, position) : bits<64>;
+        let value = trunc(shifted) : bits<1>;
+        write flag zero <- value;
+    }
+    static if operand_imm_bit(2, 1) {
+        let position = const 1 : bits<64>;
+        let shifted = binop lshr(rotated, position) : bits<64>;
+        let value = trunc(shifted) : bits<1>;
+        write flag carry <- value;
+    }
+    static if operand_imm_bit(2, 0) {
+        let position = const 0 : bits<64>;
+        let shifted = binop lshr(rotated, position) : bits<64>;
+        let value = trunc(shifted) : bits<1>;
+        write flag overflow <- value;
+    }
+    finish fallthrough;
+}
+template setf(bits: width, sign_position: width) {
+    let source = read operand 0 : bits<32>;
+    let position = const sign_position : bits<32>;
+    let shifted = binop lshr(source, position) : bits<32>;
+    let sign = trunc(shifted) : bits<1>;
+    let upper_position = const bits : bits<32>;
+    let upper = binop lshr(source, upper_position) : bits<32>;
+    let upper_bit = trunc(upper) : bits<1>;
+    let overflow = binop xor(sign, upper_bit) : bits<1>;
+    let low = trunc(source) : bits<bits>;
+    let zero = const 0 : bits<bits>;
+    let is_zero = cmp eq(low, zero);
+    write flag sign <- sign;
+    write flag zero <- is_zero;
+    write flag overflow <- overflow;
+    finish fallthrough;
+}
+program SETF8 route "SETF8" = setf(8, 7);
+program SETF16 route "SETF16" = setf(16, 15);

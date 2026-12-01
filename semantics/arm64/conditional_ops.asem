@@ -1,0 +1,139 @@
+language asem 1.0;
+module arm64.conditional_ops;
+
+// AArch64 conditional-select-with-modify and conditional-compare family.
+// CSEL itself lives in scalar_alu_flags.asem.
+
+// `CSINC Rd, Rn, Rm, cond` = `cond ? Rn : (Rm + 1)`.
+template csinc_impl() {
+    let cond        = eval_cond insn_predicate;
+    let rn          = read operand 1 : bits<dst_width>;
+    let rm          = read operand 2 : bits<dst_width>;
+    let one         = const 1 : bits<dst_width>;
+    let incremented = binop add(rm, one) : bits<dst_width>;
+    let result      = select(cond, rn, incremented);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+program CSINC route "CSINC" = csinc_impl();
+
+// `CSINV Rd, Rn, Rm, cond` = `cond ? Rn : ~Rm`.
+template csinv_impl() {
+    let cond     = eval_cond insn_predicate;
+    let rn       = read operand 1 : bits<dst_width>;
+    let rm       = read operand 2 : bits<dst_width>;
+    let inverted = unop not(rm) : bits<dst_width>;
+    let result   = select(cond, rn, inverted);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+program CSINV route "CSINV" = csinv_impl();
+
+// `CSNEG Rd, Rn, Rm, cond` = `cond ? Rn : (0 - Rm)`.
+template csneg_impl() {
+    let cond    = eval_cond insn_predicate;
+    let rn      = read operand 1 : bits<dst_width>;
+    let rm      = read operand 2 : bits<dst_width>;
+    let zero    = const 0 : bits<dst_width>;
+    let negated = binop sub(zero, rm) : bits<dst_width>;
+    let result  = select(cond, rn, negated);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+program CSNEG route "CSNEG" = csneg_impl();
+
+// `CINC Rd, Rn, cond` = `cond ? (Rn + 1) : Rn`.
+template cinc_impl() {
+    let cond        = eval_cond insn_predicate;
+    let rn          = read operand 1 : bits<dst_width>;
+    let one         = const 1 : bits<dst_width>;
+    let incremented = binop add(rn, one) : bits<dst_width>;
+    let result      = select(cond, incremented, rn);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+program CINC route "CINC" = cinc_impl();
+
+// `CNEG Rd, Rn, cond` = `cond ? (0 - Rn) : Rn`.
+template cneg_impl() {
+    let cond    = eval_cond insn_predicate;
+    let rn      = read operand 1 : bits<dst_width>;
+    let zero    = const 0 : bits<dst_width>;
+    let negated = binop sub(zero, rn) : bits<dst_width>;
+    let result  = select(cond, negated, rn);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+program CNEG route "CNEG" = cneg_impl();
+
+// `CCMP Rn, Rm, #nzcv, cond` = `cond ? NZCV(Rn - Rm) : #nzcv` (per flag).
+// Operand 0 = Rn, operand 1 = Rm, operand 2 = the 4-bit immediate NZCV value.
+// No destination register is written — only flags.
+template ccmp_impl() {
+    let a          = read operand 0 : bits<dst_width>;
+    let b          = read operand 1 : bits<dst_width>;
+    let cond       = eval_cond insn_predicate;
+    let r          = binop sub(a, b) : bits<dst_width>;
+    let n_zero     = const 0 : bits<dst_width>;
+    let n_raw      = cmp slt(r, n_zero);
+    let z_zero     = const 0 : bits<dst_width>;
+    let z_raw      = cmp eq(r, z_zero);
+    // C: no-borrow carry (a >= b).
+    let c_raw      = cmp uge(a, b);
+    // V: overflow of the subtract, `(a^b) & (a^r)`.
+    let v_a_xor_b  = binop xor(a, b) : bits<dst_width>;
+    let v_a_xor_r  = binop xor(a, r) : bits<dst_width>;
+    let v_and      = binop and(v_a_xor_b, v_a_xor_r) : bits<dst_width>;
+    let v_zero     = const 0 : bits<dst_width>;
+    let v_raw      = cmp slt(v_and, v_zero);
+    // Per flag: cond ? computed : (nzcv immediate bit).
+    let n_imm = const and(shr(imm_of_operand(2), 3), 1) : bits<1>;
+    let n_sel = select(cond, n_raw, n_imm);
+    write flag sign <- n_sel;
+    let z_imm = const and(shr(imm_of_operand(2), 2), 1) : bits<1>;
+    let z_sel = select(cond, z_raw, z_imm);
+    write flag zero <- z_sel;
+    let c_imm = const and(shr(imm_of_operand(2), 1), 1) : bits<1>;
+    let c_sel = select(cond, c_raw, c_imm);
+    write flag carry <- c_sel;
+    let v_imm = const and(imm_of_operand(2), 1) : bits<1>;
+    let v_sel = select(cond, v_raw, v_imm);
+    write flag overflow <- v_sel;
+    finish fallthrough;
+}
+program CCMP route "CCMP" = ccmp_impl();
+
+// `CCMN Rn, Rm, #nzcv, cond` = `cond ? NZCV(Rn + Rm) : #nzcv` (per flag).
+template ccmn_impl() {
+    let a          = read operand 0 : bits<dst_width>;
+    let b          = read operand 1 : bits<dst_width>;
+    let cond       = eval_cond insn_predicate;
+    let r          = binop add(a, b) : bits<dst_width>;
+    let n_zero     = const 0 : bits<dst_width>;
+    let n_raw      = cmp slt(r, n_zero);
+    let z_zero     = const 0 : bits<dst_width>;
+    let z_raw      = cmp eq(r, z_zero);
+    // C: unsigned wrap of the add (result < either input).
+    let c_raw      = cmp ult(r, a);
+    // V: overflow of the add, `(a^r) & (b^r)`.
+    let v_a_xor_r  = binop xor(a, r) : bits<dst_width>;
+    let v_b_xor_r  = binop xor(b, r) : bits<dst_width>;
+    let v_and      = binop and(v_a_xor_r, v_b_xor_r) : bits<dst_width>;
+    let v_zero     = const 0 : bits<dst_width>;
+    let v_raw      = cmp slt(v_and, v_zero);
+    // Per flag: cond ? computed : (nzcv immediate bit).
+    let n_imm = const and(shr(imm_of_operand(2), 3), 1) : bits<1>;
+    let n_sel = select(cond, n_raw, n_imm);
+    write flag sign <- n_sel;
+    let z_imm = const and(shr(imm_of_operand(2), 2), 1) : bits<1>;
+    let z_sel = select(cond, z_raw, z_imm);
+    write flag zero <- z_sel;
+    let c_imm = const and(shr(imm_of_operand(2), 1), 1) : bits<1>;
+    let c_sel = select(cond, c_raw, c_imm);
+    write flag carry <- c_sel;
+    let v_imm = const and(imm_of_operand(2), 1) : bits<1>;
+    let v_sel = select(cond, v_raw, v_imm);
+    write flag overflow <- v_sel;
+    finish fallthrough;
+}
+program CCMN route "CCMN" = ccmn_impl();

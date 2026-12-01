@@ -1,0 +1,53 @@
+language asem 1.0;
+module x86.leave;
+import "registers.asem";
+
+// SDM Vol. 2A, LEAVE:
+//
+//     StackAddressSize = 64/32/16:  RSP/ESP/SP <- RBP/EBP/BP
+//     OperandSize      = 64/32/16:  RBP/EBP/BP <- Pop()
+//
+// Two widths, as for PUSH/POP (`stack_push_pop.asem`). The frame pointer that
+// is copied into the stack pointer, and all stack-pointer arithmetic, are at the
+// stack address size, `addr_width` — the mode's, which LEAVE does not let a
+// `67` prefix change. The popped slot, the frame-pointer write, and the pointer
+// delta are the operand size, `dst_width`: `66 C9` in 32-bit mode sets ESP from
+// EBP, pops two bytes into BP (preserving EBP[31:16]) and moves ESP by two.
+template leave() {
+    let old_bp = read reg RBP : bits<addr_width>;
+    // Load the saved frame pointer before committing RSP or RBP so a faulting
+    // stack read leaves both registers intact (fault-before-commit).
+    let loaded = load(old_bp) : bits<dst_width>;
+    write reg RBP <- loaded : bits<dst_width>;
+    let slot_bytes = const shr(dst_width, 3) : bits<addr_width>;
+    let new_sp = binop add(old_bp, slot_bytes) : bits<addr_width>;
+    write reg RSP <- new_sp : bits<addr_width>;
+    finish fallthrough;
+}
+
+program LEAVE route "LEAVE" = leave();
+
+form LEAVE_W for LEAVE {
+    decoder "Leavew";
+    family legacy;
+    modes(16, 32, 64);
+    lowering stack_frame_leave;
+    implicit "RBP" reg read_write gpr : bits<16>;
+    implicit "RSP" reg write gpr : bits<64>;
+}
+form LEAVE_D for LEAVE {
+    decoder "Leaved";
+    family legacy;
+    modes(16, 32);
+    lowering stack_frame_leave;
+    implicit "RBP" reg read_write gpr : bits<32>;
+    implicit "RSP" reg write gpr : bits<64>;
+}
+form LEAVE_Q for LEAVE {
+    decoder "Leaveq";
+    family legacy;
+    modes(64);
+    lowering stack_frame_leave;
+    implicit "RBP" reg read_write gpr : bits<64>;
+    implicit "RSP" reg write gpr : bits<64>;
+}

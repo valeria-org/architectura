@@ -1,0 +1,371 @@
+language asem 1.0;
+module x86.tsx;
+import "registers.asem";
+
+// Intel TSX (RTM and TSXLDTRK). The transactional nesting depth, the
+// read/write sets, and the fallback address recorded by the outermost XBEGIN
+// are hidden processor state, so they are structured boundaries. What is
+// architectural and modeled exactly:
+//
+//   * An RTM abort resumes at the outermost XBEGIN's fallback with every
+//     register and memory effect of the transaction discarded except EAX,
+//     which receives the abort status (SDM Vol. 1 §16.3.5). From XBEGIN's
+//     point of view that is a conditional transfer to its decoded fallback
+//     target with EAX written, so XBEGIN is a branch on an environment-chosen
+//     abort indicator.
+//   * XABORT's status is exact: imm8 in EAX[31:24], bit 0 (explicit XABORT),
+//     bit 5 when the abort is inside a nested transaction; the retry bit is
+//     always clear when bit 0 is set.
+//   * XTEST: ZF = 0 inside an RTM/HLE region, 1 outside; CF, OF, SF, PF, AF
+//     cleared.
+//
+// EAX is written as a 32-bit GPR result (zero-extending into RAX in 64-bit
+// mode) only on the abort path; the fall-through path leaves RAX unchanged.
+
+// Outputs: a nonzero word when the transaction did not start or later
+// aborted (control arrives at the fallback), then the EAX abort status.
+opaque intrinsic xbegin_state {
+    identity: "x86.xbegin";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (value unknown, value unknown);
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Inputs: the imm8 abort code. Outputs: nonzero when an RTM region is active
+// (otherwise XABORT is a no-op), and nonzero when that region is nested.
+// When active, an RTM abort rolls back all transactional register and memory
+// effects to the outermost XBEGIN checkpoint before writing EAX and jumping
+// to the fallback address.
+opaque intrinsic xabort_state {
+    identity: "x86.xabort";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: (value unknown, value unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, registers, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// XEND outside an RTM region is #GP(0). Outputs: nonzero when the commit
+// aborted, then the EAX abort status. On abort, all transactional register
+// and memory state rolls back to the outermost XBEGIN checkpoint.
+opaque intrinsic xend_state {
+    identity: "x86.xend";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (value unknown, value unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: may {
+        fault "#GP" trigger privileged class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, registers, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// The fallback instruction address recorded by the outermost XBEGIN.
+opaque intrinsic rtm_fallback_state {
+    identity: "x86.rtm_fallback";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (control_target unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// Output: whether an RTM or HLE region is active.
+opaque intrinsic xtest_state {
+    identity: "x86.xtest";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (predicate unknown);
+    registers: ();
+    memory: none;
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// XSUSLDTRK/XRESLDTRK suspend and resume load-address tracking inside an RTM
+// region; the tracking state is hidden.
+opaque intrinsic xsusldtrk_state {
+    identity: "x86.xsusldtrk";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic xresldtrk_state {
+    identity: "x86.xresldtrk";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Commit the abort status into EAX only on the abort path.
+fragment abort_status_write(status: value, aborted: value) {
+    static if long_mode {
+        let old_rax = read reg RAX : bits<64>;
+        let wide_status = zext(status) : bits<64>;
+        let rax_value = select(aborted, wide_status, old_rax);
+        write reg RAX <- rax_value : bits<64>;
+    } else {
+        let old_eax = read reg RAX : bits<32>;
+        let eax_value = select(aborted, status, old_eax);
+        write reg RAX <- eax_value : bits<32>;
+    }
+}
+
+template xbegin() {
+    opaque (abort_word, status) = xbegin_state() : bits<32>;
+    let zero = const 0 : bits<32>;
+    let aborted = cmp ne(abort_word, zero);
+    expand abort_status_write(status, aborted);
+    branch aborted to direct(imm_of_operand(0));
+}
+
+template xabort() {
+    let code = read operand 0 : bits<8>;
+    opaque (active_word, nested_word) = xabort_state(code) : bits<32>;
+    opaque (fallback) = rtm_fallback_state() : bits<addr_width>;
+    let zero = const 0 : bits<32>;
+    let aborted = cmp ne(active_word, zero);
+    let nested = cmp ne(nested_word, zero);
+    let code_wide = zext(code) : bits<32>;
+    let code_shift = const 24 : bits<32>;
+    let code_field = binop shl(code_wide, code_shift) : bits<32>;
+    let explicit_bit = const 1 : bits<32>;
+    let nested_bit = const 32 : bits<32>;
+    let nested_field = select(nested, nested_bit, zero);
+    let with_explicit = binop or(code_field, explicit_bit) : bits<32>;
+    let status = binop or(with_explicit, nested_field) : bits<32>;
+    expand abort_status_write(status, aborted);
+    branch aborted to indirect(fallback);
+}
+
+template xend() {
+    opaque (abort_word, status) = xend_state() : bits<32>;
+    opaque (fallback) = rtm_fallback_state() : bits<addr_width>;
+    let zero = const 0 : bits<32>;
+    let aborted = cmp ne(abort_word, zero);
+    expand abort_status_write(status, aborted);
+    branch aborted to indirect(fallback);
+}
+
+template xtest() {
+    opaque (active) = xtest_state() : bits<1>;
+    flags {
+        zero      <- not(active);
+        carry     <- 0;
+        sign      <- 0;
+        parity    <- 0;
+        overflow  <- 0;
+        aux_carry <- 0;
+    }
+    finish fallthrough;
+}
+
+template xsusldtrk() {
+    opaque () = xsusldtrk_state() : bits<1>;
+    finish fallthrough;
+}
+
+template xresldtrk() {
+    opaque () = xresldtrk_state() : bits<1>;
+    finish fallthrough;
+}
+
+program XBEGIN route "XBEGIN" = xbegin();
+program XABORT route "XABORT" = xabort();
+program XEND route "XEND" = xend();
+program XTEST route "XTEST" = xtest();
+program XSUSLDTRK route "XSUSLDTRK" = xsusldtrk();
+program XRESLDTRK route "XRESLDTRK" = xresldtrk();
+
+// RTM: an abort writes the status into EAX (RAX is otherwise preserved, hence
+// read_write) and transfers to the fallback address.
+form XABORT_IMM8 for XABORT {
+    decoder "Xabort_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(rtm);
+    lowering control_transfer;
+    operand 0 read imm any : bits<8>;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "ARCHITECTURAL_STATE" state read_write;
+}
+
+form XBEGIN_REL16 for XBEGIN {
+    decoder "Xbegin_rel16";
+    family legacy;
+    modes(16, 32, 64);
+    features(rtm);
+    lowering control_transfer;
+    operand 0 read rel any : bits<16>;
+    implicit "RAX" reg read_write gpr : bits<64>;
+}
+
+form XBEGIN_REL32 for XBEGIN {
+    decoder "Xbegin_rel32";
+    family legacy;
+    modes(16, 32, 64);
+    features(rtm);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+    implicit "RAX" reg read_write gpr : bits<64>;
+}
+
+form XEND for XEND {
+    decoder "Xend";
+    family legacy;
+    modes(16, 32, 64);
+    features(rtm);
+    lowering control_transfer;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "ARCHITECTURAL_STATE" state read_write;
+}
+
+// XTEST requires HLE *or* RTM. Features are a conjunction, so the disjunction is
+// two forms of the same decoder identity, one per feature.
+form XTEST_HLE for XTEST {
+    decoder "Xtest";
+    family legacy;
+    modes(16, 32, 64);
+    features(hle);
+    lowering system;
+    implicit "ZF" flag write : bits<1>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+}
+
+form XTEST_RTM for XTEST {
+    decoder "Xtest";
+    family legacy;
+    modes(16, 32, 64);
+    features(rtm);
+    lowering system;
+    implicit "ZF" flag write : bits<1>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+}
+
+form XSUSLDTRK for XSUSLDTRK {
+    decoder "Xsusldtrk";
+    family legacy;
+    modes(16, 32, 64);
+    features(tsxldtrk);
+    lowering system;
+}
+
+form XRESLDTRK for XRESLDTRK {
+    decoder "Xresldtrk";
+    family legacy;
+    modes(16, 32, 64);
+    features(tsxldtrk);
+    lowering system;
+}

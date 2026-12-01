@@ -1,0 +1,120 @@
+language asem 1.0;
+module x86.bmi2_shift;
+
+// BMI2 flagless shift/rotate family: RORX, SARX, SHRX, SHLX.
+//
+// Each is a 3-operand, flags-preserving GPR shift: `dst = src OP (count & (w-1))`
+// at the destination width (32 or 64), affecting no flags. Like the hardware,
+// the shift/rotate count is masked to the operand width before use. These are
+// self-contained explicit programs — each names its own operation rather than
+// deferring to an ambient `Pattern`/`OpKind` dispatch entry — replacing the
+// hand-written `bmi2_shift!` macro programs previously in `programs.rs`.
+//
+// This file is the single hand-authored source for these programs. `archsemc`
+// lowers each `program` to the canonical archsem-core SemProgramBuilder, runs the
+// authoritative semantic verifier, and emits
+// archsem-x86/src/generated/bmi2_shift_programs.rs.
+
+// dst <- Op(operand1, operand2 & (dst_width - 1)) at the destination width.
+template shift_to_dest<Op: binop>() {
+    let src    = read operand 1 : bits<dst_width>;
+    let count  = read operand 2 : bits<dst_width>;
+    let mask   = const sub(dst_width, 1) : bits<dst_width>;
+    let masked = binop and(count, mask) : bits<dst_width>;
+    let result = binop Op(src, masked) : bits<dst_width>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program RORX route "RORX" = shift_to_dest<ror>();
+program SARX route "SARX" = shift_to_dest<ashr>();
+program SHRX route "SHRX" = shift_to_dest<lshr>();
+program SHLX route "SHLX" = shift_to_dest<shl>();
+
+form RORX_R32_RM32_IMM8 for RORX {
+    decoder "VEX_Rorx_r32_rm32_imm8";
+    family vex;
+    modes(32, 64);
+    features(bmi2);
+    lowering bit_shift;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    operand 2 read imm any : bits<8> value zero_extend to bits<32>;
+}
+
+form RORX_R64_RM64_IMM8 for RORX {
+    decoder "VEX_Rorx_r64_rm64_imm8";
+    family vex;
+    modes(64);
+    features(bmi2);
+    lowering bit_shift;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    operand 2 read imm any : bits<8> value zero_extend to bits<64>;
+}
+
+form SARX_R32_RM32_R32 for SARX {
+    decoder "VEX_Sarx_r32_rm32_r32";
+    family vex;
+    modes(32, 64);
+    features(bmi2);
+    lowering bit_shift;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    operand 2 read reg gpr : bits<32>;
+}
+
+form SARX_R64_RM64_R64 for SARX {
+    decoder "VEX_Sarx_r64_rm64_r64";
+    family vex;
+    modes(64);
+    features(bmi2);
+    lowering bit_shift;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+}
+
+form SHRX_R32_RM32_R32 for SHRX {
+    decoder "VEX_Shrx_r32_rm32_r32";
+    family vex;
+    modes(32, 64);
+    features(bmi2);
+    lowering bit_shift;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    operand 2 read reg gpr : bits<32>;
+}
+
+form SHRX_R64_RM64_R64 for SHRX {
+    decoder "VEX_Shrx_r64_rm64_r64";
+    family vex;
+    modes(64);
+    features(bmi2);
+    lowering bit_shift;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+}
+
+form SHLX_R32_RM32_R32 for SHLX {
+    decoder "VEX_Shlx_r32_rm32_r32";
+    family vex;
+    modes(32, 64);
+    features(bmi2);
+    lowering bit_shift;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    operand 2 read reg gpr : bits<32>;
+}
+
+form SHLX_R64_RM64_R64 for SHLX {
+    decoder "VEX_Shlx_r64_rm64_r64";
+    family vex;
+    modes(64);
+    features(bmi2);
+    lowering bit_shift;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+}

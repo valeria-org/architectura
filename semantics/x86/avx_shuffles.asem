@@ -1,0 +1,337 @@
+language asem 1.0;
+module x86.avx_shuffles;
+
+// VEX/EVEX packed shuffle family.  The selectors stay within each 128-bit
+// lane, while the destination width determines how many 128-bit lanes are
+// materialized (128, 256, or 512 bits).  Every route uses a masked vector
+// write so EVEX merge/zero masking is preserved; the VEX forms naturally take
+// the unmasked path and clear the inactive upper destination bits.
+
+// VPSHUFD is the one member of this family that accepts an EVEX memory
+// broadcast.  With {1toN}, the one 32-bit source element is replicated before
+// the immediate-controlled per-128-bit-lane shuffle.
+template vpshufd() {
+    static if has_broadcast {
+        let scalar = read operand 1 : bits<32>;
+        let source = vec_broadcast(scalar) lanes(32, shr(operand_width(0), 5));
+    } else {
+        let source = read operand 1 : bits<operand_width(0)>;
+    }
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let selected = vec_extract(
+            source,
+            add(
+                mul(shr(lane, 2), 4),
+                and(shr(imm_of_operand(2), mul(2, and(lane, 3))), 3)
+            )
+        ) : bits<32>;
+        let result = vec_insert(result, selected, lane);
+    }
+    write masked operand 0 <- result lanes(32, shr(operand_width(0), 5));
+    finish fallthrough;
+}
+
+// VPSHUFB has no EVEX broadcast form: the data and control operands are both
+// full-width vectors.  The low nibble selects a byte in the current 128-bit
+// lane, and bit 7 selects a zero result.
+template vpshufb() {
+    let source = read operand 1 : bits<operand_width(0)>;
+    let control = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 3) {
+        let control_byte = vec_extract(control, lane) : bits<8>;
+        let low_nibble_mask = const 15 : bits<8>;
+        let index = binop and(control_byte, low_nibble_mask) : bits<8>;
+        let widened_index = zext(index) : bits<operand_width(0)>;
+        let byte_shift = const 3 : bits<operand_width(0)>;
+        let index_shift = binop shl(widened_index, byte_shift) : bits<operand_width(0)>;
+        let lane_base = const shl(sub(lane, and(lane, 15)), 3) : bits<operand_width(0)>;
+        let total_shift = binop add(index_shift, lane_base) : bits<operand_width(0)>;
+        let shifted = binop lshr(source, total_shift) : bits<operand_width(0)>;
+        let byte_mask = const 255 : bits<operand_width(0)>;
+        let selected_wide = binop and(shifted, byte_mask) : bits<operand_width(0)>;
+        let selected = trunc(selected_wide) : bits<8>;
+        let high_bit_mask = const 128 : bits<8>;
+        let high_bit = binop and(control_byte, high_bit_mask) : bits<8>;
+        let zero_byte = const 0 : bits<8>;
+        let enabled = cmp eq(high_bit, zero_byte);
+        let zeroed = const 0 : bits<8>;
+        let output_byte = select(enabled, selected, zeroed);
+        let result = vec_insert(result, output_byte, lane);
+    }
+    write masked operand 0 <- result lanes(8, shr(operand_width(0), 3));
+    finish fallthrough;
+}
+
+// VPSHUFLW/VPSHUFHW operate on the selected four words of every 128-bit
+// lane and copy the other four words unchanged.  The loop index is the output
+// word within the full vector; four iterations correspond to one 128-bit lane.
+template vpshuf_word(word_offset: width) {
+    let source = read operand 1 : bits<operand_width(0)>;
+    let result = snapshot(source) : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let selected = vec_extract(
+            source,
+            add(
+                mul(shr(lane, 2), 8),
+                add(
+                    word_offset,
+                    and(shr(imm_of_operand(2), mul(2, and(lane, 3))), 3)
+                )
+            )
+        ) : bits<16>;
+        let result = vec_insert(
+            result,
+            selected,
+            add(mul(shr(lane, 2), 8), add(word_offset, and(lane, 3)))
+        );
+    }
+    write masked operand 0 <- result lanes(16, shr(operand_width(0), 4));
+    finish fallthrough;
+}
+
+program VPSHUFD route "VPSHUFD" = vpshufd();
+program VPSHUFB route "VPSHUFB" = vpshufb();
+program VPSHUFLW route "VPSHUFLW" = vpshuf_word(0);
+program VPSHUFHW route "VPSHUFHW" = vpshuf_word(4);
+
+form VPSHUFD_XMM_XMMM128_IMM8 for VPSHUFD {
+    decoder "VEX_Vpshufd_xmm_xmmm128_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering shuffle;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form VPSHUFD_YMM_YMMM256_IMM8 for VPSHUFD {
+    decoder "VEX_Vpshufd_ymm_ymmm256_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering shuffle;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+}
+form VPSHUFHW_XMM_XMMM128_IMM8 for VPSHUFHW {
+    decoder "VEX_Vpshufhw_xmm_xmmm128_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering shuffle;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form VPSHUFHW_YMM_YMMM256_IMM8 for VPSHUFHW {
+    decoder "VEX_Vpshufhw_ymm_ymmm256_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering shuffle;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+}
+form VPSHUFLW_XMM_XMMM128_IMM8 for VPSHUFLW {
+    decoder "VEX_Vpshuflw_xmm_xmmm128_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering shuffle;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form VPSHUFLW_YMM_YMMM256_IMM8 for VPSHUFLW {
+    decoder "VEX_Vpshuflw_ymm_ymmm256_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering shuffle;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+}
+form VPSHUFB_XMM_XMM_XMMM128 for VPSHUFB {
+    decoder "VEX_Vpshufb_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering shuffle;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPSHUFB_YMM_YMM_YMMM256 for VPSHUFB {
+    decoder "VEX_Vpshufb_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering shuffle;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form EVEX_VPSHUFD_XMM_K1Z_XMMM128B32_IMM8 for VPSHUFD {
+    decoder "EVEX_Vpshufd_xmm_k1z_xmmm128b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering shuffle;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    evex_b broadcast operand 1 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form EVEX_VPSHUFD_YMM_K1Z_YMMM256B32_IMM8 for VPSHUFD {
+    decoder "EVEX_Vpshufd_ymm_k1z_ymmm256b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering shuffle;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+    evex_b broadcast operand 1 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form EVEX_VPSHUFD_ZMM_K1Z_ZMMM512B32_IMM8 for VPSHUFD {
+    decoder "EVEX_Vpshufd_zmm_k1z_zmmm512b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering shuffle;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    evex_b broadcast operand 1 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form EVEX_VPSHUFHW_XMM_K1Z_XMMM128_IMM8 for VPSHUFHW {
+    decoder "EVEX_Vpshufhw_xmm_k1z_xmmm128_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering shuffle;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form EVEX_VPSHUFHW_YMM_K1Z_YMMM256_IMM8 for VPSHUFHW {
+    decoder "EVEX_Vpshufhw_ymm_k1z_ymmm256_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering shuffle;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form EVEX_VPSHUFHW_ZMM_K1Z_ZMMM512_IMM8 for VPSHUFHW {
+    decoder "EVEX_Vpshufhw_zmm_k1z_zmmm512_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering shuffle;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form EVEX_VPSHUFLW_XMM_K1Z_XMMM128_IMM8 for VPSHUFLW {
+    decoder "EVEX_Vpshuflw_xmm_k1z_xmmm128_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering shuffle;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form EVEX_VPSHUFLW_YMM_K1Z_YMMM256_IMM8 for VPSHUFLW {
+    decoder "EVEX_Vpshuflw_ymm_k1z_ymmm256_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering shuffle;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form EVEX_VPSHUFLW_ZMM_K1Z_ZMMM512_IMM8 for VPSHUFLW {
+    decoder "EVEX_Vpshuflw_zmm_k1z_zmmm512_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering shuffle;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form EVEX_VPSHUFB_XMM_K1Z_XMM_XMMM128 for VPSHUFB {
+    decoder "EVEX_Vpshufb_xmm_k1z_xmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering shuffle;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VPSHUFB_YMM_K1Z_YMM_YMMM256 for VPSHUFB {
+    decoder "EVEX_Vpshufb_ymm_k1z_ymm_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering shuffle;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VPSHUFB_ZMM_K1Z_ZMM_ZMMM512 for VPSHUFB {
+    decoder "EVEX_Vpshufb_zmm_k1z_zmm_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering shuffle;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}

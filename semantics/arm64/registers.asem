@@ -1,0 +1,19 @@
+language asem 1.0;
+module arm64.registers;
+// Shared AArch64 register and fault declarations used by more than one unit.
+// Imported (directly or through `fp_common.asem` / `sme_common.asem`) by the
+// units that read them; this file defines no programs.
+register FPCR = system 512 arch 1;
+register FPSR = system 513 arch 1;
+register FPMR = system 514 arch 1;
+// PSTATE.SM (streaming SVE mode).
+register SM = system 1281 arch 1;
+// PSTATE.ZA.
+register ZA_EN = system 1282 arch 1;
+register FFR = system 784 arch 1;
+register LR = physical 30 arch 1;
+register ZR = physical 32 arch 1;
+
+fault UNDEFINED = "aarch64.undefined_instruction" trigger undefined class fault;
+// The UNDEFINED outcome of a register-overlap CONSTRAINED UNPREDICTABLE choice.
+fault OVERLAP_UNDEFINED = "aarch64.undefined_instruction" trigger undefined class fault;

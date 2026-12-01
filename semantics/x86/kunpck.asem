@@ -1,0 +1,63 @@
+language asem 1.0;
+module x86.kunpck;
+
+// AVX-512 opmask unpack family: KUNPCKBW, KUNPCKWD, KUNPCKDQ.
+//
+// Concatenate the low `half`-bit slices of two mask registers into a mask twice
+// as wide: `dst = (zext(src1) << half) | zext(src2)`. src1 supplies the high
+// slice, src2 the low slice. These are self-contained explicit programs
+// replacing the hand-written `kunpck!` macro programs previously in
+// `programs.rs`.
+//
+// This file is the single hand-authored source for these programs. `archsemc`
+// lowers each `program` to the canonical archsem-core SemProgramBuilder, runs the
+// authoritative semantic verifier, and emits
+// archsem-x86/src/generated/kunpck_programs.rs.
+
+// dst <- (zext(operand1) << half) | zext(operand2).
+template kunpck(half: width) {
+    let hi      = read operand 1 : bits<half>;
+    let lo      = read operand 2 : bits<half>;
+    let hi      = zext(hi) : bits<64>;
+    let lo      = zext(lo) : bits<64>;
+    let shift   = const half : bits<64>;
+    let shifted = binop shl(hi, shift) : bits<64>;
+    let result  = binop or(shifted, lo) : bits<64>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program KUNPCKBW route "KUNPCKBW" = kunpck(8);
+program KUNPCKWD route "KUNPCKWD" = kunpck(16);
+program KUNPCKDQ route "KUNPCKDQ" = kunpck(32);
+
+form KUNPCKBW_KR_KR_KR for KUNPCKBW {
+    decoder "VEX_Kunpckbw_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512f);
+    lowering mask_unpack;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg mask : bits<8>;
+    operand 2 read reg mask : bits<8>;
+}
+form KUNPCKWD_KR_KR_KR for KUNPCKWD {
+    decoder "VEX_Kunpckwd_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_unpack;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg mask : bits<16>;
+    operand 2 read reg mask : bits<16>;
+}
+form KUNPCKDQ_KR_KR_KR for KUNPCKDQ {
+    decoder "VEX_Kunpckdq_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_unpack;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg mask : bits<32>;
+    operand 2 read reg mask : bits<32>;
+}

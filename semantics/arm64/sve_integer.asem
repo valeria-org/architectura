@@ -1,0 +1,2611 @@
+language asem 1.0;
+module arm64.sve_integer;
+import "sve_common.asem";
+import "fp_common.asem";
+// SVE/SVE2 integer, permute, widening, complex and pointer-arithmetic forms.
+// Arm 2026-03 pseudocode: https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+//
+// Every program runs the guest vector-length query before any architectural
+// write and processes the architectural maximum of 2048/esize lanes. Lanes at
+// or above the queried VL keep or zero their storage through the shared
+// SVEZEROUPPER constrained-unpredictable choice. Sources are captured before
+// the destination is written. Saturating SVE integer operations never update
+// FPSR.QC.
+
+// EXPAND (SVE2.2) feature/streaming-mode access check; the guest raises any
+// trap before the destination is written.
+opaque intrinsic expand_access {
+    identity: "aarch64.sve.expand.access";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// FEAT_CPA: validates FEAT_SVE/FEAT_CPA and snapshots EffectiveCPTA (bit 0)
+// and EffectiveCPTM (bit 1) for PSTATE.EL from the translation regime, HCR
+// and SCTLR controls. It supplies control bits only, never pointer values.
+opaque intrinsic cpa_controls {
+    identity: "aarch64.cpa.sve.controls";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (registers, flags, external, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Shared scalable-state fragments (also used by the other SVE/SME families).
+// ---------------------------------------------------------------------------
+
+// Guest vector-length query for access kind `access` (sve::AccessKind). The
+// binding performs the access check before returning VL in bits; the result
+// is clamped to the architectural 128..=2048. Unlike `sve_common.asem`'s
+// `sve_vl_query`, the bounds take fresh locals rather than reusing `access`'s
+// slot; the checked-in programs keep that slot layout.
+fragment sve_vl_query_scratch(access: value) -> (vl) {
+    static for once in 0 .. 1 {
+        opaque (vl) = vector_length(access) : bits<16>;
+        let floor = const 128 : bits<16>;
+        let vl = binop umax(vl, floor) : bits<16>;
+        let ceiling = const 2048 : bits<16>;
+        let vl = binop umin(vl, ceiling) : bits<16>;
+    }
+}
+
+// Per-element constants: the active element count VL/esize and the shared
+// SVEZEROUPPER choice deciding whether storage above VL is zeroed or kept.
+fragment sve_lane_constants(vl: value) -> (zero, one, elements, zero_upper) {
+    let zero = const 0 : bits<elem_bits>;
+    let one = const 1 : bits<elem_bits>;
+    let esize = const elem_bits : bits<16>;
+    let elements = binop udiv(vl, esize) : bits<16>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 0x5356_455a_4552_4f55 : bits<1>;
+}
+
+// Lane `lane` of an unpredicated result: lanes below VL take `result`, lanes
+// at or above VL keep or zero their storage.
+fragment sve_merge(zd: value, result: value, elements: value, zero: value, zero_upper: value) {
+    let index = const lane : bits<16>;
+    let active = cmp ult(index, elements);
+    let old = vec_extract(zd, lane) : bits<elem_bits>;
+    let upper = select(zero_upper, zero, old);
+    let kept = select(active, old, upper);
+    let write = snapshot(active) : bits<1>;
+    let out = select(write, result, kept);
+    let zd = vec_insert(zd, out, lane);
+}
+
+// Lane `lane` of a governed result: active lanes take `result`; inactive
+// lanes below VL merge (keep Zd) or, with `zeroing`, become zero.
+fragment sve_merge_predicated(zd: value, result: value, pg: value, elements: value, zero: value, zero_upper: value, zeroing: const) {
+    let index = const lane : bits<16>;
+    let active = cmp ult(index, elements);
+    let old = vec_extract(zd, lane) : bits<elem_bits>;
+    let upper = select(zero_upper, zero, old);
+    let kept = select(active, old, upper);
+    let governing = vec_extract(pg, mul(lane, div(elem_bits, 8))) : bits<1>;
+    let write = binop and(active, governing) : bits<1>;
+    static if zeroing {
+        let kept = select(active, zero, upper);
+    }
+    let out = select(write, result, kept);
+    let zd = vec_insert(zd, out, lane);
+}
+
+// First and last active element of `pg` below `elements`, and whether any is
+// active (zero when none). Unlike `sve_common.asem`'s `sve_predicate_extents`,
+// the first-hit test takes a fresh `seen` local; the checked-in programs keep
+// that slot layout.
+fragment sve_predicate_extents_scratch(pg: value, elements: value) -> (any_active, first_active, last_active) {
+    let any_active = const 0 : bits<1>;
+    let first_active = const 0 : bits<16>;
+    let last_active = const 0 : bits<16>;
+    static for element in 0 .. div(2048, elem_bits) {
+        let index = const element : bits<16>;
+        let in_range = cmp ult(index, elements);
+        let governing = vec_extract(pg, mul(element, div(elem_bits, 8))) : bits<1>;
+        let active = binop and(in_range, governing) : bits<1>;
+        let seen = unop not(any_active) : bits<1>;
+        let first = binop and(active, seen) : bits<1>;
+        let first_active = select(first, index, first_active);
+        let last_active = select(active, index, last_active);
+        let any_active = binop or(any_active, active) : bits<1>;
+    }
+}
+
+// Clamp a signed triple-width intermediate to the element's signed (or, with
+// `unsigned`, unsigned) range.
+fragment sve_saturate(wide: value, unsigned: const) -> (result) {
+    static if unsigned {
+        let top = const elem_bits : bits<mul(elem_bits, 3)>;
+    } else {
+        let top = const sub(elem_bits, 1) : bits<mul(elem_bits, 3)>;
+    }
+    let unit = const 1 : bits<mul(elem_bits, 3)>;
+    let bound = binop shl(unit, top) : bits<mul(elem_bits, 3)>;
+    let maximum = binop sub(bound, unit) : bits<mul(elem_bits, 3)>;
+    static if unsigned {
+        let minimum = const 0 : bits<mul(elem_bits, 3)>;
+    } else {
+        let minimum = unop neg(bound) : bits<mul(elem_bits, 3)>;
+    }
+    let clamped = binop smax(wide, minimum) : bits<mul(elem_bits, 3)>;
+    let clamped = binop smin(clamped, maximum) : bits<mul(elem_bits, 3)>;
+    let result = trunc(clamped) : bits<elem_bits>;
+}
+
+// FEAT_CPA checked pointer result. `result` is the computed 64-bit pointer and
+// `base` the pointer operand. Under EffectiveCPTA (`cpta`) the result is
+// non-canonical when base bits 54 and 55 differ or bits 63:56 changed; a
+// multiply `overflow` counts only under EffectiveCPTM (`cptm`). A
+// non-canonical result keeps base[63:55] and result[53:0] with bit 54 set to
+// NOT base[55].
+fragment sve_pointer_check(result: value, base: value, overflow: value, cpta: value, cptm: value) {
+    let bit54 = vec_extract(base, 54) : bits<1>;
+    let bit55 = vec_extract(base, 55) : bits<1>;
+    let tag_mismatch = cmp ne(bit54, bit55);
+    let top_shift = const 56 : bits<64>;
+    let result_top = binop lshr(result, top_shift) : bits<64>;
+    let base_top = binop lshr(base, top_shift) : bits<64>;
+    let top_changed = cmp ne(result_top, base_top);
+    let tag_mismatch = binop or(tag_mismatch, top_changed) : bits<1>;
+    let tag_mismatch = binop and(tag_mismatch, cpta) : bits<1>;
+    let overflow = binop and(overflow, cptm) : bits<1>;
+    let overflow = binop or(overflow, tag_mismatch) : bits<1>;
+    let high_mask = const -0x0080_0000_0000_0000 : bits<64>;
+    let poisoned = binop and(base, high_mask) : bits<64>;
+    let low_mask = const 0x003f_ffff_ffff_ffff : bits<64>;
+    let low = binop and(result, low_mask) : bits<64>;
+    let poisoned = binop or(poisoned, low) : bits<64>;
+    let flipped = unop not(bit55) : bits<1>;
+    let flipped = zext(flipped) : bits<64>;
+    let flip_shift = const 54 : bits<64>;
+    let flipped = binop shl(flipped, flip_shift) : bits<64>;
+    let poisoned = binop or(poisoned, flipped) : bits<64>;
+    let result = select(overflow, poisoned, result);
+}
+
+// ---------------------------------------------------------------------------
+// Program frame. Form fields: `predicated` places the governing predicate at
+// operand 1 and shifts the sources to operands 2 and 3; `immediate` makes
+// the second source a broadcast scalar; `zeroing` selects /Z over /M.
+// ---------------------------------------------------------------------------
+
+// Entry: access kind, VL query, then Zd and the first source (operand
+// `first`) captured before any write, then the per-element constants.
+fragment sve_begin(access_kind: const, zn_bits: const, first: const) -> (vl, zd, zn, zero, one, elements, zero_upper) {
+    let access = const access_kind : bits<8>;
+    expand sve_vl_query_scratch(access) -> (vl);
+    let zd = read operand 0 : bits<2048>;
+    let zn = read operand first : bits<zn_bits>;
+    expand sve_lane_constants(vl) -> (zero, one, elements, zero_upper);
+}
+
+// Second source (operand `second`): a whole register, or the scalar of an
+// immediate form.
+fragment sve_read_second(second: const, immediate: const) -> (zm) {
+    static if immediate {
+        let zm = read operand second : bits<elem_bits>;
+    } else {
+        let zm = read operand second : bits<2048>;
+    }
+}
+
+// Lane `lane` of the second source.
+fragment sve_second_lane(zm: value, immediate: const) -> (b) {
+    static if immediate {
+        let b = snapshot(zm) : bits<elem_bits>;
+    } else {
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared per-element arithmetic.
+// ---------------------------------------------------------------------------
+
+// |a - b| at double width, so the difference cannot wrap before truncation.
+fragment sve_absolute_difference(a: value, b: value, signed: const) -> (result) {
+    static if signed {
+        let wide_a = sext(a) : bits<mul(elem_bits, 2)>;
+        let wide_b = sext(b) : bits<mul(elem_bits, 2)>;
+        let below = cmp slt(a, b);
+    } else {
+        let wide_a = zext(a) : bits<mul(elem_bits, 2)>;
+        let wide_b = zext(b) : bits<mul(elem_bits, 2)>;
+        let below = cmp ult(a, b);
+    }
+    let forward = binop sub(wide_a, wide_b) : bits<mul(elem_bits, 2)>;
+    let backward = binop sub(wide_b, wide_a) : bits<mul(elem_bits, 2)>;
+    let magnitude = select(below, backward, forward);
+    let result = trunc(magnitude) : bits<elem_bits>;
+}
+
+// Shift `data` by the unsigned element `count`: counts of esize or more give
+// zero for LSL/LSR and the sign fill for ASR; ASRD rounds the quotient toward
+// zero (negative input with a nonzero discarded remainder adds one).
+fragment sve_shift_by(data: value, count: value, op: binop, zero: value, one: value, arithmetic: const, divide_rounding: const) -> (result) {
+    let wide_count = zext(count) : bits<64>;
+    let esize = const elem_bits : bits<64>;
+    let largest = const sub(elem_bits, 1) : bits<64>;
+    let oversized = cmp uge(wide_count, esize);
+    let clamped = binop umin(wide_count, largest) : bits<64>;
+    let amount = trunc(clamped) : bits<elem_bits>;
+    let shifted = binop op(data, amount) : bits<elem_bits>;
+    static if arithmetic {
+        let result = snapshot(shifted) : bits<elem_bits>;
+        static if divide_rounding {
+            let negative = cmp slt(data, zero);
+            let discarded_mask = binop shl(one, amount) : bits<elem_bits>;
+            let discarded_mask = binop sub(discarded_mask, one) : bits<elem_bits>;
+            let discarded = binop and(data, discarded_mask) : bits<elem_bits>;
+            let inexact = cmp ne(discarded, zero);
+            let inexact = binop and(inexact, negative) : bits<1>;
+            let toward_zero = binop add(shifted, one) : bits<elem_bits>;
+            let result = select(inexact, toward_zero, shifted);
+            let result = select(oversized, zero, result);
+        }
+    } else {
+        let result = select(oversized, zero, shifted);
+    }
+}
+
+// Rounding shift right by an immediate in 1..=esize, at double width so the
+// rounding bias cannot overflow.
+fragment sve_rounding_shift_right(a: value, b: value, signed: const) -> (result) {
+    static if signed {
+        let wide = sext(a) : bits<mul(elem_bits, 2)>;
+    } else {
+        let wide = zext(a) : bits<mul(elem_bits, 2)>;
+    }
+    let amount = zext(b) : bits<mul(elem_bits, 2)>;
+    let esize = const elem_bits : bits<mul(elem_bits, 2)>;
+    let amount = binop umin(amount, esize) : bits<mul(elem_bits, 2)>;
+    let unit = const 1 : bits<mul(elem_bits, 2)>;
+    let amount = binop umax(amount, unit) : bits<mul(elem_bits, 2)>;
+    let bias_shift = binop sub(amount, unit) : bits<mul(elem_bits, 2)>;
+    let bias = binop shl(unit, bias_shift) : bits<mul(elem_bits, 2)>;
+    let biased = binop add(wide, bias) : bits<mul(elem_bits, 2)>;
+    static if signed {
+        let shifted = binop ashr(biased, amount) : bits<mul(elem_bits, 2)>;
+    } else {
+        let shifted = binop lshr(biased, amount) : bits<mul(elem_bits, 2)>;
+    }
+    let result = trunc(shifted) : bits<elem_bits>;
+}
+
+// Saturating doubling multiply high: (2*a*b [+ rounding]) >> esize, at triple
+// width, saturated to the signed element range.
+fragment sve_doubling_high(a: value, b: value, rounding: const) -> (result) {
+    let wide_a = sext(a) : bits<mul(elem_bits, 3)>;
+    let wide_b = sext(b) : bits<mul(elem_bits, 3)>;
+    let product = binop mul(wide_a, wide_b) : bits<mul(elem_bits, 3)>;
+    let unit = const 1 : bits<mul(elem_bits, 3)>;
+    let product = binop shl(product, unit) : bits<mul(elem_bits, 3)>;
+    static if rounding {
+        let half_shift = const sub(elem_bits, 1) : bits<mul(elem_bits, 3)>;
+        let half = binop shl(unit, half_shift) : bits<mul(elem_bits, 3)>;
+        let product = binop add(product, half) : bits<mul(elem_bits, 3)>;
+    }
+    let esize = const elem_bits : bits<mul(elem_bits, 3)>;
+    let product = binop ashr(product, esize) : bits<mul(elem_bits, 3)>;
+    expand sve_saturate(product, 0) -> (result);
+}
+
+// Carry-less (polynomial) product of the low esize bits of a and b.
+fragment sve_polynomial_multiply(a: value, b: value, zero: value, one: value) -> (result) {
+    let result = const 0 : bits<elem_bits>;
+    static for bit in 0 .. elem_bits {
+        let position = const bit : bits<elem_bits>;
+        let selector = binop lshr(b, position) : bits<elem_bits>;
+        let selector = binop and(selector, one) : bits<elem_bits>;
+        let selected = cmp ne(selector, zero);
+        let partial = binop shl(a, position) : bits<elem_bits>;
+        let partial = select(selected, partial, zero);
+        let result = binop xor(result, partial) : bits<elem_bits>;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Element-wise forms. `predicated` forms are Zdn, Pg/M, Zdn, Zm|#imm;
+// unpredicated forms are Zd, Zn, Zm|#imm.
+// ---------------------------------------------------------------------------
+
+// ADD/SUB/MUL/AND/ORR/EOR/BIC/[SU]MAX/[SU]MIN and the saturating [SU]Q(ADD|SUB).
+template sve_binary<Op: binop>(predicated: width, immediate: width) @no_hoist {
+    expand sve_begin(0, 2048, add(1, predicated)) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    static if predicated {
+        let pg = read operand 1 : bits<256>;
+    }
+    expand sve_read_second(add(2, predicated), immediate) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        expand sve_second_lane(zm, immediate) -> (b);
+        let result = binop Op(a, b) : bits<elem_bits>;
+        static if predicated {
+            expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, 0);
+        } else {
+            expand sve_merge(zd, result, elements, zero, zero_upper);
+        }
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// SUBR and SQSUBR/UQSUBR: the operation with its operands reversed.
+template sve_reversed<Op: binop>(predicated: width, immediate: width) @no_hoist {
+    expand sve_begin(0, 2048, add(1, predicated)) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    static if predicated {
+        let pg = read operand 1 : bits<256>;
+    }
+    expand sve_read_second(add(2, predicated), immediate) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        expand sve_second_lane(zm, immediate) -> (b);
+        let result = binop Op(b, a) : bits<elem_bits>;
+        static if predicated {
+            expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, 0);
+        } else {
+            expand sve_merge(zd, result, elements, zero, zero_upper);
+        }
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// SMULH/UMULH: high half of the double-width product.
+template sve_multiply_high(predicated: width, signed: width) @no_hoist {
+    expand sve_begin(0, 2048, add(1, predicated)) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    static if predicated {
+        let pg = read operand 1 : bits<256>;
+    }
+    expand sve_read_second(add(2, predicated), 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        static if signed {
+            let product = binop mul_wide_s(a, b) : bits<elem_bits>;
+        } else {
+            let product = binop mul_wide_u(a, b) : bits<elem_bits>;
+        }
+        let esize = const elem_bits : bits<mul(elem_bits, 2)>;
+        let high = binop lshr(product, esize) : bits<mul(elem_bits, 2)>;
+        let result = trunc(high) : bits<elem_bits>;
+        static if predicated {
+            expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, 0);
+        } else {
+            expand sve_merge(zd, result, elements, zero, zero_upper);
+        }
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// SABD/UABD.
+template sve_absolute_difference(signed: width) @no_hoist {
+    expand sve_begin(0, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let pg = read operand 1 : bits<256>;
+    expand sve_read_second(3, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        expand sve_absolute_difference(a, b, signed) -> (result);
+        expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, 0);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// SDIV/UDIV(R): division by zero gives zero; signed division divides the
+// magnitudes and negates when the signs differ (INT_MIN / -1 wraps).
+fragment sve_divide_elements(dividend: value, divisor: value, signed: const) -> (result) {
+    let wide_zero = const 0 : bits<mul(elem_bits, 2)>;
+    let wide_one = const 1 : bits<mul(elem_bits, 2)>;
+    static if signed {
+        let dividend_negative = vec_extract(dividend, sub(elem_bits, 1)) : bits<1>;
+        let divisor_negative = vec_extract(divisor, sub(elem_bits, 1)) : bits<1>;
+        let magnitude_n = unop neg(dividend) : bits<elem_bits>;
+        let magnitude_n = select(dividend_negative, magnitude_n, dividend);
+        let magnitude_n = zext(magnitude_n) : bits<mul(elem_bits, 2)>;
+        let magnitude_d = unop neg(divisor) : bits<elem_bits>;
+        let magnitude_d = select(divisor_negative, magnitude_d, divisor);
+        let magnitude_d = zext(magnitude_d) : bits<mul(elem_bits, 2)>;
+    } else {
+        let magnitude_n = zext(dividend) : bits<mul(elem_bits, 2)>;
+        let magnitude_d = zext(divisor) : bits<mul(elem_bits, 2)>;
+    }
+    let by_zero = cmp eq(magnitude_d, wide_zero);
+    let safe_divisor = binop umax(magnitude_d, wide_one) : bits<mul(elem_bits, 2)>;
+    let quotient = binop udiv(magnitude_n, safe_divisor) : bits<mul(elem_bits, 2)>;
+    static if signed {
+        let negate = binop xor(dividend_negative, divisor_negative) : bits<1>;
+        let negated = unop neg(quotient) : bits<mul(elem_bits, 2)>;
+        let quotient = select(negate, negated, quotient);
+    }
+    let quotient = select(by_zero, wide_zero, quotient);
+    let result = trunc(quotient) : bits<elem_bits>;
+}
+
+template sve_divide(signed: width, reverse: width) @no_hoist {
+    expand sve_begin(0, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let pg = read operand 1 : bits<256>;
+    expand sve_read_second(3, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        static if reverse {
+            expand sve_divide_elements(b, a, signed) -> (result);
+        } else {
+            expand sve_divide_elements(a, b, signed) -> (result);
+        }
+        expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, 0);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// ---------------------------------------------------------------------------
+// Governed unary forms: Zd, Pg/M|Z, Zn.
+// ---------------------------------------------------------------------------
+
+// NEG/NOT/CNT/CLZ/RBIT.
+template sve_unary<Op: unop>(zeroing: width) @no_hoist {
+    expand sve_begin(0, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let pg = read operand 1 : bits<256>;
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let result = unop Op(a) : bits<elem_bits>;
+        expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, zeroing);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// ABS: the most negative value maps to itself.
+template sve_abs(zeroing: width) @no_hoist {
+    expand sve_begin(0, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let pg = read operand 1 : bits<256>;
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let negative = cmp slt(a, zero);
+        let negated = unop neg(a) : bits<elem_bits>;
+        let result = select(negative, negated, a);
+        expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, zeroing);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// CLS: leading sign bits, excluding the sign bit itself.
+template sve_cls(zeroing: width) @no_hoist {
+    expand sve_begin(0, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let pg = read operand 1 : bits<256>;
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let negative = cmp slt(a, zero);
+        let inverted = unop not(a) : bits<elem_bits>;
+        let folded = select(negative, inverted, a);
+        let leading = unop clz(folded) : bits<elem_bits>;
+        let result = binop sub(leading, one) : bits<elem_bits>;
+        expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, zeroing);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// CNOT: 1 for a zero element, otherwise 0.
+template sve_cnot(zeroing: width) @no_hoist {
+    expand sve_begin(0, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let pg = read operand 1 : bits<256>;
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let is_zero = cmp eq(a, zero);
+        let result = zext(is_zero) : bits<elem_bits>;
+        expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, zeroing);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// SXTB/SXTH/SXTW/UXTB/UXTH/UXTW: extend the low `size` bits.
+template sve_extend(size: width, signed: width, zeroing: width) @no_hoist {
+    expand sve_begin(0, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let pg = read operand 1 : bits<256>;
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let low = trunc(a) : bits<size>;
+        static if signed {
+            let result = sext(low) : bits<elem_bits>;
+        } else {
+            let result = zext(low) : bits<elem_bits>;
+        }
+        expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, zeroing);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// MOV (vector), MOVPRFX (unpredicated and governed).
+template sve_copy(predicated: width, zeroing: width) @no_hoist {
+    expand sve_begin(0, 2048, add(1, predicated)) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    static if predicated {
+        let pg = read operand 1 : bits<256>;
+    }
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let result = snapshot(a) : bits<elem_bits>;
+        static if predicated {
+            expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, zeroing);
+        } else {
+            expand sve_merge(zd, result, elements, zero, zero_upper);
+        }
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// FABS/FNEG: clear or flip the sign bit. With the effective FPCR.AH sign
+// control, NaN inputs (magnitude above infinity) keep their sign.
+template sve_float_sign(negate: width, zeroing: width) @no_hoist {
+    expand sve_begin(0, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let control = read reg FPCR : bits<32>;
+    let relevant_mask = const 0xffff_fffb : bits<32>;
+    let control = binop and(control, relevant_mask) : bits<32>;
+    opaque (sign_control) = sign_controls(control) : bits<2>;
+    let keep_nan_sign = trunc(sign_control) : bits<1>;
+    let pg = read operand 1 : bits<256>;
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let magnitude_mask = const mask(sub(elem_bits, 1)) : bits<elem_bits>;
+        let magnitude = binop and(a, magnitude_mask) : bits<elem_bits>;
+        static if elem_bits_eq(16) {
+            let infinity = const 0x7c00 : bits<elem_bits>;
+        } else {
+            let infinity = const shl(mask(add(5, mul(3, div(elem_bits, 32)))), sub(elem_bits, add(6, mul(3, div(elem_bits, 32))))) : bits<elem_bits>;
+        }
+        let keep = cmp ugt(magnitude, infinity);
+        let keep = binop and(keep, keep_nan_sign) : bits<1>;
+        static if negate {
+            let sign_bit = const shl(1, sub(elem_bits, 1)) : bits<elem_bits>;
+            let flipped = binop xor(a, sign_bit) : bits<elem_bits>;
+            let result = select(keep, a, flipped);
+        } else {
+            let result = select(keep, a, magnitude);
+        }
+        expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, zeroing);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// SQABS/SQNEG.
+template sve_saturating_unary(negate: width, zeroing: width) @no_hoist {
+    expand sve_begin(0, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let pg = read operand 1 : bits<256>;
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let wide = sext(a) : bits<mul(elem_bits, 3)>;
+        let negated = unop neg(wide) : bits<mul(elem_bits, 3)>;
+        static if negate {
+            expand sve_saturate(negated, 0) -> (result);
+        } else {
+            let magnitude = binop smax(wide, negated) : bits<mul(elem_bits, 3)>;
+            expand sve_saturate(magnitude, 0) -> (result);
+        }
+        expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, zeroing);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// REVB/REVH/REVW/REVD: reverse the `size`-bit groups inside each element.
+template sve_reverse_groups(size: width, zeroing: width) @no_hoist {
+    expand sve_begin(0, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let pg = read operand 1 : bits<256>;
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let result = const 0 : bits<elem_bits>;
+        static for group in 0 .. div(elem_bits, size) {
+            let part = vec_extract(a, sub(sub(div(elem_bits, size), 1), group)) : bits<size>;
+            let result = vec_insert(result, part, group);
+        }
+        expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, zeroing);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// ---------------------------------------------------------------------------
+// Shifts.
+// ---------------------------------------------------------------------------
+
+// LSL/LSR/ASR by immediate or vector, the wide (64-bit count) forms and
+// ASRD. `arithmetic` marks ASR (sign fill for oversized counts).
+template sve_shift<Op: binop>(predicated: width, immediate: width, wide: width, arithmetic: width, divide_rounding: width) @no_hoist {
+    expand sve_begin(0, 2048, add(1, predicated)) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    static if predicated {
+        let pg = read operand 1 : bits<256>;
+    }
+    expand sve_read_second(add(2, predicated), immediate) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        static if wide {
+            let b = vec_extract(zm, div(lane, div(64, elem_bits))) : bits<64>;
+        } else {
+            expand sve_second_lane(zm, immediate) -> (b);
+        }
+        expand sve_shift_by(a, b, Op, zero, one, arithmetic, divide_rounding) -> (result);
+        static if predicated {
+            expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, 0);
+        } else {
+            expand sve_merge(zd, result, elements, zero, zero_upper);
+        }
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// LSLR/LSRR/ASRR: shift Zm by Zdn.
+template sve_shift_reversed<Op: binop>(arithmetic: width) @no_hoist {
+    expand sve_begin(0, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let pg = read operand 1 : bits<256>;
+    expand sve_read_second(3, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        expand sve_shift_by(b, a, Op, zero, one, arithmetic, 0) -> (result);
+        expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, 0);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// SRSHR/URSHR (immediate).
+template sve_rounding_shift_right(signed: width) @no_hoist {
+    expand sve_begin(0, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let pg = read operand 1 : bits<256>;
+    expand sve_read_second(3, 1) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = snapshot(zm) : bits<elem_bits>;
+        expand sve_rounding_shift_right(a, b, signed) -> (result);
+        expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, 0);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// SQSHL/UQSHL/SQSHLU (immediate): saturating left shift by 0..esize-1.
+template sve_saturating_shift_left(signed: width, unsigned_result: width) @no_hoist {
+    expand sve_begin(0, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let pg = read operand 1 : bits<256>;
+    expand sve_read_second(3, 1) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = snapshot(zm) : bits<elem_bits>;
+        static if signed {
+            let wide = sext(a) : bits<mul(elem_bits, 3)>;
+        } else {
+            let wide = zext(a) : bits<mul(elem_bits, 3)>;
+        }
+        let amount = zext(b) : bits<mul(elem_bits, 3)>;
+        let largest = const sub(elem_bits, 1) : bits<mul(elem_bits, 3)>;
+        let amount = binop umin(amount, largest) : bits<mul(elem_bits, 3)>;
+        let shifted = binop shl(wide, amount) : bits<mul(elem_bits, 3)>;
+        expand sve_saturate(shifted, unsigned_result) -> (result);
+        expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, 0);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// [SU][R]SHL, [SU]Q[R]SHL and their reversed forms: shift by the signed low
+// byte of the count element (negative shifts right), optionally rounding and
+// saturating. Counts are clamped to +-(esize + 1) at triple width.
+fragment sve_variable_shift(data: value, count: value, signed: const, saturating: const, rounding: const) -> (result) {
+    static if signed {
+        let wide = sext(data) : bits<mul(elem_bits, 3)>;
+    } else {
+        let wide = zext(data) : bits<mul(elem_bits, 3)>;
+    }
+    let amount = sext(count) : bits<mul(elem_bits, 3)>;
+    let wide_zero = const 0 : bits<mul(elem_bits, 3)>;
+    let limit = const add(elem_bits, 1) : bits<mul(elem_bits, 3)>;
+    let negative_limit = unop neg(limit) : bits<mul(elem_bits, 3)>;
+    let amount = binop smin(amount, limit) : bits<mul(elem_bits, 3)>;
+    let amount = binop smax(amount, negative_limit) : bits<mul(elem_bits, 3)>;
+    let right = cmp slt(amount, wide_zero);
+    let magnitude = unop neg(amount) : bits<mul(elem_bits, 3)>;
+    let magnitude = select(right, magnitude, amount);
+    let magnitude = binop umin(magnitude, limit) : bits<mul(elem_bits, 3)>;
+    let left_shifted = binop shl(wide, magnitude) : bits<mul(elem_bits, 3)>;
+    static if rounding {
+        let unit = const 1 : bits<mul(elem_bits, 3)>;
+        let bias = binop sub_sat_u(magnitude, unit) : bits<mul(elem_bits, 3)>;
+        let bias = binop umax(bias, wide_zero) : bits<mul(elem_bits, 3)>;
+        let bias = binop shl(unit, bias) : bits<mul(elem_bits, 3)>;
+        let bias = select(right, bias, wide_zero);
+        let wide = binop add(wide, bias) : bits<mul(elem_bits, 3)>;
+    }
+    static if signed {
+        let right_shifted = binop ashr(wide, magnitude) : bits<mul(elem_bits, 3)>;
+    } else {
+        let right_shifted = binop lshr(wide, magnitude) : bits<mul(elem_bits, 3)>;
+    }
+    let shifted = select(right, right_shifted, left_shifted);
+    static if saturating {
+        static if signed {
+            expand sve_saturate(shifted, 0) -> (result);
+        } else {
+            expand sve_saturate(shifted, 1) -> (result);
+        }
+    } else {
+        let result = trunc(shifted) : bits<elem_bits>;
+    }
+}
+
+template sve_variable_shift(signed: width, saturating: width, rounding: width, reverse: width) @no_hoist {
+    expand sve_begin(0, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let pg = read operand 1 : bits<256>;
+    expand sve_read_second(3, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        static if reverse {
+            expand sve_variable_shift(b, a, signed, saturating, rounding) -> (result);
+        } else {
+            expand sve_variable_shift(a, b, signed, saturating, rounding) -> (result);
+        }
+        expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, 0);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// ---------------------------------------------------------------------------
+// Halving, saturating and doubling arithmetic.
+// ---------------------------------------------------------------------------
+
+// [SU][R]HADD, [SU]HSUB(R): (x +- y [+ 1]) >> 1 at double width.
+fragment sve_halving(x: value, y: value, signed: const, subtract: const, rounding: const) -> (result) {
+    static if signed {
+        let wide_x = sext(x) : bits<mul(elem_bits, 2)>;
+        let wide_y = sext(y) : bits<mul(elem_bits, 2)>;
+    } else {
+        let wide_x = zext(x) : bits<mul(elem_bits, 2)>;
+        let wide_y = zext(y) : bits<mul(elem_bits, 2)>;
+    }
+    static if subtract {
+        let sum = binop sub(wide_x, wide_y) : bits<mul(elem_bits, 2)>;
+    } else {
+        let sum = binop add(wide_x, wide_y) : bits<mul(elem_bits, 2)>;
+    }
+    let unit = const 1 : bits<mul(elem_bits, 2)>;
+    static if rounding {
+        let sum = binop add(sum, unit) : bits<mul(elem_bits, 2)>;
+    }
+    static if signed {
+        let sum = binop ashr(sum, unit) : bits<mul(elem_bits, 2)>;
+    } else {
+        let sum = binop lshr(sum, unit) : bits<mul(elem_bits, 2)>;
+    }
+    let result = trunc(sum) : bits<elem_bits>;
+}
+
+template sve_halving(signed: width, subtract: width, reverse: width, rounding: width) @no_hoist {
+    expand sve_begin(0, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let pg = read operand 1 : bits<256>;
+    expand sve_read_second(3, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        static if reverse {
+            expand sve_halving(b, a, signed, subtract, rounding) -> (result);
+        } else {
+            expand sve_halving(a, b, signed, subtract, rounding) -> (result);
+        }
+        expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, 0);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// SUQADD/USQADD: add operands of mixed signedness and saturate to the
+// destination's signedness.
+template sve_mixed_saturating_add(signed_a: width, signed_b: width, unsigned_result: width) @no_hoist {
+    expand sve_begin(0, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let pg = read operand 1 : bits<256>;
+    expand sve_read_second(3, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        static if signed_a {
+            let wide_a = sext(a) : bits<mul(elem_bits, 3)>;
+        } else {
+            let wide_a = zext(a) : bits<mul(elem_bits, 3)>;
+        }
+        static if signed_b {
+            let wide_b = sext(b) : bits<mul(elem_bits, 3)>;
+        } else {
+            let wide_b = zext(b) : bits<mul(elem_bits, 3)>;
+        }
+        let sum = binop add(wide_a, wide_b) : bits<mul(elem_bits, 3)>;
+        expand sve_saturate(sum, unsigned_result) -> (result);
+        expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, 0);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// Lane of Zm selected by the index immediate within each 128-bit segment.
+fragment sve_indexed_lane(zm: value) -> (b) {
+    let b = vec_extract(zm, add(mul(div(lane, div(128, elem_bits)), div(128, elem_bits)), operand_lane(2))) : bits<elem_bits>;
+}
+
+// SQDMULH/SQRDMULH (vectors and indexed).
+template sve_doubling_multiply_high(rounding: width, indexed: width) @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    expand sve_read_second(2, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        static if indexed {
+            expand sve_indexed_lane(zm) -> (b);
+        } else {
+            let b = vec_extract(zm, lane) : bits<elem_bits>;
+        }
+        expand sve_doubling_high(a, b, rounding) -> (result);
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// SQRDMLAH/SQRDMLSH (vectors and indexed): (acc << esize) +- 2*a*b with
+// rounding, then >> esize and saturate.
+template sve_doubling_accumulate(indexed: width, subtract: width) @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    expand sve_read_second(2, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        static if indexed {
+            expand sve_indexed_lane(zm) -> (b);
+        } else {
+            let b = vec_extract(zm, lane) : bits<elem_bits>;
+        }
+        let acc = vec_extract(zd, lane) : bits<elem_bits>;
+        let wide_a = sext(a) : bits<mul(elem_bits, 3)>;
+        let wide_b = sext(b) : bits<mul(elem_bits, 3)>;
+        let product = binop mul(wide_a, wide_b) : bits<mul(elem_bits, 3)>;
+        let unit = const 1 : bits<mul(elem_bits, 3)>;
+        let product = binop shl(product, unit) : bits<mul(elem_bits, 3)>;
+        let wide_acc = sext(acc) : bits<mul(elem_bits, 3)>;
+        let esize = const elem_bits : bits<mul(elem_bits, 3)>;
+        let wide_acc = binop shl(wide_acc, esize) : bits<mul(elem_bits, 3)>;
+        static if subtract {
+            let sum = binop sub(wide_acc, product) : bits<mul(elem_bits, 3)>;
+        } else {
+            let sum = binop add(wide_acc, product) : bits<mul(elem_bits, 3)>;
+        }
+        let half_shift = const sub(elem_bits, 1) : bits<mul(elem_bits, 3)>;
+        let half = binop shl(unit, half_shift) : bits<mul(elem_bits, 3)>;
+        let sum = binop add(sum, half) : bits<mul(elem_bits, 3)>;
+        let esize_again = const elem_bits : bits<mul(elem_bits, 3)>;
+        let sum = binop ashr(sum, esize_again) : bits<mul(elem_bits, 3)>;
+        expand sve_saturate(sum, 0) -> (result);
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// ---------------------------------------------------------------------------
+// Accumulating, pairwise and dot-product forms.
+// ---------------------------------------------------------------------------
+
+// SABA/UABA: Zda + |Zn - Zm|.
+template sve_absolute_accumulate(signed: width) @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    expand sve_read_second(2, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        let acc = vec_extract(zd, lane) : bits<elem_bits>;
+        expand sve_absolute_difference(a, b, signed) -> (result);
+        let result = binop add(result, acc) : bits<elem_bits>;
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// MUL (indexed).
+template sve_indexed_multiply() @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    expand sve_read_second(2, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        expand sve_indexed_lane(zm) -> (b);
+        let result = binop mul(a, b) : bits<elem_bits>;
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// MLA/MLS (Zda +- Zn*Zm), MAD/MSB (Za +- Zdn*Zm) and the indexed MLA/MLS.
+template sve_multiply_accumulate(subtract: width, multiplicand_destination: width, indexed: width) @no_hoist {
+    static if indexed {
+        expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+        expand sve_read_second(2, 0) -> (zm);
+    } else {
+        expand sve_begin(0, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+        let pg = read operand 1 : bits<256>;
+        expand sve_read_second(3, 0) -> (zm);
+    }
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        static if indexed {
+            expand sve_indexed_lane(zm) -> (b);
+        } else {
+            let b = vec_extract(zm, lane) : bits<elem_bits>;
+        }
+        let acc = vec_extract(zd, lane) : bits<elem_bits>;
+        static if multiplicand_destination {
+            let product = binop mul(acc, a) : bits<elem_bits>;
+            static if subtract {
+                let result = binop sub(b, product) : bits<elem_bits>;
+            } else {
+                let result = binop add(b, product) : bits<elem_bits>;
+            }
+        } else {
+            let product = binop mul(a, b) : bits<elem_bits>;
+            static if subtract {
+                let result = binop sub(acc, product) : bits<elem_bits>;
+            } else {
+                let result = binop add(acc, product) : bits<elem_bits>;
+            }
+        }
+        static if indexed {
+            expand sve_merge(zd, result, elements, zero, zero_upper);
+        } else {
+            expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, 0);
+        }
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// ADDP/[SU]MAXP/[SU]MINP: even result lanes take a pair of Zdn, odd lanes the
+// matching pair of Zm.
+template sve_pairwise<Op: binop>() @no_hoist {
+    expand sve_begin(0, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let pg = read operand 1 : bits<256>;
+    expand sve_read_second(3, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        let from_zm = const and(lane, 1) : bits<1>;
+        let source = select(from_zm, zm, zn);
+        let first = vec_extract(source, and(lane, -2)) : bits<elem_bits>;
+        let second = vec_extract(source, add(and(lane, -2), 1)) : bits<elem_bits>;
+        let result = binop Op(first, second) : bits<elem_bits>;
+        expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, 0);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// SADALP/UADALP: add each widened pair of Zn to the accumulator element.
+template sve_pairwise_accumulate(signed: width) @no_hoist {
+    expand sve_begin(0, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let pg = read operand 1 : bits<256>;
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let acc = vec_extract(zd, lane) : bits<elem_bits>;
+        let source = snapshot(zn) : bits<2048>;
+        let first = vec_extract(source, mul(lane, 2)) : bits<div(elem_bits, 2)>;
+        let second = vec_extract(source, add(mul(lane, 2), 1)) : bits<div(elem_bits, 2)>;
+        static if signed {
+            let first = sext(first) : bits<elem_bits>;
+            let second = sext(second) : bits<elem_bits>;
+        } else {
+            let first = zext(first) : bits<elem_bits>;
+            let second = zext(second) : bits<elem_bits>;
+        }
+        let result = binop add(first, second) : bits<elem_bits>;
+        let result = binop add(result, acc) : bits<elem_bits>;
+        expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, 0);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// One sub-element product of a dot product.
+fragment sve_dot_part(zn: value, zm: value, result: value, part: const, parts: const, signed_a: const, signed_b: const, indexed: const) {
+    let narrow_a = vec_extract(zn, add(mul(lane, parts), part)) : bits<div(elem_bits, parts)>;
+    static if indexed {
+        let narrow_b = vec_extract(zm, add(mul(add(mul(div(lane, div(128, elem_bits)), div(128, elem_bits)), operand_lane(2)), parts), part)) : bits<div(elem_bits, parts)>;
+    } else {
+        let narrow_b = vec_extract(zm, add(mul(lane, parts), part)) : bits<div(elem_bits, parts)>;
+    }
+    static if signed_a {
+        let wide_a = sext(narrow_a) : bits<elem_bits>;
+    } else {
+        let wide_a = zext(narrow_a) : bits<elem_bits>;
+    }
+    static if signed_b {
+        let wide_b = sext(narrow_b) : bits<elem_bits>;
+    } else {
+        let wide_b = zext(narrow_b) : bits<elem_bits>;
+    }
+    let product = binop mul(wide_a, wide_b) : bits<elem_bits>;
+    let result = binop add(result, product) : bits<elem_bits>;
+}
+
+// [SU]DOT, USDOT/SUDOT (2- and 4-way, vectors and indexed).
+template sve_dot(signed_a: width, signed_b: width, four_way: width, indexed: width) @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    expand sve_read_second(2, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        let acc = vec_extract(zd, lane) : bits<elem_bits>;
+        let result = snapshot(acc) : bits<elem_bits>;
+        static if four_way {
+            static for part in { 0, 1, 2, 3 } {
+                expand sve_dot_part(zn, zm, result, part, 4, signed_a, signed_b, indexed);
+            }
+        } else {
+            static for part in { 0, 1 } {
+                expand sve_dot_part(zn, zm, result, part, 2, signed_a, signed_b, indexed);
+            }
+        }
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// SCLAMP/UCLAMP: Zd = min(max(Zd, Zn), Zm).
+template sve_clamp(signed: width) @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    expand sve_read_second(2, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        let acc = vec_extract(zd, lane) : bits<elem_bits>;
+        static if signed {
+            let result = binop smax(a, acc) : bits<elem_bits>;
+            let result = binop smin(result, b) : bits<elem_bits>;
+        } else {
+            let result = binop umax(a, acc) : bits<elem_bits>;
+            let result = binop umin(result, b) : bits<elem_bits>;
+        }
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// ---------------------------------------------------------------------------
+// Bitwise SVE2 forms.
+// ---------------------------------------------------------------------------
+
+// BSL/BSL1N/BSL2N/NBSL: (Zdn & Zk) | (Zm & ~Zk) with optional inversions.
+template sve_bit_select(invert_first: width, invert_second: width, invert_result: width) @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let zk = read operand 3 : bits<2048>;
+    expand sve_read_second(2, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        let selector = vec_extract(zk, lane) : bits<elem_bits>;
+        static if invert_first {
+            let a = unop not(a) : bits<elem_bits>;
+        }
+        static if invert_second {
+            let b = unop not(b) : bits<elem_bits>;
+        }
+        let from_first = binop and(a, selector) : bits<elem_bits>;
+        let from_second = binop andnot(b, selector) : bits<elem_bits>;
+        let result = binop or(from_first, from_second) : bits<elem_bits>;
+        static if invert_result {
+            let result = unop not(result) : bits<elem_bits>;
+        }
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// EORBT/EORTB: even (bottom) or odd (top) lanes take Zn ^ the neighbouring Zm
+// lane; the other lanes keep Zd.
+template sve_interleave_xor(top: width) @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    expand sve_read_second(2, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, xor(lane, 1)) : bits<elem_bits>;
+        let acc = vec_extract(zd, lane) : bits<elem_bits>;
+        let result = binop xor(a, b) : bits<elem_bits>;
+        let parity = const and(lane, 1) : bits<1>;
+        let wanted = const top : bits<1>;
+        let selected = cmp eq(parity, wanted);
+        let result = select(selected, result, acc);
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// XAR: rotate Zdn ^ Zm right by the immediate.
+template sve_rotate_xor() @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let rotation = read operand 3 : bits<elem_bits>;
+    expand sve_read_second(2, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        let combined = binop xor(a, b) : bits<elem_bits>;
+        let amount_mask = const sub(elem_bits, 1) : bits<elem_bits>;
+        let amount = binop and(rotation, amount_mask) : bits<elem_bits>;
+        let result = binop ror(combined, amount) : bits<elem_bits>;
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// PMUL: polynomial (carry-less) multiply.
+template sve_polynomial_multiply() @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    expand sve_read_second(2, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        expand sve_polynomial_multiply(a, b, zero, one) -> (result);
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// BEXT (kind 0), BDEP (1) and BGRP (2) bit permutations.
+template sve_bit_permute(kind: width) @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    expand sve_read_second(2, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        let result = const 0 : bits<elem_bits>;
+        let selected_count = const 0 : bits<elem_bits>;
+        let unselected_count = const 0 : bits<elem_bits>;
+        let total_selected = unop popcnt(b) : bits<elem_bits>;
+        static for bit in 0 .. elem_bits {
+            let position = const bit : bits<elem_bits>;
+            let mask_bit = binop lshr(b, position) : bits<elem_bits>;
+            let mask_bit = binop and(mask_bit, one) : bits<elem_bits>;
+            let selected = cmp ne(mask_bit, zero);
+            let last = const sub(elem_bits, 1) : bits<elem_bits>;
+            let target = binop umin(selected_count, last) : bits<elem_bits>;
+            static if eq(kind, 1) {
+                let moved = binop lshr(a, target) : bits<elem_bits>;
+                let moved = binop and(moved, one) : bits<elem_bits>;
+                let moved = binop shl(moved, position) : bits<elem_bits>;
+                let moved = select(selected, moved, zero);
+            } else {
+                static if eq(kind, 2) {
+                    let high_target = binop add(total_selected, unselected_count) : bits<elem_bits>;
+                    let high_target = binop umin(high_target, last) : bits<elem_bits>;
+                    let target = select(selected, target, high_target);
+                }
+                let moved = binop lshr(a, position) : bits<elem_bits>;
+                let moved = binop and(moved, one) : bits<elem_bits>;
+                let moved = binop shl(moved, target) : bits<elem_bits>;
+                static if eq(kind, 0) {
+                    let moved = select(selected, moved, zero);
+                }
+            }
+            let result = binop or(result, moved) : bits<elem_bits>;
+            let step = select(selected, one, zero);
+            let selected_count = binop add(selected_count, step) : bits<elem_bits>;
+            let step = select(selected, zero, one);
+            let unselected_count = binop add(unselected_count, step) : bits<elem_bits>;
+        }
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// ---------------------------------------------------------------------------
+// Moves, broadcasts and permutes. Permutes gather each result element from a
+// runtime-computed source position through `sve_dynamic_element`.
+// ---------------------------------------------------------------------------
+
+// DUP/MOV (immediate, scalar, bitmask, FP immediate), DUP (indexed) and the
+// governed CPY/FCPY forms.
+template sve_broadcast(predicated: width, indexed: width, zeroing: width) @no_hoist {
+    static if indexed {
+        expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    } else {
+        expand sve_begin(0, elem_bits, add(1, predicated)) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    }
+    static if predicated {
+        let pg = read operand 1 : bits<256>;
+    }
+    static for lane in 0 .. div(2048, elem_bits) {
+        static if indexed {
+            let a = vec_extract(zn, operand_lane(1)) : bits<elem_bits>;
+        } else {
+            let a = snapshot(zn) : bits<elem_bits>;
+        }
+        let result = snapshot(a) : bits<elem_bits>;
+        static if indexed {
+            // An index beyond the current vector length yields zero.
+            let index = const operand_lane(1) : bits<16>;
+            let in_range = cmp ult(index, elements);
+            let result = select(in_range, a, zero);
+        }
+        static if predicated {
+            expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, zeroing);
+        } else {
+            expand sve_merge(zd, result, elements, zero, zero_upper);
+        }
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// SEL (and its MOV Zd, Pg/M, Zn alias, whose second source is Zd): every
+// lane below VL is written.
+template sve_select(destination_alias: width) @no_hoist {
+    expand sve_begin(0, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let pg = read operand 1 : bits<256>;
+    static if destination_alias {
+        let zm = read operand 0 : bits<2048>;
+    } else {
+        let zm = read operand 3 : bits<2048>;
+    }
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        let chosen = vec_extract(pg, mul(lane, div(elem_bits, 8))) : bits<1>;
+        let result = select(chosen, a, b);
+        let index = const lane : bits<16>;
+        let active = cmp ult(index, elements);
+        let old = vec_extract(zd, lane) : bits<elem_bits>;
+        let upper = select(zero_upper, zero, old);
+        let kept = select(active, old, upper);
+        let governing = vec_extract(pg, mul(lane, div(elem_bits, 8))) : bits<1>;
+        let write = binop and(active, governing) : bits<1>;
+        let write = snapshot(active) : bits<1>;
+        let out = select(write, result, kept);
+        let zd = vec_insert(zd, out, lane);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// REV (vector): element i takes element VL/esize - 1 - i.
+template sve_reverse() @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let index = const lane : bits<16>;
+        let unit = const 1 : bits<16>;
+        let origin = const 0 : bits<16>;
+        let last = binop sub(elements, unit) : bits<16>;
+        let mirrored = binop sub(last, index) : bits<16>;
+        let in_range = cmp ult(index, elements);
+        let position = select(in_range, mirrored, origin);
+        expand sve_dynamic_element(zn, position, elem_bits) -> (result);
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// INSR: shift Zdn up one element and insert the scalar at element 0.
+template sve_insert_scalar() @no_hoist {
+    expand sve_begin(0, elem_bits, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let previous = snapshot(zd) : bits<2048>;
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = snapshot(zn) : bits<elem_bits>;
+        let index = const lane : bits<16>;
+        let origin = const 0 : bits<16>;
+        let below = const sub(lane, 1) : bits<16>;
+        let first = cmp eq(index, origin);
+        let position = select(first, origin, below);
+        expand sve_dynamic_element(previous, position, elem_bits) -> (result);
+        let result = select(first, a, result);
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// ZIP1/ZIP2, UZP1/UZP2, TRN1/TRN2 over the active VL (`zip`/`trn`, else UZP).
+template sve_permute(zip: width, trn: width, high: width) @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    expand sve_read_second(2, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        let index = const lane : bits<16>;
+        let unit = const 1 : bits<16>;
+        let origin = const 0 : bits<16>;
+        let half = binop lshr(elements, unit) : bits<16>;
+        static if zip {
+            let odd = binop and(index, unit) : bits<16>;
+            let from_zm = cmp ne(odd, origin);
+            let position = binop lshr(index, unit) : bits<16>;
+            static if high {
+                let position = binop add(position, half) : bits<16>;
+            }
+        } else {
+            static if trn {
+                let odd = binop and(index, unit) : bits<16>;
+                let from_zm = cmp ne(odd, origin);
+                let position = binop lshr(index, unit) : bits<16>;
+                let position = binop shl(position, unit) : bits<16>;
+                static if high {
+                    let position = binop add(position, unit) : bits<16>;
+                }
+            } else {
+                let from_zm = cmp uge(index, half);
+                let base = select(from_zm, half, origin);
+                let position = binop sub(index, base) : bits<16>;
+                let position = binop shl(position, unit) : bits<16>;
+                static if high {
+                    let position = binop add(position, unit) : bits<16>;
+                }
+            }
+        }
+        let in_range = cmp ult(index, elements);
+        let position = select(in_range, position, origin);
+        let source = select(from_zm, zm, zn);
+        expand sve_dynamic_element(source, position, elem_bits) -> (result);
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// EXT: the VL-wide window of Zdn:Zm starting at byte-scaled element `imm`
+// (an out-of-range start selects element 0).
+template sve_extract() @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let start = read operand 3 : bits<16>;
+    expand sve_read_second(2, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        let index = const lane : bits<16>;
+        let origin = const 0 : bits<16>;
+        let start_valid = cmp ult(start, elements);
+        let offset = select(start_valid, start, origin);
+        let position = binop add(index, offset) : bits<16>;
+        let from_zm = cmp uge(position, elements);
+        let wrap = select(from_zm, elements, origin);
+        let position = binop sub(position, wrap) : bits<16>;
+        let in_range = cmp ult(index, elements);
+        let position = select(in_range, position, origin);
+        let source = select(from_zm, zm, zn);
+        expand sve_dynamic_element(source, position, elem_bits) -> (result);
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// INDEX: element i = base + i * step.
+template sve_index() @no_hoist {
+    expand sve_begin(0, elem_bits, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let step = read operand 2 : bits<elem_bits>;
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = snapshot(zn) : bits<elem_bits>;
+        let b = snapshot(step) : bits<elem_bits>;
+        let position = const lane : bits<elem_bits>;
+        let offset = binop mul(position, b) : bits<elem_bits>;
+        let result = binop add(a, offset) : bits<elem_bits>;
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// ADR: vector base plus scaled (optionally 32-bit sign/zero-extended) offsets.
+template sve_address(narrow: width, signed: width) @no_hoist {
+    let access = const 0 : bits<8>;
+    expand sve_vl_query_scratch(access) -> (vl);
+    let zd = read operand 0 : bits<2048>;
+    let bases = memory_base operand 1;
+    expand sve_lane_constants(vl) -> (zero, one, elements, zero_upper);
+    let offsets = memory_index operand 1;
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(bases, lane) : bits<elem_bits>;
+        let b = vec_extract(offsets, lane) : bits<elem_bits>;
+        static if narrow {
+            let b = trunc(b) : bits<32>;
+            static if signed {
+                let b = sext(b) : bits<elem_bits>;
+            } else {
+                let b = zext(b) : bits<elem_bits>;
+            }
+        }
+        let scale = const mem_scale(1) : bits<elem_bits>;
+        let scaled = binop mul(b, scale) : bits<elem_bits>;
+        let result = binop add(a, scaled) : bits<elem_bits>;
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// SUNPKHI/SUNPKLO/UUNPKHI/UUNPKLO: extend the low or high half of Zn.
+template sve_unpack(signed: width, high: width) @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let index = const lane : bits<16>;
+        let origin = const 0 : bits<16>;
+        let in_range = cmp ult(index, elements);
+        static if high {
+            let index = binop add(index, elements) : bits<16>;
+        }
+        let position = select(in_range, index, origin);
+        expand sve_dynamic_element(zn, position, div(elem_bits, 2)) -> (narrow);
+        static if signed {
+            let result = sext(narrow) : bits<elem_bits>;
+        } else {
+            let result = zext(narrow) : bits<elem_bits>;
+        }
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// TBL (one or two table registers), TBX (keep Zd for out-of-range indices),
+// TBLQ/TBXQ (per 128-bit segment).
+template sve_table(two: width, extend: width, segment: width) @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    static if two {
+        let zn2 = read operand 2 : bits<2048>;
+        let zm = read operand 3 : bits<2048>;
+    } else {
+        let zm = read operand 2 : bits<2048>;
+    }
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        static if extend {
+            let acc = vec_extract(zd, lane) : bits<elem_bits>;
+        }
+        let table_size = zext(elements) : bits<64>;
+        let index = zext(b) : bits<64>;
+        let origin = const 0 : bits<64>;
+        static if segment {
+            let table_size = const div(128, elem_bits) : bits<64>;
+        }
+        static if two {
+            let limit = binop add(table_size, table_size) : bits<64>;
+        } else {
+            let limit = snapshot(table_size) : bits<64>;
+        }
+        let valid = cmp ult(index, limit);
+        let second_table = cmp uge(index, table_size);
+        let rebase = select(second_table, table_size, origin);
+        let position = binop sub(index, rebase) : bits<64>;
+        static if two {
+            let position = select(valid, position, origin);
+        } else {
+            let position = select(valid, index, origin);
+        }
+        let position = trunc(position) : bits<16>;
+        static if segment {
+            let segment_base = const mul(div(lane, div(128, elem_bits)), div(128, elem_bits)) : bits<16>;
+            let position = binop add(position, segment_base) : bits<16>;
+        }
+        static if two {
+            let table = select(second_table, zn2, zn);
+        } else {
+            let table = snapshot(zn) : bits<2048>;
+        }
+        expand sve_dynamic_element(table, position, elem_bits) -> (result);
+        static if extend {
+            let result = select(valid, result, acc);
+        } else {
+            let result = select(valid, result, zero);
+        }
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// COMPACT: active elements of Zn packed to the low elements, rest zero.
+template sve_compact() @no_hoist {
+    expand sve_begin(0, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let pg = read operand 1 : bits<256>;
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let wanted = const lane : bits<16>;
+        let packed = const 0 : bits<16>;
+        let result = const 0 : bits<elem_bits>;
+        static for element in 0 .. div(2048, elem_bits) {
+            let index = const element : bits<16>;
+            let in_range = cmp ult(index, elements);
+            let governing = vec_extract(pg, mul(element, div(elem_bits, 8))) : bits<1>;
+            let active = binop and(in_range, governing) : bits<1>;
+            let slot_matches = cmp eq(packed, wanted);
+            let take = binop and(active, slot_matches) : bits<1>;
+            let candidate = vec_extract(zn, element) : bits<elem_bits>;
+            let result = select(take, candidate, result);
+            let step = zext(active) : bits<16>;
+            let packed = binop add(packed, step) : bits<16>;
+        }
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// EXPAND: active destination elements take consecutive Zn elements, inactive
+// ones zero.
+template sve_expand() @no_hoist {
+    expand sve_begin(0, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let pg = read operand 1 : bits<256>;
+    let consumed = const 0 : bits<16>;
+    opaque () = expand_access() : bits<1>;
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let last_element = const div(2048, elem_bits) : bits<16>;
+        let unit = const 1 : bits<16>;
+        let last_element = binop sub(last_element, unit) : bits<16>;
+        let position = binop umin(consumed, last_element) : bits<16>;
+        expand sve_dynamic_element(zn, position, elem_bits) -> (result);
+        let governing = vec_extract(pg, mul(lane, div(elem_bits, 8))) : bits<1>;
+        let index = const lane : bits<16>;
+        let in_range = cmp ult(index, elements);
+        let active = binop and(governing, in_range) : bits<1>;
+        let element_zero = const 0 : bits<elem_bits>;
+        let result = select(active, result, element_zero);
+        let step = zext(active) : bits<16>;
+        let consumed = binop add(consumed, step) : bits<16>;
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// SPLICE: the active segment of Zdn (first..last active element) followed by
+// the low elements of Zm.
+template sve_splice() @no_hoist {
+    expand sve_begin(0, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let pg = read operand 1 : bits<256>;
+    expand sve_predicate_extents_scratch(pg, elements) -> (any_active, first_active, last_active);
+    let length = binop sub(last_active, first_active) : bits<16>;
+    let unit = const 1 : bits<16>;
+    let length = binop add(length, unit) : bits<16>;
+    let origin = const 0 : bits<16>;
+    let length = select(any_active, length, origin);
+    let zm = read operand 3 : bits<2048>;
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        let index = const lane : bits<16>;
+        let from_zn = cmp ult(index, length);
+        let in_segment = binop add(index, first_active) : bits<16>;
+        let after_segment = binop sub(index, length) : bits<16>;
+        let position = select(from_zn, in_segment, after_segment);
+        let lane_index = const lane : bits<16>;
+        let in_range = cmp ult(lane_index, elements);
+        let lane_origin = const 0 : bits<16>;
+        let position = select(in_range, position, lane_origin);
+        let source = select(from_zn, zn, zm);
+        expand sve_dynamic_element(source, position, elem_bits) -> (result);
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// CLASTA/CLASTB (vectors): broadcast the element after (CLASTA, wrapping) or
+// at (CLASTB) the last active element; with none active keep Zdn.
+template sve_conditional_last(after: width) @no_hoist {
+    expand sve_begin(0, 2048, 3) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let pg = read operand 1 : bits<256>;
+    expand sve_predicate_extents_scratch(pg, elements) -> (any_active, first_active, last_active);
+    static if after {
+        let unit = const 1 : bits<16>;
+        let last_active = binop add(last_active, unit) : bits<16>;
+        let wrapped = cmp uge(last_active, elements);
+        let origin = const 0 : bits<16>;
+        let last_active = select(wrapped, origin, last_active);
+    }
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let acc = vec_extract(zd, lane) : bits<elem_bits>;
+        let position = snapshot(last_active) : bits<16>;
+        expand sve_dynamic_element(zn, position, elem_bits) -> (result);
+        let result = select(any_active, result, acc);
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// ZIPQ1/ZIPQ2 (kind 0), UZPQ1/UZPQ2 (1), DUPQ (2) and EXTQ (3): permutes
+// within each 128-bit segment.
+template sve_segment(kind: width, high: width) @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    static if eq(kind, 3) {
+        let start = read operand 3 : bits<16>;
+    }
+    static if ne(kind, 2) {
+        expand sve_read_second(2, 0) -> (zm);
+    }
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        static if ne(kind, 2) {
+            let b = vec_extract(zm, lane) : bits<elem_bits>;
+        }
+        let index = const lane : bits<16>;
+        let per_segment = const div(128, elem_bits) : bits<16>;
+        let within = binop urem(index, per_segment) : bits<16>;
+        let segment_base = binop sub(index, within) : bits<16>;
+        let two = const 2 : bits<16>;
+        let half = binop udiv(per_segment, two) : bits<16>;
+        let origin = const 0 : bits<16>;
+        static if eq(kind, 0) {
+            let unit = const 1 : bits<16>;
+            let odd = binop and(within, unit) : bits<16>;
+            let from_zm = cmp ne(odd, origin);
+            let position = binop lshr(within, unit) : bits<16>;
+            let upper = const high : bits<16>;
+            let upper = binop mul(upper, half) : bits<16>;
+            let position = binop add(position, upper) : bits<16>;
+        }
+        static if eq(kind, 1) {
+            let from_zm = cmp uge(within, half);
+            let position = binop urem(within, half) : bits<16>;
+            let unit = const 1 : bits<16>;
+            let position = binop shl(position, unit) : bits<16>;
+            let upper = const high : bits<16>;
+            let position = binop add(position, upper) : bits<16>;
+        }
+        static if eq(kind, 2) {
+            let position = const operand_lane(1) : bits<16>;
+            let from_zm = const 0 : bits<16>;
+        }
+        static if eq(kind, 3) {
+            let position = binop add(within, start) : bits<16>;
+            let from_zm = cmp uge(position, per_segment);
+            let position = binop urem(position, per_segment) : bits<16>;
+        }
+        let position = binop add(position, segment_base) : bits<16>;
+        static if eq(kind, 2) {
+            let source = snapshot(zn) : bits<2048>;
+        } else {
+            let source = select(from_zm, zm, zn);
+        }
+        expand sve_dynamic_element(source, position, elem_bits) -> (result);
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// ---------------------------------------------------------------------------
+// Widening (bottom/top) forms: the narrow sources are the even (B) or odd (T)
+// half-width elements; the wide forms take the first operand at full width.
+// ---------------------------------------------------------------------------
+
+// Half-width lane of `source`: even (bottom) or odd (top) element.
+fragment sve_half_lane(source: value, top: const) -> (narrow) {
+    static if top {
+        let narrow = vec_extract(source, add(mul(lane, 2), 1)) : bits<div(elem_bits, 2)>;
+    } else {
+        let narrow = vec_extract(source, mul(lane, 2)) : bits<div(elem_bits, 2)>;
+    }
+}
+
+// Half-width lane of Zm selected by the index immediate within each segment.
+fragment sve_indexed_half_lane(zm: value) -> (narrow) {
+    let narrow = vec_extract(zm, add(mul(div(lane, div(128, elem_bits)), div(128, div(elem_bits, 2))), operand_lane(2))) : bits<div(elem_bits, 2)>;
+}
+
+// [SU]ADDL[BT], [SU]SUBL[BT], SADDLBT/SSUBL(BT|TB), [SU]ADDW[BT], [SU]SUBW[BT],
+// [SU]MULL[BT], [SU]ML[AS]L[BT] (vectors and indexed), [SU]ABDL[BT],
+// [SU]ABAL[BT].
+template sve_widen<Op: binop>(signed: width, difference: width, accumulate: width, subtract_accumulator: width, top_a: width, top_b: width, wide_a: width, indexed_b: width) @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    expand sve_read_second(2, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        static if wide_a {
+            let a = vec_extract(zn, lane) : bits<elem_bits>;
+        } else {
+            expand sve_half_lane(zn, top_a) -> (a);
+        }
+        static if indexed_b {
+            expand sve_indexed_half_lane(zm) -> (b);
+        } else {
+            expand sve_half_lane(zm, top_b) -> (b);
+        }
+        static if accumulate {
+            let acc = vec_extract(zd, lane) : bits<elem_bits>;
+        }
+        static if signed {
+            let wide_x = sext(a) : bits<elem_bits>;
+            let wide_y = sext(b) : bits<elem_bits>;
+        } else {
+            let wide_x = zext(a) : bits<elem_bits>;
+            let wide_y = zext(b) : bits<elem_bits>;
+        }
+        static if difference {
+            static if signed {
+                let below = cmp slt(a, b);
+            } else {
+                let below = cmp ult(a, b);
+            }
+            let forward = binop sub(wide_x, wide_y) : bits<elem_bits>;
+            let backward = binop sub(wide_y, wide_x) : bits<elem_bits>;
+            let result = select(below, backward, forward);
+        } else {
+            let result = binop Op(wide_x, wide_y) : bits<elem_bits>;
+        }
+        static if accumulate {
+            static if subtract_accumulator {
+                let result = binop sub(acc, result) : bits<elem_bits>;
+            } else {
+                let result = binop add(acc, result) : bits<elem_bits>;
+            }
+        }
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// SQDMULL[BT], SQDML[AS]L[BT] (vectors and indexed) and SQDML[AS]LBT:
+// saturate(2*a*b), then saturate(acc +- that).
+template sve_doubling_long(top_a: width, top_b: width, indexed: width, accumulate: width, subtract: width) @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    expand sve_read_second(2, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        expand sve_half_lane(zn, top_a) -> (a);
+        static if indexed {
+            expand sve_indexed_half_lane(zm) -> (b);
+        } else {
+            expand sve_half_lane(zm, top_b) -> (b);
+        }
+        static if accumulate {
+            let acc = vec_extract(zd, lane) : bits<elem_bits>;
+        }
+        let wide_a = sext(a) : bits<mul(elem_bits, 3)>;
+        let wide_b = sext(b) : bits<mul(elem_bits, 3)>;
+        let product = binop mul(wide_a, wide_b) : bits<mul(elem_bits, 3)>;
+        let unit = const 1 : bits<mul(elem_bits, 3)>;
+        let product = binop shl(product, unit) : bits<mul(elem_bits, 3)>;
+        expand sve_saturate(product, 0) -> (result);
+        static if accumulate {
+            let wide_product = sext(result) : bits<mul(elem_bits, 3)>;
+            let wide_acc = sext(acc) : bits<mul(elem_bits, 3)>;
+            static if subtract {
+                let sum = binop sub(wide_acc, wide_product) : bits<mul(elem_bits, 3)>;
+            } else {
+                let sum = binop add(wide_acc, wide_product) : bits<mul(elem_bits, 3)>;
+            }
+            expand sve_saturate(sum, 0) -> (result);
+        }
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// SSHLL[BT]/USHLL[BT]: widen the bottom/top element and shift left by imm.
+template sve_shift_long(signed: width, top: width) @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    expand sve_read_second(2, 1) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        expand sve_half_lane(zn, top) -> (a);
+        let b = snapshot(zm) : bits<elem_bits>;
+        let largest = const sub(elem_bits, 1) : bits<elem_bits>;
+        let b = binop umin(b, largest) : bits<elem_bits>;
+        static if signed {
+            let a = sext(a) : bits<elem_bits>;
+        } else {
+            let a = zext(a) : bits<elem_bits>;
+        }
+        let result = binop shl(a, b) : bits<elem_bits>;
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// PMULLB/PMULLT: carry-less product of the bottom/top half-width elements.
+// The Q-element (128-bit) form needs the FEAT_SVE_PMULL128 access kind.
+template sve_polynomial_long(top: width) @no_hoist {
+    static if elem_bits_eq(128) {
+        let access = const 3 : bits<8>;
+    } else {
+        let access = const 0 : bits<8>;
+    }
+    expand sve_vl_query_scratch(access) -> (vl);
+    let zd = read operand 0 : bits<2048>;
+    let zn = read operand 1 : bits<2048>;
+    expand sve_lane_constants(vl) -> (zero, one, elements, zero_upper);
+    expand sve_read_second(2, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        expand sve_half_lane(zn, top) -> (a);
+        expand sve_half_lane(zm, top) -> (b);
+        let a = zext(a) : bits<elem_bits>;
+        let b = zext(b) : bits<elem_bits>;
+        expand sve_polynomial_multiply(a, b, zero, one) -> (result);
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// ADCLB/ADCLT/SBCLB/SBCLT: even lanes take the low half of Zd.even + Zn.(B|T)
+// (+ carry-in from bit 0 of Zm.odd), odd lanes the carry-out; SBCL inverts Zn.
+template sve_carry_long(subtract: width, top: width) @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let accumulator = snapshot(zd) : bits<2048>;
+    expand sve_read_second(2, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        let addend = vec_extract(accumulator, and(lane, -2)) : bits<elem_bits>;
+        static if top {
+            let operand = vec_extract(zn, add(and(lane, -2), 1)) : bits<elem_bits>;
+        } else {
+            let operand = vec_extract(zn, and(lane, -2)) : bits<elem_bits>;
+        }
+        let carry_in = vec_extract(zm, add(and(lane, -2), 1)) : bits<elem_bits>;
+        static if subtract {
+            let operand = unop not(operand) : bits<elem_bits>;
+        }
+        let carry_in = trunc(carry_in) : bits<1>;
+        let addend = zext(addend) : bits<mul(elem_bits, 2)>;
+        let operand = zext(operand) : bits<mul(elem_bits, 2)>;
+        let carry_in = zext(carry_in) : bits<mul(elem_bits, 2)>;
+        let sum = binop add(addend, operand) : bits<mul(elem_bits, 2)>;
+        let sum = binop add(sum, carry_in) : bits<mul(elem_bits, 2)>;
+        static if lane_even {
+            let result = trunc(sum) : bits<elem_bits>;
+        } else {
+            let esize = const elem_bits : bits<mul(elem_bits, 2)>;
+            let sum = binop lshr(sum, esize) : bits<mul(elem_bits, 2)>;
+            let result = trunc(sum) : bits<elem_bits>;
+        }
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// SRSRA/URSRA/SSRA/USRA: shift right by immediate (optionally rounding) and
+// accumulate.
+template sve_shift_accumulate(signed: width, rounding: width) @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    expand sve_read_second(2, 1) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = snapshot(zm) : bits<elem_bits>;
+        let acc = vec_extract(zd, lane) : bits<elem_bits>;
+        static if rounding {
+            expand sve_rounding_shift_right(a, b, signed) -> (result);
+        } else {
+            static if signed {
+                expand sve_shift_by(a, b, ashr, zero, one, 1, 0) -> (result);
+            } else {
+                expand sve_shift_by(a, b, lshr, zero, one, 0, 0) -> (result);
+            }
+        }
+        let result = binop add(result, acc) : bits<elem_bits>;
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// SLI/SRI: insert Zn shifted left/right by imm, keeping the Zd bits the shift
+// vacates.
+template sve_shift_insert(right: width) @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    expand sve_read_second(2, 1) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = snapshot(zm) : bits<elem_bits>;
+        let acc = vec_extract(zd, lane) : bits<elem_bits>;
+        let esize = const elem_bits : bits<elem_bits>;
+        let largest = const sub(elem_bits, 1) : bits<elem_bits>;
+        let amount = binop umin(b, largest) : bits<elem_bits>;
+        let ones = const -1 : bits<elem_bits>;
+        static if right {
+            let kept = binop lshr(ones, amount) : bits<elem_bits>;
+            let inserted = binop lshr(a, amount) : bits<elem_bits>;
+            let whole = cmp uge(b, esize);
+            let kept = select(whole, zero, kept);
+            let inserted = select(whole, zero, inserted);
+            let kept = unop not(kept) : bits<elem_bits>;
+        } else {
+            let kept = binop shl(one, amount) : bits<elem_bits>;
+            let kept = binop sub(kept, one) : bits<elem_bits>;
+            let inserted = binop shl(a, amount) : bits<elem_bits>;
+        }
+        let kept = binop and(acc, kept) : bits<elem_bits>;
+        let result = binop or(kept, inserted) : bits<elem_bits>;
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// ---------------------------------------------------------------------------
+// Complex-integer forms. Elements pair as (real, imaginary) at (even, odd).
+// ---------------------------------------------------------------------------
+
+// The rotation immediate (0/90/180/270) decoded into quarter turns.
+fragment sve_rotation() -> (rotation_low, rotation_high) {
+    let rotation = read operand 3 : bits<16>;
+    let quarter_turn = const 90 : bits<16>;
+    let rotation = binop udiv(rotation, quarter_turn) : bits<16>;
+    let rotation_low = trunc(rotation) : bits<1>;
+    let unit = const 1 : bits<16>;
+    let rotation_high = binop lshr(rotation, unit) : bits<16>;
+    let rotation_high = trunc(rotation_high) : bits<1>;
+}
+
+// CADD/SQCADD: add Zm rotated by 90 or 270 degrees (the partner element,
+// negated on the real or imaginary side).
+template sve_complex_add(saturating: width) @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let rotation = read operand 3 : bits<16>;
+    let ninety = const 90 : bits<16>;
+    let rotate_90 = cmp eq(rotation, ninety);
+    expand sve_read_second(2, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, xor(lane, 1)) : bits<elem_bits>;
+        let imaginary = const and(lane, 1) : bits<1>;
+        let negate = cmp ne(imaginary, rotate_90);
+        let wide_a = sext(a) : bits<mul(elem_bits, 3)>;
+        let wide_b = sext(b) : bits<mul(elem_bits, 3)>;
+        let negated = unop neg(wide_b) : bits<mul(elem_bits, 3)>;
+        let wide_b = select(negate, negated, wide_b);
+        let sum = binop add(wide_a, wide_b) : bits<mul(elem_bits, 3)>;
+        static if saturating {
+            expand sve_saturate(sum, 0) -> (result);
+        } else {
+            let result = trunc(sum) : bits<elem_bits>;
+        }
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// CMLA/SQRDCMLAH (vectors and indexed): acc + rotated product of one complex
+// component of Zn with the matching component of Zm; SQRDCMLAH doubles,
+// rounds, takes the high half and saturates.
+template sve_complex_multiply(saturating: width, indexed: width) @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    expand sve_rotation() -> (rotation_low, rotation_high);
+    expand sve_read_second(2, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        let acc = vec_extract(zd, lane) : bits<elem_bits>;
+        // Zn component: real for rotations 0/180, imaginary for 90/270.
+        let position = const and(lane, -2) : bits<16>;
+        let component = zext(rotation_low) : bits<16>;
+        let position = binop add(position, component) : bits<16>;
+        expand sve_dynamic_element(zn, position, elem_bits) -> (a);
+        // Zm component: the same for real results, swapped for imaginary.
+        static if indexed {
+            let position = const add(mul(div(lane, div(128, elem_bits)), div(128, elem_bits)), mul(operand_lane(2), 2)) : bits<16>;
+        } else {
+            let position = const and(lane, -2) : bits<16>;
+        }
+        let imaginary = const and(lane, 1) : bits<1>;
+        let component = binop xor(imaginary, rotation_low) : bits<1>;
+        let component = zext(component) : bits<16>;
+        let position = binop add(position, component) : bits<16>;
+        expand sve_dynamic_element(zm, position, elem_bits) -> (b);
+        let imaginary = const and(lane, 1) : bits<1>;
+        let flipped = binop xor(rotation_low, rotation_high) : bits<1>;
+        let negate = select(imaginary, rotation_high, flipped);
+        let wide_a = sext(a) : bits<mul(elem_bits, 3)>;
+        let wide_b = sext(b) : bits<mul(elem_bits, 3)>;
+        let product = binop mul(wide_a, wide_b) : bits<mul(elem_bits, 3)>;
+        let negated = unop neg(product) : bits<mul(elem_bits, 3)>;
+        let product = select(negate, negated, product);
+        let wide_acc = sext(acc) : bits<mul(elem_bits, 3)>;
+        static if saturating {
+            let unit = const 1 : bits<mul(elem_bits, 3)>;
+            let product = binop shl(product, unit) : bits<mul(elem_bits, 3)>;
+            let esize = const elem_bits : bits<mul(elem_bits, 3)>;
+            let wide_acc = binop shl(wide_acc, esize) : bits<mul(elem_bits, 3)>;
+        }
+        let sum = binop add(wide_acc, product) : bits<mul(elem_bits, 3)>;
+        static if saturating {
+            let half_shift = const sub(elem_bits, 1) : bits<mul(elem_bits, 3)>;
+            let half = binop shl(unit, half_shift) : bits<mul(elem_bits, 3)>;
+            let sum = binop add(sum, half) : bits<mul(elem_bits, 3)>;
+            let esize_again = const elem_bits : bits<mul(elem_bits, 3)>;
+            let sum = binop ashr(sum, esize_again) : bits<mul(elem_bits, 3)>;
+            expand sve_saturate(sum, 0) -> (result);
+        } else {
+            let result = trunc(sum) : bits<elem_bits>;
+        }
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// One quarter-width product of CDOT: Zn part `part` times the rotated Zm part
+// (real/imaginary swapped for odd parts with rotation 90/270), negated for the
+// odd parts when the rotation's two bits are equal.
+fragment sve_complex_dot_part(zn: value, zm: value, a: value, b: value, result: value, rotation_low: value, rotation_high: value, part: const, pair: const, odd: const, indexed: const) {
+    let a = vec_extract(zn, add(mul(lane, 4), part)) : bits<div(elem_bits, 4)>;
+    static if indexed {
+        let position = const add(mul(add(mul(div(lane, div(128, elem_bits)), div(128, elem_bits)), operand_lane(2)), 4), pair) : bits<16>;
+    } else {
+        let position = const add(mul(lane, 4), pair) : bits<16>;
+    }
+    let component = zext(rotation_low) : bits<16>;
+    static if odd {
+        let unit = const 1 : bits<16>;
+        let component = binop sub(unit, component) : bits<16>;
+    }
+    let position = binop add(position, component) : bits<16>;
+    expand sve_dynamic_element(zm, position, div(elem_bits, 4)) -> (b);
+    let a = sext(a) : bits<elem_bits>;
+    let b = sext(b) : bits<elem_bits>;
+    let product = binop mul(a, b) : bits<elem_bits>;
+    static if odd {
+        let same = cmp eq(rotation_low, rotation_high);
+        let negated = unop neg(product) : bits<elem_bits>;
+        let product = select(same, negated, product);
+    }
+    let result = binop add(result, product) : bits<elem_bits>;
+}
+
+// CDOT (vectors and indexed): four-way complex dot product with rotation.
+template sve_complex_dot(indexed: width) @no_hoist {
+    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    expand sve_rotation() -> (rotation_low, rotation_high);
+    expand sve_read_second(2, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        let acc = vec_extract(zd, lane) : bits<elem_bits>;
+        let result = snapshot(acc) : bits<elem_bits>;
+        expand sve_complex_dot_part(zn, zm, a, b, result, rotation_low, rotation_high, 0, 0, 0, indexed);
+        expand sve_complex_dot_part(zn, zm, a, b, result, rotation_low, rotation_high, 1, 0, 1, indexed);
+        expand sve_complex_dot_part(zn, zm, a, b, result, rotation_low, rotation_high, 2, 2, 0, indexed);
+        expand sve_complex_dot_part(zn, zm, a, b, result, rotation_low, rotation_high, 3, 2, 1, indexed);
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// ---------------------------------------------------------------------------
+// Histograms.
+// ---------------------------------------------------------------------------
+
+// HISTCNT: count active Zm elements at or below this element equal to it.
+template sve_histogram_count() @no_hoist {
+    expand sve_begin(1, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    let pg = read operand 1 : bits<256>;
+    expand sve_read_second(3, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        let result = const 0 : bits<elem_bits>;
+        let this_element = const lane : bits<16>;
+        static for element in 0 .. div(2048, elem_bits) {
+            let candidate = vec_extract(zm, element) : bits<elem_bits>;
+            let equal = cmp eq(a, candidate);
+            let index = const element : bits<16>;
+            let counted = cmp ule(index, this_element);
+            let governing = vec_extract(pg, mul(element, div(elem_bits, 8))) : bits<1>;
+            let counted = binop and(counted, governing) : bits<1>;
+            let equal = binop and(equal, counted) : bits<1>;
+            let step = select(equal, one, zero);
+            let result = binop add(result, step) : bits<elem_bits>;
+        }
+        expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, 1);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// HISTSEG: count the bytes of the matching 128-bit Zm segment equal to it.
+template sve_histogram_segment() @no_hoist {
+    expand sve_begin(1, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    expand sve_read_second(2, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        let result = const 0 : bits<elem_bits>;
+        let this_element = const lane : bits<16>;
+        let segment = vec_extract(zm, div(lane, 16)) : bits<128>;
+        static for element in 0 .. 16 {
+            let candidate = vec_extract(segment, element) : bits<elem_bits>;
+            let equal = cmp eq(a, candidate);
+            let step = select(equal, one, zero);
+            let result = binop add(result, step) : bits<elem_bits>;
+        }
+        expand sve_merge(zd, result, elements, zero, zero_upper);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// ---------------------------------------------------------------------------
+// FEAT_CPA checked pointer arithmetic (64-bit elements).
+// ---------------------------------------------------------------------------
+
+// ADDPT/SUBPT (predicated and unpredicated), MADPT (Zdn * Zm + Za) and MLAPT
+// (Zda + Zn * Zm). `predicated` also covers the MADPT/MLAPT mnemonic rows.
+template sve_checked_pointer(predicated: width, subtract: width, madpt: width, mlapt: width) @no_hoist {
+    expand sve_begin(1, 2048, add(1, predicated)) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    opaque (cpa) = cpa_controls() : bits<2>;
+    let cpta = vec_extract(cpa, 0) : bits<1>;
+    let cptm = vec_extract(cpa, 1) : bits<1>;
+    static if predicated {
+        let pg = read operand 1 : bits<256>;
+    }
+    expand sve_read_second(add(2, predicated), 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        static if madpt {
+            let acc = vec_extract(zd, lane) : bits<elem_bits>;
+        }
+        static if mlapt {
+            let acc = vec_extract(zd, lane) : bits<elem_bits>;
+        }
+        let overflow = const 0 : bits<1>;
+        static if madpt {
+            expand sve_checked_multiply_add(acc, a, b, overflow) -> (result, base);
+        } else {
+            static if mlapt {
+                expand sve_checked_multiply_add(a, b, acc, overflow) -> (result, base);
+            } else {
+                static if subtract {
+                    let result = binop sub(a, b) : bits<64>;
+                } else {
+                    let result = binop add(a, b) : bits<64>;
+                }
+                let base = snapshot(a) : bits<64>;
+            }
+        }
+        expand sve_pointer_check(result, base, overflow, cpta, cptm);
+        static if predicated {
+            expand sve_merge_predicated(zd, result, pg, elements, zero, zero_upper, 0);
+        } else {
+            expand sve_merge(zd, result, elements, zero, zero_upper);
+        }
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// x * y + base with signed 64x64 multiply overflow detection.
+fragment sve_checked_multiply_add(x: value, y: value, base_in: value, overflow: value) -> (result, base) {
+    let wide_x = sext(x) : bits<128>;
+    let wide_y = sext(y) : bits<128>;
+    let product = binop mul(wide_x, wide_y) : bits<128>;
+    let low = trunc(product) : bits<64>;
+    let check = sext(low) : bits<128>;
+    let overflow = cmp ne(product, check);
+    let result = binop add(low, base_in) : bits<64>;
+    let base = snapshot(base_in) : bits<64>;
+}
+
+// ---------------------------------------------------------------------------
+// Instantiations. Routes are MNEMONIC.variant, the variant naming the decoder
+// form (`.z` marks the zeroing-predicated realization); `archsem-arm64`'s
+// sve_integer::route selects one per decoded Code/mnemonic. Each identity is
+// the stable `aarch64.sve.<code>.<m|z>` program identity. The three
+// `.prototype` programs back mnemonic rows whose shape no decoder form has.
+// ---------------------------------------------------------------------------
+
+program REVD_ZPZ @identity("aarch64.sve.revdzpz.m") route "REVD.zpz" = sve_reverse_groups(64, 0);
+program ADD_ZZZ @identity("aarch64.sve.sveaddzzz.m") route "ADD.zzz" = sve_binary<add>(0, 0);
+program SUB_ZZZ @identity("aarch64.sve.svesubzzz.m") route "SUB.zzz" = sve_binary<sub>(0, 0);
+program SQADD_ZZZ @identity("aarch64.sve.svesqaddzzz.m") route "SQADD.zzz" = sve_binary<add_sat_s>(0, 0);
+program UQADD_ZZZ @identity("aarch64.sve.sveuqaddzzz.m") route "UQADD.zzz" = sve_binary<add_sat_u>(0, 0);
+program SQSUB_ZZZ @identity("aarch64.sve.svesqsubzzz.m") route "SQSUB.zzz" = sve_binary<sub_sat_s>(0, 0);
+program UQSUB_ZZZ @identity("aarch64.sve.sveuqsubzzz.m") route "UQSUB.zzz" = sve_binary<sub_sat_u>(0, 0);
+program MUL_ZZZ @identity("aarch64.sve.svemulzzz.m") route "MUL.zzz" = sve_binary<mul>(0, 0);
+program SQDMULH_MUL_ZZZ @identity("aarch64.sve.svemulzzz.m") route "SQDMULH.mul_zzz" = sve_doubling_multiply_high(0, 0);
+program SQRDMULH_MUL_ZZZ @identity("aarch64.sve.svemulzzz.m") route "SQRDMULH.mul_zzz" = sve_doubling_multiply_high(1, 0);
+program SMULH_ZZZ @identity("aarch64.sve.svesmulhzzz.m") route "SMULH.zzz" = sve_multiply_high(0, 1);
+program UMULH_ZZZ @identity("aarch64.sve.sveumulhzzz.m") route "UMULH.zzz" = sve_multiply_high(0, 0);
+program PMUL_ZZZ @identity("aarch64.sve.svepmulzzz.m") route "PMUL.zzz" = sve_polynomial_multiply();
+program AND_ZZZ @identity("aarch64.sve.sveandzzz.m") route "AND.zzz" = sve_binary<and>(0, 0);
+program ORR_ZZZ @identity("aarch64.sve.sveorrzzz.m") route "ORR.zzz" = sve_binary<or>(0, 0);
+program EOR_ZZZ @identity("aarch64.sve.sveeorzzz.m") route "EOR.zzz" = sve_binary<xor>(0, 0);
+program BIC_ZZZ @identity("aarch64.sve.svebiczzz.m") route "BIC.zzz" = sve_binary<andnot>(0, 0);
+program MOV_ZZZ @identity("aarch64.sve.svemovzzz.m") route "MOV.zzz" = sve_copy(0, 0);
+program ADD_ZPZZ @identity("aarch64.sve.sveaddzpzz.m") route "ADD.zpzz" = sve_binary<add>(1, 0);
+program SUB_ZPZZ @identity("aarch64.sve.svesubzpzz.m") route "SUB.zpzz" = sve_binary<sub>(1, 0);
+program SUBR_ZPZZ @identity("aarch64.sve.svesubrzpzz.m") route "SUBR.zpzz" = sve_reversed<sub>(1, 0);
+program MUL_ZPZZ @identity("aarch64.sve.svemulzpzz.m") route "MUL.zpzz" = sve_binary<mul>(1, 0);
+program SMAX_ZPZZ @identity("aarch64.sve.svesmaxzpzz.m") route "SMAX.zpzz" = sve_binary<smax>(1, 0);
+program UMAX_ZPZZ @identity("aarch64.sve.sveumaxzpzz.m") route "UMAX.zpzz" = sve_binary<umax>(1, 0);
+program SMIN_ZPZZ @identity("aarch64.sve.svesminzpzz.m") route "SMIN.zpzz" = sve_binary<smin>(1, 0);
+program UMIN_ZPZZ @identity("aarch64.sve.sveuminzpzz.m") route "UMIN.zpzz" = sve_binary<umin>(1, 0);
+program SABD_ZPZZ @identity("aarch64.sve.svesabdzpzz.m") route "SABD.zpzz" = sve_absolute_difference(1);
+program UABD_ZPZZ @identity("aarch64.sve.sveuabdzpzz.m") route "UABD.zpzz" = sve_absolute_difference(0);
+program SDIV_ZPZZ @identity("aarch64.sve.svesdivzpzz.m") route "SDIV.zpzz" = sve_divide(1, 0);
+program UDIV_ZPZZ @identity("aarch64.sve.sveudivzpzz.m") route "UDIV.zpzz" = sve_divide(0, 0);
+program SDIVR_ZPZZ @identity("aarch64.sve.svesdivrzpzz.m") route "SDIVR.zpzz" = sve_divide(1, 1);
+program UDIVR_ZPZZ @identity("aarch64.sve.sveudivrzpzz.m") route "UDIVR.zpzz" = sve_divide(0, 1);
+program SMULH_ZPZZ @identity("aarch64.sve.svesmulhzpzz.m") route "SMULH.zpzz" = sve_multiply_high(1, 1);
+program UMULH_ZPZZ @identity("aarch64.sve.sveumulhzpzz.m") route "UMULH.zpzz" = sve_multiply_high(1, 0);
+program AND_ZPZZ @identity("aarch64.sve.sveandzpzz.m") route "AND.zpzz" = sve_binary<and>(1, 0);
+program ORR_ZPZZ @identity("aarch64.sve.sveorrzpzz.m") route "ORR.zpzz" = sve_binary<or>(1, 0);
+program EOR_ZPZZ @identity("aarch64.sve.sveeorzpzz.m") route "EOR.zpzz" = sve_binary<xor>(1, 0);
+program BIC_ZPZZ @identity("aarch64.sve.svebiczpzz.m") route "BIC.zpzz" = sve_binary<andnot>(1, 0);
+program MLA_ZPZZZ @identity("aarch64.sve.svemlazpzzz.m") route "MLA.zpzzz" = sve_multiply_accumulate(0, 0, 0);
+program MLS_ZPZZZ @identity("aarch64.sve.svemlszpzzz.m") route "MLS.zpzzz" = sve_multiply_accumulate(1, 0, 0);
+program MAD_ZPZZZ @identity("aarch64.sve.svemadzpzzz.m") route "MAD.zpzzz" = sve_multiply_accumulate(0, 1, 0);
+program MSB_ZPZZZ @identity("aarch64.sve.svemsbzpzzz.m") route "MSB.zpzzz" = sve_multiply_accumulate(1, 1, 0);
+program ABS_ZPZ @identity("aarch64.sve.sveabszpz.m") route "ABS.zpz" = sve_abs(0);
+program ABS_ZPZ_Z @identity("aarch64.sve.sveabszpz.z") route "ABS.zpz.z" = sve_abs(1);
+program NEG_ZPZ @identity("aarch64.sve.svenegzpz.m") route "NEG.zpz" = sve_unary<neg>(0);
+program NEG_ZPZ_Z @identity("aarch64.sve.svenegzpz.z") route "NEG.zpz.z" = sve_unary<neg>(1);
+program CNT_ZPZ @identity("aarch64.sve.svecntzpz.m") route "CNT.zpz" = sve_unary<popcnt>(0);
+program CNT_ZPZ_Z @identity("aarch64.sve.svecntzpz.z") route "CNT.zpz.z" = sve_unary<popcnt>(1);
+program CLS_ZPZ_Z @identity("aarch64.sve.sveclszpz.z") route "CLS.zpz.z" = sve_cls(1);
+program CLS_ZPZ @identity("aarch64.sve.sveclszpz.m") route "CLS.zpz" = sve_cls(0);
+program CLZ_ZPZ_Z @identity("aarch64.sve.sveclzzpz.z") route "CLZ.zpz.z" = sve_unary<clz>(1);
+program CLZ_ZPZ @identity("aarch64.sve.sveclzzpz.m") route "CLZ.zpz" = sve_unary<clz>(0);
+program CNOT_ZPZ @identity("aarch64.sve.svecnotzpz.m") route "CNOT.zpz" = sve_cnot(0);
+program CNOT_ZPZ_Z @identity("aarch64.sve.svecnotzpz.z") route "CNOT.zpz.z" = sve_cnot(1);
+program NOT_ZPZ_Z @identity("aarch64.sve.svenotzpz.z") route "NOT.zpz.z" = sve_unary<not>(1);
+program NOT_ZPZ @identity("aarch64.sve.svenotzpz.m") route "NOT.zpz" = sve_unary<not>(0);
+program RBIT_ZPZ_Z @identity("aarch64.sve.sverbitzpz.z") route "RBIT.zpz.z" = sve_unary<bit_reverse>(1);
+program RBIT_ZPZ @identity("aarch64.sve.sverbitzpz.m") route "RBIT.zpz" = sve_unary<bit_reverse>(0);
+program SXTB_ZPZ_Z @identity("aarch64.sve.svesxtbzpz.z") route "SXTB.zpz.z" = sve_extend(8, 1, 1);
+program SXTB_ZPZ @identity("aarch64.sve.svesxtbzpz.m") route "SXTB.zpz" = sve_extend(8, 1, 0);
+program SXTH_ZPZ @identity("aarch64.sve.svesxthzpz.m") route "SXTH.zpz" = sve_extend(16, 1, 0);
+program SXTH_ZPZ_Z @identity("aarch64.sve.svesxthzpz.z") route "SXTH.zpz.z" = sve_extend(16, 1, 1);
+program SXTW_ZPZ_Z @identity("aarch64.sve.svesxtwzpz.z") route "SXTW.zpz.z" = sve_extend(32, 1, 1);
+program SXTW_ZPZ @identity("aarch64.sve.svesxtwzpz.m") route "SXTW.zpz" = sve_extend(32, 1, 0);
+program UXTB_ZPZ_Z @identity("aarch64.sve.sveuxtbzpz.z") route "UXTB.zpz.z" = sve_extend(8, 0, 1);
+program UXTB_ZPZ @identity("aarch64.sve.sveuxtbzpz.m") route "UXTB.zpz" = sve_extend(8, 0, 0);
+program UXTH_ZPZ @identity("aarch64.sve.sveuxthzpz.m") route "UXTH.zpz" = sve_extend(16, 0, 0);
+program UXTH_ZPZ_Z @identity("aarch64.sve.sveuxthzpz.z") route "UXTH.zpz.z" = sve_extend(16, 0, 1);
+program UXTW_ZPZ_Z @identity("aarch64.sve.sveuxtwzpz.z") route "UXTW.zpz.z" = sve_extend(32, 0, 1);
+program UXTW_ZPZ @identity("aarch64.sve.sveuxtwzpz.m") route "UXTW.zpz" = sve_extend(32, 0, 0);
+program AND_ZI @identity("aarch64.sve.sveandzi.m") route "AND.zi" = sve_binary<and>(0, 1);
+program ORR_ZI @identity("aarch64.sve.sveorrzi.m") route "ORR.zi" = sve_binary<or>(0, 1);
+program EOR_ZI @identity("aarch64.sve.sveeorzi.m") route "EOR.zi" = sve_binary<xor>(0, 1);
+program DUPM_ZI @identity("aarch64.sve.svedupmzi.m") route "DUPM.zi" = sve_broadcast(0, 0, 0);
+program ADD_ZI @identity("aarch64.sve.sveaddzi.m") route "ADD.zi" = sve_binary<add>(0, 1);
+program SUB_ZI @identity("aarch64.sve.svesubzi.m") route "SUB.zi" = sve_binary<sub>(0, 1);
+program SUBR_ZI @identity("aarch64.sve.svesubrzi.m") route "SUBR.zi" = sve_reversed<sub>(0, 1);
+program SQADD_ZI @identity("aarch64.sve.svesqaddzi.m") route "SQADD.zi" = sve_binary<add_sat_s>(0, 1);
+program UQADD_ZI @identity("aarch64.sve.sveuqaddzi.m") route "UQADD.zi" = sve_binary<add_sat_u>(0, 1);
+program SQSUB_ZI @identity("aarch64.sve.svesqsubzi.m") route "SQSUB.zi" = sve_binary<sub_sat_s>(0, 1);
+program UQSUB_ZI @identity("aarch64.sve.sveuqsubzi.m") route "UQSUB.zi" = sve_binary<sub_sat_u>(0, 1);
+program SMAX_ZI @identity("aarch64.sve.svesmaxzi.m") route "SMAX.zi" = sve_binary<smax>(0, 1);
+program UMAX_ZI @identity("aarch64.sve.sveumaxzi.m") route "UMAX.zi" = sve_binary<umax>(0, 1);
+program SMIN_ZI @identity("aarch64.sve.svesminzi.m") route "SMIN.zi" = sve_binary<smin>(0, 1);
+program UMIN_ZI @identity("aarch64.sve.sveuminzi.m") route "UMIN.zi" = sve_binary<umin>(0, 1);
+program MUL_ZI @identity("aarch64.sve.svemulzi.m") route "MUL.zi" = sve_binary<mul>(0, 1);
+program ASR_ZI @identity("aarch64.sve.sveasrzi.m") route "ASR.zi" = sve_shift<ashr>(0, 1, 0, 1, 0);
+program LSR_ZI @identity("aarch64.sve.svelsrzi.m") route "LSR.zi" = sve_shift<lshr>(0, 1, 0, 0, 0);
+program LSL_ZI @identity("aarch64.sve.svelslzi.m") route "LSL.zi" = sve_shift<shl>(0, 1, 0, 0, 0);
+program ASR_ZPZI @identity("aarch64.sve.sveasrzpzi.m") route "ASR.zpzi" = sve_shift<ashr>(1, 1, 0, 1, 0);
+program SRSHR_ASR_ZPZI @identity("aarch64.sve.sveasrzpzi.m") route "SRSHR.asr_zpzi" = sve_rounding_shift_right(1);
+program LSR_ZPZI @identity("aarch64.sve.svelsrzpzi.m") route "LSR.zpzi" = sve_shift<lshr>(1, 1, 0, 0, 0);
+program URSHR_LSR_ZPZI @identity("aarch64.sve.svelsrzpzi.m") route "URSHR.lsr_zpzi" = sve_rounding_shift_right(0);
+program LSL_ZPZI @identity("aarch64.sve.svelslzpzi.m") route "LSL.zpzi" = sve_shift<shl>(1, 1, 0, 0, 0);
+program SQSHL_LSL_ZPZI @identity("aarch64.sve.svelslzpzi.m") route "SQSHL.lsl_zpzi" = sve_saturating_shift_left(1, 0);
+program UQSHL_LSL_ZPZI @identity("aarch64.sve.svelslzpzi.m") route "UQSHL.lsl_zpzi" = sve_saturating_shift_left(0, 1);
+program SQSHLU_LSL_ZPZI @identity("aarch64.sve.svelslzpzi.m") route "SQSHLU.lsl_zpzi" = sve_saturating_shift_left(1, 1);
+program ASRD_ZPZI @identity("aarch64.sve.sveasrdzpzi.m") route "ASRD.zpzi" = sve_shift<ashr>(1, 1, 0, 1, 1);
+program ASR_ZPZZ @identity("aarch64.sve.sveasrzpzz.m") route "ASR.zpzz" = sve_shift<ashr>(1, 0, 0, 1, 0);
+program LSR_ZPZZ @identity("aarch64.sve.svelsrzpzz.m") route "LSR.zpzz" = sve_shift<lshr>(1, 0, 0, 0, 0);
+program LSL_ZPZZ @identity("aarch64.sve.svelslzpzz.m") route "LSL.zpzz" = sve_shift<shl>(1, 0, 0, 0, 0);
+program ASRR_ZPZZ @identity("aarch64.sve.sveasrrzpzz.m") route "ASRR.zpzz" = sve_shift_reversed<ashr>(1);
+program LSRR_ZPZZ @identity("aarch64.sve.svelsrrzpzz.m") route "LSRR.zpzz" = sve_shift_reversed<lshr>(0);
+program LSLR_ZPZZ @identity("aarch64.sve.svelslrzpzz.m") route "LSLR.zpzz" = sve_shift_reversed<shl>(0);
+program ASR_WIDE @identity("aarch64.sve.sveasrwide.m") route "ASR.wide" = sve_shift<ashr>(0, 0, 1, 1, 0);
+program LSR_WIDE @identity("aarch64.sve.svelsrwide.m") route "LSR.wide" = sve_shift<lshr>(0, 0, 1, 0, 0);
+program LSL_WIDE @identity("aarch64.sve.svelslwide.m") route "LSL.wide" = sve_shift<shl>(0, 0, 1, 0, 0);
+program ASR_WIDE_PRED @identity("aarch64.sve.sveasrwidepred.m") route "ASR.wide_pred" = sve_shift<ashr>(1, 0, 1, 1, 0);
+program LSR_WIDE_PRED @identity("aarch64.sve.svelsrwidepred.m") route "LSR.wide_pred" = sve_shift<lshr>(1, 0, 1, 0, 0);
+program LSL_WIDE_PRED @identity("aarch64.sve.svelslwidepred.m") route "LSL.wide_pred" = sve_shift<shl>(1, 0, 1, 0, 0);
+program MOVPRFX_ZPZ @identity("aarch64.sve.svemovprfxzpz.m") route "MOVPRFX.zpz" = sve_copy(1, 0);
+program MOVPRFX_ZPZ_Z @identity("aarch64.sve.svemovprfxzpz.z") route "MOVPRFX.zpz.z" = sve_copy(1, 1);
+program MOVPRFX_ZZ @identity("aarch64.sve.svemovprfxzz.m") route "MOVPRFX.zz" = sve_copy(0, 0);
+program INDEX_IMM_IMM @identity("aarch64.sve.sveindeximmimm.m") route "INDEX.imm_imm" = sve_index();
+program INDEX_IR @identity("aarch64.sve.sveindexir.m") route "INDEX.ir" = sve_index();
+program INDEX_RI @identity("aarch64.sve.sveindexri.m") route "INDEX.ri" = sve_index();
+program INDEX_RR @identity("aarch64.sve.sveindexrr.m") route "INDEX.rr" = sve_index();
+program MOV_DUP_IMM @identity("aarch64.sve.svedupimm.m") route "MOV.dup_imm" = sve_broadcast(0, 0, 0);
+program MOV_DUP_SCALAR @identity("aarch64.sve.svedupscalar.m") route "MOV.dup_scalar" = sve_broadcast(0, 0, 0);
+program MOV_DUP_IDX @identity("aarch64.sve.svedupidx.m") route "MOV.dup_idx" = sve_broadcast(0, 1, 0);
+program MOV_CPY_IMM_MERGE @identity("aarch64.sve.svecpyimmmerge.m") route "MOV.cpy_imm_merge" = sve_broadcast(1, 0, 0);
+program MOV_CPY_IMM_ZERO @identity("aarch64.sve.svecpyimmzero.z") route "MOV.cpy_imm_zero" = sve_broadcast(1, 0, 1);
+program MOV_CPY_SCALAR @identity("aarch64.sve.svecpyscalar.m") route "MOV.cpy_scalar" = sve_broadcast(1, 0, 0);
+program MOV_CPY_VEC @identity("aarch64.sve.svecpyvec.m") route "MOV.cpy_vec" = sve_broadcast(1, 0, 0);
+program MOV_SEL_ZPZZ @identity("aarch64.sve.sveselzpzz.m") route "MOV.sel_zpzz" = sve_select(1);
+program SEL_ZPZZ @identity("aarch64.sve.sveselzpzz.m") route "SEL.zpzz" = sve_select(0);
+program INSR_SCALAR @identity("aarch64.sve.sveinsrscalar.m") route "INSR.scalar" = sve_insert_scalar();
+program INSR_VEC @identity("aarch64.sve.sveinsrvec.m") route "INSR.vec" = sve_insert_scalar();
+program ADR_SAME_SCALED @identity("aarch64.sve.sveadrsamescaled.m") route "ADR.same_scaled" = sve_address(0, 0);
+program ADR_SXTW @identity("aarch64.sve.sveadrsxtw.m") route "ADR.sxtw" = sve_address(1, 1);
+program ADR_UXTW @identity("aarch64.sve.sveadruxtw.m") route "ADR.uxtw" = sve_address(1, 0);
+program SDOT_SVE @identity("aarch64.sve.svesdot.m") route "SDOT.sve" = sve_dot(1, 1, 1, 0);
+program UDOT_SVE @identity("aarch64.sve.sveudot.m") route "UDOT.sve" = sve_dot(0, 0, 1, 0);
+program SDOT_IDX @identity("aarch64.sve.svesdotidx.m") route "SDOT.idx" = sve_dot(1, 1, 1, 1);
+program UDOT_IDX @identity("aarch64.sve.sveudotidx.m") route "UDOT.idx" = sve_dot(0, 0, 1, 1);
+program SDOT_H @identity("aarch64.sve.svesdoth.m") route "SDOT.h" = sve_dot(1, 1, 0, 0);
+program UDOT_H @identity("aarch64.sve.sveudoth.m") route "UDOT.h" = sve_dot(0, 0, 0, 0);
+program SDOT_H_IDX @identity("aarch64.sve.svesdothidx.m") route "SDOT.h_idx" = sve_dot(1, 1, 0, 1);
+program UDOT_H_IDX @identity("aarch64.sve.sveudothidx.m") route "UDOT.h_idx" = sve_dot(0, 0, 0, 1);
+program ADDPT_PRED @identity("aarch64.sve.sveaddptpred.m") route "ADDPT.pred" = sve_checked_pointer(1, 0, 0, 0);
+program SUBPT_PRED @identity("aarch64.sve.svesubptpred.m") route "SUBPT.pred" = sve_checked_pointer(1, 1, 0, 0);
+program ADDPT_UNPRED @identity("aarch64.sve.sveaddptunpred.m") route "ADDPT.unpred" = sve_checked_pointer(0, 0, 0, 0);
+program SUBPT_UNPRED @identity("aarch64.sve.svesubptunpred.m") route "SUBPT.unpred" = sve_checked_pointer(0, 1, 0, 0);
+program SQRDMLAH_SVE @identity("aarch64.sve.svesqrdmlah.m") route "SQRDMLAH.sve" = sve_doubling_accumulate(0, 0);
+program SQRDMLSH_SVE @identity("aarch64.sve.svesqrdmlsh.m") route "SQRDMLSH.sve" = sve_doubling_accumulate(0, 1);
+program SQRDMLAH_IDX @identity("aarch64.sve.svesqrdmlahidx.m") route "SQRDMLAH.idx" = sve_doubling_accumulate(1, 0);
+program SQRDMLSH_IDX @identity("aarch64.sve.svesqrdmlshidx.m") route "SQRDMLSH.idx" = sve_doubling_accumulate(1, 1);
+program MUL_IDX @identity("aarch64.sve.svemulidx.m") route "MUL.idx" = sve_indexed_multiply();
+program MLA_IDX @identity("aarch64.sve.svemlaidx.m") route "MLA.idx" = sve_multiply_accumulate(0, 0, 1);
+program MLS_IDX @identity("aarch64.sve.svemlsidx.m") route "MLS.idx" = sve_multiply_accumulate(1, 0, 1);
+program SQDMULH_IDX @identity("aarch64.sve.svesqdmulhidx.m") route "SQDMULH.idx" = sve_doubling_multiply_high(0, 1);
+program SQRDMULH_IDX @identity("aarch64.sve.svesqrdmulhidx.m") route "SQRDMULH.idx" = sve_doubling_multiply_high(1, 1);
+program SMULLB_MUL_LONG @identity("aarch64.sve.svemullong.m") route "SMULLB.mul_long" = sve_widen<mul>(1, 0, 0, 0, 0, 0, 0, 0);
+program SMULLT_MUL_LONG @identity("aarch64.sve.svemullong.m") route "SMULLT.mul_long" = sve_widen<mul>(1, 0, 0, 0, 1, 1, 0, 0);
+program UMULLB_MUL_LONG @identity("aarch64.sve.svemullong.m") route "UMULLB.mul_long" = sve_widen<mul>(0, 0, 0, 0, 0, 0, 0, 0);
+program UMULLT_MUL_LONG @identity("aarch64.sve.svemullong.m") route "UMULLT.mul_long" = sve_widen<mul>(0, 0, 0, 0, 1, 1, 0, 0);
+program SMULLB_MUL_LONG_IDX @identity("aarch64.sve.svemullongidx.m") route "SMULLB.mul_long_idx" = sve_widen<mul>(1, 0, 0, 0, 0, 0, 0, 1);
+program SMULLT_MUL_LONG_IDX @identity("aarch64.sve.svemullongidx.m") route "SMULLT.mul_long_idx" = sve_widen<mul>(1, 0, 0, 0, 1, 1, 0, 1);
+program UMULLB_MUL_LONG_IDX @identity("aarch64.sve.svemullongidx.m") route "UMULLB.mul_long_idx" = sve_widen<mul>(0, 0, 0, 0, 0, 0, 0, 1);
+program UMULLT_MUL_LONG_IDX @identity("aarch64.sve.svemullongidx.m") route "UMULLT.mul_long_idx" = sve_widen<mul>(0, 0, 0, 0, 1, 1, 0, 1);
+program SMLALB_MLA_LONG @identity("aarch64.sve.svemlalong.m") route "SMLALB.mla_long" = sve_widen<mul>(1, 0, 1, 0, 0, 0, 0, 0);
+program SMLALT_MLA_LONG @identity("aarch64.sve.svemlalong.m") route "SMLALT.mla_long" = sve_widen<mul>(1, 0, 1, 0, 1, 1, 0, 0);
+program UMLALB_MLA_LONG @identity("aarch64.sve.svemlalong.m") route "UMLALB.mla_long" = sve_widen<mul>(0, 0, 1, 0, 0, 0, 0, 0);
+program UMLALT_MLA_LONG @identity("aarch64.sve.svemlalong.m") route "UMLALT.mla_long" = sve_widen<mul>(0, 0, 1, 0, 1, 1, 0, 0);
+program SMLSLB_MLA_LONG @identity("aarch64.sve.svemlalong.m") route "SMLSLB.mla_long" = sve_widen<mul>(1, 0, 1, 1, 0, 0, 0, 0);
+program SMLSLT_MLA_LONG @identity("aarch64.sve.svemlalong.m") route "SMLSLT.mla_long" = sve_widen<mul>(1, 0, 1, 1, 1, 1, 0, 0);
+program UMLSLB_MLA_LONG @identity("aarch64.sve.svemlalong.m") route "UMLSLB.mla_long" = sve_widen<mul>(0, 0, 1, 1, 0, 0, 0, 0);
+program UMLSLT_MLA_LONG @identity("aarch64.sve.svemlalong.m") route "UMLSLT.mla_long" = sve_widen<mul>(0, 0, 1, 1, 1, 1, 0, 0);
+program SMLALB_MLA_LONG_IDX @identity("aarch64.sve.svemlalongidx.m") route "SMLALB.mla_long_idx" = sve_widen<mul>(1, 0, 1, 0, 0, 0, 0, 1);
+program SMLALT_MLA_LONG_IDX @identity("aarch64.sve.svemlalongidx.m") route "SMLALT.mla_long_idx" = sve_widen<mul>(1, 0, 1, 0, 1, 1, 0, 1);
+program UMLALB_MLA_LONG_IDX @identity("aarch64.sve.svemlalongidx.m") route "UMLALB.mla_long_idx" = sve_widen<mul>(0, 0, 1, 0, 0, 0, 0, 1);
+program UMLALT_MLA_LONG_IDX @identity("aarch64.sve.svemlalongidx.m") route "UMLALT.mla_long_idx" = sve_widen<mul>(0, 0, 1, 0, 1, 1, 0, 1);
+program SMLSLB_MLA_LONG_IDX @identity("aarch64.sve.svemlalongidx.m") route "SMLSLB.mla_long_idx" = sve_widen<mul>(1, 0, 1, 1, 0, 0, 0, 1);
+program SMLSLT_MLA_LONG_IDX @identity("aarch64.sve.svemlalongidx.m") route "SMLSLT.mla_long_idx" = sve_widen<mul>(1, 0, 1, 1, 1, 1, 0, 1);
+program UMLSLB_MLA_LONG_IDX @identity("aarch64.sve.svemlalongidx.m") route "UMLSLB.mla_long_idx" = sve_widen<mul>(0, 0, 1, 1, 0, 0, 0, 1);
+program UMLSLT_MLA_LONG_IDX @identity("aarch64.sve.svemlalongidx.m") route "UMLSLT.mla_long_idx" = sve_widen<mul>(0, 0, 1, 1, 1, 1, 0, 1);
+program SABDLB_ABD_LONG @identity("aarch64.sve.sveabdlong.m") route "SABDLB.abd_long" = sve_widen<add>(1, 1, 0, 0, 0, 0, 0, 0);
+program SABDLT_ABD_LONG @identity("aarch64.sve.sveabdlong.m") route "SABDLT.abd_long" = sve_widen<add>(1, 1, 0, 0, 1, 1, 0, 0);
+program UABDLB_ABD_LONG @identity("aarch64.sve.sveabdlong.m") route "UABDLB.abd_long" = sve_widen<add>(0, 1, 0, 0, 0, 0, 0, 0);
+program UABDLT_ABD_LONG @identity("aarch64.sve.sveabdlong.m") route "UABDLT.abd_long" = sve_widen<add>(0, 1, 0, 0, 1, 1, 0, 0);
+program SADDLB_ADD_LONG @identity("aarch64.sve.sveaddlong.m") route "SADDLB.add_long" = sve_widen<add>(1, 0, 0, 0, 0, 0, 0, 0);
+program SADDLT_ADD_LONG @identity("aarch64.sve.sveaddlong.m") route "SADDLT.add_long" = sve_widen<add>(1, 0, 0, 0, 1, 1, 0, 0);
+program UADDLB_ADD_LONG @identity("aarch64.sve.sveaddlong.m") route "UADDLB.add_long" = sve_widen<add>(0, 0, 0, 0, 0, 0, 0, 0);
+program UADDLT_ADD_LONG @identity("aarch64.sve.sveaddlong.m") route "UADDLT.add_long" = sve_widen<add>(0, 0, 0, 0, 1, 1, 0, 0);
+program SSUBLB_ADD_LONG @identity("aarch64.sve.sveaddlong.m") route "SSUBLB.add_long" = sve_widen<sub>(1, 0, 0, 0, 0, 0, 0, 0);
+program SSUBLT_ADD_LONG @identity("aarch64.sve.sveaddlong.m") route "SSUBLT.add_long" = sve_widen<sub>(1, 0, 0, 0, 1, 1, 0, 0);
+program USUBLB_ADD_LONG @identity("aarch64.sve.sveaddlong.m") route "USUBLB.add_long" = sve_widen<sub>(0, 0, 0, 0, 0, 0, 0, 0);
+program USUBLT_ADD_LONG @identity("aarch64.sve.sveaddlong.m") route "USUBLT.add_long" = sve_widen<sub>(0, 0, 0, 0, 1, 1, 0, 0);
+program SADDLBT_ADD_LONG_BT @identity("aarch64.sve.sveaddlongbt.m") route "SADDLBT.add_long_bt" = sve_widen<add>(1, 0, 0, 0, 0, 1, 0, 0);
+program SSUBLBT_ADD_LONG_BT @identity("aarch64.sve.sveaddlongbt.m") route "SSUBLBT.add_long_bt" = sve_widen<sub>(1, 0, 0, 0, 0, 1, 0, 0);
+program SSUBLTB_ADD_LONG_BT @identity("aarch64.sve.sveaddlongbt.m") route "SSUBLTB.add_long_bt" = sve_widen<sub>(1, 0, 0, 0, 1, 0, 0, 0);
+program SADDWB_ADD_WIDE @identity("aarch64.sve.sveaddwide.m") route "SADDWB.add_wide" = sve_widen<add>(1, 0, 0, 0, 0, 0, 1, 0);
+program SADDWT_ADD_WIDE @identity("aarch64.sve.sveaddwide.m") route "SADDWT.add_wide" = sve_widen<add>(1, 0, 0, 0, 1, 1, 1, 0);
+program UADDWB_ADD_WIDE @identity("aarch64.sve.sveaddwide.m") route "UADDWB.add_wide" = sve_widen<add>(0, 0, 0, 0, 0, 0, 1, 0);
+program UADDWT_ADD_WIDE @identity("aarch64.sve.sveaddwide.m") route "UADDWT.add_wide" = sve_widen<add>(0, 0, 0, 0, 1, 1, 1, 0);
+program SSUBWB_ADD_WIDE @identity("aarch64.sve.sveaddwide.m") route "SSUBWB.add_wide" = sve_widen<sub>(1, 0, 0, 0, 0, 0, 1, 0);
+program SSUBWT_ADD_WIDE @identity("aarch64.sve.sveaddwide.m") route "SSUBWT.add_wide" = sve_widen<sub>(1, 0, 0, 0, 1, 1, 1, 0);
+program USUBWB_ADD_WIDE @identity("aarch64.sve.sveaddwide.m") route "USUBWB.add_wide" = sve_widen<sub>(0, 0, 0, 0, 0, 0, 1, 0);
+program USUBWT_ADD_WIDE @identity("aarch64.sve.sveaddwide.m") route "USUBWT.add_wide" = sve_widen<sub>(0, 0, 0, 0, 1, 1, 1, 0);
+program SABALB_ABA_LONG @identity("aarch64.sve.sveabalong.m") route "SABALB.aba_long" = sve_widen<add>(1, 1, 1, 0, 0, 0, 0, 0);
+program SABALT_ABA_LONG @identity("aarch64.sve.sveabalong.m") route "SABALT.aba_long" = sve_widen<add>(1, 1, 1, 0, 1, 1, 0, 0);
+program UABALB_ABA_LONG @identity("aarch64.sve.sveabalong.m") route "UABALB.aba_long" = sve_widen<add>(0, 1, 1, 0, 0, 0, 0, 0);
+program UABALT_ABA_LONG @identity("aarch64.sve.sveabalong.m") route "UABALT.aba_long" = sve_widen<add>(0, 1, 1, 0, 1, 1, 0, 0);
+program ADCLB_ADD_CARRY_LONG @identity("aarch64.sve.sveaddcarrylong.m") route "ADCLB.add_carry_long" = sve_carry_long(0, 0);
+program ADCLT_ADD_CARRY_LONG @identity("aarch64.sve.sveaddcarrylong.m") route "ADCLT.add_carry_long" = sve_carry_long(0, 1);
+program SBCLB_ADD_CARRY_LONG @identity("aarch64.sve.sveaddcarrylong.m") route "SBCLB.add_carry_long" = sve_carry_long(1, 0);
+program SBCLT_ADD_CARRY_LONG @identity("aarch64.sve.sveaddcarrylong.m") route "SBCLT.add_carry_long" = sve_carry_long(1, 1);
+program CADD_SVE @identity("aarch64.sve.svecadd.m") route "CADD.sve" = sve_complex_add(0);
+program SQCADD_SVE @identity("aarch64.sve.svesqcadd.m") route "SQCADD.sve" = sve_complex_add(1);
+program SADALP_ADALP @identity("aarch64.sve.sveadalp.m") route "SADALP.adalp" = sve_pairwise_accumulate(1);
+program UADALP_ADALP @identity("aarch64.sve.sveadalp.m") route "UADALP.adalp" = sve_pairwise_accumulate(0);
+program SSRA_SHIFT_ACCUM @identity("aarch64.sve.sveshiftaccum.m") route "SSRA.shift_accum" = sve_shift_accumulate(1, 0);
+program USRA_SHIFT_ACCUM @identity("aarch64.sve.sveshiftaccum.m") route "USRA.shift_accum" = sve_shift_accumulate(0, 0);
+program SRSRA_SHIFT_ACCUM @identity("aarch64.sve.sveshiftaccum.m") route "SRSRA.shift_accum" = sve_shift_accumulate(1, 1);
+program URSRA_SHIFT_ACCUM @identity("aarch64.sve.sveshiftaccum.m") route "URSRA.shift_accum" = sve_shift_accumulate(0, 1);
+program SLI_SHIFT_INSERT @identity("aarch64.sve.sveshiftinsert.m") route "SLI.shift_insert" = sve_shift_insert(0);
+program SRI_SHIFT_INSERT @identity("aarch64.sve.sveshiftinsert.m") route "SRI.shift_insert" = sve_shift_insert(1);
+program SSHLLB_SHIFT_LONG_IMM @identity("aarch64.sve.sveshiftlongimm.m") route "SSHLLB.shift_long_imm" = sve_shift_long(1, 0);
+program SSHLLT_SHIFT_LONG_IMM @identity("aarch64.sve.sveshiftlongimm.m") route "SSHLLT.shift_long_imm" = sve_shift_long(1, 1);
+program USHLLB_SHIFT_LONG_IMM @identity("aarch64.sve.sveshiftlongimm.m") route "USHLLB.shift_long_imm" = sve_shift_long(0, 0);
+program USHLLT_SHIFT_LONG_IMM @identity("aarch64.sve.sveshiftlongimm.m") route "USHLLT.shift_long_imm" = sve_shift_long(0, 1);
+program BEXT_BIT_PERM @identity("aarch64.sve.svebitperm.m") route "BEXT.bit_perm" = sve_bit_permute(0);
+program BDEP_BIT_PERM @identity("aarch64.sve.svebitperm.m") route "BDEP.bit_perm" = sve_bit_permute(1);
+program BGRP_BIT_PERM @identity("aarch64.sve.svebitperm.m") route "BGRP.bit_perm" = sve_bit_permute(2);
+program EORBT_EOR_INTERLEAVE @identity("aarch64.sve.sveeorinterleave.m") route "EORBT.eor_interleave" = sve_interleave_xor(0);
+program EORTB_EOR_INTERLEAVE @identity("aarch64.sve.sveeorinterleave.m") route "EORTB.eor_interleave" = sve_interleave_xor(1);
+program HISTCNT_SVE @identity("aarch64.sve.svehistcnt.z") route "HISTCNT.sve" = sve_histogram_count();
+program HISTSEG_SVE @identity("aarch64.sve.svehistseg.m") route "HISTSEG.sve" = sve_histogram_segment();
+program USDOT_DOT_MIXED @identity("aarch64.sve.svedotmixed.m") route "USDOT.dot_mixed" = sve_dot(0, 1, 1, 0);
+program SUDOT_DOT_MIXED @identity("aarch64.sve.svedotmixed.m") route "SUDOT.dot_mixed" = sve_dot(1, 0, 1, 1);
+program SABA_ABA_SAME @identity("aarch64.sve.sveabasame.m") route "SABA.aba_same" = sve_absolute_accumulate(1);
+program UABA_ABA_SAME @identity("aarch64.sve.sveabasame.m") route "UABA.aba_same" = sve_absolute_accumulate(0);
+program SCLAMP_SVE @identity("aarch64.sve.svesclamp.m") route "SCLAMP.sve" = sve_clamp(1);
+program UCLAMP_SVE @identity("aarch64.sve.sveuclamp.m") route "UCLAMP.sve" = sve_clamp(0);
+program PMULLB_PMUL_LONG @identity("aarch64.sve.svepmullong.m") route "PMULLB.pmul_long" = sve_polynomial_long(0);
+program PMULLT_PMUL_LONG @identity("aarch64.sve.svepmullong.m") route "PMULLT.pmul_long" = sve_polynomial_long(1);
+program SQDMULLB_SQDMUL_LONG @identity("aarch64.sve.svesqdmullong.m") route "SQDMULLB.sqdmul_long" = sve_doubling_long(0, 0, 0, 0, 0);
+program SQDMULLT_SQDMUL_LONG @identity("aarch64.sve.svesqdmullong.m") route "SQDMULLT.sqdmul_long" = sve_doubling_long(1, 1, 0, 0, 0);
+program SQDMULLB_SQDMUL_LONG_IDX @identity("aarch64.sve.svesqdmullongidx.m") route "SQDMULLB.sqdmul_long_idx" = sve_doubling_long(0, 0, 1, 0, 0);
+program SQDMULLT_SQDMUL_LONG_IDX @identity("aarch64.sve.svesqdmullongidx.m") route "SQDMULLT.sqdmul_long_idx" = sve_doubling_long(1, 1, 1, 0, 0);
+program SQDMLALB_SQDMLAL_LONG @identity("aarch64.sve.svesqdmlallong.m") route "SQDMLALB.sqdmlal_long" = sve_doubling_long(0, 0, 0, 1, 0);
+program SQDMLALT_SQDMLAL_LONG @identity("aarch64.sve.svesqdmlallong.m") route "SQDMLALT.sqdmlal_long" = sve_doubling_long(1, 1, 0, 1, 0);
+program SQDMLSLB_SQDMLAL_LONG @identity("aarch64.sve.svesqdmlallong.m") route "SQDMLSLB.sqdmlal_long" = sve_doubling_long(0, 0, 0, 1, 1);
+program SQDMLSLT_SQDMLAL_LONG @identity("aarch64.sve.svesqdmlallong.m") route "SQDMLSLT.sqdmlal_long" = sve_doubling_long(1, 1, 0, 1, 1);
+program SQDMLALB_SQDMLAL_LONG_IDX @identity("aarch64.sve.svesqdmlallongidx.m") route "SQDMLALB.sqdmlal_long_idx" = sve_doubling_long(0, 0, 1, 1, 0);
+program SQDMLALT_SQDMLAL_LONG_IDX @identity("aarch64.sve.svesqdmlallongidx.m") route "SQDMLALT.sqdmlal_long_idx" = sve_doubling_long(1, 1, 1, 1, 0);
+program SQDMLSLB_SQDMLAL_LONG_IDX @identity("aarch64.sve.svesqdmlallongidx.m") route "SQDMLSLB.sqdmlal_long_idx" = sve_doubling_long(0, 0, 1, 1, 1);
+program SQDMLSLT_SQDMLAL_LONG_IDX @identity("aarch64.sve.svesqdmlallongidx.m") route "SQDMLSLT.sqdmlal_long_idx" = sve_doubling_long(1, 1, 1, 1, 1);
+program SQDMLSLBT_SQDMLAL_LONG_BT @identity("aarch64.sve.svesqdmlallongbt.m") route "SQDMLSLBT.sqdmlal_long_bt" = sve_doubling_long(0, 1, 0, 1, 1);
+program SQDMLALBT_SQDMLAL_LONG_BT @identity("aarch64.sve.svesqdmlallongbt.m") route "SQDMLALBT.sqdmlal_long_bt" = sve_doubling_long(0, 1, 0, 1, 0);
+program CMLA_SVE @identity("aarch64.sve.svecmla.m") route "CMLA.sve" = sve_complex_multiply(0, 0);
+program CMLA_IDX @identity("aarch64.sve.svecmlaidx.m") route "CMLA.idx" = sve_complex_multiply(0, 1);
+program CDOT_SVE @identity("aarch64.sve.svecdot.m") route "CDOT.sve" = sve_complex_dot(0);
+program CDOT_IDX @identity("aarch64.sve.svecdotidx.m") route "CDOT.idx" = sve_complex_dot(1);
+program SQRDCMLAH_SVE @identity("aarch64.sve.svesqrdcmlah.m") route "SQRDCMLAH.sve" = sve_complex_multiply(1, 0);
+program SQRDCMLAH_IDX @identity("aarch64.sve.svesqrdcmlahidx.m") route "SQRDCMLAH.idx" = sve_complex_multiply(1, 1);
+program BSL_SVE @identity("aarch64.sve.svebsl.m") route "BSL.sve" = sve_bit_select(0, 0, 0);
+program BSL1N_SVE @identity("aarch64.sve.svebsl1n.m") route "BSL1N.sve" = sve_bit_select(1, 0, 0);
+program BSL2N_SVE @identity("aarch64.sve.svebsl2n.m") route "BSL2N.sve" = sve_bit_select(0, 1, 0);
+program NBSL_SVE @identity("aarch64.sve.svenbsl.m") route "NBSL.sve" = sve_bit_select(0, 0, 1);
+program XAR_SVE @identity("aarch64.sve.svexar.m") route "XAR.sve" = sve_rotate_xor();
+program SHADD_HALVING_ZPZZ @identity("aarch64.sve.svehalvingzpzz.m") route "SHADD.halving_zpzz" = sve_halving(1, 0, 0, 0);
+program SHSUB_HALVING_ZPZZ @identity("aarch64.sve.svehalvingzpzz.m") route "SHSUB.halving_zpzz" = sve_halving(1, 1, 0, 0);
+program SRHADD_HALVING_ZPZZ @identity("aarch64.sve.svehalvingzpzz.m") route "SRHADD.halving_zpzz" = sve_halving(1, 0, 0, 1);
+program UHADD_HALVING_ZPZZ @identity("aarch64.sve.svehalvingzpzz.m") route "UHADD.halving_zpzz" = sve_halving(0, 0, 0, 0);
+program UHSUB_HALVING_ZPZZ @identity("aarch64.sve.svehalvingzpzz.m") route "UHSUB.halving_zpzz" = sve_halving(0, 1, 0, 0);
+program URHADD_HALVING_ZPZZ @identity("aarch64.sve.svehalvingzpzz.m") route "URHADD.halving_zpzz" = sve_halving(0, 0, 0, 1);
+program SHSUBR_HALVING_ZPZZ @identity("aarch64.sve.svehalvingzpzz.m") route "SHSUBR.halving_zpzz" = sve_halving(1, 1, 1, 0);
+program UHSUBR_HALVING_ZPZZ @identity("aarch64.sve.svehalvingzpzz.m") route "UHSUBR.halving_zpzz" = sve_halving(0, 1, 1, 0);
+program SQADD_SAT_ROUND_ZPZZ @identity("aarch64.sve.svesatroundzpzz.m") route "SQADD.sat_round_zpzz" = sve_binary<add_sat_s>(1, 0);
+program SQRSHL_SAT_ROUND_ZPZZ @identity("aarch64.sve.svesatroundzpzz.m") route "SQRSHL.sat_round_zpzz" = sve_variable_shift(1, 1, 1, 0);
+program SQSHL_SAT_ROUND_ZPZZ @identity("aarch64.sve.svesatroundzpzz.m") route "SQSHL.sat_round_zpzz" = sve_variable_shift(1, 1, 0, 0);
+program SQSUB_SAT_ROUND_ZPZZ @identity("aarch64.sve.svesatroundzpzz.m") route "SQSUB.sat_round_zpzz" = sve_binary<sub_sat_s>(1, 0);
+program SRSHL_SAT_ROUND_ZPZZ @identity("aarch64.sve.svesatroundzpzz.m") route "SRSHL.sat_round_zpzz" = sve_variable_shift(1, 0, 1, 0);
+program SUQADD_SAT_ROUND_ZPZZ @identity("aarch64.sve.svesatroundzpzz.m") route "SUQADD.sat_round_zpzz" = sve_mixed_saturating_add(1, 0, 0);
+program UQADD_SAT_ROUND_ZPZZ @identity("aarch64.sve.svesatroundzpzz.m") route "UQADD.sat_round_zpzz" = sve_binary<add_sat_u>(1, 0);
+program UQRSHL_SAT_ROUND_ZPZZ @identity("aarch64.sve.svesatroundzpzz.m") route "UQRSHL.sat_round_zpzz" = sve_variable_shift(0, 1, 1, 0);
+program UQSHL_SAT_ROUND_ZPZZ @identity("aarch64.sve.svesatroundzpzz.m") route "UQSHL.sat_round_zpzz" = sve_variable_shift(0, 1, 0, 0);
+program UQSUB_SAT_ROUND_ZPZZ @identity("aarch64.sve.svesatroundzpzz.m") route "UQSUB.sat_round_zpzz" = sve_binary<sub_sat_u>(1, 0);
+program URSHL_SAT_ROUND_ZPZZ @identity("aarch64.sve.svesatroundzpzz.m") route "URSHL.sat_round_zpzz" = sve_variable_shift(0, 0, 1, 0);
+program USQADD_SAT_ROUND_ZPZZ @identity("aarch64.sve.svesatroundzpzz.m") route "USQADD.sat_round_zpzz" = sve_mixed_saturating_add(0, 1, 1);
+program SQSUBR_SAT_ROUND_ZPZZ @identity("aarch64.sve.svesatroundzpzz.m") route "SQSUBR.sat_round_zpzz" = sve_reversed<sub_sat_s>(1, 0);
+program UQSUBR_SAT_ROUND_ZPZZ @identity("aarch64.sve.svesatroundzpzz.m") route "UQSUBR.sat_round_zpzz" = sve_reversed<sub_sat_u>(1, 0);
+program SQSHLR_SAT_ROUND_ZPZZ @identity("aarch64.sve.svesatroundzpzz.m") route "SQSHLR.sat_round_zpzz" = sve_variable_shift(1, 1, 0, 1);
+program UQSHLR_SAT_ROUND_ZPZZ @identity("aarch64.sve.svesatroundzpzz.m") route "UQSHLR.sat_round_zpzz" = sve_variable_shift(0, 1, 0, 1);
+program SRSHLR_SAT_ROUND_ZPZZ @identity("aarch64.sve.svesatroundzpzz.m") route "SRSHLR.sat_round_zpzz" = sve_variable_shift(1, 0, 1, 1);
+program URSHLR_SAT_ROUND_ZPZZ @identity("aarch64.sve.svesatroundzpzz.m") route "URSHLR.sat_round_zpzz" = sve_variable_shift(0, 0, 1, 1);
+program SQRSHLR_SAT_ROUND_ZPZZ @identity("aarch64.sve.svesatroundzpzz.m") route "SQRSHLR.sat_round_zpzz" = sve_variable_shift(1, 1, 1, 1);
+program UQRSHLR_SAT_ROUND_ZPZZ @identity("aarch64.sve.svesatroundzpzz.m") route "UQRSHLR.sat_round_zpzz" = sve_variable_shift(0, 1, 1, 1);
+program SQABS_SAT_UNARY_ZPZ @identity("aarch64.sve.svesatunaryzpz.m") route "SQABS.sat_unary_zpz" = sve_saturating_unary(0, 0);
+program SQNEG_SAT_UNARY_ZPZ @identity("aarch64.sve.svesatunaryzpz.m") route "SQNEG.sat_unary_zpz" = sve_saturating_unary(1, 0);
+program ADDP_PAIR_ZPZZ @identity("aarch64.sve.svepairzpzz.m") route "ADDP.pair_zpzz" = sve_pairwise<add>();
+program SMAXP_PAIR_ZPZZ @identity("aarch64.sve.svepairzpzz.m") route "SMAXP.pair_zpzz" = sve_pairwise<smax>();
+program SMINP_PAIR_ZPZZ @identity("aarch64.sve.svepairzpzz.m") route "SMINP.pair_zpzz" = sve_pairwise<smin>();
+program UMAXP_PAIR_ZPZZ @identity("aarch64.sve.svepairzpzz.m") route "UMAXP.pair_zpzz" = sve_pairwise<umax>();
+program UMINP_PAIR_ZPZZ @identity("aarch64.sve.svepairzpzz.m") route "UMINP.pair_zpzz" = sve_pairwise<umin>();
+program ZIP1_ZIP_UZP_TRN_ZZZ @identity("aarch64.sve.svezipuzptrnzzz.m") route "ZIP1.zip_uzp_trn_zzz" = sve_permute(1, 0, 0);
+program ZIP2_ZIP_UZP_TRN_ZZZ @identity("aarch64.sve.svezipuzptrnzzz.m") route "ZIP2.zip_uzp_trn_zzz" = sve_permute(1, 0, 1);
+program UZP1_ZIP_UZP_TRN_ZZZ @identity("aarch64.sve.svezipuzptrnzzz.m") route "UZP1.zip_uzp_trn_zzz" = sve_permute(0, 0, 0);
+program UZP2_ZIP_UZP_TRN_ZZZ @identity("aarch64.sve.svezipuzptrnzzz.m") route "UZP2.zip_uzp_trn_zzz" = sve_permute(0, 0, 1);
+program TRN1_ZIP_UZP_TRN_ZZZ @identity("aarch64.sve.svezipuzptrnzzz.m") route "TRN1.zip_uzp_trn_zzz" = sve_permute(0, 1, 0);
+program TRN2_ZIP_UZP_TRN_ZZZ @identity("aarch64.sve.svezipuzptrnzzz.m") route "TRN2.zip_uzp_trn_zzz" = sve_permute(0, 1, 1);
+program ZIP1_ZIP_UZP_TRN_Q @identity("aarch64.sve.svezipuzptrnq.m") route "ZIP1.zip_uzp_trn_q" = sve_permute(1, 0, 0);
+program ZIP2_ZIP_UZP_TRN_Q @identity("aarch64.sve.svezipuzptrnq.m") route "ZIP2.zip_uzp_trn_q" = sve_permute(1, 0, 1);
+program UZP1_ZIP_UZP_TRN_Q @identity("aarch64.sve.svezipuzptrnq.m") route "UZP1.zip_uzp_trn_q" = sve_permute(0, 0, 0);
+program UZP2_ZIP_UZP_TRN_Q @identity("aarch64.sve.svezipuzptrnq.m") route "UZP2.zip_uzp_trn_q" = sve_permute(0, 0, 1);
+program TRN1_ZIP_UZP_TRN_Q @identity("aarch64.sve.svezipuzptrnq.m") route "TRN1.zip_uzp_trn_q" = sve_permute(0, 1, 0);
+program TRN2_ZIP_UZP_TRN_Q @identity("aarch64.sve.svezipuzptrnq.m") route "TRN2.zip_uzp_trn_q" = sve_permute(0, 1, 1);
+program REV_ZZ @identity("aarch64.sve.sverevzz.m") route "REV.zz" = sve_reverse();
+program REVB_REVBHW_Z @identity("aarch64.sve.sverevbhw.z") route "REVB.revbhw.z" = sve_reverse_groups(8, 1);
+program REVB_REVBHW @identity("aarch64.sve.sverevbhw.m") route "REVB.revbhw" = sve_reverse_groups(8, 0);
+program REVH_REVBHW @identity("aarch64.sve.sverevbhw.m") route "REVH.revbhw" = sve_reverse_groups(16, 0);
+program REVH_REVBHW_Z @identity("aarch64.sve.sverevbhw.z") route "REVH.revbhw.z" = sve_reverse_groups(16, 1);
+program REVW_REVBHW_Z @identity("aarch64.sve.sverevbhw.z") route "REVW.revbhw.z" = sve_reverse_groups(32, 1);
+program REVW_REVBHW @identity("aarch64.sve.sverevbhw.m") route "REVW.revbhw" = sve_reverse_groups(32, 0);
+program SUNPKHI_UNPK @identity("aarch64.sve.sveunpk.m") route "SUNPKHI.unpk" = sve_unpack(1, 1);
+program SUNPKLO_UNPK @identity("aarch64.sve.sveunpk.m") route "SUNPKLO.unpk" = sve_unpack(1, 0);
+program UUNPKHI_UNPK @identity("aarch64.sve.sveunpk.m") route "UUNPKHI.unpk" = sve_unpack(0, 1);
+program UUNPKLO_UNPK @identity("aarch64.sve.sveunpk.m") route "UUNPKLO.unpk" = sve_unpack(0, 0);
+program COMPACT_SVE @identity("aarch64.sve.svecompact.m") route "COMPACT.sve" = sve_compact();
+program SPLICE_DES @identity("aarch64.sve.svesplicedes.m") route "SPLICE.des" = sve_splice();
+program SPLICE_CON @identity("aarch64.sve.svesplicecon.m") route "SPLICE.con" = sve_splice();
+program EXT_DES @identity("aarch64.sve.sveextdes.m") route "EXT.des" = sve_extract();
+program EXT_CON @identity("aarch64.sve.sveextcon.m") route "EXT.con" = sve_extract();
+program TBL_SVE @identity("aarch64.sve.svetbl.m") route "TBL.sve" = sve_table(0, 0, 0);
+program TBL_TBL2 @identity("aarch64.sve.svetbl2.m") route "TBL.tbl2" = sve_table(1, 0, 0);
+program TBX_SVE @identity("aarch64.sve.svetbx.m") route "TBX.sve" = sve_table(0, 1, 0);
+program ZIPQ1_ZIPQ_UZPQ @identity("aarch64.sve.svezipquzpq.m") route "ZIPQ1.zipq_uzpq" = sve_segment(0, 0);
+program ZIPQ2_ZIPQ_UZPQ @identity("aarch64.sve.svezipquzpq.m") route "ZIPQ2.zipq_uzpq" = sve_segment(0, 1);
+program UZPQ1_ZIPQ_UZPQ @identity("aarch64.sve.svezipquzpq.m") route "UZPQ1.zipq_uzpq" = sve_segment(1, 0);
+program UZPQ2_ZIPQ_UZPQ @identity("aarch64.sve.svezipquzpq.m") route "UZPQ2.zipq_uzpq" = sve_segment(1, 1);
+program TBLQ_SVE @identity("aarch64.sve.svetblq.m") route "TBLQ.sve" = sve_table(0, 0, 1);
+program TBXQ_SVE @identity("aarch64.sve.svetbxq.m") route "TBXQ.sve" = sve_table(0, 1, 1);
+program EXPAND_SVE @identity("aarch64.sve.sveexpand.m") route "EXPAND.sve" = sve_expand();
+program DUPQ_SVE @identity("aarch64.sve.svedupq.m") route "DUPQ.sve" = sve_segment(2, 0);
+program EXTQ_SVE @identity("aarch64.sve.sveextq.m") route "EXTQ.sve" = sve_segment(3, 0);
+program CLASTA_CLAST_Z @identity("aarch64.sve.sveclastz.m") route "CLASTA.clast_z" = sve_conditional_last(1);
+program CLASTB_CLAST_Z @identity("aarch64.sve.sveclastz.m") route "CLASTB.clast_z" = sve_conditional_last(0);
+program FABS_ZPZ @identity("aarch64.sve.svefabszpz.m") route "FABS.zpz" = sve_float_sign(0, 0);
+program FABS_ZPZ_Z @identity("aarch64.sve.svefabszpz.z") route "FABS.zpz.z" = sve_float_sign(0, 1);
+program FNEG_ZPZ @identity("aarch64.sve.svefnegzpz.m") route "FNEG.zpz" = sve_float_sign(1, 0);
+program FNEG_ZPZ_Z @identity("aarch64.sve.svefnegzpz.z") route "FNEG.zpz.z" = sve_float_sign(1, 1);
+program FMOV_FCPY @identity("aarch64.sve.svefcpy.m") route "FMOV.fcpy" = sve_broadcast(1, 0, 0);
+program FMOV_FDUP @identity("aarch64.sve.svefdup.m") route "FMOV.fdup" = sve_broadcast(0, 0, 0);
+program REVD_ZPZ_ZERO @identity("aarch64.sve.sverevdzpzzero.z") route "REVD.zpz_zero" = sve_reverse_groups(64, 1);
+program SABAL_SVE @identity("aarch64.sve.svesabal.m") route "SABAL.sve" = sve_widen<add>(1, 1, 1, 0, 0, 0, 0, 0);
+program UABAL_SVE @identity("aarch64.sve.sveuabal.m") route "UABAL.sve" = sve_widen<add>(0, 1, 1, 0, 0, 0, 0, 0);
+program SDOT_HB @identity("aarch64.sve.svesdothb.m") route "SDOT.hb" = sve_dot(1, 1, 0, 0);
+program UDOT_HB @identity("aarch64.sve.sveudothb.m") route "UDOT.hb" = sve_dot(0, 0, 0, 0);
+program SQABS_Z @identity("aarch64.sve.svesqabsz.z") route "SQABS.z" = sve_saturating_unary(0, 1);
+program SQNEG_Z @identity("aarch64.sve.svesqnegz.z") route "SQNEG.z" = sve_saturating_unary(1, 1);
+program MADPT_SVE @identity("aarch64.sve.svemadpt.m") route "MADPT.sve" = sve_checked_pointer(0, 0, 1, 0);
+program MLAPT_SVE @identity("aarch64.sve.svemlapt.m") route "MLAPT.sve" = sve_checked_pointer(0, 0, 0, 1);
+program ASRD_PROTOTYPE route "ASRD.prototype" = sve_shift<ashr>(1, 0, 0, 1, 1);
+program MADPT_PROTOTYPE route "MADPT.prototype" = sve_checked_pointer(1, 0, 1, 0);
+program MLAPT_PROTOTYPE route "MLAPT.prototype" = sve_checked_pointer(1, 0, 0, 1);

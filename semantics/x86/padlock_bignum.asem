@@ -1,0 +1,889 @@
+language asem 1.0;
+module x86.padlock_bignum;
+import "registers.asem";
+import "choices.asem";
+
+// VIA PadLock Montgomery Multiplier (PMM) and the Zhaoxin modular-arithmetic
+// extensions:
+//
+//   REP MONTMUL   F3 0F A6 C0  (VIA PadLock Programming Guide rev 1.66 ch. 5;
+//                               Zhaoxin Padlock Instruction Set Reference 4.3)
+//   REP MONTMUL2  F3 0F A6 F0  (Zhaoxin 4.2: R := A * B mod M)
+//   REP XMODEXP   F3 0F A6 F8  (Zhaoxin 4.1: R := A ** B mod M)
+//
+// Every operand is a little-endian big integer of ECX bits, 256 <= ECX <=
+// 32768, ECX mod 128 = 0, addressed through ES (which cannot be overridden).
+// Memory accesses use the flat-address convention of `string_ops.asem`.
+//
+// Why no route expands the arithmetic
+// -----------------------------------
+// The result is an ECX-bit multiprecision value. Asem values are at most 512
+// bits (`MAX_VALUE_BITS`), so computing it needs a loop over the runtime word
+// count; the only runtime loop Asem exposes is `finish rep`, whose iterations
+// communicate solely through architectural state and whose boundaries are
+// architecturally visible interrupt points. The REP MONTMUL interrupt state is
+// documented to be exactly "the EAX register, or the result buffer, where the
+// partial product is stored" (guide, PMM multitasking), and both are
+// undocumented in content:
+//
+//   * ECX "does not change until the operation completes", so it cannot drive a
+//     REP latch; the only progress state is EAX, whose encoding "should be
+//     considered undefined ... Centaur Technology may change the way this state
+//     information is preserved". A latch over EAX would invent that encoding;
+//     a latch over an `unspecified` EAX would not terminate deterministically.
+//   * The partial product left in T at each interrupt point depends on the
+//     hardware digit size and step schedule. Neither is documented: the
+//     context carries a 32-bit mZeroPrime, while the guide's own MM.C
+//     illustration runs 16-bit FIOS digits.
+//   * MONTMUL2/XMODEXP keep their restart state in the scratch area (software
+//     must zero its first 8 bytes and store ECX as a 64-bit value in the next
+//     8), whose layout and content are not documented at all.
+//
+// A one-Montgomery-step-per-REP-iteration expansion would therefore expose
+// invented EAX/T/scratch values at every iteration boundary, and a
+// result-level relation would have to unroll over the ECX word count (up to
+// 1024 32-bit digits, O(n^2) word products). Both are refused; the arithmetic
+// core stays a structured opaque boundary in every route, with each documented
+// edge declared.
+//
+// What *is* exact outside the boundary:
+//
+//   * REP MONTMUL completion: ECX := 0 ("At the end of instruction execution,
+//     ECX will be zero"), EDX := 0 ("the value is set to zero when the
+//     instruction completes"), EAX undefined, ESI unchanged, EDI unused, DF
+//     ignored, EFLAGS untouched (the guide's register table is the complete
+//     output list; PMM "neither read[s] nor set[s] the EFLAGS:30 bit").
+//     ECX/EAX are full 32-bit registers regardless of prefixes. In 64-bit mode
+//     the 32-bit EAX/ECX/EDX results are written as 32-bit GPR results, which
+//     zero-extend into the 64-bit parent; for the zero results that equals the
+//     full-width zero. Because EAX/EDX hold resume/temporary data while the
+//     instruction runs, the boundary declares them clobbered, so a fault or
+//     interrupt part-way through is not assumed to preserve them.
+//   * `MONTMUL.ir` additionally decodes the Montgomery context exactly, so the
+//     A/B/T/M/scratch accesses carry exact addresses, and models the
+//     undefined EAX as an `unspecified` choice instead of an opaque output.
+//
+// Context layout (choice key 9393). The two vendors document different
+// layouts for the structure at ES:[rSI]:
+//
+//   VIA guide (and every published PMM driver):      Zhaoxin reference 4.3:
+//     +0x00 mZeroPrime (uint32)                        +0x00 A pointer
+//     +0x04 A pointer                                  +0x04 B pointer
+//     +0x08 B pointer                                  +0x08 T pointer
+//     +0x0C T pointer (result, initially zero)         +0x0C M pointer
+//     +0x10 M pointer (modulus)                        +0x10 scratch pointer
+//     +0x14 scratch pointer (uint32[8], 32 bytes)            (0x20 bytes)
+//
+// All pointer fields are 32-bit values ("All pointers ... must be 32 bits").
+// The layout follows the PadLock-wide `implementation_defined` choice at
+// `machine_profile` scope, key 9393, shared by every PadLock unit: set = the
+// processor implements the Zhaoxin contract, clear = the VIA guide.
+//
+// Mode/address-size admission differs too (VIA: "An address-size prefix
+// affects the size of ESI"; Zhaoxin: modes COMPAT and 32-bit PROTECT only;
+// third-party notes: only a 32-bit address size is supported). That and the
+// PMM present/enabled checks (CPUID C000_0001h EDX[12]/[13], FCR MSR 0x1107
+// bit 28, CR4.OSFXSR) are machine state outside the model, so they are the
+// boundary's `#UD`. The 16-byte alignment requirement on every big-integer and
+// scratch pointer, ECX range violations, and (for MONTMUL2/XMODEXP) an even
+// modulus or M <= A or M <= B have no documented fault priority relative to
+// the operand accesses, so they are the boundary's `#GP`.
+
+// REP MONTMUL, compact route: the context, operand, result and scratch
+// accesses all sit behind the boundary; only the context address is a
+// register. Inputs: context address (ES:rSI), ECX bit count, EAX restart state.
+// Output: the completed instruction's EAX. It is documented undefined; an
+// `undefined` output state would need an output choice, which Asem opaque
+// descriptors cannot declare (`choices: none`), so it is reported `unknown`.
+opaque intrinsic montmul_state {
+    identity: "x86.padlock.montmul";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address, value, value);
+    outputs: (value unknown);
+    registers: (register(RAX) : bits<64> conservative_clobber, register(RDX) : bits<64> conservative_clobber);
+    memory: events {
+        // Montgomery context: 24 bytes (VIA) or 20 bytes (Zhaoxin).
+        event read {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(160, 192);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        // A, B and M: ECX bits each, at pointers taken from the context.
+        event read {
+            address: none;
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(256, 32768);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: none;
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(256, 32768);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: none;
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(256, 32768);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        // T: the partial-product accumulator, ECX bits plus the documented
+        // 128-bit overflow allowance; read (resume) and written.
+        event read {
+            address: none;
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(384, 32896);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: none;
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(384, 32896);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        // Scratch: 32 bytes, content undocumented.
+        event read {
+            address: none;
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(256);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: none;
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(256);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#GP" trigger alignment class fault condition none;
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: mixed;
+        choice_kinds: (implementation_defined, unspecified);
+        facets: (registers, memory, faults, ordering, external, progress);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, implementation_defined_result, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// REP MONTMUL arithmetic core for the expanded route: the context has already
+// been decoded, so every operand access has an exact address. Inputs: A, B, T,
+// M and scratch pointers (32-bit context fields), ECX bit count, EAX restart
+// state, mZeroPrime (zero, and not read, under the Zhaoxin layout).
+opaque intrinsic montmul_core {
+    identity: "x86.padlock.montmul_core";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address, address, address, address, address, value, value, value);
+    outputs: ();
+    registers: (register(RAX) : bits<64> conservative_clobber, register(RDX) : bits<64> conservative_clobber);
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(256, 32768);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(1);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(256, 32768);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(2);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(384, 32896);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(2);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(384, 32896);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(3);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(256, 32768);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(4);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(256);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(4);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(256);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#GP" trigger alignment class fault condition none;
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (registers, memory, faults, ordering, external, progress);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// REP MONTMUL2 / REP XMODEXP. Inputs: A (rAX), B (rBX), M (rDX), scratch
+// (rSI), result R (rDI) addresses and the ECX bit count. The only documented
+// output is "EDI Unchanged. The memory will contain the result". Zhaoxin's
+// output lists are not exhaustive (its MONTMUL entry omits the ECX/EDX zeroing
+// VIA documents), so the remaining input registers and the flags have an
+// undocumented post-state and are declared clobbered. The scratch area must be
+// at least 3*(N/8)+40 bytes (up to 98 624 bits, beyond the 16-bit width
+// field), so its width is `unknown`.
+opaque intrinsic montmul2_state {
+    identity: "x86.zhaoxin.montmul2";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address, address, address, address, address, value);
+    outputs: ();
+    registers: (register(RAX) : bits<64> conservative_clobber, register(RBX) : bits<64> conservative_clobber, register(RCX) : bits<64> conservative_clobber, register(RDX) : bits<64> conservative_clobber, register(RSI) : bits<64> conservative_clobber, register(RDI) : bits<64> preserved, all_flags conservative_clobber);
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(256, 32768);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(1);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(256, 32768);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(2);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(256, 32768);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(3);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(3);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(4);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(256, 32768);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (registers, flags, memory, faults, ordering, external, progress);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic xmodexp_state {
+    identity: "x86.zhaoxin.xmodexp";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address, address, address, address, address, value);
+    outputs: ();
+    registers: (register(RAX) : bits<64> conservative_clobber, register(RBX) : bits<64> conservative_clobber, register(RCX) : bits<64> conservative_clobber, register(RDX) : bits<64> conservative_clobber, register(RSI) : bits<64> conservative_clobber, register(RDI) : bits<64> preserved, all_flags conservative_clobber);
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(256, 32768);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(1);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(256, 32768);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(2);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(256, 32768);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(3);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(3);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(4);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(256, 32768);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (registers, flags, memory, faults, ordering, external, progress);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// REP MONTMUL completion registers: EAX gets `eax`, ECX and EDX become zero.
+// In 64-bit mode these are 32-bit GPR results zero-extended into the parent.
+template montmul() {
+    let context = read reg RSI : bits<addr_width>;
+    let bit_count = read reg RCX : bits<32>;
+    let restart = read reg RAX : bits<32>;
+    opaque (eax) = montmul_state(context, bit_count, restart) : bits<32>;
+    static if long_mode {
+        let eax_wide = zext(eax) : bits<64>;
+        let zero = const 0 : bits<64>;
+        write reg RAX <- eax_wide : bits<64>;
+        write reg RCX <- zero : bits<64>;
+        write reg RDX <- zero : bits<64>;
+    } else {
+        let zero = const 0 : bits<32>;
+        write reg RAX <- eax : bits<32>;
+        write reg RCX <- zero : bits<32>;
+        write reg RDX <- zero : bits<32>;
+    }
+    finish fallthrough;
+}
+
+// REP MONTMUL with the context decoded. Exactly one of the two context loads
+// is performed, selected by the vendor choice (key 9393); the five pointer
+// fields then sit at the same relative offsets in both layouts.
+template montmul_ir() {
+    let context = read reg RSI : bits<addr_width>;
+    let bit_count = read reg RCX : bits<32>;
+    let restart = read reg RAX : bits<32>;
+    let zhaoxin_layout = choose PADLOCK_ZHAOXIN_VARIANT;
+    let clear = const 0 : bits<1>;
+    let via_layout = cmp eq(zhaoxin_layout, clear);
+    let via_context = load_cond(context, via_layout) : bits<192>;
+    let zhaoxin_context = load_cond(context, zhaoxin_layout) : bits<160>;
+    let m_zero_prime = trunc(via_context) : bits<32>;
+    let field_192 = const 32 : bits<192>;
+    let via_fields = binop lshr(via_context, field_192) : bits<192>;
+    let via_pointers = trunc(via_fields) : bits<160>;
+    let pointers = select(via_layout, via_pointers, zhaoxin_context);
+    let field = const 32 : bits<160>;
+    let a_pointer = trunc(pointers) : bits<32>;
+    let after_a = binop lshr(pointers, field) : bits<160>;
+    let b_pointer = trunc(after_a) : bits<32>;
+    let after_b = binop lshr(after_a, field) : bits<160>;
+    let t_pointer = trunc(after_b) : bits<32>;
+    let after_t = binop lshr(after_b, field) : bits<160>;
+    let m_pointer = trunc(after_t) : bits<32>;
+    let after_m = binop lshr(after_t, field) : bits<160>;
+    let scratch_pointer = trunc(after_m) : bits<32>;
+    opaque () = montmul_core(a_pointer, b_pointer, t_pointer, m_pointer, scratch_pointer, bit_count, restart, m_zero_prime) : bits<1>;
+    static if long_mode {
+        let eax = choose unspecified : bits<32>;
+        let eax_wide = zext(eax) : bits<64>;
+        let zero = const 0 : bits<64>;
+        write reg RAX <- eax_wide : bits<64>;
+        write reg RCX <- zero : bits<64>;
+        write reg RDX <- zero : bits<64>;
+    } else {
+        let eax = choose unspecified : bits<32>;
+        let zero = const 0 : bits<32>;
+        write reg RAX <- eax : bits<32>;
+        write reg RCX <- zero : bits<32>;
+        write reg RDX <- zero : bits<32>;
+    }
+    finish fallthrough;
+}
+
+template montmul2() {
+    let a = read reg RAX : bits<addr_width>;
+    let b = read reg RBX : bits<addr_width>;
+    let modulus = read reg RDX : bits<addr_width>;
+    let scratch = read reg RSI : bits<addr_width>;
+    let result = read reg RDI : bits<addr_width>;
+    let bit_count = read reg RCX : bits<32>;
+    opaque () = montmul2_state(a, b, modulus, scratch, result, bit_count) : bits<1>;
+    finish fallthrough;
+}
+
+template xmodexp() {
+    let a = read reg RAX : bits<addr_width>;
+    let exponent = read reg RBX : bits<addr_width>;
+    let modulus = read reg RDX : bits<addr_width>;
+    let scratch = read reg RSI : bits<addr_width>;
+    let result = read reg RDI : bits<addr_width>;
+    let bit_count = read reg RCX : bits<32>;
+    opaque () = xmodexp_state(a, exponent, modulus, scratch, result, bit_count) : bits<1>;
+    finish fallthrough;
+}
+
+program MONTMUL route "MONTMUL" = montmul();
+program MONTMUL_IR route "MONTMUL.ir" = montmul_ir();
+program MONTMUL2 route "MONTMUL2" = montmul2();
+program XMODEXP route "XMODEXP" = xmodexp();
+
+form MONTMUL_16 for MONTMUL {
+    decoder "Montmul_16";
+    family legacy;
+    modes(16, 32);
+    features(padlock_pmm);
+    lowering crypto;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "RSI" reg read gpr : bits<64>;
+    implicit "CONTEXT" memory read;
+    implicit "OPERANDS" memory read;
+    implicit "PRODUCT" memory read_write;
+    implicit "SCRATCH" memory read_write;
+    memory implicit "CONTEXT" read may_fault may_alias nonatomic;
+    memory implicit "OPERANDS" read may_fault may_alias nonatomic;
+    memory implicit "PRODUCT" read_write may_fault may_alias nonatomic;
+    memory implicit "SCRATCH" read_write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form MONTMUL_32 for MONTMUL {
+    decoder "Montmul_32";
+    family legacy;
+    modes(16, 32, 64);
+    features(padlock_pmm);
+    lowering crypto;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "RSI" reg read gpr : bits<64>;
+    implicit "CONTEXT" memory read;
+    implicit "OPERANDS" memory read;
+    implicit "PRODUCT" memory read_write;
+    implicit "SCRATCH" memory read_write;
+    memory implicit "CONTEXT" read may_fault may_alias nonatomic;
+    memory implicit "OPERANDS" read may_fault may_alias nonatomic;
+    memory implicit "PRODUCT" read_write may_fault may_alias nonatomic;
+    memory implicit "SCRATCH" read_write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form MONTMUL_64 for MONTMUL {
+    decoder "Montmul_64";
+    family legacy;
+    modes(64);
+    features(padlock_pmm);
+    lowering crypto;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "RSI" reg read gpr : bits<64>;
+    implicit "CONTEXT" memory read;
+    implicit "OPERANDS" memory read;
+    implicit "PRODUCT" memory read_write;
+    implicit "SCRATCH" memory read_write;
+    memory implicit "CONTEXT" read may_fault may_alias nonatomic;
+    memory implicit "OPERANDS" read may_fault may_alias nonatomic;
+    memory implicit "PRODUCT" read_write may_fault may_alias nonatomic;
+    memory implicit "SCRATCH" read_write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form MONTMUL2_16 for MONTMUL2 {
+    decoder "Via_undoc_F30FA6F0_16";
+    family legacy;
+    modes(16, 32);
+    features(padlock_undoc);
+    lowering crypto;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RBX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read gpr : bits<64>;
+    implicit "OPERANDS" memory read;
+    implicit "SCRATCH" memory read_write;
+    implicit "RESULT" memory write;
+    memory implicit "OPERANDS" read may_fault may_alias nonatomic;
+    memory implicit "SCRATCH" read_write may_fault may_alias nonatomic;
+    memory implicit "RESULT" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form MONTMUL2_32 for MONTMUL2 {
+    decoder "Via_undoc_F30FA6F0_32";
+    family legacy;
+    modes(16, 32, 64);
+    features(padlock_undoc);
+    lowering crypto;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RBX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read gpr : bits<64>;
+    implicit "OPERANDS" memory read;
+    implicit "SCRATCH" memory read_write;
+    implicit "RESULT" memory write;
+    memory implicit "OPERANDS" read may_fault may_alias nonatomic;
+    memory implicit "SCRATCH" read_write may_fault may_alias nonatomic;
+    memory implicit "RESULT" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form MONTMUL2_64 for MONTMUL2 {
+    decoder "Via_undoc_F30FA6F0_64";
+    family legacy;
+    modes(64);
+    features(padlock_undoc);
+    lowering crypto;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RBX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read gpr : bits<64>;
+    implicit "OPERANDS" memory read;
+    implicit "SCRATCH" memory read_write;
+    implicit "RESULT" memory write;
+    memory implicit "OPERANDS" read may_fault may_alias nonatomic;
+    memory implicit "SCRATCH" read_write may_fault may_alias nonatomic;
+    memory implicit "RESULT" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XMODEXP_16 for XMODEXP {
+    decoder "Via_undoc_F30FA6F8_16";
+    family legacy;
+    modes(16, 32);
+    features(padlock_undoc);
+    lowering crypto;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RBX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read gpr : bits<64>;
+    implicit "OPERANDS" memory read;
+    implicit "SCRATCH" memory read_write;
+    implicit "RESULT" memory write;
+    memory implicit "OPERANDS" read may_fault may_alias nonatomic;
+    memory implicit "SCRATCH" read_write may_fault may_alias nonatomic;
+    memory implicit "RESULT" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XMODEXP_32 for XMODEXP {
+    decoder "Via_undoc_F30FA6F8_32";
+    family legacy;
+    modes(16, 32, 64);
+    features(padlock_undoc);
+    lowering crypto;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RBX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read gpr : bits<64>;
+    implicit "OPERANDS" memory read;
+    implicit "SCRATCH" memory read_write;
+    implicit "RESULT" memory write;
+    memory implicit "OPERANDS" read may_fault may_alias nonatomic;
+    memory implicit "SCRATCH" read_write may_fault may_alias nonatomic;
+    memory implicit "RESULT" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XMODEXP_64 for XMODEXP {
+    decoder "Via_undoc_F30FA6F8_64";
+    family legacy;
+    modes(64);
+    features(padlock_undoc);
+    lowering crypto;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RBX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read gpr : bits<64>;
+    implicit "OPERANDS" memory read;
+    implicit "SCRATCH" memory read_write;
+    implicit "RESULT" memory write;
+    memory implicit "OPERANDS" read may_fault may_alias nonatomic;
+    memory implicit "SCRATCH" read_write may_fault may_alias nonatomic;
+    memory implicit "RESULT" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}

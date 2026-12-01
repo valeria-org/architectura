@@ -1,0 +1,173 @@
+language asem 1.0;
+module arm64.rcpc_pair;
+import "registers.asem";
+
+fragment overlap_selection {
+    let selection = choose constrained_unpredictable scope instruction_execution key 4699000793708710992 : bits<2>;
+    let unknown_code = const 1 : bits<2>;
+    let unknown = cmp eq(selection, unknown_code);
+    let undefined_code = const 2 : bits<2>;
+    let undefined = cmp eq(selection, undefined_code);
+    fault OVERLAP_UNDEFINED when undefined;
+    let commit = cmp ult(selection, undefined_code);
+}
+
+// A complete packed payload reaches the guest resolver before any write.
+// Selectors 0x52430001/2 encode low/high-address member order. The resolver
+// handles alignment, nAA, LSE2 and memory attributes; sequential stores alone
+// do not implement these contracts. Architectural SP/tag checks remain partial.
+template release_pair() {
+    transaction permitted_memory_subset;
+    static if writeback_overlaps_register(0, 2) {
+        expand overlap_selection;
+    } else {
+        static if writeback_overlaps_register(1, 2) {
+            expand overlap_selection;
+        } else {
+            let unknown = const 0 : bits<1>;
+            let commit = const 1 : bits<1>;
+        }
+    }
+    let address = effective_address operand 2;
+    let first = read operand 0 : bits<operand_width(0)>;
+    let second = read operand 1 : bits<operand_width(0)>;
+    static if writeback_overlaps_register(0, 2) {
+        let arbitrary_first = choose unspecified : bits<operand_width(0)>;
+        let first = select(unknown, arbitrary_first, first);
+    }
+    static if writeback_overlaps_register(1, 2) {
+        let arbitrary_second = choose unspecified : bits<operand_width(0)>;
+        let second = select(unknown, arbitrary_second, second);
+    }
+    let first_wide = zext(first) : bits<mul(operand_width(0), 2)>;
+    let second_wide = zext(second) : bits<mul(operand_width(0), 2)>;
+    let shift = const operand_width(0) : bits<mul(operand_width(0), 2)>;
+    let upper = binop shl(second_wide, shift) : bits<mul(operand_width(0), 2)>;
+    let packed = binop or(first_wide, upper) : bits<mul(operand_width(0), 2)>;
+    static if operand_has_writeback(2) {
+        store_cond(address, packed, commit) ordered release guest_atomicity(1, 1380122626);
+    } else {
+        store_cond(address, packed, commit) ordered release guest_atomicity(1, 1380122625);
+    }
+    when commit { writeback operand 2; }
+    finish fallthrough;
+}
+
+program STILP route "STILP" = release_pair();
+
+fragment load_no_overlap {
+    let unknown_results = const 0 : bits<1>;
+    let unknown_base = const 0 : bits<1>;
+    let normal_writeback = const 1 : bits<1>;
+    let commit = const 1 : bits<1>;
+    let undefined = const 0 : bits<1>;
+}
+fragment load_wb_overlap {
+    let selection = choose constrained_unpredictable scope instruction_execution key 4699000763375507266 : bits<2>;
+    let one = const 1 : bits<2>;
+    let two = const 2 : bits<2>;
+    let unknown_results = const 0 : bits<1>;
+    let unknown_base = cmp eq(selection, one);
+    let normal_writeback = const 0 : bits<1>;
+    let commit = cmp ult(selection, two);
+    let undefined = cmp eq(selection, two);
+}
+fragment load_rt_overlap {
+    let selection = choose constrained_unpredictable scope instruction_execution key 4699000763375506004 values(0, 1, 2) : bits<2>;
+    let zero = const 0 : bits<2>;
+    let one = const 1 : bits<2>;
+    let unknown_results = cmp eq(selection, zero);
+    let unknown_base = const 0 : bits<1>;
+    let normal_writeback = cmp eq(selection, zero);
+    let commit = cmp eq(selection, zero);
+    let undefined = cmp eq(selection, one);
+}
+// WB UNDEF/NOP terminates before selecting the destination-overlap outcome.
+// The other six paths are the product of WBSUPPRESS/WBUNKNOWN and RT outcomes.
+fragment load_joint_overlap {
+    let selection = choose constrained_unpredictable scope instruction_execution key 4699000763375503956 : bits<3>;
+    let zero = const 0 : bits<3>;
+    let one = const 1 : bits<3>;
+    let three = const 3 : bits<3>;
+    let four = const 4 : bits<3>;
+    let six = const 6 : bits<3>;
+    let first = cmp eq(selection, zero);
+    let unknown_base = cmp eq(selection, three);
+    let unknown_results = binop or(first, unknown_base) : bits<1>;
+    let commit = binop or(first, unknown_base) : bits<1>;
+    let normal_writeback = const 0 : bits<1>;
+    let undef_first = cmp eq(selection, one);
+    let undef_second = cmp eq(selection, four);
+    let undefined = binop or(undef_first, undef_second) : bits<1>;
+    let undef_wb = cmp eq(selection, six);
+    let undefined = binop or(undefined, undef_wb) : bits<1>;
+}
+fragment load_with_wb_overlap {
+    static if operands_same_register(0, 1) {
+        expand load_joint_overlap;
+    } else { expand load_wb_overlap; }
+}
+template acquire_pair() {
+    static if writeback_overlaps_register(0, 2) {
+        expand load_with_wb_overlap;
+    } else {
+        static if writeback_overlaps_register(1, 2) {
+            expand load_with_wb_overlap;
+        } else {
+            static if operands_same_register(0, 1) {
+                expand load_rt_overlap;
+            } else { expand load_no_overlap; }
+        }
+    }
+    fault OVERLAP_UNDEFINED when undefined;
+    let address = effective_address operand 2;
+    static if operand_register_is(0, ZR) {
+        static if operand_register_is(1, ZR) {
+            let packed = load_cond(address, commit) : bits<mul(operand_width(0), 2)> ordered relaxed guest_atomicity(1, 1380122625);
+        } else {
+            let packed = load_cond(address, commit) : bits<mul(operand_width(0), 2)> ordered acquire_per_location guest_atomicity(1, 1380122625);
+        }
+    } else {
+        let packed = load_cond(address, commit) : bits<mul(operand_width(0), 2)> ordered acquire_per_location guest_atomicity(1, 1380122625);
+    }
+    static if operands_same_register(0, 1) {
+        let arbitrary_results = choose unspecified : bits<mul(operand_width(0), 2)>;
+        let packed = select(unknown_results, arbitrary_results, packed);
+    }
+    let first = trunc(packed) : bits<operand_width(0)>;
+    let shift = const operand_width(0) : bits<mul(operand_width(0), 2)>;
+    let shifted = binop lshr(packed, shift) : bits<mul(operand_width(0), 2)>;
+    let second = trunc(shifted) : bits<operand_width(0)>;
+    let first = zext(first) : bits<64>;
+    let second = zext(second) : bits<64>;
+    static if operand_width(0) >= 64 {
+        when commit { write decoded operand 0 <- first : bits<64> parent bits<64> preserve; }
+    } else {
+        when commit { write decoded operand 0 <- first : bits<64> parent bits<64> zero_extend; }
+    }
+    static if operand_width(1) >= 64 {
+        when commit { write decoded operand 1 <- second : bits<64> parent bits<64> preserve; }
+    } else {
+        when commit { write decoded operand 1 <- second : bits<64> parent bits<64> zero_extend; }
+    }
+    when normal_writeback { writeback operand 2; }
+    static if writeback_overlaps_register(0, 2) {
+        let arbitrary_base = choose unspecified : bits<64>;
+        static if operand_width(0) >= 64 {
+            when unknown_base { write decoded operand 0 <- arbitrary_base : bits<64> parent bits<64> preserve; }
+        } else {
+            when unknown_base { write decoded operand 0 <- arbitrary_base : bits<64> parent bits<64> zero_extend; }
+        }
+    } else {
+        static if writeback_overlaps_register(1, 2) {
+            let arbitrary_base = choose unspecified : bits<64>;
+            static if operand_width(1) >= 64 {
+                when unknown_base { write decoded operand 1 <- arbitrary_base : bits<64> parent bits<64> preserve; }
+            } else {
+                when unknown_base { write decoded operand 1 <- arbitrary_base : bits<64> parent bits<64> zero_extend; }
+            }
+        }
+    }
+    finish fallthrough;
+}
+program LDIAPP route "LDIAPP" = acquire_pair();

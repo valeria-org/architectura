@@ -1,0 +1,448 @@
+language asem 1.0;
+module x86.gfni;
+
+// Exact GFNI streams migrated from the handwritten SemPrograms in
+// archsem-x86/src/programs.rs.  The multiplication loops are deliberately
+// spelled out as nested static loops: the outer loop walks bytes and the
+// inner loop is the eight-step Russian-peasant multiplication stream.
+
+template gf_mulb_sse() {
+    let lhs = read operand 0 : bits<128>;
+    let rhs = read operand 1 : bits<128>;
+    let result = const 0 : bits<128>;
+    let one = const 1 : bits<8>;
+    let shift = const 7 : bits<8>;
+    let modulus = const 27 : bits<8>;
+    static for lane in 0 .. 16 {
+        let lhs_byte = vec_extract(lhs, lane) : bits<8>;
+        let rhs_byte = vec_extract(rhs, lane) : bits<8>;
+        let product = const 0 : bits<8>;
+        static for bit_lane in 0 .. 8 {
+            let bit = binop and(rhs_byte, one) : bits<8>;
+            let no_bit = unop neg(bit) : bits<8>;
+            let masked_lhs = binop and(lhs_byte, no_bit) : bits<8>;
+            let product = binop xor(product, masked_lhs) : bits<8>;
+            let high = binop lshr(lhs_byte, shift) : bits<8>;
+            let high_bit = binop and(high, one) : bits<8>;
+            let no_high = unop neg(high_bit) : bits<8>;
+            let lhs_byte = binop shl(lhs_byte, one) : bits<8>;
+            let reduction = binop and(modulus, no_high) : bits<8>;
+            let lhs_byte = binop xor(lhs_byte, reduction) : bits<8>;
+            let rhs_byte = binop lshr(rhs_byte, one) : bits<8>;
+        }
+        let result = vec_insert(result, product, lane);
+    }
+    write masked operand 0 <- result lanes(8, 16);
+    finish fallthrough;
+}
+
+template gf_mulb_vex() {
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    let rhs = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    let one = const 1 : bits<8>;
+    let shift = const 7 : bits<8>;
+    let modulus = const 27 : bits<8>;
+    static for lane in 0 .. shr(operand_width(0), 3) {
+        let lhs_byte = vec_extract(lhs, lane) : bits<8>;
+        let rhs_byte = vec_extract(rhs, lane) : bits<8>;
+        let product = const 0 : bits<8>;
+        static for bit_lane in 0 .. 8 {
+            let bit = binop and(rhs_byte, one) : bits<8>;
+            let no_bit = unop neg(bit) : bits<8>;
+            let masked_lhs = binop and(lhs_byte, no_bit) : bits<8>;
+            let product = binop xor(product, masked_lhs) : bits<8>;
+            let high = binop lshr(lhs_byte, shift) : bits<8>;
+            let high_bit = binop and(high, one) : bits<8>;
+            let no_high = unop neg(high_bit) : bits<8>;
+            let lhs_byte = binop shl(lhs_byte, one) : bits<8>;
+            let reduction = binop and(modulus, no_high) : bits<8>;
+            let lhs_byte = binop xor(lhs_byte, reduction) : bits<8>;
+            let rhs_byte = binop lshr(rhs_byte, one) : bits<8>;
+        }
+        let result = vec_insert(result, product, lane);
+    }
+    write masked operand 0 <- result lanes(8, shr(operand_width(0), 3));
+    finish fallthrough;
+}
+
+template gf_affine_sse() {
+    let source = read operand 0 : bits<128>;
+    static if has_broadcast {
+        let matrix_scalar = read operand 1 : bits<64>;
+        let matrix = vec_broadcast(matrix_scalar) lanes(64, 2);
+    } else {
+        let matrix = read operand 1 : bits<128>;
+    }
+    let result = const 0 : bits<128>;
+    let immediate = const imm_of_operand(2) : bits<8>;
+    let one = const 1 : bits<8>;
+    static for lane in 0 .. 16 {
+        let source_byte = vec_extract(source, lane) : bits<8>;
+        let matrix_qword = vec_extract(matrix, shr(lane, 3)) : bits<64>;
+        let parity = const 0 : bits<8>;
+        static for bit_lane in 0 .. 8 {
+            let shift = const mul(sub(7, bit_lane), 8) : bits<64>;
+            let shifted = binop lshr(matrix_qword, shift) : bits<64>;
+            let matrix_byte = trunc(shifted) : bits<8>;
+            let selected = binop and(matrix_byte, source_byte) : bits<8>;
+            let bit_parity = unop popcnt(selected) : bits<8>;
+            let bit_value = binop and(bit_parity, one) : bits<8>;
+            let output_bit_index = const bit_lane : bits<8>;
+            let immediate_shifted = binop lshr(immediate, output_bit_index) : bits<8>;
+            let immediate_bit = binop and(immediate_shifted, one) : bits<8>;
+            let output_bit = binop xor(bit_value, immediate_bit) : bits<8>;
+            let output_shifted = binop shl(output_bit, output_bit_index) : bits<8>;
+            let parity = binop or(parity, output_shifted) : bits<8>;
+        }
+        let result = vec_insert(result, parity, lane);
+    }
+    write masked operand 0 <- result lanes(8, 16);
+    finish fallthrough;
+}
+
+template gf_affine_vex() {
+    let source = read operand 1 : bits<operand_width(0)>;
+    static if has_broadcast {
+        let matrix_scalar = read operand 2 : bits<64>;
+        let matrix = vec_broadcast(matrix_scalar) lanes(64, shr(operand_width(0), 6));
+    } else {
+        let matrix = read operand 2 : bits<operand_width(0)>;
+    }
+    let result = const 0 : bits<operand_width(0)>;
+    let immediate = const imm_of_operand(3) : bits<8>;
+    let one = const 1 : bits<8>;
+    static for lane in 0 .. shr(operand_width(0), 3) {
+        let source_byte = vec_extract(source, lane) : bits<8>;
+        let matrix_qword = vec_extract(matrix, shr(lane, 3)) : bits<64>;
+        let parity = const 0 : bits<8>;
+        static for bit_lane in 0 .. 8 {
+            let shift = const mul(sub(7, bit_lane), 8) : bits<64>;
+            let shifted = binop lshr(matrix_qword, shift) : bits<64>;
+            let matrix_byte = trunc(shifted) : bits<8>;
+            let selected = binop and(matrix_byte, source_byte) : bits<8>;
+            let bit_parity = unop popcnt(selected) : bits<8>;
+            let bit_value = binop and(bit_parity, one) : bits<8>;
+            let output_bit_index = const bit_lane : bits<8>;
+            let immediate_shifted = binop lshr(immediate, output_bit_index) : bits<8>;
+            let immediate_bit = binop and(immediate_shifted, one) : bits<8>;
+            let output_bit = binop xor(bit_value, immediate_bit) : bits<8>;
+            let output_shifted = binop shl(output_bit, output_bit_index) : bits<8>;
+            let parity = binop or(parity, output_shifted) : bits<8>;
+        }
+        let result = vec_insert(result, parity, lane);
+    }
+    write masked operand 0 <- result lanes(8, shr(operand_width(0), 3));
+    finish fallthrough;
+}
+
+// The inverse-affine form preserves the handwritten three-level shape:
+// byte lane -> exponent bit -> GF multiply -> affine matrix bit.
+template gf_affineinv_sse() {
+    let source = read operand 0 : bits<128>;
+    static if has_broadcast {
+        let matrix_scalar = read operand 1 : bits<64>;
+        let matrix = vec_broadcast(matrix_scalar) lanes(64, 2);
+    } else {
+        let matrix = read operand 1 : bits<128>;
+    }
+    let result = const 0 : bits<128>;
+    let immediate = const imm_of_operand(2) : bits<8>;
+    let one = const 1 : bits<8>;
+    static for lane in 0 .. 16 {
+        let source_byte = vec_extract(source, lane) : bits<8>;
+        // The GF(2^8) inverse is a fixed 256-entry table. It used to be
+        // recomputed per byte lane as x^254 by square-and-multiply, each
+        // step two 8-iteration Russian-peasant multiplies.
+        let source_byte = lut gf256_inv(source_byte) : bits<8>;
+        let matrix_qword = vec_extract(matrix, shr(lane, 3)) : bits<64>;
+        let parity = const 0 : bits<8>;
+        static for bit_lane in 0 .. 8 {
+            let shift_bits = const mul(sub(7, bit_lane), 8) : bits<64>;
+            let shifted = binop lshr(matrix_qword, shift_bits) : bits<64>;
+            let matrix_byte = trunc(shifted) : bits<8>;
+            let selected = binop and(matrix_byte, source_byte) : bits<8>;
+            let bit_parity = unop popcnt(selected) : bits<8>;
+            let bit_value = binop and(bit_parity, one) : bits<8>;
+            let output_bit_index = const bit_lane : bits<8>;
+            let immediate_shifted = binop lshr(immediate, output_bit_index) : bits<8>;
+            let immediate_bit = binop and(immediate_shifted, one) : bits<8>;
+            let output_bit = binop xor(bit_value, immediate_bit) : bits<8>;
+            let output_shifted = binop shl(output_bit, output_bit_index) : bits<8>;
+            let parity = binop or(parity, output_shifted) : bits<8>;
+        }
+        let result = vec_insert(result, parity, lane);
+    }
+    write masked operand 0 <- result lanes(8, 16);
+    finish fallthrough;
+}
+
+template gf_affineinv_vex() {
+    let source = read operand 1 : bits<operand_width(0)>;
+    static if has_broadcast {
+        let matrix_scalar = read operand 2 : bits<64>;
+        let matrix = vec_broadcast(matrix_scalar) lanes(64, shr(operand_width(0), 6));
+    } else {
+        let matrix = read operand 2 : bits<operand_width(0)>;
+    }
+    let result = const 0 : bits<operand_width(0)>;
+    let immediate = const imm_of_operand(3) : bits<8>;
+    let one = const 1 : bits<8>;
+    static for lane in 0 .. shr(operand_width(0), 3) {
+        let source_byte = vec_extract(source, lane) : bits<8>;
+        // The GF(2^8) inverse is a fixed 256-entry table. It used to be
+        // recomputed per byte lane as x^254 by square-and-multiply, each
+        // step two 8-iteration Russian-peasant multiplies.
+        let source_byte = lut gf256_inv(source_byte) : bits<8>;
+        let matrix_qword = vec_extract(matrix, shr(lane, 3)) : bits<64>;
+        let parity = const 0 : bits<8>;
+        static for bit_lane in 0 .. 8 {
+            let shift_bits = const mul(sub(7, bit_lane), 8) : bits<64>;
+            let shifted = binop lshr(matrix_qword, shift_bits) : bits<64>;
+            let matrix_byte = trunc(shifted) : bits<8>;
+            let selected = binop and(matrix_byte, source_byte) : bits<8>;
+            let bit_parity = unop popcnt(selected) : bits<8>;
+            let bit_value = binop and(bit_parity, one) : bits<8>;
+            let output_bit_index = const bit_lane : bits<8>;
+            let immediate_shifted = binop lshr(immediate, output_bit_index) : bits<8>;
+            let immediate_bit = binop and(immediate_shifted, one) : bits<8>;
+            let output_bit = binop xor(bit_value, immediate_bit) : bits<8>;
+            let output_shifted = binop shl(output_bit, output_bit_index) : bits<8>;
+            let parity = binop or(parity, output_shifted) : bits<8>;
+        }
+        let result = vec_insert(result, parity, lane);
+    }
+    write masked operand 0 <- result lanes(8, shr(operand_width(0), 3));
+    finish fallthrough;
+}
+
+program GF2P8MULB route "GF2P8MULB" = gf_mulb_sse();
+program VGF2P8MULB route "VGF2P8MULB" = gf_mulb_vex();
+program GF2P8AFFINEQB route "GF2P8AFFINEQB" = gf_affine_sse();
+program VGF2P8AFFINEQB route "VGF2P8AFFINEQB" = gf_affine_vex();
+program GF2P8AFFINEINVQB route "GF2P8AFFINEINVQB" = gf_affineinv_sse();
+program VGF2P8AFFINEINVQB route "VGF2P8AFFINEINVQB" = gf_affineinv_vex();
+
+form GF2P8MULB_XMM_XMMM128 for GF2P8MULB {
+    decoder "Gf2p8mulb_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(gfni);
+    lowering crypto;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form GF2P8AFFINEQB_XMM_XMMM128_IMM8 for GF2P8AFFINEQB {
+    decoder "Gf2p8affineqb_xmm_xmmm128_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(gfni);
+    lowering crypto;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form GF2P8AFFINEINVQB_XMM_XMMM128_IMM8 for GF2P8AFFINEINVQB {
+    decoder "Gf2p8affineinvqb_xmm_xmmm128_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(gfni);
+    lowering crypto;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+
+form VGF2P8MULB_XMM_XMM_XMMM128 for VGF2P8MULB {
+    decoder "VEX_Vgf2p8mulb_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx, gfni);
+    lowering crypto;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VGF2P8MULB_YMM_YMM_YMMM256 for VGF2P8MULB {
+    decoder "VEX_Vgf2p8mulb_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx, gfni);
+    lowering crypto;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VGF2P8AFFINEQB_XMM_XMM_XMMM128_IMM8 for VGF2P8AFFINEQB {
+    decoder "VEX_Vgf2p8affineqb_xmm_xmm_xmmm128_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx, gfni);
+    lowering crypto;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+}
+form VGF2P8AFFINEQB_YMM_YMM_YMMM256_IMM8 for VGF2P8AFFINEQB {
+    decoder "VEX_Vgf2p8affineqb_ymm_ymm_ymmm256_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx, gfni);
+    lowering crypto;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+}
+form VGF2P8AFFINEINVQB_XMM_XMM_XMMM128_IMM8 for VGF2P8AFFINEINVQB {
+    decoder "VEX_Vgf2p8affineinvqb_xmm_xmm_xmmm128_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx, gfni);
+    lowering crypto;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+}
+form VGF2P8AFFINEINVQB_YMM_YMM_YMMM256_IMM8 for VGF2P8AFFINEINVQB {
+    decoder "VEX_Vgf2p8affineinvqb_ymm_ymm_ymmm256_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx, gfni);
+    lowering crypto;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+}
+form EVEX_VGF2P8MULB_XMM_K1Z_XMM_XMMM128 for VGF2P8MULB {
+    decoder "EVEX_Vgf2p8mulb_xmm_k1z_xmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, gfni);
+    lowering crypto;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VGF2P8MULB_YMM_K1Z_YMM_YMMM256 for VGF2P8MULB {
+    decoder "EVEX_Vgf2p8mulb_ymm_k1z_ymm_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, gfni);
+    lowering crypto;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VGF2P8MULB_ZMM_K1Z_ZMM_ZMMM512 for VGF2P8MULB {
+    decoder "EVEX_Vgf2p8mulb_zmm_k1z_zmm_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512f, gfni);
+    lowering crypto;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VGF2P8AFFINEQB_XMM_K1Z_XMM_XMMM128B64_IMM8 for VGF2P8AFFINEQB {
+    decoder "EVEX_Vgf2p8affineqb_xmm_k1z_xmm_xmmm128b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, gfni);
+    lowering crypto;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<64> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VGF2P8AFFINEQB_YMM_K1Z_YMM_YMMM256B64_IMM8 for VGF2P8AFFINEQB {
+    decoder "EVEX_Vgf2p8affineqb_ymm_k1z_ymm_ymmm256b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, gfni);
+    lowering crypto;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<64> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VGF2P8AFFINEQB_ZMM_K1Z_ZMM_ZMMM512B64_IMM8 for VGF2P8AFFINEQB {
+    decoder "EVEX_Vgf2p8affineqb_zmm_k1z_zmm_zmmm512b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f, gfni);
+    lowering crypto;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<64> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VGF2P8AFFINEINVQB_XMM_K1Z_XMM_XMMM128B64_IMM8 for VGF2P8AFFINEINVQB {
+    decoder "EVEX_Vgf2p8affineinvqb_xmm_k1z_xmm_xmmm128b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, gfni);
+    lowering crypto;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<64> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VGF2P8AFFINEINVQB_YMM_K1Z_YMM_YMMM256B64_IMM8 for VGF2P8AFFINEINVQB {
+    decoder "EVEX_Vgf2p8affineinvqb_ymm_k1z_ymm_ymmm256b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, gfni);
+    lowering crypto;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<64> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VGF2P8AFFINEINVQB_ZMM_K1Z_ZMM_ZMMM512B64_IMM8 for VGF2P8AFFINEINVQB {
+    decoder "EVEX_Vgf2p8affineinvqb_zmm_k1z_zmm_zmmm512b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f, gfni);
+    lowering crypto;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<64> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}

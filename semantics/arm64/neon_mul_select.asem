@@ -1,0 +1,79 @@
+language asem 1.0;
+module arm64.neon_mul_select;
+
+// AArch64 integer MUL (vector, by-element and scalar register forms) and the
+// NEON bitwise selects BSL/BIT/BIF.
+
+// MUL Vd.<T>, Vn.<T>, Vm.<Ts>[i] multiplies every Vn lane by the one selected
+// Vm lane; MUL Vd.<T>, Vn.<T>, Vm.<T> is lane-wise; the scalar register form
+// `MUL Rd, Rn, Rm` multiplies at the destination width.
+pattern MUL {
+    static if operand_has_lane(2) {
+        let vn      = read operand 1 : bits<mul(elem_bits, lane_count)>;
+        let vm_reg  = read operand 2 : bits<operand_width(2)>;
+        let vm_elem = vec_extract(vm_reg, operand_lane(2)) : bits<elem_bits>;
+        let vm      = vec_broadcast(vm_elem) lanes(elem_bits, lane_count);
+        let product = vec_binop mul(vn, vm) lanes(elem_bits, lane_count);
+        let result  = zext(product) : bits<operand_width(0)>;
+        write operand 0 <- result;
+        finish fallthrough;
+    } else {
+        static if is_vector {
+            let vn      = read operand 1 : bits<mul(elem_bits, lane_count)>;
+            let vm      = read operand 2 : bits<mul(elem_bits, lane_count)>;
+            let product = vec_binop mul(vn, vm) lanes(elem_bits, lane_count);
+            let result  = zext(product) : bits<operand_width(0)>;
+            write operand 0 <- result;
+            finish fallthrough;
+        } else {
+            let rn      = read operand 1 : bits<dst_width>;
+            let rm      = read operand 2 : bits<dst_width>;
+            let product = binop mul(rn, rm) : bits<dst_width>;
+            write operand 0 <- product;
+            finish fallthrough;
+        }
+    }
+}
+
+// Bit-granular selects over the active vector extent. The selection has no
+// lane structure; the final zext to the register width clears the upper half
+// of the 8B (Q=0) forms.
+
+// BSL: the destination is the selector, Vd = (Vn & Vd) | (Vm & ~Vd).
+pattern BSL {
+    let v0       = read operand 0 : bits<mul(elem_bits, lane_count)>;
+    let v1       = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let v2       = read operand 2 : bits<mul(elem_bits, lane_count)>;
+    let taken    = binop and(v1, v0) : bits<mul(elem_bits, lane_count)>;
+    let other    = binop andnot(v2, v0) : bits<mul(elem_bits, lane_count)>;
+    let selected = binop or(taken, other) : bits<mul(elem_bits, lane_count)>;
+    let result   = zext(selected) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// BIT (insert if true): Vd = (Vn & Vm) | (Vd & ~Vm).
+pattern BIT {
+    let v0       = read operand 0 : bits<mul(elem_bits, lane_count)>;
+    let v1       = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let v2       = read operand 2 : bits<mul(elem_bits, lane_count)>;
+    let taken    = binop and(v1, v2) : bits<mul(elem_bits, lane_count)>;
+    let other    = binop andnot(v0, v2) : bits<mul(elem_bits, lane_count)>;
+    let selected = binop or(taken, other) : bits<mul(elem_bits, lane_count)>;
+    let result   = zext(selected) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// BIF (insert if false): Vd = (Vd & Vm) | (Vn & ~Vm).
+pattern BIF {
+    let v0       = read operand 0 : bits<mul(elem_bits, lane_count)>;
+    let v1       = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let v2       = read operand 2 : bits<mul(elem_bits, lane_count)>;
+    let taken    = binop and(v0, v2) : bits<mul(elem_bits, lane_count)>;
+    let other    = binop andnot(v1, v2) : bits<mul(elem_bits, lane_count)>;
+    let selected = binop or(taken, other) : bits<mul(elem_bits, lane_count)>;
+    let result   = zext(selected) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}

@@ -1,0 +1,195 @@
+language asem 1.0;
+module arm64.scalar_alu_flags;
+
+// CSEL Xd, Xn, Xm, cond = cond ? Xn : Xm. The two-operand arm keeps the
+// shared conditional-select shape (false value from the destination), so this
+// body stays slot-identical to the former core `CondSelect` template.
+template csel() {
+    let cond      = eval_cond insn_predicate;
+    let when_true = read operand 1 : bits<dst_width>;
+    static if operand_count >= 3 {
+        let when_false = read operand 2 : bits<dst_width>;
+    } else {
+        let when_false = read operand 0 : bits<dst_width>;
+    }
+    let result = select(cond, when_true, when_false);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program CSEL route "CSEL" = csel();
+
+// AArch64 integer division is architecturally total. UDIV returns zero for a
+// zero divisor, so the backend divisor is sanitized before the partial IR
+// divide and the architectural zero is selected afterward.
+template udiv() {
+    let n = read operand 1 : bits<dst_width>;
+    let d = read operand 2 : bits<dst_width>;
+    let zero = const 0 : bits<dst_width>;
+    let is_zero = cmp eq(d, zero);
+    let one = const 1 : bits<dst_width>;
+    let safe_d = select(is_zero, one, d);
+    let q = binop udiv(n, safe_d) : bits<dst_width>;
+    let result = select(is_zero, zero, q);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program UDIV route "UDIV" = udiv();
+
+// SDIV likewise returns zero for a zero divisor. The mathematical
+// signed_min / -1 result is truncated back to the destination width (thus
+// signed_min), while LLVM-style signed division would be poison. Every -1
+// divisor is handled as wrapping negation, and the partial divide is fed a
+// proven nonzero, non-minus-one divisor.
+template sdiv() {
+    let n = read operand 1 : bits<dst_width>;
+    let d = read operand 2 : bits<dst_width>;
+    let zero = const 0 : bits<dst_width>;
+    let is_zero = cmp eq(d, zero);
+    let one = const 1 : bits<dst_width>;
+    let safe_d = select(is_zero, one, d);
+    let all_ones = const mask(dst_width) : bits<dst_width>;
+    let is_neg1 = cmp eq(d, all_ones);
+    let safe_d2 = select(is_neg1, one, safe_d);
+    let q = binop sdiv(n, safe_d2) : bits<dst_width>;
+    let negated = unop neg(n) : bits<dst_width>;
+    let result_neg1 = select(is_neg1, negated, q);
+    let result = select(is_zero, zero, result_neg1);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program SDIV route "SDIV" = sdiv();
+
+// SBC{S} Rd, Rn, Rm - AArch64 subtraction-with-carry consumes NOT(C) as the
+// borrow-in. The row's flag rule (`entry`) applies the shared two-stage
+// SubBorrow recipe for SBCS and writes no flags for SBC.
+template sbc_body() {
+    let n = read operand 1 : bits<dst_width>;
+    let m = read operand 2 : bits<dst_width>;
+    let c = read flag carry;
+    let one_bit = const 1 : bits<1>;
+    let not_c = binop xor(c, one_bit) : bits<1>;
+    let borrow = zext(not_c) : bits<dst_width>;
+    let diff = binop sub(n, m) : bits<dst_width>;
+    let result = binop sub(diff, borrow) : bits<dst_width>;
+    write operand 0 <- result;
+    emit_flags entry(result: result, a: n, b: m) : bits<dst_width>;
+    finish fallthrough;
+}
+
+program SBC route "SBC" = sbc_body();
+program SBCS route "SBCS" = sbc_body();
+
+// NGC{S} Rd, Rm is SBC{S} Rd, XZR, Rm.
+template ngc_body() {
+    let zero = const 0 : bits<dst_width>;
+    let m = read operand 1 : bits<dst_width>;
+    let c = read flag carry;
+    let one_bit = const 1 : bits<1>;
+    let not_c = binop xor(c, one_bit) : bits<1>;
+    let borrow = zext(not_c) : bits<dst_width>;
+    let diff = binop sub(zero, m) : bits<dst_width>;
+    let result = binop sub(diff, borrow) : bits<dst_width>;
+    write operand 0 <- result;
+    emit_flags entry(result: result, a: zero, b: m) : bits<dst_width>;
+    finish fallthrough;
+}
+
+program NGC route "NGC" = ngc_body();
+program NGCS route "NGCS" = ngc_body();
+
+// CLS Rd, Rn counts leading copies of the sign bit, excluding the sign bit
+// itself. XOR with an all-sign-bit mask turns both positive and negative
+// inputs into a leading-zero count, then the architectural exclusion
+// subtracts one. The AdvSIMD `CLS Vd.<T>, Vn.<T>` form runs the same
+// composition per lane.
+template cls() {
+    static if is_vector {
+        let n = read operand 1 : bits<mul(elem_bits, lane_count)>;
+        let shift_amt = const sub(elem_bits, 1) : bits<elem_bits>;
+        let shift_vec = vec_broadcast(shift_amt) lanes(elem_bits, lane_count);
+        let sign_ext = vec_binop ashr(n, shift_vec) lanes(elem_bits, lane_count);
+        let x = vec_binop xor(n, sign_ext) lanes(elem_bits, lane_count);
+        let clz_x = vec_unop clz(x) lanes(elem_bits, lane_count);
+        let one = const 1 : bits<elem_bits>;
+        let one_vec = vec_broadcast(one) lanes(elem_bits, lane_count);
+        let lanes_out = vec_binop sub(clz_x, one_vec) lanes(elem_bits, lane_count);
+        let result = zext(lanes_out) : bits<operand_width(0)>;
+        write operand 0 <- result;
+        finish fallthrough;
+    } else {
+        let n = read operand 1 : bits<dst_width>;
+        let shift_amt = const sub(dst_width, 1) : bits<dst_width>;
+        let scalar_sign @slot(2) = binop ashr(n, shift_amt) : bits<dst_width>;
+        let scalar_x @slot(3) = binop xor(n, scalar_sign) : bits<dst_width>;
+        let scalar_clz @slot(4) = unop clz(scalar_x) : bits<dst_width>;
+        let scalar_one @slot(5) = const 1 : bits<dst_width>;
+        let scalar_result @slot(6) = binop sub(scalar_clz, scalar_one) : bits<dst_width>;
+        write operand 0 <- scalar_result;
+        finish fallthrough;
+    }
+}
+
+program CLS route "CLS" = cls();
+
+// Scalar REV Rd, Rn reverses all bytes in a 32- or 64-bit register.
+template rev() {
+    let n = read operand 1 : bits<dst_width>;
+    let result = unop bswap(n) : bits<dst_width>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program REV route "REV" = rev();
+
+// ORR/BIC: the scalar three-register form, the AdvSIMD three-register form
+// (per lane), and the AdvSIMD modified-immediate RMW form (`ORR/BIC Vd.<T>,
+// #imm`: Vd = Vd OP broadcast(imm)). The operation is the row's `entry.op`.
+template logical_binary() {
+    static if operand_count >= 3 {
+        static if is_vector {
+            let lhs = read operand 1 : bits<mul(elem_bits, lane_count)>;
+            let rhs = read operand 2 : bits<mul(elem_bits, lane_count)>;
+            let result = vec_binop entry(lhs, rhs) lanes(elem_bits, lane_count);
+            write operand 0 <- result;
+            finish fallthrough;
+        } else {
+            let lhs = read operand 1 : bits<dst_width>;
+            let rhs = read operand 2 : bits<dst_width>;
+            let result = binop entry(lhs, rhs) : bits<dst_width>;
+            write operand 0 <- result;
+            finish fallthrough;
+        }
+    } else {
+        let lhs = read operand 0 : bits<mul(elem_bits, lane_count)>;
+        let rhs = read operand 1 : bits<elem_bits>;
+        let imm_vec @slot(2) = vec_broadcast(rhs) lanes(elem_bits, lane_count);
+        let imm_result @slot(3) = vec_binop entry(lhs, imm_vec) lanes(elem_bits, lane_count);
+        write operand 0 <- imm_result;
+        finish fallthrough;
+    }
+}
+
+program ORR route "ORR" = logical_binary();
+program BIC route "BIC" = logical_binary();
+
+// LSL/LSR/ASR/ROR Rd, Rn, Rm - AArch64 scalar register shifts consume only
+// the low five/six count bits. Keeping the mask in the semantic program
+// makes the backend operation total for every decoder-admitted form. The
+// shift operation is the row's `entry.op`.
+template shift_scalar() {
+    let src = read operand 1 : bits<dst_width>;
+    let count = read operand 2 : bits<dst_width>;
+    let mask = const sub(dst_width, 1) : bits<dst_width>;
+    let masked = binop and(count, mask) : bits<dst_width>;
+    let result = binop entry(src, masked) : bits<dst_width>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program LSL route "LSL" = shift_scalar();
+program LSR route "LSR" = shift_scalar();
+program ASR route "ASR" = shift_scalar();
+program ROR route "ROR" = shift_scalar();

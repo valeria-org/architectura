@@ -1,0 +1,685 @@
+language asem 1.0;
+module arm64.sme_group;
+import "sve_integer.asem";
+import "sve_pred_counter.asem";
+// SME2 multi-vector arithmetic on groups of two or four Z registers: integer
+// ADD/[SU]MAX/[SU]MIN/[SU]RSHL/SQDMULH, SEL by predicate-as-counter,
+// [SU]CLAMP, FMUL/FMAX/FMIN/FMAXNM/FMINNM, FCLAMP, FAMAX/FAMIN and the
+// ZIP/UZP group permutes. Arm 2026-03 pseudocode:
+// https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+// Every source group is captured before any destination is written. Lanes at
+// or above the queried VL keep or zero their storage through the shared
+// SVEZEROUPPER constrained-unpredictable choice. FP forms record two ordered
+// ARM status words per lane and hand them to the group effects binding before
+// any Z commit. Decoder plumbing (sme_group.rs) selects the route
+// `<MNEMONIC>.x<2|4>[.single].<b|h|s|d|q>` from the Code and arrangement.
+
+// Inputs: operation selector (0 FMUL, 1 FMAX, 2 FMIN, 3 FMAXNM, 4 FMINNM,
+// 5 FCLAMP, 6 FAMAX, 7 FAMIN), VL, element width, group count, the old
+// destinations, first and second sources (four each, zero when absent), then
+// four 8192-bit ordered status traces. Each lane has two ARM status words,
+// the second zero unless FCLAMP. Returns the cumulative FPSR mask or delivers
+// the guest FP exception before any Z commit; a binding must honor the SME2
+// Z-result controls. No result value crosses this boundary.
+opaque intrinsic group_effects {
+    identity: "aarch64.sme.fp.group.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Group frame.
+// ---------------------------------------------------------------------------
+
+// Access check (`access`: 6 SME2 group, 7 FMUL group), the active element
+// count VL/bits and the SVEZEROUPPER choice.
+fragment group_begin(access: const, bits: const) -> (vl, elements, zero, zero_upper) {
+    let kind = const access : bits<8>;
+    expand sve_vl_query_scratch(kind) -> (vl);
+    let elements = const bits : bits<16>;
+    let elements = binop udiv(vl, elements) : bits<16>;
+    let zero = const 0 : bits<bits>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 0x5356_455a_4552_4f55 : bits<1>;
+}
+
+// Capture register `reg` of the group: the old destination Zd<reg>, the
+// first and second source registers (operand `first`/`second`, stepping by
+// the register index for a group, fixed for a single vector) and the result
+// accumulator.
+fragment group_register(reg: const, first: const, first_step: const, second: const, second_step: const)
+        -> (d, a, b, r) {
+    let d = read operand reg : bits<2048>;
+    let a = read operand add(first, mul(reg, first_step)) : bits<2048>;
+    let b = read operand add(second, mul(reg, second_step)) : bits<2048>;
+    let r = snapshot(d) : bits<2048>;
+}
+
+// Registers 2 and 3 of a two-register group feed the FP effects as zero.
+fragment absent_register() -> (d, a, b) {
+    let d = const 0 : bits<2048>;
+    let a = const 0 : bits<2048>;
+    let b = const 0 : bits<2048>;
+}
+
+// Lane prologue: the VL bound and the lane's source and old elements.
+fragment lane_head(a: value, b: value, d: value, elements: value) -> (index, in_vl, x, y, old) {
+    let index = const lane : bits<16>;
+    let in_vl = cmp ult(index, elements);
+    let x = vec_extract(a, lane) : bits<elem_bits>;
+    let y = vec_extract(b, lane) : bits<elem_bits>;
+    let old = vec_extract(d, lane) : bits<elem_bits>;
+}
+
+// Lane epilogue: inside VL the result, above it the SVEZEROUPPER storage.
+fragment lane_tail(result: value, old: value, in_vl: value, zero: value, zero_upper: value, r: value) {
+    let upper = select(zero_upper, zero, old);
+    let result = select(in_vl, result, upper);
+    let r = vec_insert(r, result, lane);
+}
+
+// ARM status word `step` of the lane (IEEE bits 0..4, input denormal moved
+// to IDC bit 7), zero above VL.
+fragment record_status(status: value, in_vl: value, trace: value, step: const) {
+    let k = const 31 : bits<32>;
+    let word = binop and(status, k) : bits<32>;
+    let k = const 32 : bits<32>;
+    let high = binop and(status, k) : bits<32>;
+    let k = const 2 : bits<32>;
+    let high = binop shl(high, k) : bits<32>;
+    let word = binop or(word, high) : bits<32>;
+    let k = const 0 : bits<32>;
+    let word = select(in_vl, word, k);
+    let trace = vec_insert(trace, word, add(mul(lane, 2), step));
+}
+
+// FP commit: hand the traces to the effects binding and OR its cumulative
+// mask into FPSR.
+fragment group_effects_commit(selector: const, bits: const, count: const, vl: value,
+                              d: array, a: array, b: array, trace: array) {
+    let code = const selector : bits<8>;
+    let esize = const bits : bits<16>;
+    let group = const count : bits<8>;
+    opaque (mask) = group_effects(code, vl, esize, group, d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3],
+                                  b[0], b[1], b[2], b[3], trace[0], trace[1], trace[2], trace[3]) : bits<32>;
+    let fpsr = read reg FPSR : bits<32>;
+    let fpsr = binop or(fpsr, mask) : bits<32>;
+    write reg FPSR <- fpsr : bits<32>;
+}
+
+fragment group_write(count: const, r: array) {
+    static for reg in {0 .. count} {
+        write operand reg <- r[reg];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-register lane loops.
+// ---------------------------------------------------------------------------
+
+// Integer forms: the binary `op`, [SU]RSHL (`shift`, `signed`) or SQDMULH
+// (`doubling`).
+fragment integer_register(op: binop, shift: const, signed: const, doubling: const, bits: const, a: value, b: value, d: value, r: value,
+                          elements: value, zero: value, zero_upper: value) {
+    static for lane in 0 .. lit(div(2048, bits)) {
+        expand lane_head(a, b, d, elements) -> (index, in_vl, x, y, old);
+        static if shift {
+            expand sve_variable_shift(x, y, signed, 0, 1) -> (result);
+        } else {
+            static if doubling {
+                expand sve_doubling_high(x, y, 0) -> (result);
+            } else {
+                let result = binop op(x, y) : bits<elem_bits>;
+            }
+        }
+        expand lane_tail(result, old, in_vl, zero, zero_upper, r);
+    }
+}
+
+// [SU]CLAMP: min(max(Zn, Zd), Zm).
+fragment clamp_register(max: binop, min: binop, bits: const, a: value, b: value, d: value, r: value,
+                        elements: value, zero: value, zero_upper: value) {
+    static for lane in 0 .. lit(div(2048, bits)) {
+        expand lane_head(a, b, d, elements) -> (index, in_vl, x, y, old);
+        let result = binop max(x, old) : bits<elem_bits>;
+        let result = binop min(result, y) : bits<elem_bits>;
+        expand lane_tail(result, old, in_vl, zero, zero_upper, r);
+    }
+}
+
+// SEL: register `reg` takes counter bits from reg * VL bytes on.
+fragment select_register(reg: const, bits: const, a: value, b: value, d: value, r: value,
+                         elements: value, zero: value, zero_upper: value, esize: value, count: value,
+                         invert: value, valid: value, vl_bytes: value) {
+    let first_bit = const reg : bits<16>;
+    let first_bit = binop mul(first_bit, vl_bytes) : bits<16>;
+    static for lane in 0 .. lit(div(2048, bits)) {
+        expand lane_head(a, b, d, elements) -> (index, in_vl, x, y, old);
+        let bit = const mul(lane, lit(div(bits, 8))) : bits<16>;
+        let bit = binop add(bit, first_bit) : bits<16>;
+        expand counter_bit(bit, esize, count, invert, valid) -> (active);
+        let result = select(active, x, y);
+        expand lane_tail(result, old, in_vl, zero, zero_upper, r);
+    }
+}
+
+// FP binary forms: one rounded `f` step and its status record.
+fragment fp_register(f: fp_binop, bits: const, a: value, b: value, d: value, r: value, t: value,
+                     elements: value, zero: value, zero_upper: value) {
+    static for lane in 0 .. lit(div(2048, bits)) {
+        expand lane_head(a, b, d, elements) -> (index, in_vl, x, y, old);
+        let result = fp_binop_ex f(x, y) : bits<elem_bits> round(control_reg FPCR) status(status);
+        expand record_status(status, in_vl, t, 0);
+        expand lane_tail(result, old, in_vl, zero, zero_upper, r);
+    }
+}
+
+// FCLAMP: FPMinNum(FPMaxNum(Zn, Zd), Zm), each step recorded.
+fragment fp_clamp_register(bits: const, a: value, b: value, d: value, r: value, t: value,
+                           elements: value, zero: value, zero_upper: value) {
+    static for lane in 0 .. lit(div(2048, bits)) {
+        expand lane_head(a, b, d, elements) -> (index, in_vl, x, y, old);
+        let result = fp_binop_ex maxnm(x, old) : bits<elem_bits> round(control_reg FPCR) status(status);
+        expand record_status(status, in_vl, t, 0);
+        let result = fp_binop_ex minnm(result, y) : bits<elem_bits> round(control_reg FPCR) status(status);
+        expand record_status(status, in_vl, t, 1);
+        expand lane_tail(result, old, in_vl, zero, zero_upper, r);
+    }
+}
+
+// FPAbsMax/FPAbsMin over `bits`-bit values with `frac` fraction bits:
+// compare magnitudes with no input flushing. A NaN keeps its sign and
+// payload (quietened), a signaling NaN precedes a quiet one, FPCR.DN returns
+// the positive default NaN; IOC for any signaling NaN.
+fragment absolute_value(x: value, y: value, fpcr: value, bits: const, frac: const, min: const)
+        -> (result, status) {
+    let k = const lit(sub(shl(1, sub(bits, 1)), 1)) : bits<bits>;
+    let magnitude_x = binop and(x, k) : bits<bits>;
+    let magnitude_y = binop and(y, k) : bits<bits>;
+    let k = const lit(shl(sub(shl(1, sub(sub(bits, 1), frac)), 1), frac)) : bits<bits>;
+    let nan_x = cmp ugt(magnitude_x, k);
+    let nan_y = cmp ugt(magnitude_y, k);
+    let k = const lit(shl(1, sub(frac, 1))) : bits<bits>;
+    let snan_x = binop and(x, k) : bits<bits>;
+    let snan_y = binop and(y, k) : bits<bits>;
+    let none = const 0 : bits<bits>;
+    let snan_x = cmp eq(snan_x, none);
+    let snan_y = cmp eq(snan_y, none);
+    let snan_x = binop and(snan_x, nan_x) : bits<1>;
+    let snan_y = binop and(snan_y, nan_y) : bits<1>;
+    let signaling = binop or(snan_x, snan_y) : bits<1>;
+    let status = zext(signaling) : bits<32>;
+    static if min {
+        let pick = cmp ult(magnitude_x, magnitude_y);
+    } else {
+        let pick = cmp ugt(magnitude_x, magnitude_y);
+    }
+    let result = select(pick, magnitude_x, magnitude_y);
+    let nan_result = select(nan_x, x, y);
+    let nan_result = select(snan_y, y, nan_result);
+    let nan_result = select(snan_x, x, nan_result);
+    let nan_result = binop or(nan_result, k) : bits<bits>;
+    let default_nan = vec_extract(fpcr, 25) : bits<1>;
+    let k = const lit(add(shl(sub(shl(1, sub(sub(bits, 1), frac)), 1), frac), shl(1, sub(frac, 1)))) : bits<bits>;
+    let nan_result = select(default_nan, k, nan_result);
+    let any_nan = binop or(nan_x, nan_y) : bits<1>;
+    let result = select(any_nan, nan_result, result);
+}
+
+fragment absolute_register(bits: const, frac: const, min: const, a: value, b: value, d: value, r: value,
+                           t: value, fpcr: value, elements: value, zero: value, zero_upper: value) {
+    static for lane in 0 .. lit(div(2048, bits)) {
+        expand lane_head(a, b, d, elements) -> (index, in_vl, x, y, old);
+        expand absolute_value(x, y, fpcr, bits, frac, min) -> (result, status);
+        expand record_status(status, in_vl, t, 0);
+        expand lane_tail(result, old, in_vl, zero, zero_upper, r);
+    }
+}
+
+// ZIP/UZP over the whole group: lane `lane` of result register `reg` reads
+// element `index` of group member `member`, selected from the captured
+// sources. `per` is the per-register element count VL/(bits * count).
+fragment permute_register(reg: const, count: const, bits: const, unzip: const, s: array, d: value, r: value,
+                          elements: value, per: value, zero: value, zero_upper: value) {
+    static for lane in 0 .. lit(div(2048, bits)) {
+        expand lane_head(s[0], s[0], d, elements) -> (index, in_vl, x, y, old);
+        let group = const count : bits<16>;
+        static if unzip {
+            let member = binop udiv(index, per) : bits<16>;
+            let last = const sub(count, 1) : bits<16>;
+            let member = binop umin(member, last) : bits<16>;
+            let element = binop urem(index, per) : bits<16>;
+            let element = binop mul(element, group) : bits<16>;
+            let offset = const reg : bits<16>;
+            let element = binop add(element, offset) : bits<16>;
+        } else {
+            let member = binop urem(index, group) : bits<16>;
+            let element = binop udiv(index, group) : bits<16>;
+            let offset = const reg : bits<16>;
+            let offset = binop mul(offset, per) : bits<16>;
+            let element = binop add(element, offset) : bits<16>;
+        }
+        let source = snapshot(s[0]) : bits<2048>;
+        static for candidate in {1 .. count} {
+            let which = const candidate : bits<16>;
+            let hit = cmp eq(member, which);
+            let source = select(hit, s[candidate], source);
+        }
+        expand sve_dynamic_element(source, element, elem_bits) -> (result);
+        expand lane_tail(result, old, in_vl, zero, zero_upper, r);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Templates. `count` is the group size, `bits` the element width and
+// `single` 1 when the second source is one Z register (`.single`).
+// ---------------------------------------------------------------------------
+
+// ADD/[SU]MAX/[SU]MIN (`Op`), [SU]RSHL (`shift`, `signed`), SQDMULH (`doubling`).
+template integer_group<Op: binop>(shift: width, signed: width, doubling: width, count: width, bits: width, single: width)
+        @identity("aarch64.scalable.arithmetic.group") @no_hoist {
+    expand group_begin(6, bits) -> (vl, elements, zero, zero_upper);
+    static for reg in {0 .. count} {
+        expand group_register(reg, count, 1, mul(count, 2), sub(1, single)) -> (d[reg], a[reg], b[reg], r[reg]);
+    }
+    static for reg in {0 .. count} {
+        expand integer_register(Op, shift, signed, doubling, bits, a[reg], b[reg], d[reg], r[reg], elements, zero, zero_upper);
+    }
+    expand group_write(count, r);
+    finish fallthrough;
+}
+
+// [SU]CLAMP { Zd.T-Zd+k.T }, Zn.T, Zm.T.
+template clamp_group<Max: binop, Min: binop>(count: width, bits: width)
+        @identity("aarch64.scalable.arithmetic.group") @no_hoist {
+    expand group_begin(6, bits) -> (vl, elements, zero, zero_upper);
+    static for reg in {0 .. count} {
+        expand group_register(reg, count, 0, add(count, 1), 0) -> (d[reg], a[reg], b[reg], r[reg]);
+    }
+    static for reg in {0 .. count} {
+        expand clamp_register(Max, Min, bits, a[reg], b[reg], d[reg], r[reg], elements, zero, zero_upper);
+    }
+    expand group_write(count, r);
+    finish fallthrough;
+}
+
+// SEL { Zd }, PNg, { Zn }, { Zm }: PN is operand `count`.
+template select_group(count: width, bits: width)
+        @identity("aarch64.scalable.arithmetic.group") @no_hoist {
+    expand group_begin(6, bits) -> (vl, elements, zero, zero_upper);
+    let pn = read operand count : bits<256>;
+    expand decode_counter(pn, vl) -> (esize, active_count, invert, vl_bytes, valid);
+    static for reg in {0 .. count} {
+        expand group_register(reg, add(count, 1), 1, add(mul(count, 2), 1), 1) -> (d[reg], a[reg], b[reg], r[reg]);
+    }
+    static for reg in {0 .. count} {
+        expand select_register(reg, bits, a[reg], b[reg], d[reg], r[reg], elements, zero, zero_upper,
+                               esize, active_count, invert, valid, vl_bytes);
+    }
+    expand group_write(count, r);
+    finish fallthrough;
+}
+
+// FMUL/FMAX/FMIN/FMAXNM/FMINNM (`selector` 0..4); FMUL checks access 7.
+template fp_group<F: fp_binop>(selector: width, access: width, count: width, bits: width, single: width)
+        @identity("aarch64.scalable.arithmetic.group") @no_hoist {
+    expand group_begin(access, bits) -> (vl, elements, zero, zero_upper);
+    static for reg in {0 .. count} {
+        expand group_register(reg, count, 1, mul(count, 2), sub(1, single)) -> (d[reg], a[reg], b[reg], r[reg]);
+    }
+    static if eq(count, 2) {
+        static for reg in {2, 3} {
+            expand absent_register() -> (d[reg], a[reg], b[reg]);
+        }
+    }
+    static for reg in {0 .. 4} {
+        let trace[reg] = const 0 : bits<8192>;
+    }
+    static for reg in {0 .. count} {
+        expand fp_register(F, bits, a[reg], b[reg], d[reg], r[reg], trace[reg], elements, zero, zero_upper);
+    }
+    expand group_effects_commit(selector, bits, count, vl, d, a, b, trace);
+    expand group_write(count, r);
+    finish fallthrough;
+}
+
+// FCLAMP { Zd.T-Zd+k.T }, Zn.T, Zm.T.
+template fp_clamp_group(count: width, bits: width)
+        @identity("aarch64.scalable.arithmetic.group") @no_hoist {
+    expand group_begin(6, bits) -> (vl, elements, zero, zero_upper);
+    static for reg in {0 .. count} {
+        expand group_register(reg, count, 0, add(count, 1), 0) -> (d[reg], a[reg], b[reg], r[reg]);
+    }
+    static if eq(count, 2) {
+        static for reg in {2, 3} {
+            expand absent_register() -> (d[reg], a[reg], b[reg]);
+        }
+    }
+    static for reg in {0 .. 4} {
+        let trace[reg] = const 0 : bits<8192>;
+    }
+    static for reg in {0 .. count} {
+        expand fp_clamp_register(bits, a[reg], b[reg], d[reg], r[reg], trace[reg], elements, zero, zero_upper);
+    }
+    expand group_effects_commit(5, bits, count, vl, d, a, b, trace);
+    expand group_write(count, r);
+    finish fallthrough;
+}
+
+// FAMAX/FAMIN (`min`): misc access flags 3 (group, absolute min/max) and the
+// effective FPCR before the sources; `frac` is the fraction width.
+template absolute_group(min: width, count: width, bits: width, frac: width)
+        @identity("aarch64.scalable.arithmetic.group") @no_hoist {
+    expand group_begin(6, bits) -> (vl, elements, zero, zero_upper);
+    let flags = const 3 : bits<8>;
+    opaque () = misc_access(flags) : bits<1>;
+    let fpcr = read reg FPCR : bits<32>;
+    opaque (fpcr) = bfloat_arithmetic_controls(fpcr) : bits<32>;
+    static for reg in {0 .. count} {
+        expand group_register(reg, count, 1, mul(count, 2), 1) -> (d[reg], a[reg], b[reg], r[reg]);
+    }
+    static if eq(count, 2) {
+        static for reg in {2, 3} {
+            expand absent_register() -> (d[reg], a[reg], b[reg]);
+        }
+    }
+    static for reg in {0 .. 4} {
+        let trace[reg] = const 0 : bits<8192>;
+    }
+    static for reg in {0 .. count} {
+        expand absolute_register(bits, frac, min, a[reg], b[reg], d[reg], r[reg], trace[reg], fpcr, elements, zero, zero_upper);
+    }
+    expand group_effects_commit(add(6, min), bits, count, vl, d, a, b, trace);
+    expand group_write(count, r);
+    finish fallthrough;
+}
+
+// ZIP/UZP { Zd.T-Zd+k.T }: the sources are a register pair (count 2) or a
+// four-register group (count 4), and the whole group must fit the VL.
+template permute_group(unzip: width, count: width, bits: width)
+        @identity("aarch64.scalable.arithmetic.group") @no_hoist {
+    expand group_begin(6, bits) -> (vl, elements, zero, zero_upper);
+    let span = const mul(count, bits) : bits<16>;
+    let short = cmp ult(vl, span);
+    fault UNDEFINED when short;
+    let per = const count : bits<16>;
+    let per = binop udiv(elements, per) : bits<16>;
+    let one = const 1 : bits<16>;
+    let per = binop umax(per, one) : bits<16>;
+    static if eq(count, 4) {
+        static for reg in {0 .. 4} {
+            let d[reg] = read operand reg : bits<2048>;
+            let source[reg] = read operand add(4, reg) : bits<2048>;
+            let r[reg] = snapshot(d[reg]) : bits<2048>;
+        }
+    } else {
+        // Both registers read the same pair; register 0's reads are the sources.
+        expand group_register(0, 2, 0, 3, 0) -> (d[0], source[0], source[1], r[0]);
+        expand group_register(1, 2, 0, 3, 0) -> (d[1], first[1], second[1], r[1]);
+    }
+    static for reg in {0 .. count} {
+        expand permute_register(reg, count, bits, unzip, source, d[reg], r[reg], elements, per, zero, zero_upper);
+    }
+    expand group_write(count, r);
+    finish fallthrough;
+}
+
+program ADD_X2_SINGLE_B route "ADD.x2.single.b" = integer_group<add>(0, 0, 0, 2, 8, 1);
+program ADD_X2_SINGLE_H route "ADD.x2.single.h" = integer_group<add>(0, 0, 0, 2, 16, 1);
+program ADD_X2_SINGLE_S route "ADD.x2.single.s" = integer_group<add>(0, 0, 0, 2, 32, 1);
+program ADD_X2_SINGLE_D route "ADD.x2.single.d" = integer_group<add>(0, 0, 0, 2, 64, 1);
+program ADD_X4_SINGLE_B route "ADD.x4.single.b" = integer_group<add>(0, 0, 0, 4, 8, 1);
+program ADD_X4_SINGLE_H route "ADD.x4.single.h" = integer_group<add>(0, 0, 0, 4, 16, 1);
+program ADD_X4_SINGLE_S route "ADD.x4.single.s" = integer_group<add>(0, 0, 0, 4, 32, 1);
+program ADD_X4_SINGLE_D route "ADD.x4.single.d" = integer_group<add>(0, 0, 0, 4, 64, 1);
+program SMAX_X2_B route "SMAX.x2.b" = integer_group<smax>(0, 0, 0, 2, 8, 0);
+program SMAX_X2_H route "SMAX.x2.h" = integer_group<smax>(0, 0, 0, 2, 16, 0);
+program SMAX_X2_S route "SMAX.x2.s" = integer_group<smax>(0, 0, 0, 2, 32, 0);
+program SMAX_X2_D route "SMAX.x2.d" = integer_group<smax>(0, 0, 0, 2, 64, 0);
+program SMAX_X2_SINGLE_B route "SMAX.x2.single.b" = integer_group<smax>(0, 0, 0, 2, 8, 1);
+program SMAX_X2_SINGLE_H route "SMAX.x2.single.h" = integer_group<smax>(0, 0, 0, 2, 16, 1);
+program SMAX_X2_SINGLE_S route "SMAX.x2.single.s" = integer_group<smax>(0, 0, 0, 2, 32, 1);
+program SMAX_X2_SINGLE_D route "SMAX.x2.single.d" = integer_group<smax>(0, 0, 0, 2, 64, 1);
+program SMAX_X4_B route "SMAX.x4.b" = integer_group<smax>(0, 0, 0, 4, 8, 0);
+program SMAX_X4_H route "SMAX.x4.h" = integer_group<smax>(0, 0, 0, 4, 16, 0);
+program SMAX_X4_S route "SMAX.x4.s" = integer_group<smax>(0, 0, 0, 4, 32, 0);
+program SMAX_X4_D route "SMAX.x4.d" = integer_group<smax>(0, 0, 0, 4, 64, 0);
+program SMAX_X4_SINGLE_B route "SMAX.x4.single.b" = integer_group<smax>(0, 0, 0, 4, 8, 1);
+program SMAX_X4_SINGLE_H route "SMAX.x4.single.h" = integer_group<smax>(0, 0, 0, 4, 16, 1);
+program SMAX_X4_SINGLE_S route "SMAX.x4.single.s" = integer_group<smax>(0, 0, 0, 4, 32, 1);
+program SMAX_X4_SINGLE_D route "SMAX.x4.single.d" = integer_group<smax>(0, 0, 0, 4, 64, 1);
+program SMIN_X2_B route "SMIN.x2.b" = integer_group<smin>(0, 0, 0, 2, 8, 0);
+program SMIN_X2_H route "SMIN.x2.h" = integer_group<smin>(0, 0, 0, 2, 16, 0);
+program SMIN_X2_S route "SMIN.x2.s" = integer_group<smin>(0, 0, 0, 2, 32, 0);
+program SMIN_X2_D route "SMIN.x2.d" = integer_group<smin>(0, 0, 0, 2, 64, 0);
+program SMIN_X2_SINGLE_B route "SMIN.x2.single.b" = integer_group<smin>(0, 0, 0, 2, 8, 1);
+program SMIN_X2_SINGLE_H route "SMIN.x2.single.h" = integer_group<smin>(0, 0, 0, 2, 16, 1);
+program SMIN_X2_SINGLE_S route "SMIN.x2.single.s" = integer_group<smin>(0, 0, 0, 2, 32, 1);
+program SMIN_X2_SINGLE_D route "SMIN.x2.single.d" = integer_group<smin>(0, 0, 0, 2, 64, 1);
+program SMIN_X4_B route "SMIN.x4.b" = integer_group<smin>(0, 0, 0, 4, 8, 0);
+program SMIN_X4_H route "SMIN.x4.h" = integer_group<smin>(0, 0, 0, 4, 16, 0);
+program SMIN_X4_S route "SMIN.x4.s" = integer_group<smin>(0, 0, 0, 4, 32, 0);
+program SMIN_X4_D route "SMIN.x4.d" = integer_group<smin>(0, 0, 0, 4, 64, 0);
+program SMIN_X4_SINGLE_B route "SMIN.x4.single.b" = integer_group<smin>(0, 0, 0, 4, 8, 1);
+program SMIN_X4_SINGLE_H route "SMIN.x4.single.h" = integer_group<smin>(0, 0, 0, 4, 16, 1);
+program SMIN_X4_SINGLE_S route "SMIN.x4.single.s" = integer_group<smin>(0, 0, 0, 4, 32, 1);
+program SMIN_X4_SINGLE_D route "SMIN.x4.single.d" = integer_group<smin>(0, 0, 0, 4, 64, 1);
+program UMAX_X2_B route "UMAX.x2.b" = integer_group<umax>(0, 0, 0, 2, 8, 0);
+program UMAX_X2_H route "UMAX.x2.h" = integer_group<umax>(0, 0, 0, 2, 16, 0);
+program UMAX_X2_S route "UMAX.x2.s" = integer_group<umax>(0, 0, 0, 2, 32, 0);
+program UMAX_X2_D route "UMAX.x2.d" = integer_group<umax>(0, 0, 0, 2, 64, 0);
+program UMAX_X2_SINGLE_B route "UMAX.x2.single.b" = integer_group<umax>(0, 0, 0, 2, 8, 1);
+program UMAX_X2_SINGLE_H route "UMAX.x2.single.h" = integer_group<umax>(0, 0, 0, 2, 16, 1);
+program UMAX_X2_SINGLE_S route "UMAX.x2.single.s" = integer_group<umax>(0, 0, 0, 2, 32, 1);
+program UMAX_X2_SINGLE_D route "UMAX.x2.single.d" = integer_group<umax>(0, 0, 0, 2, 64, 1);
+program UMAX_X4_B route "UMAX.x4.b" = integer_group<umax>(0, 0, 0, 4, 8, 0);
+program UMAX_X4_H route "UMAX.x4.h" = integer_group<umax>(0, 0, 0, 4, 16, 0);
+program UMAX_X4_S route "UMAX.x4.s" = integer_group<umax>(0, 0, 0, 4, 32, 0);
+program UMAX_X4_D route "UMAX.x4.d" = integer_group<umax>(0, 0, 0, 4, 64, 0);
+program UMAX_X4_SINGLE_B route "UMAX.x4.single.b" = integer_group<umax>(0, 0, 0, 4, 8, 1);
+program UMAX_X4_SINGLE_H route "UMAX.x4.single.h" = integer_group<umax>(0, 0, 0, 4, 16, 1);
+program UMAX_X4_SINGLE_S route "UMAX.x4.single.s" = integer_group<umax>(0, 0, 0, 4, 32, 1);
+program UMAX_X4_SINGLE_D route "UMAX.x4.single.d" = integer_group<umax>(0, 0, 0, 4, 64, 1);
+program UMIN_X2_B route "UMIN.x2.b" = integer_group<umin>(0, 0, 0, 2, 8, 0);
+program UMIN_X2_H route "UMIN.x2.h" = integer_group<umin>(0, 0, 0, 2, 16, 0);
+program UMIN_X2_S route "UMIN.x2.s" = integer_group<umin>(0, 0, 0, 2, 32, 0);
+program UMIN_X2_D route "UMIN.x2.d" = integer_group<umin>(0, 0, 0, 2, 64, 0);
+program UMIN_X2_SINGLE_B route "UMIN.x2.single.b" = integer_group<umin>(0, 0, 0, 2, 8, 1);
+program UMIN_X2_SINGLE_H route "UMIN.x2.single.h" = integer_group<umin>(0, 0, 0, 2, 16, 1);
+program UMIN_X2_SINGLE_S route "UMIN.x2.single.s" = integer_group<umin>(0, 0, 0, 2, 32, 1);
+program UMIN_X2_SINGLE_D route "UMIN.x2.single.d" = integer_group<umin>(0, 0, 0, 2, 64, 1);
+program UMIN_X4_B route "UMIN.x4.b" = integer_group<umin>(0, 0, 0, 4, 8, 0);
+program UMIN_X4_H route "UMIN.x4.h" = integer_group<umin>(0, 0, 0, 4, 16, 0);
+program UMIN_X4_S route "UMIN.x4.s" = integer_group<umin>(0, 0, 0, 4, 32, 0);
+program UMIN_X4_D route "UMIN.x4.d" = integer_group<umin>(0, 0, 0, 4, 64, 0);
+program UMIN_X4_SINGLE_B route "UMIN.x4.single.b" = integer_group<umin>(0, 0, 0, 4, 8, 1);
+program UMIN_X4_SINGLE_H route "UMIN.x4.single.h" = integer_group<umin>(0, 0, 0, 4, 16, 1);
+program UMIN_X4_SINGLE_S route "UMIN.x4.single.s" = integer_group<umin>(0, 0, 0, 4, 32, 1);
+program UMIN_X4_SINGLE_D route "UMIN.x4.single.d" = integer_group<umin>(0, 0, 0, 4, 64, 1);
+program SRSHL_X2_B route "SRSHL.x2.b" = integer_group<add>(1, 1, 0, 2, 8, 0);
+program SRSHL_X2_H route "SRSHL.x2.h" = integer_group<add>(1, 1, 0, 2, 16, 0);
+program SRSHL_X2_S route "SRSHL.x2.s" = integer_group<add>(1, 1, 0, 2, 32, 0);
+program SRSHL_X2_D route "SRSHL.x2.d" = integer_group<add>(1, 1, 0, 2, 64, 0);
+program SRSHL_X2_SINGLE_B route "SRSHL.x2.single.b" = integer_group<add>(1, 1, 0, 2, 8, 1);
+program SRSHL_X2_SINGLE_H route "SRSHL.x2.single.h" = integer_group<add>(1, 1, 0, 2, 16, 1);
+program SRSHL_X2_SINGLE_S route "SRSHL.x2.single.s" = integer_group<add>(1, 1, 0, 2, 32, 1);
+program SRSHL_X2_SINGLE_D route "SRSHL.x2.single.d" = integer_group<add>(1, 1, 0, 2, 64, 1);
+program SRSHL_X4_B route "SRSHL.x4.b" = integer_group<add>(1, 1, 0, 4, 8, 0);
+program SRSHL_X4_H route "SRSHL.x4.h" = integer_group<add>(1, 1, 0, 4, 16, 0);
+program SRSHL_X4_S route "SRSHL.x4.s" = integer_group<add>(1, 1, 0, 4, 32, 0);
+program SRSHL_X4_D route "SRSHL.x4.d" = integer_group<add>(1, 1, 0, 4, 64, 0);
+program SRSHL_X4_SINGLE_B route "SRSHL.x4.single.b" = integer_group<add>(1, 1, 0, 4, 8, 1);
+program SRSHL_X4_SINGLE_H route "SRSHL.x4.single.h" = integer_group<add>(1, 1, 0, 4, 16, 1);
+program SRSHL_X4_SINGLE_S route "SRSHL.x4.single.s" = integer_group<add>(1, 1, 0, 4, 32, 1);
+program SRSHL_X4_SINGLE_D route "SRSHL.x4.single.d" = integer_group<add>(1, 1, 0, 4, 64, 1);
+program URSHL_X2_B route "URSHL.x2.b" = integer_group<add>(1, 0, 0, 2, 8, 0);
+program URSHL_X2_H route "URSHL.x2.h" = integer_group<add>(1, 0, 0, 2, 16, 0);
+program URSHL_X2_S route "URSHL.x2.s" = integer_group<add>(1, 0, 0, 2, 32, 0);
+program URSHL_X2_D route "URSHL.x2.d" = integer_group<add>(1, 0, 0, 2, 64, 0);
+program URSHL_X2_SINGLE_B route "URSHL.x2.single.b" = integer_group<add>(1, 0, 0, 2, 8, 1);
+program URSHL_X2_SINGLE_H route "URSHL.x2.single.h" = integer_group<add>(1, 0, 0, 2, 16, 1);
+program URSHL_X2_SINGLE_S route "URSHL.x2.single.s" = integer_group<add>(1, 0, 0, 2, 32, 1);
+program URSHL_X2_SINGLE_D route "URSHL.x2.single.d" = integer_group<add>(1, 0, 0, 2, 64, 1);
+program URSHL_X4_B route "URSHL.x4.b" = integer_group<add>(1, 0, 0, 4, 8, 0);
+program URSHL_X4_H route "URSHL.x4.h" = integer_group<add>(1, 0, 0, 4, 16, 0);
+program URSHL_X4_S route "URSHL.x4.s" = integer_group<add>(1, 0, 0, 4, 32, 0);
+program URSHL_X4_D route "URSHL.x4.d" = integer_group<add>(1, 0, 0, 4, 64, 0);
+program URSHL_X4_SINGLE_B route "URSHL.x4.single.b" = integer_group<add>(1, 0, 0, 4, 8, 1);
+program URSHL_X4_SINGLE_H route "URSHL.x4.single.h" = integer_group<add>(1, 0, 0, 4, 16, 1);
+program URSHL_X4_SINGLE_S route "URSHL.x4.single.s" = integer_group<add>(1, 0, 0, 4, 32, 1);
+program URSHL_X4_SINGLE_D route "URSHL.x4.single.d" = integer_group<add>(1, 0, 0, 4, 64, 1);
+program SQDMULH_X2_B route "SQDMULH.x2.b" = integer_group<add>(0, 0, 1, 2, 8, 0);
+program SQDMULH_X2_H route "SQDMULH.x2.h" = integer_group<add>(0, 0, 1, 2, 16, 0);
+program SQDMULH_X2_S route "SQDMULH.x2.s" = integer_group<add>(0, 0, 1, 2, 32, 0);
+program SQDMULH_X2_D route "SQDMULH.x2.d" = integer_group<add>(0, 0, 1, 2, 64, 0);
+program SQDMULH_X2_SINGLE_B route "SQDMULH.x2.single.b" = integer_group<add>(0, 0, 1, 2, 8, 1);
+program SQDMULH_X2_SINGLE_H route "SQDMULH.x2.single.h" = integer_group<add>(0, 0, 1, 2, 16, 1);
+program SQDMULH_X2_SINGLE_S route "SQDMULH.x2.single.s" = integer_group<add>(0, 0, 1, 2, 32, 1);
+program SQDMULH_X2_SINGLE_D route "SQDMULH.x2.single.d" = integer_group<add>(0, 0, 1, 2, 64, 1);
+program SQDMULH_X4_B route "SQDMULH.x4.b" = integer_group<add>(0, 0, 1, 4, 8, 0);
+program SQDMULH_X4_H route "SQDMULH.x4.h" = integer_group<add>(0, 0, 1, 4, 16, 0);
+program SQDMULH_X4_S route "SQDMULH.x4.s" = integer_group<add>(0, 0, 1, 4, 32, 0);
+program SQDMULH_X4_D route "SQDMULH.x4.d" = integer_group<add>(0, 0, 1, 4, 64, 0);
+program SQDMULH_X4_SINGLE_B route "SQDMULH.x4.single.b" = integer_group<add>(0, 0, 1, 4, 8, 1);
+program SQDMULH_X4_SINGLE_H route "SQDMULH.x4.single.h" = integer_group<add>(0, 0, 1, 4, 16, 1);
+program SQDMULH_X4_SINGLE_S route "SQDMULH.x4.single.s" = integer_group<add>(0, 0, 1, 4, 32, 1);
+program SQDMULH_X4_SINGLE_D route "SQDMULH.x4.single.d" = integer_group<add>(0, 0, 1, 4, 64, 1);
+program SEL_X2_B route "SEL.x2.b" = select_group(2, 8);
+program SEL_X2_H route "SEL.x2.h" = select_group(2, 16);
+program SEL_X2_S route "SEL.x2.s" = select_group(2, 32);
+program SEL_X2_D route "SEL.x2.d" = select_group(2, 64);
+program SCLAMP_X2_B route "SCLAMP.x2.b" = clamp_group<smax, smin>(2, 8);
+program SCLAMP_X2_H route "SCLAMP.x2.h" = clamp_group<smax, smin>(2, 16);
+program SCLAMP_X2_S route "SCLAMP.x2.s" = clamp_group<smax, smin>(2, 32);
+program SCLAMP_X2_D route "SCLAMP.x2.d" = clamp_group<smax, smin>(2, 64);
+program UCLAMP_X2_B route "UCLAMP.x2.b" = clamp_group<umax, umin>(2, 8);
+program UCLAMP_X2_H route "UCLAMP.x2.h" = clamp_group<umax, umin>(2, 16);
+program UCLAMP_X2_S route "UCLAMP.x2.s" = clamp_group<umax, umin>(2, 32);
+program UCLAMP_X2_D route "UCLAMP.x2.d" = clamp_group<umax, umin>(2, 64);
+program FCLAMP_X2_H route "FCLAMP.x2.h" = fp_clamp_group(2, 16);
+program FCLAMP_X2_S route "FCLAMP.x2.s" = fp_clamp_group(2, 32);
+program FCLAMP_X2_D route "FCLAMP.x2.d" = fp_clamp_group(2, 64);
+program ZIP_X2_B route "ZIP.x2.b" = permute_group(0, 2, 8);
+program ZIP_X2_H route "ZIP.x2.h" = permute_group(0, 2, 16);
+program ZIP_X2_S route "ZIP.x2.s" = permute_group(0, 2, 32);
+program ZIP_X2_D route "ZIP.x2.d" = permute_group(0, 2, 64);
+program ZIP_X2_Q route "ZIP.x2.q" = permute_group(0, 2, 128);
+program UZP_X2_B route "UZP.x2.b" = permute_group(1, 2, 8);
+program UZP_X2_H route "UZP.x2.h" = permute_group(1, 2, 16);
+program UZP_X2_S route "UZP.x2.s" = permute_group(1, 2, 32);
+program UZP_X2_D route "UZP.x2.d" = permute_group(1, 2, 64);
+program UZP_X2_Q route "UZP.x2.q" = permute_group(1, 2, 128);
+program FAMAX_X2_H route "FAMAX.x2.h" = absolute_group(0, 2, 16, 10);
+program FAMAX_X2_S route "FAMAX.x2.s" = absolute_group(0, 2, 32, 23);
+program FAMAX_X2_D route "FAMAX.x2.d" = absolute_group(0, 2, 64, 52);
+program FAMIN_X2_H route "FAMIN.x2.h" = absolute_group(1, 2, 16, 10);
+program FAMIN_X2_S route "FAMIN.x2.s" = absolute_group(1, 2, 32, 23);
+program FAMIN_X2_D route "FAMIN.x2.d" = absolute_group(1, 2, 64, 52);
+program SEL_X4_B route "SEL.x4.b" = select_group(4, 8);
+program SEL_X4_H route "SEL.x4.h" = select_group(4, 16);
+program SEL_X4_S route "SEL.x4.s" = select_group(4, 32);
+program SEL_X4_D route "SEL.x4.d" = select_group(4, 64);
+program SCLAMP_X4_B route "SCLAMP.x4.b" = clamp_group<smax, smin>(4, 8);
+program SCLAMP_X4_H route "SCLAMP.x4.h" = clamp_group<smax, smin>(4, 16);
+program SCLAMP_X4_S route "SCLAMP.x4.s" = clamp_group<smax, smin>(4, 32);
+program SCLAMP_X4_D route "SCLAMP.x4.d" = clamp_group<smax, smin>(4, 64);
+program UCLAMP_X4_B route "UCLAMP.x4.b" = clamp_group<umax, umin>(4, 8);
+program UCLAMP_X4_H route "UCLAMP.x4.h" = clamp_group<umax, umin>(4, 16);
+program UCLAMP_X4_S route "UCLAMP.x4.s" = clamp_group<umax, umin>(4, 32);
+program UCLAMP_X4_D route "UCLAMP.x4.d" = clamp_group<umax, umin>(4, 64);
+program FCLAMP_X4_H route "FCLAMP.x4.h" = fp_clamp_group(4, 16);
+program FCLAMP_X4_S route "FCLAMP.x4.s" = fp_clamp_group(4, 32);
+program FCLAMP_X4_D route "FCLAMP.x4.d" = fp_clamp_group(4, 64);
+program ZIP_X4_B route "ZIP.x4.b" = permute_group(0, 4, 8);
+program ZIP_X4_H route "ZIP.x4.h" = permute_group(0, 4, 16);
+program ZIP_X4_S route "ZIP.x4.s" = permute_group(0, 4, 32);
+program ZIP_X4_D route "ZIP.x4.d" = permute_group(0, 4, 64);
+program ZIP_X4_Q route "ZIP.x4.q" = permute_group(0, 4, 128);
+program UZP_X4_B route "UZP.x4.b" = permute_group(1, 4, 8);
+program UZP_X4_H route "UZP.x4.h" = permute_group(1, 4, 16);
+program UZP_X4_S route "UZP.x4.s" = permute_group(1, 4, 32);
+program UZP_X4_D route "UZP.x4.d" = permute_group(1, 4, 64);
+program UZP_X4_Q route "UZP.x4.q" = permute_group(1, 4, 128);
+program FAMAX_X4_H route "FAMAX.x4.h" = absolute_group(0, 4, 16, 10);
+program FAMAX_X4_S route "FAMAX.x4.s" = absolute_group(0, 4, 32, 23);
+program FAMAX_X4_D route "FAMAX.x4.d" = absolute_group(0, 4, 64, 52);
+program FAMIN_X4_H route "FAMIN.x4.h" = absolute_group(1, 4, 16, 10);
+program FAMIN_X4_S route "FAMIN.x4.s" = absolute_group(1, 4, 32, 23);
+program FAMIN_X4_D route "FAMIN.x4.d" = absolute_group(1, 4, 64, 52);
+program FMUL_X2_H route "FMUL.x2.h" = fp_group<mul>(0, 7, 2, 16, 0);
+program FMUL_X2_S route "FMUL.x2.s" = fp_group<mul>(0, 7, 2, 32, 0);
+program FMUL_X2_D route "FMUL.x2.d" = fp_group<mul>(0, 7, 2, 64, 0);
+program FMUL_X2_SINGLE_H route "FMUL.x2.single.h" = fp_group<mul>(0, 7, 2, 16, 1);
+program FMUL_X2_SINGLE_S route "FMUL.x2.single.s" = fp_group<mul>(0, 7, 2, 32, 1);
+program FMUL_X2_SINGLE_D route "FMUL.x2.single.d" = fp_group<mul>(0, 7, 2, 64, 1);
+program FMUL_X4_H route "FMUL.x4.h" = fp_group<mul>(0, 7, 4, 16, 0);
+program FMUL_X4_S route "FMUL.x4.s" = fp_group<mul>(0, 7, 4, 32, 0);
+program FMUL_X4_D route "FMUL.x4.d" = fp_group<mul>(0, 7, 4, 64, 0);
+program FMUL_X4_SINGLE_H route "FMUL.x4.single.h" = fp_group<mul>(0, 7, 4, 16, 1);
+program FMUL_X4_SINGLE_S route "FMUL.x4.single.s" = fp_group<mul>(0, 7, 4, 32, 1);
+program FMUL_X4_SINGLE_D route "FMUL.x4.single.d" = fp_group<mul>(0, 7, 4, 64, 1);
+program FMAX_X2_H route "FMAX.x2.h" = fp_group<max>(1, 6, 2, 16, 0);
+program FMAX_X2_S route "FMAX.x2.s" = fp_group<max>(1, 6, 2, 32, 0);
+program FMAX_X2_D route "FMAX.x2.d" = fp_group<max>(1, 6, 2, 64, 0);
+program FMAX_X2_SINGLE_H route "FMAX.x2.single.h" = fp_group<max>(1, 6, 2, 16, 1);
+program FMAX_X2_SINGLE_S route "FMAX.x2.single.s" = fp_group<max>(1, 6, 2, 32, 1);
+program FMAX_X2_SINGLE_D route "FMAX.x2.single.d" = fp_group<max>(1, 6, 2, 64, 1);
+program FMAX_X4_H route "FMAX.x4.h" = fp_group<max>(1, 6, 4, 16, 0);
+program FMAX_X4_S route "FMAX.x4.s" = fp_group<max>(1, 6, 4, 32, 0);
+program FMAX_X4_D route "FMAX.x4.d" = fp_group<max>(1, 6, 4, 64, 0);
+program FMAX_X4_SINGLE_H route "FMAX.x4.single.h" = fp_group<max>(1, 6, 4, 16, 1);
+program FMAX_X4_SINGLE_S route "FMAX.x4.single.s" = fp_group<max>(1, 6, 4, 32, 1);
+program FMAX_X4_SINGLE_D route "FMAX.x4.single.d" = fp_group<max>(1, 6, 4, 64, 1);
+program FMIN_X2_H route "FMIN.x2.h" = fp_group<min>(2, 6, 2, 16, 0);
+program FMIN_X2_S route "FMIN.x2.s" = fp_group<min>(2, 6, 2, 32, 0);
+program FMIN_X2_D route "FMIN.x2.d" = fp_group<min>(2, 6, 2, 64, 0);
+program FMIN_X2_SINGLE_H route "FMIN.x2.single.h" = fp_group<min>(2, 6, 2, 16, 1);
+program FMIN_X2_SINGLE_S route "FMIN.x2.single.s" = fp_group<min>(2, 6, 2, 32, 1);
+program FMIN_X2_SINGLE_D route "FMIN.x2.single.d" = fp_group<min>(2, 6, 2, 64, 1);
+program FMIN_X4_H route "FMIN.x4.h" = fp_group<min>(2, 6, 4, 16, 0);
+program FMIN_X4_S route "FMIN.x4.s" = fp_group<min>(2, 6, 4, 32, 0);
+program FMIN_X4_D route "FMIN.x4.d" = fp_group<min>(2, 6, 4, 64, 0);
+program FMIN_X4_SINGLE_H route "FMIN.x4.single.h" = fp_group<min>(2, 6, 4, 16, 1);
+program FMIN_X4_SINGLE_S route "FMIN.x4.single.s" = fp_group<min>(2, 6, 4, 32, 1);
+program FMIN_X4_SINGLE_D route "FMIN.x4.single.d" = fp_group<min>(2, 6, 4, 64, 1);
+program FMAXNM_X2_H route "FMAXNM.x2.h" = fp_group<maxnm>(3, 6, 2, 16, 0);
+program FMAXNM_X2_S route "FMAXNM.x2.s" = fp_group<maxnm>(3, 6, 2, 32, 0);
+program FMAXNM_X2_D route "FMAXNM.x2.d" = fp_group<maxnm>(3, 6, 2, 64, 0);
+program FMAXNM_X2_SINGLE_H route "FMAXNM.x2.single.h" = fp_group<maxnm>(3, 6, 2, 16, 1);
+program FMAXNM_X2_SINGLE_S route "FMAXNM.x2.single.s" = fp_group<maxnm>(3, 6, 2, 32, 1);
+program FMAXNM_X2_SINGLE_D route "FMAXNM.x2.single.d" = fp_group<maxnm>(3, 6, 2, 64, 1);
+program FMAXNM_X4_H route "FMAXNM.x4.h" = fp_group<maxnm>(3, 6, 4, 16, 0);
+program FMAXNM_X4_S route "FMAXNM.x4.s" = fp_group<maxnm>(3, 6, 4, 32, 0);
+program FMAXNM_X4_D route "FMAXNM.x4.d" = fp_group<maxnm>(3, 6, 4, 64, 0);
+program FMAXNM_X4_SINGLE_H route "FMAXNM.x4.single.h" = fp_group<maxnm>(3, 6, 4, 16, 1);
+program FMAXNM_X4_SINGLE_S route "FMAXNM.x4.single.s" = fp_group<maxnm>(3, 6, 4, 32, 1);
+program FMAXNM_X4_SINGLE_D route "FMAXNM.x4.single.d" = fp_group<maxnm>(3, 6, 4, 64, 1);
+program FMINNM_X2_H route "FMINNM.x2.h" = fp_group<minnm>(4, 6, 2, 16, 0);
+program FMINNM_X2_S route "FMINNM.x2.s" = fp_group<minnm>(4, 6, 2, 32, 0);
+program FMINNM_X2_D route "FMINNM.x2.d" = fp_group<minnm>(4, 6, 2, 64, 0);
+program FMINNM_X2_SINGLE_H route "FMINNM.x2.single.h" = fp_group<minnm>(4, 6, 2, 16, 1);
+program FMINNM_X2_SINGLE_S route "FMINNM.x2.single.s" = fp_group<minnm>(4, 6, 2, 32, 1);
+program FMINNM_X2_SINGLE_D route "FMINNM.x2.single.d" = fp_group<minnm>(4, 6, 2, 64, 1);
+program FMINNM_X4_H route "FMINNM.x4.h" = fp_group<minnm>(4, 6, 4, 16, 0);
+program FMINNM_X4_S route "FMINNM.x4.s" = fp_group<minnm>(4, 6, 4, 32, 0);
+program FMINNM_X4_D route "FMINNM.x4.d" = fp_group<minnm>(4, 6, 4, 64, 0);
+program FMINNM_X4_SINGLE_H route "FMINNM.x4.single.h" = fp_group<minnm>(4, 6, 4, 16, 1);
+program FMINNM_X4_SINGLE_S route "FMINNM.x4.single.s" = fp_group<minnm>(4, 6, 4, 32, 1);
+program FMINNM_X4_SINGLE_D route "FMINNM.x4.single.d" = fp_group<minnm>(4, 6, 4, 64, 1);

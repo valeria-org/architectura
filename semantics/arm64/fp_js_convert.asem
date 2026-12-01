@@ -1,0 +1,153 @@
+language asem 1.0;
+module arm64.fp_js_convert;
+import "fp_common.asem";
+
+opaque intrinsic js_effects {
+    identity: "aarch64.fjcvtzs.effects";
+    revision: 1;
+    reason: architecture_intrinsic;
+    inputs: (value, value);
+    outputs: ();
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// FPToFixedJS truncates toward zero and reduces modulo 2^32. Every NaN and
+// infinity returns zero with IOC. Out-of-signed-32 range suppresses IXC.
+// Z requires exact signed-32 representability and excludes negative zero
+// and either sign of an input subnormal that was flushed to zero.
+pattern FJCVTZS {
+    let source = read operand 1 : bits<64>;
+    let control = read reg FPCR : bits<32>;
+    let no_nep = const 4294967291 : bits<32>;
+    let relevant = binop and(control,no_nep) : bits<32>;
+    opaque (effective) = round_controls(relevant) : bits<3>;
+    let ah = trunc(effective) : bits<1>;
+    let two3 = const 2 : bits<3>;
+    let fiz_wide = binop lshr(effective,two3) : bits<3>;
+    let fiz = trunc(fiz_wide) : bits<1>;
+    let fz_shift = const 24 : bits<32>;
+    let fz_wide = binop lshr(control,fz_shift) : bits<32>;
+    let fz = trunc(fz_wide) : bits<1>;
+    let no_ah = unop not(ah) : bits<1>;
+    let fz = binop and(fz,no_ah) : bits<1>;
+    let flush = binop or(fz,fiz) : bits<1>;
+    let zero64 = const 0 : bits<64>;
+    let one64 = const 1 : bits<64>;
+    let zero32 = const 0 : bits<32>;
+    let sign_mask = const shl(1,63) : bits<64>;
+    let magnitude_mask = const 9223372036854775807 : bits<64>;
+    let infinity = const 9218868437227405312 : bits<64>;
+    let fraction_mask = const 4503599627370495 : bits<64>;
+    let hidden = const 4503599627370496 : bits<64>;
+    let fraction_shift = const 52 : bits<64>;
+    let sign = binop and(source,sign_mask) : bits<64>;
+    let sign_set = cmp ne(sign,zero64);
+    let original_mag = binop and(source,magnitude_mask) : bits<64>;
+    let fraction = binop and(source,fraction_mask) : bits<64>;
+    let fraction_nonzero = cmp ne(fraction,zero64);
+    let exp_bits = binop and(source,infinity) : bits<64>;
+    let exp_zero = cmp eq(exp_bits,zero64);
+    let subnormal = binop and(exp_zero,fraction_nonzero) : bits<1>;
+    let flushed = binop and(subnormal,flush) : bits<1>;
+    let mag = select(flushed,zero64,original_mag);
+    let exp = binop lshr(exp_bits,fraction_shift) : bits<64>;
+    let bias = const 1023 : bits<64>;
+    let integral_exp = const 1075 : bits<64>;
+    let modular_exp = const 1107 : bits<64>;
+    let at_least_one = cmp uge(exp,bias);
+    let fractional_range = cmp ult(exp,integral_exp);
+    let mid = binop and(at_least_one,fractional_range) : bits<1>;
+    let right_raw = binop sub(integral_exp,exp) : bits<64>;
+    let right = select(mid,right_raw,zero64);
+    let shift_mask = const 63 : bits<64>;
+    let right = binop and(right,shift_mask) : bits<64>;
+    let unit = binop shl(one64,right) : bits<64>;
+    let lost_mask = binop sub(unit,one64) : bits<64>;
+    let lost = binop and(mag,lost_mask) : bits<64>;
+    let lost_nonzero = cmp ne(lost,zero64);
+    let mag_nonzero = cmp ne(mag,zero64);
+    let has_fraction = select(at_least_one,lost_nonzero,mag_nonzero);
+    let has_fraction = binop and(has_fraction,fractional_range) : bits<1>;
+    let keep_mask = unop not(lost_mask) : bits<64>;
+    let truncated_mag = binop and(mag,keep_mask) : bits<64>;
+    let rounded_mag = select(at_least_one,truncated_mag,zero64);
+    let range_limit = const 4746794007248502784 : bits<64>;
+    let positive_overflow = cmp uge(rounded_mag,range_limit);
+    let negative_overflow = cmp ugt(rounded_mag,range_limit);
+    let invalid = select(sign_set,negative_overflow,positive_overflow);
+    let valid = unop not(invalid) : bits<1>;
+
+    // At exponent >=84 every integral value is a multiple of 2^32.
+    let significand = binop or(fraction,hidden) : bits<64>;
+    let mid_integer = binop lshr(significand,right) : bits<64>;
+    let mid_modulo = trunc(mid_integer) : bits<32>;
+    let large = cmp uge(exp,integral_exp);
+    let below_period = cmp ult(exp,modular_exp);
+    let left_range = binop and(large,below_period) : bits<1>;
+    let left_raw = binop sub(exp,integral_exp) : bits<64>;
+    let left = trunc(left_raw) : bits<32>;
+    let left_mask = const 31 : bits<32>;
+    let left = binop and(left,left_mask) : bits<32>;
+    let low_significand = trunc(significand) : bits<32>;
+    let large_modulo = binop shl(low_significand,left) : bits<32>;
+    let large_modulo = select(left_range,large_modulo,zero32);
+    let modulo = select(mid,mid_modulo,large_modulo);
+    let negated = binop sub(zero32,modulo) : bits<32>;
+    let result = select(sign_set,negated,modulo);
+
+    let exact = unop not(has_fraction) : bits<1>;
+    let mag_zero = cmp eq(mag,zero64);
+    let bad_zero_sign = binop or(sign_set,fraction_nonzero) : bits<1>;
+    let bad_zero = binop and(mag_zero,bad_zero_sign) : bits<1>;
+    let good_zero = unop not(bad_zero) : bits<1>;
+    let z = binop and(valid,exact) : bits<1>;
+    let z = binop and(z,good_zero) : bits<1>;
+    let inexact = binop and(has_fraction,valid) : bits<1>;
+    let input_denormal = binop and(subnormal,fz) : bits<1>;
+    let status_zero = const 0 : bits<32>;
+    let status_idc = const 128 : bits<32>;
+    let status_ioc = const 1 : bits<32>;
+    let status_ixc = const 16 : bits<32>;
+    let input_stage = select(input_denormal,status_idc,status_zero);
+    let inexact_stage = select(inexact,status_ixc,status_zero);
+    let final_stage = select(invalid,status_ioc,inexact_stage);
+    let raised = binop or(input_stage,final_stage) : bits<32>;
+    let input_half = trunc(input_stage) : bits<16>;
+    let final_half = trunc(final_stage) : bits<16>;
+    let byte_shift = const 8 : bits<16>;
+    let final_half = binop shl(final_half,byte_shift) : bits<16>;
+    let trace_half = binop or(input_half,final_half) : bits<16>;
+    let trace = zext(trace_half) : bits<128>;
+    opaque () = js_effects(source,trace) : bits<64>;
+    let enable_shift = const 8 : bits<32>;
+    let enables = binop lshr(control,enable_shift) : bits<32>;
+    let enabled_raised = binop and(raised,enables) : bits<32>;
+    let untrapped = cmp eq(enabled_raised,status_zero);
+    let old_fpsr = read reg FPSR : bits<32>;
+    let new_fpsr = binop or(old_fpsr,raised) : bits<32>;
+    let changed = cmp ne(old_fpsr,new_fpsr);
+    let write_status = binop and(untrapped,changed) : bits<1>;
+    when write_status { write reg FPSR <- new_fpsr : bits<32>; }
+    let full = zext(result) : bits<64>;
+    write decoded operand 0 <- full : bits<64> parent bits<64> zero_extend;
+    let clear = const 0 : bits<1>;
+    write flag sign <- clear;
+    write flag zero <- z;
+    write flag carry <- clear;
+    write flag overflow <- clear;
+    finish fallthrough;
+}

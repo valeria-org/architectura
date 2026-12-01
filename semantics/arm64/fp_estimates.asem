@@ -1,0 +1,573 @@
+language asem 1.0;
+module arm64.fp_estimates;
+
+import "fp_common.asem";
+
+opaque intrinsic estimate_precision {
+    identity: "aarch64.fp.estimate.increased_precision";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, opaque_primitive);
+    };
+}
+
+opaque intrinsic frecpe_effects {
+    identity: "aarch64.frecpe.effects";
+    revision: 1;
+    reason: architecture_intrinsic;
+    inputs: (value, value);
+    outputs: ();
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+opaque intrinsic frsqrte_effects {
+    identity: "aarch64.frsqrte.effects";
+    revision: 1;
+    reason: architecture_intrinsic;
+    inputs: (value, value);
+    outputs: ();
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// FPRecipEstimate's value/status graph for `lanes` elements of `bits` bits.
+// Each lane records four ordered stage bytes (IDC, primary, IXC, UFC) in
+// `exception_trace`. The SVE forms (sve_fp_special.asem) expand it per element.
+fragment recip_estimate_graph(source: value, control: value, bits: const, lanes: const)
+        -> (nep, full, exception_trace, raised, trap_raised, status_zero, result) @retain_slots {
+    let one32 = const 1 : bits<32>;
+    let ah_wide = binop lshr(control, one32) : bits<32>;
+    let ah = trunc(ah_wide) : bits<1>;
+    let nep_shift = const 2 : bits<32>;
+    let nep_wide = binop lshr(control, nep_shift) : bits<32>;
+    let nep = trunc(nep_wide) : bits<1>;
+    let dn_shift = const 25 : bits<32>;
+    let dn_wide = binop lshr(control, dn_shift) : bits<32>;
+    let dn = trunc(dn_wide) : bits<1>;
+    // S/D: AH forces FIZ/FZ input and FZ output flushing; an ordinary FZ input
+    // flush raises IDC and an FZ output flush sets UFC. FP16 flushes inputs
+    // and outputs under FZ16 alone and FPUnpack never raises IDC for it.
+    static if eq(bits, 16) {
+        let fz16_shift = const 19 : bits<32>;
+        let fz16_wide = binop lshr(control, fz16_shift) : bits<32>;
+        let flush_input = trunc(fz16_wide) : bits<1>;
+        let flush_output = trunc(fz16_wide) : bits<1>;
+        let underflow_flush = trunc(fz16_wide) : bits<1>;
+        let fz = const 0 : bits<1>;
+    } else {
+        let fiz = trunc(control) : bits<1>;
+        let fz_shift = const 24 : bits<32>;
+        let fz_wide = binop lshr(control, fz_shift) : bits<32>;
+        let fz = trunc(fz_wide) : bits<1>;
+        let flush_input = binop or(ah, fiz) : bits<1>;
+        let flush_input = binop or(flush_input, fz) : bits<1>;
+        let flush_output = binop or(ah, fz) : bits<1>;
+        let underflow_flush = trunc(fz_wide) : bits<1>;
+    }
+    static if eq(bits, 32) {
+        opaque (precision_feature) = estimate_precision(ah) : bits<1>;
+        let increased = binop and(ah, precision_feature) : bits<1>;
+    } else {
+        let increased = const 0 : bits<1>;
+    }
+    let zero64 = const 0 : bits<64>;
+    let one64 = const 1 : bits<64>;
+    let two64 = const 2 : bits<64>;
+    let neg_one64 = const mask(64) : bits<64>;
+    let sign_mask = const shl(1, sub(bits, 1)) : bits<64>;
+    let magnitude_mask = const mask(sub(bits, 1)) : bits<64>;
+    let fraction_mask = const mask(sub(bits, add(6, mul(3, div(bits, 32))))) : bits<64>;
+    let fraction_shift = const sub(bits, add(6, mul(3, div(bits, 32)))) : bits<64>;
+    let exponent_mask = const mask(add(5, mul(3, div(bits, 32)))) : bits<64>;
+    let infinity = const shl(mask(add(5, mul(3, div(bits, 32)))), sub(bits, add(6, mul(3, div(bits, 32))))) : bits<64>;
+    let quiet = const shl(1, sub(sub(bits, add(6, mul(3, div(bits, 32)))), 1)) : bits<64>;
+    let hidden = const shl(1, sub(bits, add(6, mul(3, div(bits, 32))))) : bits<64>;
+    let default_nan = binop or(infinity, quiet) : bits<64>;
+    let default_sign = select(ah, sign_mask, zero64);
+    let default_nan = binop or(default_nan, default_sign) : bits<64>;
+    let base8 = const 256 : bits<64>;
+    let base12 = const 2048 : bits<64>;
+    let mask8 = const 255 : bits<64>;
+    let mask12 = const 4095 : bits<64>;
+    let input8_shift = const sub(sub(bits, add(6, mul(3, div(bits, 32)))), 8) : bits<64>;
+    let input12_shift = const sub(sub(bits, add(6, mul(3, div(bits, 32)))), 11) : bits<64>;
+    let output12_shift = const sub(sub(bits, add(6, mul(3, div(bits, 32)))), 12) : bits<64>;
+    let full = const 0 : bits<128>;
+    let top_fraction = const shl(1, sub(sub(bits, add(6, mul(3, div(bits, 32)))), 1)) : bits<64>;
+    let tiny_limit = const shl(1, sub(sub(bits, add(6, mul(3, div(bits, 32)))), 2)) : bits<64>;
+    let reciprocal_exp = const sub(shl(1, add(5, mul(3, div(bits, 32)))), 3) : bits<64>;
+    let max_normal = binop sub(infinity, one64) : bits<64>;
+    let numerator8 = const 524288 : bits<64>;
+    let numerator12 = const 67108864 : bits<64>;
+    let mode_shift = const 22 : bits<32>;
+    let mode_wide = binop lshr(control, mode_shift) : bits<32>;
+    let mode = trunc(mode_wide) : bits<2>;
+    let nearest_mode = const 0 : bits<2>;
+    let up_mode = const 1 : bits<2>;
+    let down_mode = const 2 : bits<2>;
+    let nearest = cmp eq(mode, nearest_mode);
+    let up = cmp eq(mode, up_mode);
+    let down = cmp eq(mode, down_mode);
+    // Four ordered byte stages per lane: IDC, primary exception, IXC, UFC.
+    let exception_trace = const 0 : bits<mul(32, lanes)>;
+    let raised = const 0 : bits<32>;
+    let trap_raised = const 0 : bits<32>;
+    let fpexc = unop not(ah) : bits<1>;
+    let status_zero = const 0 : bits<32>;
+    let status_ioc = const 1 : bits<32>;
+    let status_dzc = const 2 : bits<32>;
+    let status_ofc = const 4 : bits<32>;
+    let status_ufc = const 8 : bits<32>;
+    let status_ixc = const 16 : bits<32>;
+    let status_idc = const 128 : bits<32>;
+    static for lane in 0 .. lanes {
+        let element = vec_extract(source, lane) : bits<bits>;
+        let raw = zext(element) : bits<64>;
+        let sign = binop and(raw, sign_mask) : bits<64>;
+        let magnitude = binop and(raw, magnitude_mask) : bits<64>;
+        let nan = cmp ugt(magnitude, infinity);
+        let infinite = cmp eq(magnitude, infinity);
+        let fraction = binop and(raw, fraction_mask) : bits<64>;
+        let exp_wide = binop lshr(raw, fraction_shift) : bits<64>;
+        let exp = binop and(exp_wide, exponent_mask) : bits<64>;
+        let exp_zero = cmp eq(exp, zero64);
+        let flush = binop and(exp_zero, flush_input) : bits<1>;
+        let is_zero = cmp eq(magnitude, zero64);
+        let is_zero = binop or(is_zero, flush) : bits<1>;
+        let propagated = binop or(raw, quiet) : bits<64>;
+        let nan_result = select(dn, default_nan, propagated);
+        let high = binop and(fraction, top_fraction) : bits<64>;
+        let shift_twice = cmp eq(high, zero64);
+        let shifted1 = binop shl(fraction, one64) : bits<64>;
+        let shifted2 = binop shl(fraction, two64) : bits<64>;
+        let shifted = select(shift_twice, shifted2, shifted1);
+        let shifted = binop and(shifted, fraction_mask) : bits<64>;
+        let normalized = select(exp_zero, shifted, fraction);
+        let denormal_exp = select(shift_twice, neg_one64, zero64);
+        let input_exp = select(exp_zero, denormal_exp, exp);
+        let output_exp = binop sub(reciprocal_exp, input_exp) : bits<64>;
+        let bucket8 = binop lshr(normalized, input8_shift) : bits<64>;
+        let scaled8 = binop or(bucket8, base8) : bits<64>;
+        let twice8 = binop shl(scaled8, one64) : bits<64>;
+        let denominator8 = binop or(twice8, one64) : bits<64>;
+        let zero_den8 = cmp eq(denominator8, zero64);
+        let divisor8 = select(zero_den8, one64, denominator8);
+        let quotient8 = binop udiv(numerator8, divisor8) : bits<64>;
+        let rounded8 = binop add(quotient8, one64) : bits<64>;
+        let estimate8 = binop lshr(rounded8, one64) : bits<64>;
+        let fraction8 = binop and(estimate8, mask8) : bits<64>;
+        let fraction8 = binop shl(fraction8, input8_shift) : bits<64>;
+        static if eq(bits, 32) {
+            let bucket12 = binop lshr(normalized, input12_shift) : bits<64>;
+            let scaled12 = binop or(bucket12, base12) : bits<64>;
+            let twice12 = binop shl(scaled12, one64) : bits<64>;
+            let denominator12 = binop or(twice12, one64) : bits<64>;
+            let zero_den12 = cmp eq(denominator12, zero64);
+            let divisor12 = select(zero_den12, one64, denominator12);
+            let quotient12 = binop udiv(numerator12, divisor12) : bits<64>;
+            let rounded12 = binop add(quotient12, one64) : bits<64>;
+            let estimate12 = binop lshr(rounded12, one64) : bits<64>;
+            let fraction12 = binop and(estimate12, mask12) : bits<64>;
+            let fraction12 = binop shl(fraction12, output12_shift) : bits<64>;
+            let estimated_fraction = select(increased, fraction12, fraction8);
+        } else {
+            let estimated_fraction = binop or(fraction8, zero64) : bits<64>;
+        }
+        let with_hidden = binop or(estimated_fraction, hidden) : bits<64>;
+        let subnormal1 = binop lshr(with_hidden, one64) : bits<64>;
+        let subnormal2 = binop lshr(with_hidden, two64) : bits<64>;
+        let exp0 = cmp eq(output_exp, zero64);
+        let exp_minus1 = cmp eq(output_exp, neg_one64);
+        let result_fraction = select(exp0, subnormal1, estimated_fraction);
+        let result_fraction = select(exp_minus1, subnormal2, result_fraction);
+        let result_exp = select(exp_minus1, zero64, output_exp);
+        let packed_exp = binop shl(result_exp, fraction_shift) : bits<64>;
+        let numeric = binop or(packed_exp, result_fraction) : bits<64>;
+        let output_small = cmp uge(exp, reciprocal_exp);
+        let flush_result = binop and(output_small, flush_output) : bits<1>;
+        let numeric = select(flush_result, zero64, numeric);
+        let input_small = cmp ult(fraction, tiny_limit);
+        let input_small = binop and(input_small, exp_zero) : bits<1>;
+        let positive = cmp eq(sign, zero64);
+        let negative = unop not(positive) : bits<1>;
+        let overflow_up = binop and(up, positive) : bits<1>;
+        let overflow_down = binop and(down, negative) : bits<1>;
+        let overflow_inf = binop or(nearest, overflow_up) : bits<1>;
+        let overflow_inf = binop or(overflow_inf, overflow_down) : bits<1>;
+        let overflow_inf = binop or(overflow_inf, ah) : bits<1>;
+        let overflow = select(overflow_inf, infinity, max_normal);
+        let numeric = select(input_small, overflow, numeric);
+        let numeric = binop or(numeric, sign) : bits<64>;
+        let signed_infinity = binop or(sign, infinity) : bits<64>;
+        let result = select(infinite, sign, numeric);
+        let result = select(is_zero, signed_infinity, result);
+        let result = select(nan, nan_result, result);
+        let result_element = trunc(result) : bits<bits>;
+        let full = vec_insert(full, result_element, lane);
+        let frac_nonzero = cmp ne(fraction, zero64);
+        let subnormal = binop and(exp_zero, frac_nonzero) : bits<1>;
+        let input_denormal = binop and(subnormal, fz) : bits<1>;
+        let input_denormal = binop and(input_denormal, fpexc) : bits<1>;
+        let quiet_bits = binop and(raw, quiet) : bits<64>;
+        let quiet_zero = cmp eq(quiet_bits, zero64);
+        let snan = binop and(nan, quiet_zero) : bits<1>;
+        let invalid = binop and(snan, fpexc) : bits<1>;
+        let divide_zero = binop and(is_zero, fpexc) : bits<1>;
+        let not_zero = unop not(is_zero) : bits<1>;
+        let overflow_flag = binop and(input_small, not_zero) : bits<1>;
+        let overflow_flag = binop and(overflow_flag, fpexc) : bits<1>;
+        let finite = cmp ult(magnitude, infinity);
+        let output_underflow = binop and(output_small, finite) : bits<1>;
+        let output_underflow = binop and(output_underflow, underflow_flush) : bits<1>;
+        let output_underflow = binop and(output_underflow, fpexc) : bits<1>;
+        let overflow_stage = select(overflow_flag, status_ofc, status_zero);
+        let inexact_stage = select(overflow_flag, status_ixc, status_zero);
+        let unconditional_stage = select(output_underflow, status_ufc, status_zero);
+        let input_stage = select(input_denormal, status_idc, status_zero);
+        let invalid_stage = select(invalid, status_ioc, status_zero);
+        let divide_stage = select(divide_zero, status_dzc, status_zero);
+        let primary_stage = binop or(invalid_stage, divide_stage) : bits<32>;
+        let primary_stage = binop or(primary_stage, overflow_stage) : bits<32>;
+        let lane_trappable = binop or(input_stage, primary_stage) : bits<32>;
+        let lane_trappable = binop or(lane_trappable, inexact_stage) : bits<32>;
+        let lane_raised = binop or(lane_trappable, unconditional_stage) : bits<32>;
+        let raised = binop or(raised, lane_raised) : bits<32>;
+        let trap_raised = binop or(trap_raised, lane_trappable) : bits<32>;
+        let stage8 = const 8 : bits<32>;
+        let stage16 = const 16 : bits<32>;
+        let stage24 = const 24 : bits<32>;
+        let primary_word = binop shl(primary_stage, stage8) : bits<32>;
+        let inexact_word = binop shl(inexact_stage, stage16) : bits<32>;
+        let unconditional_word = binop shl(unconditional_stage, stage24) : bits<32>;
+        let lane_trace = binop or(input_stage, primary_word) : bits<32>;
+        let lane_trace = binop or(lane_trace, inexact_word) : bits<32>;
+        let lane_trace = binop or(lane_trace, unconditional_word) : bits<32>;
+        let exception_trace = vec_insert(exception_trace, lane_trace, lane);
+
+    }
+}
+
+// FPRSqrtEstimate's value/status graph for `lanes` elements of `bits` bits,
+// with the same four-stage `exception_trace` as `recip_estimate_graph`.
+fragment rsqrt_estimate_graph(source: value, control: value, bits: const, lanes: const)
+        -> (nep, full, exception_trace, raised, trap_raised, status_zero, result) @retain_slots {
+    let one32 = const 1 : bits<32>;
+    let ah_wide = binop lshr(control, one32) : bits<32>;
+    let ah = trunc(ah_wide) : bits<1>;
+    let nep_shift = const 2 : bits<32>;
+    let nep_wide = binop lshr(control, nep_shift) : bits<32>;
+    let nep = trunc(nep_wide) : bits<1>;
+    let dn_shift = const 25 : bits<32>;
+    let dn_wide = binop lshr(control, dn_shift) : bits<32>;
+    let dn = trunc(dn_wide) : bits<1>;
+    // FP16 inputs flush under FZ16 alone and never raise IDC (see FRECPE).
+    static if eq(bits, 16) {
+        let fz16_shift = const 19 : bits<32>;
+        let fz16_wide = binop lshr(control, fz16_shift) : bits<32>;
+        let flush_input = trunc(fz16_wide) : bits<1>;
+        let fz = const 0 : bits<1>;
+    } else {
+        let fiz = trunc(control) : bits<1>;
+        let fz_shift = const 24 : bits<32>;
+        let fz_wide = binop lshr(control, fz_shift) : bits<32>;
+        let fz = trunc(fz_wide) : bits<1>;
+        let flush_input = binop or(ah, fiz) : bits<1>;
+        let flush_input = binop or(flush_input, fz) : bits<1>;
+    }
+    static if eq(bits, 32) {
+        opaque (precision_feature) = estimate_precision(ah) : bits<1>;
+        let increased = binop and(ah, precision_feature) : bits<1>;
+    } else {
+        let increased = const 0 : bits<1>;
+    }
+    let zero64 = const 0 : bits<64>;
+    let one64 = const 1 : bits<64>;
+    let two64 = const 2 : bits<64>;
+    let neg_one64 = const mask(64) : bits<64>;
+    let sign_mask = const shl(1, sub(bits, 1)) : bits<64>;
+    let magnitude_mask = const mask(sub(bits, 1)) : bits<64>;
+    let fraction_mask = const mask(sub(bits, add(6, mul(3, div(bits, 32))))) : bits<64>;
+    let fraction_shift = const sub(bits, add(6, mul(3, div(bits, 32)))) : bits<64>;
+    let exponent_mask = const mask(add(5, mul(3, div(bits, 32)))) : bits<64>;
+    let infinity = const shl(mask(add(5, mul(3, div(bits, 32)))), sub(bits, add(6, mul(3, div(bits, 32))))) : bits<64>;
+    let quiet = const shl(1, sub(sub(bits, add(6, mul(3, div(bits, 32)))), 1)) : bits<64>;
+    let hidden = const shl(1, sub(bits, add(6, mul(3, div(bits, 32))))) : bits<64>;
+    let default_nan = binop or(infinity, quiet) : bits<64>;
+    let default_sign = select(ah, sign_mask, zero64);
+    let default_nan = binop or(default_nan, default_sign) : bits<64>;
+    let base8 = const 256 : bits<64>;
+    let base12 = const 2048 : bits<64>;
+    let mask8 = const 255 : bits<64>;
+    let mask12 = const 4095 : bits<64>;
+    let input8_shift = const sub(sub(bits, add(6, mul(3, div(bits, 32)))), 8) : bits<64>;
+    let input12_shift = const sub(sub(bits, add(6, mul(3, div(bits, 32)))), 11) : bits<64>;
+    let output12_shift = const sub(sub(bits, add(6, mul(3, div(bits, 32)))), 12) : bits<64>;
+    let full = const 0 : bits<128>;
+    let normalize_bias = const sub(64, sub(bits, add(6, mul(3, div(bits, 32))))) : bits<64>;
+    let root_exp = const sub(mul(3, shl(1, sub(add(5, mul(3, div(bits, 32))), 1))), 4) : bits<64>;
+    let even_mask = const sub(mask(64), 1) : bits<64>;
+    let odd8_shift = const sub(sub(bits, add(6, mul(3, div(bits, 32)))), 7) : bits<64>;
+    let odd12_shift = const sub(sub(bits, add(6, mul(3, div(bits, 32)))), 10) : bits<64>;
+    let odd_base8 = const 128 : bits<64>;
+    let odd_base12 = const 1024 : bits<64>;
+    // Four ordered byte stages per lane: IDC, primary exception, IXC, UFC.
+    let exception_trace = const 0 : bits<mul(32, lanes)>;
+    let raised = const 0 : bits<32>;
+    let trap_raised = const 0 : bits<32>;
+    let fpexc = unop not(ah) : bits<1>;
+    let status_zero = const 0 : bits<32>;
+    let status_ioc = const 1 : bits<32>;
+    let status_dzc = const 2 : bits<32>;
+    let status_ofc = const 4 : bits<32>;
+    let status_ufc = const 8 : bits<32>;
+    let status_ixc = const 16 : bits<32>;
+    let status_idc = const 128 : bits<32>;
+    static for lane in 0 .. lanes {
+        let element = vec_extract(source, lane) : bits<bits>;
+        let raw = zext(element) : bits<64>;
+        let sign = binop and(raw, sign_mask) : bits<64>;
+        let magnitude = binop and(raw, magnitude_mask) : bits<64>;
+        let nan = cmp ugt(magnitude, infinity);
+        let infinite = cmp eq(magnitude, infinity);
+        let fraction = binop and(raw, fraction_mask) : bits<64>;
+        let exp_wide = binop lshr(raw, fraction_shift) : bits<64>;
+        let exp = binop and(exp_wide, exponent_mask) : bits<64>;
+        let exp_zero = cmp eq(exp, zero64);
+        let flush = binop and(exp_zero, flush_input) : bits<1>;
+        let is_zero = cmp eq(magnitude, zero64);
+        let is_zero = binop or(is_zero, flush) : bits<1>;
+        let propagated = binop or(raw, quiet) : bits<64>;
+        let nan_result = select(dn, default_nan, propagated);
+        let leading = unop clz(fraction) : bits<64>;
+        let normalize_shift = binop sub(leading, normalize_bias) : bits<64>;
+        let normalize_shift = binop add(normalize_shift, one64) : bits<64>;
+        // Fraction is F bits, so CLZ-derived normalization is at most F+1.
+        // Keep that range explicit for verifiers of partial shift operations.
+        let shift_mask = const 63 : bits<64>;
+        let normalize_shift = binop and(normalize_shift, shift_mask) : bits<64>;
+        let shifted = binop shl(fraction, normalize_shift) : bits<64>;
+        let shifted = binop and(shifted, fraction_mask) : bits<64>;
+        let normalized = select(exp_zero, shifted, fraction);
+        let normalize_count = binop sub(normalize_shift, one64) : bits<64>;
+        let denormal_exp = binop sub(zero64, normalize_count) : bits<64>;
+        let input_exp = select(exp_zero, denormal_exp, exp);
+        let parity = binop and(input_exp, one64) : bits<64>;
+        let odd = cmp eq(parity, one64);
+        let exponent_numerator = binop sub(root_exp, input_exp) : bits<64>;
+        let output_exp = binop lshr(exponent_numerator, one64) : bits<64>;
+        let even_bucket8 = binop lshr(normalized, input8_shift) : bits<64>;
+        let even_scaled8 = binop or(even_bucket8, base8) : bits<64>;
+        let odd_bucket8 = binop lshr(normalized, odd8_shift) : bits<64>;
+        let odd_scaled8 = binop or(odd_bucket8, odd_base8) : bits<64>;
+        let scaled8 = select(odd, odd_scaled8, even_scaled8);
+        let rs8_mid = const 256 : bits<64>;
+        let rs8_below = cmp ult(scaled8, rs8_mid);
+        let rs8_even = binop and(scaled8, even_mask) : bits<64>;
+        let rs8_plus = binop add(rs8_even, one64) : bits<64>;
+        let rs8_high = binop shl(rs8_plus, one64) : bits<64>;
+        let rs8_double = binop shl(scaled8, one64) : bits<64>;
+        let rs8_low = binop add(rs8_double, one64) : bits<64>;
+        let rs8_a = select(rs8_below, rs8_low, rs8_high);
+        let rs8_b = const 512 : bits<64>;
+        let rs8_limit = const 268435456 : bits<64>;
+        static for search in 0 .. 9 {
+            let rs8_step = const shl(1, sub(8, search)) : bits<64>;
+            let rs8_candidate = binop add(rs8_b, rs8_step) : bits<64>;
+            let rs8_square = binop mul(rs8_candidate, rs8_candidate) : bits<64>;
+            let rs8_product = binop mul(rs8_a, rs8_square) : bits<64>;
+            let rs8_within = cmp ult(rs8_product, rs8_limit);
+            let rs8_b = select(rs8_within, rs8_candidate, rs8_b);
+        }
+        let rs8_rounded = binop add(rs8_b, one64) : bits<64>;
+        let rs8_estimate = binop lshr(rs8_rounded, one64) : bits<64>;
+        let fraction8 = binop and(rs8_estimate, mask8) : bits<64>;
+        let fraction8 = binop shl(fraction8, input8_shift) : bits<64>;
+        static if eq(bits, 32) {
+            let even_bucket12 = binop lshr(normalized, input12_shift) : bits<64>;
+            let even_scaled12 = binop or(even_bucket12, base12) : bits<64>;
+            let odd_bucket12 = binop lshr(normalized, odd12_shift) : bits<64>;
+            let odd_scaled12 = binop or(odd_bucket12, odd_base12) : bits<64>;
+            let scaled12 = select(odd, odd_scaled12, even_scaled12);
+        let rs12_mid = const 2048 : bits<64>;
+        let rs12_below = cmp ult(scaled12, rs12_mid);
+        let rs12_even = binop and(scaled12, even_mask) : bits<64>;
+        let rs12_plus = binop add(rs12_even, one64) : bits<64>;
+        let rs12_high = binop shl(rs12_plus, one64) : bits<64>;
+        let rs12_double = binop shl(scaled12, one64) : bits<64>;
+        let rs12_low = binop add(rs12_double, one64) : bits<64>;
+        let rs12_a = select(rs12_below, rs12_low, rs12_high);
+        let rs12_b = const 8192 : bits<64>;
+        let rs12_limit = const 549755813888 : bits<64>;
+        static for search in 0 .. 13 {
+            let rs12_step = const shl(1, sub(12, search)) : bits<64>;
+            let rs12_candidate = binop add(rs12_b, rs12_step) : bits<64>;
+            let rs12_square = binop mul(rs12_candidate, rs12_candidate) : bits<64>;
+            let rs12_product = binop mul(rs12_a, rs12_square) : bits<64>;
+            let rs12_within = cmp ult(rs12_product, rs12_limit);
+            let rs12_b = select(rs12_within, rs12_candidate, rs12_b);
+        }
+        let rs12_rounded = binop add(rs12_b, one64) : bits<64>;
+        let rs12_estimate = binop lshr(rs12_rounded, one64) : bits<64>;
+            let fraction12 = binop and(rs12_estimate, mask12) : bits<64>;
+            let fraction12 = binop shl(fraction12, output12_shift) : bits<64>;
+            let estimated_fraction = select(increased, fraction12, fraction8);
+        } else {
+            let estimated_fraction = binop or(fraction8, zero64) : bits<64>;
+        }
+        let packed_exp = binop shl(output_exp, fraction_shift) : bits<64>;
+        let numeric = binop or(packed_exp, estimated_fraction) : bits<64>;
+        let negative = cmp ne(sign, zero64);
+        let result = select(infinite, zero64, numeric);
+        let result = select(negative, default_nan, result);
+        let signed_infinity = binop or(sign, infinity) : bits<64>;
+        let result = select(is_zero, signed_infinity, result);
+        let result = select(nan, nan_result, result);
+        let result_element = trunc(result) : bits<bits>;
+        let full = vec_insert(full, result_element, lane);
+        let frac_nonzero = cmp ne(fraction, zero64);
+        let subnormal = binop and(exp_zero, frac_nonzero) : bits<1>;
+        let input_denormal = binop and(subnormal, fz) : bits<1>;
+        let input_denormal = binop and(input_denormal, fpexc) : bits<1>;
+        let quiet_bits = binop and(raw, quiet) : bits<64>;
+        let quiet_zero = cmp eq(quiet_bits, zero64);
+        let snan = binop and(nan, quiet_zero) : bits<1>;
+        let negative = cmp ne(sign, zero64);
+        let not_zero = unop not(is_zero) : bits<1>;
+        let not_nan = unop not(nan) : bits<1>;
+        let negative_invalid = binop and(negative, not_zero) : bits<1>;
+        let negative_invalid = binop and(negative_invalid, not_nan) : bits<1>;
+        let invalid = binop or(snan, negative_invalid) : bits<1>;
+        let invalid = binop and(invalid, fpexc) : bits<1>;
+        let divide_zero = binop and(is_zero, fpexc) : bits<1>;
+        let overflow_stage = const 0 : bits<32>;
+        let inexact_stage = const 0 : bits<32>;
+        let unconditional_stage = const 0 : bits<32>;
+        let input_stage = select(input_denormal, status_idc, status_zero);
+        let invalid_stage = select(invalid, status_ioc, status_zero);
+        let divide_stage = select(divide_zero, status_dzc, status_zero);
+        let primary_stage = binop or(invalid_stage, divide_stage) : bits<32>;
+        let primary_stage = binop or(primary_stage, overflow_stage) : bits<32>;
+        let lane_trappable = binop or(input_stage, primary_stage) : bits<32>;
+        let lane_trappable = binop or(lane_trappable, inexact_stage) : bits<32>;
+        let lane_raised = binop or(lane_trappable, unconditional_stage) : bits<32>;
+        let raised = binop or(raised, lane_raised) : bits<32>;
+        let trap_raised = binop or(trap_raised, lane_trappable) : bits<32>;
+        let stage8 = const 8 : bits<32>;
+        let stage16 = const 16 : bits<32>;
+        let stage24 = const 24 : bits<32>;
+        let primary_word = binop shl(primary_stage, stage8) : bits<32>;
+        let inexact_word = binop shl(inexact_stage, stage16) : bits<32>;
+        let unconditional_word = binop shl(unconditional_stage, stage24) : bits<32>;
+        let lane_trace = binop or(input_stage, primary_word) : bits<32>;
+        let lane_trace = binop or(lane_trace, inexact_word) : bits<32>;
+        let lane_trace = binop or(lane_trace, unconditional_word) : bits<32>;
+        let exception_trace = vec_insert(exception_trace, lane_trace, lane);
+
+    }
+}
+
+// Prescribed estimate buckets, not host reciprocal arithmetic. The guest
+// precision query binds FEAT_RPRES explicitly; D never requests it.
+pattern FRECPE {
+    let source = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let parent = read decoded operand 0 parent bits<128>;
+    let control = read reg FPCR : bits<32>;
+    expand recip_estimate_graph(source, control, elem_bits, lane_count)
+        -> (nep, full, exception_trace, raised, trap_raised, status_zero, result);
+    opaque () = frecpe_effects(source, exception_trace) : bits<mul(elem_bits, lane_count)>;
+    // A matching raw enable bit leaves accumulation to the guest trap adapter.
+    // With no enabled raised exception, the sticky update is fully explicit.
+    let enable_shift = const 8 : bits<32>;
+    let enables = binop lshr(control, enable_shift) : bits<32>;
+    let enabled_raised = binop and(trap_raised, enables) : bits<32>;
+    let untrapped = cmp eq(enabled_raised, status_zero);
+    let old_fpsr = read reg FPSR : bits<32>;
+    let new_fpsr = binop or(old_fpsr, raised) : bits<32>;
+    let status_changed = cmp ne(old_fpsr, new_fpsr);
+    let write_status = binop and(untrapped, status_changed) : bits<1>;
+    when write_status { write reg FPSR <- new_fpsr : bits<32>; }
+
+    static if is_vector {
+        write operand 0 <- full;
+    } else {
+        let result = vec_extract(full, 0) : bits<elem_bits>;
+        let merged = vec_insert(parent, result, 0);
+        let full = select(nep, merged, full);
+        write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+    }
+    finish fallthrough;
+}
+
+// Binary lifting finds the same strict integer bound as Arm's increment
+// loop. All candidate products fit 64 bits, including RPRES precision.
+pattern FRSQRTE {
+    let source = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let parent = read decoded operand 0 parent bits<128>;
+    let control = read reg FPCR : bits<32>;
+    expand rsqrt_estimate_graph(source, control, elem_bits, lane_count)
+        -> (nep, full, exception_trace, raised, trap_raised, status_zero, result);
+    opaque () = frsqrte_effects(source, exception_trace) : bits<mul(elem_bits, lane_count)>;
+    // A matching raw enable bit leaves accumulation to the guest trap adapter.
+    // With no enabled raised exception, the sticky update is fully explicit.
+    let enable_shift = const 8 : bits<32>;
+    let enables = binop lshr(control, enable_shift) : bits<32>;
+    let enabled_raised = binop and(trap_raised, enables) : bits<32>;
+    let untrapped = cmp eq(enabled_raised, status_zero);
+    let old_fpsr = read reg FPSR : bits<32>;
+    let new_fpsr = binop or(old_fpsr, raised) : bits<32>;
+    let status_changed = cmp ne(old_fpsr, new_fpsr);
+    let write_status = binop and(untrapped, status_changed) : bits<1>;
+    when write_status { write reg FPSR <- new_fpsr : bits<32>; }
+
+    static if is_vector {
+        write operand 0 <- full;
+    } else {
+        let result = vec_extract(full, 0) : bits<elem_bits>;
+        let merged = vec_insert(parent, result, 0);
+        let full = select(nep, merged, full);
+        write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+    }
+    finish fallthrough;
+}

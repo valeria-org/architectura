@@ -1,0 +1,378 @@
+language asem 1.0;
+module x86.unpack_fp;
+
+// Floating-point unpack/interleave family. These explicit programs reproduce
+// the `unpck_sse!` and `unpck_avx!` streams from archsem-x86/src/programs.rs.
+// The operations are raw vector bit moves at the FP element width; the
+// lane-parity predicate selects the source vector for each output lane.
+
+template unpack_sse(
+    elem_bits: width,
+    lane_mask: width,
+    base_offset: width,
+    lane_count: width
+) {
+    let src0 = read operand 0 : bits<128>;
+    let src1 = read operand 1 : bits<128>;
+    let result = const 0 : bits<128>;
+    static for lane in 0 .. lane_count {
+        static if lane_even {
+            let elem = vec_extract(
+                src0,
+                add(
+                    sub(lane, and(lane, lane_mask)),
+                    add(base_offset, shr(and(lane, lane_mask), 1))
+                )
+            ) : bits<elem_bits>;
+        } else {
+            let elem = vec_extract(
+                src1,
+                add(
+                    sub(lane, and(lane, lane_mask)),
+                    add(base_offset, shr(and(lane, lane_mask), 1))
+                )
+            ) : bits<elem_bits>;
+        }
+        let result = vec_insert(result, elem, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// EVEX `{1toN}`: the rm source may be one element broadcast across the lanes.
+template unpack_avx(
+    elem_bits: width,
+    log2_lanes: width,
+    lane_mask: width,
+    base_offset: width
+) {
+    let src0 = read operand 1 : bits<operand_width(0)>;
+    static if has_broadcast {
+        let scalar = read operand 2 : bits<elem_bits>;
+        let src1 = vec_broadcast(scalar) lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    } else {
+        let src1 = read operand 2 : bits<operand_width(0)>;
+    }
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+        static if lane_even {
+            let elem = vec_extract(
+                src0,
+                add(
+                    sub(lane, and(lane, lane_mask)),
+                    add(base_offset, shr(and(lane, lane_mask), 1))
+                )
+            ) : bits<elem_bits>;
+        } else {
+            let elem = vec_extract(
+                src1,
+                add(
+                    sub(lane, and(lane, lane_mask)),
+                    add(base_offset, shr(and(lane, lane_mask), 1))
+                )
+            ) : bits<elem_bits>;
+        }
+        let result = vec_insert(result, elem, lane);
+    }
+    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    finish fallthrough;
+}
+
+program UNPCKLPS route "UNPCKLPS" = unpack_sse(32, 3, 0, 4);
+program UNPCKHPS route "UNPCKHPS" = unpack_sse(32, 3, 2, 4);
+program UNPCKLPD route "UNPCKLPD" = unpack_sse(64, 1, 0, 2);
+program UNPCKHPD route "UNPCKHPD" = unpack_sse(64, 1, 1, 2);
+
+program VUNPCKLPS route "VUNPCKLPS" = unpack_avx(32, 5, 3, 0);
+program VUNPCKHPS route "VUNPCKHPS" = unpack_avx(32, 5, 3, 2);
+program VUNPCKLPD route "VUNPCKLPD" = unpack_avx(64, 6, 1, 0);
+program VUNPCKHPD route "VUNPCKHPD" = unpack_avx(64, 6, 1, 1);
+
+form UNPCKLPS_XMM_XMMM128 for UNPCKLPS {
+    decoder "Unpcklps_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering shuffle;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form UNPCKHPS_XMM_XMMM128 for UNPCKHPS {
+    decoder "Unpckhps_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering shuffle;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form UNPCKLPD_XMM_XMMM128 for UNPCKLPD {
+    decoder "Unpcklpd_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering shuffle;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form UNPCKHPD_XMM_XMMM128 for UNPCKHPD {
+    decoder "Unpckhpd_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering shuffle;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form VUNPCKLPS_XMM_XMM_XMMM128 for VUNPCKLPS {
+    decoder "VEX_Vunpcklps_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering shuffle;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VUNPCKLPS_YMM_YMM_YMMM256 for VUNPCKLPS {
+    decoder "VEX_Vunpcklps_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering shuffle;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VUNPCKHPS_XMM_XMM_XMMM128 for VUNPCKHPS {
+    decoder "VEX_Vunpckhps_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering shuffle;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VUNPCKHPS_YMM_YMM_YMMM256 for VUNPCKHPS {
+    decoder "VEX_Vunpckhps_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering shuffle;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VUNPCKLPD_XMM_XMM_XMMM128 for VUNPCKLPD {
+    decoder "VEX_Vunpcklpd_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering shuffle;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VUNPCKLPD_YMM_YMM_YMMM256 for VUNPCKLPD {
+    decoder "VEX_Vunpcklpd_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering shuffle;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VUNPCKHPD_XMM_XMM_XMMM128 for VUNPCKHPD {
+    decoder "VEX_Vunpckhpd_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering shuffle;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VUNPCKHPD_YMM_YMM_YMMM256 for VUNPCKHPD {
+    decoder "VEX_Vunpckhpd_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering shuffle;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+
+// EVEX VUNPCK[LH]P[SD].  The rm source is broadcast-capable at the element
+// width, which is exactly the `has_broadcast` branch `unpack_avx` dispatches on.
+// None of these encodings carries `{er}`/`{sae}`.
+form VUNPCKLPS_XMM_K1Z_XMM_XMMM128 for VUNPCKLPS {
+    decoder "EVEX_Vunpcklps_xmm_k1z_xmm_xmmm128b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering shuffle;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VUNPCKLPS_YMM_K1Z_YMM_YMMM256 for VUNPCKLPS {
+    decoder "EVEX_Vunpcklps_ymm_k1z_ymm_ymmm256b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering shuffle;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VUNPCKLPS_ZMM_K1Z_ZMM_ZMMM512 for VUNPCKLPS {
+    decoder "EVEX_Vunpcklps_zmm_k1z_zmm_zmmm512b32";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering shuffle;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VUNPCKHPS_XMM_K1Z_XMM_XMMM128 for VUNPCKHPS {
+    decoder "EVEX_Vunpckhps_xmm_k1z_xmm_xmmm128b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering shuffle;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VUNPCKHPS_YMM_K1Z_YMM_YMMM256 for VUNPCKHPS {
+    decoder "EVEX_Vunpckhps_ymm_k1z_ymm_ymmm256b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering shuffle;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VUNPCKHPS_ZMM_K1Z_ZMM_ZMMM512 for VUNPCKHPS {
+    decoder "EVEX_Vunpckhps_zmm_k1z_zmm_zmmm512b32";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering shuffle;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VUNPCKLPD_XMM_K1Z_XMM_XMMM128 for VUNPCKLPD {
+    decoder "EVEX_Vunpcklpd_xmm_k1z_xmm_xmmm128b64";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering shuffle;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<64> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VUNPCKLPD_YMM_K1Z_YMM_YMMM256 for VUNPCKLPD {
+    decoder "EVEX_Vunpcklpd_ymm_k1z_ymm_ymmm256b64";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering shuffle;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<64> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VUNPCKLPD_ZMM_K1Z_ZMM_ZMMM512 for VUNPCKLPD {
+    decoder "EVEX_Vunpcklpd_zmm_k1z_zmm_zmmm512b64";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering shuffle;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<64> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VUNPCKHPD_XMM_K1Z_XMM_XMMM128 for VUNPCKHPD {
+    decoder "EVEX_Vunpckhpd_xmm_k1z_xmm_xmmm128b64";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering shuffle;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<64> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VUNPCKHPD_YMM_K1Z_YMM_YMMM256 for VUNPCKHPD {
+    decoder "EVEX_Vunpckhpd_ymm_k1z_ymm_ymmm256b64";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering shuffle;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<64> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VUNPCKHPD_ZMM_K1Z_ZMM_ZMMM512 for VUNPCKHPD {
+    decoder "EVEX_Vunpckhpd_zmm_k1z_zmm_zmmm512b64";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering shuffle;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<64> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}

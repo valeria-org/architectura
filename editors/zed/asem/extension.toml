@@ -1,0 +1,17 @@
+id = "asem"
+name = "Asem"
+version = "0.1.0"
+schema_version = 1
+description = "Asem (Architectura Semantics) language support, backed by the archsem-lsp language server."
+repository = "https://github.com/valeria-org/architectura"
+authors = ["Architectura contributors"]
+
+languages = ["languages/asem"]
+
+[lib]
+kind = "Rust"
+version = "0.7.0"
+
+[language_servers.archsem-lsp]
+name = "archsem-lsp"
+languages = ["Asem"]

@@ -1,0 +1,71 @@
+name: Deploy Playground and Book to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build Wasm Playground and Book
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust 1.88.0 and wasm32-unknown-unknown target
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal
+          rustup target add --toolchain 1.88.0 wasm32-unknown-unknown
+          rustup default 1.88.0
+
+      - name: Build playground WebAssembly module
+        run: >-
+          cargo build --locked --manifest-path playground/Cargo.toml
+          --target wasm32-unknown-unknown --release
+
+      - name: Install mdBook
+        uses: peaceiris/actions-mdbook@v2
+        with:
+          mdbook-version: "0.4.44"
+
+      - name: Assemble GitHub Pages site
+        run: |
+          rm -rf _site
+          mkdir -p _site/book
+          touch _site/.nojekyll
+          cp -r playground/web/* _site/
+          gzip -9 -c playground/target/wasm32-unknown-unknown/release/architectura_playground.wasm > _site/architectura_playground.wasm.gz
+          mdbook build book -d ../_site/book
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-24.04
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,839 @@
+language asem 1.0;
+module x86.system_state;
+import "registers.asem";
+
+fault CLI_PRIVILEGE = "#GP" trigger privileged class fault;
+fault STI_PRIVILEGE = "#GP" trigger privileged class fault;
+
+// Most selected privileged/system operations cross an architectural-state
+// boundary. Their decoded operand and implicit register edges remain explicit;
+// STI's privilege decision and IF/VIF update are modeled below, while its
+// interrupt-shadow update remains opaque.
+opaque intrinsic invlpg_state {
+    identity: "x86.invlpg";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Inputs, in order: the invalidation type from the register operand, then the
+// 128-bit INVPCID descriptor.
+opaque intrinsic invpcid_state {
+    identity: "x86.invpcid";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value, value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic lgdt_state {
+    identity: "x86.lgdt";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic lidt_state {
+    identity: "x86.lidt";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic sgdt_state {
+    identity: "x86.sgdt";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic sidt_state {
+    identity: "x86.sidt";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic rdmsr_state {
+    identity: "x86.rdmsr";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic wrmsr_state {
+    identity: "x86.wrmsr";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, value, value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic xgetbv_state {
+    identity: "x86.xgetbv";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic xsetbv_state {
+    identity: "x86.xsetbv";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, value, value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// These instructions expose a precise successful-path update, but their
+// privilege checks, mode checks, virtualization behavior, and fault-before-
+// commit ordering belong to the system-state consumer.  The opaque boundary
+// is deliberate: a plain register write would make an illegal instruction
+// look like a successful architectural update.
+opaque intrinsic swapgs_state {
+    identity: "x86.swapgs";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value, value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: may {
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic clts_state {
+    identity: "x86.clts";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: may {
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// The successful CLI has no extra side effect beyond clearing IF (or VIF
+// under PVI/VME) and is kept as an ordering boundary matching `sti_state`.
+// Inputs are the old and updated RFLAGS control images.
+opaque intrinsic cli_state {
+    identity: "x86.cli";
+    revision: 1;
+    reason: external_environment;
+    inputs: (value, value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// The successful STI has one effect outside the register model: when IF was
+// clear, maskable interrupts remain inhibited through the next instruction.
+// Inputs are the old and updated RFLAGS control images.
+opaque intrinsic sti_state {
+    identity: "x86.sti";
+    revision: 1;
+    reason: external_environment;
+    inputs: (value, value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic clac_state {
+    identity: "x86.clac";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic stac_state {
+    identity: "x86.stac";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+template invlpg() {
+    let address = effective_address operand 0;
+    opaque () = invlpg_state(address) : bits<1>;
+    finish fallthrough;
+}
+
+// INVPCID r, m128: operand 0 is the *register* holding the invalidation type
+// (0..3), operand 1 is the 128-bit INVPCID descriptor in memory. The two names
+// used to be the other way round, which described the register as the
+// descriptor and the descriptor as an address.
+template invpcid() {
+    let invalidation_type = read operand 0 : bits<operand_width(0)>;
+    let descriptor = read operand 1 : bits<operand_width(1)>;
+    opaque () = invpcid_state(invalidation_type, descriptor) : bits<1>;
+    finish fallthrough;
+}
+
+template load_lgdt() {
+    let descriptor = read operand 0 : bits<operand_width(0)>;
+    opaque () = lgdt_state(descriptor) : bits<1>;
+    finish fallthrough;
+}
+
+template load_lidt() {
+    let descriptor = read operand 0 : bits<operand_width(0)>;
+    opaque () = lidt_state(descriptor) : bits<1>;
+    finish fallthrough;
+}
+
+template store_sgdt() {
+    opaque (descriptor) = sgdt_state() : bits<operand_width(0)>;
+    write operand 0 <- descriptor;
+    finish fallthrough;
+}
+
+template store_sidt() {
+    opaque (descriptor) = sidt_state() : bits<operand_width(0)>;
+    write operand 0 <- descriptor;
+    finish fallthrough;
+}
+
+template read_msr() {
+    let index = read reg RCX : bits<32>;
+    opaque (value) = rdmsr_state(index) : bits<64>;
+    let low = trunc(value) : bits<32>;
+    let shift = const 32 : bits<64>;
+    let shifted = binop lshr(value, shift) : bits<64>;
+    let high = trunc(shifted) : bits<32>;
+    write reg RAX <- low : bits<32>;
+    write reg RDX <- high : bits<32>;
+    finish fallthrough;
+}
+
+template write_msr() {
+    let index = read reg RCX : bits<32>;
+    let low = read reg RAX : bits<32>;
+    let high = read reg RDX : bits<32>;
+    opaque () = wrmsr_state(index, low, high) : bits<1>;
+    finish fallthrough;
+}
+
+template read_xgetbv() {
+    let index = read reg RCX : bits<32>;
+    opaque (value) = xgetbv_state(index) : bits<64>;
+    let low = trunc(value) : bits<32>;
+    let shift = const 32 : bits<64>;
+    let shifted = binop lshr(value, shift) : bits<64>;
+    let high = trunc(shifted) : bits<32>;
+    write reg RAX <- low : bits<32>;
+    write reg RDX <- high : bits<32>;
+    finish fallthrough;
+}
+
+template write_xsetbv() {
+    let index = read reg RCX : bits<32>;
+    let low = read reg RAX : bits<32>;
+    let high = read reg RDX : bits<32>;
+    opaque () = xsetbv_state(index, low, high) : bits<1>;
+    finish fallthrough;
+}
+
+template swapgs() {
+    let gs = read reg GS_BASE : bits<64>;
+    let kernel_gs = read reg KERNEL_GS_BASE : bits<64>;
+    opaque () = swapgs_state(gs, kernel_gs) : bits<1>;
+    write reg GS_BASE <- kernel_gs : bits<64>;
+    write reg KERNEL_GS_BASE <- gs : bits<64>;
+    finish fallthrough;
+}
+
+template clts() {
+    let control = read reg CR0 : bits<64>;
+    opaque () = clts_state(control) : bits<1>;
+    let updated = with control[CR0.TS] = (const 0 : bits<1>);
+    write reg CR0 <- updated : bits<64>;
+    finish fallthrough;
+}
+
+template cli() {
+    let control = read reg RFLAGS_CONTROL : bits<64>;
+    let cs = read reg CS : bits<16>;
+    let cr0 = read reg CR0 : bits<64>;
+    let cr4 = read reg CR4 : bits<64>;
+
+    // Current privilege is 0 in real mode, 3 in virtual-8086 mode, and
+    // CS.RPL otherwise.
+    let rpl_wide = zext(cs[1:0]) : bits<64>;
+    let protected = cr0[CR0.PE];
+    let vm = control[RFLAGS_CONTROL.VM];
+    let ring0 = const 0 : bits<64>;
+    let ring3 = const 3 : bits<64>;
+    let cpl = select(protected, select(vm, ring3, rpl_wide), ring0);
+
+    let iopl = zext(control[RFLAGS_CONTROL.IOPL]) : bits<64>;
+    let low_iopl = cmp ugt(cpl, iopl);
+
+    // With PVI at CPL 3, or VME in virtual-8086 mode, low-IOPL CLI clears
+    // VIF instead of IF (unlike STI, VIP does not fault CLI).
+    let pvi_level = binop and(binop and(protected, unop not(vm) : bits<1>) : bits<1>, cmp eq(cpl, ring3)) : bits<1>;
+    let pvi_case = binop and(pvi_level, cr4[CR4.PVI]) : bits<1>;
+    let vme_case = binop and(binop and(protected, vm) : bits<1>, cr4[CR4.VME]) : bits<1>;
+    let virtualized = binop or(pvi_case, vme_case) : bits<1>;
+    let virtualized_low_iopl = binop and(low_iopl, virtualized) : bits<1>;
+    let privilege_violation = binop and(low_iopl, unop not(virtualized) : bits<1>) : bits<1>;
+    fault CLI_PRIVILEGE when privilege_violation;
+
+    let allowed = unop not(low_iopl) : bits<1>;
+    let clear_if_mask = const ~0x200 : bits<64>;
+    let clear_vif_mask = const ~0x8_0000 : bits<64>;
+    let all_ones = const ~0 : bits<64>;
+    let with_if = binop and(control, select(allowed, clear_if_mask, all_ones)) : bits<64>;
+    let updated = binop and(with_if, select(virtualized_low_iopl, clear_vif_mask, all_ones)) : bits<64>;
+    write reg RFLAGS_CONTROL <- updated : bits<64>;
+    opaque () = cli_state(control, updated) : bits<1>;
+    finish fallthrough;
+}
+
+template sti() {
+    let control = read reg RFLAGS_CONTROL : bits<64>;
+    let cs = read reg CS : bits<16>;
+    let cr0 = read reg CR0 : bits<64>;
+    let cr4 = read reg CR4 : bits<64>;
+
+    // Current privilege is 0 in real mode, 3 in virtual-8086 mode, and
+    // CS.RPL otherwise.
+    let rpl_wide = zext(cs[1:0]) : bits<64>;
+    let protected = cr0[CR0.PE];
+    let vm = control[RFLAGS_CONTROL.VM];
+    let ring0 = const 0 : bits<64>;
+    let ring3 = const 3 : bits<64>;
+    let cpl = select(protected, select(vm, ring3, rpl_wide), ring0);
+
+    let iopl = zext(control[RFLAGS_CONTROL.IOPL]) : bits<64>;
+    let low_iopl = cmp ugt(cpl, iopl);
+
+    // With PVI at CPL 3, or VME in virtual-8086 mode, low-IOPL STI updates
+    // VIF instead of IF. VIP blocks that virtualized update with #GP(0).
+    let pvi_level = binop and(binop and(protected, unop not(vm) : bits<1>) : bits<1>, cmp eq(cpl, ring3)) : bits<1>;
+    let pvi_case = binop and(pvi_level, cr4[CR4.PVI]) : bits<1>;
+    let vme_case = binop and(binop and(protected, vm) : bits<1>, cr4[CR4.VME]) : bits<1>;
+    let virtualized = binop or(pvi_case, vme_case) : bits<1>;
+    let virtualized_low_iopl = binop and(low_iopl, virtualized) : bits<1>;
+    let vip = control[RFLAGS_CONTROL.VIP];
+    let blocked = binop or(unop not(virtualized) : bits<1>, vip) : bits<1>;
+    let privilege_violation = binop and(low_iopl, blocked) : bits<1>;
+    fault STI_PRIVILEGE when privilege_violation;
+
+    let allowed = unop not(low_iopl) : bits<1>;
+    let if_mask = const 0x200 : bits<64>;
+    let vif_mask = const 0x8_0000 : bits<64>;
+    let no_mask = const 0 : bits<64>;
+    let with_if = binop or(control, select(allowed, if_mask, no_mask)) : bits<64>;
+    let updated = binop or(with_if, select(virtualized_low_iopl, vif_mask, no_mask)) : bits<64>;
+    write reg RFLAGS_CONTROL <- updated : bits<64>;
+    opaque () = sti_state(control, updated) : bits<1>;
+    finish fallthrough;
+}
+
+template clac() {
+    let control = read reg RFLAGS_CONTROL : bits<64>;
+    opaque () = clac_state(control) : bits<1>;
+    let updated = with control[RFLAGS_CONTROL.AC] = (const 0 : bits<1>);
+    write reg RFLAGS_CONTROL <- updated : bits<64>;
+    finish fallthrough;
+}
+
+template stac() {
+    let control = read reg RFLAGS_CONTROL : bits<64>;
+    opaque () = stac_state(control) : bits<1>;
+    let updated = with control[RFLAGS_CONTROL.AC] = (const 1 : bits<1>);
+    write reg RFLAGS_CONTROL <- updated : bits<64>;
+    finish fallthrough;
+}
+
+program INVLPG route "INVLPG" = invlpg();
+program INVPCID route "INVPCID" = invpcid();
+program LGDT route "LGDT" = load_lgdt();
+program LIDT route "LIDT" = load_lidt();
+program SGDT route "SGDT" = store_sgdt();
+program SIDT route "SIDT" = store_sidt();
+program RDMSR route "RDMSR" = read_msr();
+program WRMSR route "WRMSR" = write_msr();
+program XGETBV route "XGETBV" = read_xgetbv();
+program XSETBV route "XSETBV" = write_xsetbv();
+program SWAPGS route "SWAPGS" = swapgs();
+program CLTS route "CLTS" = clts();
+program CLI route "CLI" = cli();
+program STI route "STI" = sti();
+program CLAC route "CLAC" = clac();
+program STAC route "STAC" = stac();
+
+form RDMSR for RDMSR {
+    decoder "Rdmsr";
+    family legacy;
+    modes(16, 32, 64);
+    lowering system_state;
+    implicit "RAX" reg write gpr : bits<32>;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "RDX" reg write gpr : bits<32>;
+}
+form WRMSR for WRMSR {
+    decoder "Wrmsr";
+    family legacy;
+    modes(16, 32, 64);
+    lowering system_state;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+form XGETBV for XGETBV {
+    decoder "Xgetbv";
+    family legacy;
+    modes(16, 32, 64);
+    features(xsave);
+    lowering system_state;
+    implicit "RAX" reg write gpr : bits<32>;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "RDX" reg write gpr : bits<32>;
+}
+form XSETBV for XSETBV {
+    decoder "Xsetbv";
+    family legacy;
+    modes(16, 32, 64);
+    features(xsave);
+    lowering system_state;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+form SWAPGS for SWAPGS {
+    decoder "Swapgs";
+    family legacy;
+    modes(64);
+    prefix lock forbidden;
+    lowering privileged_system;
+    implicit "GS_BASE" reg read_write system : bits<64>;
+    implicit "KERNEL_GS_BASE" reg read_write system : bits<64>;
+}
+form CLTS for CLTS {
+    decoder "Clts";
+    family legacy;
+    modes(16, 32, 64);
+    prefix lock forbidden;
+    lowering privileged_system;
+    implicit "CR_BASE" reg read_write system : bits<64>;
+}
+form CLI for CLI {
+    decoder "Cli";
+    family legacy;
+    modes(16, 32, 64);
+    prefix lock forbidden;
+    lowering privileged_system;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read_write system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+}
+form STI for STI {
+    decoder "Sti";
+    family legacy;
+    modes(16, 32, 64);
+    prefix lock forbidden;
+    prefix rep optional;
+    prefix repne optional;
+    lowering privileged_system;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read_write system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+}
+form CLAC for CLAC {
+    decoder "Clac";
+    family legacy;
+    modes(16, 32, 64);
+    features(smap);
+    prefix lock forbidden;
+    lowering privileged_system;
+    implicit "RFLAGS_CONTROL" reg read_write system : bits<64>;
+}
+form STAC for STAC {
+    decoder "Stac";
+    family legacy;
+    modes(16, 32, 64);
+    features(smap);
+    prefix lock forbidden;
+    lowering privileged_system;
+    implicit "RFLAGS_CONTROL" reg read_write system : bits<64>;
+}
+// Descriptor-table register loads and stores. The pseudo-descriptor is 6 bytes
+// (16-bit limit, 32-bit base) outside 64-bit mode -- the o16 spelling still
+// transfers all 6 bytes, 286-style base truncation being the opaque state
+// boundary's concern -- and 10 bytes (64-bit base) in 64-bit mode.
+form SGDT_M1632_16 for SGDT {
+    decoder "Sgdt_m1632_16";
+    family legacy;
+    modes(16, 32);
+    lowering system_state;
+    operand 0 write mem any : bits<48>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form SGDT_M1632 for SGDT {
+    decoder "Sgdt_m1632";
+    family legacy;
+    modes(16, 32);
+    lowering system_state;
+    operand 0 write mem any : bits<48>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form SGDT_M1664 for SGDT {
+    decoder "Sgdt_m1664";
+    family legacy;
+    modes(64);
+    lowering system_state;
+    operand 0 write mem any : bits<80>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form SIDT_M1632_16 for SIDT {
+    decoder "Sidt_m1632_16";
+    family legacy;
+    modes(16, 32);
+    lowering system_state;
+    operand 0 write mem any : bits<48>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form SIDT_M1632 for SIDT {
+    decoder "Sidt_m1632";
+    family legacy;
+    modes(16, 32);
+    lowering system_state;
+    operand 0 write mem any : bits<48>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form SIDT_M1664 for SIDT {
+    decoder "Sidt_m1664";
+    family legacy;
+    modes(64);
+    lowering system_state;
+    operand 0 write mem any : bits<80>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form LGDT_M1632_16 for LGDT {
+    decoder "Lgdt_m1632_16";
+    family legacy;
+    modes(16, 32);
+    lowering privileged_system;
+    operand 0 read mem any : bits<48>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form LGDT_M1632 for LGDT {
+    decoder "Lgdt_m1632";
+    family legacy;
+    modes(16, 32);
+    lowering privileged_system;
+    operand 0 read mem any : bits<48>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form LGDT_M1664 for LGDT {
+    decoder "Lgdt_m1664";
+    family legacy;
+    modes(64);
+    lowering privileged_system;
+    operand 0 read mem any : bits<80>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form LIDT_M1632_16 for LIDT {
+    decoder "Lidt_m1632_16";
+    family legacy;
+    modes(16, 32);
+    lowering privileged_system;
+    operand 0 read mem any : bits<48>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form LIDT_M1632 for LIDT {
+    decoder "Lidt_m1632";
+    family legacy;
+    modes(16, 32);
+    lowering privileged_system;
+    operand 0 read mem any : bits<48>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form LIDT_M1664 for LIDT {
+    decoder "Lidt_m1664";
+    family legacy;
+    modes(64);
+    lowering privileged_system;
+    operand 0 read mem any : bits<80>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+// INVLPG only names a linear address; it performs no data access.
+form INVLPG_M for INVLPG {
+    decoder "Invlpg_m";
+    family legacy;
+    modes(16, 32, 64);
+    lowering privileged_system;
+    operand 0 address mem any : bits<64>;
+    address operand 0 memory sizes(16, 32, 64) override optional;
+}
+form INVPCID_R32_M128 for INVPCID {
+    decoder "Invpcid_r32_m128";
+    family legacy;
+    modes(16, 32);
+    features(invpcid);
+    lowering privileged_system;
+    operand 0 read reg gpr : bits<32>;
+    operand 1 read mem any : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form INVPCID_R64_M128 for INVPCID {
+    decoder "Invpcid_r64_m128";
+    family legacy;
+    modes(64);
+    features(invpcid);
+    lowering privileged_system;
+    operand 0 read reg gpr : bits<64>;
+    operand 1 read mem any : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}

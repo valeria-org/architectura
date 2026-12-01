@@ -1,0 +1,533 @@
+language asem 1.0;
+module arm64.sme_tile;
+// The ZA bank, `sme_access` (REQUIRE_* bits: 1 ZA, 2 streaming, 32 SME2p1,
+// 64 SME2) and `zero_upper_row` are shared SME declarations.
+import "sme_common.asem";
+// SME ZA tile-slice moves: MOVA/MOVAZ between one Z register and a tile
+// slice, LD1{B,H,W,D,Q}/ST1{B,H,W,D,Q} of one tile slice, LDR/STR of one ZA
+// array vector, and the SME2 two/four-register MOVA/MOVAZ tile groups.
+// Arm 2026-03 pseudocode (CheckStreamingSVEAndZAEnabled, ZAslice, ZAvector):
+// https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+// https://www.scs.stanford.edu/~zyedidia/arm64/shared_pseudocode.html
+// ZA is 256 physical 2048-bit rows. Horizontal slice s of tile t of a
+// `bits`-element view is row s * (bits / 8) + t; element e of the slice is
+// element e of that row. The slice index is (Ws + offset) modulo the SVL/bits
+// slices of a tile. Bytes above the runtime SVL are SVEZEROUPPER storage: Z
+// destination elements past the SVL follow the SVE choice, ZA rows the SME
+// one, each drawn once per instruction.
+// The tile number and slice offset are instruction fields: the 4-bit
+// ZA<tile>:<offset> field holds the tile in its high bits and the offset in
+// the low `shift` = 4 - log2(bits / 8) bits.
+
+// `rows`: the SVL/bits slices of one tile (also its elements per slice);
+// `modulus`: the same count, at least 1, for the slice-index wrap.
+fragment slice_geometry(bits: const, svl: bits<16>) -> (rows, modulus, svl_bytes) {
+    let rows = const bits : bits<16>;
+    let rows = binop udiv(svl, rows) : bits<16>;
+    let modulus = zext(rows) : bits<32>;
+    let one = const 1 : bits<32>;
+    let modulus = binop umax(modulus, one) : bits<32>;
+    let three = const 3 : bits<16>;
+    let svl_bytes = binop lshr(svl, three) : bits<16>;
+}
+
+// The slice index (base + offset) mod modulus.
+fragment slice_index(base: bits<32>, offset: const, modulus: bits<32>) -> (slice) {
+    let sum = const offset : bits<32>;
+    let sum = binop add(base, sum) : bits<32>;
+    let sum = binop urem(sum, modulus) : bits<32>;
+    let slice = trunc(sum) : bits<16>;
+}
+
+// The physical row of horizontal slice `slice` of tile `tile`.
+fragment slice_row(slice: bits<16>, tile: const, bits: const) -> (row) {
+    let tiles = const lit(div(bits, 8)) : bits<16>;
+    let position = binop mul(slice, tiles) : bits<16>;
+    let first = const tile : bits<16>;
+    let position = binop add(position, first) : bits<16>;
+    let row = trunc(position) : bits<8>;
+}
+
+// Copy the horizontal slice in `copy` into `merged`, one element per lane:
+// active elements below `rows` take the slice element, inactive ones keep
+// `merged`, and elements at or above `rows` follow the SVE upper-storage
+// choice. `clear` (MOVAZ) has no governing predicate and zeroes the slice in
+// `cells`.
+fragment slice_to_vector(cells: inout bits<2048>, copy: bits<2048>, merged: inout bits<2048>, predicate: value, rows: bits<16>, zero: value, zero_upper: bits<1>, bits: const, clear: const) {
+    static for lane in 0 .. lit(div(2048, bits)) {
+        let index = const lane : bits<16>;
+        let inside = cmp ult(index, rows);
+        static if clear {
+            let active = snapshot(inside) : bits<1>;
+        } else {
+            let active = vec_extract(predicate, lit(mul(lane, div(bits, 8)))) : bits<1>;
+            let active = binop and(inside, active) : bits<1>;
+        }
+        let element = vec_extract(copy, lane) : bits<bits>;
+        let prior = vec_extract(merged, lane) : bits<bits>;
+        let outside = select(zero_upper, zero, prior);
+        let outside = select(inside, prior, outside);
+        let value = select(active, element, outside);
+        let merged = vec_insert(merged, value, lane);
+        static if clear {
+            let old = vec_extract(cells, lane) : bits<bits>;
+            let old = select(inside, zero, old);
+            let cells = vec_insert(cells, old, lane);
+        }
+    }
+}
+
+// Merge `source` into the horizontal slice `cells`: active elements below
+// `rows` take the source element.
+fragment vector_to_slice(cells: inout bits<2048>, source: bits<2048>, predicate: bits<256>, rows: bits<16>, bits: const) {
+    static for lane in 0 .. lit(div(2048, bits)) {
+        let index = const lane : bits<16>;
+        let inside = cmp ult(index, rows);
+        let active = vec_extract(predicate, lit(mul(lane, div(bits, 8)))) : bits<1>;
+        let active = binop and(inside, active) : bits<1>;
+        let element = vec_extract(source, lane) : bits<bits>;
+        let old = vec_extract(cells, lane) : bits<bits>;
+        let value = select(active, element, old);
+        let cells = vec_insert(cells, value, lane);
+    }
+}
+
+// Element `slice` of the row `cells` (a vertical slice's cell), read
+// through typed 512-bit chunks so no shift leaves its chunk.
+fragment column_element(cells: bits<2048>, slice: bits<16>, bits: const) -> (element) {
+    let width = const bits : bits<16>;
+    let position = binop mul(slice, width) : bits<16>;
+    let nine = const 9 : bits<16>;
+    let chunk = binop lshr(position, nine) : bits<16>;
+    let low = const 511 : bits<16>;
+    let offset = binop and(position, low) : bits<16>;
+    let shift = zext(offset) : bits<512>;
+    let part = vec_extract(cells, 0) : bits<512>;
+    static for index in {1 .. 4} {
+        let which = const index : bits<16>;
+        let hit = cmp eq(chunk, which);
+        let candidate = vec_extract(cells, index) : bits<512>;
+        let part = select(hit, candidate, part);
+    }
+    let part = binop lshr(part, shift) : bits<512>;
+    let element = trunc(part) : bits<bits>;
+}
+
+// Insert `element` as element `slice` of the row `cells` when `active`,
+// through the same 512-bit chunks.
+fragment insert_column(cells: inout bits<2048>, element: value, slice: bits<16>, active: bits<1>, bits: const) {
+    let width = const bits : bits<16>;
+    let position = binop mul(slice, width) : bits<16>;
+    let nine = const 9 : bits<16>;
+    let chunk = binop lshr(position, nine) : bits<16>;
+    let low = const 511 : bits<16>;
+    let offset = binop and(position, low) : bits<16>;
+    let limit = const lit(sub(512, bits)) : bits<16>;
+    let offset = binop umin(offset, limit) : bits<16>;
+    let shift = zext(offset) : bits<512>;
+    let value = zext(element) : bits<512>;
+    let value = binop shl(value, shift) : bits<512>;
+    let one = const 1 : bits<512>;
+    let keep = const bits : bits<512>;
+    let keep = binop shl(one, keep) : bits<512>;
+    let keep = binop sub(keep, one) : bits<512>;
+    let keep = binop shl(keep, shift) : bits<512>;
+    let keep = unop not(keep) : bits<512>;
+    static for index in {0 .. 4} {
+        let which = const index : bits<16>;
+        let hit = cmp eq(chunk, which);
+        let hit = binop and(hit, active) : bits<1>;
+        let old = vec_extract(cells, index) : bits<512>;
+        let merged = binop and(old, keep) : bits<512>;
+        let merged = binop or(merged, value) : bits<512>;
+        let merged = select(hit, merged, old);
+        let cells = vec_insert(cells, merged, index);
+    }
+}
+
+// Vertical slice `slice` of tile `tile`: element `lane` is element `slice`
+// of row tile + lane * bits/8, one row per lane. The element semantics are
+// those of `slice_to_vector`; `clear` also zeroes the cell, and a row is
+// written back only below `rows` (`zero_upper_za` and `svl_bytes` serve
+// that write and are unused otherwise).
+fragment column_to_vector(merged: inout bits<2048>, predicate: value, rows: bits<16>, slice: bits<16>, zero: value, zero_upper: bits<1>, zero_upper_za: bits<1>, svl_bytes: bits<16>, tile: const, bits: const, clear: const) {
+    static for lane in 0 .. lit(div(2048, bits)) {
+        let cells = read reg ZA[add(tile, mul(lane, div(bits, 8)))] : bits<2048>;
+        let index = const lane : bits<16>;
+        let inside = cmp ult(index, rows);
+        static if clear {
+            let active = snapshot(inside) : bits<1>;
+        } else {
+            let active = vec_extract(predicate, lit(mul(lane, div(bits, 8)))) : bits<1>;
+            let active = binop and(inside, active) : bits<1>;
+        }
+        expand column_element(cells, slice, bits) -> (element);
+        let prior = vec_extract(merged, lane) : bits<bits>;
+        let outside = select(zero_upper, zero, prior);
+        let outside = select(inside, prior, outside);
+        let value = select(active, element, outside);
+        let merged = vec_insert(merged, value, lane);
+        static if clear {
+            expand insert_column(inout cells, zero, slice, active, bits);
+            expand zero_upper_row(inout cells, svl_bytes, zero_upper_za);
+            when inside {
+                write reg ZA[add(tile, mul(lane, div(bits, 8)))] <- cells : bits<2048>;
+            }
+        }
+    }
+}
+
+// Merge `source` into vertical slice `slice` of tile `tile`.
+fragment vector_to_column(source: bits<2048>, predicate: bits<256>, rows: bits<16>, slice: bits<16>, zero_upper: bits<1>, svl_bytes: bits<16>, tile: const, bits: const) {
+    static for lane in 0 .. lit(div(2048, bits)) {
+        let cells = read reg ZA[add(tile, mul(lane, div(bits, 8)))] : bits<2048>;
+        let index = const lane : bits<16>;
+        let inside = cmp ult(index, rows);
+        let active = vec_extract(predicate, lit(mul(lane, div(bits, 8)))) : bits<1>;
+        let active = binop and(inside, active) : bits<1>;
+        let element = vec_extract(source, lane) : bits<bits>;
+        expand insert_column(inout cells, element, slice, active, bits);
+        expand zero_upper_row(inout cells, svl_bytes, zero_upper);
+        when inside {
+            write reg ZA[add(tile, mul(lane, div(bits, 8)))] <- cells : bits<2048>;
+        }
+    }
+}
+
+// Move tile slice `slice` of tile `tile` (horizontal or `vertical`) into
+// `merged`; `clear` zeroes the slice. The SME choice `zero_upper_za` and
+// `svl_bytes` serve the `clear` write-back.
+fragment tile_slice_to_vector(merged: inout bits<2048>, predicate: value, rows: bits<16>, slice: bits<16>, zero: value, zero_upper: bits<1>, zero_upper_za: bits<1>, svl_bytes: bits<16>, tile: const, bits: const, clear: const, vertical: const) {
+    static if vertical {
+        expand column_to_vector(inout merged, predicate, rows, slice, zero, zero_upper, zero_upper_za, svl_bytes, tile, bits, clear);
+    } else {
+        expand slice_row(slice, tile, bits) -> (row);
+        let cells = read reg ZA[row] : bits<2048>;
+        let copy = snapshot(cells) : bits<2048>;
+        expand slice_to_vector(inout cells, copy, inout merged, predicate, rows, zero, zero_upper, bits, clear);
+        static if clear {
+            expand zero_upper_row(inout cells, svl_bytes, zero_upper_za);
+            write reg ZA[row] <- cells : bits<2048>;
+        }
+    }
+}
+
+// Merge `source` into tile slice `slice` of tile `tile`.
+fragment vector_to_tile_slice(source: bits<2048>, predicate: bits<256>, rows: bits<16>, slice: bits<16>, zero_upper: bits<1>, svl_bytes: bits<16>, tile: const, bits: const, vertical: const) {
+    static if vertical {
+        expand vector_to_column(source, predicate, rows, slice, zero_upper, svl_bytes, tile, bits);
+    } else {
+        expand slice_row(slice, tile, bits) -> (row);
+        let cells = read reg ZA[row] : bits<2048>;
+        expand vector_to_slice(inout cells, source, predicate, rows, bits);
+        expand zero_upper_row(inout cells, svl_bytes, zero_upper);
+        write reg ZA[row] <- cells : bits<2048>;
+    }
+}
+
+// Base address of the transfer: LD1/ST1 [Xn, Xm, LSL #s] (operand 2) or
+// LDR/STR [Xn, #imm, MUL VL] (operand 1, `whole`), whose immediate counts
+// SVL-byte vectors.
+fragment transfer_address(whole: const, svl_bytes: bits<16>) -> (address) {
+    static if whole {
+        let address = memory_base operand 1;
+        let offset = const mem_disp(1) : bits<64>;
+        let scale = zext(svl_bytes) : bits<64>;
+        let offset = binop mul(offset, scale) : bits<64>;
+    } else {
+        let address = memory_base operand 2;
+        let offset = const mem_disp(2) : bits<64>;
+        let scale = memory_index operand 2;
+        let step = const mem_scale(2) : bits<64>;
+        let scale = binop mul(scale, step) : bits<64>;
+        let offset = binop add(offset, scale) : bits<64>;
+    }
+    let address = binop add(address, offset) : bits<64>;
+}
+
+// Element `lane` of the slice lives at address + lane * bits/8; it is
+// transferred when below `rows` and active. All loads are captured before
+// any ZA write; all store sources before any memory event.
+fragment load_slice_elements(address: bits<64>, rows: bits<16>, predicate: bits<256>, buffer: inout bits<2048>, bits: const) {
+    static for lane in 0 .. lit(div(2048, bits)) {
+        let index = const lane : bits<16>;
+        let inside = cmp ult(index, rows);
+        let active = vec_extract(predicate, lit(mul(lane, div(bits, 8)))) : bits<1>;
+        let active = binop and(inside, active) : bits<1>;
+        let step = const lit(mul(lane, div(bits, 8))) : bits<64>;
+        let element_address = binop add(address, step) : bits<64>;
+        let value = load_cond(element_address, active) : bits<bits>;
+        let buffer = vec_insert(buffer, value, lane);
+    }
+}
+
+fragment store_slice_elements(address: bits<64>, rows: bits<16>, predicate: bits<256>, buffer: bits<2048>, bits: const) {
+    static for lane in 0 .. lit(div(2048, bits)) {
+        let index = const lane : bits<16>;
+        let inside = cmp ult(index, rows);
+        let active = vec_extract(predicate, lit(mul(lane, div(bits, 8)))) : bits<1>;
+        let active = binop and(inside, active) : bits<1>;
+        let step = const lit(mul(lane, div(bits, 8))) : bits<64>;
+        let element_address = binop add(address, step) : bits<64>;
+        let value = vec_extract(buffer, lane) : bits<bits>;
+        store_cond(element_address, value, active);
+    }
+}
+
+// MOVA Zd.T, Pg/M, ZAt<HV>.T[Ws, off] (operands Zd, Pg, slice) and
+// MOVAZ Zd.T, ZAt<HV>.T[Ws, off] (`clear`: operands Zd, slice; no
+// governing predicate), whose ZA<tile>:<offset> field is insn<8:5>. MOVAZ
+// also zeroes the slice. REQUIRE_ZA | REQUIRE_STREAMING (| REQUIRE_SME2P1).
+template tile_to_vector(bits: width, shift: width, clear: width, vertical: width) @identity("aarch64.sme.mova.tile") {
+    static if clear {
+        expand sme_access(35, 8) -> (svl);
+    } else {
+        expand sme_access(3, 8) -> (svl);
+    }
+    expand slice_geometry(bits, svl) -> (rows, modulus, svl_bytes);
+    let base = read operand sub(2, clear) : bits<32>;
+    expand slice_index(base, and(shr(insn_word, 5), mask(shift)), modulus) -> (slice);
+    let zero = const 0 : bits<bits>;
+    let merged = read operand 0 : bits<2048>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 0x5356455a45524f55 : bits<1>;
+    static if clear {
+        let zero_upper_za = choose constrained_unpredictable scope instruction_execution key 0x534d455a45524f55 : bits<1>;
+        expand tile_slice_to_vector(inout merged, zero, rows, slice, zero, zero_upper, zero_upper_za, svl_bytes, shr(and(shr(insn_word, 5), 15), shift), bits, 1, vertical);
+    } else {
+        let predicate = read operand 1 : bits<256>;
+        expand tile_slice_to_vector(inout merged, predicate, rows, slice, zero, zero_upper, zero_upper, svl_bytes, shr(and(shr(insn_word, 5), 15), shift), bits, 0, vertical);
+    }
+    write operand 0 <- merged;
+    finish fallthrough;
+}
+
+// MOVA ZAd<HV>.T[Ws, off], Pg/M, Zn.T (operands slice, Pg, Zn); the
+// ZA<tile>:<offset> field is insn<3:0>. REQUIRE_ZA | REQUIRE_STREAMING.
+template vector_to_tile(bits: width, shift: width, vertical: width) @identity("aarch64.sme.mova.tile") {
+    expand sme_access(3, 8) -> (svl);
+    expand slice_geometry(bits, svl) -> (rows, modulus, svl_bytes);
+    let base = read operand 0 : bits<32>;
+    expand slice_index(base, and(insn_word, mask(shift)), modulus) -> (slice);
+    let predicate = read operand 1 : bits<256>;
+    let source = read operand 2 : bits<2048>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 0x534d455a45524f55 : bits<1>;
+    expand vector_to_tile_slice(source, predicate, rows, slice, zero_upper, svl_bytes, shr(and(insn_word, 15), shift), bits, vertical);
+    finish fallthrough;
+}
+
+// LD1<T> {ZAt<HV>.T[Ws, off]}, Pg/Z, [Xn, Xm, LSL #s] (operands slice, Pg,
+// address; ZA<tile>:<offset> field insn<3:0>) and, `whole`, LDR ZA[Wv, off],
+// [Xn, #off, MUL VL] (operands vector, address; offset insn<3:0>, an all-true
+// byte predicate). Inactive elements load zero; the loaded slice is then
+// written whole. REQUIRE_ZA (| REQUIRE_STREAMING).
+template load_tile(bits: width, shift: width, whole: width, vertical: width) @identity("aarch64.sme.mova.tile") {
+    static if whole {
+        expand sme_access(1, 8) -> (svl);
+    } else {
+        expand sme_access(3, 8) -> (svl);
+    }
+    expand slice_geometry(bits, svl) -> (rows, modulus, svl_bytes);
+    let base = read operand 0 : bits<32>;
+    expand slice_index(base, and(insn_word, mask(shift)), modulus) -> (slice);
+    static if whole {
+        let predicate = const -1 : bits<256>;
+    } else {
+        let predicate = read operand 1 : bits<256>;
+    }
+    let buffer = const 0 : bits<2048>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 0x534d455a45524f55 : bits<1>;
+    expand transfer_address(whole, svl_bytes) -> (address);
+    expand load_slice_elements(address, rows, predicate, inout buffer, bits);
+    let predicate = const -1 : bits<256>;
+    expand vector_to_tile_slice(buffer, predicate, rows, slice, zero_upper, svl_bytes, shr(and(insn_word, 15), shift), bits, vertical);
+    finish fallthrough;
+}
+
+// ST1<T> {ZAt<HV>.T[Ws, off]}, Pg, [Xn, Xm, LSL #s] and, `whole`, STR
+// ZA[Wv, off], [Xn, #off, MUL VL]: the slice is staged through a zeroed
+// vector buffer, then active elements below the SVL are stored.
+template store_tile(bits: width, shift: width, whole: width, vertical: width) @identity("aarch64.sme.mova.tile") {
+    transaction permitted_memory_subset;
+    static if whole {
+        expand sme_access(1, 8) -> (svl);
+    } else {
+        expand sme_access(3, 8) -> (svl);
+    }
+    expand slice_geometry(bits, svl) -> (rows, modulus, svl_bytes);
+    let base = read operand 0 : bits<32>;
+    expand slice_index(base, and(insn_word, mask(shift)), modulus) -> (slice);
+    let zero = const 0 : bits<bits>;
+    static if whole {
+        let predicate = const -1 : bits<256>;
+    } else {
+        let predicate = read operand 1 : bits<256>;
+    }
+    let buffer = const 0 : bits<2048>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 0x5356455a45524f55 : bits<1>;
+    expand tile_slice_to_vector(inout buffer, predicate, rows, slice, zero, zero_upper, zero_upper, svl_bytes, shr(and(insn_word, 15), shift), bits, 0, vertical);
+    expand transfer_address(whole, svl_bytes) -> (address);
+    expand store_slice_elements(address, rows, predicate, buffer, bits);
+    finish fallthrough;
+}
+
+// SME2 MOVA/MOVAZ { Zd1.T-Zdn.T }, ZAt<HV>.T[Ws, off:off+span-1] (operands
+// the `span` Z registers, then the slice): the field insn<7:5> holds the
+// tile above the `shift`-bit offset, which counts `span`-slice groups;
+// Ws is aligned down to `span`. Each member moves one slice, unpredicated.
+// REQUIRE_ZA | REQUIRE_STREAMING | REQUIRE_SME2 (| REQUIRE_SME2P1); the
+// group must fit a tile row (SVL >= bits * span).
+template group_to_vector(bits: width, span: width, shift: width, clear: width, vertical: width) @identity("aarch64.sme.tile.group_move") {
+    static if clear {
+        expand sme_access(99, 8) -> (svl);
+    } else {
+        expand sme_access(67, 8) -> (svl);
+    }
+    let minimum = const lit(mul(bits, span)) : bits<16>;
+    let too_small = cmp ult(svl, minimum);
+    fault UNDEFINED when too_small;
+    let base = read operand span : bits<32>;
+    let alignment = const sub(0, span) : bits<32>;
+    let base = binop and(base, alignment) : bits<32>;
+    expand slice_geometry(bits, svl) -> (rows, modulus, svl_bytes);
+    let zero = const 0 : bits<bits>;
+    static if eq(clear, 0) {
+        let predicate = const -1 : bits<256>;
+    }
+    static for member in {0 .. span} {
+        expand slice_index(base, add(mul(and(shr(insn_word, 5), mask(shift)), span), member), modulus) -> (slice);
+        let merged = read operand member : bits<2048>;
+        let zero_upper = choose constrained_unpredictable scope instruction_execution key 0x5356455a45524f55 : bits<1>;
+        static if clear {
+            let zero_upper_za = choose constrained_unpredictable scope instruction_execution key 0x534d455a45524f55 : bits<1>;
+            expand tile_slice_to_vector(inout merged, zero, rows, slice, zero, zero_upper, zero_upper_za, svl_bytes, shr(and(shr(insn_word, 5), 7), shift), bits, 1, vertical);
+        } else {
+            expand tile_slice_to_vector(inout merged, predicate, rows, slice, zero, zero_upper, zero_upper, svl_bytes, shr(and(shr(insn_word, 5), 7), shift), bits, 0, vertical);
+        }
+        write operand member <- merged;
+    }
+    finish fallthrough;
+}
+
+// SME2 MOVA ZAd<HV>.T[Ws, off:off+span-1], { Zn1.T-Znn.T } (operands the
+// slice, then the `span` Z registers; field insn<2:0>).
+template group_to_tile(bits: width, span: width, shift: width, vertical: width) @identity("aarch64.sme.tile.group_move") {
+    expand sme_access(67, 8) -> (svl);
+    let minimum = const lit(mul(bits, span)) : bits<16>;
+    let too_small = cmp ult(svl, minimum);
+    fault UNDEFINED when too_small;
+    let base = read operand 0 : bits<32>;
+    let alignment = const sub(0, span) : bits<32>;
+    let base = binop and(base, alignment) : bits<32>;
+    expand slice_geometry(bits, svl) -> (rows, modulus, svl_bytes);
+    let predicate = const -1 : bits<256>;
+    static for member in {0 .. span} {
+        expand slice_index(base, add(mul(and(insn_word, mask(shift)), span), member), modulus) -> (slice);
+        let source = read operand add(member, 1) : bits<2048>;
+        let zero_upper = choose constrained_unpredictable scope instruction_execution key 0x534d455a45524f55 : bits<1>;
+        expand vector_to_tile_slice(source, predicate, rows, slice, zero_upper, svl_bytes, shr(and(insn_word, 7), shift), bits, vertical);
+    }
+    finish fallthrough;
+}
+
+// Routes: <mnemonic>[.g<span>].<tz|zt>.<h|v>.<bits>; LD1/ST1 <h|v>.<bits>.
+// Element sizes 8..128 have single-slice field shift 4..0.
+program MOVA_TZ_H_8 route "MOVA.tz.h.8" = tile_to_vector(8, 4, 0, 0);
+program MOVA_TZ_H_16 route "MOVA.tz.h.16" = tile_to_vector(16, 3, 0, 0);
+program MOVA_TZ_H_32 route "MOVA.tz.h.32" = tile_to_vector(32, 2, 0, 0);
+program MOVA_TZ_H_64 route "MOVA.tz.h.64" = tile_to_vector(64, 1, 0, 0);
+program MOVA_TZ_H_128 route "MOVA.tz.h.128" = tile_to_vector(128, 0, 0, 0);
+program MOVAZ_TZ_H_8 @identity("aarch64.sme.movaz.tile") route "MOVAZ.tz.h.8" = tile_to_vector(8, 4, 1, 0);
+program MOVAZ_TZ_H_16 @identity("aarch64.sme.movaz.tile") route "MOVAZ.tz.h.16" = tile_to_vector(16, 3, 1, 0);
+program MOVAZ_TZ_H_32 @identity("aarch64.sme.movaz.tile") route "MOVAZ.tz.h.32" = tile_to_vector(32, 2, 1, 0);
+program MOVAZ_TZ_H_64 @identity("aarch64.sme.movaz.tile") route "MOVAZ.tz.h.64" = tile_to_vector(64, 1, 1, 0);
+program MOVAZ_TZ_H_128 @identity("aarch64.sme.movaz.tile") route "MOVAZ.tz.h.128" = tile_to_vector(128, 0, 1, 0);
+program MOVA_ZT_H_8 route "MOVA.zt.h.8" = vector_to_tile(8, 4, 0);
+program MOVA_ZT_H_16 route "MOVA.zt.h.16" = vector_to_tile(16, 3, 0);
+program MOVA_ZT_H_32 route "MOVA.zt.h.32" = vector_to_tile(32, 2, 0);
+program MOVA_ZT_H_64 route "MOVA.zt.h.64" = vector_to_tile(64, 1, 0);
+program MOVA_ZT_H_128 route "MOVA.zt.h.128" = vector_to_tile(128, 0, 0);
+program LD1_H_8 route "LD1.h.8" = load_tile(8, 4, 0, 0);
+program LD1_H_16 route "LD1.h.16" = load_tile(16, 3, 0, 0);
+program LD1_H_32 route "LD1.h.32" = load_tile(32, 2, 0, 0);
+program LD1_H_64 route "LD1.h.64" = load_tile(64, 1, 0, 0);
+program LD1_H_128 route "LD1.h.128" = load_tile(128, 0, 0, 0);
+program ST1_H_8 route "ST1.h.8" = store_tile(8, 4, 0, 0);
+program ST1_H_16 route "ST1.h.16" = store_tile(16, 3, 0, 0);
+program ST1_H_32 route "ST1.h.32" = store_tile(32, 2, 0, 0);
+program ST1_H_64 route "ST1.h.64" = store_tile(64, 1, 0, 0);
+program ST1_H_128 route "ST1.h.128" = store_tile(128, 0, 0, 0);
+program LDR_ZA route "LDR.za" = load_tile(8, 4, 1, 0);
+program STR_ZA route "STR.za" = store_tile(8, 4, 1, 0);
+program MOVA_G2_TZ_H_8 route "MOVA.g2.tz.h.8" = group_to_vector(8, 2, 3, 0, 0);
+program MOVA_G2_TZ_H_16 route "MOVA.g2.tz.h.16" = group_to_vector(16, 2, 2, 0, 0);
+program MOVA_G2_TZ_H_32 route "MOVA.g2.tz.h.32" = group_to_vector(32, 2, 1, 0, 0);
+program MOVA_G2_TZ_H_64 route "MOVA.g2.tz.h.64" = group_to_vector(64, 2, 0, 0, 0);
+program MOVA_G4_TZ_H_8 route "MOVA.g4.tz.h.8" = group_to_vector(8, 4, 2, 0, 0);
+program MOVA_G4_TZ_H_16 route "MOVA.g4.tz.h.16" = group_to_vector(16, 4, 1, 0, 0);
+program MOVA_G4_TZ_H_32 route "MOVA.g4.tz.h.32" = group_to_vector(32, 4, 0, 0, 0);
+program MOVA_G4_TZ_H_64 route "MOVA.g4.tz.h.64" = group_to_vector(64, 4, 0, 0, 0);
+program MOVAZ_G2_TZ_H_8 route "MOVAZ.g2.tz.h.8" = group_to_vector(8, 2, 3, 1, 0);
+program MOVAZ_G2_TZ_H_16 route "MOVAZ.g2.tz.h.16" = group_to_vector(16, 2, 2, 1, 0);
+program MOVAZ_G2_TZ_H_32 route "MOVAZ.g2.tz.h.32" = group_to_vector(32, 2, 1, 1, 0);
+program MOVAZ_G2_TZ_H_64 route "MOVAZ.g2.tz.h.64" = group_to_vector(64, 2, 0, 1, 0);
+program MOVAZ_G4_TZ_H_8 route "MOVAZ.g4.tz.h.8" = group_to_vector(8, 4, 2, 1, 0);
+program MOVAZ_G4_TZ_H_16 route "MOVAZ.g4.tz.h.16" = group_to_vector(16, 4, 1, 1, 0);
+program MOVAZ_G4_TZ_H_32 route "MOVAZ.g4.tz.h.32" = group_to_vector(32, 4, 0, 1, 0);
+program MOVAZ_G4_TZ_H_64 route "MOVAZ.g4.tz.h.64" = group_to_vector(64, 4, 0, 1, 0);
+program MOVA_G2_ZT_H_8 route "MOVA.g2.zt.h.8" = group_to_tile(8, 2, 3, 0);
+program MOVA_G2_ZT_H_16 route "MOVA.g2.zt.h.16" = group_to_tile(16, 2, 2, 0);
+program MOVA_G2_ZT_H_32 route "MOVA.g2.zt.h.32" = group_to_tile(32, 2, 1, 0);
+program MOVA_G2_ZT_H_64 route "MOVA.g2.zt.h.64" = group_to_tile(64, 2, 0, 0);
+program MOVA_G4_ZT_H_8 route "MOVA.g4.zt.h.8" = group_to_tile(8, 4, 2, 0);
+program MOVA_G4_ZT_H_16 route "MOVA.g4.zt.h.16" = group_to_tile(16, 4, 1, 0);
+program MOVA_G4_ZT_H_32 route "MOVA.g4.zt.h.32" = group_to_tile(32, 4, 0, 0);
+program MOVA_G4_ZT_H_64 route "MOVA.g4.zt.h.64" = group_to_tile(64, 4, 0, 0);
+program MOVA_TZ_V_8 route "MOVA.tz.v.8" = tile_to_vector(8, 4, 0, 1);
+program MOVA_TZ_V_16 route "MOVA.tz.v.16" = tile_to_vector(16, 3, 0, 1);
+program MOVA_TZ_V_32 route "MOVA.tz.v.32" = tile_to_vector(32, 2, 0, 1);
+program MOVA_TZ_V_64 route "MOVA.tz.v.64" = tile_to_vector(64, 1, 0, 1);
+program MOVA_TZ_V_128 route "MOVA.tz.v.128" = tile_to_vector(128, 0, 0, 1);
+program MOVAZ_TZ_V_8 @identity("aarch64.sme.movaz.tile") route "MOVAZ.tz.v.8" = tile_to_vector(8, 4, 1, 1);
+program MOVAZ_TZ_V_16 @identity("aarch64.sme.movaz.tile") route "MOVAZ.tz.v.16" = tile_to_vector(16, 3, 1, 1);
+program MOVAZ_TZ_V_32 @identity("aarch64.sme.movaz.tile") route "MOVAZ.tz.v.32" = tile_to_vector(32, 2, 1, 1);
+program MOVAZ_TZ_V_64 @identity("aarch64.sme.movaz.tile") route "MOVAZ.tz.v.64" = tile_to_vector(64, 1, 1, 1);
+program MOVAZ_TZ_V_128 @identity("aarch64.sme.movaz.tile") route "MOVAZ.tz.v.128" = tile_to_vector(128, 0, 1, 1);
+program MOVA_ZT_V_8 route "MOVA.zt.v.8" = vector_to_tile(8, 4, 1);
+program MOVA_ZT_V_16 route "MOVA.zt.v.16" = vector_to_tile(16, 3, 1);
+program MOVA_ZT_V_32 route "MOVA.zt.v.32" = vector_to_tile(32, 2, 1);
+program MOVA_ZT_V_64 route "MOVA.zt.v.64" = vector_to_tile(64, 1, 1);
+program MOVA_ZT_V_128 route "MOVA.zt.v.128" = vector_to_tile(128, 0, 1);
+program LD1_V_8 route "LD1.v.8" = load_tile(8, 4, 0, 1);
+program LD1_V_16 route "LD1.v.16" = load_tile(16, 3, 0, 1);
+program LD1_V_32 route "LD1.v.32" = load_tile(32, 2, 0, 1);
+program LD1_V_64 route "LD1.v.64" = load_tile(64, 1, 0, 1);
+program LD1_V_128 route "LD1.v.128" = load_tile(128, 0, 0, 1);
+program ST1_V_8 route "ST1.v.8" = store_tile(8, 4, 0, 1);
+program ST1_V_16 route "ST1.v.16" = store_tile(16, 3, 0, 1);
+program ST1_V_32 route "ST1.v.32" = store_tile(32, 2, 0, 1);
+program ST1_V_64 route "ST1.v.64" = store_tile(64, 1, 0, 1);
+program ST1_V_128 route "ST1.v.128" = store_tile(128, 0, 0, 1);
+program MOVA_G2_TZ_V_8 route "MOVA.g2.tz.v.8" = group_to_vector(8, 2, 3, 0, 1);
+program MOVA_G2_TZ_V_16 route "MOVA.g2.tz.v.16" = group_to_vector(16, 2, 2, 0, 1);
+program MOVA_G2_TZ_V_32 route "MOVA.g2.tz.v.32" = group_to_vector(32, 2, 1, 0, 1);
+program MOVA_G2_TZ_V_64 route "MOVA.g2.tz.v.64" = group_to_vector(64, 2, 0, 0, 1);
+program MOVA_G4_TZ_V_8 route "MOVA.g4.tz.v.8" = group_to_vector(8, 4, 2, 0, 1);
+program MOVA_G4_TZ_V_16 route "MOVA.g4.tz.v.16" = group_to_vector(16, 4, 1, 0, 1);
+program MOVA_G4_TZ_V_32 route "MOVA.g4.tz.v.32" = group_to_vector(32, 4, 0, 0, 1);
+program MOVA_G4_TZ_V_64 route "MOVA.g4.tz.v.64" = group_to_vector(64, 4, 0, 0, 1);
+program MOVAZ_G2_TZ_V_8 route "MOVAZ.g2.tz.v.8" = group_to_vector(8, 2, 3, 1, 1);
+program MOVAZ_G2_TZ_V_16 route "MOVAZ.g2.tz.v.16" = group_to_vector(16, 2, 2, 1, 1);
+program MOVAZ_G2_TZ_V_32 route "MOVAZ.g2.tz.v.32" = group_to_vector(32, 2, 1, 1, 1);
+program MOVAZ_G2_TZ_V_64 route "MOVAZ.g2.tz.v.64" = group_to_vector(64, 2, 0, 1, 1);
+program MOVAZ_G4_TZ_V_8 route "MOVAZ.g4.tz.v.8" = group_to_vector(8, 4, 2, 1, 1);
+program MOVAZ_G4_TZ_V_16 route "MOVAZ.g4.tz.v.16" = group_to_vector(16, 4, 1, 1, 1);
+program MOVAZ_G4_TZ_V_32 route "MOVAZ.g4.tz.v.32" = group_to_vector(32, 4, 0, 1, 1);
+program MOVAZ_G4_TZ_V_64 route "MOVAZ.g4.tz.v.64" = group_to_vector(64, 4, 0, 1, 1);
+program MOVA_G2_ZT_V_8 route "MOVA.g2.zt.v.8" = group_to_tile(8, 2, 3, 1);
+program MOVA_G2_ZT_V_16 route "MOVA.g2.zt.v.16" = group_to_tile(16, 2, 2, 1);
+program MOVA_G2_ZT_V_32 route "MOVA.g2.zt.v.32" = group_to_tile(32, 2, 1, 1);
+program MOVA_G2_ZT_V_64 route "MOVA.g2.zt.v.64" = group_to_tile(64, 2, 0, 1);
+program MOVA_G4_ZT_V_8 route "MOVA.g4.zt.v.8" = group_to_tile(8, 4, 2, 1);
+program MOVA_G4_ZT_V_16 route "MOVA.g4.zt.v.16" = group_to_tile(16, 4, 1, 1);
+program MOVA_G4_ZT_V_32 route "MOVA.g4.zt.v.32" = group_to_tile(32, 4, 0, 1);
+program MOVA_G4_ZT_V_64 route "MOVA.g4.zt.v.64" = group_to_tile(64, 4, 0, 1);

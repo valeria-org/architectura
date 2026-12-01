@@ -1,0 +1,1678 @@
+language asem 1.0;
+module x86.padlock_hash;
+import "registers.asem";
+import "choices.asem";
+
+// VIA PadLock Hash Engine (PHE) and the Zhaoxin PadLock hash extensions:
+//
+//   F3 0F A6 C8  REP XSHA1        (iced Xsha1_16/_32/_64)
+//   F3 0F A6 D0  REP XSHA256      (iced Xsha256_16/_32/_64)
+//   F3 0F A6 E0  REP XSHA512      (iced Xsha512_16/_32/_64, Zhaoxin)
+//   F3 0F A6 D8  REP XSHA384      (iced Xsha512_alt_16/_32/_64, Zhaoxin)
+//
+// Sources: VIA PadLock Programming Guide rev 1.66 chapter 4 ("Hash Engine")
+// and chapter 1 (PHE / ACE interaction), Zhaoxin "Padlock Instruction Set
+// Reference" section 3.
+//
+// Routes. The default route of each mnemonic is a structured opaque boundary
+// (`*_engine`) carrying the memory traffic, with every register effect that
+// depends only on registers kept exact outside it. `OpaqueExpansion::crypto`
+// selects the `*.ir` route: a REP loop compressing exactly one 64-byte
+// (SHA-1/SHA-256) or 128-byte (SHA-512/SHA-384) message block per iteration.
+//
+// Register widths. VIA 4.1: "An address-size prefix affects the size of ESI
+// and EDI used"; nothing else. rSI/rDI are therefore `bits<addr_width>` (the
+// string_ops idiom: SI/DI wrap at 16 bits under a16) while EAX/ECX are always
+// the documented 32-bit registers. A 32-bit `write reg` of RAX/RCX goes
+// through the x86 adapter's write rules, which zero-extend it into the 64-bit
+// parent exactly as any 32-bit GPR write does in 64-bit mode. Memory is
+// addressed with the flat rSI/rDI offsets, the convention string_ops.asem uses
+// for its ES:rDI / DS:rSI operands (the segment base is not modelled there
+// either).
+//
+// Hidden state (guide chapter 1, "PHE"): XSHA microcode writes the ACE
+// control-word latch and clears EFLAGS[30] so the next REP XCRYPT reloads the
+// control word and key. The latch is `ACE_CONTROL` (system 656); its value
+// after XSHA is undocumented, so it receives a fresh `unspecified` choice.
+// EFLAGS[30] lives in the non-condition-code RFLAGS image `RFLAGS_CONTROL`.
+//
+// Declared choices:
+//   9393 implementation_defined (shared by every PadLock unit): the processor
+//        implements the Zhaoxin PadLock contract (1) or the VIA PadLock guide
+//        (0). Here it gates the EAX == 0xFFFFFFFF block mode (Zhaoxin 3.1/3.2:
+//        no padding, ECX counts 64-byte blocks). VIA 4.1 requires EAX == 0, so
+//        under the VIA contract 0xFFFFFFFF is an invalid start state.
+//   9366 implementation_defined: the VIA 128-byte EDI area. VIA 4.1 requires
+//        128 bytes at ES:EDI and says microcode uses that buffer to load PHE;
+//        what it leaves past the digest is undocumented. Under the VIA contract
+//        and when this choice holds, those bytes are written with
+//        `unspecified` values (Zhaoxin documents no such area).
+//   9367 environment: PHE present and enabled (CPUID C000_0001h EDX[10]/[11]);
+//        otherwise #UD.
+//   9368 implementation_defined: XSHA512/XSHA384 enforce the 16-byte EDI
+//        alignment #GP. Zhaoxin 3.3/3.4 are silent; VIA 4.1 states it for PHE.
+//   9369 implementation_defined: the SHA-512 state layout at [rDI]. Zhaoxin
+//        does not give one. Choice clear: eight little-endian 64-bit integers
+//        (the PadLock convention of 4.3 extended to 64-bit words). Choice set:
+//        the FIPS 180-4 big-endian byte order.
+//   9370 implementation_defined: XSHA512/XSHA384 clear EFLAGS[30] as VIA's PHE
+//        does for SHA-1/SHA-256 (Zhaoxin is silent).
+
+fault PHE_UNAVAILABLE = "#UD" trigger undefined class fault;
+fault PHE_MISALIGNED = "#GP" trigger alignment class fault;
+
+// ---------------------------------------------------------------------------
+// Opaque engines (default routes)
+// ---------------------------------------------------------------------------
+
+// Inputs: (rSI source, rDI digest/state, EAX, ECX). Reads the source bytes
+// (count depends on EAX/ECX), reads the 160-bit state, writes the state after
+// every block and, under choice 9366, the rest of the 128-byte area.
+opaque intrinsic xsha1_engine {
+    identity: "x86.padlock.xsha1";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address, address, value, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(1);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(160);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(1);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(160, 1024);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#GP" trigger alignment class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: mixed;
+        choice_kinds: (implementation_defined, environment, unspecified);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive);
+    };
+}
+
+// As `xsha1_engine` with the 256-bit SHA-256 state.
+opaque intrinsic xsha256_engine {
+    identity: "x86.padlock.xsha256";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address, address, value, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(1);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(256);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(1);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(256, 1024);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#GP" trigger alignment class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: mixed;
+        choice_kinds: (implementation_defined, environment, unspecified);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive);
+    };
+}
+
+// Inputs: (rSI source, rDI state, ECX block count). Reads 128*ECX source
+// bytes and the 512-bit state, writes the state after every block. Shared by
+// XSHA512 and XSHA384 (identical compression; the initial constants at [rDI]
+// select the variant).
+opaque intrinsic xsha512_engine {
+    identity: "x86.padlock.xsha512";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address, address, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: big;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(1);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(512);
+            endian: unknown;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(1);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(512);
+            endian: unknown;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#GP" trigger alignment class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: mixed;
+        choice_kinds: (implementation_defined, environment);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive);
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Shared fragments
+// ---------------------------------------------------------------------------
+
+// Guide chapter 1: PHE microcode writes the ACE control word (value
+// undocumented) and clears EFLAGS[30].
+fragment phe_control_word_clobber() {
+    let rflags_control = read reg RFLAGS_CONTROL : bits<64>;
+    let reload_mask = const sub(0, 1073741825) : bits<64>;
+    let rflags_cleared = binop and(rflags_control, reload_mask) : bits<64>;
+    write reg RFLAGS_CONTROL <- rflags_cleared : bits<64>;
+    let ace_control = choose unspecified : bits<128>;
+    write reg ACE_CONTROL <- ace_control : bits<128>;
+}
+
+// Start-state classification for XSHA1/XSHA256 (reads `eax`, `ecx`).
+// - block mode: EAX == 0xFFFFFFFF under the Zhaoxin contract (key 9393).
+// - padding mode: EAX == 0 (fresh start, VIA 4.1 and Zhaoxin 3.1/3.2) or a
+//   resume state the instruction itself leaves when interrupted: VIA 4.1 "As
+//   64 byte blocks are hashed, the value in EAX is incremented", i.e. a
+//   multiple of 64 below ECX, with rSI already advanced by EAX.
+// - anything else is outside both documents' contract: `invalid`.
+fragment phe_start_state(eax: value, ecx: value) -> (block_supported, block_mode, zero32, pad_valid, invalid, ecx_nonzero) {
+    let block_supported = choose PADLOCK_ZHAOXIN_VARIANT;
+    let all_ones = const 4294967295 : bits<32>;
+    let eax_all_ones = cmp eq(eax, all_ones);
+    let block_mode = binop and(eax_all_ones, block_supported) : bits<1>;
+    let zero32 = const 0 : bits<32>;
+    let eax_zero = cmp eq(eax, zero32);
+    let sixty_three = const 63 : bits<32>;
+    let eax_low = binop and(eax, sixty_three) : bits<32>;
+    let eax_block_aligned = cmp eq(eax_low, zero32);
+    let eax_below = cmp ult(eax, ecx);
+    let resumable = binop and(eax_block_aligned, eax_below) : bits<1>;
+    let pad_valid = binop or(eax_zero, resumable) : bits<1>;
+    let valid = binop or(block_mode, pad_valid) : bits<1>;
+    let invalid = unop not(valid) : bits<1>;
+    let ecx_nonzero = cmp ne(ecx, zero32);
+}
+
+// One REP XSHA1/XSHA256 iteration's message block. Reads `eax`, `ecx`, `rsi`;
+// produces the sixteen big-endian message words in `message`, the source byte
+// count consumed (`avail`) and the classification the register commit uses.
+//
+// The padding-mode iteration kinds, with remaining = ECX - EAX:
+// - full: remaining >= 64, or any block-mode iteration. Sixteen 32-bit loads
+//   (VIA 4.1: "data is loaded from memory by REP XSHA instructions in 32-bit
+//   chunks"), each byte-swapped (the 32-bit BSWAP of VIA 4.1).
+// - tail: remaining in 0..63. The remaining bytes, the 0x80 terminator at
+//   byte `remaining`, zeros, and -- if remaining <= 55 -- the 64-bit
+//   big-endian bit length ECX*8 in words 14/15 (FIPS 180-4 5.1.1, performed by
+//   the microcode per VIA 4.1 "Padding"). Whole source dwords use 32-bit
+//   loads; the final partial dword is read byte by byte with `load_cond`, so
+//   no byte past ECX is touched.
+// - pending: the length-only padding block that follows a tail of 56..63
+//   bytes or a full block that ended exactly at ECX (then it also carries the
+//   0x80 terminator in byte 0). No source byte is read.
+// FIPS padding of the final one or two blocks therefore takes one REP
+// iteration per compression. Between them EAX holds the model-internal
+// `pending_marker` = (ECX & ~63) | 32, which is never a multiple of 64 and so
+// never a valid start state.
+fragment phe_message_block(eax: value, ecx: value, rsi: value) -> (all_ones, block_mode, zero32, remaining, pending_marker, pending, block_bytes, full, avail, one32, message, short_tail) {
+    let block_supported = choose PADLOCK_ZHAOXIN_VARIANT;
+    let all_ones = const 4294967295 : bits<32>;
+    let eax_all_ones = cmp eq(eax, all_ones);
+    let block_mode = binop and(eax_all_ones, block_supported) : bits<1>;
+    let zero32 = const 0 : bits<32>;
+    let remaining = binop sub(ecx, eax) : bits<32>;
+    let high_mask = const 4294967232 : bits<32>;
+    let ecx_high = binop and(ecx, high_mask) : bits<32>;
+    let pending_tag = const 32 : bits<32>;
+    let pending_marker = binop or(ecx_high, pending_tag) : bits<32>;
+    let pending = cmp eq(eax, pending_marker);
+    let block_bytes = const 64 : bits<32>;
+    let at_least_block = cmp uge(remaining, block_bytes);
+    let not_pending = unop not(pending) : bits<1>;
+    let padded_full = binop and(not_pending, at_least_block) : bits<1>;
+    let full = binop or(block_mode, padded_full) : bits<1>;
+    let not_full = unop not(full) : bits<1>;
+    let tail = binop and(not_full, not_pending) : bits<1>;
+    let tail_bytes = select(tail, remaining, zero32);
+    let avail = select(full, block_bytes, tail_bytes);
+
+    // The final partial source dword (tail only), byte-granular.
+    let one32 = const 1 : bits<32>;
+    let two32 = const 2 : bits<32>;
+    let three32 = const 3 : bits<32>;
+    let partial_count = binop and(avail, three32) : bits<32>;
+    let partial_lane = binop lshr(avail, two32) : bits<32>;
+    let whole_bytes = binop andnot(avail, three32) : bits<32>;
+    let whole_offset = vec_resize unsigned(whole_bytes) from(32) lanes(addr_width, 1);
+    let partial_base = binop add(rsi, whole_offset) : bits<addr_width>;
+    let has_byte0 = cmp ugt(partial_count, zero32);
+    let byte0 = load_cond(partial_base, has_byte0) : bits<8>;
+    let one_aw = const 1 : bits<addr_width>;
+    let byte1_address = binop add(partial_base, one_aw) : bits<addr_width>;
+    let has_byte1 = cmp ugt(partial_count, one32);
+    let byte1 = load_cond(byte1_address, has_byte1) : bits<8>;
+    let two_aw = const 2 : bits<addr_width>;
+    let byte2_address = binop add(partial_base, two_aw) : bits<addr_width>;
+    let has_byte2 = cmp ugt(partial_count, two32);
+    let byte2 = load_cond(byte2_address, has_byte2) : bits<8>;
+    let partial = zext(byte0) : bits<32>;
+    let byte_wide = zext(byte1) : bits<32>;
+    let byte_shift = const 8 : bits<32>;
+    let byte_wide = binop shl(byte_wide, byte_shift) : bits<32>;
+    let partial = binop or(partial, byte_wide) : bits<32>;
+    let byte_wide = zext(byte2) : bits<32>;
+    let byte_shift = const 16 : bits<32>;
+    let byte_wide = binop shl(byte_wide, byte_shift) : bits<32>;
+    let partial = binop or(partial, byte_wide) : bits<32>;
+
+    // The 0x80 terminator: byte `remaining` of a tail, byte 0 of a pending
+    // block whose message ended on a 64-byte boundary.
+    let sixty_three = const 63 : bits<32>;
+    let ecx_low = binop and(ecx, sixty_three) : bits<32>;
+    let ecx_block_aligned = cmp eq(ecx_low, zero32);
+    let pending_terminator = binop and(pending, ecx_block_aligned) : bits<1>;
+    let has_terminator = binop or(tail, pending_terminator) : bits<1>;
+    let terminator_position = select(tail, remaining, zero32);
+    let terminator_lane = binop lshr(terminator_position, two32) : bits<32>;
+    let terminator_byte = binop and(terminator_position, three32) : bits<32>;
+    let terminator_shift = binop shl(terminator_byte, three32) : bits<32>;
+    let terminator_bits = const 128 : bits<32>;
+    let terminator_value = select(has_terminator, terminator_bits, zero32);
+    let terminator_word = binop shl(terminator_value, terminator_shift) : bits<32>;
+
+    let message = const 0 : bits<512>;
+    static for lane in 0 .. 16 {
+        let lane_offset = const mul(lane, 4) : bits<addr_width>;
+        let word_address = binop add(rsi, lane_offset) : bits<addr_width>;
+        let lane_end = const add(mul(lane, 4), 4) : bits<32>;
+        let lane_present = cmp ule(lane_end, avail);
+        let word = load_cond(word_address, lane_present) : bits<32>;
+        let lane_number = const lane : bits<32>;
+        let is_partial_lane = cmp eq(lane_number, partial_lane);
+        let lane_part = select(is_partial_lane, partial, zero32);
+        let word = binop or(word, lane_part) : bits<32>;
+        let is_terminator_lane = cmp eq(lane_number, terminator_lane);
+        let lane_part = select(is_terminator_lane, terminator_word, zero32);
+        let word = binop or(word, lane_part) : bits<32>;
+        let word = unop bswap(word) : bits<32>;
+        let message = vec_insert(message, word, lane);
+    }
+
+    // The 64-bit big-endian message length in bits (words 14 and 15).
+    let short_limit = const 55 : bits<32>;
+    let short_tail = cmp ule(remaining, short_limit);
+    let tail_with_length = binop and(tail, short_tail) : bits<1>;
+    let has_length = binop or(pending, tail_with_length) : bits<1>;
+    let ecx_wide = zext(ecx) : bits<64>;
+    let three64 = const 3 : bits<64>;
+    let bit_length = binop shl(ecx_wide, three64) : bits<64>;
+    let thirty_two64 = const 32 : bits<64>;
+    let length_high_wide = binop lshr(bit_length, thirty_two64) : bits<64>;
+    let length_high = trunc(length_high_wide) : bits<32>;
+    let length_low = trunc(bit_length) : bits<32>;
+    let length_word = vec_extract(message, 14) : bits<32>;
+    let length_word = select(has_length, length_high, length_word);
+    let message = vec_insert(message, length_word, 14);
+    let length_word = vec_extract(message, 15) : bits<32>;
+    let length_word = select(has_length, length_low, length_word);
+    let message = vec_insert(message, length_word, 15);
+}
+
+// Register commit for one XSHA1/XSHA256 iteration (after the state store).
+// rSI advances by the source bytes consumed. Padding mode: EAX counts bytes
+// hashed (VIA 4.1) and ends equal to ECX, which is never modified. Block mode
+// (Zhaoxin 3.1/3.2): ECX counts down, EAX stays 0xFFFFFFFF and becomes 0 with
+// the last block ("otherwise it was 0"; ECX "otherwise it was 0").
+fragment phe_commit_registers(avail: value, rsi: value, ecx: value, one32: value, zero32: value, all_ones: value, remaining: value, block_bytes: value, eax: value, pending_marker: value, short_tail: value, full: value, pending: value, block_mode: value) {
+    let avail_offset = vec_resize unsigned(avail) from(32) lanes(addr_width, 1);
+    let next_rsi = binop add(rsi, avail_offset) : bits<addr_width>;
+    write reg RSI <- next_rsi : bits<addr_width>;
+    let ecx_decremented = binop sub(ecx, one32) : bits<32>;
+    let last_block = cmp eq(ecx_decremented, zero32);
+    let eax_block = select(last_block, zero32, all_ones);
+    let exact_block = cmp eq(remaining, block_bytes);
+    let eax_advanced = binop add(eax, block_bytes) : bits<32>;
+    let eax_full = select(exact_block, pending_marker, eax_advanced);
+    let eax_tail = select(short_tail, ecx, pending_marker);
+    let eax_padding = select(full, eax_full, eax_tail);
+    let eax_padding = select(pending, ecx, eax_padding);
+    let next_eax = select(block_mode, eax_block, eax_padding);
+    write reg RAX <- next_eax : bits<32>;
+    let next_ecx = select(block_mode, ecx_decremented, ecx);
+    write reg RCX <- next_ecx : bits<32>;
+}
+
+// ---------------------------------------------------------------------------
+// Default routes: structured opaque boundary + exact register effects
+// ---------------------------------------------------------------------------
+
+// Final registers of a completed XSHA1/XSHA256 (reads `eax`, `ecx`, `rsi`):
+// padding mode EAX := ECX, ECX unchanged, rSI += ECX - EAX; block mode
+// EAX := 0, ECX := 0, rSI += 64*ECX; an invalid start state leaves all three
+// unspecified.
+fragment phe_final_registers(eax: value, ecx: value, rsi: value) {
+    expand phe_start_state(eax, ecx) -> (block_supported, block_mode, zero32, pad_valid, invalid, ecx_nonzero);
+    let unspecified_eax = choose unspecified : bits<32>;
+    let unspecified_ecx = choose unspecified : bits<32>;
+    let unspecified_rsi = choose unspecified : bits<addr_width>;
+    let final_eax = select(block_mode, zero32, ecx);
+    let final_eax = select(invalid, unspecified_eax, final_eax);
+    write reg RAX <- final_eax : bits<32>;
+    let final_ecx = select(block_mode, zero32, ecx);
+    let final_ecx = select(invalid, unspecified_ecx, final_ecx);
+    write reg RCX <- final_ecx : bits<32>;
+    let pad_consumed = binop sub(ecx, eax) : bits<32>;
+    let pad_step = zext(pad_consumed) : bits<64>;
+    let block_count = zext(ecx) : bits<64>;
+    let block_shift = const 6 : bits<64>;
+    let block_step = binop shl(block_count, block_shift) : bits<64>;
+    let step = select(block_mode, block_step, pad_step);
+    let step_offset = vec_resize unsigned(step) from(64) lanes(addr_width, 1);
+    let advanced_rsi = binop add(rsi, step_offset) : bits<addr_width>;
+    let final_rsi = select(invalid, unspecified_rsi, advanced_rsi);
+    write reg RSI <- final_rsi : bits<addr_width>;
+}
+
+template xsha1() {
+    let eax = read reg RAX : bits<32>;
+    let ecx = read reg RCX : bits<32>;
+    let rsi = read reg RSI : bits<addr_width>;
+    let rdi = read reg RDI : bits<addr_width>;
+    opaque () = xsha1_engine(rsi, rdi, eax, ecx) : bits<1>;
+    expand phe_control_word_clobber();
+    expand phe_final_registers(eax, ecx, rsi);
+    finish fallthrough;
+}
+
+template xsha256() {
+    let eax = read reg RAX : bits<32>;
+    let ecx = read reg RCX : bits<32>;
+    let rsi = read reg RSI : bits<addr_width>;
+    let rdi = read reg RDI : bits<addr_width>;
+    opaque () = xsha256_engine(rsi, rdi, eax, ecx) : bits<1>;
+    expand phe_control_word_clobber();
+    expand phe_final_registers(eax, ecx, rsi);
+    finish fallthrough;
+}
+
+// Zhaoxin 3.3/3.4: ECX := 0, rSI += 128*ECX; EAX is not an operand.
+template xsha512() {
+    let ecx = read reg RCX : bits<32>;
+    let rsi = read reg RSI : bits<addr_width>;
+    let rdi = read reg RDI : bits<addr_width>;
+    opaque () = xsha512_engine(rsi, rdi, ecx) : bits<1>;
+    expand sha512_control_word_clobber();
+    let zero32 = const 0 : bits<32>;
+    write reg RCX <- zero32 : bits<32>;
+    let block_count = zext(ecx) : bits<64>;
+    let block_shift = const 7 : bits<64>;
+    let step = binop shl(block_count, block_shift) : bits<64>;
+    let step_offset = vec_resize unsigned(step) from(64) lanes(addr_width, 1);
+    let next_rsi = binop add(rsi, step_offset) : bits<addr_width>;
+    write reg RSI <- next_rsi : bits<addr_width>;
+    finish fallthrough;
+}
+
+// XSHA512/XSHA384: the ACE control word is clobbered (unspecified) and
+// EFLAGS[30] cleared iff choice 9370 holds.
+fragment sha512_control_word_clobber() {
+    let clears_reload = choose PADLOCK_SHA512_CLEARS_RELOAD;
+    let rflags_control = read reg RFLAGS_CONTROL : bits<64>;
+    let reload_mask = const sub(0, 1073741825) : bits<64>;
+    let rflags_cleared = binop and(rflags_control, reload_mask) : bits<64>;
+    let rflags_next = select(clears_reload, rflags_cleared, rflags_control);
+    write reg RFLAGS_CONTROL <- rflags_next : bits<64>;
+    let ace_control = choose unspecified : bits<128>;
+    write reg ACE_CONTROL <- ace_control : bits<128>;
+}
+
+// ---------------------------------------------------------------------------
+// Exact routes (OpaqueExpansion::crypto)
+// ---------------------------------------------------------------------------
+
+// #UD when PHE is absent/disabled; #GP when the rDI state pointer is not
+// 16-byte aligned (VIA 4.1, unconditional for XSHA1/XSHA256).
+fragment phe_entry_faults() -> (rdi, rdi_misaligned) {
+    let phe_enabled = choose PADLOCK_PHE_ENABLED;
+    let phe_disabled = unop not(phe_enabled) : bits<1>;
+    fault PHE_UNAVAILABLE when phe_disabled;
+    let rdi = read reg RDI : bits<addr_width>;
+    let alignment_mask = const 15 : bits<addr_width>;
+    let rdi_low = binop and(rdi, alignment_mask) : bits<addr_width>;
+    let zero_aw = const 0 : bits<addr_width>;
+    let rdi_misaligned = cmp ne(rdi_low, zero_aw);
+}
+
+// Root work for XSHA1/XSHA256 (reads `digest_bytes`-dependent offsets via the
+// caller's `scratch_*` stores). Classifies the start state; an invalid one
+// runs no iteration and leaves EAX/ECX/rSI and the state words unspecified.
+fragment phe_root_registers() -> (block_supported, invalid, run) {
+    let eax = read reg RAX : bits<32>;
+    let ecx = read reg RCX : bits<32>;
+    let rsi = read reg RSI : bits<addr_width>;
+    expand phe_start_state(eax, ecx) -> (block_supported, block_mode, zero32, pad_valid, invalid, ecx_nonzero);
+    let unspecified_eax = choose unspecified : bits<32>;
+    let unspecified_ecx = choose unspecified : bits<32>;
+    let unspecified_rsi = choose unspecified : bits<addr_width>;
+    // Block mode with ECX == 0 hashes nothing and reports EAX = 0.
+    let block_empty = unop not(ecx_nonzero) : bits<1>;
+    let block_empty = binop and(block_mode, block_empty) : bits<1>;
+    let root_eax = select(block_empty, zero32, eax);
+    let root_eax = select(invalid, unspecified_eax, root_eax);
+    write reg RAX <- root_eax : bits<32>;
+    let root_ecx = select(invalid, unspecified_ecx, ecx);
+    write reg RCX <- root_ecx : bits<32>;
+    let root_rsi = select(invalid, unspecified_rsi, rsi);
+    write reg RSI <- root_rsi : bits<addr_width>;
+    // Padding mode always runs (ECX == 0 still hashes the padding block).
+    let run = select(block_mode, ecx_nonzero, pad_valid);
+}
+
+// VIA 4.1 / Zhaoxin 3.1-3.2 continuation test, after each iteration:
+// block mode continues while ECX != 0, padding mode while EAX != ECX.
+subprogram XSHA_LATCH {
+    let eax = read reg RAX : bits<32>;
+    let ecx = read reg RCX : bits<32>;
+    let block_supported = choose PADLOCK_ZHAOXIN_VARIANT;
+    let all_ones = const 4294967295 : bits<32>;
+    let eax_all_ones = cmp eq(eax, all_ones);
+    let block_mode = binop and(eax_all_ones, block_supported) : bits<1>;
+    let zero32 = const 0 : bits<32>;
+    let ecx_nonzero = cmp ne(ecx, zero32);
+    let eax_pending = cmp ne(eax, ecx);
+    let keep_going = select(block_mode, ecx_nonzero, eax_pending);
+    finish loop_latch keep_going;
+}
+
+subprogram XSHA1_BODY {
+    let eax = read reg RAX : bits<32>;
+    let ecx = read reg RCX : bits<32>;
+    let rsi = read reg RSI : bits<addr_width>;
+    let rdi = read reg RDI : bits<addr_width>;
+    expand phe_message_block(eax, ecx, rsi) -> (all_ones, block_mode, zero32, remaining, pending_marker, pending, block_bytes, full, avail, one32, message, short_tail);
+    // FIPS 180-4 SHA-1 compression; state words little-endian at [rDI].
+    let digest = load(rdi) : bits<160>;
+    let a = vec_extract(digest, 0) : bits<32>;
+    let b = vec_extract(digest, 1) : bits<32>;
+    let c = vec_extract(digest, 2) : bits<32>;
+    let d = vec_extract(digest, 3) : bits<32>;
+    let e = vec_extract(digest, 4) : bits<32>;
+    let r1 = const 1 : bits<32>;
+    let r5 = const 5 : bits<32>;
+    let r30 = const 30 : bits<32>;
+    let word_shift = const 32 : bits<512>;
+    let w = snapshot(message) : bits<512>;
+    // Rounds 0..19: Ch, K = 0x5A827999.
+    let kt = const 1518500249 : bits<32>;
+    static for round in 0 .. 20 {
+        let wt = vec_extract(w, 0) : bits<32>;
+        let func = binop and(b, c) : bits<32>;
+        let tmp = binop andnot(d, b) : bits<32>;
+        let func = binop xor(func, tmp) : bits<32>;
+        let temp = binop rol(a, r5) : bits<32>;
+        let temp = binop add(temp, func) : bits<32>;
+        let temp = binop add(temp, e) : bits<32>;
+        let temp = binop add(temp, kt) : bits<32>;
+        let temp = binop add(temp, wt) : bits<32>;
+        // W[t+16] = rol1(W[t+13] ^ W[t+8] ^ W[t+2] ^ W[t])
+        let wn = vec_extract(w, 13) : bits<32>;
+        let wa = vec_extract(w, 8) : bits<32>;
+        let wn = binop xor(wn, wa) : bits<32>;
+        let wa = vec_extract(w, 2) : bits<32>;
+        let wn = binop xor(wn, wa) : bits<32>;
+        let wn = binop xor(wn, wt) : bits<32>;
+        let wn = binop rol(wn, r1) : bits<32>;
+        let w = binop lshr(w, word_shift) : bits<512>;
+        let w = vec_insert(w, wn, 15);
+        let e = snapshot(d) : bits<32>;
+        let d = snapshot(c) : bits<32>;
+        let c = binop rol(b, r30) : bits<32>;
+        let b = snapshot(a) : bits<32>;
+        let a = snapshot(temp) : bits<32>;
+    }
+    // Rounds 20..39: Parity, K = 0x6ED9EBA1.
+    let kt = const 1859775393 : bits<32>;
+    static for round in 0 .. 20 {
+        let wt = vec_extract(w, 0) : bits<32>;
+        let func = binop xor(b, c) : bits<32>;
+        let func = binop xor(func, d) : bits<32>;
+        let temp = binop rol(a, r5) : bits<32>;
+        let temp = binop add(temp, func) : bits<32>;
+        let temp = binop add(temp, e) : bits<32>;
+        let temp = binop add(temp, kt) : bits<32>;
+        let temp = binop add(temp, wt) : bits<32>;
+        // W[t+16] = rol1(W[t+13] ^ W[t+8] ^ W[t+2] ^ W[t])
+        let wn = vec_extract(w, 13) : bits<32>;
+        let wa = vec_extract(w, 8) : bits<32>;
+        let wn = binop xor(wn, wa) : bits<32>;
+        let wa = vec_extract(w, 2) : bits<32>;
+        let wn = binop xor(wn, wa) : bits<32>;
+        let wn = binop xor(wn, wt) : bits<32>;
+        let wn = binop rol(wn, r1) : bits<32>;
+        let w = binop lshr(w, word_shift) : bits<512>;
+        let w = vec_insert(w, wn, 15);
+        let e = snapshot(d) : bits<32>;
+        let d = snapshot(c) : bits<32>;
+        let c = binop rol(b, r30) : bits<32>;
+        let b = snapshot(a) : bits<32>;
+        let a = snapshot(temp) : bits<32>;
+    }
+    // Rounds 40..59: Maj, K = 0x8F1BBCDC.
+    let kt = const 2400959708 : bits<32>;
+    static for round in 0 .. 20 {
+        let wt = vec_extract(w, 0) : bits<32>;
+        let func = binop and(b, c) : bits<32>;
+        let tmp = binop and(b, d) : bits<32>;
+        let func = binop xor(func, tmp) : bits<32>;
+        let tmp = binop and(c, d) : bits<32>;
+        let func = binop xor(func, tmp) : bits<32>;
+        let temp = binop rol(a, r5) : bits<32>;
+        let temp = binop add(temp, func) : bits<32>;
+        let temp = binop add(temp, e) : bits<32>;
+        let temp = binop add(temp, kt) : bits<32>;
+        let temp = binop add(temp, wt) : bits<32>;
+        // W[t+16] = rol1(W[t+13] ^ W[t+8] ^ W[t+2] ^ W[t])
+        let wn = vec_extract(w, 13) : bits<32>;
+        let wa = vec_extract(w, 8) : bits<32>;
+        let wn = binop xor(wn, wa) : bits<32>;
+        let wa = vec_extract(w, 2) : bits<32>;
+        let wn = binop xor(wn, wa) : bits<32>;
+        let wn = binop xor(wn, wt) : bits<32>;
+        let wn = binop rol(wn, r1) : bits<32>;
+        let w = binop lshr(w, word_shift) : bits<512>;
+        let w = vec_insert(w, wn, 15);
+        let e = snapshot(d) : bits<32>;
+        let d = snapshot(c) : bits<32>;
+        let c = binop rol(b, r30) : bits<32>;
+        let b = snapshot(a) : bits<32>;
+        let a = snapshot(temp) : bits<32>;
+    }
+    // Rounds 60..63: Parity, K = 0xCA62C1D6; last schedule extensions.
+    let kt = const 3395469782 : bits<32>;
+    static for round in 0 .. 4 {
+        let wt = vec_extract(w, 0) : bits<32>;
+        let func = binop xor(b, c) : bits<32>;
+        let func = binop xor(func, d) : bits<32>;
+        let temp = binop rol(a, r5) : bits<32>;
+        let temp = binop add(temp, func) : bits<32>;
+        let temp = binop add(temp, e) : bits<32>;
+        let temp = binop add(temp, kt) : bits<32>;
+        let temp = binop add(temp, wt) : bits<32>;
+        // W[t+16] = rol1(W[t+13] ^ W[t+8] ^ W[t+2] ^ W[t])
+        let wn = vec_extract(w, 13) : bits<32>;
+        let wa = vec_extract(w, 8) : bits<32>;
+        let wn = binop xor(wn, wa) : bits<32>;
+        let wa = vec_extract(w, 2) : bits<32>;
+        let wn = binop xor(wn, wa) : bits<32>;
+        let wn = binop xor(wn, wt) : bits<32>;
+        let wn = binop rol(wn, r1) : bits<32>;
+        let w = binop lshr(w, word_shift) : bits<512>;
+        let w = vec_insert(w, wn, 15);
+        let e = snapshot(d) : bits<32>;
+        let d = snapshot(c) : bits<32>;
+        let c = binop rol(b, r30) : bits<32>;
+        let b = snapshot(a) : bits<32>;
+        let a = snapshot(temp) : bits<32>;
+    }
+    // Rounds 64..79: the window holds W[64..79].
+    static for round in 0 .. 16 {
+        let wt = vec_extract(w, round) : bits<32>;
+        let func = binop xor(b, c) : bits<32>;
+        let func = binop xor(func, d) : bits<32>;
+        let temp = binop rol(a, r5) : bits<32>;
+        let temp = binop add(temp, func) : bits<32>;
+        let temp = binop add(temp, e) : bits<32>;
+        let temp = binop add(temp, kt) : bits<32>;
+        let temp = binop add(temp, wt) : bits<32>;
+        let e = snapshot(d) : bits<32>;
+        let d = snapshot(c) : bits<32>;
+        let c = binop rol(b, r30) : bits<32>;
+        let b = snapshot(a) : bits<32>;
+        let a = snapshot(temp) : bits<32>;
+    }
+    let result = const 0 : bits<160>;
+    let old = vec_extract(digest, 0) : bits<32>;
+    let a = binop add(a, old) : bits<32>;
+    let result = vec_insert(result, a, 0);
+    let old = vec_extract(digest, 1) : bits<32>;
+    let b = binop add(b, old) : bits<32>;
+    let result = vec_insert(result, b, 1);
+    let old = vec_extract(digest, 2) : bits<32>;
+    let c = binop add(c, old) : bits<32>;
+    let result = vec_insert(result, c, 2);
+    let old = vec_extract(digest, 3) : bits<32>;
+    let d = binop add(d, old) : bits<32>;
+    let result = vec_insert(result, d, 3);
+    let old = vec_extract(digest, 4) : bits<32>;
+    let e = binop add(e, old) : bits<32>;
+    let result = vec_insert(result, e, 4);
+    store(rdi, result);
+    expand phe_commit_registers(avail, rsi, ecx, one32, zero32, all_ones, remaining, block_bytes, eax, pending_marker, short_tail, full, pending, block_mode);
+    finish fallthrough;
+}
+
+subprogram XSHA256_BODY {
+    let eax = read reg RAX : bits<32>;
+    let ecx = read reg RCX : bits<32>;
+    let rsi = read reg RSI : bits<addr_width>;
+    let rdi = read reg RDI : bits<addr_width>;
+    expand phe_message_block(eax, ecx, rsi) -> (all_ones, block_mode, zero32, remaining, pending_marker, pending, block_bytes, full, avail, one32, message, short_tail);
+    // FIPS 180-4 SHA-256 compression of the big-endian message words in
+    // `message` into the eight state words, which PadLock keeps at [rDI] as
+    // little-endian dwords (guide 4.1 table, 4.3).
+    let digest = load(rdi) : bits<256>;
+    let a = vec_extract(digest, 0) : bits<32>;
+    let b = vec_extract(digest, 1) : bits<32>;
+    let c = vec_extract(digest, 2) : bits<32>;
+    let d = vec_extract(digest, 3) : bits<32>;
+    let e = vec_extract(digest, 4) : bits<32>;
+    let f = vec_extract(digest, 5) : bits<32>;
+    let g = vec_extract(digest, 6) : bits<32>;
+    let h = vec_extract(digest, 7) : bits<32>;
+    let r2 = const 2 : bits<32>;
+    let r3 = const 3 : bits<32>;
+    let r6 = const 6 : bits<32>;
+    let r7 = const 7 : bits<32>;
+    let r10 = const 10 : bits<32>;
+    let r11 = const 11 : bits<32>;
+    let r13 = const 13 : bits<32>;
+    let r17 = const 17 : bits<32>;
+    let r18 = const 18 : bits<32>;
+    let r19 = const 19 : bits<32>;
+    let r22 = const 22 : bits<32>;
+    let r25 = const 25 : bits<32>;
+    let word_shift = const 32 : bits<512>;
+    let k0 = const 0 : bits<512>;
+    let kc = const 8158064640682241944 : bits<64>;
+    let k0 = vec_insert(k0, kc, 0);
+    let kc = const sub(0, 1606136187322303537) : bits<64>;
+    let k0 = vec_insert(k0, kc, 1);
+    let kc = const 6480981066509632091 : bits<64>;
+    let k0 = vec_insert(k0, kc, 2);
+    let kc = const sub(0, 6116909922501295452) : bits<64>;
+    let k0 = vec_insert(k0, kc, 3);
+    let kc = const 1334009978109274776 : bits<64>;
+    let k0 = vec_insert(k0, kc, 4);
+    let kc = const 6128411470023722430 : bits<64>;
+    let k0 = vec_insert(k0, kc, 5);
+    let kc = const sub(0, 9160688885620122252) : bits<64>;
+    let k0 = vec_insert(k0, kc, 6);
+    let kc = const sub(0, 4495734319865919833) : bits<64>;
+    let k0 = vec_insert(k0, kc, 7);
+    let k1 = const 0 : bits<512>;
+    let kc = const sub(0, 1171420208383170111) : bits<64>;
+    let k1 = vec_insert(k1, kc, 0);
+    let kc = const 2597628982895680966 : bits<64>;
+    let k1 = vec_insert(k1, kc, 1);
+    let kc = const 5365058922554666095 : bits<64>;
+    let k1 = vec_insert(k1, kc, 2);
+    let kc = const 8573033837115779548 : bits<64>;
+    let k1 = vec_insert(k1, kc, 3);
+    let kc = const sub(0, 6327057827470880430) : bits<64>;
+    let k1 = vec_insert(k1, kc, 4);
+    let kc = const sub(0, 4658551843909851192) : bits<64>;
+    let k1 = vec_insert(k1, kc, 5);
+    let kc = const sub(0, 3051310485054944269) : bits<64>;
+    let k1 = vec_insert(k1, kc, 6);
+    let kc = const 1452737877275992913 : bits<64>;
+    let k1 = vec_insert(k1, kc, 7);
+    let k2 = const 0 : bits<512>;
+    let kc = const 3322285675184065157 : bits<64>;
+    let k2 = vec_insert(k2, kc, 0);
+    let kc = const 5996557280394112508 : bits<64>;
+    let k2 = vec_insert(k2, kc, 1);
+    let kc = const 8532644243977171796 : bits<64>;
+    let k2 = vec_insert(k2, kc, 2);
+    let kc = const sub(0, 7894198244907759314) : bits<64>;
+    let k2 = vec_insert(k2, kc, 3);
+    let kc = const sub(0, 6333637450904115039) : bits<64>;
+    let k2 = vec_insert(k2, kc, 4);
+    let kc = const sub(0, 4076793798895891600) : bits<64>;
+    let k2 = vec_insert(k2, kc, 5);
+    let kc = const sub(0, 2983346522951587815) : bits<64>;
+    let k2 = vec_insert(k2, kc, 6);
+    let kc = const 1182934259129529733 : bits<64>;
+    let k2 = vec_insert(k2, kc, 7);
+    let k3 = const 0 : bits<512>;
+    let kc = const 2177327726902690070 : bits<64>;
+    let k3 = vec_insert(k3, kc, 0);
+    let kc = const 3796741972107491148 : bits<64>;
+    let k3 = vec_insert(k3, kc, 1);
+    let kc = const 5681478165690322099 : bits<64>;
+    let k3 = vec_insert(k3, kc, 2);
+    let kc = const 7507060719877933647 : bits<64>;
+    let k3 = vec_insert(k3, kc, 3);
+    let kc = const 8693463986056692462 : bits<64>;
+    let k3 = vec_insert(k3, kc, 4);
+    let kc = const sub(0, 8302665152423495660) : bits<64>;
+    let k3 = vec_insert(k3, kc, 5);
+    let kc = const sub(0, 6606660894350966790) : bits<64>;
+    let k3 = vec_insert(k3, kc, 6);
+    let kc = const sub(0, 4147400797850065929) : bits<64>;
+    let k3 = vec_insert(k3, kc, 7);
+    let w = snapshot(message) : bits<512>;
+    // Rounds 0..47 also extend the schedule; W[t] is lane 0 of the window.
+    static for quarter in 0 .. 3 {
+        static for round in 0 .. 16 {
+            let wt = vec_extract(w, 0) : bits<32>;
+            let kt = vec_extract(k0, round) : bits<32>;
+            let sigma = binop ror(e, r6) : bits<32>;
+            let tmp = binop ror(e, r11) : bits<32>;
+            let sigma = binop xor(sigma, tmp) : bits<32>;
+            let tmp = binop ror(e, r25) : bits<32>;
+            let sigma = binop xor(sigma, tmp) : bits<32>;
+            let choice = binop and(e, f) : bits<32>;
+            let tmp = binop andnot(g, e) : bits<32>;
+            let choice = binop xor(choice, tmp) : bits<32>;
+            let t1 = binop add(h, sigma) : bits<32>;
+            let t1 = binop add(t1, choice) : bits<32>;
+            let t1 = binop add(t1, kt) : bits<32>;
+            let t1 = binop add(t1, wt) : bits<32>;
+            let sigma = binop ror(a, r2) : bits<32>;
+            let tmp = binop ror(a, r13) : bits<32>;
+            let sigma = binop xor(sigma, tmp) : bits<32>;
+            let tmp = binop ror(a, r22) : bits<32>;
+            let sigma = binop xor(sigma, tmp) : bits<32>;
+            let majority = binop and(a, b) : bits<32>;
+            let tmp = binop and(a, c) : bits<32>;
+            let majority = binop xor(majority, tmp) : bits<32>;
+            let tmp = binop and(b, c) : bits<32>;
+            let majority = binop xor(majority, tmp) : bits<32>;
+            let t2 = binop add(sigma, majority) : bits<32>;
+            // W[t+16] = s1(W[t+14]) + W[t+9] + s0(W[t+1]) + W[t]
+            let wa = vec_extract(w, 1) : bits<32>;
+            let ws = binop ror(wa, r7) : bits<32>;
+            let tmp = binop ror(wa, r18) : bits<32>;
+            let ws = binop xor(ws, tmp) : bits<32>;
+            let tmp = binop lshr(wa, r3) : bits<32>;
+            let ws = binop xor(ws, tmp) : bits<32>;
+            let wn = binop add(wt, ws) : bits<32>;
+            let wa = vec_extract(w, 9) : bits<32>;
+            let wn = binop add(wn, wa) : bits<32>;
+            let wa = vec_extract(w, 14) : bits<32>;
+            let ws = binop ror(wa, r17) : bits<32>;
+            let tmp = binop ror(wa, r19) : bits<32>;
+            let ws = binop xor(ws, tmp) : bits<32>;
+            let tmp = binop lshr(wa, r10) : bits<32>;
+            let ws = binop xor(ws, tmp) : bits<32>;
+            let wn = binop add(wn, ws) : bits<32>;
+            let w = binop lshr(w, word_shift) : bits<512>;
+            let w = vec_insert(w, wn, 15);
+            let h = snapshot(g) : bits<32>;
+            let g = snapshot(f) : bits<32>;
+            let f = snapshot(e) : bits<32>;
+            let e = binop add(d, t1) : bits<32>;
+            let d = snapshot(c) : bits<32>;
+            let c = snapshot(b) : bits<32>;
+            let b = snapshot(a) : bits<32>;
+            let a = binop add(t1, t2) : bits<32>;
+        }
+        let k0 = snapshot(k1) : bits<512>;
+        let k1 = snapshot(k2) : bits<512>;
+    }
+    // Rounds 48..63: the window holds W[48..63] and needs no extension.
+    static for round in 0 .. 16 {
+        let wt = vec_extract(w, round) : bits<32>;
+        let kt = vec_extract(k3, round) : bits<32>;
+        let sigma = binop ror(e, r6) : bits<32>;
+        let tmp = binop ror(e, r11) : bits<32>;
+        let sigma = binop xor(sigma, tmp) : bits<32>;
+        let tmp = binop ror(e, r25) : bits<32>;
+        let sigma = binop xor(sigma, tmp) : bits<32>;
+        let choice = binop and(e, f) : bits<32>;
+        let tmp = binop andnot(g, e) : bits<32>;
+        let choice = binop xor(choice, tmp) : bits<32>;
+        let t1 = binop add(h, sigma) : bits<32>;
+        let t1 = binop add(t1, choice) : bits<32>;
+        let t1 = binop add(t1, kt) : bits<32>;
+        let t1 = binop add(t1, wt) : bits<32>;
+        let sigma = binop ror(a, r2) : bits<32>;
+        let tmp = binop ror(a, r13) : bits<32>;
+        let sigma = binop xor(sigma, tmp) : bits<32>;
+        let tmp = binop ror(a, r22) : bits<32>;
+        let sigma = binop xor(sigma, tmp) : bits<32>;
+        let majority = binop and(a, b) : bits<32>;
+        let tmp = binop and(a, c) : bits<32>;
+        let majority = binop xor(majority, tmp) : bits<32>;
+        let tmp = binop and(b, c) : bits<32>;
+        let majority = binop xor(majority, tmp) : bits<32>;
+        let t2 = binop add(sigma, majority) : bits<32>;
+        let h = snapshot(g) : bits<32>;
+        let g = snapshot(f) : bits<32>;
+        let f = snapshot(e) : bits<32>;
+        let e = binop add(d, t1) : bits<32>;
+        let d = snapshot(c) : bits<32>;
+        let c = snapshot(b) : bits<32>;
+        let b = snapshot(a) : bits<32>;
+        let a = binop add(t1, t2) : bits<32>;
+    }
+    let result = const 0 : bits<256>;
+    let old = vec_extract(digest, 0) : bits<32>;
+    let a = binop add(a, old) : bits<32>;
+    let result = vec_insert(result, a, 0);
+    let old = vec_extract(digest, 1) : bits<32>;
+    let b = binop add(b, old) : bits<32>;
+    let result = vec_insert(result, b, 1);
+    let old = vec_extract(digest, 2) : bits<32>;
+    let c = binop add(c, old) : bits<32>;
+    let result = vec_insert(result, c, 2);
+    let old = vec_extract(digest, 3) : bits<32>;
+    let d = binop add(d, old) : bits<32>;
+    let result = vec_insert(result, d, 3);
+    let old = vec_extract(digest, 4) : bits<32>;
+    let e = binop add(e, old) : bits<32>;
+    let result = vec_insert(result, e, 4);
+    let old = vec_extract(digest, 5) : bits<32>;
+    let f = binop add(f, old) : bits<32>;
+    let result = vec_insert(result, f, 5);
+    let old = vec_extract(digest, 6) : bits<32>;
+    let g = binop add(g, old) : bits<32>;
+    let result = vec_insert(result, g, 6);
+    let old = vec_extract(digest, 7) : bits<32>;
+    let h = binop add(h, old) : bits<32>;
+    let result = vec_insert(result, h, 7);
+    store(rdi, result);
+    expand phe_commit_registers(avail, rsi, ecx, one32, zero32, all_ones, remaining, block_bytes, eax, pending_marker, short_tail, full, pending, block_mode);
+    finish fallthrough;
+}
+
+template xsha1_ir() {
+    transaction progressive;
+    let (rdi, rdi_misaligned) = phe_entry_faults();
+    fault PHE_MISALIGNED when rdi_misaligned;
+    expand phe_control_word_clobber();
+    let (block_supported, invalid, run) = phe_root_registers();
+    // Choice 9366: the rest of VIA's 128-byte area, bytes 20..127.
+    let scratch_choice = choose PADLOCK_PHE_SCRATCH_CLOBBER;
+    let via_contract = unop not(block_supported) : bits<1>;
+    let scratch_used = binop and(scratch_choice, via_contract) : bits<1>;
+    let scratch_offset = const 20 : bits<addr_width>;
+    let scratch_address = binop add(rdi, scratch_offset) : bits<addr_width>;
+    let scratch_dword = choose unspecified : bits<32>;
+    store_cond(scratch_address, scratch_dword, scratch_used);
+    let scratch_offset = const 24 : bits<addr_width>;
+    let scratch_address = binop add(rdi, scratch_offset) : bits<addr_width>;
+    let scratch_qword = choose unspecified : bits<64>;
+    store_cond(scratch_address, scratch_qword, scratch_used);
+    let scratch_offset = const 32 : bits<addr_width>;
+    let scratch_address = binop add(rdi, scratch_offset) : bits<addr_width>;
+    let scratch_block = choose unspecified : bits<512>;
+    store_cond(scratch_address, scratch_block, scratch_used);
+    let scratch_offset = const 96 : bits<addr_width>;
+    let scratch_address = binop add(rdi, scratch_offset) : bits<addr_width>;
+    let scratch_tail = choose unspecified : bits<256>;
+    store_cond(scratch_address, scratch_tail, scratch_used);
+    let unspecified_state = choose unspecified : bits<160>;
+    store_cond(rdi, unspecified_state, invalid);
+    finish rep run body XSHA1_BODY latch XSHA_LATCH;
+}
+
+template xsha256_ir() {
+    transaction progressive;
+    let (rdi, rdi_misaligned) = phe_entry_faults();
+    fault PHE_MISALIGNED when rdi_misaligned;
+    expand phe_control_word_clobber();
+    let (block_supported, invalid, run) = phe_root_registers();
+    // Choice 9366: the rest of VIA's 128-byte area, bytes 32..127.
+    let scratch_choice = choose PADLOCK_PHE_SCRATCH_CLOBBER;
+    let via_contract = unop not(block_supported) : bits<1>;
+    let scratch_used = binop and(scratch_choice, via_contract) : bits<1>;
+    let scratch_offset = const 32 : bits<addr_width>;
+    let scratch_address = binop add(rdi, scratch_offset) : bits<addr_width>;
+    let scratch_block = choose unspecified : bits<512>;
+    store_cond(scratch_address, scratch_block, scratch_used);
+    let scratch_offset = const 96 : bits<addr_width>;
+    let scratch_address = binop add(rdi, scratch_offset) : bits<addr_width>;
+    let scratch_tail = choose unspecified : bits<256>;
+    store_cond(scratch_address, scratch_tail, scratch_used);
+    let unspecified_state = choose unspecified : bits<256>;
+    store_cond(rdi, unspecified_state, invalid);
+    finish rep run body XSHA256_BODY latch XSHA_LATCH;
+}
+
+// Zhaoxin 3.3/3.4: ECX counts 128-byte blocks and ends at 0; a REP-style
+// countdown makes every intermediate state a valid restart point.
+subprogram XSHA512_LATCH {
+    let ecx = read reg RCX : bits<32>;
+    let zero32 = const 0 : bits<32>;
+    let keep_going = cmp ne(ecx, zero32);
+    finish loop_latch keep_going;
+}
+
+// One SHA-512 compression (FIPS 180-4 6.4.2). XSHA384 is the same
+// computation: SHA-384 differs only in its initial hash value, which the
+// program supplies at [rDI], and in truncating the final digest, which is the
+// caller's job -- the instruction keeps all eight state words so block
+// chaining (and restart after an interrupt) works. Source words are loaded
+// as big-endian 64-bit quantities (FIPS byte order; Zhaoxin does not state
+// the access granularity).
+subprogram XSHA512_BODY {
+    let ecx = read reg RCX : bits<32>;
+    let rsi = read reg RSI : bits<addr_width>;
+    let rdi = read reg RDI : bits<addr_width>;
+    let wlo = const 0 : bits<512>;
+    static for lane in 0 .. 8 {
+        let lane_offset = const mul(lane, 8) : bits<addr_width>;
+        let word_address = binop add(rsi, lane_offset) : bits<addr_width>;
+        let word = load(word_address) : bits<64>;
+        let word = unop bswap(word) : bits<64>;
+        let wlo = vec_insert(wlo, word, lane);
+    }
+    let whi = const 0 : bits<512>;
+    static for lane in 0 .. 8 {
+        let lane_offset = const add(mul(lane, 8), 64) : bits<addr_width>;
+        let word_address = binop add(rsi, lane_offset) : bits<addr_width>;
+        let word = load(word_address) : bits<64>;
+        let word = unop bswap(word) : bits<64>;
+        let whi = vec_insert(whi, word, lane);
+    }
+    // State layout, choice 9369: little-endian 64-bit words, or FIPS
+    // big-endian bytes.
+    let big_endian_state = choose PADLOCK_SHA512_BIG_ENDIAN;
+    let digest = load(rdi) : bits<512>;
+    let swapped = vec_unop bswap(digest) lanes(64, 8);
+    let digest = select(big_endian_state, swapped, digest);
+    let a = vec_extract(digest, 0) : bits<64>;
+    let b = vec_extract(digest, 1) : bits<64>;
+    let c = vec_extract(digest, 2) : bits<64>;
+    let d = vec_extract(digest, 3) : bits<64>;
+    let e = vec_extract(digest, 4) : bits<64>;
+    let f = vec_extract(digest, 5) : bits<64>;
+    let g = vec_extract(digest, 6) : bits<64>;
+    let h = vec_extract(digest, 7) : bits<64>;
+    let r1 = const 1 : bits<64>;
+    let r6 = const 6 : bits<64>;
+    let r7 = const 7 : bits<64>;
+    let r8 = const 8 : bits<64>;
+    let r14 = const 14 : bits<64>;
+    let r18 = const 18 : bits<64>;
+    let r19 = const 19 : bits<64>;
+    let r28 = const 28 : bits<64>;
+    let r34 = const 34 : bits<64>;
+    let r39 = const 39 : bits<64>;
+    let r41 = const 41 : bits<64>;
+    let r61 = const 61 : bits<64>;
+    let word_shift = const 64 : bits<512>;
+    let k0 = const 0 : bits<512>;
+    let kc = const 4794697086780616226 : bits<64>;
+    let k0 = vec_insert(k0, kc, 0);
+    let kc = const 8158064640168781261 : bits<64>;
+    let k0 = vec_insert(k0, kc, 1);
+    let kc = const sub(0, 5349999486874862801) : bits<64>;
+    let k0 = vec_insert(k0, kc, 2);
+    let kc = const sub(0, 1606136188198331460) : bits<64>;
+    let k0 = vec_insert(k0, kc, 3);
+    let kc = const 4131703408338449720 : bits<64>;
+    let k0 = vec_insert(k0, kc, 4);
+    let kc = const 6480981068601479193 : bits<64>;
+    let k0 = vec_insert(k0, kc, 5);
+    let kc = const sub(0, 7908458776815382629) : bits<64>;
+    let k0 = vec_insert(k0, kc, 6);
+    let kc = const sub(0, 6116909921290321640) : bits<64>;
+    let k0 = vec_insert(k0, kc, 7);
+    let k1 = const 0 : bits<512>;
+    let kc = const sub(0, 2880145864133508542) : bits<64>;
+    let k1 = vec_insert(k1, kc, 0);
+    let kc = const 1334009975649890238 : bits<64>;
+    let k1 = vec_insert(k1, kc, 1);
+    let kc = const 2608012711638119052 : bits<64>;
+    let k1 = vec_insert(k1, kc, 2);
+    let kc = const 6128411473006802146 : bits<64>;
+    let k1 = vec_insert(k1, kc, 3);
+    let kc = const 8268148722764581231 : bits<64>;
+    let k1 = vec_insert(k1, kc, 4);
+    let kc = const sub(0, 9160688886553864527) : bits<64>;
+    let k1 = vec_insert(k1, kc, 5);
+    let kc = const sub(0, 7215885187991268811) : bits<64>;
+    let k1 = vec_insert(k1, kc, 6);
+    let kc = const sub(0, 4495734319001033068) : bits<64>;
+    let k1 = vec_insert(k1, kc, 7);
+    let k2 = const 0 : bits<512>;
+    let kc = const sub(0, 1973867731355612462) : bits<64>;
+    let k2 = vec_insert(k2, kc, 0);
+    let kc = const sub(0, 1171420211273849373) : bits<64>;
+    let k2 = vec_insert(k2, kc, 1);
+    let kc = const 1135362057144423861 : bits<64>;
+    let k2 = vec_insert(k2, kc, 2);
+    let kc = const 2597628984639134821 : bits<64>;
+    let k2 = vec_insert(k2, kc, 3);
+    let kc = const 3308224258029322869 : bits<64>;
+    let k2 = vec_insert(k2, kc, 4);
+    let kc = const 5365058923640841347 : bits<64>;
+    let k2 = vec_insert(k2, kc, 5);
+    let kc = const 6679025012923562964 : bits<64>;
+    let k2 = vec_insert(k2, kc, 6);
+    let kc = const 8573033837759648693 : bits<64>;
+    let k2 = vec_insert(k2, kc, 7);
+    let k3 = const 0 : bits<512>;
+    let kc = const sub(0, 7476448914759557205) : bits<64>;
+    let k3 = vec_insert(k3, kc, 0);
+    let kc = const sub(0, 6327057829258317296) : bits<64>;
+    let k3 = vec_insert(k3, kc, 1);
+    let kc = const sub(0, 5763719355590565569) : bits<64>;
+    let k3 = vec_insert(k3, kc, 2);
+    let kc = const sub(0, 4658551843659510044) : bits<64>;
+    let k3 = vec_insert(k3, kc, 3);
+    let kc = const sub(0, 4116276920077217854) : bits<64>;
+    let k3 = vec_insert(k3, kc, 4);
+    let kc = const sub(0, 3051310485924567259) : bits<64>;
+    let k3 = vec_insert(k3, kc, 5);
+    let kc = const 489312712824947311 : bits<64>;
+    let k3 = vec_insert(k3, kc, 6);
+    let kc = const 1452737877330783856 : bits<64>;
+    let k3 = vec_insert(k3, kc, 7);
+    let k4 = const 0 : bits<512>;
+    let kc = const 2861767655752347644 : bits<64>;
+    let k4 = vec_insert(k4, kc, 0);
+    let kc = const 3322285676063803686 : bits<64>;
+    let k4 = vec_insert(k4, kc, 1);
+    let kc = const 5560940570517711597 : bits<64>;
+    let k4 = vec_insert(k4, kc, 2);
+    let kc = const 5996557281743188959 : bits<64>;
+    let k4 = vec_insert(k4, kc, 3);
+    let kc = const 7280758554555802590 : bits<64>;
+    let k4 = vec_insert(k4, kc, 4);
+    let kc = const 8532644243296465576 : bits<64>;
+    let k4 = vec_insert(k4, kc, 5);
+    let kc = const sub(0, 9096487096722542874) : bits<64>;
+    let k4 = vec_insert(k4, kc, 6);
+    let kc = const sub(0, 7894198246740708037) : bits<64>;
+    let k4 = vec_insert(k4, kc, 7);
+    let k5 = const 0 : bits<512>;
+    let kc = const sub(0, 6719396339535248540) : bits<64>;
+    let k5 = vec_insert(k5, kc, 0);
+    let kc = const sub(0, 6333637450476146687) : bits<64>;
+    let k5 = vec_insert(k5, kc, 1);
+    let kc = const sub(0, 4446306890439682159) : bits<64>;
+    let k5 = vec_insert(k5, kc, 2);
+    let kc = const sub(0, 4076793802049405392) : bits<64>;
+    let k5 = vec_insert(k5, kc, 3);
+    let kc = const sub(0, 3345356375505022440) : bits<64>;
+    let k5 = vec_insert(k5, kc, 4);
+    let kc = const sub(0, 2983346525034927856) : bits<64>;
+    let k5 = vec_insert(k5, kc, 5);
+    let kc = const sub(0, 860691631967231958) : bits<64>;
+    let k5 = vec_insert(k5, kc, 6);
+    let kc = const 1182934255886127544 : bits<64>;
+    let k5 = vec_insert(k5, kc, 7);
+    let k6 = const 0 : bits<512>;
+    let kc = const 1847814050463011016 : bits<64>;
+    let k6 = vec_insert(k6, kc, 0);
+    let kc = const 2177327727835720531 : bits<64>;
+    let k6 = vec_insert(k6, kc, 1);
+    let kc = const 2830643537854262169 : bits<64>;
+    let k6 = vec_insert(k6, kc, 2);
+    let kc = const 3796741975233480872 : bits<64>;
+    let k6 = vec_insert(k6, kc, 3);
+    let kc = const 4115178125766777443 : bits<64>;
+    let k6 = vec_insert(k6, kc, 4);
+    let kc = const 5681478168544905931 : bits<64>;
+    let k6 = vec_insert(k6, kc, 5);
+    let kc = const 6601373596472566643 : bits<64>;
+    let k6 = vec_insert(k6, kc, 6);
+    let kc = const 7507060721942968483 : bits<64>;
+    let k6 = vec_insert(k6, kc, 7);
+    let k7 = const 0 : bits<512>;
+    let kc = const 8399075790359081724 : bits<64>;
+    let k7 = vec_insert(k7, kc, 0);
+    let kc = const 8693463985226723168 : bits<64>;
+    let k7 = vec_insert(k7, kc, 1);
+    let kc = const sub(0, 8878714635349349518) : bits<64>;
+    let k7 = vec_insert(k7, kc, 2);
+    let kc = const sub(0, 8302665154208450068) : bits<64>;
+    let k7 = vec_insert(k7, kc, 3);
+    let kc = const sub(0, 8016688836872298968) : bits<64>;
+    let k7 = vec_insert(k7, kc, 4);
+    let kc = const sub(0, 6606660893046293015) : bits<64>;
+    let k7 = vec_insert(k7, kc, 5);
+    let kc = const sub(0, 4685533653050689259) : bits<64>;
+    let k7 = vec_insert(k7, kc, 6);
+    let kc = const sub(0, 4147400797238176981) : bits<64>;
+    let k7 = vec_insert(k7, kc, 7);
+    let k8 = const 0 : bits<512>;
+    let kc = const sub(0, 3880063495543823972) : bits<64>;
+    let k8 = vec_insert(k8, kc, 0);
+    let kc = const sub(0, 3348786107499101689) : bits<64>;
+    let k8 = vec_insert(k8, kc, 1);
+    let kc = const sub(0, 1523767162380948706) : bits<64>;
+    let k8 = vec_insert(k8, kc, 2);
+    let kc = const sub(0, 757361751448694408) : bits<64>;
+    let k8 = vec_insert(k8, kc, 3);
+    let kc = const 500013540394364858 : bits<64>;
+    let k8 = vec_insert(k8, kc, 4);
+    let kc = const 748580250866718886 : bits<64>;
+    let k8 = vec_insert(k8, kc, 5);
+    let kc = const 1242879168328830382 : bits<64>;
+    let k8 = vec_insert(k8, kc, 6);
+    let kc = const 1977374033974150939 : bits<64>;
+    let k8 = vec_insert(k8, kc, 7);
+    let k9 = const 0 : bits<512>;
+    let kc = const 2944078676154940804 : bits<64>;
+    let k9 = vec_insert(k9, kc, 0);
+    let kc = const 3659926193048069267 : bits<64>;
+    let k9 = vec_insert(k9, kc, 1);
+    let kc = const 4368137639120453308 : bits<64>;
+    let k9 = vec_insert(k9, kc, 2);
+    let kc = const 4836135668995329356 : bits<64>;
+    let k9 = vec_insert(k9, kc, 3);
+    let kc = const 5532061633213252278 : bits<64>;
+    let k9 = vec_insert(k9, kc, 4);
+    let kc = const 6448918945643986474 : bits<64>;
+    let k9 = vec_insert(k9, kc, 5);
+    let kc = const 6902733635092675308 : bits<64>;
+    let k9 = vec_insert(k9, kc, 6);
+    let kc = const 7801388544844847127 : bits<64>;
+    let k9 = vec_insert(k9, kc, 7);
+    // Rounds 0..63 also extend the schedule; W[t] is lane 0 of `wlo`, the
+    // sixteen-word window spanning `wlo` (W[t..t+7]) and `whi` (W[t+8..t+15]).
+    static for octet in 0 .. 8 {
+        static for round in 0 .. 8 {
+            let wt = vec_extract(wlo, 0) : bits<64>;
+            let kt = vec_extract(k0, round) : bits<64>;
+            let sigma = binop ror(e, r14) : bits<64>;
+            let tmp = binop ror(e, r18) : bits<64>;
+            let sigma = binop xor(sigma, tmp) : bits<64>;
+            let tmp = binop ror(e, r41) : bits<64>;
+            let sigma = binop xor(sigma, tmp) : bits<64>;
+            let choice = binop and(e, f) : bits<64>;
+            let tmp = binop andnot(g, e) : bits<64>;
+            let choice = binop xor(choice, tmp) : bits<64>;
+            let t1 = binop add(h, sigma) : bits<64>;
+            let t1 = binop add(t1, choice) : bits<64>;
+            let t1 = binop add(t1, kt) : bits<64>;
+            let t1 = binop add(t1, wt) : bits<64>;
+            let sigma = binop ror(a, r28) : bits<64>;
+            let tmp = binop ror(a, r34) : bits<64>;
+            let sigma = binop xor(sigma, tmp) : bits<64>;
+            let tmp = binop ror(a, r39) : bits<64>;
+            let sigma = binop xor(sigma, tmp) : bits<64>;
+            let majority = binop and(a, b) : bits<64>;
+            let tmp = binop and(a, c) : bits<64>;
+            let majority = binop xor(majority, tmp) : bits<64>;
+            let tmp = binop and(b, c) : bits<64>;
+            let majority = binop xor(majority, tmp) : bits<64>;
+            let t2 = binop add(sigma, majority) : bits<64>;
+            // W[t+16] = s1(W[t+14]) + W[t+9] + s0(W[t+1]) + W[t]
+            let wa = vec_extract(wlo, 1) : bits<64>;
+            let ws = binop ror(wa, r1) : bits<64>;
+            let tmp = binop ror(wa, r8) : bits<64>;
+            let ws = binop xor(ws, tmp) : bits<64>;
+            let tmp = binop lshr(wa, r7) : bits<64>;
+            let ws = binop xor(ws, tmp) : bits<64>;
+            let wn = binop add(wt, ws) : bits<64>;
+            let wa = vec_extract(whi, 1) : bits<64>;
+            let wn = binop add(wn, wa) : bits<64>;
+            let wa = vec_extract(whi, 6) : bits<64>;
+            let ws = binop ror(wa, r19) : bits<64>;
+            let tmp = binop ror(wa, r61) : bits<64>;
+            let ws = binop xor(ws, tmp) : bits<64>;
+            let tmp = binop lshr(wa, r6) : bits<64>;
+            let ws = binop xor(ws, tmp) : bits<64>;
+            let wn = binop add(wn, ws) : bits<64>;
+            let carry = vec_extract(whi, 0) : bits<64>;
+            let wlo = binop lshr(wlo, word_shift) : bits<512>;
+            let wlo = vec_insert(wlo, carry, 7);
+            let whi = binop lshr(whi, word_shift) : bits<512>;
+            let whi = vec_insert(whi, wn, 7);
+            let h = snapshot(g) : bits<64>;
+            let g = snapshot(f) : bits<64>;
+            let f = snapshot(e) : bits<64>;
+            let e = binop add(d, t1) : bits<64>;
+            let d = snapshot(c) : bits<64>;
+            let c = snapshot(b) : bits<64>;
+            let b = snapshot(a) : bits<64>;
+            let a = binop add(t1, t2) : bits<64>;
+        }
+        let k0 = snapshot(k1) : bits<512>;
+        let k1 = snapshot(k2) : bits<512>;
+        let k2 = snapshot(k3) : bits<512>;
+        let k3 = snapshot(k4) : bits<512>;
+        let k4 = snapshot(k5) : bits<512>;
+        let k5 = snapshot(k6) : bits<512>;
+        let k6 = snapshot(k7) : bits<512>;
+    }
+    // Rounds 64..79: `wlo`/`whi` hold W[64..71]/W[72..79].
+    static for octet in 0 .. 2 {
+        static for round in 0 .. 8 {
+            let wt = vec_extract(wlo, round) : bits<64>;
+            let kt = vec_extract(k8, round) : bits<64>;
+            let sigma = binop ror(e, r14) : bits<64>;
+            let tmp = binop ror(e, r18) : bits<64>;
+            let sigma = binop xor(sigma, tmp) : bits<64>;
+            let tmp = binop ror(e, r41) : bits<64>;
+            let sigma = binop xor(sigma, tmp) : bits<64>;
+            let choice = binop and(e, f) : bits<64>;
+            let tmp = binop andnot(g, e) : bits<64>;
+            let choice = binop xor(choice, tmp) : bits<64>;
+            let t1 = binop add(h, sigma) : bits<64>;
+            let t1 = binop add(t1, choice) : bits<64>;
+            let t1 = binop add(t1, kt) : bits<64>;
+            let t1 = binop add(t1, wt) : bits<64>;
+            let sigma = binop ror(a, r28) : bits<64>;
+            let tmp = binop ror(a, r34) : bits<64>;
+            let sigma = binop xor(sigma, tmp) : bits<64>;
+            let tmp = binop ror(a, r39) : bits<64>;
+            let sigma = binop xor(sigma, tmp) : bits<64>;
+            let majority = binop and(a, b) : bits<64>;
+            let tmp = binop and(a, c) : bits<64>;
+            let majority = binop xor(majority, tmp) : bits<64>;
+            let tmp = binop and(b, c) : bits<64>;
+            let majority = binop xor(majority, tmp) : bits<64>;
+            let t2 = binop add(sigma, majority) : bits<64>;
+            let h = snapshot(g) : bits<64>;
+            let g = snapshot(f) : bits<64>;
+            let f = snapshot(e) : bits<64>;
+            let e = binop add(d, t1) : bits<64>;
+            let d = snapshot(c) : bits<64>;
+            let c = snapshot(b) : bits<64>;
+            let b = snapshot(a) : bits<64>;
+            let a = binop add(t1, t2) : bits<64>;
+        }
+        let k8 = snapshot(k9) : bits<512>;
+        let wlo = snapshot(whi) : bits<512>;
+    }
+    let result = const 0 : bits<512>;
+    let old = vec_extract(digest, 0) : bits<64>;
+    let a = binop add(a, old) : bits<64>;
+    let result = vec_insert(result, a, 0);
+    let old = vec_extract(digest, 1) : bits<64>;
+    let b = binop add(b, old) : bits<64>;
+    let result = vec_insert(result, b, 1);
+    let old = vec_extract(digest, 2) : bits<64>;
+    let c = binop add(c, old) : bits<64>;
+    let result = vec_insert(result, c, 2);
+    let old = vec_extract(digest, 3) : bits<64>;
+    let d = binop add(d, old) : bits<64>;
+    let result = vec_insert(result, d, 3);
+    let old = vec_extract(digest, 4) : bits<64>;
+    let e = binop add(e, old) : bits<64>;
+    let result = vec_insert(result, e, 4);
+    let old = vec_extract(digest, 5) : bits<64>;
+    let f = binop add(f, old) : bits<64>;
+    let result = vec_insert(result, f, 5);
+    let old = vec_extract(digest, 6) : bits<64>;
+    let g = binop add(g, old) : bits<64>;
+    let result = vec_insert(result, g, 6);
+    let old = vec_extract(digest, 7) : bits<64>;
+    let h = binop add(h, old) : bits<64>;
+    let result = vec_insert(result, h, 7);
+    let swapped = vec_unop bswap(result) lanes(64, 8);
+    let result = select(big_endian_state, swapped, result);
+    store(rdi, result);
+    let block_offset = const 128 : bits<addr_width>;
+    let next_rsi = binop add(rsi, block_offset) : bits<addr_width>;
+    write reg RSI <- next_rsi : bits<addr_width>;
+    let one32 = const 1 : bits<32>;
+    let next_ecx = binop sub(ecx, one32) : bits<32>;
+    write reg RCX <- next_ecx : bits<32>;
+    finish fallthrough;
+}
+
+template xsha512_ir() {
+    let phe_enabled = choose PADLOCK_PHE_ENABLED;
+    let phe_disabled = unop not(phe_enabled) : bits<1>;
+    fault PHE_UNAVAILABLE when phe_disabled;
+    let rdi = read reg RDI : bits<addr_width>;
+    let alignment_mask = const 15 : bits<addr_width>;
+    let rdi_low = binop and(rdi, alignment_mask) : bits<addr_width>;
+    let zero_aw = const 0 : bits<addr_width>;
+    let rdi_misaligned = cmp ne(rdi_low, zero_aw);
+    let alignment_enforced = choose PADLOCK_SHA512_ALIGN_CHECK;
+    let alignment_fault = binop and(rdi_misaligned, alignment_enforced) : bits<1>;
+    fault PHE_MISALIGNED when alignment_fault;
+    expand sha512_control_word_clobber();
+    let ecx = read reg RCX : bits<32>;
+    let zero32 = const 0 : bits<32>;
+    let run = cmp ne(ecx, zero32);
+    finish rep run body XSHA512_BODY latch XSHA512_LATCH;
+}
+
+program XSHA1 route "XSHA1" = xsha1();
+program XSHA256 route "XSHA256" = xsha256();
+program XSHA512 route "XSHA512" = xsha512();
+program XSHA512_ALT route "XSHA512_ALT" = xsha512();
+program XSHA1_IR route "XSHA1.ir" = xsha1_ir();
+program XSHA256_IR route "XSHA256.ir" = xsha256_ir();
+program XSHA512_IR route "XSHA512.ir" = xsha512_ir();
+program XSHA512_ALT_IR route "XSHA512_ALT.ir" = xsha512_ir();
+
+form XSHA1_A16 for XSHA1 {
+    decoder "Xsha1_16";
+    family legacy;
+    modes(16, 32);
+    lowering crypto;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read gpr : bits<64>;
+    implicit "RFLAGS_CONTROL" state read_write : bits<64>;
+    implicit "ACE_CONTROL" state write : bits<128>;
+    implicit "SRC" memory read;
+    implicit "STATE" memory read_write : bits<160>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "STATE" read_write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XSHA1_A32 for XSHA1 {
+    decoder "Xsha1_32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering crypto;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read gpr : bits<64>;
+    implicit "RFLAGS_CONTROL" state read_write : bits<64>;
+    implicit "ACE_CONTROL" state write : bits<128>;
+    implicit "SRC" memory read;
+    implicit "STATE" memory read_write : bits<160>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "STATE" read_write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XSHA1_A64 for XSHA1 {
+    decoder "Xsha1_64";
+    family legacy;
+    modes(64);
+    lowering crypto;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read gpr : bits<64>;
+    implicit "RFLAGS_CONTROL" state read_write : bits<64>;
+    implicit "ACE_CONTROL" state write : bits<128>;
+    implicit "SRC" memory read;
+    implicit "STATE" memory read_write : bits<160>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "STATE" read_write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XSHA256_A16 for XSHA256 {
+    decoder "Xsha256_16";
+    family legacy;
+    modes(16, 32);
+    lowering crypto;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read gpr : bits<64>;
+    implicit "RFLAGS_CONTROL" state read_write : bits<64>;
+    implicit "ACE_CONTROL" state write : bits<128>;
+    implicit "SRC" memory read;
+    implicit "STATE" memory read_write : bits<256>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "STATE" read_write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XSHA256_A32 for XSHA256 {
+    decoder "Xsha256_32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering crypto;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read gpr : bits<64>;
+    implicit "RFLAGS_CONTROL" state read_write : bits<64>;
+    implicit "ACE_CONTROL" state write : bits<128>;
+    implicit "SRC" memory read;
+    implicit "STATE" memory read_write : bits<256>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "STATE" read_write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XSHA256_A64 for XSHA256 {
+    decoder "Xsha256_64";
+    family legacy;
+    modes(64);
+    lowering crypto;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read gpr : bits<64>;
+    implicit "RFLAGS_CONTROL" state read_write : bits<64>;
+    implicit "ACE_CONTROL" state write : bits<128>;
+    implicit "SRC" memory read;
+    implicit "STATE" memory read_write : bits<256>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "STATE" read_write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XSHA512_A16 for XSHA512 {
+    decoder "Xsha512_16";
+    family legacy;
+    modes(16, 32);
+    lowering crypto;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read gpr : bits<64>;
+    implicit "RFLAGS_CONTROL" state read_write : bits<64>;
+    implicit "ACE_CONTROL" state write : bits<128>;
+    implicit "SRC" memory read;
+    implicit "STATE" memory read_write : bits<512>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "STATE" read_write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XSHA512_A32 for XSHA512 {
+    decoder "Xsha512_32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering crypto;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read gpr : bits<64>;
+    implicit "RFLAGS_CONTROL" state read_write : bits<64>;
+    implicit "ACE_CONTROL" state write : bits<128>;
+    implicit "SRC" memory read;
+    implicit "STATE" memory read_write : bits<512>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "STATE" read_write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XSHA512_A64 for XSHA512 {
+    decoder "Xsha512_64";
+    family legacy;
+    modes(64);
+    lowering crypto;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read gpr : bits<64>;
+    implicit "RFLAGS_CONTROL" state read_write : bits<64>;
+    implicit "ACE_CONTROL" state write : bits<128>;
+    implicit "SRC" memory read;
+    implicit "STATE" memory read_write : bits<512>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "STATE" read_write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XSHA512_ALT_A16 for XSHA512_ALT {
+    decoder "Xsha512_alt_16";
+    family legacy;
+    modes(16, 32);
+    lowering crypto;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read gpr : bits<64>;
+    implicit "RFLAGS_CONTROL" state read_write : bits<64>;
+    implicit "ACE_CONTROL" state write : bits<128>;
+    implicit "SRC" memory read;
+    implicit "STATE" memory read_write : bits<512>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "STATE" read_write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XSHA512_ALT_A32 for XSHA512_ALT {
+    decoder "Xsha512_alt_32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering crypto;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read gpr : bits<64>;
+    implicit "RFLAGS_CONTROL" state read_write : bits<64>;
+    implicit "ACE_CONTROL" state write : bits<128>;
+    implicit "SRC" memory read;
+    implicit "STATE" memory read_write : bits<512>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "STATE" read_write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XSHA512_ALT_A64 for XSHA512_ALT {
+    decoder "Xsha512_alt_64";
+    family legacy;
+    modes(64);
+    lowering crypto;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read gpr : bits<64>;
+    implicit "RFLAGS_CONTROL" state read_write : bits<64>;
+    implicit "ACE_CONTROL" state write : bits<128>;
+    implicit "SRC" memory read;
+    implicit "STATE" memory read_write : bits<512>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "STATE" read_write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}

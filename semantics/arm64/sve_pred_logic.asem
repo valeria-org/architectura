@@ -1,0 +1,444 @@
+language asem 1.0;
+module arm64.sve_pred_logic;
+import "sve_common.asem";
+// Arm 2026-03 pseudocode: SVE predicate logical operations (AND/BIC/EOR/ORR/
+// ORN/NOR/NAND and their flag-setting forms, MOV/NOT), SEL, PTEST, PFIRST,
+// PNEXT, ZIP/UZP/TRN, REV, PUNPKHI/LO, BRKA/BRKB/BRKPA/BRKPB and BRKN:
+// https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+// Predicates hold one bit per vector byte in 256-bit containers. Only the
+// first VL/8 bits are active; bits beyond VL are preserved or zeroed (a
+// constrained-unpredictable choice) by `write_predicate`.
+
+// One mask bit per vector byte below VL; `clear` is a zero flag value.
+fragment active_predicate {
+    let byte_shift = const 3 : bits<16>;
+    let pl = binop lshr(vl, byte_shift) : bits<16>;
+    let active_mask = const 0 : bits<256>;
+    let clear = const 0 : bits<1>;
+    static for bit in 0 .. 256 {
+        let index = const bit : bits<16>;
+        let in_pl = cmp ult(index, pl);
+        let active_mask = vec_insert(active_mask, in_pl, bit);
+    }
+}
+
+// Destination `old`, governing `pg` and first source predicate `source`.
+fragment operands_pg1_n2 {
+    let access = const 0 : bits<8>;
+    expand sve_vl_query(access) -> (vl);
+    let old = read operand 0 : bits<256>;
+    let pg = read operand 1 : bits<256>;
+    let source = read operand 2 : bits<256>;
+    expand active_predicate;
+}
+fragment operands_pg1_n1 {
+    let access = const 0 : bits<8>;
+    expand sve_vl_query(access) -> (vl);
+    let old = read operand 0 : bits<256>;
+    let pg = read operand 1 : bits<256>;
+    let source = read operand 1 : bits<256>;
+    expand active_predicate;
+}
+fragment operands_pg0_n1 {
+    let access = const 0 : bits<8>;
+    expand sve_vl_query(access) -> (vl);
+    let old = read operand 0 : bits<256>;
+    let pg = read operand 0 : bits<256>;
+    let source = read operand 1 : bits<256>;
+    expand active_predicate;
+}
+
+// PredTest(pg, result): N = first active bit, Z = no active bit set,
+// C = not last active bit, V = 0. `pred_test` scans every predicate bit,
+// `pred_test_elements` the first bit of each `elem_bits` element.
+fragment pred_test(pg: bits<256>, active_mask: bits<256>, result: bits<256>, clear: bits<1>) {
+    let first = const 0 : bits<1>;
+    let last = const 0 : bits<1>;
+    let seen = const 0 : bits<1>;
+    let any = const 0 : bits<1>;
+    static for element in 0 .. 256 {
+        let in_vl = vec_extract(active_mask, element) : bits<1>;
+        let governed = vec_extract(pg, element) : bits<1>;
+        let active = binop and(in_vl, governed) : bits<1>;
+        let bit = vec_extract(result, element) : bits<1>;
+        let unseen = unop not(seen) : bits<1>;
+        let is_first = binop and(active, unseen) : bits<1>;
+        let first = select(is_first, bit, first);
+        let last = select(active, bit, last);
+        let seen = binop or(seen, active) : bits<1>;
+        let active_bit = binop and(active, bit) : bits<1>;
+        let any = binop or(any, active_bit) : bits<1>;
+    }
+    expand write_nzcv(first, last, any, clear);
+}
+fragment pred_test_elements(pg: bits<256>, active_mask: bits<256>, result: bits<256>, clear: bits<1>) {
+    let first = const 0 : bits<1>;
+    let last = const 0 : bits<1>;
+    let seen = const 0 : bits<1>;
+    let any = const 0 : bits<1>;
+    static for element in 0 .. div(2048, elem_bits) {
+        let in_vl = vec_extract(active_mask, mul(element, div(elem_bits, 8))) : bits<1>;
+        let governed = vec_extract(pg, mul(element, div(elem_bits, 8))) : bits<1>;
+        let active = binop and(in_vl, governed) : bits<1>;
+        let bit = vec_extract(result, mul(element, div(elem_bits, 8))) : bits<1>;
+        let unseen = unop not(seen) : bits<1>;
+        let is_first = binop and(active, unseen) : bits<1>;
+        let first = select(is_first, bit, first);
+        let last = select(active, bit, last);
+        let seen = binop or(seen, active) : bits<1>;
+        let active_bit = binop and(active, bit) : bits<1>;
+        let any = binop or(any, active_bit) : bits<1>;
+    }
+    expand write_nzcv(first, last, any, clear);
+}
+fragment write_nzcv(first: bits<1>, last: bits<1>, any: bits<1>, clear: bits<1>) {
+    let none = unop not(any) : bits<1>;
+    let not_last = unop not(last) : bits<1>;
+    write flag sign <- first;
+    write flag zero <- none;
+    write flag carry <- not_last;
+    write flag overflow <- clear;
+}
+
+// NZCV is set by PredTest for the flag-setting forms; operand 0 is written.
+fragment finish_predicate(old: bits<256>, pg: bits<256>, active_mask: bits<256>, result: bits<256>, clear: bits<1>) {
+    static if flags {
+        expand pred_test(pg, active_mask, result, clear);
+    }
+    expand write_predicate(old, active_mask, result);
+    finish fallthrough;
+}
+
+// Bits beyond the current VL keep their old value or become zero.
+fragment write_predicate(old: bits<256>, active_mask: bits<256>, result: bits<256>) {
+    let inactive = unop not(active_mask) : bits<256>;
+    let old_upper = binop and(old, inactive) : bits<256>;
+    let preserved = binop or(result, old_upper) : bits<256>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    let written = select(zero_upper, result, preserved);
+    write operand 0 <- written;
+}
+
+// AND/BIC/EOR/ORR/ORN (Op) and NOR/NAND (Op, then inverted), zeroing by Pg.
+template logic<Op: binop>(invert: width, flags: width) @identity("aarch64.sve.predicate") @no_hoist {
+    expand operands_pg1_n2;
+    let other = read operand 3 : bits<256>;
+    let result = binop Op(source, other) : bits<256>;
+    static if invert {
+        let result = unop not(result) : bits<256>;
+    }
+    let result = binop and(result, pg) : bits<256>;
+    let result = binop and(result, active_mask) : bits<256>;
+    expand finish_predicate(old, pg, active_mask, result, clear);
+}
+
+// MOV/MOVS (copy) and NOT/NOTS, zeroing by Pg.
+template copy(invert: width, flags: width, source_first: width) @identity("aarch64.sve.predicate") @no_hoist {
+    static if source_first {
+        expand operands_pg1_n1;
+    } else {
+        expand operands_pg1_n2;
+    }
+    static if invert {
+        let result = unop not(source) : bits<256>;
+    } else {
+        let result = snapshot(source) : bits<256>;
+    }
+    let result = binop and(result, pg) : bits<256>;
+    let result = binop and(result, active_mask) : bits<256>;
+    expand finish_predicate(old, pg, active_mask, result, clear);
+}
+
+// SEL Pd, Pg, Pn, Pm; the MOV Pd, Pg/M, Pn alias selects against Pd.
+template select_predicate(other_is_destination: width) @identity("aarch64.sve.predicate") @no_hoist {
+    expand operands_pg1_n2;
+    static if other_is_destination {
+        let other = read operand 0 : bits<256>;
+    } else {
+        let other = read operand 3 : bits<256>;
+    }
+    let taken = binop and(pg, source) : bits<256>;
+    let not_pg = unop not(pg) : bits<256>;
+    let kept = binop and(not_pg, other) : bits<256>;
+    let result = binop or(taken, kept) : bits<256>;
+    let result = binop and(result, active_mask) : bits<256>;
+    expand write_predicate(old, active_mask, result);
+    finish fallthrough;
+}
+
+// PTEST Pg, Pn: flags only.
+template ptest() @identity("aarch64.sve.ptest") @no_hoist {
+    expand operands_pg0_n1;
+    let result = snapshot(source) : bits<256>;
+    let result = binop and(result, active_mask) : bits<256>;
+    expand pred_test(pg, active_mask, result, clear);
+    finish fallthrough;
+}
+
+// PFIRST: set the first active element of Pdn.
+template pfirst() @identity("aarch64.sve.predicate") @no_hoist {
+    expand operands_pg1_n2;
+    let result = snapshot(source) : bits<256>;
+    let found = const 0 : bits<1>;
+    static for bit in 0 .. 256 {
+        let governed = vec_extract(pg, bit) : bits<1>;
+        let in_vl = vec_extract(active_mask, bit) : bits<1>;
+        let active = binop and(governed, in_vl) : bits<1>;
+        let unfound = unop not(found) : bits<1>;
+        let is_first = binop and(active, unfound) : bits<1>;
+        let old_bit = vec_extract(source, bit) : bits<1>;
+        let new_bit = binop or(is_first, old_bit) : bits<1>;
+        let result = vec_insert(result, new_bit, bit);
+        let found = binop or(found, active) : bits<1>;
+    }
+    let result = binop and(result, active_mask) : bits<256>;
+    expand pred_test(pg, active_mask, result, clear);
+    expand write_predicate(old, active_mask, result);
+    finish fallthrough;
+}
+
+// PNEXT: set only the first active element after the last true element
+// of Pdn (searching from the start when Pdn has none).
+template pnext() @identity("aarch64.sve.predicate") @no_hoist {
+    expand operands_pg1_n2;
+    let previous = const 65535 : bits<16>;
+    static for element in 0 .. div(2048, elem_bits) {
+        let set = vec_extract(source, mul(element, div(elem_bits, 8))) : bits<1>;
+        let in_vl = vec_extract(active_mask, mul(element, div(elem_bits, 8))) : bits<1>;
+        let set = binop and(set, in_vl) : bits<1>;
+        let index = const element : bits<16>;
+        let previous = select(set, index, previous);
+    }
+    let found = const 0 : bits<1>;
+    let none_marker = const 65535 : bits<16>;
+    let from_start = cmp eq(previous, none_marker);
+    let result = const 0 : bits<256>;
+    static for element in 0 .. div(2048, elem_bits) {
+        let index = const element : bits<16>;
+        let after = cmp ugt(index, previous);
+        let after = binop or(after, from_start) : bits<1>;
+        let governed = vec_extract(pg, mul(element, div(elem_bits, 8))) : bits<1>;
+        let in_vl = vec_extract(active_mask, mul(element, div(elem_bits, 8))) : bits<1>;
+        let active = binop and(governed, in_vl) : bits<1>;
+        let candidate = binop and(active, after) : bits<1>;
+        let unfound = unop not(found) : bits<1>;
+        let next = binop and(candidate, unfound) : bits<1>;
+        let found = binop or(found, next) : bits<1>;
+        let result = vec_insert(result, next, mul(element, div(elem_bits, 8)));
+    }
+    let result = binop and(result, active_mask) : bits<256>;
+    expand pred_test_elements(pg, active_mask, result, clear);
+    expand write_predicate(old, active_mask, result);
+    finish fallthrough;
+}
+
+// ZIP1/ZIP2 (interleave halves), UZP1/UZP2 (even/odd elements of Pn:Pm) and
+// TRN1/TRN2 (pairwise transpose); `high` selects the second form.
+template permute(zip: width, uzp: width, high: width) @identity("aarch64.sve.predicate") @no_hoist {
+    expand operands_pg1_n1;
+    let other = read operand 2 : bits<256>;
+    let element_size = const elem_bits : bits<16>;
+    let elements = binop udiv(vl, element_size) : bits<16>;
+    let group = const div(elem_bits, 8) : bits<16>;
+    let one = const 1 : bits<16>;
+    let half = binop lshr(elements, one) : bits<16>;
+    let result = const 0 : bits<256>;
+    static for element in 0 .. div(2048, elem_bits) {
+        let index = const element : bits<16>;
+        let unit = const 1 : bits<16>;
+        let parity = binop and(index, unit) : bits<16>;
+        let zero = const 0 : bits<16>;
+        let odd = cmp ne(parity, zero);
+        static if zip {
+            // Element i comes from (i odd ? Pm : Pn)[base + i/2].
+            let from = binop lshr(index, unit) : bits<16>;
+            static if high {
+                let from = binop add(from, half) : bits<16>;
+            }
+        } else {
+            static if uzp {
+                // The upper half reads Pm; within a half, element 2i + high.
+                let odd = cmp uge(index, half);
+                let from = select(odd, half, zero);
+                let from = binop sub(index, from) : bits<16>;
+                let from = binop shl(from, unit) : bits<16>;
+                let part = const high : bits<16>;
+                let from = binop add(from, part) : bits<16>;
+            } else {
+                // Element i comes from (i odd ? Pm : Pn)[(i & ~1) + high].
+                let part = const -2 : bits<16>;
+                let from = binop and(index, part) : bits<16>;
+                let part = const high : bits<16>;
+                let from = binop add(from, part) : bits<16>;
+            }
+        }
+        let in_vl = cmp ult(index, elements);
+        let from = select(in_vl, from, zero);
+        let from = binop mul(from, group) : bits<16>;
+        let byte_mask = const 255 : bits<16>;
+        let from = binop and(from, byte_mask) : bits<16>;
+        let shift = zext(from) : bits<256>;
+        let table = select(odd, other, source);
+        let table = binop lshr(table, shift) : bits<256>;
+        let bits = trunc(table) : bits<div(elem_bits, 8)>;
+        let result = vec_insert(result, bits, element);
+    }
+    let result = binop and(result, active_mask) : bits<256>;
+    expand write_predicate(old, active_mask, result);
+    finish fallthrough;
+}
+
+// REV reverses the active elements; PUNPKLO/HI widen the low/high half of
+// Pn to double-size elements (`elem_bits` is the destination size).
+template reorder(unpack: width, high: width) @identity("aarch64.sve.predicate") @no_hoist {
+    expand operands_pg1_n1;
+    let element_size = const elem_bits : bits<16>;
+    let elements = binop udiv(vl, element_size) : bits<16>;
+    let group = const div(elem_bits, 8) : bits<16>;
+    let result = const 0 : bits<256>;
+    static for element in 0 .. div(2048, elem_bits) {
+        let index = const element : bits<16>;
+        let zero = const 0 : bits<16>;
+        static if unpack {
+            static if high {
+                let from = binop add(index, elements) : bits<16>;
+            } else {
+                let from = snapshot(index) : bits<16>;
+            }
+        } else {
+            let from = const 1 : bits<16>;
+            let from = binop sub(elements, from) : bits<16>;
+            let from = binop sub(from, index) : bits<16>;
+            let from = binop mul(from, group) : bits<16>;
+        }
+        let in_vl = cmp ult(index, elements);
+        let from = select(in_vl, from, zero);
+        let byte_mask = const 255 : bits<16>;
+        let from = binop and(from, byte_mask) : bits<16>;
+        let shift = zext(from) : bits<256>;
+        let table = binop lshr(source, shift) : bits<256>;
+        static if unpack {
+            let bits = trunc(table) : bits<1>;
+            let bits = zext(bits) : bits<2>;
+        } else {
+            let bits = trunc(table) : bits<div(elem_bits, 8)>;
+        }
+        let result = vec_insert(result, bits, element);
+    }
+    let result = binop and(result, active_mask) : bits<256>;
+    expand write_predicate(old, active_mask, result);
+    finish fallthrough;
+}
+
+// Last active element of Pn (operand 2) under Pg, as one bit.
+fragment last_active_source(pg: bits<256>, active_mask: bits<256>, source: bits<256>) -> (carry_in) {
+    let carry_in = const 0 : bits<1>;
+    static for bit in 0 .. 256 {
+        let governed = vec_extract(pg, bit) : bits<1>;
+        let in_vl = vec_extract(active_mask, bit) : bits<1>;
+        let active = binop and(governed, in_vl) : bits<1>;
+        let source_bit = vec_extract(source, bit) : bits<1>;
+        let carry_in = select(active, source_bit, carry_in);
+    }
+}
+
+// BRKA/BRKB (break after/before the first true active element of Pn) and
+// BRKPA/BRKPB (only when the last active element of Pn is true, testing Pm).
+// Zeroing or merging by Pg; the S forms set flags.
+template brk(before: width, merging: width, propagate: width, flags: width) @identity("aarch64.sve.predicate") @no_hoist {
+    expand operands_pg1_n2;
+    static if propagate {
+        let other = read operand 3 : bits<256>;
+        expand last_active_source(pg, active_mask, source) -> (carry_in);
+    } else {
+        let carry_in = const 1 : bits<1>;
+    }
+    let result = const 0 : bits<256>;
+    static for bit in 0 .. 256 {
+        let governed = vec_extract(pg, bit) : bits<1>;
+        let in_vl = vec_extract(active_mask, bit) : bits<1>;
+        let active = binop and(governed, in_vl) : bits<1>;
+        static if propagate {
+            let tested = vec_extract(other, bit) : bits<1>;
+        } else {
+            let tested = vec_extract(source, bit) : bits<1>;
+        }
+        let tested = binop and(tested, active) : bits<1>;
+        let untested = unop not(tested) : bits<1>;
+        static if before {
+            let carry_in = binop and(carry_in, untested) : bits<1>;
+        }
+        let bit_value = binop and(carry_in, active) : bits<1>;
+        static if merging {
+            let old_bit = vec_extract(old, bit) : bits<1>;
+            let bit_value = select(active, bit_value, old_bit);
+        }
+        let result = vec_insert(result, bit_value, bit);
+        static if before {
+        } else {
+            let carry_in = binop and(carry_in, untested) : bits<1>;
+        }
+    }
+    let result = binop and(result, active_mask) : bits<256>;
+    expand finish_predicate(old, pg, active_mask, result, clear);
+}
+
+// BRKN: Pdm is kept when the last active element of Pn is true, else zero.
+// The result is not governed, so Pg is replaced by all ones for PredTest.
+template brkn(flags: width) @identity("aarch64.sve.predicate") @no_hoist {
+    expand operands_pg1_n2;
+    let other = read operand 3 : bits<256>;
+    expand last_active_source(pg, active_mask, source) -> (carry_in);
+    let result = const 0 : bits<256>;
+    let result = select(carry_in, other, result);
+    let pg = const -1 : bits<256>;
+    let result = binop and(result, active_mask) : bits<256>;
+    expand finish_predicate(old, pg, active_mask, result, clear);
+}
+
+program AND route "AND" = logic<and>(0, 0);
+program ANDS route "ANDS" = logic<and>(0, 1);
+program BIC route "BIC" = logic<andnot>(0, 0);
+program BICS route "BICS" = logic<andnot>(0, 1);
+program EOR route "EOR" = logic<xor>(0, 0);
+program EORS route "EORS" = logic<xor>(0, 1);
+program ORR route "ORR" = logic<or>(0, 0);
+program ORRS route "ORRS" = logic<or>(0, 1);
+program ORN route "ORN" = logic<ornot>(0, 0);
+program ORNS route "ORNS" = logic<ornot>(0, 1);
+program NOR route "NOR" = logic<or>(1, 0);
+program NORS route "NORS" = logic<or>(1, 1);
+program NAND route "NAND" = logic<and>(1, 0);
+program NANDS route "NANDS" = logic<and>(1, 1);
+program MOV_Z route "MOV.z" = copy(0, 0, 0);
+program MOVS_Z route "MOVS.z" = copy(0, 1, 0);
+program MOV_P route "MOV.p" = copy(0, 0, 1);
+program MOVS_P route "MOVS.p" = copy(0, 1, 1);
+program NOT route "NOT" = copy(1, 0, 0);
+program NOTS route "NOTS" = copy(1, 1, 0);
+program SEL route "SEL" = select_predicate(0);
+program MOV_M route "MOV.m" = select_predicate(1);
+program PTEST route "PTEST" = ptest();
+program PFIRST route "PFIRST" = pfirst();
+program PNEXT route "PNEXT" = pnext();
+program ZIP1 route "ZIP1" = permute(1, 0, 0);
+program ZIP2 route "ZIP2" = permute(1, 0, 1);
+program UZP1 route "UZP1" = permute(0, 1, 0);
+program UZP2 route "UZP2" = permute(0, 1, 1);
+program TRN1 route "TRN1" = permute(0, 0, 0);
+program TRN2 route "TRN2" = permute(0, 0, 1);
+program REV route "REV" = reorder(0, 0);
+program PUNPKLO route "PUNPKLO" = reorder(1, 0);
+program PUNPKHI route "PUNPKHI" = reorder(1, 1);
+program BRKA route "BRKA" = brk(0, 0, 0, 0);
+program BRKA_M route "BRKA.m" = brk(0, 1, 0, 0);
+program BRKAS route "BRKAS" = brk(0, 0, 0, 1);
+program BRKB route "BRKB" = brk(1, 0, 0, 0);
+program BRKB_M route "BRKB.m" = brk(1, 1, 0, 0);
+program BRKBS route "BRKBS" = brk(1, 0, 0, 1);
+program BRKPA route "BRKPA" = brk(0, 0, 1, 0);
+program BRKPAS route "BRKPAS" = brk(0, 0, 1, 1);
+program BRKPB route "BRKPB" = brk(1, 0, 1, 0);
+program BRKPBS route "BRKPBS" = brk(1, 0, 1, 1);
+program BRKN route "BRKN" = brkn(0);
+program BRKNS route "BRKNS" = brkn(1);

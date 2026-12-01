@@ -1,0 +1,118 @@
+language asem 1.0;
+module arm64.sve_misc_reduce;
+import "sve_common.asem";
+// SVE integer reductions: SADDV/UADDV (64-bit sum), S/U MAX/MIN V, ORV/EORV/ANDV,
+// and the SVE2.1 per-128-bit-segment forms ADDQV, S/U MAX/MIN QV, OR/EOR/ANDQV.
+// Arm 2026-03 pseudocode: https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+// Only active elements below the runtime VL combine; the reduction identity
+// seeds the accumulator. The scalar (or 128-bit segment vector) result is
+// written to Vd, whose remaining Z storage follows the SVE upper-storage choice.
+
+// Identity seed: zero by default, all ones (`ones`: UMIN/AND), or a signed
+// extreme (`signed_extreme`: INT_MIN for SMAX, with `int_max` INT_MAX for SMIN).
+// widen: SADDV/UADDV accumulate at 64 bits, sign- (signed_add) or zero-extended.
+// quad: one accumulator per 128-bit segment lane (the *QV forms).
+// Slots 10..15 are per-lane scratch shared by the seed, the reduction loop and
+// the Z write-back, as in the historical program layout.
+template reduce<Op: binop>(ones: width, signed_extreme: width, int_max: width, widen: width, signed_add: width, quad: width) @no_hoist {
+    let access @slot(0) = const 0 : bits<8>;
+    expand sve_vl_query(access) -> (vl @slot(1));
+    let pg @slot(2) = read operand 1 : bits<256>;
+    let src @slot(3) = read operand 2 : bits<2048>;
+    let esize @slot(4) = const elem_bits : bits<16>;
+    let elements @slot(5) = binop udiv(vl, esize) : bits<16>;
+    static if widen {
+        let acc @slot(6) = const 0 : bits<64>;
+    } else {
+        static if signed_extreme {
+            // Signed extremes: 1 << (esize - 1) is INT_MIN; INT_MAX = INT_MIN - 1.
+            let element @slot(10) = const 1 : bits<elem_bits>;
+            let index @slot(11) = const sub(elem_bits, 1) : bits<elem_bits>;
+            let in_range @slot(12) = binop shl(element, index) : bits<elem_bits>;
+            static if int_max {
+                let acc @slot(6) = binop sub(in_range, element) : bits<elem_bits>;
+            } else {
+                let acc @slot(6) = snapshot(in_range) : bits<elem_bits>;
+            }
+        } else {
+            static if ones {
+                let acc @slot(6) = const -1 : bits<elem_bits>;
+            } else {
+                let acc @slot(6) = const 0 : bits<elem_bits>;
+            }
+        }
+    }
+    static if quad {
+        let segment @slot(7) = const 0 : bits<128>;
+        static for lane in 0 .. div(128, elem_bits) {
+            let segment = vec_insert(segment, acc, lane);
+        }
+    }
+    static for lane in 0 .. div(2048, elem_bits) {
+        let element @slot(10) = vec_extract(src, lane) : bits<elem_bits>;
+        static if widen {
+            static if signed_add {
+                let element = sext(element) : bits<64>;
+            } else {
+                let element = zext(element) : bits<64>;
+            }
+        }
+        static if quad {
+            let acc = vec_extract(segment, and(lane, sub(div(128, elem_bits), 1))) : bits<elem_bits>;
+        }
+        let index @slot(11) = const lane : bits<16>;
+        let in_range @slot(12) = cmp ult(index, elements);
+        let pred @slot(13) = vec_extract(pg, mul(lane, div(elem_bits, 8))) : bits<1>;
+        let active @slot(14) = binop and(in_range, pred) : bits<1>;
+        static if widen {
+            let combined @slot(15) = binop Op(acc, element) : bits<64>;
+        } else {
+            let combined @slot(15) = binop Op(acc, element) : bits<elem_bits>;
+        }
+        let acc = select(active, combined, acc);
+        static if quad {
+            let segment = vec_insert(segment, acc, and(lane, sub(div(128, elem_bits), 1)));
+        }
+    }
+    // Vd receives the result in its low element; bytes past VL/8 take the
+    // upper-storage choice (zero) or keep the old Z bytes.
+    let parent @slot(18) = read decoded operand 0 parent bits<2048> zero_extend;
+    let full @slot(19) = const 0 : bits<2048>;
+    static if quad {
+        let full = vec_insert(full, segment, 0);
+    } else {
+        let full = vec_insert(full, acc, 0);
+    }
+    let vl_bytes @slot(16) = const 3 : bits<16>;
+    let vl_bytes = binop lshr(vl, vl_bytes) : bits<16>;
+    let zero_upper @slot(17) = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    static for byte in 0 .. 256 {
+        let element = const byte : bits<16>;
+        let index = cmp ult(element, vl_bytes);
+        let in_range = binop or(index, zero_upper) : bits<1>;
+        let pred = vec_extract(full, byte) : bits<8>;
+        let active = vec_extract(parent, byte) : bits<8>;
+        let combined = select(in_range, pred, active);
+        let full = vec_insert(full, combined, byte);
+    }
+    write decoded operand 0 <- full : bits<2048> parent bits<2048> zero_extend;
+    finish fallthrough;
+}
+
+program SADDV_SVE @identity("aarch64.sve.saddv") route "SADDV.sve" = reduce<add>(0, 0, 0, 1, 1, 0);
+program UADDV_SVE @identity("aarch64.sve.uaddv") route "UADDV.sve" = reduce<add>(0, 0, 0, 1, 0, 0);
+program SMAXV_SVE @identity("aarch64.sve.smaxv") route "SMAXV.sve" = reduce<smax>(0, 1, 0, 0, 0, 0);
+program SMINV_SVE @identity("aarch64.sve.sminv") route "SMINV.sve" = reduce<smin>(0, 1, 1, 0, 0, 0);
+program UMAXV_SVE @identity("aarch64.sve.umaxv") route "UMAXV.sve" = reduce<umax>(0, 0, 0, 0, 0, 0);
+program UMINV_SVE @identity("aarch64.sve.uminv") route "UMINV.sve" = reduce<umin>(1, 0, 0, 0, 0, 0);
+program ORV_SVE @identity("aarch64.sve.orv") route "ORV.sve" = reduce<or>(0, 0, 0, 0, 0, 0);
+program EORV_SVE @identity("aarch64.sve.eorv") route "EORV.sve" = reduce<xor>(0, 0, 0, 0, 0, 0);
+program ANDV_SVE @identity("aarch64.sve.andv") route "ANDV.sve" = reduce<and>(1, 0, 0, 0, 0, 0);
+program ADDQV_SVE @identity("aarch64.sve.addqv") route "ADDQV.sve" = reduce<add>(0, 0, 0, 0, 0, 1);
+program SMAXQV_SVE @identity("aarch64.sve.smaxqv") route "SMAXQV.sve" = reduce<smax>(0, 1, 0, 0, 0, 1);
+program SMINQV_SVE @identity("aarch64.sve.sminqv") route "SMINQV.sve" = reduce<smin>(0, 1, 1, 0, 0, 1);
+program UMAXQV_SVE @identity("aarch64.sve.umaxqv") route "UMAXQV.sve" = reduce<umax>(0, 0, 0, 0, 0, 1);
+program UMINQV_SVE @identity("aarch64.sve.uminqv") route "UMINQV.sve" = reduce<umin>(1, 0, 0, 0, 0, 1);
+program ORQV_SVE @identity("aarch64.sve.orqv") route "ORQV.sve" = reduce<or>(0, 0, 0, 0, 0, 1);
+program EORQV_SVE @identity("aarch64.sve.eorqv") route "EORQV.sve" = reduce<xor>(0, 0, 0, 0, 0, 1);
+program ANDQV_SVE @identity("aarch64.sve.andqv") route "ANDQV.sve" = reduce<and>(1, 0, 0, 0, 0, 1);

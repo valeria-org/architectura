@@ -1,0 +1,219 @@
+language asem 1.0;
+module arm64.exclusive_ldst;
+
+// AArch64 load/store-exclusive family (scalar and pair forms).
+//
+// Unlike the FEAT_LSE atomics in `lse_atomics.asem`, these routes
+// bake one static `MemoryOrdering` per mnemonic (Relaxed for LDXR/STXR/
+// LDXP/STXP, Acquire for LDAXR/LDAXP, Release for STLXR/STLXP) rather than
+// folding A/L/AL onto a shared `MemoryOrderingSource::Instruction` slot, so
+// each mnemonic gets its own `atomic event` declaration below instead of one
+// shared event per access shape.
+//
+// Scalar forms (`LDXR{B,H}`/`LDAXR{B,H}`/`STXR{B,H}`/`STLXR{B,H}`): the
+// decoder retains the byte/halfword width in the memory operand, so narrow
+// loads are zero-extended to Wt/Xt and narrow stores are truncated from
+// Wt/Xt before the one exclusive event. Operand layout: op0 = Rt (LD) or Ws
+// (ST status), op1 = Rt (ST value) or [Xn] (LD address), op2 = [Xn] (ST
+// address).
+//
+// Pair forms (`LDXP`/`LDAXP`/`STXP`/`STLXP`): one architectural reservation
+// event over the packed low/high register pair, not two scalar accesses —
+// packing/unpacking the low/high halves around the event mirrors the
+// `CASP` template in `lse_atomics.asem`. Operand layout: op0/op1 = Rt/Rt2
+// (LD) or Ws/Rt (ST status/low value), op2 = [Xn] (LD address) or Rt2 (ST
+// high value), op3 = [Xn] (ST address).
+//
+// Store-exclusive status convention: `store_excl` binds a raw 1-bit success
+// flag (1 = succeeded); the program XORs it with 1 and zero-extends so
+// the architectural Ws register reads 0 on success / 1 on failure, per
+// ARMv8 STXR/STXP semantics.
+
+atomic event ldxr_relaxed_event {
+    memory_operand: 1;
+    ordering: relaxed;
+    unit: access;
+    scope: system;
+    domain: full_system;
+    interleaving: event_indivisible;
+    reservation: establish(0);
+}
+
+atomic event ldxr_acquire_event {
+    memory_operand: 1;
+    ordering: acquire;
+    unit: access;
+    scope: system;
+    domain: full_system;
+    interleaving: event_indivisible;
+    reservation: establish(0);
+}
+
+atomic event stxr_relaxed_event {
+    memory_operand: 2;
+    ordering: relaxed;
+    unit: access;
+    scope: system;
+    domain: full_system;
+    interleaving: event_indivisible;
+    reservation: test_and_clear(0);
+}
+
+atomic event stxr_release_event {
+    memory_operand: 2;
+    ordering: release;
+    unit: access;
+    scope: system;
+    domain: full_system;
+    interleaving: event_indivisible;
+    reservation: test_and_clear(0);
+}
+
+atomic event ldxp_relaxed_event {
+    memory_operand: 2;
+    ordering: relaxed;
+    unit: access;
+    scope: system;
+    domain: full_system;
+    interleaving: event_indivisible;
+    reservation: establish(0);
+}
+
+atomic event ldxp_acquire_event {
+    memory_operand: 2;
+    ordering: acquire;
+    unit: access;
+    scope: system;
+    domain: full_system;
+    interleaving: event_indivisible;
+    reservation: establish(0);
+}
+
+atomic event stxp_relaxed_event {
+    memory_operand: 3;
+    ordering: relaxed;
+    unit: access;
+    scope: system;
+    domain: full_system;
+    interleaving: event_indivisible;
+    reservation: test_and_clear(0);
+}
+
+atomic event stxp_release_event {
+    memory_operand: 3;
+    ordering: release;
+    unit: access;
+    scope: system;
+    domain: full_system;
+    interleaving: event_indivisible;
+    reservation: test_and_clear(0);
+}
+
+// `LDXR{B,H} Rt, [Xn]` -- relaxed load-exclusive. op0 = Rt, op1 = [Xn].
+pattern LDXR {
+    let addr    = effective_address operand 1;
+    let old     = load_excl(addr) using ldxr_relaxed_event : bits<operand_width(1)>;
+    let widened = zext(old) : bits<operand_width(0)>;
+    write operand 0 <- widened;
+    finish fallthrough;
+}
+
+// `LDAXR{B,H} Rt, [Xn]` -- acquire load-exclusive.
+pattern LDAXR {
+    let addr    = effective_address operand 1;
+    let old     = load_excl(addr) using ldxr_acquire_event : bits<operand_width(1)>;
+    let widened = zext(old) : bits<operand_width(0)>;
+    write operand 0 <- widened;
+    finish fallthrough;
+}
+
+// `STXR{B,H} Ws, Rt, [Xn]` -- relaxed store-exclusive.
+// op0 = Ws (status), op1 = Rt (value), op2 = [Xn].
+pattern STXR {
+    let addr     = effective_address operand 2;
+    let value    = read operand 1 : bits<operand_width(1)>;
+    let value    = trunc(value) : bits<operand_width(2)>;
+    store_excl (raw) = (addr, value) using stxr_relaxed_event : bits<operand_width(2)>;
+    let one      = const 1 : bits<1>;
+    let failed   = binop xor(raw, one) : bits<1>;
+    let status   = zext(failed) : bits<operand_width(0)>;
+    write operand 0 <- status;
+    finish fallthrough;
+}
+
+// `STLXR{B,H} Ws, Rt, [Xn]` -- release store-exclusive.
+pattern STLXR {
+    let addr     = effective_address operand 2;
+    let value    = read operand 1 : bits<operand_width(1)>;
+    let value    = trunc(value) : bits<operand_width(2)>;
+    store_excl (raw) = (addr, value) using stxr_release_event : bits<operand_width(2)>;
+    let one      = const 1 : bits<1>;
+    let failed   = binop xor(raw, one) : bits<1>;
+    let status   = zext(failed) : bits<operand_width(0)>;
+    write operand 0 <- status;
+    finish fallthrough;
+}
+
+// `LDXP Rt, Rt2, [Xn]` -- one relaxed pair load-exclusive.
+// op0 = Rt (low), op1 = Rt2 (high), op2 = [Xn].
+pattern LDXP {
+    let addr     = effective_address operand 2;
+    let paired   = load_excl(addr) using ldxp_relaxed_event : bits<shl(operand_width(0), 1)>;
+    let lo       = trunc(paired) : bits<operand_width(0)>;
+    let half     = const operand_width(0) : bits<shl(operand_width(0), 1)>;
+    let shifted  = binop lshr(paired, half) : bits<shl(operand_width(0), 1)>;
+    let hi       = trunc(shifted) : bits<operand_width(1)>;
+    write operand 0 <- lo;
+    write operand 1 <- hi;
+    finish fallthrough;
+}
+
+// `LDAXP Rt, Rt2, [Xn]` -- one acquire pair load-exclusive.
+pattern LDAXP {
+    let addr     = effective_address operand 2;
+    let paired   = load_excl(addr) using ldxp_acquire_event : bits<shl(operand_width(0), 1)>;
+    let lo       = trunc(paired) : bits<operand_width(0)>;
+    let half     = const operand_width(0) : bits<shl(operand_width(0), 1)>;
+    let shifted  = binop lshr(paired, half) : bits<shl(operand_width(0), 1)>;
+    let hi       = trunc(shifted) : bits<operand_width(1)>;
+    write operand 0 <- lo;
+    write operand 1 <- hi;
+    finish fallthrough;
+}
+
+// `STXP Ws, Rt, Rt2, [Xn]` -- one relaxed pair store-exclusive.
+// op0 = Ws (status), op1 = Rt (low value), op2 = Rt2 (high value), op3 = [Xn].
+pattern STXP {
+    let addr       = effective_address operand 3;
+    let lo         = read operand 1 : bits<operand_width(1)>;
+    let lo_wide    = zext(lo) : bits<shl(operand_width(1), 1)>;
+    let hi         = read operand 2 : bits<operand_width(2)>;
+    let hi_wide    = zext(hi) : bits<shl(operand_width(1), 1)>;
+    let half       = const operand_width(1) : bits<shl(operand_width(1), 1)>;
+    let hi_shifted = binop shl(hi_wide, half) : bits<shl(operand_width(1), 1)>;
+    let paired     = binop or(lo_wide, hi_shifted) : bits<shl(operand_width(1), 1)>;
+    store_excl (raw) = (addr, paired) using stxp_relaxed_event : bits<shl(operand_width(1), 1)>;
+    let one        = const 1 : bits<1>;
+    let failed     = binop xor(raw, one) : bits<1>;
+    let status     = zext(failed) : bits<operand_width(0)>;
+    write operand 0 <- status;
+    finish fallthrough;
+}
+
+// `STLXP Ws, Rt, Rt2, [Xn]` -- one release pair store-exclusive.
+pattern STLXP {
+    let addr       = effective_address operand 3;
+    let lo         = read operand 1 : bits<operand_width(1)>;
+    let lo_wide    = zext(lo) : bits<shl(operand_width(1), 1)>;
+    let hi         = read operand 2 : bits<operand_width(2)>;
+    let hi_wide    = zext(hi) : bits<shl(operand_width(1), 1)>;
+    let half       = const operand_width(1) : bits<shl(operand_width(1), 1)>;
+    let hi_shifted = binop shl(hi_wide, half) : bits<shl(operand_width(1), 1)>;
+    let paired     = binop or(lo_wide, hi_shifted) : bits<shl(operand_width(1), 1)>;
+    store_excl (raw) = (addr, paired) using stxp_release_event : bits<shl(operand_width(1), 1)>;
+    let one        = const 1 : bits<1>;
+    let failed     = binop xor(raw, one) : bits<1>;
+    let status     = zext(failed) : bits<operand_width(0)>;
+    write operand 0 <- status;
+    finish fallthrough;
+}

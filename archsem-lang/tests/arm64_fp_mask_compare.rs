@@ -1,0 +1,813 @@
+use archsem_arm64::{
+    decode::{self, Farm64Decoder, FarmInsn},
+    fp_compare, fp_round, profile_of, programs, regmap, A64, ARM64_MANIFEST, ARM64_SEMANTICS,
+};
+use archsem_core::{
+    vm, BinaryMode, ChoiceContext, ChoiceSpec, DecodeContext, DecodeFeature, DecodedInsn, Decoder,
+    EnabledFeatures, InsnView, IrEmitter, LiftCtx, MemoryAccessRequest, NoDecodeState, NoState,
+    RegisterDesc, RegisterWritePolicy, ResourceLimits, SemProgram,
+};
+use archsem_ref::{
+    BitVector, ChoiceEnvironment, ConcreteEnvironment, EnvironmentError, FloatingPointEnvironment,
+    FloatingPointRequest, MemoryEnvironment, OpaqueEnvironment, OpaqueInvocation, ReferenceEmitter,
+    ReferenceEmitterConfig, RegisterEnvironment,
+};
+use std::sync::OnceLock;
+
+#[macro_use]
+#[path = "support/shard.rs"]
+mod shard;
+include!("fixtures/arm64_fp_mask_compare_forms.rs");
+const NAMES: [&str; 7] = [
+    "FCMEQ", "FCMGT", "FCMGE", "FCMLT", "FCMLE", "FACGE", "FACGT",
+];
+const OLD: u128 = 0x123456789abcdef0_fedcba9876543210;
+fn bv(v: u128, bits: u16) -> BitVector {
+    BitVector::from_u128(v, bits).unwrap()
+}
+fn vector(n: u32, bits: u16) -> RegisterDesc {
+    RegisterDesc::physical(regmap::VEC_BASE + n, regmap::ARCH, bits)
+}
+fn context() -> DecodeContext<NoDecodeState> {
+    DecodeContext::for_manifest(
+        &ARM64_MANIFEST,
+        A64,
+        EnabledFeatures::try_from_iter(
+            (0..ARM64_MANIFEST.extensions.len()).map(|i| DecodeFeature(i as u16)),
+            &ResourceLimits::STANDARD,
+        )
+        .unwrap(),
+        NoDecodeState,
+        &ResourceLimits::STANDARD,
+    )
+    .unwrap()
+}
+#[derive(Clone, Copy, Debug)]
+struct Form {
+    kind: usize,
+    bits: u16,
+    lanes: Option<u16>,
+    zero: bool,
+    word: u32,
+}
+fn forms() -> impl Iterator<Item = Form> {
+    FORMS.iter().map(|&(kind, bits, lanes, zero, word)| Form {
+        kind,
+        bits,
+        lanes,
+        zero,
+        word,
+    })
+}
+impl Form {
+    fn count(self) -> u16 {
+        self.lanes.unwrap_or(1)
+    }
+    fn decode(self, d: u32, n: u32, m: u32) -> FarmInsn {
+        let clear = 31 | (31 << 5) | if self.zero { 0 } else { 31 << 16 };
+        let word = (self.word & !clear) | d | (n << 5) | if self.zero { 0 } else { m << 16 };
+        let i = Farm64Decoder
+            .decode(&word.to_le_bytes(), 0x1000, &context())
+            .unwrap()
+            .instruction;
+        assert!(
+            i.mnemonic().name().eq_ignore_ascii_case(NAMES[self.kind]),
+            "{self:?}"
+        );
+        i
+    }
+    fn program(self, authored: bool) -> &'static SemProgram {
+        if !authored {
+            return programs::program_for(NAMES[self.kind]).unwrap();
+        }
+        static PROGRAMS: OnceLock<Vec<SemProgram>> = OnceLock::new();
+        &PROGRAMS.get_or_init(|| {
+            let unit = Box::leak(Box::new(
+                archsem_lang::compile_with_loader(
+                    "mask-compare.asem",
+                    include_str!("../../semantics/arm64/fp_mask_compare.asem"),
+                    &archsem_lang::RegisterEnv::new(),
+                    &archsem_lang::FileLoader::new(
+                        "mask-compare.asem",
+                        std::path::Path::new(concat!(
+                            env!("CARGO_MANIFEST_DIR"),
+                            "/../semantics/arm64/fp_mask_compare.asem"
+                        )),
+                    ),
+                )
+                .unwrap(),
+            ));
+            NAMES
+                .iter()
+                .map(|name| {
+                    unit.programs
+                        .iter()
+                        .find(|p| p.route == *name)
+                        .unwrap()
+                        .program
+                        .as_program()
+                })
+                .collect()
+        })[self.kind]
+    }
+}
+struct Environment {
+    state: ConcreteEnvironment,
+    afp: Option<bool>,
+    suppressed: Option<bool>,
+    lanes: u8,
+    traces: Vec<fp_compare::VectorCompareTrace>,
+    queries: usize,
+    trap_fpsr: Option<u32>,
+}
+impl RegisterEnvironment for Environment {
+    fn read_register(&mut self, r: RegisterDesc) -> Result<BitVector, EnvironmentError> {
+        self.state.read_register(r)
+    }
+    fn write_register(
+        &mut self,
+        r: RegisterDesc,
+        v: &BitVector,
+        p: RegisterWritePolicy,
+    ) -> Result<Option<BitVector>, EnvironmentError> {
+        self.state.write_register(r, v, p)
+    }
+}
+impl MemoryEnvironment for Environment {
+    fn load_memory(
+        &mut self,
+        _: &BitVector,
+        _: &MemoryAccessRequest,
+    ) -> Result<BitVector, EnvironmentError> {
+        panic!("no memory")
+    }
+    fn store_memory(
+        &mut self,
+        _: &BitVector,
+        _: &BitVector,
+        _: &MemoryAccessRequest,
+    ) -> Result<Option<BitVector>, EnvironmentError> {
+        panic!("no memory")
+    }
+}
+impl ChoiceEnvironment for Environment {
+    fn choose(&mut self, _: ChoiceSpec, _: ChoiceContext) -> Result<BitVector, EnvironmentError> {
+        panic!("no choices")
+    }
+}
+impl FloatingPointEnvironment for Environment {
+    fn evaluate_fp(&mut self, _: &FloatingPointRequest) -> Result<BitVector, EnvironmentError> {
+        panic!("mask comparison uses integer graphs")
+    }
+}
+impl OpaqueEnvironment for Environment {
+    fn invoke_opaque(
+        &mut self,
+        i: OpaqueInvocation<'_>,
+    ) -> Result<Vec<BitVector>, EnvironmentError> {
+        if i.descriptor.identity.name.as_str() == fp_round::CONTROL_QUERY_ID {
+            assert_eq!(i.arguments.len(), 1);
+            assert_eq!(i.arguments[0].bits(), 32);
+            self.queries += 1;
+            let c = fp_round::controls(i.arguments[0].low_u64() as u32, self.afp, self.suppressed)
+                .map_err(|e| EnvironmentError::unsupported("guest FP controls", e.to_string()))?;
+            return Ok(vec![bv(c.into(), 3)]);
+        }
+        assert_eq!(i.descriptor.identity.revision, 1);
+        assert!(i.descriptor.outputs.is_empty());
+        assert_eq!(i.arguments.len(), 3);
+        assert_eq!(i.arguments[2].bits(), 256);
+        let mut words = [0; 8];
+        for (lane, word) in words.iter_mut().enumerate() {
+            *word = (i.arguments[2].limbs().get(lane / 2).copied().unwrap_or(0)
+                >> (32 * (lane % 2))) as u32;
+        }
+        let trace = fp_compare::VectorCompareTrace::from_words(words, self.lanes).unwrap();
+        self.traces.push(trace);
+        let fpcr = self.state.register(regmap::REG_FPCR).unwrap().low_u64() as u32;
+        if let Err(e) = trace.accumulate_untrapped(fpcr, 0) {
+            if let Some(fpsr) = self.trap_fpsr {
+                self.state
+                    .set_register(regmap::REG_FPSR, bv(fpsr.into(), 32))
+                    .unwrap();
+            } else {
+                return Err(EnvironmentError::unsupported(
+                    "guest FP exception",
+                    e.to_string(),
+                ));
+            }
+        }
+        Ok(vec![])
+    }
+}
+fn env(
+    a: u128,
+    b: u128,
+    f: Form,
+    ctrl: u32,
+    afp: Option<bool>,
+    suppressed: Option<bool>,
+) -> Environment {
+    let mut state = ConcreteEnvironment::new();
+    // ConcreteEnvironment keys include width. Seed each view consistently.
+    for (n, value) in [(0, OLD), (1, a), (2, b)] {
+        for bits in [16, 32, 64, 128] {
+            state
+                .set_register(vector(n, bits), bv(value, bits))
+                .unwrap();
+        }
+    }
+    for (r, v) in [(regmap::REG_FPCR, ctrl), (regmap::REG_FPSR, 0xa8000000)] {
+        state.set_register(r, bv(v.into(), 32)).unwrap();
+    }
+    for cid in [regmap::N, regmap::Z, regmap::C, regmap::V] {
+        state.set_register(regmap::flag(cid), bv(1, 1)).unwrap();
+    }
+    Environment {
+        state,
+        afp,
+        suppressed,
+        lanes: f.count() as u8,
+        traces: vec![],
+        queries: 0,
+        trap_fpsr: None,
+    }
+}
+fn run<E: IrEmitter>(
+    e: &mut E,
+    i: &FarmInsn,
+    p: &SemProgram,
+) -> archsem_core::SemanticControl<E::Value> {
+    let entry = &ARM64_SEMANTICS[decode::sem_index(i.instruction()).unwrap().get() as usize];
+    vm::run(
+        p,
+        &mut LiftCtx {
+            emitter: e,
+            arch: &ARM64_MANIFEST,
+            mode: A64,
+            profile: profile_of(A64).unwrap(),
+            insn_va: i.address(),
+            next_va: i.next_address(),
+            image: None,
+            binary_mode: BinaryMode::Image,
+            arch_state: &mut NoState,
+        },
+        i,
+        entry,
+    )
+    .unwrap()
+}
+fn execute(
+    e: &mut Environment,
+    f: Form,
+    d: u32,
+    n: u32,
+    m: u32,
+    authored: bool,
+    replay: bool,
+) -> archsem_ref::ReferenceExecution {
+    let i = f.decode(d, n, m);
+    let mut r = ReferenceEmitter::new(e, ReferenceEmitterConfig::default());
+    let c = if replay {
+        let mut rtl = archsem_ir::RtlEmitter::new();
+        let c = run(&mut rtl, &i, f.program(authored));
+        let mut fragment = rtl.finish(c);
+        fragment.validate().unwrap();
+        fragment
+            .optimize(archsem_ir::OptimizeConfig::default())
+            .unwrap();
+        fragment.replay(&mut r).unwrap()
+    } else {
+        run(&mut r, &i, f.program(authored))
+    };
+    r.finish_vm(Ok(c))
+}
+// Independent real-number oracle, with exact H->binary64 and S->binary64 conversions.
+fn numeric(raw: u64, bits: u16, flush: bool) -> f64 {
+    if flush {
+        return 0.0;
+    }
+    if bits == 32 {
+        return f32::from_bits(raw as u32) as f64;
+    }
+    if bits == 64 {
+        return f64::from_bits(raw);
+    }
+    let exp = (raw >> 10) & 31;
+    let frac = raw & 1023;
+    let mag = if exp == 0 {
+        (frac as f64) * 2f64.powi(-24)
+    } else if exp == 31 {
+        f64::INFINITY
+    } else {
+        (1.0 + (frac as f64) / 1024.0) * 2f64.powi(exp as i32 - 15)
+    };
+    if raw & 32768 != 0 {
+        -mag
+    } else {
+        mag
+    }
+}
+fn lane_oracle(a: u64, b: u64, f: Form, ctrl: u32, afp: bool) -> (bool, u32) {
+    let (frac, exp) = match f.bits {
+        16 => (10, 5),
+        32 => (23, 8),
+        64 => (52, 11),
+        _ => panic!(),
+    };
+    let magnitude = (1u64 << (f.bits - 1)) - 1;
+    let inf = ((1u64 << exp) - 1) << frac;
+    let nan = |x: u64| x & magnitude > inf;
+    let snan = |x: u64| nan(x) && x & (1 << (frac - 1)) == 0;
+    let sub = |x: u64| x & inf == 0 && x & ((1 << frac) - 1) != 0;
+    let ah = f.bits != 16 && afp && ctrl & 2 != 0;
+    let fiz = f.bits != 16 && afp && ctrl & 1 != 0;
+    let fz = f.bits != 16 && ctrl & (1 << 24) != 0 && !ah;
+    let flush = if f.bits == 16 {
+        ctrl & (1 << 19) != 0
+    } else {
+        fz || fiz
+    };
+    // FCMLT/FCMLE invoke GT/GE with zero as the first operand.
+    let (first, second) = if matches!(f.kind, 3 | 4) {
+        (b, a)
+    } else {
+        (a, b)
+    };
+    let mut trace = if fz {
+        (if sub(first) { 128 } else { 0 }) | (if sub(second) { 128 << 8 } else { 0 })
+    } else {
+        0
+    };
+    if nan(a) || nan(b) {
+        if f.kind != 0 || snan(a) || snan(b) {
+            trace |= 1 << 16;
+        }
+        return (false, trace);
+    }
+    if ah && !fiz && (sub(a) || sub(b)) {
+        trace |= 128 << 24;
+    }
+    let a = numeric(a, f.bits, flush && sub(a));
+    let b = numeric(b, f.bits, flush && sub(b));
+    (
+        match f.kind {
+            0 => a == b,
+            1 => a > b,
+            2 => a >= b,
+            3 => a < b,
+            4 => a <= b,
+            5 => a.abs() >= b.abs(),
+            6 => a.abs() > b.abs(),
+            _ => panic!(),
+        },
+        trace,
+    )
+}
+fn expected(
+    a: u128,
+    b: u128,
+    f: Form,
+    ctrl: u32,
+    afp: bool,
+    suppressed: bool,
+) -> (u128, fp_compare::VectorCompareTrace) {
+    let mut result = 0;
+    let mut words = [0; 8];
+    let mask = (1u128 << f.bits) - 1;
+    for lane in 0..f.count() {
+        let (test, trace) = lane_oracle(
+            ((a >> (lane * f.bits)) & mask) as u64,
+            if f.zero {
+                0
+            } else {
+                ((b >> (lane * f.bits)) & mask) as u64
+            },
+            f,
+            ctrl,
+            afp,
+        );
+        if test {
+            result |= mask << (lane * f.bits);
+        }
+        words[lane as usize] = trace;
+    }
+    if f.lanes.is_none() && !f.zero && afp && !suppressed && ctrl & 4 != 0 {
+        result |= b & !mask;
+    }
+    (
+        result,
+        fp_compare::VectorCompareTrace::from_words(words, f.count() as u8).unwrap(),
+    )
+}
+#[allow(clippy::too_many_arguments)] // Explicit operand, control and oracle cases.
+fn check(
+    a: u128,
+    b: u128,
+    f: Form,
+    ctrl: u32,
+    afp: bool,
+    suppressed: bool,
+    authored: bool,
+    replay: bool,
+    d: u32,
+    n: u32,
+    m: u32,
+) {
+    let (value, trace) = expected(a, b, f, ctrl, afp, suppressed);
+    let mut e = env(a, b, f, ctrl, Some(afp), Some(suppressed));
+    let r = execute(&mut e, f, d, n, m, authored, replay);
+    assert!(
+        r.completion.is_ok(),
+        "{f:?} {a:x}/{b:x} ctrl={ctrl:x} {:?}",
+        r.completion
+    );
+    assert_eq!(
+        e.state.register(vector(d, 128)),
+        Some(&bv(value, 128)),
+        "{f:?} {a:x}/{b:x} ctrl={ctrl:x}"
+    );
+    assert_eq!(e.traces, vec![trace], "{f:?} ctrl={ctrl:x}");
+    assert_eq!(e.queries, 1);
+    assert_eq!(
+        e.state.register(regmap::REG_FPSR),
+        Some(&bv((0xa8000000 | trace.raised()).into(), 32))
+    );
+    assert_eq!(
+        r.outcome.state_delta.registers.len(),
+        1 + usize::from(trace.raised() != 0)
+    );
+    for cid in [regmap::N, regmap::Z, regmap::C, regmap::V] {
+        assert_eq!(e.state.register(regmap::flag(cid)), Some(&bv(1, 1)));
+    }
+}
+fn samples(bits: u16) -> Vec<u64> {
+    let (frac, exp, bias) = match bits {
+        16 => (10, 5, 15),
+        32 => (23, 8, 127),
+        64 => (52, 11, 1023),
+        _ => panic!(),
+    };
+    let inf = ((1u64 << exp) - 1) << frac;
+    let mut v = vec![
+        0,
+        1,
+        (1 << frac) - 1,
+        1 << frac,
+        (bias - 1) << frac,
+        bias << frac,
+        (bias << frac) | (1 << (frac - 1)),
+        inf - 1,
+        inf,
+        inf | 1,
+        inf | (1 << (frac - 1)),
+        inf | (1 << (frac - 1)) | 77,
+    ];
+    v.extend(v.clone().into_iter().map(|x| x | (1 << (bits - 1))));
+    v
+}
+fn pack(values: &[u64], bits: u16) -> u128 {
+    values
+        .iter()
+        .enumerate()
+        .fold(0, |v, (lane, x)| v | (*x as u128) << (lane as u16 * bits))
+}
+sharded_tests!(every_half_encoding_in_all_comparison_families_matches_real_number_masks;
+    part_0, part_1, part_2, part_3, part_4, part_5, part_6, part_7, part_8, part_9,
+);
+fn every_half_encoding_in_all_comparison_families_matches_real_number_masks(
+    mut shard: shard::Shard,
+) {
+    let partners = samples(16);
+    for f in forms().filter(|f| f.bits == 16 && f.lanes == Some(8)) {
+        for base in (0..65536u64).step_by(8) {
+            if !shard.take() {
+                continue;
+            }
+            let a = pack(&(0..8).map(|lane| base + lane).collect::<Vec<_>>(), 16);
+            let b = pack(
+                &(0..8)
+                    .map(|lane| partners[(base as usize + lane) % partners.len()])
+                    .collect::<Vec<_>>(),
+                16,
+            );
+            for ctrl in [0, (1 << 19) | 7 | (1 << 26)] {
+                for authored in [false, true] {
+                    check(a, b, f, ctrl, true, false, authored, false, 0, 1, 2);
+                }
+            }
+        }
+    }
+}
+sharded_tests!(single_double_exponent_boundaries_observe_signed_order_absolute_order_and_flushing;
+    part_0, part_1, part_2, part_3, part_4, part_5,
+);
+fn single_double_exponent_boundaries_observe_signed_order_absolute_order_and_flushing(
+    mut shard: shard::Shard,
+) {
+    for f in forms().filter(|f| f.bits != 16 && f.lanes == Some(128 / f.bits)) {
+        let frac = if f.bits == 32 { 23 } else { 52 };
+        let exps = if f.bits == 32 { 256 } else { 2048 };
+        let partners = samples(f.bits);
+        for exp in 0..exps {
+            if !shard.take() {
+                continue;
+            }
+            let a = pack(
+                &(0..f.count())
+                    .map(|lane| {
+                        ((lane as u64 % 2) << (f.bits - 1))
+                            | ((exp as u64) << frac)
+                            | [0, 1, (1 << frac) - 1, 1 << (frac - 1)]
+                                [(exp as usize + lane as usize) % 4]
+                    })
+                    .collect::<Vec<_>>(),
+                f.bits,
+            );
+            let b = pack(
+                &(0..f.count())
+                    .map(|lane| partners[(exp as usize + lane as usize) % partners.len()])
+                    .collect::<Vec<_>>(),
+                f.bits,
+            );
+            for ctrl in [0, 1, 2, 3, 1 << 24, (1 << 24) | 1, (1 << 24) | 2] {
+                for authored in [false, true] {
+                    check(a, b, f, ctrl, true, false, authored, false, 0, 1, 2);
+                }
+            }
+        }
+    }
+}
+sharded_tests!(all_shapes_nan_pairs_controls_parent_merging_and_aliases_match;
+    part_0, part_1, part_2, part_3, part_4, part_5, part_6, part_7,
+);
+fn all_shapes_nan_pairs_controls_parent_merging_and_aliases_match(mut shard: shard::Shard) {
+    for f in forms() {
+        let values = samples(f.bits);
+        for (index, &raw) in values.iter().enumerate() {
+            if !shard.take() {
+                continue;
+            }
+            let a = pack(
+                &(0..f.count())
+                    .map(|lane| values[(index + lane as usize) % values.len()])
+                    .collect::<Vec<_>>(),
+                f.bits,
+            );
+            let mut b = pack(
+                &(0..f.count())
+                    .map(|lane| values[(index * 7 + lane as usize) % values.len()])
+                    .collect::<Vec<_>>(),
+                f.bits,
+            );
+            if f.lanes.is_none() {
+                b |= OLD & !((1u128 << f.bits) - 1);
+            }
+            for ctrl in [
+                0,
+                1,
+                2,
+                3,
+                4,
+                7,
+                (1 << 24) | 4,
+                (1 << 19) | 7,
+                (3 << 22) | (1 << 25) | (1 << 26) | 7,
+            ] {
+                for afp in [false, true] {
+                    for suppressed in [false, true] {
+                        for authored in [false, true] {
+                            check(
+                                a,
+                                b,
+                                f,
+                                ctrl,
+                                afp,
+                                suppressed,
+                                authored,
+                                index == 0,
+                                0,
+                                1,
+                                2,
+                            );
+                        }
+                    }
+                }
+            }
+            for authored in [false, true] {
+                for d in [1, 2] {
+                    check(a, b, f, 7, true, false, authored, true, d, 1, 2);
+                    check(a, a, f, 7, true, false, authored, true, d, 1, 1);
+                }
+            }
+            // Include each pair in scalar forms; these are deliberately raw NaN/sign cases.
+            if f.lanes.is_none() {
+                for &other in &values {
+                    for authored in [false, true] {
+                        check(
+                            raw.into(),
+                            other.into(),
+                            f,
+                            (1 << 24) | 2,
+                            true,
+                            false,
+                            authored,
+                            false,
+                            0,
+                            1,
+                            2,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+#[test]
+fn guest_controls_and_enabled_exceptions_precede_destination_and_sticky_writes() {
+    for f in forms() {
+        for authored in [false, true] {
+            for ctrl in [0, 1, 2, 4, 7] {
+                for afp in [None, Some(false), Some(true)] {
+                    let mut e = env(0, 0, f, ctrl, afp, None);
+                    let r = execute(&mut e, f, 0, 1, 2, authored, true);
+                    let relevant = ctrl
+                        & if f.bits == 16 { 4 } else { 7 }
+                        & if f.zero || f.lanes.is_some() { 3 } else { 7 };
+                    let fail = relevant != 0
+                        && (afp.is_none() || (afp == Some(true) && relevant & 4 != 0));
+                    assert_eq!(r.completion.is_err(), fail, "{f:?} ctrl={ctrl} afp={afp:?}");
+                    if fail {
+                        assert!(r.outcome.state_delta.registers.is_empty());
+                        assert_eq!(e.state.register(vector(0, 128)), Some(&bv(OLD, 128)));
+                    }
+                }
+            }
+            let frac = match f.bits {
+                16 => 10,
+                32 => 23,
+                _ => 52,
+            };
+            let exps: u64 = match f.bits {
+                16 => 31,
+                32 => 255,
+                _ => 2047,
+            };
+            for (a, b, ctrl, flag) in [
+                (((exps << frac) | 1) as u128, 0, 0, 1),
+                (1, 0, 1 << 24, 128),
+                (1, 0, 2, 128),
+            ] {
+                if flag == 128 && f.bits == 16 {
+                    continue;
+                }
+                for trap_fpsr in [None, Some(0x98000000)] {
+                    let mut e = env(a, b, f, ctrl | (flag << 8), Some(true), Some(false));
+                    e.trap_fpsr = trap_fpsr;
+                    let r = execute(&mut e, f, 0, 1, 2, authored, true);
+                    assert_eq!(r.completion.is_err(), trap_fpsr.is_none());
+                    if let Some(fpsr) = trap_fpsr {
+                        assert_eq!(
+                            e.state.register(regmap::REG_FPSR),
+                            Some(&bv(fpsr.into(), 32))
+                        );
+                    } else {
+                        assert!(r.outcome.state_delta.registers.is_empty());
+                        assert_eq!(e.state.register(vector(0, 128)), Some(&bv(OLD, 128)));
+                    }
+                }
+            }
+        }
+    }
+}
+sharded_tests!(native_authored_aggregate_portable_and_register_fields_agree;
+    part_0, part_1, part_2, part_3,
+);
+fn native_authored_aggregate_portable_and_register_fields_agree(mut shard: shard::Shard) {
+    use archsem_core::canonical::{CanonicalEncode, CanonicalEncoder};
+    let canonical = |p: &SemProgram| {
+        let mut e = CanonicalEncoder::new(1 << 20).unwrap();
+        p.encode_canonical(&mut e).unwrap();
+        e.as_bytes().to_vec()
+    };
+    let unit = archsem_lang::compile_with_loader(
+        "mask.asem",
+        include_str!("../../semantics/arm64/fp_mask_compare.asem"),
+        &archsem_lang::RegisterEnv::new(),
+        &archsem_lang::FileLoader::new(
+            "mask.asem",
+            std::path::Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../semantics/arm64/fp_mask_compare.asem"
+            )),
+        ),
+    )
+    .unwrap();
+    let aggregate = Box::leak(Box::new(
+        archsem_lang::compile_with_loader(
+            "neon.asem",
+            include_str!("../../semantics/arm64/neon_fp_compare_mac.asem"),
+            &archsem_lang::RegisterEnv::new(),
+            &archsem_lang::FileLoader::new(
+                "neon.asem",
+                std::path::Path::new(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../semantics/arm64/neon_fp_compare_mac.asem"
+                )),
+            ),
+        )
+        .unwrap(),
+    ));
+    let loaded = archsem_lang::package::load_package(
+        &archsem_lang::package::encode(&archsem_lang::package::build_package(&unit)),
+        &ResourceLimits::STANDARD,
+    )
+    .unwrap();
+    for (kind, &name) in NAMES.iter().enumerate() {
+        if !shard.take() {
+            continue;
+        }
+        let f = forms().find(|f| f.kind == kind).unwrap();
+        assert_eq!(canonical(f.program(false)), canonical(f.program(true)));
+        assert_eq!(
+            canonical(f.program(false)),
+            canonical(
+                &aggregate
+                    .programs
+                    .iter()
+                    .find(|p| p.route == name)
+                    .unwrap()
+                    .program
+                    .as_program()
+            )
+        );
+        let portable = &loaded.iter().find(|p| p.route == name).unwrap().program;
+        assert_eq!(
+            serde_json::to_value(portable.owned()).unwrap(),
+            serde_json::to_value(archsem_lang::package::to_owned_program(f.program(false)))
+                .unwrap()
+        );
+    }
+    for f in forms() {
+        let portable = &loaded
+            .iter()
+            .find(|p| p.route == NAMES[f.kind])
+            .unwrap()
+            .program;
+        for n in 0..32 {
+            if !shard.take() {
+                continue;
+            }
+            for m in 0..if f.zero { 1 } else { 32 } {
+                for d in [0, n, m, 31] {
+                    let i = f.decode(d, n, m);
+                    let entry = &ARM64_SEMANTICS
+                        [decode::sem_index(i.instruction()).unwrap().get() as usize];
+                    portable.verify_for_insn(&i, entry).unwrap();
+                    let claim = archsem_arm64::coverage::audited_fidelity(entry);
+                    assert_eq!(claim.coverage, archsem_core::SemanticCoverage::MixedPartial);
+                    assert!(!claim
+                        .reasons
+                        .contains(archsem_core::FidelityReasons::MISSING_FLAG_DETAIL));
+                }
+            }
+        }
+    }
+}
+#[test]
+fn literal_trace_order_nan_rules_and_second_source_merge_are_architectural() {
+    let f = forms()
+        .find(|f| f.kind == 3 && f.bits == 32 && f.lanes.is_none())
+        .unwrap();
+    assert_eq!(lane_oracle(1, 0, f, 1 << 24, true), (false, 128 << 8));
+    let eq = forms()
+        .find(|f| f.kind == 0 && f.bits == 32 && f.lanes.is_none() && !f.zero)
+        .unwrap();
+    assert_eq!(
+        lane_oracle(0x7fc00000, 1, eq, 1 << 24, true),
+        (false, 128 << 8)
+    );
+    assert_eq!(lane_oracle(0x7fc00000, 1, eq, 2, true), (false, 0));
+    let ge = Form { kind: 2, ..eq };
+    assert_eq!(lane_oracle(0x7fc00000, 1, ge, 2, true), (false, 1 << 16));
+    assert_eq!(lane_oracle(1, 0, eq, 2, true), (false, 128 << 24));
+    for authored in [false, true] {
+        check(
+            0,
+            OLD & !0xffffffff,
+            eq,
+            4,
+            true,
+            false,
+            authored,
+            true,
+            0,
+            1,
+            2,
+        );
+        let zero = forms()
+            .find(|f| f.kind == 0 && f.bits == 32 && f.lanes.is_none() && f.zero)
+            .unwrap();
+        check(0, OLD, zero, 4, true, false, authored, true, 0, 1, 2);
+    }
+}

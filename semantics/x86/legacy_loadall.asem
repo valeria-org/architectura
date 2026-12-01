@@ -1,0 +1,810 @@
+language asem 1.0;
+module x86.legacy_loadall;
+import "registers.asem";
+
+// 80286/80386 LOADALL, the 80286 ICE STOREALL, and the 80386 A0-B0 bit-string
+// instructions IBTS/XBTS.
+//
+// ── LOADALL ──────────────────────────────────────────────────────────────────
+// Sources: Robert R. Collins, "The LOADALL Instruction", TECH Specialist 2(10),
+// Oct 1991 (rcollins.org/articles/loadall/tspec_a3_doc.html) and
+// rcollins.org/secrets/opcodes/LOADALL.html; the table layouts also appear in
+// F. Van Gilluwe, The Undocumented PC (1994) pp. 62-70.
+//
+// 80286 LOADALL (0F 05) reads a fixed table at physical 800h-865h: MSW at
+// 806h, TR 816h, FLAGS 818h, IP 81Ah, LDTR 81Ch, DS/SS/CS/ES 81Eh-824h,
+// DI/SI/BP/SP/BX/DX/CX/AX 826h-834h, then 6-byte descriptor caches (base
+// A15-A0 word, base A23-A16 byte, access byte, limit word) for ES, CS, SS, DS
+// (836h-84Dh), GDT, LDT, IDT and TSS (84Eh-865h). It cannot clear MSW.PE
+// (Slater, Microprocessor Report, Oct 1987). On the 286 there is no paging,
+// so the fixed physical table address is the model's linear address 800h.
+//
+// 80386 LOADALL (0F 07) reads a 0CCh-byte table at ES:EDI: CR0, EFLAGS, EIP,
+// EDI, ESI, EBP, ESP, EBX, EDX, ECX, EAX, DR6, DR7 (dwords), then TR, LDTR,
+// GS, FS, DS, SS, CS, ES selectors (low word of a dword each), then 12-byte
+// caches for TSS, IDT, GDT, LDT, GS, FS, DS, SS, CS, ES. A 386 cache entry is
+// { dword: bits 16-23 access rights (type, S, DPL, P), bit 14 D/B, bit 15
+// "undefined (was G bit)"; dword base; dword byte-granular limit } -- "the
+// Granularity bit has no effect on the limit field". The table is addressed
+// through EDI at the model's flat ES, exactly as the string instructions
+// address ES:rDI.
+//
+// Both load every listed register exactly, the hidden caches into the
+// segmentation unit's cache registers (base, expanded limit, VMX-layout
+// attributes, usable), and transfer to the loaded CS:(E)IP. The new mode
+// (CR0.PE, CS D/B) comes from the table, so the transfer is `mode dynamic`.
+// "No protection checks are performed against values in the table, and
+// LOADALL can generate no exceptions in real mode, or in protected mode at
+// IOPL 0. Attempting to execute LOADALL at any other privilege level will
+// generate an exception 13": #GP when CR0.PE is set and CPL (CS.RPL, as the
+// rest of this model reads it) is not 0. The cache attribute G bit of a 386
+// entry is documented as undefined, so it is an `unspecified` choice; the 286
+// cache has no D/B, G, AVL or L, which load as 0.
+//
+// ── STOREALL ─────────────────────────────────────────────────────────────────
+// 0F 04 is the 80286 in-circuit-emulator state dump (iced STOREALL, sandpile
+// SAVEALL). Its behaviour outside an ICE bond-out part is not documented, so it
+// is a structured opaque boundary with unknown memory, fault and control
+// effects that reads all register state.
+//
+// ── IBTS / XBTS ──────────────────────────────────────────────────────────────
+// Sources: Intel "Introduction to the 80386 Including the 80386 Data Sheet"
+// (231746-001, April 1986) lists only encodings and clocks; the operand roles
+// (r/m base, reg source/destination, AX/EAX bit offset, CL bit length, flags
+// unaffected) are from the PCjs/Parsons summary and Geoff Chappell's CPU
+// identification notes. Intel never published the exact bit-field rules (how
+// CL encodes the length, how far a memory offset may reach), so the extracted
+// and inserted values are structured opaque with every input declared and the
+// flags left unchanged.
+
+register DR6 = system 550;
+
+fault LOADALL_PRIVILEGE = "#GP" trigger privileged class fault;
+
+// #GP(0) in protected mode at CPL > 0 (virtual-8086 mode runs at CPL 3).
+fragment loadall_privilege_check() -> (old_cr0, pe) {
+    let old_cr0 = read reg CR0 : bits<32>;
+    let pe_mask = const 1 : bits<32>;
+    let pe = binop and(old_cr0, pe_mask) : bits<32>;
+    let zero32 = const 0 : bits<32>;
+    let protected = cmp ne(pe, zero32);
+    let cs_selector = read reg CS : bits<16>;
+    let rpl_mask = const 3 : bits<16>;
+    let cpl = binop and(cs_selector, rpl_mask) : bits<16>;
+    let ring0 = const 0 : bits<16>;
+    let not_ring0 = cmp ne(cpl, ring0);
+    let privilege_violation = binop and(protected, not_ring0) : bits<1>;
+    fault LOADALL_PRIVILEGE when privilege_violation;
+}
+
+// ── 80286 LOADALL ───────────────────────────────────────────────────────────
+
+template loadall286() {
+    let (old_cr0, pe) = loadall_privilege_check();
+    let table = const 2048 : bits<addr_width>;
+    let msw_offset = const 6 : bits<addr_width>;
+    let msw_address = binop add(table, msw_offset) : bits<addr_width>;
+    let msw = load(msw_address) : bits<16>;
+    let word_offset = const 22 : bits<addr_width>;
+    let tr_address = binop add(table, word_offset) : bits<addr_width>;
+    let tr_selector = load(tr_address) : bits<16>;
+    let two = const 2 : bits<addr_width>;
+    let flags_address = binop add(tr_address, two) : bits<addr_width>;
+    let flags_image = load(flags_address) : bits<16>;
+    let ip_address = binop add(flags_address, two) : bits<addr_width>;
+    let ip = load(ip_address) : bits<16>;
+    let ldtr_address = binop add(ip_address, two) : bits<addr_width>;
+    let ldtr_selector = load(ldtr_address) : bits<16>;
+    let ds_address = binop add(ldtr_address, two) : bits<addr_width>;
+    let ds_selector = load(ds_address) : bits<16>;
+    let ss_address = binop add(ds_address, two) : bits<addr_width>;
+    let ss_selector = load(ss_address) : bits<16>;
+    let cs_address = binop add(ss_address, two) : bits<addr_width>;
+    let cs_selector = load(cs_address) : bits<16>;
+    let es_address = binop add(cs_address, two) : bits<addr_width>;
+    let es_selector = load(es_address) : bits<16>;
+    let di_address = binop add(es_address, two) : bits<addr_width>;
+    let di = load(di_address) : bits<16>;
+    let si_address = binop add(di_address, two) : bits<addr_width>;
+    let si = load(si_address) : bits<16>;
+    let bp_address = binop add(si_address, two) : bits<addr_width>;
+    let bp = load(bp_address) : bits<16>;
+    let sp_address = binop add(bp_address, two) : bits<addr_width>;
+    let sp = load(sp_address) : bits<16>;
+    let bx_address = binop add(sp_address, two) : bits<addr_width>;
+    let bx = load(bx_address) : bits<16>;
+    let dx_address = binop add(bx_address, two) : bits<addr_width>;
+    let dx = load(dx_address) : bits<16>;
+    let cx_address = binop add(dx_address, two) : bits<addr_width>;
+    let cx = load(cx_address) : bits<16>;
+    let ax_address = binop add(cx_address, two) : bits<addr_width>;
+    let ax = load(ax_address) : bits<16>;
+    let six = const 6 : bits<addr_width>;
+    let es_cache_address = binop add(ax_address, two) : bits<addr_width>;
+    let es_entry = load(es_cache_address) : bits<48>;
+    let cs_cache_address = binop add(es_cache_address, six) : bits<addr_width>;
+    let cs_entry = load(cs_cache_address) : bits<48>;
+    let ss_cache_address = binop add(cs_cache_address, six) : bits<addr_width>;
+    let ss_entry = load(ss_cache_address) : bits<48>;
+    let ds_cache_address = binop add(ss_cache_address, six) : bits<addr_width>;
+    let ds_entry = load(ds_cache_address) : bits<48>;
+    let gdt_cache_address = binop add(ds_cache_address, six) : bits<addr_width>;
+    let gdt_entry = load(gdt_cache_address) : bits<48>;
+    let ldt_cache_address = binop add(gdt_cache_address, six) : bits<addr_width>;
+    let ldt_entry = load(ldt_cache_address) : bits<48>;
+    let idt_cache_address = binop add(ldt_cache_address, six) : bits<addr_width>;
+    let idt_entry = load(idt_cache_address) : bits<48>;
+    let tss_cache_address = binop add(idt_cache_address, six) : bits<addr_width>;
+    let tss_entry = load(tss_cache_address) : bits<48>;
+
+    // MSW: the low 16 bits of CR0; PE can be set but not cleared.
+    let low_word_mask = const 65535 : bits<32>;
+    let cr0_upper = binop andnot(old_cr0, low_word_mask) : bits<32>;
+    let msw_wide = zext(msw) : bits<32>;
+    let new_cr0 = binop or(cr0_upper, msw_wide) : bits<32>;
+    let new_cr0 = binop or(new_cr0, pe) : bits<32>;
+    write reg CR0 <- new_cr0 : bits<32>;
+
+    flags over(result: flags_image, a: flags_image, b: flags_image) : bits<16> {
+        carry     <- bit(flags_image, 0);
+        parity    <- bit(flags_image, 2);
+        aux_carry <- bit(flags_image, 4);
+        zero      <- bit(flags_image, 6);
+        sign      <- bit(flags_image, 7);
+        overflow  <- bit(flags_image, 11);
+    }
+    let direction_shift = const 10 : bits<16>;
+    let direction_shifted = binop lshr(flags_image, direction_shift) : bits<16>;
+    let direction = trunc(direction_shifted) : bits<1>;
+    write reg DF <- direction : bits<1>;
+    let control = read reg RFLAGS_CONTROL : bits<64>;
+    let flags_word_mask = const 65535 : bits<64>;
+    let control_upper = binop andnot(control, flags_word_mask) : bits<64>;
+    let flags_wide = zext(flags_image) : bits<64>;
+    let new_control = binop or(control_upper, flags_wide) : bits<64>;
+    write reg RFLAGS_CONTROL <- new_control : bits<64>;
+
+    write reg RAX <- ax : bits<16>;
+    write reg RCX <- cx : bits<16>;
+    write reg RDX <- dx : bits<16>;
+    write reg RBX <- bx : bits<16>;
+    write reg RSP <- sp : bits<16>;
+    write reg RBP <- bp : bits<16>;
+    write reg RSI <- si : bits<16>;
+    write reg RDI <- di : bits<16>;
+    write reg TR <- tr_selector : bits<16>;
+    write reg LDTR <- ldtr_selector : bits<16>;
+    write reg DS <- ds_selector : bits<16>;
+    write reg SS <- ss_selector : bits<16>;
+    write reg CS <- cs_selector : bits<16>;
+    write reg ES <- es_selector : bits<16>;
+
+    let base_mask_286 = const 16777215 : bits<32>;
+    let access_shift_286 = const 24 : bits<32>;
+    let limit_shift_286 = const 32 : bits<48>;
+    let es_cache_low = trunc(es_entry) : bits<32>;
+    let es_cache_base = binop and(es_cache_low, base_mask_286) : bits<32>;
+    let es_cache_attr = binop lshr(es_cache_low, access_shift_286) : bits<32>;
+    let es_cache_limit_wide = binop lshr(es_entry, limit_shift_286) : bits<48>;
+    let es_cache_limit16 = trunc(es_cache_limit_wide) : bits<16>;
+    let es_cache_limit = zext(es_cache_limit16) : bits<32>;
+    write reg ES_BASE <- es_cache_base : bits<32>;
+    write reg ES_LIMIT <- es_cache_limit : bits<32>;
+    write reg ES_ATTR <- es_cache_attr : bits<32>;
+    let cs_cache_low = trunc(cs_entry) : bits<32>;
+    let cs_cache_base = binop and(cs_cache_low, base_mask_286) : bits<32>;
+    let cs_cache_attr = binop lshr(cs_cache_low, access_shift_286) : bits<32>;
+    let cs_cache_limit_wide = binop lshr(cs_entry, limit_shift_286) : bits<48>;
+    let cs_cache_limit16 = trunc(cs_cache_limit_wide) : bits<16>;
+    let cs_cache_limit = zext(cs_cache_limit16) : bits<32>;
+    write reg CS_BASE <- cs_cache_base : bits<32>;
+    write reg CS_LIMIT <- cs_cache_limit : bits<32>;
+    write reg CS_ATTR <- cs_cache_attr : bits<32>;
+    let ss_cache_low = trunc(ss_entry) : bits<32>;
+    let ss_cache_base = binop and(ss_cache_low, base_mask_286) : bits<32>;
+    let ss_cache_attr = binop lshr(ss_cache_low, access_shift_286) : bits<32>;
+    let ss_cache_limit_wide = binop lshr(ss_entry, limit_shift_286) : bits<48>;
+    let ss_cache_limit16 = trunc(ss_cache_limit_wide) : bits<16>;
+    let ss_cache_limit = zext(ss_cache_limit16) : bits<32>;
+    write reg SS_BASE <- ss_cache_base : bits<32>;
+    write reg SS_LIMIT <- ss_cache_limit : bits<32>;
+    write reg SS_ATTR <- ss_cache_attr : bits<32>;
+    let ds_cache_low = trunc(ds_entry) : bits<32>;
+    let ds_cache_base = binop and(ds_cache_low, base_mask_286) : bits<32>;
+    let ds_cache_attr = binop lshr(ds_cache_low, access_shift_286) : bits<32>;
+    let ds_cache_limit_wide = binop lshr(ds_entry, limit_shift_286) : bits<48>;
+    let ds_cache_limit16 = trunc(ds_cache_limit_wide) : bits<16>;
+    let ds_cache_limit = zext(ds_cache_limit16) : bits<32>;
+    write reg DS_BASE <- ds_cache_base : bits<32>;
+    write reg DS_LIMIT <- ds_cache_limit : bits<32>;
+    write reg DS_ATTR <- ds_cache_attr : bits<32>;
+    let gdt_cache_low = trunc(gdt_entry) : bits<32>;
+    let gdt_cache_base = binop and(gdt_cache_low, base_mask_286) : bits<32>;
+    let gdt_cache_attr = binop lshr(gdt_cache_low, access_shift_286) : bits<32>;
+    let gdt_cache_limit_wide = binop lshr(gdt_entry, limit_shift_286) : bits<48>;
+    let gdt_cache_limit16 = trunc(gdt_cache_limit_wide) : bits<16>;
+    let gdt_cache_limit = zext(gdt_cache_limit16) : bits<32>;
+    let gdt_cache_base64 = zext(gdt_cache_base) : bits<64>;
+    let gdt_cache_limit16t = trunc(gdt_cache_limit) : bits<16>;
+    write reg GDTR_BASE <- gdt_cache_base64 : bits<64>;
+    write reg GDTR_LIMIT <- gdt_cache_limit16t : bits<16>;
+    let ldt_cache_low = trunc(ldt_entry) : bits<32>;
+    let ldt_cache_base = binop and(ldt_cache_low, base_mask_286) : bits<32>;
+    let ldt_cache_attr = binop lshr(ldt_cache_low, access_shift_286) : bits<32>;
+    let ldt_cache_limit_wide = binop lshr(ldt_entry, limit_shift_286) : bits<48>;
+    let ldt_cache_limit16 = trunc(ldt_cache_limit_wide) : bits<16>;
+    let ldt_cache_limit = zext(ldt_cache_limit16) : bits<32>;
+    let ldt_cache_base64 = zext(ldt_cache_base) : bits<64>;
+    write reg LDTR_BASE <- ldt_cache_base64 : bits<64>;
+    write reg LDTR_LIMIT <- ldt_cache_limit : bits<32>;
+    write reg LDTR_ATTR <- ldt_cache_attr : bits<32>;
+    let idt_cache_low = trunc(idt_entry) : bits<32>;
+    let idt_cache_base = binop and(idt_cache_low, base_mask_286) : bits<32>;
+    let idt_cache_attr = binop lshr(idt_cache_low, access_shift_286) : bits<32>;
+    let idt_cache_limit_wide = binop lshr(idt_entry, limit_shift_286) : bits<48>;
+    let idt_cache_limit16 = trunc(idt_cache_limit_wide) : bits<16>;
+    let idt_cache_limit = zext(idt_cache_limit16) : bits<32>;
+    let idt_cache_base64 = zext(idt_cache_base) : bits<64>;
+    let idt_cache_limit16t = trunc(idt_cache_limit) : bits<16>;
+    write reg IDTR_BASE <- idt_cache_base64 : bits<64>;
+    write reg IDTR_LIMIT <- idt_cache_limit16t : bits<16>;
+    let tss_cache_low = trunc(tss_entry) : bits<32>;
+    let tss_cache_base = binop and(tss_cache_low, base_mask_286) : bits<32>;
+    let tss_cache_attr = binop lshr(tss_cache_low, access_shift_286) : bits<32>;
+    let tss_cache_limit_wide = binop lshr(tss_entry, limit_shift_286) : bits<48>;
+    let tss_cache_limit16 = trunc(tss_cache_limit_wide) : bits<16>;
+    let tss_cache_limit = zext(tss_cache_limit16) : bits<32>;
+    let tss_cache_base64 = zext(tss_cache_base) : bits<64>;
+    write reg TR_BASE <- tss_cache_base64 : bits<64>;
+    write reg TR_LIMIT <- tss_cache_limit : bits<32>;
+    write reg TR_ATTR <- tss_cache_attr : bits<32>;
+
+    let target = zext(ip) : bits<64>;
+    jump indirect(target) mode dynamic;
+}
+
+// ── 80386 LOADALL ───────────────────────────────────────────────────────────
+
+template loadall386() {
+    let (old_cr0, pe) = loadall_privilege_check();
+    let table = read reg RDI : bits<32>;
+    let four = const 4 : bits<32>;
+    let image_cr0 = load(table) : bits<32>;
+    let eflags_address = binop add(table, four) : bits<32>;
+    let image_eflags = load(eflags_address) : bits<32>;
+    let eip_address = binop add(eflags_address, four) : bits<32>;
+    let image_eip = load(eip_address) : bits<32>;
+    let edi_address = binop add(eip_address, four) : bits<32>;
+    let image_edi = load(edi_address) : bits<32>;
+    let esi_address = binop add(edi_address, four) : bits<32>;
+    let image_esi = load(esi_address) : bits<32>;
+    let ebp_address = binop add(esi_address, four) : bits<32>;
+    let image_ebp = load(ebp_address) : bits<32>;
+    let esp_address = binop add(ebp_address, four) : bits<32>;
+    let image_esp = load(esp_address) : bits<32>;
+    let ebx_address = binop add(esp_address, four) : bits<32>;
+    let image_ebx = load(ebx_address) : bits<32>;
+    let edx_address = binop add(ebx_address, four) : bits<32>;
+    let image_edx = load(edx_address) : bits<32>;
+    let ecx_address = binop add(edx_address, four) : bits<32>;
+    let image_ecx = load(ecx_address) : bits<32>;
+    let eax_address = binop add(ecx_address, four) : bits<32>;
+    let image_eax = load(eax_address) : bits<32>;
+    let dr6_address = binop add(eax_address, four) : bits<32>;
+    let image_dr6 = load(dr6_address) : bits<32>;
+    let dr7_address = binop add(dr6_address, four) : bits<32>;
+    let image_dr7 = load(dr7_address) : bits<32>;
+    let tr_address = binop add(dr7_address, four) : bits<32>;
+    let image_tr = load(tr_address) : bits<16>;
+    let ldtr_address = binop add(tr_address, four) : bits<32>;
+    let image_ldtr = load(ldtr_address) : bits<16>;
+    let gs_address = binop add(ldtr_address, four) : bits<32>;
+    let image_gs = load(gs_address) : bits<16>;
+    let fs_address = binop add(gs_address, four) : bits<32>;
+    let image_fs = load(fs_address) : bits<16>;
+    let ds_address = binop add(fs_address, four) : bits<32>;
+    let image_ds = load(ds_address) : bits<16>;
+    let ss_address = binop add(ds_address, four) : bits<32>;
+    let image_ss = load(ss_address) : bits<16>;
+    let cs_address = binop add(ss_address, four) : bits<32>;
+    let image_cs = load(cs_address) : bits<16>;
+    let es_address = binop add(cs_address, four) : bits<32>;
+    let image_es = load(es_address) : bits<16>;
+    let twelve = const 12 : bits<32>;
+    let tss_cache_address = binop add(es_address, four) : bits<32>;
+    let tss_entry = load(tss_cache_address) : bits<96>;
+    let idt_cache_address = binop add(tss_cache_address, twelve) : bits<32>;
+    let idt_entry = load(idt_cache_address) : bits<96>;
+    let gdt_cache_address = binop add(idt_cache_address, twelve) : bits<32>;
+    let gdt_entry = load(gdt_cache_address) : bits<96>;
+    let ldt_cache_address = binop add(gdt_cache_address, twelve) : bits<32>;
+    let ldt_entry = load(ldt_cache_address) : bits<96>;
+    let gs_cache_address = binop add(ldt_cache_address, twelve) : bits<32>;
+    let gs_entry = load(gs_cache_address) : bits<96>;
+    let fs_cache_address = binop add(gs_cache_address, twelve) : bits<32>;
+    let fs_entry = load(fs_cache_address) : bits<96>;
+    let ds_cache_address = binop add(fs_cache_address, twelve) : bits<32>;
+    let ds_entry = load(ds_cache_address) : bits<96>;
+    let ss_cache_address = binop add(ds_cache_address, twelve) : bits<32>;
+    let ss_entry = load(ss_cache_address) : bits<96>;
+    let cs_cache_address = binop add(ss_cache_address, twelve) : bits<32>;
+    let cs_entry = load(cs_cache_address) : bits<96>;
+    let es_cache_address = binop add(cs_cache_address, twelve) : bits<32>;
+    let es_entry = load(es_cache_address) : bits<96>;
+
+    write reg CR0 <- image_cr0 : bits<32>;
+
+    flags over(result: image_eflags, a: image_eflags, b: image_eflags) : bits<32> {
+        carry     <- bit(image_eflags, 0);
+        parity    <- bit(image_eflags, 2);
+        aux_carry <- bit(image_eflags, 4);
+        zero      <- bit(image_eflags, 6);
+        sign      <- bit(image_eflags, 7);
+        overflow  <- bit(image_eflags, 11);
+    }
+    let direction_shift = const 10 : bits<32>;
+    let direction_shifted = binop lshr(image_eflags, direction_shift) : bits<32>;
+    let direction = trunc(direction_shifted) : bits<1>;
+    write reg DF <- direction : bits<1>;
+    let control = read reg RFLAGS_CONTROL : bits<64>;
+    let eflags_mask = const 4294967295 : bits<64>;
+    let control_upper = binop andnot(control, eflags_mask) : bits<64>;
+    let eflags_wide = zext(image_eflags) : bits<64>;
+    let new_control = binop or(control_upper, eflags_wide) : bits<64>;
+    write reg RFLAGS_CONTROL <- new_control : bits<64>;
+
+    write reg RAX <- image_eax : bits<32>;
+    write reg RCX <- image_ecx : bits<32>;
+    write reg RDX <- image_edx : bits<32>;
+    write reg RBX <- image_ebx : bits<32>;
+    write reg RSP <- image_esp : bits<32>;
+    write reg RBP <- image_ebp : bits<32>;
+    write reg RSI <- image_esi : bits<32>;
+    write reg RDI <- image_edi : bits<32>;
+    write reg DR6 <- image_dr6 : bits<32>;
+    write reg DR7 <- image_dr7 : bits<32>;
+    write reg TR <- image_tr : bits<16>;
+    write reg LDTR <- image_ldtr : bits<16>;
+    write reg GS <- image_gs : bits<16>;
+    write reg FS <- image_fs : bits<16>;
+    write reg DS <- image_ds : bits<16>;
+    write reg SS <- image_ss : bits<16>;
+    write reg CS <- image_cs : bits<16>;
+    write reg ES <- image_es : bits<16>;
+
+    let base_shift_386 = const 32 : bits<96>;
+    let limit_shift_386 = const 64 : bits<96>;
+    let access_shift_386 = const 16 : bits<32>;
+    let access_mask_386 = const 255 : bits<32>;
+    let db_mask_386 = const 16384 : bits<32>;
+    let g_mask_386 = const 32768 : bits<32>;
+    let tss_cache_rights = trunc(tss_entry) : bits<32>;
+    let tss_cache_base_wide = binop lshr(tss_entry, base_shift_386) : bits<96>;
+    let tss_cache_base = trunc(tss_cache_base_wide) : bits<32>;
+    let tss_cache_limit_wide = binop lshr(tss_entry, limit_shift_386) : bits<96>;
+    let tss_cache_limit = trunc(tss_cache_limit_wide) : bits<32>;
+    let tss_cache_access_raw = binop lshr(tss_cache_rights, access_shift_386) : bits<32>;
+    let tss_cache_access = binop and(tss_cache_access_raw, access_mask_386) : bits<32>;
+    let tss_cache_db = binop and(tss_cache_rights, db_mask_386) : bits<32>;
+    let tss_cache_g_choice = choose unspecified : bits<32>;
+    let tss_cache_g = binop and(tss_cache_g_choice, g_mask_386) : bits<32>;
+    let tss_cache_attr = binop or(tss_cache_access, tss_cache_db) : bits<32>;
+    let tss_cache_attr = binop or(tss_cache_attr, tss_cache_g) : bits<32>;
+    let tss_cache_base64 = zext(tss_cache_base) : bits<64>;
+    write reg TR_BASE <- tss_cache_base64 : bits<64>;
+    write reg TR_LIMIT <- tss_cache_limit : bits<32>;
+    write reg TR_ATTR <- tss_cache_attr : bits<32>;
+    let idt_cache_rights = trunc(idt_entry) : bits<32>;
+    let idt_cache_base_wide = binop lshr(idt_entry, base_shift_386) : bits<96>;
+    let idt_cache_base = trunc(idt_cache_base_wide) : bits<32>;
+    let idt_cache_limit_wide = binop lshr(idt_entry, limit_shift_386) : bits<96>;
+    let idt_cache_limit = trunc(idt_cache_limit_wide) : bits<32>;
+    let idt_cache_access_raw = binop lshr(idt_cache_rights, access_shift_386) : bits<32>;
+    let idt_cache_access = binop and(idt_cache_access_raw, access_mask_386) : bits<32>;
+    let idt_cache_db = binop and(idt_cache_rights, db_mask_386) : bits<32>;
+    let idt_cache_g_choice = choose unspecified : bits<32>;
+    let idt_cache_g = binop and(idt_cache_g_choice, g_mask_386) : bits<32>;
+    let idt_cache_attr = binop or(idt_cache_access, idt_cache_db) : bits<32>;
+    let idt_cache_attr = binop or(idt_cache_attr, idt_cache_g) : bits<32>;
+    let idt_cache_base64 = zext(idt_cache_base) : bits<64>;
+    let idt_cache_limit16t = trunc(idt_cache_limit) : bits<16>;
+    write reg IDTR_BASE <- idt_cache_base64 : bits<64>;
+    write reg IDTR_LIMIT <- idt_cache_limit16t : bits<16>;
+    let gdt_cache_rights = trunc(gdt_entry) : bits<32>;
+    let gdt_cache_base_wide = binop lshr(gdt_entry, base_shift_386) : bits<96>;
+    let gdt_cache_base = trunc(gdt_cache_base_wide) : bits<32>;
+    let gdt_cache_limit_wide = binop lshr(gdt_entry, limit_shift_386) : bits<96>;
+    let gdt_cache_limit = trunc(gdt_cache_limit_wide) : bits<32>;
+    let gdt_cache_access_raw = binop lshr(gdt_cache_rights, access_shift_386) : bits<32>;
+    let gdt_cache_access = binop and(gdt_cache_access_raw, access_mask_386) : bits<32>;
+    let gdt_cache_db = binop and(gdt_cache_rights, db_mask_386) : bits<32>;
+    let gdt_cache_g_choice = choose unspecified : bits<32>;
+    let gdt_cache_g = binop and(gdt_cache_g_choice, g_mask_386) : bits<32>;
+    let gdt_cache_attr = binop or(gdt_cache_access, gdt_cache_db) : bits<32>;
+    let gdt_cache_attr = binop or(gdt_cache_attr, gdt_cache_g) : bits<32>;
+    let gdt_cache_base64 = zext(gdt_cache_base) : bits<64>;
+    let gdt_cache_limit16t = trunc(gdt_cache_limit) : bits<16>;
+    write reg GDTR_BASE <- gdt_cache_base64 : bits<64>;
+    write reg GDTR_LIMIT <- gdt_cache_limit16t : bits<16>;
+    let ldt_cache_rights = trunc(ldt_entry) : bits<32>;
+    let ldt_cache_base_wide = binop lshr(ldt_entry, base_shift_386) : bits<96>;
+    let ldt_cache_base = trunc(ldt_cache_base_wide) : bits<32>;
+    let ldt_cache_limit_wide = binop lshr(ldt_entry, limit_shift_386) : bits<96>;
+    let ldt_cache_limit = trunc(ldt_cache_limit_wide) : bits<32>;
+    let ldt_cache_access_raw = binop lshr(ldt_cache_rights, access_shift_386) : bits<32>;
+    let ldt_cache_access = binop and(ldt_cache_access_raw, access_mask_386) : bits<32>;
+    let ldt_cache_db = binop and(ldt_cache_rights, db_mask_386) : bits<32>;
+    let ldt_cache_g_choice = choose unspecified : bits<32>;
+    let ldt_cache_g = binop and(ldt_cache_g_choice, g_mask_386) : bits<32>;
+    let ldt_cache_attr = binop or(ldt_cache_access, ldt_cache_db) : bits<32>;
+    let ldt_cache_attr = binop or(ldt_cache_attr, ldt_cache_g) : bits<32>;
+    let ldt_cache_base64 = zext(ldt_cache_base) : bits<64>;
+    write reg LDTR_BASE <- ldt_cache_base64 : bits<64>;
+    write reg LDTR_LIMIT <- ldt_cache_limit : bits<32>;
+    write reg LDTR_ATTR <- ldt_cache_attr : bits<32>;
+    let gs_cache_rights = trunc(gs_entry) : bits<32>;
+    let gs_cache_base_wide = binop lshr(gs_entry, base_shift_386) : bits<96>;
+    let gs_cache_base = trunc(gs_cache_base_wide) : bits<32>;
+    let gs_cache_limit_wide = binop lshr(gs_entry, limit_shift_386) : bits<96>;
+    let gs_cache_limit = trunc(gs_cache_limit_wide) : bits<32>;
+    let gs_cache_access_raw = binop lshr(gs_cache_rights, access_shift_386) : bits<32>;
+    let gs_cache_access = binop and(gs_cache_access_raw, access_mask_386) : bits<32>;
+    let gs_cache_db = binop and(gs_cache_rights, db_mask_386) : bits<32>;
+    let gs_cache_g_choice = choose unspecified : bits<32>;
+    let gs_cache_g = binop and(gs_cache_g_choice, g_mask_386) : bits<32>;
+    let gs_cache_attr = binop or(gs_cache_access, gs_cache_db) : bits<32>;
+    let gs_cache_attr = binop or(gs_cache_attr, gs_cache_g) : bits<32>;
+    let gs_cache_base64 = zext(gs_cache_base) : bits<64>;
+    write reg GS_BASE <- gs_cache_base64 : bits<64>;
+    write reg GS_LIMIT <- gs_cache_limit : bits<32>;
+    write reg GS_ATTR <- gs_cache_attr : bits<32>;
+    let fs_cache_rights = trunc(fs_entry) : bits<32>;
+    let fs_cache_base_wide = binop lshr(fs_entry, base_shift_386) : bits<96>;
+    let fs_cache_base = trunc(fs_cache_base_wide) : bits<32>;
+    let fs_cache_limit_wide = binop lshr(fs_entry, limit_shift_386) : bits<96>;
+    let fs_cache_limit = trunc(fs_cache_limit_wide) : bits<32>;
+    let fs_cache_access_raw = binop lshr(fs_cache_rights, access_shift_386) : bits<32>;
+    let fs_cache_access = binop and(fs_cache_access_raw, access_mask_386) : bits<32>;
+    let fs_cache_db = binop and(fs_cache_rights, db_mask_386) : bits<32>;
+    let fs_cache_g_choice = choose unspecified : bits<32>;
+    let fs_cache_g = binop and(fs_cache_g_choice, g_mask_386) : bits<32>;
+    let fs_cache_attr = binop or(fs_cache_access, fs_cache_db) : bits<32>;
+    let fs_cache_attr = binop or(fs_cache_attr, fs_cache_g) : bits<32>;
+    let fs_cache_base64 = zext(fs_cache_base) : bits<64>;
+    write reg FS_BASE <- fs_cache_base64 : bits<64>;
+    write reg FS_LIMIT <- fs_cache_limit : bits<32>;
+    write reg FS_ATTR <- fs_cache_attr : bits<32>;
+    let ds_cache_rights = trunc(ds_entry) : bits<32>;
+    let ds_cache_base_wide = binop lshr(ds_entry, base_shift_386) : bits<96>;
+    let ds_cache_base = trunc(ds_cache_base_wide) : bits<32>;
+    let ds_cache_limit_wide = binop lshr(ds_entry, limit_shift_386) : bits<96>;
+    let ds_cache_limit = trunc(ds_cache_limit_wide) : bits<32>;
+    let ds_cache_access_raw = binop lshr(ds_cache_rights, access_shift_386) : bits<32>;
+    let ds_cache_access = binop and(ds_cache_access_raw, access_mask_386) : bits<32>;
+    let ds_cache_db = binop and(ds_cache_rights, db_mask_386) : bits<32>;
+    let ds_cache_g_choice = choose unspecified : bits<32>;
+    let ds_cache_g = binop and(ds_cache_g_choice, g_mask_386) : bits<32>;
+    let ds_cache_attr = binop or(ds_cache_access, ds_cache_db) : bits<32>;
+    let ds_cache_attr = binop or(ds_cache_attr, ds_cache_g) : bits<32>;
+    write reg DS_BASE <- ds_cache_base : bits<32>;
+    write reg DS_LIMIT <- ds_cache_limit : bits<32>;
+    write reg DS_ATTR <- ds_cache_attr : bits<32>;
+    let ss_cache_rights = trunc(ss_entry) : bits<32>;
+    let ss_cache_base_wide = binop lshr(ss_entry, base_shift_386) : bits<96>;
+    let ss_cache_base = trunc(ss_cache_base_wide) : bits<32>;
+    let ss_cache_limit_wide = binop lshr(ss_entry, limit_shift_386) : bits<96>;
+    let ss_cache_limit = trunc(ss_cache_limit_wide) : bits<32>;
+    let ss_cache_access_raw = binop lshr(ss_cache_rights, access_shift_386) : bits<32>;
+    let ss_cache_access = binop and(ss_cache_access_raw, access_mask_386) : bits<32>;
+    let ss_cache_db = binop and(ss_cache_rights, db_mask_386) : bits<32>;
+    let ss_cache_g_choice = choose unspecified : bits<32>;
+    let ss_cache_g = binop and(ss_cache_g_choice, g_mask_386) : bits<32>;
+    let ss_cache_attr = binop or(ss_cache_access, ss_cache_db) : bits<32>;
+    let ss_cache_attr = binop or(ss_cache_attr, ss_cache_g) : bits<32>;
+    write reg SS_BASE <- ss_cache_base : bits<32>;
+    write reg SS_LIMIT <- ss_cache_limit : bits<32>;
+    write reg SS_ATTR <- ss_cache_attr : bits<32>;
+    let cs_cache_rights = trunc(cs_entry) : bits<32>;
+    let cs_cache_base_wide = binop lshr(cs_entry, base_shift_386) : bits<96>;
+    let cs_cache_base = trunc(cs_cache_base_wide) : bits<32>;
+    let cs_cache_limit_wide = binop lshr(cs_entry, limit_shift_386) : bits<96>;
+    let cs_cache_limit = trunc(cs_cache_limit_wide) : bits<32>;
+    let cs_cache_access_raw = binop lshr(cs_cache_rights, access_shift_386) : bits<32>;
+    let cs_cache_access = binop and(cs_cache_access_raw, access_mask_386) : bits<32>;
+    let cs_cache_db = binop and(cs_cache_rights, db_mask_386) : bits<32>;
+    let cs_cache_g_choice = choose unspecified : bits<32>;
+    let cs_cache_g = binop and(cs_cache_g_choice, g_mask_386) : bits<32>;
+    let cs_cache_attr = binop or(cs_cache_access, cs_cache_db) : bits<32>;
+    let cs_cache_attr = binop or(cs_cache_attr, cs_cache_g) : bits<32>;
+    write reg CS_BASE <- cs_cache_base : bits<32>;
+    write reg CS_LIMIT <- cs_cache_limit : bits<32>;
+    write reg CS_ATTR <- cs_cache_attr : bits<32>;
+    let es_cache_rights = trunc(es_entry) : bits<32>;
+    let es_cache_base_wide = binop lshr(es_entry, base_shift_386) : bits<96>;
+    let es_cache_base = trunc(es_cache_base_wide) : bits<32>;
+    let es_cache_limit_wide = binop lshr(es_entry, limit_shift_386) : bits<96>;
+    let es_cache_limit = trunc(es_cache_limit_wide) : bits<32>;
+    let es_cache_access_raw = binop lshr(es_cache_rights, access_shift_386) : bits<32>;
+    let es_cache_access = binop and(es_cache_access_raw, access_mask_386) : bits<32>;
+    let es_cache_db = binop and(es_cache_rights, db_mask_386) : bits<32>;
+    let es_cache_g_choice = choose unspecified : bits<32>;
+    let es_cache_g = binop and(es_cache_g_choice, g_mask_386) : bits<32>;
+    let es_cache_attr = binop or(es_cache_access, es_cache_db) : bits<32>;
+    let es_cache_attr = binop or(es_cache_attr, es_cache_g) : bits<32>;
+    write reg ES_BASE <- es_cache_base : bits<32>;
+    write reg ES_LIMIT <- es_cache_limit : bits<32>;
+    write reg ES_ATTR <- es_cache_attr : bits<32>;
+
+    let target = zext(image_eip) : bits<64>;
+    jump indirect(target) mode dynamic;
+}
+
+// ── STOREALL ────────────────────────────────────────────────────────────────
+
+opaque intrinsic storeall_ice {
+    identity: "x86.i286.storeall";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: ();
+    outputs: ();
+    registers: (all_registers read);
+    memory: unknown;
+    faults: unknown;
+    control: unknown;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, registers, memory, faults, control);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+template storeall() {
+    opaque () = storeall_ice() : bits<1>;
+    finish fallthrough;
+}
+
+// ── IBTS / XBTS ─────────────────────────────────────────────────────────────
+
+opaque intrinsic xbts_register {
+    identity: "x86.i386a.xbts";
+    revision: 0;
+    reason: missing_semantic_model;
+    // base value, bit offset (AX/EAX), bit length (CL)
+    inputs: (value, value, value);
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_fault_detail);
+    };
+}
+
+opaque intrinsic xbts_memory {
+    identity: "x86.i386a.xbts_memory";
+    revision: 0;
+    reason: missing_semantic_model;
+    // bit-string base address, bit offset (AX/EAX), bit length (CL)
+    inputs: (address, value, value);
+    outputs: (value defined);
+    registers: ();
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_fault_detail);
+    };
+}
+
+opaque intrinsic ibts_register {
+    identity: "x86.i386a.ibts";
+    revision: 0;
+    reason: missing_semantic_model;
+    // old base value, inserted source, bit offset (AX/EAX), bit length (CL)
+    inputs: (value, value, value, value);
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_fault_detail);
+    };
+}
+
+opaque intrinsic ibts_memory {
+    identity: "x86.i386a.ibts_memory";
+    revision: 0;
+    reason: missing_semantic_model;
+    // bit-string base address, inserted source, bit offset, bit length
+    inputs: (address, value, value, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event read_modify_write {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_fault_detail);
+    };
+}
+
+template xbts() {
+    let offset = read reg RAX : bits<dst_width>;
+    let length = read reg RCX : bits<8>;
+    static if operand_is_memory(1) {
+        let base = effective_address operand 1;
+        opaque (field) = xbts_memory(base, offset, length) : bits<dst_width>;
+    } else {
+        let base = read operand 1 : bits<dst_width>;
+        opaque (field) = xbts_register(base, offset, length) : bits<dst_width>;
+    }
+    write operand 0 <- field;
+    finish fallthrough;
+}
+
+template ibts() {
+    let offset = read reg RAX : bits<dst_width>;
+    let length = read reg RCX : bits<8>;
+    let source = read operand 1 : bits<dst_width>;
+    static if operand_is_memory(0) {
+        let base = effective_address operand 0;
+        opaque () = ibts_memory(base, source, offset, length) : bits<dst_width>;
+    } else {
+        let old = read operand 0 : bits<dst_width>;
+        opaque (inserted) = ibts_register(old, source, offset, length) : bits<dst_width>;
+        write operand 0 <- inserted;
+    }
+    finish fallthrough;
+}
+
+program LOADALL286 route "LOADALL286" = loadall286();
+program LOADALL386 route "LOADALL386" = loadall386();
+program STOREALL route "STOREALL" = storeall();
+program XBTS route "XBTS" = xbts();
+program IBTS route "IBTS" = ibts();
+
+form LOADALL286 for LOADALL286 {
+    decoder "Loadall286";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    implicit "CR0" reg read_write system : bits<32>;
+    implicit "RFLAGS_CONTROL" reg read_write system : bits<64>;
+    implicit "CS" reg read_write segment : bits<16>;
+    implicit "RAX" reg write gpr : bits<64>;
+    implicit "RSP" reg write gpr : bits<64>;
+    implicit "GDTR_BASE" reg write system : bits<64>;
+    implicit "IDTR_BASE" reg write system : bits<64>;
+    implicit "LOADALL_TABLE" memory read;
+}
+form LOADALL386 for LOADALL386 {
+    decoder "Loadall386";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    implicit "CR0" reg read_write system : bits<32>;
+    implicit "RFLAGS_CONTROL" reg read_write system : bits<64>;
+    implicit "CS" reg read_write segment : bits<16>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg write gpr : bits<64>;
+    implicit "DR7" reg write system : bits<32>;
+    implicit "GDTR_BASE" reg write system : bits<64>;
+    implicit "IDTR_BASE" reg write system : bits<64>;
+    implicit "LOADALL_TABLE" memory read;
+}
+form STOREALL for STOREALL {
+    decoder "Storeall";
+    family legacy;
+    modes(16, 32);
+    lowering system;
+    implicit "REGISTERS" state read;
+}
+form XBTS_R16_RM16 for XBTS {
+    decoder "Xbts_r16_rm16";
+    family legacy;
+    modes(16, 32);
+    lowering bit_manip;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<64>;
+}
+form XBTS_R32_RM32 for XBTS {
+    decoder "Xbts_r32_rm32";
+    family legacy;
+    modes(16, 32);
+    lowering bit_manip;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<64>;
+}
+form IBTS_RM16_R16 for IBTS {
+    decoder "Ibts_rm16_r16";
+    family legacy;
+    modes(16, 32);
+    lowering bit_manip;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<16>;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<64>;
+}
+form IBTS_RM32_R32 for IBTS {
+    decoder "Ibts_rm32_r32";
+    family legacy;
+    modes(16, 32);
+    lowering bit_manip;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg gpr : bits<32>;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<64>;
+}

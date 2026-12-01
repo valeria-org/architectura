@@ -1,0 +1,907 @@
+language asem 1.0;
+module x86.cyrix_system;
+import "registers.asem";
+import "choices.asem";
+
+// Cyrix / National / AMD Geode system instructions, Cyrix reserved FPU
+// opcodes, and Centaur ALTINST.
+//
+// Sources: Cyrix 6x86MX Data Book (1997) section 2.15 "System Management
+// Mode" (Table 2-38 SMM instruction set, Figure 2-38 SMHR); AMD Geode LX
+// Processors Data Book (33234G, 2008) section 8.3.4 "Non-Standard Processor
+// Core Instructions" (operation pseudo-code and the mem80 descriptor layout
+// for SVDC/RSDC/SVLDT/RSLDT/SVTS/RSTS, DMINT/RDM, SMINT) and the note to
+// Table 8-28 (reserved FPU opcodes D9D7, D9E2, D9E7, DED8, DEDA, DEDC, DEDD,
+// DEDE: "unpredictable results may occur (exceptions are not generated)").
+//
+// Exact over modelled state:
+//   * SVDC/RSDC, SVLDT/RSLDT, SVTS/RSTS move a selector together with its
+//     hidden descriptor cache to/from an 80-bit image laid out as a GDT
+//     descriptor (+0 limit[15:0], base[15:0]; +4 base[23:16], access byte,
+//     limit[19:16], AVL, L, D/B, G, base[31:24]) followed by the selector at
+//     +8. The caches are the segmentation unit's hidden-state registers
+//     (base, byte-granular expanded limit, VMX-layout attributes); the limit
+//     field is the expanded limit shifted right by 12 when G is set, and RSDC
+//     expands it back (`limit << 12 | 0xFFF`), the same rule a descriptor load
+//     applies. "RSDC does not check its memory operand for validity", so the
+//     restore is unconditional and the cache is marked usable.
+//   * RDSHR/WRSHR read/write the 32-bit SMM header pointer register (SMHR).
+//
+// The availability rule for all of them is "#UD unless CPL = 0 and (the
+// instruction is enabled in SMM_CTL/CCR1 or the processor is in SMM/DMM)"
+// (6x86MX adds ARR3 size > 0, USE_SMI and SM3). SMM_CTL, CCR1, ARR3 and the
+// SMM/DMM state are configuration and mode state this model does not carry,
+// so the #UD is guarded by an `environment` choice.
+//
+// RSDC CS: the 6x86MX data book says it "will produce an exception"; the
+// Geode LX restores CS like any other segment. That vendor split is an
+// `implementation_defined` machine-profile choice (key 9394).
+//
+// Structured opaque (every edge declared, the hidden part named):
+//   * SMINT (0F 38, and the 6x86-era 0F 7E alias) and DMINT enter SMM/DMM:
+//     they write the SMM/DMM header at an address derived from SMHR/ARR3 or
+//     the SMM_BASE/DMM_BASE MSRs, reset CR0/DR7/EFLAGS, reload CS from the
+//     SMM/DMM base and limit, and jump to CS:0 in real mode. RDM restores the
+//     same state from the DMM header and resumes at its NEXT_IP. The header
+//     location, the base/limit and the SMM_CTL/DMM_CTL policy bits are
+//     external configuration, so these are mode-dynamic control boundaries.
+//   * BB0_RESET, BB1_RESET, CPU_READ, CPU_WRITE (Cyrix MediaGX/GX1) operate on
+//     the integrated graphics/BLT-buffer and internal configuration registers
+//     (CPU_READ: EAX <- internal register [EBX]; CPU_WRITE: internal register
+//     [EBX] <- EAX). Those registers are outside the CPU core state.
+//   * The reserved Cyrix FPU opcodes have, by the vendor's own statement,
+//     unpredictable results and raise no exception.
+//   * Centaur ALTINST (0F 3F) transfers to the alternate instruction set
+//     when enabled in the Centaur FCR (MSR 0x1107) and raises #UD otherwise;
+//     what executes there is undocumented, so it is a mode-dynamic control
+//     boundary with unknown register, flag and memory effects.
+
+register SMHR = system 673;
+
+fault SMM_INSTRUCTION_UNAVAILABLE = "#UD" trigger undefined class fault;
+
+// ── Descriptor image encode/decode ─────────────────────────────────────────
+
+// In: cache_base (32), cache_limit (32), cache_attr (32), selector (16).
+// Out: image (80).
+fragment encode_descriptor_image(cache_attr: value, cache_limit: value, cache_base: value, selector: value) -> (image) {
+    let g_shift = const 15 : bits<32>;
+    let g_shifted = binop lshr(cache_attr, g_shift) : bits<32>;
+    let one32 = const 1 : bits<32>;
+    let g_bit = binop and(g_shifted, one32) : bits<32>;
+    let zero32 = const 0 : bits<32>;
+    let granular = cmp ne(g_bit, zero32);
+    let page_shift = const 12 : bits<32>;
+    let page_limit = binop lshr(cache_limit, page_shift) : bits<32>;
+    let raw_limit = select(granular, page_limit, cache_limit);
+    let field_mask = const 1048575 : bits<32>;
+    let limit_field = binop and(raw_limit, field_mask) : bits<32>;
+    let low_mask = const 65535 : bits<32>;
+    let limit_low = binop and(limit_field, low_mask) : bits<32>;
+    let sixteen = const 16 : bits<32>;
+    let base_low = binop shl(cache_base, sixteen) : bits<32>;
+    let low_dword = binop or(limit_low, base_low) : bits<32>;
+    let base_shifted = binop lshr(cache_base, sixteen) : bits<32>;
+    let byte_mask = const 255 : bits<32>;
+    let base_mid = binop and(base_shifted, byte_mask) : bits<32>;
+    let access = binop and(cache_attr, byte_mask) : bits<32>;
+    let eight = const 8 : bits<32>;
+    let access_field = binop shl(access, eight) : bits<32>;
+    let limit_high_mask = const 983040 : bits<32>;
+    let limit_high = binop and(limit_field, limit_high_mask) : bits<32>;
+    let flags_mask = const 61440 : bits<32>;
+    let flags_nibble = binop and(cache_attr, flags_mask) : bits<32>;
+    let flags_field = binop shl(flags_nibble, eight) : bits<32>;
+    let base_top_mask = const 4278190080 : bits<32>;
+    let base_top = binop and(cache_base, base_top_mask) : bits<32>;
+    let high_dword = binop or(base_mid, access_field) : bits<32>;
+    let high_dword = binop or(high_dword, limit_high) : bits<32>;
+    let high_dword = binop or(high_dword, flags_field) : bits<32>;
+    let high_dword = binop or(high_dword, base_top) : bits<32>;
+    let image = zext(low_dword) : bits<80>;
+    let high_wide = zext(high_dword) : bits<80>;
+    let dword_shift = const 32 : bits<80>;
+    let high_placed = binop shl(high_wide, dword_shift) : bits<80>;
+    let image = binop or(image, high_placed) : bits<80>;
+    let selector_wide = zext(selector) : bits<80>;
+    let selector_shift = const 64 : bits<80>;
+    let selector_placed = binop shl(selector_wide, selector_shift) : bits<80>;
+    let image = binop or(image, selector_placed) : bits<80>;
+}
+
+// In: image (80). Out: new_base (32), new_limit (32), new_attr (32),
+// new_selector (16).
+fragment decode_descriptor_image(image: value) -> (new_selector, new_base, new_attr, new_limit) {
+    let low_dword = trunc(image) : bits<32>;
+    let dword_shift = const 32 : bits<80>;
+    let high_wide = binop lshr(image, dword_shift) : bits<80>;
+    let high_dword = trunc(high_wide) : bits<32>;
+    let selector_shift = const 64 : bits<80>;
+    let selector_wide = binop lshr(image, selector_shift) : bits<80>;
+    let new_selector = trunc(selector_wide) : bits<16>;
+    let sixteen = const 16 : bits<32>;
+    let base_low = binop lshr(low_dword, sixteen) : bits<32>;
+    let byte_mask = const 255 : bits<32>;
+    let base_mid_raw = binop and(high_dword, byte_mask) : bits<32>;
+    let base_mid = binop shl(base_mid_raw, sixteen) : bits<32>;
+    let base_top_mask = const 4278190080 : bits<32>;
+    let base_top = binop and(high_dword, base_top_mask) : bits<32>;
+    let new_base = binop or(base_low, base_mid) : bits<32>;
+    let new_base = binop or(new_base, base_top) : bits<32>;
+    let low_mask = const 65535 : bits<32>;
+    let limit_low = binop and(low_dword, low_mask) : bits<32>;
+    let limit_high_mask = const 983040 : bits<32>;
+    let limit_high = binop and(high_dword, limit_high_mask) : bits<32>;
+    let limit_field = binop or(limit_low, limit_high) : bits<32>;
+    let eight = const 8 : bits<32>;
+    let attr_shifted = binop lshr(high_dword, eight) : bits<32>;
+    let attr_mask = const 61695 : bits<32>;
+    let new_attr = binop and(attr_shifted, attr_mask) : bits<32>;
+    let g_shift = const 15 : bits<32>;
+    let g_shifted = binop lshr(new_attr, g_shift) : bits<32>;
+    let one32 = const 1 : bits<32>;
+    let g_bit = binop and(g_shifted, one32) : bits<32>;
+    let zero32 = const 0 : bits<32>;
+    let granular = cmp ne(g_bit, zero32);
+    let page_shift = const 12 : bits<32>;
+    let page_limit = binop shl(limit_field, page_shift) : bits<32>;
+    let page_fill = const 4095 : bits<32>;
+    let page_limit = binop or(page_limit, page_fill) : bits<32>;
+    let new_limit = select(granular, page_limit, limit_field);
+}
+
+fragment smm_instruction_gate() {
+    let unavailable = choose environment : bits<1>;
+    fault SMM_INSTRUCTION_UNAVAILABLE when unavailable;
+}
+
+// ── SVDC / RSDC ────────────────────────────────────────────────────────────
+
+template svdc() {
+    expand smm_instruction_gate();
+    let which = const operand_reg_num(1) : bits<16>;
+    let es_id = const 560 : bits<16>;
+    let cs_id = const 561 : bits<16>;
+    let ss_id = const 562 : bits<16>;
+    let ds_id = const 563 : bits<16>;
+    let fs_id = const 564 : bits<16>;
+    let is_es = cmp eq(which, es_id);
+    let is_cs = cmp eq(which, cs_id);
+    let is_ss = cmp eq(which, ss_id);
+    let is_ds = cmp eq(which, ds_id);
+    let is_fs = cmp eq(which, fs_id);
+    let es_base = read reg ES_BASE : bits<32>;
+    let cs_base = read reg CS_BASE : bits<32>;
+    let ss_base = read reg SS_BASE : bits<32>;
+    let ds_base = read reg DS_BASE : bits<32>;
+    let fs_base_wide = read reg FS_BASE : bits<64>;
+    let fs_base = trunc(fs_base_wide) : bits<32>;
+    let gs_base_wide = read reg GS_BASE : bits<64>;
+    let gs_base = trunc(gs_base_wide) : bits<32>;
+    let es_limit = read reg ES_LIMIT : bits<32>;
+    let cs_limit = read reg CS_LIMIT : bits<32>;
+    let ss_limit = read reg SS_LIMIT : bits<32>;
+    let ds_limit = read reg DS_LIMIT : bits<32>;
+    let fs_limit = read reg FS_LIMIT : bits<32>;
+    let gs_limit = read reg GS_LIMIT : bits<32>;
+    let es_attr = read reg ES_ATTR : bits<32>;
+    let cs_attr = read reg CS_ATTR : bits<32>;
+    let ss_attr = read reg SS_ATTR : bits<32>;
+    let ds_attr = read reg DS_ATTR : bits<32>;
+    let fs_attr = read reg FS_ATTR : bits<32>;
+    let gs_attr = read reg GS_ATTR : bits<32>;
+    let cache_base = select(is_fs, fs_base, gs_base);
+    let cache_base = select(is_ds, ds_base, cache_base);
+    let cache_base = select(is_ss, ss_base, cache_base);
+    let cache_base = select(is_cs, cs_base, cache_base);
+    let cache_base = select(is_es, es_base, cache_base);
+    let cache_limit = select(is_fs, fs_limit, gs_limit);
+    let cache_limit = select(is_ds, ds_limit, cache_limit);
+    let cache_limit = select(is_ss, ss_limit, cache_limit);
+    let cache_limit = select(is_cs, cs_limit, cache_limit);
+    let cache_limit = select(is_es, es_limit, cache_limit);
+    let cache_attr = select(is_fs, fs_attr, gs_attr);
+    let cache_attr = select(is_ds, ds_attr, cache_attr);
+    let cache_attr = select(is_ss, ss_attr, cache_attr);
+    let cache_attr = select(is_cs, cs_attr, cache_attr);
+    let cache_attr = select(is_es, es_attr, cache_attr);
+    let selector = read operand 1 : bits<16>;
+    let image = encode_descriptor_image(cache_attr, cache_limit, cache_base, selector);
+    write operand 0 <- image;
+    finish fallthrough;
+}
+
+template rsdc() {
+    expand smm_instruction_gate();
+    let which = const operand_reg_num(0) : bits<16>;
+    let es_id = const 560 : bits<16>;
+    let cs_id = const 561 : bits<16>;
+    let ss_id = const 562 : bits<16>;
+    let ds_id = const 563 : bits<16>;
+    let fs_id = const 564 : bits<16>;
+    let gs_id = const 565 : bits<16>;
+    let is_es = cmp eq(which, es_id);
+    let is_cs = cmp eq(which, cs_id);
+    let is_ss = cmp eq(which, ss_id);
+    let is_ds = cmp eq(which, ds_id);
+    let is_fs = cmp eq(which, fs_id);
+    let is_gs = cmp eq(which, gs_id);
+    let cs_restore_faults = choose CYRIX_RSDC_CS_FAULTS;
+    let cs_fault = binop and(is_cs, cs_restore_faults) : bits<1>;
+    fault SMM_INSTRUCTION_UNAVAILABLE when cs_fault;
+    let image = read operand 1 : bits<80>;
+    let (new_selector, new_base, new_attr, new_limit) = decode_descriptor_image(image);
+    let wide_base = zext(new_base) : bits<64>;
+    when is_es {
+        write reg ES_BASE <- new_base : bits<32>;
+        write reg ES_LIMIT <- new_limit : bits<32>;
+        write reg ES_ATTR <- new_attr : bits<32>;
+    }
+    when is_cs {
+        write reg CS_BASE <- new_base : bits<32>;
+        write reg CS_LIMIT <- new_limit : bits<32>;
+        write reg CS_ATTR <- new_attr : bits<32>;
+    }
+    when is_ss {
+        write reg SS_BASE <- new_base : bits<32>;
+        write reg SS_LIMIT <- new_limit : bits<32>;
+        write reg SS_ATTR <- new_attr : bits<32>;
+    }
+    when is_ds {
+        write reg DS_BASE <- new_base : bits<32>;
+        write reg DS_LIMIT <- new_limit : bits<32>;
+        write reg DS_ATTR <- new_attr : bits<32>;
+    }
+    when is_fs {
+        write reg FS_BASE <- wide_base : bits<64>;
+        write reg FS_LIMIT <- new_limit : bits<32>;
+        write reg FS_ATTR <- new_attr : bits<32>;
+    }
+    when is_gs {
+        write reg GS_BASE <- wide_base : bits<64>;
+        write reg GS_LIMIT <- new_limit : bits<32>;
+        write reg GS_ATTR <- new_attr : bits<32>;
+    }
+    write operand 0 <- new_selector;
+    finish fallthrough;
+}
+
+// ── SVLDT / RSLDT / SVTS / RSTS ────────────────────────────────────────────
+
+template svldt() {
+    expand smm_instruction_gate();
+    let wide_base = read reg LDTR_BASE : bits<64>;
+    let cache_base = trunc(wide_base) : bits<32>;
+    let cache_limit = read reg LDTR_LIMIT : bits<32>;
+    let cache_attr = read reg LDTR_ATTR : bits<32>;
+    let selector = read reg LDTR : bits<16>;
+    let image = encode_descriptor_image(cache_attr, cache_limit, cache_base, selector);
+    write operand 0 <- image;
+    finish fallthrough;
+}
+
+template rsldt() {
+    expand smm_instruction_gate();
+    let image = read operand 0 : bits<80>;
+    let (new_selector, new_base, new_attr, new_limit) = decode_descriptor_image(image);
+    let wide_base = zext(new_base) : bits<64>;
+    write reg LDTR_BASE <- wide_base : bits<64>;
+    write reg LDTR_LIMIT <- new_limit : bits<32>;
+    write reg LDTR_ATTR <- new_attr : bits<32>;
+    write reg LDTR <- new_selector : bits<16>;
+    finish fallthrough;
+}
+
+template svts() {
+    expand smm_instruction_gate();
+    let wide_base = read reg TR_BASE : bits<64>;
+    let cache_base = trunc(wide_base) : bits<32>;
+    let cache_limit = read reg TR_LIMIT : bits<32>;
+    let cache_attr = read reg TR_ATTR : bits<32>;
+    let selector = read reg TR : bits<16>;
+    let image = encode_descriptor_image(cache_attr, cache_limit, cache_base, selector);
+    write operand 0 <- image;
+    finish fallthrough;
+}
+
+template rsts() {
+    expand smm_instruction_gate();
+    let image = read operand 0 : bits<80>;
+    let (new_selector, new_base, new_attr, new_limit) = decode_descriptor_image(image);
+    let wide_base = zext(new_base) : bits<64>;
+    write reg TR_BASE <- wide_base : bits<64>;
+    write reg TR_LIMIT <- new_limit : bits<32>;
+    write reg TR_ATTR <- new_attr : bits<32>;
+    write reg TR <- new_selector : bits<16>;
+    finish fallthrough;
+}
+
+// ── RDSHR / WRSHR ──────────────────────────────────────────────────────────
+
+template rdshr() {
+    expand smm_instruction_gate();
+    let pointer = read reg SMHR : bits<32>;
+    write operand 0 <- pointer;
+    finish fallthrough;
+}
+
+template wrshr() {
+    expand smm_instruction_gate();
+    let pointer = read operand 0 : bits<32>;
+    write reg SMHR <- pointer : bits<32>;
+    finish fallthrough;
+}
+
+// ── SMINT / DMINT / RDM ────────────────────────────────────────────────────
+
+opaque intrinsic smm_entry {
+    identity: "x86.cyrix.smint";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (control_target unknown);
+    registers: (all_registers read, all_flags conservative_clobber, register(RFLAGS_CONTROL) : bits<64> conservative_clobber, register(CR0) : bits<32> conservative_clobber, register(DR7) : bits<32> conservative_clobber, register(CS) : bits<16> conservative_clobber, register(CS_BASE) : bits<32> conservative_clobber, register(CS_LIMIT) : bits<32> conservative_clobber, register(CS_ATTR) : bits<32> conservative_clobber, register(SS_ATTR) : bits<32> conservative_clobber, register(SMHR) : bits<32> conservative_clobber);
+    memory: events {
+        event write {
+            address: none;
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: indirect_jump output(0) mode dynamic;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, registers, flags, memory, faults, control);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic dmm_entry {
+    identity: "x86.geode.dmint";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (control_target unknown);
+    registers: (all_registers read, all_flags conservative_clobber, register(RFLAGS_CONTROL) : bits<64> conservative_clobber, register(CR0) : bits<32> conservative_clobber, register(DR7) : bits<32> conservative_clobber, register(CS) : bits<16> conservative_clobber, register(CS_BASE) : bits<32> conservative_clobber, register(CS_LIMIT) : bits<32> conservative_clobber, register(CS_ATTR) : bits<32> conservative_clobber, register(SS_ATTR) : bits<32> conservative_clobber);
+    memory: events {
+        event write {
+            address: none;
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: indirect_jump output(0) mode dynamic;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, registers, flags, memory, faults, control);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic dmm_return {
+    identity: "x86.geode.rdm";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (control_target unknown);
+    registers: (all_flags conservative_clobber, register(RFLAGS_CONTROL) : bits<64> conservative_clobber, register(CR0) : bits<32> conservative_clobber, register(DR7) : bits<32> conservative_clobber, register(CS) : bits<16> conservative_clobber, register(CS_BASE) : bits<32> conservative_clobber, register(CS_LIMIT) : bits<32> conservative_clobber, register(CS_ATTR) : bits<32> conservative_clobber, register(SS) : bits<16> conservative_clobber, register(SS_ATTR) : bits<32> conservative_clobber);
+    memory: events {
+        event read {
+            address: none;
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: return output(0);
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, registers, flags, memory, faults, control);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+template smint() {
+    opaque (target) = smm_entry() : bits<64>;
+    jump indirect(target) mode dynamic;
+}
+
+template dmint() {
+    opaque (target) = dmm_entry() : bits<64>;
+    jump indirect(target) mode dynamic;
+}
+
+template rdm() {
+    opaque (target) = dmm_return() : bits<64>;
+    return target mode dynamic;
+}
+
+// ── MediaGX / GX1 internal-register instructions ───────────────────────────
+
+opaque intrinsic gx1_cpu_read {
+    identity: "x86.cyrix.cpu_read";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic gx1_cpu_write {
+    identity: "x86.cyrix.cpu_write";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value, value);
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic gx1_blt_buffer_reset_0 {
+    identity: "x86.cyrix.bb0_reset";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic gx1_blt_buffer_reset_1 {
+    identity: "x86.cyrix.bb1_reset";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+template cpu_read() {
+    let index = read reg RBX : bits<32>;
+    opaque (value) = gx1_cpu_read(index) : bits<32>;
+    write reg RAX <- value : bits<32>;
+    finish fallthrough;
+}
+
+template cpu_write() {
+    let index = read reg RBX : bits<32>;
+    let value = read reg RAX : bits<32>;
+    opaque () = gx1_cpu_write(index, value) : bits<32>;
+    finish fallthrough;
+}
+
+template bb0_reset() {
+    opaque () = gx1_blt_buffer_reset_0() : bits<1>;
+    finish fallthrough;
+}
+
+template bb1_reset() {
+    opaque () = gx1_blt_buffer_reset_1() : bits<1>;
+    finish fallthrough;
+}
+
+// ── Reserved Cyrix FPU opcodes ─────────────────────────────────────────────
+
+opaque intrinsic cyrix_reserved_fpu {
+    identity: "x86.cyrix.reserved_fpu";
+    revision: 0;
+    reason: implementation_defined;
+    inputs: ();
+    outputs: ();
+    registers: (all_registers conservative_clobber, all_flags conservative_clobber);
+    memory: unknown;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, registers, flags, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+template cyrix_reserved_fpu_op() {
+    opaque () = cyrix_reserved_fpu() : bits<1>;
+    finish fallthrough;
+}
+
+// ── Centaur ALTINST ────────────────────────────────────────────────────────
+
+opaque intrinsic centaur_altinst {
+    identity: "x86.centaur.altinst";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (control_target unknown);
+    registers: (all_registers read, all_registers conservative_clobber, all_flags conservative_clobber);
+    memory: unknown;
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: indirect_jump output(0) mode dynamic;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, registers, flags, memory, faults, control);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+template altinst() {
+    opaque (target) = centaur_altinst() : bits<64>;
+    jump indirect(target) mode dynamic;
+}
+
+program SVDC route "SVDC" = svdc();
+program RSDC route "RSDC" = rsdc();
+program SVLDT route "SVLDT" = svldt();
+program RSLDT route "RSLDT" = rsldt();
+program SVTS route "SVTS" = svts();
+program RSTS route "RSTS" = rsts();
+program RDSHR route "RDSHR" = rdshr();
+program WRSHR route "WRSHR" = wrshr();
+program SMINT route "SMINT" = smint();
+program DMINT route "DMINT" = dmint();
+program RDM route "RDM" = rdm();
+program CPU_READ route "CPU_READ" = cpu_read();
+program CPU_WRITE route "CPU_WRITE" = cpu_write();
+program BB0_RESET route "BB0_RESET" = bb0_reset();
+program BB1_RESET route "BB1_RESET" = bb1_reset();
+program CYRIX_UNDOC_FPU route "CYRIX_UNDOC_FPU" = cyrix_reserved_fpu_op();
+program ALTINST route "ALTINST" = altinst();
+
+form SVDC_M80_SREG for SVDC {
+    decoder "Svdc_m80_Sreg";
+    family legacy;
+    modes(16, 32);
+    lowering privileged_system;
+    operand 0 write mem any : bits<80>;
+    operand 1 read reg segment : bits<16>;
+    implicit "ES_BASE" reg read system : bits<32>;
+    implicit "CS_BASE" reg read system : bits<32>;
+    implicit "SS_BASE" reg read system : bits<32>;
+    implicit "DS_BASE" reg read system : bits<32>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+    implicit "ES_LIMIT" reg read system : bits<32>;
+    implicit "CS_LIMIT" reg read system : bits<32>;
+    implicit "SS_LIMIT" reg read system : bits<32>;
+    implicit "DS_LIMIT" reg read system : bits<32>;
+    implicit "FS_LIMIT" reg read system : bits<32>;
+    implicit "GS_LIMIT" reg read system : bits<32>;
+    implicit "ES_ATTR" reg read system : bits<32>;
+    implicit "CS_ATTR" reg read system : bits<32>;
+    implicit "SS_ATTR" reg read system : bits<32>;
+    implicit "DS_ATTR" reg read system : bits<32>;
+    implicit "FS_ATTR" reg read system : bits<32>;
+    implicit "GS_ATTR" reg read system : bits<32>;
+}
+form RSDC_SREG_M80 for RSDC {
+    decoder "Rsdc_Sreg_m80";
+    family legacy;
+    modes(16, 32);
+    lowering privileged_system;
+    operand 0 write reg segment : bits<16>;
+    operand 1 read mem any : bits<80>;
+    implicit "ES_BASE" reg read_write system : bits<32>;
+    implicit "CS_BASE" reg read_write system : bits<32>;
+    implicit "SS_BASE" reg read_write system : bits<32>;
+    implicit "DS_BASE" reg read_write system : bits<32>;
+    implicit "FS_BASE" reg read_write system : bits<64>;
+    implicit "GS_BASE" reg read_write system : bits<64>;
+    implicit "ES_LIMIT" reg read_write system : bits<32>;
+    implicit "CS_LIMIT" reg read_write system : bits<32>;
+    implicit "SS_LIMIT" reg read_write system : bits<32>;
+    implicit "DS_LIMIT" reg read_write system : bits<32>;
+    implicit "FS_LIMIT" reg read_write system : bits<32>;
+    implicit "GS_LIMIT" reg read_write system : bits<32>;
+    implicit "ES_ATTR" reg read_write system : bits<32>;
+    implicit "CS_ATTR" reg read_write system : bits<32>;
+    implicit "SS_ATTR" reg read_write system : bits<32>;
+    implicit "DS_ATTR" reg read_write system : bits<32>;
+    implicit "FS_ATTR" reg read_write system : bits<32>;
+    implicit "GS_ATTR" reg read_write system : bits<32>;
+}
+form SVLDT_M80 for SVLDT {
+    decoder "Svldt_m80";
+    family legacy;
+    modes(16, 32);
+    lowering privileged_system;
+    operand 0 write mem any : bits<80>;
+    implicit "LDTR" reg read system : bits<16>;
+    implicit "LDTR_BASE" reg read system : bits<64>;
+    implicit "LDTR_LIMIT" reg read system : bits<32>;
+    implicit "LDTR_ATTR" reg read system : bits<32>;
+}
+form RSLDT_M80 for RSLDT {
+    decoder "Rsldt_m80";
+    family legacy;
+    modes(16, 32);
+    lowering privileged_system;
+    operand 0 read mem any : bits<80>;
+    implicit "LDTR" reg write system : bits<16>;
+    implicit "LDTR_BASE" reg write system : bits<64>;
+    implicit "LDTR_LIMIT" reg write system : bits<32>;
+    implicit "LDTR_ATTR" reg write system : bits<32>;
+}
+form SVTS_M80 for SVTS {
+    decoder "Svts_m80";
+    family legacy;
+    modes(16, 32);
+    lowering privileged_system;
+    operand 0 write mem any : bits<80>;
+    implicit "TR" reg read system : bits<16>;
+    implicit "TR_BASE" reg read system : bits<64>;
+    implicit "TR_LIMIT" reg read system : bits<32>;
+    implicit "TR_ATTR" reg read system : bits<32>;
+}
+form RSTS_M80 for RSTS {
+    decoder "Rsts_m80";
+    family legacy;
+    modes(16, 32);
+    lowering privileged_system;
+    operand 0 read mem any : bits<80>;
+    implicit "TR" reg write system : bits<16>;
+    implicit "TR_BASE" reg write system : bits<64>;
+    implicit "TR_LIMIT" reg write system : bits<32>;
+    implicit "TR_ATTR" reg write system : bits<32>;
+}
+form RDSHR_RM32 for RDSHR {
+    decoder "Rdshr_rm32";
+    family legacy;
+    modes(16, 32);
+    lowering privileged_system;
+    operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
+    implicit "SMHR" reg read system : bits<32>;
+}
+form WRSHR_RM32 for WRSHR {
+    decoder "Wrshr_rm32";
+    family legacy;
+    modes(16, 32);
+    lowering privileged_system;
+    operand 0 read rm gpr : bits<32>;
+    implicit "SMHR" reg write system : bits<32>;
+}
+form SMINT for SMINT {
+    decoder "Smint";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    implicit "CR0" reg read_write system : bits<32>;
+    implicit "DR7" reg read_write system : bits<32>;
+    implicit "CS" reg read_write segment : bits<16>;
+    implicit "SMHR" reg read_write system : bits<32>;
+    implicit "SMM_HEADER" memory write;
+}
+form SMINT_0F7E for SMINT {
+    decoder "Smint_0F7E";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    implicit "CR0" reg read_write system : bits<32>;
+    implicit "DR7" reg read_write system : bits<32>;
+    implicit "CS" reg read_write segment : bits<16>;
+    implicit "SMHR" reg read_write system : bits<32>;
+    implicit "SMM_HEADER" memory write;
+}
+form DMINT for DMINT {
+    decoder "Dmint";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    implicit "CR0" reg read_write system : bits<32>;
+    implicit "DR7" reg read_write system : bits<32>;
+    implicit "CS" reg read_write segment : bits<16>;
+    implicit "DMM_HEADER" memory write;
+}
+form RDM for RDM {
+    decoder "Rdm";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    implicit "CR0" reg read_write system : bits<32>;
+    implicit "DR7" reg read_write system : bits<32>;
+    implicit "CS" reg read_write segment : bits<16>;
+    implicit "SS" reg read_write segment : bits<16>;
+    implicit "DMM_HEADER" memory read;
+}
+form CPU_READ for CPU_READ {
+    decoder "Cpu_read";
+    family legacy;
+    modes(16, 32);
+    lowering privileged_system;
+    implicit "RAX" reg write gpr : bits<64>;
+    implicit "RBX" reg read gpr : bits<64>;
+}
+form CPU_WRITE for CPU_WRITE {
+    decoder "Cpu_write";
+    family legacy;
+    modes(16, 32);
+    lowering privileged_system;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RBX" reg read gpr : bits<64>;
+}
+form BB0_RESET for BB0_RESET {
+    decoder "Bb0_reset";
+    family legacy;
+    modes(16, 32);
+    lowering privileged_system;
+}
+form BB1_RESET for BB1_RESET {
+    decoder "Bb1_reset";
+    family legacy;
+    modes(16, 32);
+    lowering privileged_system;
+}
+form CYRIX_D9D7 for CYRIX_UNDOC_FPU {
+    decoder "Cyrix_D9D7";
+    family legacy;
+    modes(16, 32);
+    lowering system;
+}
+form CYRIX_D9E2 for CYRIX_UNDOC_FPU {
+    decoder "Cyrix_D9E2";
+    family legacy;
+    modes(16, 32);
+    lowering system;
+}
+form CYRIX_D9E7 for CYRIX_UNDOC_FPU {
+    decoder "Cyrix_D9E7";
+    family legacy;
+    modes(16, 32);
+    lowering system;
+}
+form CYRIX_DED8 for CYRIX_UNDOC_FPU {
+    decoder "Cyrix_DED8";
+    family legacy;
+    modes(16, 32);
+    lowering system;
+}
+form CYRIX_DEDA for CYRIX_UNDOC_FPU {
+    decoder "Cyrix_DEDA";
+    family legacy;
+    modes(16, 32);
+    lowering system;
+}
+form CYRIX_DEDC for CYRIX_UNDOC_FPU {
+    decoder "Cyrix_DEDC";
+    family legacy;
+    modes(16, 32);
+    lowering system;
+}
+form CYRIX_DEDD for CYRIX_UNDOC_FPU {
+    decoder "Cyrix_DEDD";
+    family legacy;
+    modes(16, 32);
+    lowering system;
+}
+form CYRIX_DEDE for CYRIX_UNDOC_FPU {
+    decoder "Cyrix_DEDE";
+    family legacy;
+    modes(16, 32);
+    lowering system;
+}
+form ALTINST for ALTINST {
+    decoder "Altinst";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    implicit "REGISTERS" state read_write;
+}

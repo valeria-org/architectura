@@ -1,0 +1,31 @@
+use super::*;
+
+pub(super) const ENTRIES: &[SemEntry] = &[
+    // ── AVX permute / shuffle / blend / insert-extract / asymmetric gather ──
+    SemEntry::native("VPERMILPS"),
+    SemEntry::native("VPERMILPD"),
+    SemEntry::native("SHUFPS"),
+    SemEntry::native("SHUFPD"),
+    SemEntry::native("VSHUFPS"),
+    SemEntry::native("VSHUFPD"),
+    SemEntry::native("VPERMPS"),
+    SemEntry::native("VPERMPD"),
+    SemEntry::native("VPERM2I128"),
+    SemEntry::native("VPERM2F128"),
+    SemEntry::native("VINSERTI128"),
+    SemEntry::native("VINSERTF128"),
+    SemEntry::native("VEXTRACTI128"),
+    SemEntry::native("VEXTRACTF128"),
+    SemEntry::native("PBLENDW"),
+    SemEntry::native("BLENDPS"),
+    SemEntry::native("BLENDPD"),
+    SemEntry::native("VPBLENDD"),
+    SemEntry::native("VPBLENDW"),
+    SemEntry::native("VBLENDPS"),
+    SemEntry::native("VBLENDPD"),
+    SemEntry::native("VGATHERDPS"),
+    SemEntry::native("VGATHERDPD"),
+    SemEntry::native("VGATHERQPD"),
+    SemEntry::native("VPGATHERQD"),
+    SemEntry::native("VGATHERQPS"),
+];

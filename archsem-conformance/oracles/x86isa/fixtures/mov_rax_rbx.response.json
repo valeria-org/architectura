@@ -1,0 +1,46 @@
+{
+  "schema": "archsem.external-oracle-response",
+  "version": {
+    "major": 1,
+    "minor": 0
+  },
+  "core_canonical_wire_revision": 2,
+  "case_id": "x86.x86isa.mov-r64-r64-0001",
+  "request_binding": {
+    "algorithm": "sha256",
+    "canonical_revision": 1,
+    "digest": "0b8f5e10a91e12fcc581802071167578140af20824c60e26cfba8c80b4a2bff9"
+  },
+  "model": {
+    "name": "acl2-x86isa",
+    "version": "ACL2 8.5; Ubuntu acl2-books 8.5dfsg-5build3",
+    "model_revision": "x86isa-concat-sha256:cd581818d11651829aeba548cc7be140ebf8b8659f32be49e043b0a3f3e4cb51"
+  },
+  "result": {
+    "status": "observed",
+    "observation": {
+      "state_delta": {
+        "registers": [
+          {
+            "name": "rax",
+            "value": {
+              "bits": 64,
+              "limbs": [8738]
+            }
+          }
+        ],
+        "flags": [],
+        "memory": []
+      },
+      "events": [],
+      "completion": {
+        "kind": "control",
+        "control": "fallthrough",
+        "target": {
+          "bits": 64,
+          "limbs": [4099]
+        }
+      }
+    }
+  }
+}

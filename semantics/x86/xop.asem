@@ -1,0 +1,1520 @@
+language asem 1.0;
+module x86.xop;
+import "mxcsr.asem";
+
+// AMD XOP (eXtended OPerations) vector instructions and the AMD VEX
+// VPERMIL2PS/VPERMIL2PD two-source permutes, authored from AMD64 APM Volume 4
+// (26568) and the original XOP specification (43479, "128-Bit and 256-Bit XOP
+// and FMA4 Instructions"). XOP.W only swaps which encoding field supplies a
+// source; iced already resolves that swap, so every program below reads the
+// architectural operand order (dest, src1, src2[, src3/selector][, imm]) and one
+// program serves both W forms. Every XOP destination write zero-extends into the
+// full YMM register (decode.rs selects `ZeroUpper` for the XOP encoding).
+//
+// The TBM scalar XOP forms live in `tbm.asem`; LWP is outside this unit.
+
+// VPCMOV: dest = (src1 & selector) | (src2 & ~selector), bitwise over the whole
+// 128- or 256-bit vector (XOP.L selects the width).
+template xop_cmov() {
+    let src1 = read operand 1 : bits<operand_width(0)>;
+    let src2 = read operand 2 : bits<operand_width(0)>;
+    let selector = read operand 3 : bits<operand_width(0)>;
+    let taken = binop and(src1, selector) : bits<operand_width(0)>;
+    let other = binop andnot(src2, selector) : bits<operand_width(0)>;
+    let result = binop or(taken, other) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// VPPERM: each selector byte picks one of the 32 bytes of src2:src1 with bits
+// [4:0] (0-15 = src1, 16-31 = src2) and applies the logical operation in bits
+// [7:5]: 000 source, 001 invert, 010 bit reverse, 011 bit reverse of the
+// inverted byte, 100 00h, 101 FFh, 110 sign fill, 111 inverted sign fill.
+// Bit 5 inverts whatever bits [7:6] produce, which is exactly that table.
+template xop_pperm() {
+    let src1 = read operand 1 : bits<128>;
+    let src2 = read operand 2 : bits<128>;
+    let selector = read operand 3 : bits<128>;
+    let low_table = zext(src1) : bits<256>;
+    let high_table = zext(src2) : bits<256>;
+    let half = const 128 : bits<256>;
+    let high_table = binop shl(high_table, half) : bits<256>;
+    let table = binop or(high_table, low_table) : bits<256>;
+    let index_mask = const 31 : bits<256>;
+    let byte_scale = const 3 : bits<256>;
+    let zero8 = const 0 : bits<8>;
+    let one8 = const 1 : bits<8>;
+    let five8 = const 5 : bits<8>;
+    let six8 = const 6 : bits<8>;
+    let seven8 = const 7 : bits<8>;
+    let result = const 0 : bits<128>;
+    static for lane in 0 .. 16 {
+        let control = vec_extract(selector, lane) : bits<8>;
+        let wide_control = zext(control) : bits<256>;
+        let index = binop and(wide_control, index_mask) : bits<256>;
+        let offset = binop shl(index, byte_scale) : bits<256>;
+        let window = binop lshr(table, offset) : bits<256>;
+        let picked = trunc(window) : bits<8>;
+        let reversed = unop bit_reverse(picked) : bits<8>;
+        let sign_fill = binop ashr(picked, seven8) : bits<8>;
+        let op5 = binop lshr(control, five8) : bits<8>;
+        let op5 = binop and(op5, one8) : bits<8>;
+        let invert = cmp ne(op5, zero8);
+        let op6 = binop lshr(control, six8) : bits<8>;
+        let op6 = binop and(op6, one8) : bits<8>;
+        let use_alt = cmp ne(op6, zero8);
+        let op7 = binop lshr(control, seven8) : bits<8>;
+        let constant_class = cmp ne(op7, zero8);
+        let plain = select(use_alt, reversed, picked);
+        let filled = select(use_alt, sign_fill, zero8);
+        let base = select(constant_class, filled, plain);
+        let flipped = unop not(base) : bits<8>;
+        let produced = select(invert, flipped, base);
+        let result = vec_insert(result, produced, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// VPCOM{B,W,D,Q,UB,UW,UD,UQ}: imm8[2:0] selects LT, LE, GT, GE, EQ, NEQ, FALSE,
+// TRUE (imm8[7:3] ignored); each lane becomes all ones or all zeros.
+template xop_compare(elem_bits: width, lanes: width, is_signed: width) {
+    let lhs = read operand 1 : bits<128>;
+    let rhs = read operand 2 : bits<128>;
+    static if operand_imm_bit(3, 2) {
+        static if operand_imm_bit(3, 1) {
+            let none = const 0 : bits<128>;
+            static if operand_imm_bit(3, 0) {
+                let result = unop not(none) : bits<128>;
+            } else {
+                let result = snapshot(none) : bits<128>;
+            }
+        } else {
+            static if operand_imm_bit(3, 0) {
+                let result = vec_compare ne(lhs, rhs) lanes(elem_bits, lanes);
+            } else {
+                let result = vec_compare eq(lhs, rhs) lanes(elem_bits, lanes);
+            }
+        }
+    } else {
+        static if is_signed {
+            static if operand_imm_bit(3, 1) {
+                static if operand_imm_bit(3, 0) {
+                    let result = vec_compare sge(lhs, rhs) lanes(elem_bits, lanes);
+                } else {
+                    let result = vec_compare sgt(lhs, rhs) lanes(elem_bits, lanes);
+                }
+            } else {
+                static if operand_imm_bit(3, 0) {
+                    let result = vec_compare sle(lhs, rhs) lanes(elem_bits, lanes);
+                } else {
+                    let result = vec_compare slt(lhs, rhs) lanes(elem_bits, lanes);
+                }
+            }
+        } else {
+            static if operand_imm_bit(3, 1) {
+                static if operand_imm_bit(3, 0) {
+                    let result = vec_compare uge(lhs, rhs) lanes(elem_bits, lanes);
+                } else {
+                    let result = vec_compare ugt(lhs, rhs) lanes(elem_bits, lanes);
+                }
+            } else {
+                static if operand_imm_bit(3, 0) {
+                    let result = vec_compare ule(lhs, rhs) lanes(elem_bits, lanes);
+                } else {
+                    let result = vec_compare ult(lhs, rhs) lanes(elem_bits, lanes);
+                }
+            }
+        }
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// VPHADD{BW,BD,BQ,WD,WQ,DQ} and the unsigned VPHADDU* forms: each output lane
+// is the sum of `group` adjacent sign- (or zero-) extended source elements.
+// The sum is formed at the output width, which always holds it exactly.
+template xop_horizontal_add(in_bits: width, out_bits: width, group: width, out_lanes: width, is_signed: width) {
+    let source = read operand 1 : bits<128>;
+    let result = const 0 : bits<128>;
+    static for lane in 0 .. out_lanes {
+        let skip = const mul(lane, out_bits) : bits<128>;
+        let window = binop lshr(source, skip) : bits<128>;
+        let sum = const 0 : bits<out_bits>;
+        static for part in 0 .. group {
+            let element = vec_extract(window, part) : bits<in_bits>;
+            static if is_signed {
+                let widened = sext(element) : bits<out_bits>;
+            } else {
+                let widened = zext(element) : bits<out_bits>;
+            }
+            let sum = binop add(sum, widened) : bits<out_bits>;
+        }
+        let result = vec_insert(result, sum, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// VPHSUB{BW,WD,DQ}: each output lane is the even source element minus the odd
+// one, both sign-extended to the output width.
+template xop_horizontal_sub(in_bits: width, out_bits: width, out_lanes: width) {
+    let source = read operand 1 : bits<128>;
+    let result = const 0 : bits<128>;
+    static for lane in 0 .. out_lanes {
+        let even = vec_extract(source, mul(lane, 2)) : bits<in_bits>;
+        let odd = vec_extract(source, add(mul(lane, 2), 1)) : bits<in_bits>;
+        let wide_even = sext(even) : bits<out_bits>;
+        let wide_odd = sext(odd) : bits<out_bits>;
+        let difference = binop sub(wide_even, wide_odd) : bits<out_bits>;
+        let result = vec_insert(result, difference, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// VPMACS[S]WW / VPMACS[S]DD: dest = src1 * src2 + src3 per same-width lane. The
+// exact product plus the sign-extended accumulator is formed at twice the
+// element width (it cannot overflow there); the saturating forms clamp it to
+// the signed element range, the others keep the low element bits.
+template xop_macs_same(elem_bits: width, lanes: width, saturate: width) {
+    let src1 = read operand 1 : bits<128>;
+    let src2 = read operand 2 : bits<128>;
+    let src3 = read operand 3 : bits<128>;
+    let narrow_min = const shl(1, sub(elem_bits, 1)) : bits<elem_bits>;
+    let narrow_max = const sub(shl(1, sub(elem_bits, 1)), 1) : bits<elem_bits>;
+    let wide_min = sext(narrow_min) : bits<mul(elem_bits, 2)>;
+    let wide_max = sext(narrow_max) : bits<mul(elem_bits, 2)>;
+    let result = const 0 : bits<128>;
+    static for lane in 0 .. lanes {
+        let a = vec_extract(src1, lane) : bits<elem_bits>;
+        let b = vec_extract(src2, lane) : bits<elem_bits>;
+        let c = vec_extract(src3, lane) : bits<elem_bits>;
+        let product = binop mul_wide_s(a, b) : bits<elem_bits>;
+        let addend = sext(c) : bits<mul(elem_bits, 2)>;
+        let sum = binop add(product, addend) : bits<mul(elem_bits, 2)>;
+        static if saturate {
+            let sum = binop smin(sum, wide_max) : bits<mul(elem_bits, 2)>;
+            let sum = binop smax(sum, wide_min) : bits<mul(elem_bits, 2)>;
+        }
+        let narrowed = trunc(sum) : bits<elem_bits>;
+        let result = vec_insert(result, narrowed, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// VPMACS[S]WD (odd words 1,3,5,7), VPMACS[S]DQL (dwords 0,2) and VPMACS[S]DQH
+// (dwords 1,3): the signed product of the selected source elements is exact at
+// the doubled width and is added to the same-width src3 lane, wrapping or
+// saturating to the signed output range.
+template xop_macs_widen(in_bits: width, out_bits: width, lanes: width, first: width, saturate: width) {
+    let src1 = read operand 1 : bits<128>;
+    let src2 = read operand 2 : bits<128>;
+    let src3 = read operand 3 : bits<128>;
+    let result = const 0 : bits<128>;
+    static for lane in 0 .. lanes {
+        let a = vec_extract(src1, add(mul(lane, 2), first)) : bits<in_bits>;
+        let b = vec_extract(src2, add(mul(lane, 2), first)) : bits<in_bits>;
+        let c = vec_extract(src3, lane) : bits<out_bits>;
+        let product = binop mul_wide_s(a, b) : bits<in_bits>;
+        static if saturate {
+            let sum = binop add_sat_s(product, c) : bits<out_bits>;
+        } else {
+            let sum = binop add(product, c) : bits<out_bits>;
+        }
+        let result = vec_insert(result, sum, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// VPMADCS[S]WD: both signed word products of an even/odd pair plus the dword
+// accumulator. Two products of -32768 * -32768 already exceed the signed dword
+// range, so the exact sum is formed at 64 bits before wrapping or saturating.
+template xop_madcs(saturate: width) {
+    let src1 = read operand 1 : bits<128>;
+    let src2 = read operand 2 : bits<128>;
+    let src3 = read operand 3 : bits<128>;
+    let narrow_min = const shl(1, 31) : bits<32>;
+    let narrow_max = const sub(shl(1, 31), 1) : bits<32>;
+    let wide_min = sext(narrow_min) : bits<64>;
+    let wide_max = sext(narrow_max) : bits<64>;
+    let result = const 0 : bits<128>;
+    static for lane in 0 .. 4 {
+        let a_even = vec_extract(src1, mul(lane, 2)) : bits<16>;
+        let b_even = vec_extract(src2, mul(lane, 2)) : bits<16>;
+        let a_odd = vec_extract(src1, add(mul(lane, 2), 1)) : bits<16>;
+        let b_odd = vec_extract(src2, add(mul(lane, 2), 1)) : bits<16>;
+        let c = vec_extract(src3, lane) : bits<32>;
+        let even_product = binop mul_wide_s(a_even, b_even) : bits<16>;
+        let odd_product = binop mul_wide_s(a_odd, b_odd) : bits<16>;
+        let wide_even = sext(even_product) : bits<64>;
+        let wide_odd = sext(odd_product) : bits<64>;
+        let wide_c = sext(c) : bits<64>;
+        let sum = binop add(wide_even, wide_odd) : bits<64>;
+        let sum = binop add(sum, wide_c) : bits<64>;
+        static if saturate {
+            let sum = binop smin(sum, wide_max) : bits<64>;
+            let sum = binop smax(sum, wide_min) : bits<64>;
+        }
+        let narrowed = trunc(sum) : bits<32>;
+        let result = vec_insert(result, narrowed, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// VPROT{B,W,D,Q}: each lane rotates by a signed count, positive left and
+// negative right. The count is imm8 for the immediate form and the low byte of
+// the corresponding count lane for the register/memory forms. Element widths
+// divide 256, so a right rotation by n is the left rotation by the count's low
+// log2(width) bits, and those bits lie in the count's low byte for every width.
+template xop_rotate_any(elem_bits: width, lanes: width) {
+    let source = read operand 1 : bits<128>;
+    let amount_mask = const sub(elem_bits, 1) : bits<elem_bits>;
+    let result = const 0 : bits<128>;
+    static if operand_is_immediate(2) {
+        let count = read operand 2 : bits<elem_bits>;
+        let amount = binop and(count, amount_mask) : bits<elem_bits>;
+        static for lane in 0 .. lanes {
+            let element = vec_extract(source, lane) : bits<elem_bits>;
+            let rotated = binop rol(element, amount) : bits<elem_bits>;
+            let result = vec_insert(result, rotated, lane);
+        }
+    } else {
+        let counts = read operand 2 : bits<128>;
+        static for lane in 0 .. lanes {
+            let element = vec_extract(source, lane) : bits<elem_bits>;
+            let count = vec_extract(counts, lane) : bits<elem_bits>;
+            let amount = binop and(count, amount_mask) : bits<elem_bits>;
+            let rotated = binop rol(element, amount) : bits<elem_bits>;
+            let result = vec_insert(result, rotated, lane);
+        }
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// VPSHL{B,W,D,Q} / VPSHA{B,W,D,Q}: the low byte of each count lane is a signed
+// shift amount; positive shifts left with zero fill, negative shifts right with
+// zero (VPSHL) or sign (VPSHA) fill. The APM defines the operation as moving
+// the bits by the full count, so a magnitude of at least the element width
+// leaves no source bit: zero, or the replicated sign for an arithmetic right
+// shift.
+template xop_shift(elem_bits: width, lanes: width, is_arith: width, is_byte: width) {
+    let source = read operand 1 : bits<128>;
+    let counts = read operand 2 : bits<128>;
+    let zero8 = const 0 : bits<8>;
+    let zero = const 0 : bits<elem_bits>;
+    let limit = const elem_bits : bits<elem_bits>;
+    let fill_shift = const sub(elem_bits, 1) : bits<elem_bits>;
+    let result = const 0 : bits<128>;
+    static for lane in 0 .. lanes {
+        let element = vec_extract(source, lane) : bits<elem_bits>;
+        let count = vec_extract(counts, mul(lane, shr(elem_bits, 3))) : bits<8>;
+        let negative = cmp slt(count, zero8);
+        let negated = unop neg(count) : bits<8>;
+        let magnitude8 = select(negative, negated, count);
+        static if is_byte {
+            let magnitude = snapshot(magnitude8) : bits<elem_bits>;
+        } else {
+            let magnitude = zext(magnitude8) : bits<elem_bits>;
+        }
+        let in_range = cmp ult(magnitude, limit);
+        let safe = select(in_range, magnitude, zero);
+        let left = binop shl(element, safe) : bits<elem_bits>;
+        let left = select(in_range, left, zero);
+        static if is_arith {
+            let right = binop ashr(element, safe) : bits<elem_bits>;
+            let spilled = binop ashr(element, fill_shift) : bits<elem_bits>;
+        } else {
+            let right = binop lshr(element, safe) : bits<elem_bits>;
+            let spilled = snapshot(zero) : bits<elem_bits>;
+        }
+        let right = select(in_range, right, spilled);
+        let shifted = select(negative, right, left);
+        let result = vec_insert(result, shifted, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// VFRCZPS/PD: fraction = src - trunc(src), per lane. The truncation is an
+// internal step (its inexactness is not reported); the subtraction is the
+// architectural operation, rounded per MXCSR.RC. It is exact for every finite
+// input, so RC matters only for a zero result (integers, zeros, DAZ-coerced
+// denormals: -0 under round-down, +0 otherwise, as APM Vol. 4 VFRCZ* states);
+// infinity yields inf - inf = the default NaN with IE, a QNaN propagates
+// silently, an SNaN raises IE and is quieted, a denormal operand raises DE, and
+// a denormal result flushed by MXCSR.FZ raises UE/PE. Every status is folded
+// into MXCSR's sticky flags as the other SSE/AVX programs do.
+template xop_frcz_packed(elem_bits: width, log2_elem: width) {
+    let source = read operand 1 : bits<operand_width(0)>;
+    let truncated = vec_fp_unop_ex round(source) lanes(elem_bits, shr(operand_width(0), log2_elem)) round(static zero) status(trunc_status);
+    let internal_inexact = const 16 : bits<32>;
+    let trunc_keep = unop not(internal_inexact) : bits<32>;
+    let trunc_status = binop and(trunc_status, trunc_keep) : bits<32>;
+    let result = vec_fp_binop_ex sub(source, truncated) lanes(elem_bits, shr(operand_width(0), log2_elem)) round(control_reg MXCSR) status(sub_status);
+    let raised = binop or(trunc_status, sub_status) : bits<32>;
+    expand accumulate_mxcsr_status(raised);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// VFRCZSS/SD: the scalar fraction as above; bits [127:elem] of the destination
+// are cleared (not merged), and the YMM upper half with them.
+template xop_frcz_scalar(elem_bits: width) {
+    let source = read operand 1 : bits<elem_bits>;
+    let truncated = fp_unop_ex round(source) : bits<elem_bits> round(static zero) status(trunc_status);
+    let internal_inexact = const 16 : bits<32>;
+    let trunc_keep = unop not(internal_inexact) : bits<32>;
+    let trunc_status = binop and(trunc_status, trunc_keep) : bits<32>;
+    let fraction = fp_binop_ex sub(source, truncated) : bits<elem_bits> round(control_reg MXCSR) status(sub_status);
+    let raised = binop or(trunc_status, sub_status) : bits<32>;
+    expand accumulate_mxcsr_status(raised);
+    let result = zext(fraction) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// VPERMIL2PS/PD: each destination element of a 128-bit lane takes one element
+// of the same lane of src2:src1 (selector bits [2:0] for PS, [2:1] for PD;
+// low half = src1, high half = src2), or zero per imm[1:0] (M2Z) and the
+// selector's match bit 3: M2Z = 0x -> never zero; 10 -> zero when match = 1;
+// 11 -> zero when match = 0.
+template xop_permil2(elem_bits: width, log2_elem: width, log2_per_lane: width, index_shift: width, index_mask: width) {
+    let src1 = read operand 1 : bits<operand_width(0)>;
+    let src2 = read operand 2 : bits<operand_width(0)>;
+    let selector = read operand 3 : bits<operand_width(0)>;
+    let half = const 128 : bits<256>;
+    let element_scale = const log2_elem : bits<256>;
+    let select_shift = const index_shift : bits<elem_bits>;
+    let select_mask = const index_mask : bits<elem_bits>;
+    let match_shift = const 3 : bits<elem_bits>;
+    let one = const 1 : bits<elem_bits>;
+    let zero = const 0 : bits<elem_bits>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), log2_elem) {
+        let low_chunk = vec_extract(src1, shr(lane, log2_per_lane)) : bits<128>;
+        let high_chunk = vec_extract(src2, shr(lane, log2_per_lane)) : bits<128>;
+        let low_table = zext(low_chunk) : bits<256>;
+        let high_table = zext(high_chunk) : bits<256>;
+        let high_table = binop shl(high_table, half) : bits<256>;
+        let table = binop or(high_table, low_table) : bits<256>;
+        let control = vec_extract(selector, lane) : bits<elem_bits>;
+        let index = binop lshr(control, select_shift) : bits<elem_bits>;
+        let index = binop and(index, select_mask) : bits<elem_bits>;
+        let wide_index = zext(index) : bits<256>;
+        let offset = binop shl(wide_index, element_scale) : bits<256>;
+        let window = binop lshr(table, offset) : bits<256>;
+        let picked = trunc(window) : bits<elem_bits>;
+        static if operand_imm_bit(4, 1) {
+            let match_bit = binop lshr(control, match_shift) : bits<elem_bits>;
+            let match_bit = binop and(match_bit, one) : bits<elem_bits>;
+            let matched = cmp ne(match_bit, zero);
+            static if operand_imm_bit(4, 0) {
+                let chosen = select(matched, picked, zero);
+            } else {
+                let chosen = select(matched, zero, picked);
+            }
+        } else {
+            let chosen = snapshot(picked) : bits<elem_bits>;
+        }
+        let result = vec_insert(result, chosen, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program VPCMOV route "VPCMOV" = xop_cmov();
+program VPPERM route "VPPERM" = xop_pperm();
+
+program VPCOMB  route "VPCOMB"  = xop_compare(8, 16, 1);
+program VPCOMW  route "VPCOMW"  = xop_compare(16, 8, 1);
+program VPCOMD  route "VPCOMD"  = xop_compare(32, 4, 1);
+program VPCOMQ  route "VPCOMQ"  = xop_compare(64, 2, 1);
+program VPCOMUB route "VPCOMUB" = xop_compare(8, 16, 0);
+program VPCOMUW route "VPCOMUW" = xop_compare(16, 8, 0);
+program VPCOMUD route "VPCOMUD" = xop_compare(32, 4, 0);
+program VPCOMUQ route "VPCOMUQ" = xop_compare(64, 2, 0);
+
+program VPHADDBW  route "VPHADDBW"  = xop_horizontal_add(8, 16, 2, 8, 1);
+program VPHADDBD  route "VPHADDBD"  = xop_horizontal_add(8, 32, 4, 4, 1);
+program VPHADDBQ  route "VPHADDBQ"  = xop_horizontal_add(8, 64, 8, 2, 1);
+program VPHADDWD  route "VPHADDWD"  = xop_horizontal_add(16, 32, 2, 4, 1);
+program VPHADDWQ  route "VPHADDWQ"  = xop_horizontal_add(16, 64, 4, 2, 1);
+program VPHADDDQ  route "VPHADDDQ"  = xop_horizontal_add(32, 64, 2, 2, 1);
+program VPHADDUBW route "VPHADDUBW" = xop_horizontal_add(8, 16, 2, 8, 0);
+program VPHADDUBD route "VPHADDUBD" = xop_horizontal_add(8, 32, 4, 4, 0);
+program VPHADDUBQ route "VPHADDUBQ" = xop_horizontal_add(8, 64, 8, 2, 0);
+program VPHADDUWD route "VPHADDUWD" = xop_horizontal_add(16, 32, 2, 4, 0);
+program VPHADDUWQ route "VPHADDUWQ" = xop_horizontal_add(16, 64, 4, 2, 0);
+program VPHADDUDQ route "VPHADDUDQ" = xop_horizontal_add(32, 64, 2, 2, 0);
+program VPHSUBBW  route "VPHSUBBW"  = xop_horizontal_sub(8, 16, 8);
+program VPHSUBWD  route "VPHSUBWD"  = xop_horizontal_sub(16, 32, 4);
+program VPHSUBDQ  route "VPHSUBDQ"  = xop_horizontal_sub(32, 64, 2);
+
+program VPMACSWW   route "VPMACSWW"   = xop_macs_same(16, 8, 0);
+program VPMACSSWW  route "VPMACSSWW"  = xop_macs_same(16, 8, 1);
+program VPMACSDD   route "VPMACSDD"   = xop_macs_same(32, 4, 0);
+program VPMACSSDD  route "VPMACSSDD"  = xop_macs_same(32, 4, 1);
+program VPMACSWD   route "VPMACSWD"   = xop_macs_widen(16, 32, 4, 1, 0);
+program VPMACSSWD  route "VPMACSSWD"  = xop_macs_widen(16, 32, 4, 1, 1);
+program VPMACSDQL  route "VPMACSDQL"  = xop_macs_widen(32, 64, 2, 0, 0);
+program VPMACSSDQL route "VPMACSSDQL" = xop_macs_widen(32, 64, 2, 0, 1);
+program VPMACSDQH  route "VPMACSDQH"  = xop_macs_widen(32, 64, 2, 1, 0);
+program VPMACSSDQH route "VPMACSSDQH" = xop_macs_widen(32, 64, 2, 1, 1);
+program VPMADCSWD  route "VPMADCSWD"  = xop_madcs(0);
+program VPMADCSSWD route "VPMADCSSWD" = xop_madcs(1);
+
+program VPROTB route "VPROTB" = xop_rotate_any(8, 16);
+program VPROTW route "VPROTW" = xop_rotate_any(16, 8);
+program VPROTD route "VPROTD" = xop_rotate_any(32, 4);
+program VPROTQ route "VPROTQ" = xop_rotate_any(64, 2);
+
+program VPSHLB route "VPSHLB" = xop_shift(8, 16, 0, 1);
+program VPSHLW route "VPSHLW" = xop_shift(16, 8, 0, 0);
+program VPSHLD route "VPSHLD" = xop_shift(32, 4, 0, 0);
+program VPSHLQ route "VPSHLQ" = xop_shift(64, 2, 0, 0);
+program VPSHAB route "VPSHAB" = xop_shift(8, 16, 1, 1);
+program VPSHAW route "VPSHAW" = xop_shift(16, 8, 1, 0);
+program VPSHAD route "VPSHAD" = xop_shift(32, 4, 1, 0);
+program VPSHAQ route "VPSHAQ" = xop_shift(64, 2, 1, 0);
+
+program VFRCZPS route "VFRCZPS" = xop_frcz_packed(32, 5);
+program VFRCZPD route "VFRCZPD" = xop_frcz_packed(64, 6);
+program VFRCZSS route "VFRCZSS" = xop_frcz_scalar(32);
+program VFRCZSD route "VFRCZSD" = xop_frcz_scalar(64);
+
+program VPERMIL2PS route "VPERMIL2PS" = xop_permil2(32, 5, 2, 0, 7);
+program VPERMIL2PD route "VPERMIL2PD" = xop_permil2(64, 6, 1, 1, 3);
+
+form VPERMIL2PS_XMM_XMM_XMMM128_XMM_IMM4 for VPERMIL2PS {
+    decoder "VEX_Vpermil2ps_xmm_xmm_xmmm128_xmm_imm4";
+    family vex;
+    modes(32, 64);
+    features(xop);
+    lowering vector_permute;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read reg vector : bits<128>;
+    operand 4 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPERMIL2PS_YMM_YMM_YMMM256_YMM_IMM4 for VPERMIL2PS {
+    decoder "VEX_Vpermil2ps_ymm_ymm_ymmm256_ymm_imm4";
+    family vex;
+    modes(32, 64);
+    features(xop);
+    lowering vector_permute;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read reg vector : bits<256>;
+    operand 4 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPERMIL2PS_XMM_XMM_XMM_XMMM128_IMM4 for VPERMIL2PS {
+    decoder "VEX_Vpermil2ps_xmm_xmm_xmm_xmmm128_imm4";
+    family vex;
+    modes(32, 64);
+    features(xop);
+    lowering vector_permute;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+    operand 3 read rm vector : bits<128>;
+    operand 4 read imm any : bits<8>;
+    memory operand 3 read may_fault may_alias nonatomic;
+}
+
+form VPERMIL2PS_YMM_YMM_YMM_YMMM256_IMM4 for VPERMIL2PS {
+    decoder "VEX_Vpermil2ps_ymm_ymm_ymm_ymmm256_imm4";
+    family vex;
+    modes(32, 64);
+    features(xop);
+    lowering vector_permute;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read reg vector : bits<256>;
+    operand 3 read rm vector : bits<256>;
+    operand 4 read imm any : bits<8>;
+    memory operand 3 read may_fault may_alias nonatomic;
+}
+
+form VPERMIL2PD_XMM_XMM_XMMM128_XMM_IMM4 for VPERMIL2PD {
+    decoder "VEX_Vpermil2pd_xmm_xmm_xmmm128_xmm_imm4";
+    family vex;
+    modes(32, 64);
+    features(xop);
+    lowering vector_permute;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read reg vector : bits<128>;
+    operand 4 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPERMIL2PD_YMM_YMM_YMMM256_YMM_IMM4 for VPERMIL2PD {
+    decoder "VEX_Vpermil2pd_ymm_ymm_ymmm256_ymm_imm4";
+    family vex;
+    modes(32, 64);
+    features(xop);
+    lowering vector_permute;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read reg vector : bits<256>;
+    operand 4 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPERMIL2PD_XMM_XMM_XMM_XMMM128_IMM4 for VPERMIL2PD {
+    decoder "VEX_Vpermil2pd_xmm_xmm_xmm_xmmm128_imm4";
+    family vex;
+    modes(32, 64);
+    features(xop);
+    lowering vector_permute;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+    operand 3 read rm vector : bits<128>;
+    operand 4 read imm any : bits<8>;
+    memory operand 3 read may_fault may_alias nonatomic;
+}
+
+form VPERMIL2PD_YMM_YMM_YMM_YMMM256_IMM4 for VPERMIL2PD {
+    decoder "VEX_Vpermil2pd_ymm_ymm_ymm_ymmm256_imm4";
+    family vex;
+    modes(32, 64);
+    features(xop);
+    lowering vector_permute;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read reg vector : bits<256>;
+    operand 3 read rm vector : bits<256>;
+    operand 4 read imm any : bits<8>;
+    memory operand 3 read may_fault may_alias nonatomic;
+}
+
+form VPMACSSWW_XMM_XMM_XMMM128_XMM for VPMACSSWW {
+    decoder "XOP_Vpmacssww_xmm_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering multiply_accumulate;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read reg vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPMACSSWD_XMM_XMM_XMMM128_XMM for VPMACSSWD {
+    decoder "XOP_Vpmacsswd_xmm_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering multiply_accumulate;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read reg vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPMACSSDQL_XMM_XMM_XMMM128_XMM for VPMACSSDQL {
+    decoder "XOP_Vpmacssdql_xmm_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering multiply_accumulate;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read reg vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPMACSSDD_XMM_XMM_XMMM128_XMM for VPMACSSDD {
+    decoder "XOP_Vpmacssdd_xmm_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering multiply_accumulate;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read reg vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPMACSSDQH_XMM_XMM_XMMM128_XMM for VPMACSSDQH {
+    decoder "XOP_Vpmacssdqh_xmm_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering multiply_accumulate;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read reg vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPMACSWW_XMM_XMM_XMMM128_XMM for VPMACSWW {
+    decoder "XOP_Vpmacsww_xmm_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering multiply_accumulate;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read reg vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPMACSWD_XMM_XMM_XMMM128_XMM for VPMACSWD {
+    decoder "XOP_Vpmacswd_xmm_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering multiply_accumulate;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read reg vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPMACSDQL_XMM_XMM_XMMM128_XMM for VPMACSDQL {
+    decoder "XOP_Vpmacsdql_xmm_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering multiply_accumulate;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read reg vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPMACSDD_XMM_XMM_XMMM128_XMM for VPMACSDD {
+    decoder "XOP_Vpmacsdd_xmm_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering multiply_accumulate;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read reg vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPMACSDQH_XMM_XMM_XMMM128_XMM for VPMACSDQH {
+    decoder "XOP_Vpmacsdqh_xmm_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering multiply_accumulate;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read reg vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPCMOV_XMM_XMM_XMMM128_XMM for VPCMOV {
+    decoder "XOP_Vpcmov_xmm_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering conditional_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read reg vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPCMOV_YMM_YMM_YMMM256_YMM for VPCMOV {
+    decoder "XOP_Vpcmov_ymm_ymm_ymmm256_ymm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering conditional_move;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read reg vector : bits<256>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPCMOV_XMM_XMM_XMM_XMMM128 for VPCMOV {
+    decoder "XOP_Vpcmov_xmm_xmm_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering conditional_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+    operand 3 read rm vector : bits<128>;
+    memory operand 3 read may_fault may_alias nonatomic;
+}
+
+form VPCMOV_YMM_YMM_YMM_YMMM256 for VPCMOV {
+    decoder "XOP_Vpcmov_ymm_ymm_ymm_ymmm256";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering conditional_move;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read reg vector : bits<256>;
+    operand 3 read rm vector : bits<256>;
+    memory operand 3 read may_fault may_alias nonatomic;
+}
+
+form VPPERM_XMM_XMM_XMMM128_XMM for VPPERM {
+    decoder "XOP_Vpperm_xmm_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_permute;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read reg vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPPERM_XMM_XMM_XMM_XMMM128 for VPPERM {
+    decoder "XOP_Vpperm_xmm_xmm_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_permute;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+    operand 3 read rm vector : bits<128>;
+    memory operand 3 read may_fault may_alias nonatomic;
+}
+
+form VPMADCSSWD_XMM_XMM_XMMM128_XMM for VPMADCSSWD {
+    decoder "XOP_Vpmadcsswd_xmm_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering multiply_accumulate;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read reg vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPMADCSWD_XMM_XMM_XMMM128_XMM for VPMADCSWD {
+    decoder "XOP_Vpmadcswd_xmm_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering multiply_accumulate;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read reg vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPROTB_XMM_XMMM128_IMM8 for VPROTB {
+    decoder "XOP_Vprotb_xmm_xmmm128_imm8";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_rotate;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPROTW_XMM_XMMM128_IMM8 for VPROTW {
+    decoder "XOP_Vprotw_xmm_xmmm128_imm8";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_rotate;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPROTD_XMM_XMMM128_IMM8 for VPROTD {
+    decoder "XOP_Vprotd_xmm_xmmm128_imm8";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_rotate;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPROTQ_XMM_XMMM128_IMM8 for VPROTQ {
+    decoder "XOP_Vprotq_xmm_xmmm128_imm8";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_rotate;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPCOMB_XMM_XMM_XMMM128_IMM8 for VPCOMB {
+    decoder "XOP_Vpcomb_xmm_xmm_xmmm128_imm8";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering compare;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPCOMW_XMM_XMM_XMMM128_IMM8 for VPCOMW {
+    decoder "XOP_Vpcomw_xmm_xmm_xmmm128_imm8";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering compare;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPCOMD_XMM_XMM_XMMM128_IMM8 for VPCOMD {
+    decoder "XOP_Vpcomd_xmm_xmm_xmmm128_imm8";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering compare;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPCOMQ_XMM_XMM_XMMM128_IMM8 for VPCOMQ {
+    decoder "XOP_Vpcomq_xmm_xmm_xmmm128_imm8";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering compare;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPCOMUB_XMM_XMM_XMMM128_IMM8 for VPCOMUB {
+    decoder "XOP_Vpcomub_xmm_xmm_xmmm128_imm8";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering compare;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPCOMUW_XMM_XMM_XMMM128_IMM8 for VPCOMUW {
+    decoder "XOP_Vpcomuw_xmm_xmm_xmmm128_imm8";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering compare;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPCOMUD_XMM_XMM_XMMM128_IMM8 for VPCOMUD {
+    decoder "XOP_Vpcomud_xmm_xmm_xmmm128_imm8";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering compare;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPCOMUQ_XMM_XMM_XMMM128_IMM8 for VPCOMUQ {
+    decoder "XOP_Vpcomuq_xmm_xmm_xmmm128_imm8";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering compare;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VFRCZPS_XMM_XMMM128 for VFRCZPS {
+    decoder "XOP_Vfrczps_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering fp_round;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC rounds the subtraction and its status is accumulated.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+
+form VFRCZPS_YMM_YMMM256 for VFRCZPS {
+    decoder "XOP_Vfrczps_ymm_ymmm256";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering fp_round;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC rounds the subtraction and its status is accumulated.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+
+form VFRCZPD_XMM_XMMM128 for VFRCZPD {
+    decoder "XOP_Vfrczpd_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering fp_round;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC rounds the subtraction and its status is accumulated.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+
+form VFRCZPD_YMM_YMMM256 for VFRCZPD {
+    decoder "XOP_Vfrczpd_ymm_ymmm256";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering fp_round;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC rounds the subtraction and its status is accumulated.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+
+form VFRCZSS_XMM_XMMM32 for VFRCZSS {
+    decoder "XOP_Vfrczss_xmm_xmmm32";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering fp_round;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC rounds the subtraction and its status is accumulated.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+
+form VFRCZSD_XMM_XMMM64 for VFRCZSD {
+    decoder "XOP_Vfrczsd_xmm_xmmm64";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering fp_round;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC rounds the subtraction and its status is accumulated.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+
+form VPROTB_XMM_XMMM128_XMM for VPROTB {
+    decoder "XOP_Vprotb_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_rotate;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPROTB_XMM_XMM_XMMM128 for VPROTB {
+    decoder "XOP_Vprotb_xmm_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_rotate;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPROTW_XMM_XMMM128_XMM for VPROTW {
+    decoder "XOP_Vprotw_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_rotate;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPROTW_XMM_XMM_XMMM128 for VPROTW {
+    decoder "XOP_Vprotw_xmm_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_rotate;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPROTD_XMM_XMMM128_XMM for VPROTD {
+    decoder "XOP_Vprotd_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_rotate;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPROTD_XMM_XMM_XMMM128 for VPROTD {
+    decoder "XOP_Vprotd_xmm_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_rotate;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPROTQ_XMM_XMMM128_XMM for VPROTQ {
+    decoder "XOP_Vprotq_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_rotate;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPROTQ_XMM_XMM_XMMM128 for VPROTQ {
+    decoder "XOP_Vprotq_xmm_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_rotate;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPSHLB_XMM_XMMM128_XMM for VPSHLB {
+    decoder "XOP_Vpshlb_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPSHLB_XMM_XMM_XMMM128 for VPSHLB {
+    decoder "XOP_Vpshlb_xmm_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPSHLW_XMM_XMMM128_XMM for VPSHLW {
+    decoder "XOP_Vpshlw_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPSHLW_XMM_XMM_XMMM128 for VPSHLW {
+    decoder "XOP_Vpshlw_xmm_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPSHLD_XMM_XMMM128_XMM for VPSHLD {
+    decoder "XOP_Vpshld_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPSHLD_XMM_XMM_XMMM128 for VPSHLD {
+    decoder "XOP_Vpshld_xmm_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPSHLQ_XMM_XMMM128_XMM for VPSHLQ {
+    decoder "XOP_Vpshlq_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPSHLQ_XMM_XMM_XMMM128 for VPSHLQ {
+    decoder "XOP_Vpshlq_xmm_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPSHAB_XMM_XMMM128_XMM for VPSHAB {
+    decoder "XOP_Vpshab_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPSHAB_XMM_XMM_XMMM128 for VPSHAB {
+    decoder "XOP_Vpshab_xmm_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPSHAW_XMM_XMMM128_XMM for VPSHAW {
+    decoder "XOP_Vpshaw_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPSHAW_XMM_XMM_XMMM128 for VPSHAW {
+    decoder "XOP_Vpshaw_xmm_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPSHAD_XMM_XMMM128_XMM for VPSHAD {
+    decoder "XOP_Vpshad_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPSHAD_XMM_XMM_XMMM128 for VPSHAD {
+    decoder "XOP_Vpshad_xmm_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPSHAQ_XMM_XMMM128_XMM for VPSHAQ {
+    decoder "XOP_Vpshaq_xmm_xmmm128_xmm";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPSHAQ_XMM_XMM_XMMM128 for VPSHAQ {
+    decoder "XOP_Vpshaq_xmm_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPHADDBW_XMM_XMMM128 for VPHADDBW {
+    decoder "XOP_Vphaddbw_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPHADDBD_XMM_XMMM128 for VPHADDBD {
+    decoder "XOP_Vphaddbd_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPHADDBQ_XMM_XMMM128 for VPHADDBQ {
+    decoder "XOP_Vphaddbq_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPHADDWD_XMM_XMMM128 for VPHADDWD {
+    decoder "XOP_Vphaddwd_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPHADDWQ_XMM_XMMM128 for VPHADDWQ {
+    decoder "XOP_Vphaddwq_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPHADDDQ_XMM_XMMM128 for VPHADDDQ {
+    decoder "XOP_Vphadddq_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPHADDUBW_XMM_XMMM128 for VPHADDUBW {
+    decoder "XOP_Vphaddubw_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPHADDUBD_XMM_XMMM128 for VPHADDUBD {
+    decoder "XOP_Vphaddubd_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPHADDUBQ_XMM_XMMM128 for VPHADDUBQ {
+    decoder "XOP_Vphaddubq_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPHADDUWD_XMM_XMMM128 for VPHADDUWD {
+    decoder "XOP_Vphadduwd_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPHADDUWQ_XMM_XMMM128 for VPHADDUWQ {
+    decoder "XOP_Vphadduwq_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPHADDUDQ_XMM_XMMM128 for VPHADDUDQ {
+    decoder "XOP_Vphaddudq_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPHSUBBW_XMM_XMMM128 for VPHSUBBW {
+    decoder "XOP_Vphsubbw_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPHSUBWD_XMM_XMMM128 for VPHSUBWD {
+    decoder "XOP_Vphsubwd_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPHSUBDQ_XMM_XMMM128 for VPHSUBDQ {
+    decoder "XOP_Vphsubdq_xmm_xmmm128";
+    family xop;
+    modes(32, 64);
+    features(xop);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}

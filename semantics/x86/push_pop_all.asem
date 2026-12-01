@@ -1,0 +1,153 @@
+language asem 1.0;
+module x86.push_pop_all;
+import "registers.asem";
+
+// PUSHA/PUSHAD and POPA/POPAD (invalid in 64-bit mode). SDM Vol. 2B:
+//
+//     PUSHA:  Temp <- SP;  Push(AX); Push(CX); Push(DX); Push(BX);
+//             Push(Temp); Push(BP); Push(SI); Push(DI)
+//     POPA:   DI <- Pop(); SI <- Pop(); BP <- Pop(); SP slot skipped;
+//             BX <- Pop(); DX <- Pop(); CX <- Pop(); AX <- Pop()
+//
+// The two widths of PUSH/POP (`stack_push_pop.asem`): every slot and every
+// register value is the operand size, `dst_width` (`Pushaw`/`Popaw` 16,
+// `Pushad`/`Popad` 32), while the stack pointer arithmetic is at the mode's
+// stack address size, `addr_width`. The pushed stack-pointer image is the
+// operand-size register read before any push (`PUSHAD` pushes the whole ESP
+// even on a 16-bit stack).
+//
+// The stack pointer is written once, after every store: a faulting store
+// leaves it, and every register, unchanged. POPA performs every load before
+// it writes any register for the same reason, and its skipped slot is never
+// read.
+template pusha() {
+    let ax = read reg RAX : bits<dst_width>;
+    let cx = read reg RCX : bits<dst_width>;
+    let dx = read reg RDX : bits<dst_width>;
+    let bx = read reg RBX : bits<dst_width>;
+    let original_sp = read reg stack_pointer : bits<dst_width>;
+    let bp = read reg RBP : bits<dst_width>;
+    let si = read reg RSI : bits<dst_width>;
+    let di = read reg RDI : bits<dst_width>;
+
+    let sp = read reg stack_pointer : bits<addr_width>;
+    let slot = const shr(dst_width, 3) : bits<addr_width>;
+    let ax_slot = binop sub(sp, slot) : bits<addr_width>;
+    store(ax_slot, ax);
+    let cx_slot = binop sub(ax_slot, slot) : bits<addr_width>;
+    store(cx_slot, cx);
+    let dx_slot = binop sub(cx_slot, slot) : bits<addr_width>;
+    store(dx_slot, dx);
+    let bx_slot = binop sub(dx_slot, slot) : bits<addr_width>;
+    store(bx_slot, bx);
+    let sp_slot = binop sub(bx_slot, slot) : bits<addr_width>;
+    store(sp_slot, original_sp);
+    let bp_slot = binop sub(sp_slot, slot) : bits<addr_width>;
+    store(bp_slot, bp);
+    let si_slot = binop sub(bp_slot, slot) : bits<addr_width>;
+    store(si_slot, si);
+    let di_slot = binop sub(si_slot, slot) : bits<addr_width>;
+    store(di_slot, di);
+    write reg stack_pointer <- di_slot : bits<addr_width>;
+    finish fallthrough;
+}
+
+template popa() {
+    let sp = read reg stack_pointer : bits<addr_width>;
+    let slot = const shr(dst_width, 3) : bits<addr_width>;
+    let di = load(sp) : bits<dst_width>;
+    let si_slot = binop add(sp, slot) : bits<addr_width>;
+    let si = load(si_slot) : bits<dst_width>;
+    let bp_slot = binop add(si_slot, slot) : bits<addr_width>;
+    let bp = load(bp_slot) : bits<dst_width>;
+    let sp_slot = binop add(bp_slot, slot) : bits<addr_width>;
+    let bx_slot = binop add(sp_slot, slot) : bits<addr_width>;
+    let bx = load(bx_slot) : bits<dst_width>;
+    let dx_slot = binop add(bx_slot, slot) : bits<addr_width>;
+    let dx = load(dx_slot) : bits<dst_width>;
+    let cx_slot = binop add(dx_slot, slot) : bits<addr_width>;
+    let cx = load(cx_slot) : bits<dst_width>;
+    let ax_slot = binop add(cx_slot, slot) : bits<addr_width>;
+    let ax = load(ax_slot) : bits<dst_width>;
+    let new_sp = binop add(ax_slot, slot) : bits<addr_width>;
+
+    write reg RDI <- di : bits<dst_width>;
+    write reg RSI <- si : bits<dst_width>;
+    write reg RBP <- bp : bits<dst_width>;
+    write reg RBX <- bx : bits<dst_width>;
+    write reg RDX <- dx : bits<dst_width>;
+    write reg RCX <- cx : bits<dst_width>;
+    write reg RAX <- ax : bits<dst_width>;
+    write reg stack_pointer <- new_sp : bits<addr_width>;
+    finish fallthrough;
+}
+
+program PUSHA  route "PUSHA"  = pusha();
+program PUSHAD route "PUSHAD" = pusha();
+program POPA   route "POPA"   = popa();
+program POPAD  route "POPAD"  = popa();
+
+form PUSHAW for PUSHA {
+    decoder "Pushaw";
+    family legacy;
+    modes(16, 32);
+    lowering stack_push;
+    implicit "RAX" reg read gpr : bits<16>;
+    implicit "RCX" reg read gpr : bits<16>;
+    implicit "RDX" reg read gpr : bits<16>;
+    implicit "RBX" reg read gpr : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "RBP" reg read gpr : bits<16>;
+    implicit "RSI" reg read gpr : bits<16>;
+    implicit "RDI" reg read gpr : bits<16>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSHAD for PUSHAD {
+    decoder "Pushad";
+    family legacy;
+    modes(16, 32);
+    lowering stack_push;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+    implicit "RBX" reg read gpr : bits<32>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "RBP" reg read gpr : bits<32>;
+    implicit "RSI" reg read gpr : bits<32>;
+    implicit "RDI" reg read gpr : bits<32>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form POPAW for POPA {
+    decoder "Popaw";
+    family legacy;
+    modes(16, 32);
+    lowering stack_pop;
+    implicit "RAX" reg write gpr : bits<16>;
+    implicit "RCX" reg write gpr : bits<16>;
+    implicit "RDX" reg write gpr : bits<16>;
+    implicit "RBX" reg write gpr : bits<16>;
+    implicit "RBP" reg write gpr : bits<16>;
+    implicit "RSI" reg write gpr : bits<16>;
+    implicit "RDI" reg write gpr : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+form POPAD for POPAD {
+    decoder "Popad";
+    family legacy;
+    modes(16, 32);
+    lowering stack_pop;
+    implicit "RAX" reg write gpr : bits<32>;
+    implicit "RCX" reg write gpr : bits<32>;
+    implicit "RDX" reg write gpr : bits<32>;
+    implicit "RBX" reg write gpr : bits<32>;
+    implicit "RBP" reg write gpr : bits<32>;
+    implicit "RSI" reg write gpr : bits<32>;
+    implicit "RDI" reg write gpr : bits<32>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}

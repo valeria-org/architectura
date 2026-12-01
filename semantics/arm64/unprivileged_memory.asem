@@ -1,0 +1,36 @@
+language asem 1.0;
+module arm64.unprivileged_memory;
+
+// Signed imm9 byte offsets are retained by effective_address. The access
+// policy asks a guest adapter to apply the EL/UAO/HCR unprivileged rules;
+// it is neither ordinary LDUR/STUR memory nor unconditional EL0 access.
+template load_unprivileged() {
+    let address = effective_address operand 1;
+    let loaded = load(address) : bits<operand_width(1)> unprivileged;
+    let value = zext(loaded) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+template load_signed_unprivileged() {
+    let address = effective_address operand 1;
+    let loaded = load(address) : bits<operand_width(1)> unprivileged;
+    let value = sext(loaded) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+template store_unprivileged() {
+    let address = effective_address operand 1;
+    let source = read operand 0 : bits<operand_width(0)>;
+    let value = trunc(source) : bits<operand_width(1)>;
+    store(address, value) unprivileged;
+    finish fallthrough;
+}
+program LDTR route "LDTR" = load_unprivileged();
+program LDTRB route "LDTRB" = load_unprivileged();
+program LDTRH route "LDTRH" = load_unprivileged();
+program LDTRSB route "LDTRSB" = load_signed_unprivileged();
+program LDTRSH route "LDTRSH" = load_signed_unprivileged();
+program LDTRSW route "LDTRSW" = load_signed_unprivileged();
+program STTR route "STTR" = store_unprivileged();
+program STTRB route "STTRB" = store_unprivileged();
+program STTRH route "STTRH" = store_unprivileged();

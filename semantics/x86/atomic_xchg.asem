@@ -1,0 +1,64 @@
+language asem 1.0;
+module x86.atomic_xchg;
+import "atomic_alu.asem";
+
+template xchg() {
+    let addr = effective_address operand 0;
+    let value = read operand 1 : bits<dst_width>;
+    let old = atomic_rmw xchg(addr, value) using x86_atomic_event : bits<dst_width>;
+    write operand 1 <- old;
+    finish fallthrough;
+}
+
+program XCHG atomic route "XCHG" = xchg();
+
+form XCHG_RM8_R8 for XCHG {
+    decoder "Xchg_rm8_r8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<8>;
+    operand 1 read_write reg gpr : bits<8> parent bits<64> preserve;
+    prefix lock optional;
+    prefix rep optional;
+    prefix repne optional;
+}
+
+form XCHG_RM16_R16 for XCHG {
+    decoder "Xchg_rm16_r16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<16>;
+    operand 1 read_write reg gpr : bits<16> parent bits<64> preserve;
+    prefix lock optional;
+    prefix rep optional;
+    prefix repne optional;
+}
+
+form XCHG_RM32_R32 for XCHG {
+    decoder "Xchg_rm32_r32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    prefix lock optional;
+    prefix rep optional;
+    prefix repne optional;
+}
+
+form XCHG_RM64_R64 for XCHG {
+    decoder "Xchg_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    // XCHG with a memory operand is always locked, whether or not the redundant
+    // LOCK prefix is encoded. F2/F3 are XACQUIRE/XRELEASE hints on this
+    // implicitly locked operation and preserve the same architectural result.
+    prefix lock optional;
+    prefix rep optional;
+    prefix repne optional;
+}

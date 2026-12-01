@@ -1,0 +1,1289 @@
+language asem 1.0;
+module x86.scalar_conversions;
+import "mxcsr.asem";
+
+// Scalar FP/integer conversions. Explicit rounding operands retain the x86
+// distinction between MXCSR, truncation, and EVEX embedded rounding.
+
+template sse_int_to_fp_32() {
+    let old = read operand 0 : bits<128>;
+    let integer = read operand 1 : bits<operand_width(1)>;
+    let raised = const 0 : bits<32>;
+    // EVEX.b static rounding implies SAE, so the `{er}` arm raises no
+    // exception and leaves MXCSR alone; only the MXCSR.RC path folds.
+    static if has_embedded_rounding {
+        let converted = int_to_fp_ex signed(integer) : bits<32> round(embedded);
+    } else {
+        let converted = int_to_fp_ex signed(integer) : bits<32> round(control_reg MXCSR) status(step);
+        let raised = binop or(raised, step) : bits<32>;
+    }
+    let result = vec_insert(old, converted, 0);
+    write operand 0 <- result;
+    static if suppresses_all_exceptions {
+        // `{sae}` — and `{er}`, which implies it — raise no exception
+        // and leave the sticky flags alone.
+    } else {
+        expand accumulate_mxcsr_status(raised);
+    }
+    finish fallthrough;
+}
+
+template sse_int_to_fp_64() {
+    let old = read operand 0 : bits<128>;
+    let integer = read operand 1 : bits<operand_width(1)>;
+    static if operand_width(1) >= 64 {
+        // The fold lives inside this arm, not after it. A 32-bit source
+        // converts to a double exactly — a 53-bit significand holds every
+        // dword — so that form rounds nothing, raises nothing, and must not
+        // claim an MXCSR write in its implicit-state contract.
+        let raised = const 0 : bits<32>;
+        // EVEX.b static rounding implies SAE, so the `{er}` arm raises no
+        // exception and leaves MXCSR alone; only the MXCSR.RC path folds.
+        static if has_embedded_rounding {
+            let converted = int_to_fp_ex signed(integer) : bits<64> round(embedded);
+        } else {
+            let converted = int_to_fp_ex signed(integer) : bits<64> round(control_reg MXCSR) status(step);
+            let raised = binop or(raised, step) : bits<32>;
+        }
+        static if suppresses_all_exceptions {
+            // `{sae}` — and `{er}`, which implies it — raise no exception
+            // and leave the sticky flags alone.
+        } else {
+            expand accumulate_mxcsr_status(raised);
+        }
+    } else {
+        let converted = int_to_fp signed(integer) : bits<64>;
+    }
+    let result = vec_insert(old, converted, 0);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template vex_int_to_fp_32() {
+    let upper = read operand 1 : bits<128>;
+    let integer = read operand 2 : bits<operand_width(2)>;
+    let raised = const 0 : bits<32>;
+    // EVEX.b static rounding implies SAE, so the `{er}` arm raises no
+    // exception and leaves MXCSR alone; only the MXCSR.RC path folds.
+    static if has_embedded_rounding {
+        let converted = int_to_fp_ex signed(integer) : bits<32> round(embedded);
+    } else {
+        let converted = int_to_fp_ex signed(integer) : bits<32> round(control_reg MXCSR) status(step);
+        let raised = binop or(raised, step) : bits<32>;
+    }
+    let result = vec_insert(upper, converted, 0);
+    write masked operand 0 <- result lanes(128, 1);
+    static if suppresses_all_exceptions {
+        // `{sae}` — and `{er}`, which implies it — raise no exception
+        // and leave the sticky flags alone.
+    } else {
+        expand accumulate_mxcsr_status(raised);
+    }
+    finish fallthrough;
+}
+
+template vex_int_to_fp_64() {
+    let upper = read operand 1 : bits<128>;
+    let integer = read operand 2 : bits<operand_width(2)>;
+    static if operand_width(2) >= 64 {
+        // The fold lives inside this arm, not after it. A 32-bit source
+        // converts to a double exactly — a 53-bit significand holds every
+        // dword — so that form rounds nothing, raises nothing, and must not
+        // claim an MXCSR write in its implicit-state contract.
+        let raised = const 0 : bits<32>;
+        // EVEX.b static rounding implies SAE, so the `{er}` arm raises no
+        // exception and leaves MXCSR alone; only the MXCSR.RC path folds.
+        static if has_embedded_rounding {
+            let converted = int_to_fp_ex signed(integer) : bits<64> round(embedded);
+        } else {
+            let converted = int_to_fp_ex signed(integer) : bits<64> round(control_reg MXCSR) status(step);
+            let raised = binop or(raised, step) : bits<32>;
+        }
+        static if suppresses_all_exceptions {
+            // `{sae}` — and `{er}`, which implies it — raise no exception
+            // and leave the sticky flags alone.
+        } else {
+            expand accumulate_mxcsr_status(raised);
+        }
+    } else {
+        let converted = int_to_fp signed(integer) : bits<64>;
+    }
+    let result = vec_insert(upper, converted, 0);
+    write masked operand 0 <- result lanes(128, 1);
+    finish fallthrough;
+}
+
+template vex_unsigned_int_to_fp_32() {
+    let upper = read operand 1 : bits<128>;
+    let integer = read operand 2 : bits<operand_width(2)>;
+    let raised = const 0 : bits<32>;
+    // EVEX.b static rounding implies SAE, so the `{er}` arm raises no
+    // exception and leaves MXCSR alone; only the MXCSR.RC path folds.
+    static if has_embedded_rounding {
+        let converted = int_to_fp_ex unsigned(integer) : bits<32> round(embedded);
+    } else {
+        let converted = int_to_fp_ex unsigned(integer) : bits<32> round(control_reg MXCSR) status(step);
+        let raised = binop or(raised, step) : bits<32>;
+    }
+    let result = vec_insert(upper, converted, 0);
+    write masked operand 0 <- result lanes(128, 1);
+    static if suppresses_all_exceptions {
+        // `{sae}` — and `{er}`, which implies it — raise no exception
+        // and leave the sticky flags alone.
+    } else {
+        expand accumulate_mxcsr_status(raised);
+    }
+    finish fallthrough;
+}
+
+template vex_unsigned_int_to_fp_64() {
+    let upper = read operand 1 : bits<128>;
+    let integer = read operand 2 : bits<operand_width(2)>;
+    static if operand_width(2) >= 64 {
+        // The fold lives inside this arm, not after it. A 32-bit source
+        // converts to a double exactly — a 53-bit significand holds every
+        // dword — so that form rounds nothing, raises nothing, and must not
+        // claim an MXCSR write in its implicit-state contract.
+        let raised = const 0 : bits<32>;
+        // EVEX.b static rounding implies SAE, so the `{er}` arm raises no
+        // exception and leaves MXCSR alone; only the MXCSR.RC path folds.
+        static if has_embedded_rounding {
+            let converted = int_to_fp_ex unsigned(integer) : bits<64> round(embedded);
+        } else {
+            let converted = int_to_fp_ex unsigned(integer) : bits<64> round(control_reg MXCSR) status(step);
+            let raised = binop or(raised, step) : bits<32>;
+        }
+        static if suppresses_all_exceptions {
+            // `{sae}` — and `{er}`, which implies it — raise no exception
+            // and leave the sticky flags alone.
+        } else {
+            expand accumulate_mxcsr_status(raised);
+        }
+    } else {
+        let converted = int_to_fp unsigned(integer) : bits<64>;
+    }
+    let result = vec_insert(upper, converted, 0);
+    write masked operand 0 <- result lanes(128, 1);
+    finish fallthrough;
+}
+
+template fp_to_signed_mxcsr(from: width, flushes: width) {
+    let source = read operand 1 : bits<128>;
+    let scalar = vec_extract(source, 0) : bits<from>;
+    let raised = const 0 : bits<32>;
+    // EVEX.b static rounding implies SAE, so the `{er}` arm raises no
+    // exception and leaves MXCSR sticky flags alone; binary32/64 forms still
+    // honor MXCSR.DAZ (`round(embedded, control_reg MXCSR)`), whereas binary16
+    // ignores DAZ/FTZ (`flushes = 0`).
+    static if has_embedded_rounding {
+        static if flushes {
+            let converted = fp_to_int_ex signed(scalar) : bits<dst_width> round(embedded, control_reg MXCSR);
+        } else {
+            let converted = fp_to_int_ex signed(scalar) : bits<dst_width> round(embedded);
+        }
+    } else {
+        let converted = fp_to_int_ex signed(scalar) : bits<dst_width> round(control_reg MXCSR) status(step);
+        let raised = binop or(raised, step) : bits<32>;
+    }
+    write operand 0 <- converted;
+    static if suppresses_all_exceptions {
+        // `{sae}` — and `{er}`, which implies it — raise no exception
+        // and leave the sticky flags alone.
+    } else {
+        expand accumulate_mxcsr_status(raised);
+    }
+    finish fallthrough;
+}
+
+// The truncating conversions name no rounding control (`round(static zero)`),
+// so nothing else ties them to MXCSR, yet MXCSR.DAZ still applies to their
+// source (SDM Vol. 1 10.2.3.4: a denormal source becomes a zero of the same
+// sign, and DE is then not raised). The flush is therefore explicit. FTZ has
+// nothing to act on: the result is an integer. `mant_bits` is the source
+// fraction width; `shl(1, mant_bits)` is its smallest normal magnitude. The
+// binary16 forms pass `flushes = 0`: AVX512-FP16 operations ignore DAZ.
+template fp_to_signed_zero(from: width, mant_bits: width, flushes: width) {
+    let source = read operand 1 : bits<128>;
+    let scalar = vec_extract(source, 0) : bits<from>;
+    let raised = const 0 : bits<32>;
+    // EVEX.b static rounding implies SAE, so the `{er}` arm raises no
+    // exception and leaves MXCSR alone; only the MXCSR.RC path folds.
+    static if has_embedded_rounding {
+        static if flushes {
+            let converted = fp_to_int_ex signed(scalar) : bits<dst_width> round(embedded) daz(MXCSR);
+        } else {
+            let converted = fp_to_int_ex signed(scalar) : bits<dst_width> round(embedded);
+        }
+    } else {
+        static if flushes {
+            let converted = fp_to_int_ex signed(scalar) : bits<dst_width> round(static zero) daz(MXCSR) status(step);
+        } else {
+            let converted = fp_to_int_ex signed(scalar) : bits<dst_width> round(static zero) status(step);
+        }
+        let raised = binop or(raised, step) : bits<32>;
+    }
+    write operand 0 <- converted;
+    static if suppresses_all_exceptions {
+        // `{sae}` — and `{er}`, which implies it — raise no exception
+        // and leave the sticky flags alone.
+    } else {
+        expand accumulate_mxcsr_status(raised);
+    }
+    finish fallthrough;
+}
+
+template fp_to_unsigned_mxcsr(from: width, flushes: width) {
+    let source = read operand 1 : bits<128>;
+    let scalar = vec_extract(source, 0) : bits<from>;
+    let raised = const 0 : bits<32>;
+    // EVEX.b static rounding implies SAE, so the `{er}` arm raises no
+    // exception and leaves MXCSR sticky flags alone; binary32/64 forms still
+    // honor MXCSR.DAZ (`round(embedded, control_reg MXCSR)`), whereas binary16
+    // ignores DAZ/FTZ (`flushes = 0`).
+    static if has_embedded_rounding {
+        static if flushes {
+            let converted = fp_to_int_ex unsigned(scalar) : bits<dst_width> round(embedded, control_reg MXCSR);
+        } else {
+            let converted = fp_to_int_ex unsigned(scalar) : bits<dst_width> round(embedded);
+        }
+    } else {
+        let converted = fp_to_int_ex unsigned(scalar) : bits<dst_width> round(control_reg MXCSR) status(step);
+        let raised = binop or(raised, step) : bits<32>;
+    }
+    write operand 0 <- converted;
+    static if suppresses_all_exceptions {
+        // `{sae}` — and `{er}`, which implies it — raise no exception
+        // and leave the sticky flags alone.
+    } else {
+        expand accumulate_mxcsr_status(raised);
+    }
+    finish fallthrough;
+}
+
+// DAZ is flushed explicitly here too; see `fp_to_signed_zero`.
+template fp_to_unsigned_zero(from: width, mant_bits: width, flushes: width) {
+    let source = read operand 1 : bits<128>;
+    let scalar = vec_extract(source, 0) : bits<from>;
+    let raised = const 0 : bits<32>;
+    // EVEX.b static rounding implies SAE, so the `{er}` arm raises no
+    // exception and leaves MXCSR alone; only the MXCSR.RC path folds.
+    static if has_embedded_rounding {
+        static if flushes {
+            let converted = fp_to_int_ex unsigned(scalar) : bits<dst_width> round(embedded) daz(MXCSR);
+        } else {
+            let converted = fp_to_int_ex unsigned(scalar) : bits<dst_width> round(embedded);
+        }
+    } else {
+        static if flushes {
+            let converted = fp_to_int_ex unsigned(scalar) : bits<dst_width> round(static zero) daz(MXCSR) status(step);
+        } else {
+            let converted = fp_to_int_ex unsigned(scalar) : bits<dst_width> round(static zero) status(step);
+        }
+        let raised = binop or(raised, step) : bits<32>;
+    }
+    write operand 0 <- converted;
+    static if suppresses_all_exceptions {
+        // `{sae}` — and `{er}`, which implies it — raise no exception
+        // and leave the sticky flags alone.
+    } else {
+        expand accumulate_mxcsr_status(raised);
+    }
+    finish fallthrough;
+}
+
+// The exact widening conversion names no rounding control either, but MXCSR.DAZ
+// applies to its source: a denormal binary32 widens to a zero of its sign, with
+// no DE. Widening never underflows, so FTZ has nothing to act on.
+template sse_fp_to_fp_exact(from: width, to: width, mant_bits: width) {
+    let old = read operand 0 : bits<128>;
+    let source = read operand 1 : bits<128>;
+    let scalar = vec_extract(source, 0) : bits<from>;
+    // Exact for every input, so it rounds nothing — but an sNaN operand is
+    // still invalid and a subnormal one still raises denormal (cvtss2sd.pdf,
+    // SIMD Floating-Point Exceptions: Invalid, Denormal).
+    let converted = fp_convert(scalar) from bits<from> to bits<to> daz(MXCSR) status(raised);
+    let result = vec_insert(old, converted, 0);
+    write operand 0 <- result;
+    expand accumulate_mxcsr_status(raised);
+    finish fallthrough;
+}
+
+template sse_fp_to_fp_round(from: width, to: width) {
+    let old = read operand 0 : bits<128>;
+    let source = read operand 1 : bits<128>;
+    let scalar = vec_extract(source, 0) : bits<from>;
+    let raised = const 0 : bits<32>;
+    // EVEX.b static rounding implies SAE, so the `{er}` arm raises no
+    // exception and leaves MXCSR sticky flags alone, while still honoring
+    // MXCSR.DAZ and MXCSR.FTZ.
+    static if has_embedded_rounding {
+        let converted = fp_convert_ex(scalar) from bits<from> to bits<to> round(embedded, control_reg MXCSR);
+    } else {
+        let converted = fp_convert_ex(scalar) from bits<from> to bits<to> round(control_reg MXCSR) status(step);
+        let raised = binop or(raised, step) : bits<32>;
+    }
+    let result = vec_insert(old, converted, 0);
+    write operand 0 <- result;
+    static if suppresses_all_exceptions {
+        // `{sae}` — and `{er}`, which implies it — raise no exception
+        // and leave the sticky flags alone.
+    } else {
+        expand accumulate_mxcsr_status(raised);
+    }
+    finish fallthrough;
+}
+
+// DAZ is flushed explicitly; see `sse_fp_to_fp_exact`.
+template vex_fp_to_fp_exact(from: width, to: width, mant_bits: width) {
+    let upper = read operand 1 : bits<128>;
+    let mask = read write_mask : bits<64>;
+    let one = const 1 : bits<64>;
+    let masked = binop and(mask, one) : bits<64>;
+    let zero = const 0 : bits<64>;
+    let active = cmp ne(masked, zero);
+    static if operand_is_memory(2) {
+        let address = effective_address operand 2;
+        let scalar = load_cond(address, active) : bits<from>;
+    } else {
+        let source = read operand 2 : bits<128>;
+        let scalar = vec_extract(source, 0) : bits<from>;
+    }
+    // Exact for every input, so it rounds nothing — but an sNaN operand is
+    // still invalid and a subnormal one still raises denormal (cvtss2sd.pdf,
+    // SIMD Floating-Point Exceptions: Invalid, Denormal). A masked-off lane 0
+    // is not converted (`IF k1[0] OR *no writemask* THEN …`), so it raises
+    // nothing: the status is gated by `active`.
+    let converted = fp_convert(scalar) from bits<from> to bits<to> daz(MXCSR) status(step);
+    let quiet = const 0 : bits<32>;
+    let raised = select(active, step, quiet);
+    static if suppresses_all_exceptions {
+        // VCVTSS2SD carries `{sae}`.
+    } else {
+        expand accumulate_mxcsr_status(raised);
+    }
+    static if has_write_mask {
+        static if mask_zeroing {
+            let fallback = const 0 : bits<to>;
+        } else {
+            let old = read operand 0 : bits<128>;
+            let fallback = vec_extract(old, 0) : bits<to>;
+        }
+        let selected = select(active, converted, fallback);
+    } else {
+        let selected = snapshot(converted) : bits<to>;
+    }
+    let result = vec_insert(upper, selected, 0);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template vex_fp_to_fp_round(from: width, to: width) {
+    let upper = read operand 1 : bits<128>;
+    let mask = read write_mask : bits<64>;
+    let one = const 1 : bits<64>;
+    let masked = binop and(mask, one) : bits<64>;
+    let zero = const 0 : bits<64>;
+    let active = cmp ne(masked, zero);
+    static if operand_is_memory(2) {
+        let address = effective_address operand 2;
+        let scalar = load_cond(address, active) : bits<from>;
+    } else {
+        let source = read operand 2 : bits<128>;
+        let scalar = vec_extract(source, 0) : bits<from>;
+    }
+    let raised = const 0 : bits<32>;
+    // EVEX.b static rounding implies SAE, so the `{er}` arm raises no
+    // exception and leaves MXCSR sticky flags alone, while still honoring
+    // MXCSR.DAZ and MXCSR.FTZ.
+    static if has_embedded_rounding {
+        let converted = fp_convert_ex(scalar) from bits<from> to bits<to> round(embedded, control_reg MXCSR);
+    } else {
+        let converted = fp_convert_ex(scalar) from bits<from> to bits<to> round(control_reg MXCSR) status(step);
+        let raised = binop or(raised, step) : bits<32>;
+    }
+    static if has_write_mask {
+        static if mask_zeroing {
+            let fallback = const 0 : bits<to>;
+        } else {
+            let old = read operand 0 : bits<128>;
+            let fallback = vec_extract(old, 0) : bits<to>;
+        }
+        let selected = select(active, converted, fallback);
+    } else {
+        let selected = snapshot(converted) : bits<to>;
+    }
+    let result = vec_insert(upper, selected, 0);
+    write operand 0 <- result;
+    static if suppresses_all_exceptions {
+        // `{sae}` — and `{er}`, which implies it — raise no exception
+        // and leave the sticky flags alone.
+    } else {
+        // A masked-off lane 0 is not converted, so it raises nothing.
+        let quiet = const 0 : bits<32>;
+        let raised = select(active, raised, quiet);
+        expand accumulate_mxcsr_status(raised);
+    }
+    finish fallthrough;
+}
+
+program CVTSS2SD route "CVTSS2SD" = sse_fp_to_fp_exact(32, 64, 23);
+program CVTSD2SS route "CVTSD2SS" = sse_fp_to_fp_round(64, 32);
+program VCVTSS2SD route "VCVTSS2SD" = vex_fp_to_fp_exact(32, 64, 23);
+program VCVTSD2SS route "VCVTSD2SS" = vex_fp_to_fp_round(64, 32);
+
+program CVTSI2SS route "CVTSI2SS" = sse_int_to_fp_32();
+program CVTSI2SD route "CVTSI2SD" = sse_int_to_fp_64();
+
+program VCVTSI2SS route "VCVTSI2SS" = vex_int_to_fp_32();
+program VCVTSI2SD route "VCVTSI2SD" = vex_int_to_fp_64();
+
+program VCVTUSI2SS route "VCVTUSI2SS" = vex_unsigned_int_to_fp_32();
+program VCVTUSI2SD route "VCVTUSI2SD" = vex_unsigned_int_to_fp_64();
+
+program CVTSS2SI route "CVTSS2SI" = fp_to_signed_mxcsr(32, 1);
+program CVTSD2SI route "CVTSD2SI" = fp_to_signed_mxcsr(64, 1);
+program CVTTSS2SI route "CVTTSS2SI" = fp_to_signed_zero(32, 23, 1);
+program CVTTSD2SI route "CVTTSD2SI" = fp_to_signed_zero(64, 52, 1);
+
+program VCVTSS2SI route "VCVTSS2SI" = fp_to_signed_mxcsr(32, 1);
+program VCVTSD2SI route "VCVTSD2SI" = fp_to_signed_mxcsr(64, 1);
+program VCVTTSS2SI route "VCVTTSS2SI" = fp_to_signed_zero(32, 23, 1);
+program VCVTTSD2SI route "VCVTTSD2SI" = fp_to_signed_zero(64, 52, 1);
+
+program VCVTSS2USI route "VCVTSS2USI" = fp_to_unsigned_mxcsr(32, 1);
+program VCVTSD2USI route "VCVTSD2USI" = fp_to_unsigned_mxcsr(64, 1);
+program VCVTTSS2USI route "VCVTTSS2USI" = fp_to_unsigned_zero(32, 23, 1);
+program VCVTTSD2USI route "VCVTTSD2USI" = fp_to_unsigned_zero(64, 52, 1);
+// AVX512-FP16 binary16 -> GPR conversions (no write mask). The masked
+// binary16 <-> binary32/64 and GPR -> binary16 forms live in fp16.asem.
+program VCVTSH2SI route "VCVTSH2SI" = fp_to_signed_mxcsr(16, 0);
+program VCVTTSH2SI route "VCVTTSH2SI" = fp_to_signed_zero(16, 10, 0);
+program VCVTSH2USI route "VCVTSH2USI" = fp_to_unsigned_mxcsr(16, 0);
+program VCVTTSH2USI route "VCVTTSH2USI" = fp_to_unsigned_zero(16, 10, 0);
+
+form CVTSS2SD_XMM_XMMM32 for CVTSS2SD {
+    decoder "Cvtss2sd_xmm_xmmm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering fp_convert;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<32>;
+    // MXCSR: the conversion is exact so it reads no rounding control, but an
+    // sNaN or subnormal operand still accumulates into the sticky flags.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form CVTSD2SS_XMM_XMMM64 for CVTSD2SS {
+    decoder "Cvtsd2ss_xmm_xmmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering fp_convert;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<64>;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form CVTSI2SS_XMM_RM32 for CVTSI2SS {
+    decoder "Cvtsi2ss_xmm_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering fp_convert;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm gpr : bits<32>;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form CVTSI2SS_XMM_RM64 for CVTSI2SS {
+    decoder "Cvtsi2ss_xmm_rm64";
+    family legacy;
+    modes(64);
+    features(sse);
+    lowering fp_convert;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm gpr : bits<64>;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form CVTSI2SD_XMM_RM32 for CVTSI2SD {
+    decoder "Cvtsi2sd_xmm_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering fp_convert;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm gpr : bits<32>;
+}
+form CVTSI2SD_XMM_RM64 for CVTSI2SD {
+    decoder "Cvtsi2sd_xmm_rm64";
+    family legacy;
+    modes(64);
+    features(sse2);
+    lowering fp_convert;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm gpr : bits<64>;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VCVTSS2SD_XMM_XMM_XMMM32 for VCVTSS2SD {
+    decoder "VEX_Vcvtss2sd_xmm_xmm_xmmm32";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering fp_convert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<32>;
+    // MXCSR: the conversion is exact so it reads no rounding control, but an
+    // sNaN or subnormal operand still accumulates into the sticky flags.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VCVTSD2SS_XMM_XMM_XMMM64 for VCVTSD2SS {
+    decoder "VEX_Vcvtsd2ss_xmm_xmm_xmmm64";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering fp_convert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<64>;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VCVTSI2SS_XMM_XMM_RM32 for VCVTSI2SS {
+    decoder "VEX_Vcvtsi2ss_xmm_xmm_rm32";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering fp_convert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm gpr : bits<32>;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VCVTSI2SS_XMM_XMM_RM64 for VCVTSI2SS {
+    decoder "VEX_Vcvtsi2ss_xmm_xmm_rm64";
+    family vex;
+    modes(64);
+    features(avx);
+    lowering fp_convert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm gpr : bits<64>;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VCVTSI2SD_XMM_XMM_RM32 for VCVTSI2SD {
+    decoder "VEX_Vcvtsi2sd_xmm_xmm_rm32";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering fp_convert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm gpr : bits<32>;
+}
+form VCVTSI2SD_XMM_XMM_RM64 for VCVTSI2SD {
+    decoder "VEX_Vcvtsi2sd_xmm_xmm_rm64";
+    family vex;
+    modes(64);
+    features(avx);
+    lowering fp_convert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm gpr : bits<64>;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form CVTSS2SI_R32_XMMM32 for CVTSS2SI {
+    decoder "Cvtss2si_r32_xmmm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm vector : bits<32>;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form CVTSS2SI_R64_XMMM32 for CVTSS2SI {
+    decoder "Cvtss2si_r64_xmmm32";
+    family legacy;
+    modes(64);
+    features(sse);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm vector : bits<32>;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form CVTSD2SI_R32_XMMM64 for CVTSD2SI {
+    decoder "Cvtsd2si_r32_xmmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm vector : bits<64>;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form CVTSD2SI_R64_XMMM64 for CVTSD2SI {
+    decoder "Cvtsd2si_r64_xmmm64";
+    family legacy;
+    modes(64);
+    features(sse2);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm vector : bits<64>;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form CVTTSS2SI_R32_XMMM32 for CVTTSS2SI {
+    decoder "Cvttss2si_r32_xmmm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm vector : bits<32>;
+    // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
+    // but the sticky exception flags accumulate this conversion's IEEE status.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form CVTTSS2SI_R64_XMMM32 for CVTTSS2SI {
+    decoder "Cvttss2si_r64_xmmm32";
+    family legacy;
+    modes(64);
+    features(sse);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm vector : bits<32>;
+    // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
+    // but the sticky exception flags accumulate this conversion's IEEE status.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form CVTTSD2SI_R32_XMMM64 for CVTTSD2SI {
+    decoder "Cvttsd2si_r32_xmmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm vector : bits<64>;
+    // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
+    // but the sticky exception flags accumulate this conversion's IEEE status.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form CVTTSD2SI_R64_XMMM64 for CVTTSD2SI {
+    decoder "Cvttsd2si_r64_xmmm64";
+    family legacy;
+    modes(64);
+    features(sse2);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm vector : bits<64>;
+    // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
+    // but the sticky exception flags accumulate this conversion's IEEE status.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VCVTSS2SI_R32_XMMM32 for VCVTSS2SI {
+    decoder "VEX_Vcvtss2si_r32_xmmm32";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm vector : bits<32>;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VCVTSS2SI_R64_XMMM32 for VCVTSS2SI {
+    decoder "VEX_Vcvtss2si_r64_xmmm32";
+    family vex;
+    modes(64);
+    features(avx);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm vector : bits<32>;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VCVTSD2SI_R32_XMMM64 for VCVTSD2SI {
+    decoder "VEX_Vcvtsd2si_r32_xmmm64";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm vector : bits<64>;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VCVTSD2SI_R64_XMMM64 for VCVTSD2SI {
+    decoder "VEX_Vcvtsd2si_r64_xmmm64";
+    family vex;
+    modes(64);
+    features(avx);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm vector : bits<64>;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VCVTTSS2SI_R32_XMMM32 for VCVTTSS2SI {
+    decoder "VEX_Vcvttss2si_r32_xmmm32";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm vector : bits<32>;
+    // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
+    // but the sticky exception flags accumulate this conversion's IEEE status.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VCVTTSS2SI_R64_XMMM32 for VCVTTSS2SI {
+    decoder "VEX_Vcvttss2si_r64_xmmm32";
+    family vex;
+    modes(64);
+    features(avx);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm vector : bits<32>;
+    // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
+    // but the sticky exception flags accumulate this conversion's IEEE status.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VCVTTSD2SI_R32_XMMM64 for VCVTTSD2SI {
+    decoder "VEX_Vcvttsd2si_r32_xmmm64";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm vector : bits<64>;
+    // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
+    // but the sticky exception flags accumulate this conversion's IEEE status.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VCVTTSD2SI_R64_XMMM64 for VCVTTSD2SI {
+    decoder "VEX_Vcvttsd2si_r64_xmmm64";
+    family vex;
+    modes(64);
+    features(avx);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm vector : bits<64>;
+    // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
+    // but the sticky exception flags accumulate this conversion's IEEE status.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTSI2SS_XMM_XMM_RM32_ER for VCVTSI2SS {
+    decoder "EVEX_Vcvtsi2ss_xmm_xmm_rm32_er";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm gpr : bits<32>;
+    rounding(nearest, down, up, zero);
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTSI2SS_XMM_XMM_RM64_ER for VCVTSI2SS {
+    decoder "EVEX_Vcvtsi2ss_xmm_xmm_rm64_er";
+    family evex;
+    modes(64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm gpr : bits<64>;
+    rounding(nearest, down, up, zero);
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTUSI2SS_XMM_XMM_RM32_ER for VCVTUSI2SS {
+    decoder "EVEX_Vcvtusi2ss_xmm_xmm_rm32_er";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm gpr : bits<32>;
+    rounding(nearest, down, up, zero);
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTUSI2SS_XMM_XMM_RM64_ER for VCVTUSI2SS {
+    decoder "EVEX_Vcvtusi2ss_xmm_xmm_rm64_er";
+    family evex;
+    modes(64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm gpr : bits<64>;
+    rounding(nearest, down, up, zero);
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTSI2SD_XMM_XMM_RM32_ER for VCVTSI2SD {
+    decoder "EVEX_Vcvtsi2sd_xmm_xmm_rm32_er";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm gpr : bits<32>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VCVTSI2SD_XMM_XMM_RM64_ER for VCVTSI2SD {
+    decoder "EVEX_Vcvtsi2sd_xmm_xmm_rm64_er";
+    family evex;
+    modes(64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm gpr : bits<64>;
+    rounding(nearest, down, up, zero);
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTUSI2SD_XMM_XMM_RM32_ER for VCVTUSI2SD {
+    decoder "EVEX_Vcvtusi2sd_xmm_xmm_rm32_er";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm gpr : bits<32>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VCVTUSI2SD_XMM_XMM_RM64_ER for VCVTUSI2SD {
+    decoder "EVEX_Vcvtusi2sd_xmm_xmm_rm64_er";
+    family evex;
+    modes(64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm gpr : bits<64>;
+    rounding(nearest, down, up, zero);
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTSS2SI_R32_XMMM32_ER for VCVTSS2SI {
+    decoder "EVEX_Vcvtss2si_r32_xmmm32_er";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm vector : bits<32>;
+    rounding(nearest, down, up, zero);
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTSS2SI_R64_XMMM32_ER for VCVTSS2SI {
+    decoder "EVEX_Vcvtss2si_r64_xmmm32_er";
+    family evex;
+    modes(64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm vector : bits<32>;
+    rounding(nearest, down, up, zero);
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTSS2USI_R32_XMMM32_ER for VCVTSS2USI {
+    decoder "EVEX_Vcvtss2usi_r32_xmmm32_er";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm vector : bits<32>;
+    rounding(nearest, down, up, zero);
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTSS2USI_R64_XMMM32_ER for VCVTSS2USI {
+    decoder "EVEX_Vcvtss2usi_r64_xmmm32_er";
+    family evex;
+    modes(64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm vector : bits<32>;
+    rounding(nearest, down, up, zero);
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTTSS2SI_R32_XMMM32_SAE for VCVTTSS2SI {
+    decoder "EVEX_Vcvttss2si_r32_xmmm32_sae";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm vector : bits<32>;
+    sae optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
+    // but the sticky exception flags accumulate this conversion's IEEE status.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTTSS2SI_R64_XMMM32_SAE for VCVTTSS2SI {
+    decoder "EVEX_Vcvttss2si_r64_xmmm32_sae";
+    family evex;
+    modes(64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm vector : bits<32>;
+    sae optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
+    // but the sticky exception flags accumulate this conversion's IEEE status.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTTSS2USI_R32_XMMM32_SAE for VCVTTSS2USI {
+    decoder "EVEX_Vcvttss2usi_r32_xmmm32_sae";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm vector : bits<32>;
+    sae optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
+    // but the sticky exception flags accumulate this conversion's IEEE status.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTTSS2USI_R64_XMMM32_SAE for VCVTTSS2USI {
+    decoder "EVEX_Vcvttss2usi_r64_xmmm32_sae";
+    family evex;
+    modes(64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm vector : bits<32>;
+    sae optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
+    // but the sticky exception flags accumulate this conversion's IEEE status.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTSD2SI_R32_XMMM64_ER for VCVTSD2SI {
+    decoder "EVEX_Vcvtsd2si_r32_xmmm64_er";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm vector : bits<64>;
+    rounding(nearest, down, up, zero);
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTSD2SI_R64_XMMM64_ER for VCVTSD2SI {
+    decoder "EVEX_Vcvtsd2si_r64_xmmm64_er";
+    family evex;
+    modes(64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm vector : bits<64>;
+    rounding(nearest, down, up, zero);
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTSD2USI_R32_XMMM64_ER for VCVTSD2USI {
+    decoder "EVEX_Vcvtsd2usi_r32_xmmm64_er";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm vector : bits<64>;
+    rounding(nearest, down, up, zero);
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTSD2USI_R64_XMMM64_ER for VCVTSD2USI {
+    decoder "EVEX_Vcvtsd2usi_r64_xmmm64_er";
+    family evex;
+    modes(64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm vector : bits<64>;
+    rounding(nearest, down, up, zero);
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTTSD2SI_R32_XMMM64_SAE for VCVTTSD2SI {
+    decoder "EVEX_Vcvttsd2si_r32_xmmm64_sae";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm vector : bits<64>;
+    sae optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
+    // but the sticky exception flags accumulate this conversion's IEEE status.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTTSD2SI_R64_XMMM64_SAE for VCVTTSD2SI {
+    decoder "EVEX_Vcvttsd2si_r64_xmmm64_sae";
+    family evex;
+    modes(64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm vector : bits<64>;
+    sae optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
+    // but the sticky exception flags accumulate this conversion's IEEE status.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTTSD2USI_R32_XMMM64_SAE for VCVTTSD2USI {
+    decoder "EVEX_Vcvttsd2usi_r32_xmmm64_sae";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm vector : bits<64>;
+    sae optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
+    // but the sticky exception flags accumulate this conversion's IEEE status.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTTSD2USI_R64_XMMM64_SAE for VCVTTSD2USI {
+    decoder "EVEX_Vcvttsd2usi_r64_xmmm64_sae";
+    family evex;
+    modes(64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm vector : bits<64>;
+    sae optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
+    // but the sticky exception flags accumulate this conversion's IEEE status.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTSH2SI_R32_XMMM16_ER for VCVTSH2SI {
+    decoder "EVEX_Vcvtsh2si_r32_xmmm16_er";
+    family evex;
+    modes(32, 64);
+    features(avx512_fp16);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm vector : bits<16>;
+    rounding(nearest, down, up, zero);
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTSH2SI_R64_XMMM16_ER for VCVTSH2SI {
+    decoder "EVEX_Vcvtsh2si_r64_xmmm16_er";
+    family evex;
+    modes(64);
+    features(avx512_fp16);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm vector : bits<16>;
+    rounding(nearest, down, up, zero);
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTSH2USI_R32_XMMM16_ER for VCVTSH2USI {
+    decoder "EVEX_Vcvtsh2usi_r32_xmmm16_er";
+    family evex;
+    modes(32, 64);
+    features(avx512_fp16);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm vector : bits<16>;
+    rounding(nearest, down, up, zero);
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTSH2USI_R64_XMMM16_ER for VCVTSH2USI {
+    decoder "EVEX_Vcvtsh2usi_r64_xmmm16_er";
+    family evex;
+    modes(64);
+    features(avx512_fp16);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm vector : bits<16>;
+    rounding(nearest, down, up, zero);
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTTSH2SI_R32_XMMM16_SAE for VCVTTSH2SI {
+    decoder "EVEX_Vcvttsh2si_r32_xmmm16_sae";
+    family evex;
+    modes(32, 64);
+    features(avx512_fp16);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm vector : bits<16>;
+    sae optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
+    // but the sticky exception flags accumulate this conversion's IEEE status.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTTSH2SI_R64_XMMM16_SAE for VCVTTSH2SI {
+    decoder "EVEX_Vcvttsh2si_r64_xmmm16_sae";
+    family evex;
+    modes(64);
+    features(avx512_fp16);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm vector : bits<16>;
+    sae optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
+    // but the sticky exception flags accumulate this conversion's IEEE status.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTTSH2USI_R32_XMMM16_SAE for VCVTTSH2USI {
+    decoder "EVEX_Vcvttsh2usi_r32_xmmm16_sae";
+    family evex;
+    modes(32, 64);
+    features(avx512_fp16);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm vector : bits<16>;
+    sae optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
+    // but the sticky exception flags accumulate this conversion's IEEE status.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTTSH2USI_R64_XMMM16_SAE for VCVTTSH2USI {
+    decoder "EVEX_Vcvttsh2usi_r64_xmmm16_sae";
+    family evex;
+    modes(64);
+    features(avx512_fp16);
+    lowering fp_convert;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm vector : bits<16>;
+    sae optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
+    // but the sticky exception flags accumulate this conversion's IEEE status.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTSS2SD_XMM_K1Z_XMM_XMMM32_SAE for VCVTSS2SD {
+    decoder "EVEX_Vcvtss2sd_xmm_k1z_xmm_xmmm32_sae";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<32>;
+    mask operand 0 : bits<64> zeroing optional;
+    sae optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    // MXCSR: the conversion is exact so it reads no rounding control, but an
+    // sNaN or subnormal operand still accumulates into the sticky flags.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form EVEX_VCVTSD2SS_XMM_K1Z_XMM_XMMM64_ER for VCVTSD2SS {
+    decoder "EVEX_Vcvtsd2ss_xmm_k1z_xmm_xmmm64_er";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering fp_convert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<64>;
+    mask operand 0 : bits<64> zeroing optional;
+    rounding(nearest, down, up, zero);
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}

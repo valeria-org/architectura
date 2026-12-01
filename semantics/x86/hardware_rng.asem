@@ -1,0 +1,76 @@
+language asem 1.0;
+module x86.hardware_rng;
+
+// RDRAND and RDSEED share the same architectural result shape. Availability is
+// reported through CF; an unavailable result is zero; and the remaining
+// arithmetic flags are cleared. The generated value remains an explicit
+// entropy choice rather than a deterministic host-side random call.
+template hardware_rng() {
+    let available = choose environment : bits<1>;
+    let value     = choose entropy : bits<dst_width>;
+    let zero      = const 0 : bits<dst_width>;
+    let result    = select(available, value, zero);
+    write operand 0 <- result;
+
+    flags {
+        carry     <- available;
+        overflow  <- 0;
+        sign      <- 0;
+        zero      <- 0;
+        aux_carry <- 0;
+        parity    <- 0;
+    }
+    finish fallthrough;
+}
+
+program RDRAND route "RDRAND" = hardware_rng();
+program RDSEED route "RDSEED" = hardware_rng();
+
+form RDRAND_R16 for RDRAND {
+    decoder "Rdrand_r16";
+    family legacy;
+    modes(16, 32, 64);
+    features(rdrand);
+    lowering entropy_read;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+}
+form RDRAND_R32 for RDRAND {
+    decoder "Rdrand_r32";
+    family legacy;
+    modes(16, 32, 64);
+    features(rdrand);
+    lowering entropy_read;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+}
+form RDRAND_R64 for RDRAND {
+    decoder "Rdrand_r64";
+    family legacy;
+    modes(64);
+    features(rdrand);
+    lowering entropy_read;
+    operand 0 write reg gpr : bits<64>;
+}
+form RDSEED_R16 for RDSEED {
+    decoder "Rdseed_r16";
+    family legacy;
+    modes(16, 32, 64);
+    features(rdseed);
+    lowering entropy_read;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+}
+form RDSEED_R32 for RDSEED {
+    decoder "Rdseed_r32";
+    family legacy;
+    modes(16, 32, 64);
+    features(rdseed);
+    lowering entropy_read;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+}
+form RDSEED_R64 for RDSEED {
+    decoder "Rdseed_r64";
+    family legacy;
+    modes(64);
+    features(rdseed);
+    lowering entropy_read;
+    operand 0 write reg gpr : bits<64>;
+}

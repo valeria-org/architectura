@@ -1,0 +1,294 @@
+language asem 1.0;
+module arm64.crypto_sha3_sm;
+
+// AArch64 SHA-3-related bitwise/rotate crypto ops (FEAT_SHA3: EOR3, BCAX,
+// RAX1, XAR), SM3 hash round ops (FEAT_SM3: SM3SS1, SM3TT1A/B, SM3TT2A/B,
+// SM3PARTW1/2), and SM4 block-cipher round ops (FEAT_SM4: SM4E, SM4EKEY).
+// This file is the authoritative semantics; dispatch uses the generated
+// `archsem-arm64/src/programs/crypto_sha3_sm.rs`. SM4E/SM4EKEY use the
+// `lut sm4_sbox(idx) : bits<8>` builtin table lookup (backed by
+// `archsem_core::SM4_SBOX`) for the S-box substitution.
+//
+// EOR3 Vd.16B, Vn.16B, Vm.16B, Va.16B = N ^ M ^ A.
+pattern EOR3 {
+    let n = read operand 1 : bits<128>;
+    let m = read operand 2 : bits<128>;
+    let a = read operand 3 : bits<128>;
+    let t = binop xor(n, m) : bits<128>;
+    let t = binop xor(t, a) : bits<128>;
+    write operand 0 <- t;
+    finish fallthrough;
+}
+
+// BCAX Vd.16B, Vn.16B, Vm.16B, Va.16B = N ^ (M & !A).
+pattern BCAX {
+    let n = read operand 1 : bits<128>;
+    let m = read operand 2 : bits<128>;
+    let a = read operand 3 : bits<128>;
+    let cleared = binop andnot(m, a) : bits<128>;
+    let result = binop xor(n, cleared) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// RAX1 Vd.2D, Vn.2D, Vm.2D: Vd[i] = Vn[i] ^ rol(Vm[i], 1), for i in 0..2.
+pattern RAX1 {
+    let n = read operand 1 : bits<128>;
+    let m = read operand 2 : bits<128>;
+    let one = const 1 : bits<64>;
+    let result = const 0 : bits<128>;
+    static for lane in 0 .. 2 {
+        let n_lane = vec_extract(n, lane) : bits<64>;
+        let m_lane = vec_extract(m, lane) : bits<64>;
+        let rotated = binop rol(m_lane, one) : bits<64>;
+        let rotated = binop xor(n_lane, rotated) : bits<64>;
+        let result = vec_insert(result, rotated, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// XAR Vd.2D, Vn.2D, Vm.2D, #imm6: Vd[i] = ror(Vn[i] ^ Vm[i], imm6), i in 0..2.
+// `Ror` is total at zero, preserving the architectural identity case rather
+// than synthesizing a shift by 64.
+pattern XAR {
+    let n = read operand 1 : bits<128>;
+    let m = read operand 2 : bits<128>;
+    let shift = const imm_of_operand(3) : bits<64>;
+    let result = const 0 : bits<128>;
+    static for lane in 0 .. 2 {
+        let n_lane = vec_extract(n, lane) : bits<64>;
+        let m_lane = vec_extract(m, lane) : bits<64>;
+        let combined = binop xor(n_lane, m_lane) : bits<64>;
+        let combined = binop ror(combined, shift) : bits<64>;
+        let result = vec_insert(result, combined, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// SM3SS1 Vd.4S, Vn.4S, Vm.4S, Va.4S. Only lane 3 is nonzero:
+// Vd[3] = ror(ror(Vn[3], 20) + Vm[3] + Va[3], 25).
+pattern SM3SS1 {
+    let vn = read operand 1 : bits<128>;
+    let vm = read operand 2 : bits<128>;
+    let va = read operand 3 : bits<128>;
+    let n3 = vec_extract(vn, 3) : bits<32>;
+    let m3 = vec_extract(vm, 3) : bits<32>;
+    let a3 = vec_extract(va, 3) : bits<32>;
+    let rot20 = const 20 : bits<32>;
+    let rot25 = const 25 : bits<32>;
+    let ss1 = binop ror(n3, rot20) : bits<32>;
+    let ss1 = binop add(ss1, m3) : bits<32>;
+    let ss1 = binop add(ss1, a3) : bits<32>;
+    let ss1 = binop ror(ss1, rot25) : bits<32>;
+    let result = const 0 : bits<128>;
+    let result = vec_insert(result, ss1, 3);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// SM3TT1A/SM3TT1B/SM3TT2A/SM3TT2B Vd.4S, Vn.4S, Vm.S[index]. The complete
+// old Vd is read before any result lane is built, so Vd==Vn and Vd==Vm
+// aliases are faithful; the indexed lane comes from decoder metadata
+// (`operand_lane(2)`). With d = Vd, SS1 = Vn[3] and Wj = Vm[index]:
+//   TT1 = FF(d3, d2, d1) + d0 + (SS1 ^ ROL(d3, 12)) + Wj
+//   TT2 = P0(GG(d3, d2, d1) + d0 + SS1 + Wj), P0(x) = x ^ ROL(x, 9) ^ ROL(x, 17)
+// FF/GG is parity for the A forms; FF is majority and GG is choose for the B
+// forms. The result is {d1, ROL(d2, 9 or 19), d3, TT}.
+template sm3_tt(tt2: width, b_form: width) {
+    let vd = read operand 0 : bits<128>;
+    let vn = read operand 1 : bits<128>;
+    let vm = read operand 2 : bits<128>;
+    let d0 = vec_extract(vd, 0) : bits<32>;
+    let d1 = vec_extract(vd, 1) : bits<32>;
+    let d2 = vec_extract(vd, 2) : bits<32>;
+    let d3 = vec_extract(vd, 3) : bits<32>;
+    let ss1 = vec_extract(vn, 3) : bits<32>;
+    let wj = vec_extract(vm, operand_lane(2)) : bits<32>;
+    let rot20 = const 20 : bits<32>;
+    let rot23 = const 23 : bits<32>;
+    let rot13 = const 13 : bits<32>;
+    let rol9 = const 9 : bits<32>;
+    let rol17 = const 17 : bits<32>;
+    static if b_form {
+        static if tt2 {
+            // GG(x, y, z) = (x & y) | (!x & z), computed as ((y ^ z) & x) ^ z
+            let boolean = binop xor(d2, d1) : bits<32>;
+            let boolean = binop and(d3, boolean) : bits<32>;
+            let boolean = binop xor(boolean, d1) : bits<32>;
+        } else {
+            // FF(x, y, z) = (x & y) | ((x | y) & z)
+            let boolean = binop and(d3, d2) : bits<32>;
+            let partial = binop or(d3, d2) : bits<32>;
+            let partial = binop and(partial, d1) : bits<32>;
+            let boolean = binop or(boolean, partial) : bits<32>;
+        }
+    } else {
+        let boolean = binop xor(d3, d2) : bits<32>;
+        let boolean = binop xor(boolean, d1) : bits<32>;
+    }
+    let tt = binop add(boolean, d0) : bits<32>;
+    let tt = binop add(tt, wj) : bits<32>;
+    static if tt2 {
+        let tt = binop add(tt, ss1) : bits<32>;
+        let partial = binop rol(tt, rol9) : bits<32>;
+        let rotated = binop rol(tt, rol17) : bits<32>;
+        let tt = binop xor(tt, partial) : bits<32>;
+        let tt = binop xor(tt, rotated) : bits<32>;
+        let rotated = binop ror(d2, rot13) : bits<32>;
+    } else {
+        let partial = binop ror(d3, rot20) : bits<32>;
+        let partial = binop xor(ss1, partial) : bits<32>;
+        let tt = binop add(tt, partial) : bits<32>;
+        let rotated = binop ror(d2, rot23) : bits<32>;
+    }
+    let result = const 0 : bits<128>;
+    let result = vec_insert(result, d1, 0);
+    let result = vec_insert(result, rotated, 1);
+    let result = vec_insert(result, d3, 2);
+    let result = vec_insert(result, tt, 3);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+program SM3TT1A route "SM3TT1A" = sm3_tt(0, 0);
+program SM3TT1B route "SM3TT1B" = sm3_tt(0, 1);
+program SM3TT2A route "SM3TT2A" = sm3_tt(1, 0);
+program SM3TT2B route "SM3TT2B" = sm3_tt(1, 1);
+
+// SM3PARTW1 word i: Vd[i] ^= Vn[i] ^ ROR(src[j], 17), then P1(x) =
+// x ^ ROL(x, 15) ^ ROL(x, 23). Words 0..2 take src = Vm, j = i + 1; word 3
+// takes the freshly computed word 0 of the result.
+// Keep `state` and `src` untyped because the final expansion aliases them.
+fragment partw1_word(state: value, vn: bits<128>, src: value, rot17: bits<32>, rol15: bits<32>, rol23: bits<32>, i: const, j: const) {
+    let w = vec_extract(state, i) : bits<32>;
+    let n = vec_extract(vn, i) : bits<32>;
+    let m = vec_extract(src, j) : bits<32>;
+    let m = binop ror(m, rot17) : bits<32>;
+    let w = binop xor(w, n) : bits<32>;
+    let w = binop xor(w, m) : bits<32>;
+    let p15 = binop rol(w, rol15) : bits<32>;
+    let p23 = binop rol(w, rol23) : bits<32>;
+    let w = binop xor(w, p15) : bits<32>;
+    let w = binop xor(w, p23) : bits<32>;
+    let state = vec_insert(state, w, i);
+}
+
+// SM3PARTW1 Vd.4S, Vn.4S, Vm.4S.
+pattern SM3PARTW1 {
+    let state = read operand 0 : bits<128>;
+    let vn = read operand 1 : bits<128>;
+    let vm = read operand 2 : bits<128>;
+    let rot17 = const 17 : bits<32>;
+    let rol15 = const 15 : bits<32>;
+    let rol23 = const 23 : bits<32>;
+    static for lane in 0 .. 3 {
+        expand partw1_word(state, vn, vm, rot17, rol15, rol23, lane, add(lane, 1));
+    }
+    expand partw1_word(state, vn, state, rot17, rol15, rol23, 3, 0);
+    write operand 0 <- state;
+    finish fallthrough;
+}
+
+// SM3PARTW2 Vd.4S, Vn.4S, Vm.4S.
+pattern SM3PARTW2 {
+    let state = read operand 0 : bits<128>;
+    let vn = read operand 1 : bits<128>;
+    let vm = read operand 2 : bits<128>;
+    let rot25 = const 25 : bits<32>;
+    let rot17 = const 17 : bits<32>;
+    let rot2 = const 2 : bits<32>;
+    let rot26 = const 26 : bits<32>;
+    // Lane 3 additionally folds in T = Vn[0] ^ ROR(Vm[0], 25), taken
+    // before any result lane is written.
+    let n0 = vec_extract(vn, 0) : bits<32>;
+    let m0 = vec_extract(vm, 0) : bits<32>;
+    let m0 = binop ror(m0, rot25) : bits<32>;
+    let tail_term = binop xor(n0, m0) : bits<32>;
+    static for lane in 0 .. 3 {
+        let w = vec_extract(state, lane) : bits<32>;
+        let n = vec_extract(vn, lane) : bits<32>;
+        let m = vec_extract(vm, lane) : bits<32>;
+        let m = binop ror(m, rot25) : bits<32>;
+        let w = binop xor(w, n) : bits<32>;
+        let w = binop xor(w, m) : bits<32>;
+        let state = vec_insert(state, w, lane);
+    }
+    let w = vec_extract(state, 3) : bits<32>;
+    let n = vec_extract(vn, 3) : bits<32>;
+    let m = vec_extract(vm, 3) : bits<32>;
+    let m = binop ror(m, rot25) : bits<32>;
+    let w = binop xor(w, n) : bits<32>;
+    let w = binop xor(w, m) : bits<32>;
+    let rotated = binop ror(tail_term, rot17) : bits<32>;
+    let w = binop xor(w, rotated) : bits<32>;
+    let rotated = binop ror(tail_term, rot2) : bits<32>;
+    let w = binop xor(w, rotated) : bits<32>;
+    let rotated = binop ror(tail_term, rot26) : bits<32>;
+    let w = binop xor(w, rotated) : bits<32>;
+    let state = vec_insert(state, w, 3);
+    write operand 0 <- state;
+    finish fallthrough;
+}
+
+// SM4E Vd.4S, Vn.4S: four SM4 encryption sub-rounds over state Vd, folding
+// in round keys from Vn; L(B) = B ^ ROL(B, 2) ^ ROL(B, 10) ^ ROL(B, 18) ^
+// ROL(B, 24).
+// SM4EKEY Vd.4S, Vn.4S, Vm.4S: four key-expansion sub-rounds over state Vn,
+// folding in constants from Vm; Vd is written only; L'(B) = B ^ ROL(B, 13) ^
+// ROL(B, 23).
+// Sub-round i: X[i] ^= L(tau(X[i+1] ^ X[i+2] ^ X[i+3] ^ K[i])) with word
+// indices mod 4, where tau applies the SM4 S-box to each byte.
+template sm4_rounds(key_expansion: width) {
+    static if key_expansion {
+        let state = read operand 1 : bits<128>;
+        let keys = read operand 2 : bits<128>;
+    } else {
+        let state = read operand 0 : bits<128>;
+        let keys = read operand 1 : bits<128>;
+    }
+    let rol2 = const 2 : bits<32>;
+    let rol10 = const 10 : bits<32>;
+    let rol18 = const 18 : bits<32>;
+    let rol24 = const 24 : bits<32>;
+    let rol13 = const 13 : bits<32>;
+    let rol23 = const 23 : bits<32>;
+    static for lane in 0 .. 4 {
+        let x = vec_extract(state, and(add(lane, 1), 3)) : bits<32>;
+        let x2 = vec_extract(state, and(add(lane, 2), 3)) : bits<32>;
+        let x3 = vec_extract(state, and(add(lane, 3), 3)) : bits<32>;
+        let key = vec_extract(keys, lane) : bits<32>;
+        let x = binop xor(x, x2) : bits<32>;
+        let x = binop xor(x, x3) : bits<32>;
+        let x = binop xor(x, key) : bits<32>;
+        let substituted = const 0 : bits<32>;
+        static for b in {0, 1, 2, 3} {
+            let byte = vec_extract(x, b) : bits<8>;
+            let sboxed = lut sm4_sbox(byte) : bits<8>;
+            let substituted = vec_insert(substituted, sboxed, b);
+        }
+        let mixed = binop or(substituted, substituted) : bits<32>;
+        static if key_expansion {
+            let rotated = binop rol(substituted, rol13) : bits<32>;
+            let mixed = binop xor(mixed, rotated) : bits<32>;
+            let rotated = binop rol(substituted, rol23) : bits<32>;
+            let mixed = binop xor(mixed, rotated) : bits<32>;
+        } else {
+            let rotated = binop rol(substituted, rol2) : bits<32>;
+            let mixed = binop xor(mixed, rotated) : bits<32>;
+            let rotated = binop rol(substituted, rol10) : bits<32>;
+            let mixed = binop xor(mixed, rotated) : bits<32>;
+            let rotated = binop rol(substituted, rol18) : bits<32>;
+            let mixed = binop xor(mixed, rotated) : bits<32>;
+            let rotated = binop rol(substituted, rol24) : bits<32>;
+            let mixed = binop xor(mixed, rotated) : bits<32>;
+        }
+        let word = vec_extract(state, lane) : bits<32>;
+        let word = binop xor(word, mixed) : bits<32>;
+        let state = vec_insert(state, word, lane);
+    }
+    write operand 0 <- state;
+    finish fallthrough;
+}
+program SM4E route "SM4E" = sm4_rounds(0);
+program SM4EKEY route "SM4EKEY" = sm4_rounds(1);

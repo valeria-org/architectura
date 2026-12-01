@@ -1,0 +1,53 @@
+[package]
+name = "archsem-capi"
+version = "0.1.0"
+description = "C ABI and header-only C++ wrapper for lifting x86 and AArch64 machine code with archsem"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# Distributed as a native library (see README.md and CMakeLists.txt), not as a
+# crates.io dependency.
+publish = false
+readme = "README.md"
+# Integration tests build as one binary; see tests/suite.rs.
+autotests = false
+
+[lib]
+# `libarchsem.{so,dylib,a}` / `archsem.{dll,lib}`; the rlib keeps the Rust
+# tests and doc links working.
+name = "archsem"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+archsem-core.workspace = true
+archsem-ir.workspace = true
+archsem-record = { workspace = true, features = ["serde"] }
+archsem-ref = { workspace = true, features = ["arm64-guest"] }
+archsem-simplify.workspace = true
+archsem-x86 = { workspace = true, features = ["iced"] }
+archsem-arm64 = { workspace = true, features = ["farm64"] }
+archsem-evm = { workspace = true, features = ["evm"] }
+archsem-cil = { workspace = true, features = ["cil"] }
+archsem-wasm = { workspace = true, features = ["wasm"] }
+archsem-lua = { workspace = true, features = ["lua"] }
+# Used directly only for their disassembly formatters; the versions and
+# features match the decoder adapters so Cargo unifies them.
+iced-x86.workspace = true
+farm64.workspace = true
+serde_json.workspace = true
+# Opt-in: archsem-symex depends on bitwright, which is licensed under the
+# PolyForm Noncommercial License 1.0.0 rather than MIT.
+archsem-symex = { workspace = true, optional = true }
+
+[features]
+default = []
+# Bounded symbolic execution (`archsem_symex_*`). See the license note above.
+symex = ["dep:archsem-symex"]
+
+[[test]]
+name = "suite"
+path = "tests/suite.rs"

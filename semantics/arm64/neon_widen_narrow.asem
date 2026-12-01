@@ -1,0 +1,71 @@
+language asem 1.0;
+module arm64.neon_widen_narrow;
+import "neon_widen_binop.asem";
+
+// AArch64 NEON lane widen/narrow: SXTL/UXTL{2}, SSHLL/USHLL{2}, XTN{2}.
+//
+// `elem_bits`/`lane_count` come from the destination arrangement. Widening
+// forms read narrow `shr(elem_bits, 1)` source lanes, from the high half of Vn
+// for the `2` forms. XTN truncates `2 * elem_bits` source lanes; XTN2 writes
+// them into the upper half of Vd and keeps its low half.
+
+// SXTL/UXTL{2} Vd.<Tw>, Vn.<Tn>.
+template widen(signed: width, high: width) {
+    let src = read operand 1 : bits<operand_width(1)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. lane_count {
+        expand widened_lane(src, signed, high) -> (wide);
+        let result = vec_insert(result, wide, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// SSHLL/USHLL{2} Vd.<Tw>, Vn.<Tn>, #shift: widen, then shift left at the
+// destination width by the decoded immediate.
+template shift_left_long(signed: width, high: width) {
+    let src = read operand 1 : bits<operand_width(1)>;
+    let result = const 0 : bits<operand_width(0)>;
+    let shamt = const imm_of_operand(2) : bits<elem_bits>;
+    static for lane in 0 .. lane_count {
+        expand widened_lane(src, signed, high) -> (wide);
+        let shifted = binop shl(wide, shamt) : bits<elem_bits>;
+        let result = vec_insert(result, shifted, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// XTN Vd.<Tn>, Vn.<Tw> / XTN2 Vd.<2xTn>, Vn.<Tw>: truncate each wide lane.
+template narrow(high: width) {
+    let src = read operand 1 : bits<operand_width(1)>;
+    static if high {
+        let result = read operand 0 : bits<operand_width(0)>;
+    } else {
+        let result = const 0 : bits<operand_width(0)>;
+    }
+    static for lane in 0 .. shr(lane_count, high) {
+        let wide_elem = vec_extract(src, lane) : bits<shl(elem_bits, 1)>;
+        let narrow_elem = trunc(wide_elem) : bits<elem_bits>;
+        static if high {
+            let result = vec_insert(result, narrow_elem, add(lane, shr(lane_count, 1)));
+        } else {
+            let result = vec_insert(result, narrow_elem, lane);
+        }
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program SXTL  route "SXTL"  = widen(1, 0);
+program UXTL  route "UXTL"  = widen(0, 0);
+program SXTL2 route "SXTL2" = widen(1, 1);
+program UXTL2 route "UXTL2" = widen(0, 1);
+
+program SSHLL  route "SSHLL"  = shift_left_long(1, 0);
+program USHLL  route "USHLL"  = shift_left_long(0, 0);
+program SSHLL2 route "SSHLL2" = shift_left_long(1, 1);
+program USHLL2 route "USHLL2" = shift_left_long(0, 1);
+
+program XTN  route "XTN"  = narrow(0);
+program XTN2 route "XTN2" = narrow(1);

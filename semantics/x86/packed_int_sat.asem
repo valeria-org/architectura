@@ -1,0 +1,121 @@
+language asem 1.0;
+module x86.packed_int_sat;
+
+// SSE packed integer saturating add/subtract family. Each route is the exact
+// explicit VecBinOp lowering of the former `packed_int!` SemProgram in
+// archsem-x86/src/programs.rs: two 128-bit reads, one packed operation, one
+// writeback, and fallthrough.
+
+template packed_add_sat_s(elem_bits: width, lane_count: width) {
+    let lhs = read operand 0 : bits<128>;
+    let rhs = read operand 1 : bits<128>;
+    let result = vec_binop add_sat_s(lhs, rhs) lanes(elem_bits, lane_count);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template packed_add_sat_u(elem_bits: width, lane_count: width) {
+    let lhs = read operand 0 : bits<128>;
+    let rhs = read operand 1 : bits<128>;
+    let result = vec_binop add_sat_u(lhs, rhs) lanes(elem_bits, lane_count);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template packed_sub_sat_s(elem_bits: width, lane_count: width) {
+    let lhs = read operand 0 : bits<128>;
+    let rhs = read operand 1 : bits<128>;
+    let result = vec_binop sub_sat_s(lhs, rhs) lanes(elem_bits, lane_count);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template packed_sub_sat_u(elem_bits: width, lane_count: width) {
+    let lhs = read operand 0 : bits<128>;
+    let rhs = read operand 1 : bits<128>;
+    let result = vec_binop sub_sat_u(lhs, rhs) lanes(elem_bits, lane_count);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program PADDSB route "PADDSB" = packed_add_sat_s(8, 16);
+program PADDSW route "PADDSW" = packed_add_sat_s(16, 8);
+program PADDUSB route "PADDUSB" = packed_add_sat_u(8, 16);
+program PADDUSW route "PADDUSW" = packed_add_sat_u(16, 8);
+program PSUBSB route "PSUBSB" = packed_sub_sat_s(8, 16);
+program PSUBSW route "PSUBSW" = packed_sub_sat_s(16, 8);
+program PSUBUSB route "PSUBUSB" = packed_sub_sat_u(8, 16);
+program PSUBUSW route "PSUBUSW" = packed_sub_sat_u(16, 8);
+
+form PADDSB_XMM_XMMM128 for PADDSB {
+    decoder "Paddsb_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_sat;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PADDSW_XMM_XMMM128 for PADDSW {
+    decoder "Paddsw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_sat;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PADDUSB_XMM_XMMM128 for PADDUSB {
+    decoder "Paddusb_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_sat;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PADDUSW_XMM_XMMM128 for PADDUSW {
+    decoder "Paddusw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_sat;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PSUBSB_XMM_XMMM128 for PSUBSB {
+    decoder "Psubsb_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_sat;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PSUBSW_XMM_XMMM128 for PSUBSW {
+    decoder "Psubsw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_sat;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PSUBUSB_XMM_XMMM128 for PSUBUSB {
+    decoder "Psubusb_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_sat;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PSUBUSW_XMM_XMMM128 for PSUBUSW {
+    decoder "Psubusw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_sat;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}

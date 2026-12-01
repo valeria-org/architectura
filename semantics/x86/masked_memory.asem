@@ -1,0 +1,249 @@
+language asem 1.0;
+module x86.maskmov;
+
+// MASKMOVDQU/VMASKMOVDQU store through the implicit DS:rDI operand 0;
+// operand 1 is the data register, operand 2 is the mask register. The decoder
+// adapter presents operand 0 as iced decodes it: based on DI, EDI, or RDI per
+// the instruction's address size (so `67` in 32-bit mode selects DI), in DS
+// unless a segment-override prefix names another segment.
+// The byte mask is signed: only a set most-significant bit stores a byte.
+// The per-byte addresses are byte offsets from that segmented effective address,
+// added at the mode's `addr_width`, exactly as `vmaskmov` below does; one
+// 8- or 16-byte access does not wrap its offset at the address size.
+template maskmov_implicit_rdi(width: width, lanes: width) {
+    let address = effective_address operand 0;
+    let data = read operand 1 : bits<width>;
+    let mask = read operand 2 : bits<width>;
+    let zero = const 0 : bits<8>;
+    static for lane in 0 .. lanes {
+        let data_byte = vec_extract(data, lane) : bits<8>;
+        let mask_byte = vec_extract(mask, lane) : bits<8>;
+        let enabled = cmp slt(mask_byte, zero);
+        let offset = const lane : bits<addr_width>;
+        let lane_address = binop add(address, offset) : bits<addr_width>;
+        store_cond(lane_address, data_byte, enabled);
+    }
+    finish fallthrough;
+}
+
+// VMASKMOV*/VPMASKMOV* dispatch on whether operand 0 is memory. Memory
+// destination => conditional-store stream; register destination => the
+// non-faulting conditional-load stream.
+template vmaskmov(elem_bits: width, log2_elem_bits: width, bytes: width) {
+    static if operand_is_memory(0) {
+        let address = effective_address operand 0;
+        let mask = read operand 1 : bits<operand_width(2)>;
+        let data = read operand 2 : bits<operand_width(2)>;
+        let zero = const 0 : bits<elem_bits>;
+        static for lane in 0 .. shr(operand_width(2), log2_elem_bits) {
+            let data_element = vec_extract(data, lane) : bits<elem_bits>;
+            let mask_element = vec_extract(mask, lane) : bits<elem_bits>;
+            let enabled = cmp slt(mask_element, zero);
+            let offset = const mul(lane, bytes) : bits<addr_width>;
+            let lane_address = binop add(address, offset) : bits<addr_width>;
+            store_cond(lane_address, data_element, enabled);
+        }
+    } else {
+        let address = effective_address operand 2;
+        let mask = read operand 1 : bits<operand_width(0)>;
+        let result = const 0 : bits<operand_width(0)>;
+        let zero = const 0 : bits<elem_bits>;
+        static for lane in 0 .. shr(operand_width(0), log2_elem_bits) {
+            let mask_element = vec_extract(mask, lane) : bits<elem_bits>;
+            let enabled = cmp slt(mask_element, zero);
+            let offset = const mul(lane, bytes) : bits<addr_width>;
+            let lane_address = binop add(address, offset) : bits<addr_width>;
+            let loaded = load_cond(lane_address, enabled) : bits<elem_bits>;
+            let result = vec_insert(result, loaded, lane);
+        }
+        write operand 0 <- result;
+    }
+    finish fallthrough;
+}
+
+program MASKMOVDQU route "MASKMOVDQU"  = maskmov_implicit_rdi(128, 16);
+program VMASKMOVDQU route "VMASKMOVDQU" = maskmov_implicit_rdi(128, 16);
+program VMASKMOVPS route "VMASKMOVPS"  = vmaskmov(32, 5, 4);
+program VPMASKMOVD route "VPMASKMOVD"  = vmaskmov(32, 5, 4);
+program VMASKMOVPD route "VMASKMOVPD"  = vmaskmov(64, 6, 8);
+program VPMASKMOVQ route "VPMASKMOVQ"  = vmaskmov(64, 6, 8);
+form MASKMOVDQU_RDI_XMM_XMM for MASKMOVDQU {
+    decoder "Maskmovdqu_rDI_xmm_xmm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering masked_memory;
+    operand 0 address address any : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+}
+form VMASKMOVDQU_RDI_XMM_XMM for VMASKMOVDQU {
+    decoder "VEX_Vmaskmovdqu_rDI_xmm_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering masked_memory;
+    operand 0 address address any : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+}
+form VMASKMOVPS_M128_XMM_XMM for VMASKMOVPS {
+    decoder "VEX_Vmaskmovps_m128_xmm_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering masked_memory;
+    operand 0 write mem any : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+}
+form VMASKMOVPS_XMM_XMM_M128 for VMASKMOVPS {
+    decoder "VEX_Vmaskmovps_xmm_xmm_m128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering masked_memory;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read mem any : bits<128>;
+}
+form VMASKMOVPS_M256_YMM_YMM for VMASKMOVPS {
+    decoder "VEX_Vmaskmovps_m256_ymm_ymm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering masked_memory;
+    operand 0 write mem any : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read reg vector : bits<256>;
+}
+form VMASKMOVPS_YMM_YMM_M256 for VMASKMOVPS {
+    decoder "VEX_Vmaskmovps_ymm_ymm_m256";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering masked_memory;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read mem any : bits<256>;
+}
+form VMASKMOVPD_M128_XMM_XMM for VMASKMOVPD {
+    decoder "VEX_Vmaskmovpd_m128_xmm_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering masked_memory;
+    operand 0 write mem any : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+}
+form VMASKMOVPD_XMM_XMM_M128 for VMASKMOVPD {
+    decoder "VEX_Vmaskmovpd_xmm_xmm_m128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering masked_memory;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read mem any : bits<128>;
+}
+form VMASKMOVPD_M256_YMM_YMM for VMASKMOVPD {
+    decoder "VEX_Vmaskmovpd_m256_ymm_ymm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering masked_memory;
+    operand 0 write mem any : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read reg vector : bits<256>;
+}
+form VMASKMOVPD_YMM_YMM_M256 for VMASKMOVPD {
+    decoder "VEX_Vmaskmovpd_ymm_ymm_m256";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering masked_memory;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read mem any : bits<256>;
+}
+form VPMASKMOVD_M128_XMM_XMM for VPMASKMOVD {
+    decoder "VEX_Vpmaskmovd_m128_xmm_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering masked_memory;
+    operand 0 write mem any : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+}
+form VPMASKMOVD_XMM_XMM_M128 for VPMASKMOVD {
+    decoder "VEX_Vpmaskmovd_xmm_xmm_m128";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering masked_memory;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read mem any : bits<128>;
+}
+form VPMASKMOVD_M256_YMM_YMM for VPMASKMOVD {
+    decoder "VEX_Vpmaskmovd_m256_ymm_ymm";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering masked_memory;
+    operand 0 write mem any : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read reg vector : bits<256>;
+}
+form VPMASKMOVD_YMM_YMM_M256 for VPMASKMOVD {
+    decoder "VEX_Vpmaskmovd_ymm_ymm_m256";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering masked_memory;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read mem any : bits<256>;
+}
+form VPMASKMOVQ_M128_XMM_XMM for VPMASKMOVQ {
+    decoder "VEX_Vpmaskmovq_m128_xmm_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering masked_memory;
+    operand 0 write mem any : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+}
+form VPMASKMOVQ_XMM_XMM_M128 for VPMASKMOVQ {
+    decoder "VEX_Vpmaskmovq_xmm_xmm_m128";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering masked_memory;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read mem any : bits<128>;
+}
+form VPMASKMOVQ_M256_YMM_YMM for VPMASKMOVQ {
+    decoder "VEX_Vpmaskmovq_m256_ymm_ymm";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering masked_memory;
+    operand 0 write mem any : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read reg vector : bits<256>;
+}
+form VPMASKMOVQ_YMM_YMM_M256 for VPMASKMOVQ {
+    decoder "VEX_Vpmaskmovq_ymm_ymm_m256";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering masked_memory;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read mem any : bits<256>;
+}

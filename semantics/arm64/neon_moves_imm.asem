@@ -1,0 +1,140 @@
+language asem 1.0;
+module arm64.neon_moves_imm;
+
+// AArch64 immediate moves (MOVK, MOVI/MVNI) and the AdvSIMD lane moves
+// (UMOV/SMOV, INS, the MOV aliases, DUP).
+
+// MOVK Rd, #imm{, LSL #s} -- clear the shifted 16-bit field (AndNot with
+// 0xFFFF << s) and merge the pre-shifted immediate (Or), leaving the rest of
+// Rd intact. The decoder pre-shifts the immediate, so `imm_of_operand(1)` is
+// already `imm << s`; the mask is built the same way via `operand_shift(1)`.
+pattern MOVK {
+    let rd      = read operand 0 : bits<dst_width>;
+    let mask    = const shl(0xffff, operand_shift(1)) : bits<dst_width>;
+    let cleared = binop andnot(rd, mask) : bits<dst_width>;
+    let imm     = const imm_of_operand(1) : bits<dst_width>;
+    let result  = binop or(cleared, imm) : bits<dst_width>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// MOVI Vd.<T>, #imm -- broadcast the per-element immediate to every lane. The
+// decoder pre-applies LSL, so the element value is `imm_of_operand(1)`; the
+// rarer MSL forms are not expanded.
+pattern MOVI {
+    let elem   = const imm_of_operand(1) : bits<elem_bits>;
+    let result = vec_broadcast(elem) lanes(elem_bits, lane_count);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// MVNI Vd.<T>, #imm -- MOVI, but the per-element immediate is inverted before
+// the broadcast.
+pattern MVNI {
+    let elem     = const imm_of_operand(1) : bits<elem_bits>;
+    let inverted = unop not(elem) : bits<elem_bits>;
+    let result   = vec_broadcast(inverted) lanes(elem_bits, lane_count);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// The element-indexed operand (`Vn.S[2]`) keeps the full 128-bit V register;
+// `operand_lane`/`operand_lane_bits` recover the lane index and element width
+// the decoder attaches to it.
+
+// UMOV Rd, Vn.<T>[i] -- move one lane to a general register, zero-extended.
+fragment lane_to_register_zext() {
+    let vn     = read operand 1 : bits<operand_width(1)>;
+    let elem   = vec_extract(vn, operand_lane(1)) : bits<operand_lane_bits(1)>;
+    let result = zext(elem) : bits<dst_width>;
+    write operand 0 <- result;
+}
+
+pattern UMOV {
+    expand lane_to_register_zext();
+    finish fallthrough;
+}
+
+// SMOV Rd, Vn.<T>[i] -- move one lane to a general register, sign-extended.
+pattern SMOV {
+    let vn     = read operand 1 : bits<operand_width(1)>;
+    let elem   = vec_extract(vn, operand_lane(1)) : bits<operand_lane_bits(1)>;
+    let result = sext(elem) : bits<dst_width>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// INS Vd.<T>[i], <Vn.<T>[j]|Rn> -- insert one element into a lane of Vd,
+// preserving the rest. The source is a vector lane (element form) or a
+// general register; either way the element has the destination lane's width.
+fragment insert_lane() {
+    let vd = read operand 0 : bits<operand_width(0)>;
+    static if operand_has_lane(1) {
+        let vn   = read operand 1 : bits<operand_width(1)>;
+        let elem = vec_extract(vn, operand_lane(1)) : bits<operand_lane_bits(0)>;
+    } else {
+        let elem = read operand 1 : bits<operand_lane_bits(0)>;
+    }
+    let result = vec_insert(vd, elem, operand_lane(0));
+    write operand 0 <- result;
+}
+
+pattern INS {
+    expand insert_lane();
+    finish fallthrough;
+}
+
+// farm64 reports both AdvSIMD INS encodings through their MOV alias. A
+// destination lane is the unambiguous discriminator: that form is INS. A
+// source lane without a destination lane is the `UMOV Wd, Vn.S[i]` /
+// `UMOV Xd, Vn.D[i]` alias or the scalar `DUP <V>d, Vn.T[i]` alias: both copy
+// the selected lane zero-extended to the destination (a SIMD destination
+// write clears the rest of the Q register). Ordinary register/immediate MOV
+// remains a bit-preserving copy.
+fragment copy_register() {
+    let value = read operand 1 : bits<dst_width>;
+    write operand 0 <- value;
+}
+
+pattern MOV {
+    static if operand_has_lane(0) {
+        expand insert_lane();
+        finish fallthrough;
+    } else {
+        static if operand_has_lane(1) {
+            expand lane_to_register_zext();
+            finish fallthrough;
+        } else {
+            expand copy_register();
+            finish fallthrough;
+        }
+    }
+}
+
+// DUP Vd.<T>, <Vn.<T>[i]|Rn> -- replicate one element (a vector lane or a
+// general register) across every lane of Vd, zero-extended to the full
+// destination register.
+fragment broadcast_lane() {
+    let vn     = read operand 1 : bits<operand_width(1)>;
+    let elem   = vec_extract(vn, operand_lane(1)) : bits<elem_bits>;
+    let bcast  = vec_broadcast(elem) lanes(elem_bits, lane_count);
+    let result = zext(bcast) : bits<operand_width(0)>;
+    write operand 0 <- result;
+}
+
+fragment broadcast_register() {
+    let elem   = read operand 1 : bits<elem_bits>;
+    let bcast  = vec_broadcast(elem) lanes(elem_bits, lane_count);
+    let result = zext(bcast) : bits<operand_width(0)>;
+    write operand 0 <- result;
+}
+
+pattern DUP {
+    static if operand_has_lane(1) {
+        expand broadcast_lane();
+        finish fallthrough;
+    } else {
+        expand broadcast_register();
+        finish fallthrough;
+    }
+}

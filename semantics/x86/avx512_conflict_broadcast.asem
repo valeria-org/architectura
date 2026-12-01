@@ -1,0 +1,318 @@
+language asem 1.0;
+module x86.avx512_conflict_broadcast;
+
+// VPCONFLICTD/Q: dst[j] contains the bit mask of earlier lanes equal to lane j.
+// The vector compare/reduce forms below deliberately mirror the handwritten
+// stream in archsem-x86/src/programs.rs, including its scratch-slot layout.
+
+// VPBROADCASTM* reads an opmask register as a scalar bit-vector, widens it to
+// the destination element width, and broadcasts that value to every lane.
+template vbroadcast_mask(read_bits: width, elem_bits: width, log2_lanes: width) {
+    let source = read operand 1 : bits<read_bits>;
+    let widened = zext(source) : bits<elem_bits>;
+    let result = vec_broadcast(widened) lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program VPBROADCASTMB2Q route "VPBROADCASTMB2Q" = vbroadcast_mask(8, 64, 6);
+program VPBROADCASTMW2D route "VPBROADCASTMW2D" = vbroadcast_mask(16, 32, 5);
+
+template vpconflict(elem_bits: width, log2_lanes: width) {
+    // EVEX embedded broadcast: when EVEX.b selects it, the memory source is a
+    // single {eb}-bit element replicated across every lane.
+    static if has_broadcast {
+        let broadcast_scalar = read operand 1 : bits<elem_bits>;
+        let source = vec_broadcast(broadcast_scalar) lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    } else {
+        let source = read operand 1 : bits<operand_width(0)>;
+    }
+    let result = const 0 : bits<operand_width(0)>;
+    let weights = const 0 : bits<operand_width(0)>;
+
+    static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+        let weight = const shl(1, lane) : bits<elem_bits>;
+        let weights = vec_insert(weights, weight, lane);
+    }
+
+    static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+        let lane_value = vec_extract(source, lane) : bits<elem_bits>;
+        let broadcast = vec_broadcast(lane_value)
+            lanes(elem_bits, shr(operand_width(0), log2_lanes));
+        let matches = vec_compare eq(broadcast, source)
+            lanes(elem_bits, shr(operand_width(0), log2_lanes));
+        let weighted = vec_binop and(matches, weights)
+            lanes(elem_bits, shr(operand_width(0), log2_lanes));
+        let conflict_mask = vec_reduce add(weighted)
+            lanes(elem_bits, shr(operand_width(0), log2_lanes));
+        let earlier = const sub(shl(1, lane), 1) : bits<elem_bits>;
+        let masked = binop and(conflict_mask, earlier) : bits<elem_bits>;
+        let result = vec_insert(result, masked, lane);
+    }
+
+    write masked operand 0 <- result
+        lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    finish fallthrough;
+}
+
+program VPCONFLICTD route "VPCONFLICTD" = vpconflict(32, 5);
+program VPCONFLICTQ route "VPCONFLICTQ" = vpconflict(64, 6);
+
+// VP2INTERSECTD/Q (vp2intersectd:vp2intersectq.pdf) write an even/odd pair of
+// mask registers.  The adapter presents the pair as operand 0 (the even
+// register, `dest_mask_reg_id & ~1`) and operand 3 (the odd one).  Bit i of
+// the first is set when SRC1 element i equals any SRC2 element; bit j of the
+// second when SRC2 element j equals any SRC1 element.  Both registers are
+// cleared above KL first (`maskregs[..][MAX_KL-1:0] := 0`), so each is written
+// whole.  EVEX.aaa/z must be zero: there is no write mask.  `matched` gathers,
+// per SRC2 lane, whether any SRC1 element hit it; the outer loop is over SRC1
+// lanes, which is the SDM's double loop with the inner one done lane-parallel.
+template vp2intersect(elem_bits: width, log2_lanes: width) {
+    let lhs = read operand 1 : bits<operand_width(1)>;
+    static if has_broadcast {
+        let scalar = read operand 2 : bits<elem_bits>;
+        let rhs = vec_broadcast(scalar) lanes(elem_bits, shr(operand_width(1), log2_lanes));
+    } else {
+        let rhs = read operand 2 : bits<operand_width(1)>;
+    }
+    let first = const 0 : bits<64>;
+    let matched = const 0 : bits<operand_width(1)>;
+    let zero = const 0 : bits<elem_bits>;
+    static for lane in 0 .. shr(operand_width(1), log2_lanes) {
+        let element = vec_extract(lhs, lane) : bits<elem_bits>;
+        let splat = vec_broadcast(element) lanes(elem_bits, shr(operand_width(1), log2_lanes));
+        let equal = vec_compare eq(splat, rhs) lanes(elem_bits, shr(operand_width(1), log2_lanes));
+        let matched = vec_binop or(matched, equal) lanes(elem_bits, shr(operand_width(1), log2_lanes));
+        let any_lane = vec_reduce umax(equal) lanes(elem_bits, shr(operand_width(1), log2_lanes));
+        let hit = cmp ne(any_lane, zero);
+        let hit_wide = zext(hit) : bits<64>;
+        let position = const lane : bits<64>;
+        let hit_bit = binop shl(hit_wide, position) : bits<64>;
+        let first = binop or(first, hit_bit) : bits<64>;
+    }
+    let second = const 0 : bits<64>;
+    static for lane in 0 .. shr(operand_width(1), log2_lanes) {
+        let lane_match = vec_extract(matched, lane) : bits<elem_bits>;
+        let hit = cmp ne(lane_match, zero);
+        let hit_wide = zext(hit) : bits<64>;
+        let position = const lane : bits<64>;
+        let hit_bit = binop shl(hit_wide, position) : bits<64>;
+        let second = binop or(second, hit_bit) : bits<64>;
+    }
+    write operand 0 <- first;
+    write operand 3 <- second;
+    finish fallthrough;
+}
+
+program VP2INTERSECTD route "VP2INTERSECTD" = vp2intersect(32, 5);
+program VP2INTERSECTQ route "VP2INTERSECTQ" = vp2intersect(64, 6);
+form VPBROADCASTMB2Q_XMM for VPBROADCASTMB2Q {
+    decoder "EVEX_Vpbroadcastmb2q_xmm_kr";
+    family evex;
+    modes(32, 64);
+    features(avx512cd, avx512vl);
+    lowering vector_mask_broadcast;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg mask : bits<8>;
+}
+form VPBROADCASTMB2Q_YMM for VPBROADCASTMB2Q {
+    decoder "EVEX_Vpbroadcastmb2q_ymm_kr";
+    family evex;
+    modes(32, 64);
+    features(avx512cd, avx512vl);
+    lowering vector_mask_broadcast;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg mask : bits<8>;
+}
+form VPBROADCASTMB2Q_ZMM for VPBROADCASTMB2Q {
+    decoder "EVEX_Vpbroadcastmb2q_zmm_kr";
+    family evex;
+    modes(32, 64);
+    features(avx512cd);
+    lowering vector_mask_broadcast;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg mask : bits<8>;
+}
+form VPBROADCASTMW2D_XMM for VPBROADCASTMW2D {
+    decoder "EVEX_Vpbroadcastmw2d_xmm_kr";
+    family evex;
+    modes(32, 64);
+    features(avx512cd, avx512vl);
+    lowering vector_mask_broadcast;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg mask : bits<16>;
+}
+form VPBROADCASTMW2D_YMM for VPBROADCASTMW2D {
+    decoder "EVEX_Vpbroadcastmw2d_ymm_kr";
+    family evex;
+    modes(32, 64);
+    features(avx512cd, avx512vl);
+    lowering vector_mask_broadcast;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg mask : bits<16>;
+}
+form VPBROADCASTMW2D_ZMM for VPBROADCASTMW2D {
+    decoder "EVEX_Vpbroadcastmw2d_zmm_kr";
+    family evex;
+    modes(32, 64);
+    features(avx512cd);
+    lowering vector_mask_broadcast;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg mask : bits<16>;
+}
+form VPCONFLICTD_XMM for VPCONFLICTD {
+    decoder "EVEX_Vpconflictd_xmm_k1z_xmmm128b32";
+    family evex;
+    modes(32, 64);
+    features(avx512cd, avx512vl);
+    lowering vector_conflict;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    alternative operand 1 mem any : bits<32>;
+    evex_b broadcast operand 1 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VPCONFLICTD_YMM for VPCONFLICTD {
+    decoder "EVEX_Vpconflictd_ymm_k1z_ymmm256b32";
+    family evex;
+    modes(32, 64);
+    features(avx512cd, avx512vl);
+    lowering vector_conflict;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    alternative operand 1 mem any : bits<32>;
+    evex_b broadcast operand 1 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VPCONFLICTD_ZMM for VPCONFLICTD {
+    decoder "EVEX_Vpconflictd_zmm_k1z_zmmm512b32";
+    family evex;
+    modes(32, 64);
+    features(avx512cd);
+    lowering vector_conflict;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    alternative operand 1 mem any : bits<32>;
+    evex_b broadcast operand 1 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VPCONFLICTQ_XMM for VPCONFLICTQ {
+    decoder "EVEX_Vpconflictq_xmm_k1z_xmmm128b64";
+    family evex;
+    modes(32, 64);
+    features(avx512cd, avx512vl);
+    lowering vector_conflict;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    alternative operand 1 mem any : bits<64>;
+    evex_b broadcast operand 1 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VPCONFLICTQ_YMM for VPCONFLICTQ {
+    decoder "EVEX_Vpconflictq_ymm_k1z_ymmm256b64";
+    family evex;
+    modes(32, 64);
+    features(avx512cd, avx512vl);
+    lowering vector_conflict;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    alternative operand 1 mem any : bits<64>;
+    evex_b broadcast operand 1 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VPCONFLICTQ_ZMM for VPCONFLICTQ {
+    decoder "EVEX_Vpconflictq_zmm_k1z_zmmm512b64";
+    family evex;
+    modes(32, 64);
+    features(avx512cd);
+    lowering vector_conflict;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    alternative operand 1 mem any : bits<64>;
+    evex_b broadcast operand 1 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VP2INTERSECTD_XMM for VP2INTERSECTD {
+    decoder "EVEX_Vp2intersectd_kp1_xmm_xmmm128b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512_vp2intersect);
+    lowering vector_intersect;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 write reg mask : bits<64>;
+    evex_b broadcast operand 2 bits<32> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VP2INTERSECTD_YMM for VP2INTERSECTD {
+    decoder "EVEX_Vp2intersectd_kp1_ymm_ymmm256b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512_vp2intersect);
+    lowering vector_intersect;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 write reg mask : bits<64>;
+    evex_b broadcast operand 2 bits<32> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VP2INTERSECTD_ZMM for VP2INTERSECTD {
+    decoder "EVEX_Vp2intersectd_kp1_zmm_zmmm512b32";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512_vp2intersect);
+    lowering vector_intersect;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    operand 3 write reg mask : bits<64>;
+    evex_b broadcast operand 2 bits<32> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VP2INTERSECTQ_XMM for VP2INTERSECTQ {
+    decoder "EVEX_Vp2intersectq_kp1_xmm_xmmm128b64";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512_vp2intersect);
+    lowering vector_intersect;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 write reg mask : bits<64>;
+    evex_b broadcast operand 2 bits<64> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VP2INTERSECTQ_YMM for VP2INTERSECTQ {
+    decoder "EVEX_Vp2intersectq_kp1_ymm_ymmm256b64";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512_vp2intersect);
+    lowering vector_intersect;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 write reg mask : bits<64>;
+    evex_b broadcast operand 2 bits<64> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VP2INTERSECTQ_ZMM for VP2INTERSECTQ {
+    decoder "EVEX_Vp2intersectq_kp1_zmm_zmmm512b64";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512_vp2intersect);
+    lowering vector_intersect;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    operand 3 write reg mask : bits<64>;
+    evex_b broadcast operand 2 bits<64> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}

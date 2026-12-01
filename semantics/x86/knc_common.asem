@@ -1,0 +1,345 @@
+language asem 1.0;
+module x86.knc_common;
+// Shared Knights Corner declarations: the MVEX.EH eviction hint, the register
+// swizzles, the up-conversion stages of the load-op sources and the write-mask
+// lane test. Imported by the `knc_*.asem` units; this file defines no programs.
+
+// MVEX.EH on a memory operand (KNC ISA §2.2, Table 2.1): a non-temporal
+// eviction hint for the access. The processor may implement it in any way,
+// including ignoring it, so it carries no data, never faults, and is modeled
+// as a cache-policy hint event on the operand's address, like PREFETCHNTA.
+opaque intrinsic knc_eviction_hint {
+    identity: "x86.knc.eviction_hint";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: prefetch;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: never;
+        }
+    };
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// Register swizzle of `src_reg` (sixteen 32-bit elements) into `src` (KNC ISA
+// Table 2.2): within each 4-element block `dcba`, {cdab} swaps inner pairs,
+// {badc} swaps with two-away, {dacb} rotates a->b->c->a (result `d a c b`),
+// and {aaaa}..{dddd} replicate one element. {dcba} is the identity.
+fragment knc_swizzle32(src_reg: value) -> (src) {
+    static if mvex_swizzle_cdab {
+        let src = const 0 : bits<512>;
+        static for lane in 0 .. 16 {
+            let swizzled = vec_extract(src_reg, xor(lane, 1)) : bits<32>;
+            let src = vec_insert(src, swizzled, lane);
+        }
+    } else {
+        static if mvex_swizzle_badc {
+            let src = const 0 : bits<512>;
+            static for lane in 0 .. 16 {
+                let swizzled = vec_extract(src_reg, xor(lane, 2)) : bits<32>;
+                let src = vec_insert(src, swizzled, lane);
+            }
+        } else {
+            static if mvex_swizzle_dacb {
+                // Element i of each block takes source element
+                // (0xC9 >> 2i) & 3: 0<-b, 1<-c, 2<-a, 3<-d.
+                let src = const 0 : bits<512>;
+                static for lane in 0 .. 16 {
+                    let swizzled = vec_extract(src_reg, add(sub(lane, and(lane, 3)), and(shr(201, mul(2, and(lane, 3))), 3))) : bits<32>;
+                    let src = vec_insert(src, swizzled, lane);
+                }
+            } else {
+                static if mvex_swizzle_aaaa {
+                    let src = const 0 : bits<512>;
+                    static for lane in 0 .. 16 {
+                        let swizzled = vec_extract(src_reg, sub(lane, and(lane, 3))) : bits<32>;
+                        let src = vec_insert(src, swizzled, lane);
+                    }
+                } else {
+                    static if mvex_swizzle_bbbb {
+                        let src = const 0 : bits<512>;
+                        static for lane in 0 .. 16 {
+                            let swizzled = vec_extract(src_reg, add(sub(lane, and(lane, 3)), 1)) : bits<32>;
+                            let src = vec_insert(src, swizzled, lane);
+                        }
+                    } else {
+                        static if mvex_swizzle_cccc {
+                            let src = const 0 : bits<512>;
+                            static for lane in 0 .. 16 {
+                                let swizzled = vec_extract(src_reg, add(sub(lane, and(lane, 3)), 2)) : bits<32>;
+                                let src = vec_insert(src, swizzled, lane);
+                            }
+                        } else {
+                            static if mvex_swizzle_dddd {
+                                let src = const 0 : bits<512>;
+                                static for lane in 0 .. 16 {
+                                    let swizzled = vec_extract(src_reg, add(sub(lane, and(lane, 3)), 3)) : bits<32>;
+                                    let src = vec_insert(src, swizzled, lane);
+                                }
+                            } else {
+                                let src = snapshot(src_reg) : bits<512>;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Register swizzle of `src_reg` (eight 64-bit elements) into `src` (KNC ISA
+// Table 2.3): the Table 2.2 permutations over 4-element (256-bit) blocks.
+fragment knc_swizzle64(src_reg: value) -> (src) {
+    static if mvex_swizzle_cdab {
+        let src = const 0 : bits<512>;
+        static for lane in 0 .. 8 {
+            let swizzled = vec_extract(src_reg, xor(lane, 1)) : bits<64>;
+            let src = vec_insert(src, swizzled, lane);
+        }
+    } else {
+        static if mvex_swizzle_badc {
+            let src = const 0 : bits<512>;
+            static for lane in 0 .. 8 {
+                let swizzled = vec_extract(src_reg, xor(lane, 2)) : bits<64>;
+                let src = vec_insert(src, swizzled, lane);
+            }
+        } else {
+            static if mvex_swizzle_dacb {
+                let src = const 0 : bits<512>;
+                static for lane in 0 .. 8 {
+                    let swizzled = vec_extract(src_reg, add(sub(lane, and(lane, 3)), and(shr(201, mul(2, and(lane, 3))), 3))) : bits<64>;
+                    let src = vec_insert(src, swizzled, lane);
+                }
+            } else {
+                static if mvex_swizzle_aaaa {
+                    let src = const 0 : bits<512>;
+                    static for lane in 0 .. 8 {
+                        let swizzled = vec_extract(src_reg, sub(lane, and(lane, 3))) : bits<64>;
+                        let src = vec_insert(src, swizzled, lane);
+                    }
+                } else {
+                    static if mvex_swizzle_bbbb {
+                        let src = const 0 : bits<512>;
+                        static for lane in 0 .. 8 {
+                            let swizzled = vec_extract(src_reg, add(sub(lane, and(lane, 3)), 1)) : bits<64>;
+                            let src = vec_insert(src, swizzled, lane);
+                        }
+                    } else {
+                        static if mvex_swizzle_cccc {
+                            let src = const 0 : bits<512>;
+                            static for lane in 0 .. 8 {
+                                let swizzled = vec_extract(src_reg, add(sub(lane, and(lane, 3)), 2)) : bits<64>;
+                                let src = vec_insert(src, swizzled, lane);
+                            }
+                        } else {
+                            static if mvex_swizzle_dddd {
+                                let src = const 0 : bits<512>;
+                                static for lane in 0 .. 8 {
+                                    let swizzled = vec_extract(src_reg, add(sub(lane, and(lane, 3)), 3)) : bits<64>;
+                                    let src = vec_insert(src, swizzled, lane);
+                                }
+                            } else {
+                                let src = snapshot(src_reg) : bits<512>;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Si32(zmm/m) of operand 1 into `src` (KNC ISA §2.2.1 Tables 2.2 and 2.5).
+fragment knc_si32_op1() -> (src) {
+    static if operand_is_memory(1) {
+        static if mvex_broadcast_1 {
+            let src_b1 = read operand 1 : bits<32>;
+            let src = vec_broadcast(src_b1) lanes(32, 16);
+        } else {
+            static if mvex_broadcast_4 {
+                let src_b4 = read operand 1 : bits<128>;
+                let src = vec_broadcast(src_b4) lanes(128, 4);
+            } else {
+                static if mvex_uint8 {
+                    let src_u8 = read operand 1 : bits<128>;
+                    let src = vec_resize unsigned(src_u8) from(8) lanes(32, 16);
+                } else {
+                    static if mvex_sint8 {
+                        let src_s8 = read operand 1 : bits<128>;
+                        let src = vec_resize signed(src_s8) from(8) lanes(32, 16);
+                    } else {
+                        static if mvex_uint16 {
+                            let src_u16 = read operand 1 : bits<256>;
+                            let src = vec_resize unsigned(src_u16) from(16) lanes(32, 16);
+                        } else {
+                            static if mvex_sint16 {
+                                let src_s16 = read operand 1 : bits<256>;
+                                let src = vec_resize signed(src_s16) from(16) lanes(32, 16);
+                            } else {
+                                let src = read operand 1 : bits<512>;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        static if mvex_eviction_hint {
+            let evict_address = effective_address operand 1;
+            opaque () = knc_eviction_hint(evict_address) : bits<1>;
+        }
+    } else {
+        let src_reg = read operand 1 : bits<512>;
+        let src = knc_swizzle32(src_reg);
+    }
+}
+
+// Si32(zmm/m) of operand 2 (KNC ISA §2.2.1 Tables 2.2 and 2.5) into `src`,
+// sixteen 32-bit elements. A register source is swizzled within each 128-bit
+// block; a memory source is either full, broadcast ({1to16}: one element,
+// {4to16}: one 128-bit block), or up-converted from 8/16-bit integers.
+// Conversion and swizzle are never combined (the decoder rejects reserved
+// selectors).
+fragment knc_si32_op2() -> (src) {
+    static if operand_is_memory(2) {
+        static if mvex_broadcast_1 {
+            let src_b1 = read operand 2 : bits<32>;
+            let src = vec_broadcast(src_b1) lanes(32, 16);
+        } else {
+            static if mvex_broadcast_4 {
+                let src_b4 = read operand 2 : bits<128>;
+                let src = vec_broadcast(src_b4) lanes(128, 4);
+            } else {
+                static if mvex_uint8 {
+                    let src_u8 = read operand 2 : bits<128>;
+                    let src = vec_resize unsigned(src_u8) from(8) lanes(32, 16);
+                } else {
+                    static if mvex_sint8 {
+                        let src_s8 = read operand 2 : bits<128>;
+                        let src = vec_resize signed(src_s8) from(8) lanes(32, 16);
+                    } else {
+                        static if mvex_uint16 {
+                            let src_u16 = read operand 2 : bits<256>;
+                            let src = vec_resize unsigned(src_u16) from(16) lanes(32, 16);
+                        } else {
+                            static if mvex_sint16 {
+                                let src_s16 = read operand 2 : bits<256>;
+                                let src = vec_resize signed(src_s16) from(16) lanes(32, 16);
+                            } else {
+                                let src = read operand 2 : bits<512>;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        static if mvex_eviction_hint {
+            let evict_address = effective_address operand 2;
+            opaque () = knc_eviction_hint(evict_address) : bits<1>;
+        }
+    } else {
+        let src_reg = read operand 2 : bits<512>;
+        let src = knc_swizzle32(src_reg);
+    }
+}
+
+// Sf64(zmm/m) of operand 1 into `src`, eight 64-bit elements (KNC ISA
+// §2.2.1 Table 2.3 and the Sf64 up-conversion table of each page): register
+// sources swizzle within 256-bit blocks; memory is full, {1to8} or {4to8}.
+// Sf64 has no data conversions (reserved selectors are rejected by the
+// decoder).
+fragment knc_s64_op1() -> (src) {
+    static if operand_is_memory(1) {
+        static if mvex_broadcast_1 {
+            let src_b1 = read operand 1 : bits<64>;
+            let src = vec_broadcast(src_b1) lanes(64, 8);
+        } else {
+            static if mvex_broadcast_4 {
+                let src_b4 = read operand 1 : bits<256>;
+                let src = vec_broadcast(src_b4) lanes(256, 2);
+            } else {
+                let src = read operand 1 : bits<512>;
+            }
+        }
+        static if mvex_eviction_hint {
+            let evict_address = effective_address operand 1;
+            opaque () = knc_eviction_hint(evict_address) : bits<1>;
+        }
+    } else {
+        let src_reg = read operand 1 : bits<512>;
+        let src = knc_swizzle64(src_reg);
+    }
+}
+
+// Si64(zmm/m) of operand 2 into `src`, eight 64-bit elements (KNC ISA §2.2.1
+// Table 2.3 and the Si64 up-conversion table of each page): a register source
+// is swizzled within each 256-bit block of four elements with the Table 2.2
+// formulas; a memory source is full, {1to8} (one element) or {4to8} (one
+// 256-bit block). Si64 has no data conversions (reserved selectors are
+// rejected by the decoder).
+fragment knc_s64_op2() -> (src) {
+    static if operand_is_memory(2) {
+        static if mvex_broadcast_1 {
+            let src_b1 = read operand 2 : bits<64>;
+            let src = vec_broadcast(src_b1) lanes(64, 8);
+        } else {
+            static if mvex_broadcast_4 {
+                let src_b4 = read operand 2 : bits<256>;
+                let src = vec_broadcast(src_b4) lanes(256, 2);
+            } else {
+                let src = read operand 2 : bits<512>;
+            }
+        }
+        static if mvex_eviction_hint {
+            let evict_address = effective_address operand 2;
+            opaque () = knc_eviction_hint(evict_address) : bits<1>;
+        }
+    } else {
+        let src_reg = read operand 2 : bits<512>;
+        let src = knc_swizzle64(src_reg);
+    }
+}
+
+// Operand 1 read whole, for pages that allow no SwizzUpConv (any other
+// selector is #UD, which the decoder rejects). A memory form still carries
+// the MVEX.EH eviction hint.
+fragment knc_plain_op1() -> (src) {
+    let src = read operand 1 : bits<512>;
+    static if operand_is_memory(1) {
+        static if mvex_eviction_hint {
+            let evict_address = effective_address operand 1;
+            opaque () = knc_eviction_hint(evict_address) : bits<1>;
+        }
+    }
+}
+
+// Bit `lane` of the 16-bit write mask `mask` as a one-bit `active`.
+fragment knc_lane_active(mask: value) -> (active) {
+    let active_lane = const lane : bits<64>;
+    let active_bits = binop lshr(mask, active_lane) : bits<64>;
+    let active = trunc(active_bits) : bits<1>;
+}

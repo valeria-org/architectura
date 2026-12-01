@@ -1,0 +1,298 @@
+language asem 1.0;
+module arm64.sysptr_pointer;
+
+// Scalar checked-pointer arithmetic (FEAT_CPA `ADDPT`/`SUBPT`/`MADDPT`/
+// `MSUBPT`) and the MTE tag data-processing instructions (`ADDG`/`SUBG`,
+// `SUBP`/`SUBPS`, `GMI`, `IRG`). The value and flag graphs are ordinary
+// integer dataflow; guest bindings only expose control state (EffectiveCPTA/
+// CPTM, GCR_EL1.Exclude and IsMTEEnabled) or IRG's randomly chosen tag, never
+// an instruction's final pointer result. Operands follow the decoder: 0 is
+// Xd, 1 is Xn|SP, 2 is Xm (or the immediate offset), 3 is Xa or the tag
+// offset. `archsem_arm64::pointer` selects the route.
+
+opaque intrinsic cpa_controls {
+    identity: "aarch64.cpa.controls";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic mte_tag_controls {
+    identity: "aarch64.mte.tag.controls";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic mte_access {
+    identity: "aarch64.mte.access";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic mte_choose_tag_or_zero {
+    identity: "aarch64.mte.choose_tag_or_zero";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    default_output: value choice(entropy, produced_value);
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: (output(0) entropy produced_value);
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (entropy);
+        facets: (external, ordering, registers, flags, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// PointerCheckAtEL: a result whose top byte differs from the pointer's, or
+// whose pointer had bit 54 != bit 55, fails the pointer check when
+// EffectiveCPTA is set; MADDPT/MSUBPT also fail on a signed 64-bit
+// multiplication overflow when EffectiveCPTM is set. A failing result keeps
+// the pointer's bits 63:55, its own bits 53:0, and bit 54 = NOT pointer<55>,
+// so a later dereference faults.
+fragment pointer_check(result: inout bits<64>, pointer: bits<64>, overflow: inout bits<1>, pointer_checks: bits<1>, multiply_checks: bits<1>) {
+    let bit54 = vec_extract(pointer, 54) : bits<1>;
+    let bit55 = vec_extract(pointer, 55) : bits<1>;
+    let non_canonical = cmp ne(bit54, bit55);
+    let top_shift = const 56 : bits<64>;
+    let result_top = binop lshr(result, top_shift) : bits<64>;
+    let pointer_top = binop lshr(pointer, top_shift) : bits<64>;
+    let top_changed = cmp ne(result_top, pointer_top);
+    let pointer_failed = binop or(non_canonical, top_changed) : bits<1>;
+    let pointer_failed = binop and(pointer_failed, pointer_checks) : bits<1>;
+    let overflow = binop and(overflow, multiply_checks) : bits<1>;
+    let failed = binop or(overflow, pointer_failed) : bits<1>;
+    let high_mask = const -36028797018963968 : bits<64>;
+    let poisoned = binop and(pointer, high_mask) : bits<64>;
+    let low_mask = const 18014398509481983 : bits<64>;
+    let low = binop and(result, low_mask) : bits<64>;
+    let poisoned = binop or(poisoned, low) : bits<64>;
+    let flip = unop not(bit55) : bits<1>;
+    let flip = zext(flip) : bits<64>;
+    let flip_shift = const 54 : bits<64>;
+    let flip = binop shl(flip, flip_shift) : bits<64>;
+    let poisoned = binop or(poisoned, flip) : bits<64>;
+    let result = select(failed, poisoned, result);
+}
+
+// `ADDPT`/`SUBPT Xd, Xn|SP, Xm{, LSL #amount}` and
+// `MADDPT`/`MSUBPT Xd, Xn, Xm, Xa`: Op is add or sub.
+template checked<Op: binop>(multiply: width) @identity("aarch64.pointer.scalar") {
+    let base = read operand 1 : bits<64>;
+    let index = read operand 2 : bits<64>;
+    opaque (controls) = cpa_controls() : bits<2>;
+    let pointer_checks = vec_extract(controls, 0) : bits<1>;
+    let multiply_checks = vec_extract(controls, 1) : bits<1>;
+    let overflow = const 0 : bits<1>;
+    static if multiply {
+        // Xa is the pointer; Xn * Xm is the signed 64-bit scaled offset.
+        let pointer = read operand 3 : bits<64>;
+        let product = sext(base) : bits<128>;
+        let multiplier = sext(index) : bits<128>;
+        let product = binop mul(product, multiplier) : bits<128>;
+        let scaled = trunc(product) : bits<64>;
+        let scaled_wide = sext(scaled) : bits<128>;
+        let overflow = cmp ne(product, scaled_wide);
+        let result = binop Op(pointer, scaled) : bits<64>;
+    } else {
+        let shift = const operand_shift(2) : bits<64>;
+        let index = binop shl(index, shift) : bits<64>;
+        let result = binop Op(base, index) : bits<64>;
+        let pointer = snapshot(base) : bits<64>;
+    }
+    expand pointer_check(inout result, pointer, inout overflow, pointer_checks, multiply_checks);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// ChooseNonExcludedTag: with no tag offset the first permitted tag at or
+// after the input tag; otherwise the offset-th permitted tag after it,
+// wrapping among the permitted tags. No permitted tag, or MTE disabled,
+// yields tag 0.
+fragment choose_tag(tag: value, exclude: bits<16>, tag_offset: bits<4>, mte_enabled: bits<1>) {
+    let permitted = unop not(exclude) : bits<16>;
+    let permitted = unop popcnt(permitted) : bits<16>;
+    let zero = const 0 : bits<16>;
+    let any_permitted = cmp ne(permitted, zero);
+    let one = const 1 : bits<16>;
+    let permitted = binop umax(permitted, one) : bits<16>;
+    let target = zext(tag_offset) : bits<16>;
+    let zero = const 0 : bits<16>;
+    let advance = cmp ne(target, zero);
+    let one = const 1 : bits<16>;
+    let target = binop sub(target, one) : bits<16>;
+    let target = binop urem(target, permitted) : bits<16>;
+    let target = binop add(target, one) : bits<16>;
+    let target = select(advance, target, one);
+    let start = zext(advance) : bits<16>;
+    let seen = const 0 : bits<16>;
+    let chosen = const 0 : bits<4>;
+    let tag = zext(tag) : bits<16>;
+    static for step in 0 .. 16 {
+        let candidate = const step : bits<16>;
+        let candidate = binop add(candidate, start) : bits<16>;
+        let candidate = binop add(candidate, tag) : bits<16>;
+        let nibble = const 15 : bits<16>;
+        let candidate = binop and(candidate, nibble) : bits<16>;
+        let allowed = binop lshr(exclude, candidate) : bits<16>;
+        let allowed = trunc(allowed) : bits<1>;
+        let allowed = unop not(allowed) : bits<1>;
+        let counted = zext(allowed) : bits<16>;
+        let seen = binop add(seen, counted) : bits<16>;
+        let hit = cmp eq(seen, target);
+        let hit = binop and(hit, allowed) : bits<1>;
+        let candidate = trunc(candidate) : bits<4>;
+        let chosen = select(hit, candidate, chosen);
+    }
+    let any_permitted = binop and(any_permitted, mte_enabled) : bits<1>;
+    let no_tag = const 0 : bits<4>;
+    let tag = select(any_permitted, chosen, no_tag);
+}
+
+// Replace the logical address tag, bits 59:56, with `tag`.
+fragment insert_tag(result: inout bits<64>, tag: bits<4>) {
+    let tag_mask = const -1080863910568919041 : bits<64>;
+    let result = binop and(result, tag_mask) : bits<64>;
+    let tag_bits = zext(tag) : bits<64>;
+    let tag_shift = const 56 : bits<64>;
+    let tag_bits = binop shl(tag_bits, tag_shift) : bits<64>;
+    let result = binop or(result, tag_bits) : bits<64>;
+}
+
+// `ADDG`/`SUBG Xd|SP, Xn|SP, #uimm6, #uimm4`: Op is add or sub of the
+// 16-byte-scaled offset; the tag advances by the tag offset.
+template tag_add<Op: binop>() @identity("aarch64.pointer.scalar") @no_hoist {
+    let base = read operand 1 : bits<64>;
+    let offset = read operand 2 : bits<64>;
+    opaque (controls) = mte_tag_controls() : bits<17>;
+    let exclude = trunc(controls) : bits<16>;
+    let mte_enabled = vec_extract(controls, 16) : bits<1>;
+    let tag_offset = read operand 3 : bits<4>;
+    let tag = vec_extract(base, 14) : bits<4>;
+    expand choose_tag(tag, exclude, tag_offset, mte_enabled);
+    let result = binop Op(base, offset) : bits<64>;
+    expand insert_tag(inout result, tag);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// `SUBP`/`SUBPS Xd, Xn|SP, Xm|SP`: the difference of the sign-extended
+// 56-bit addresses; `SUBPS` also sets NZCV as a 64-bit subtraction.
+template subtract_pointers(flags: width) @identity("aarch64.pointer.scalar") {
+    let base = read operand 1 : bits<64>;
+    let other = read operand 2 : bits<64>;
+    opaque () = mte_access() : bits<1>;
+    let base = trunc(base) : bits<56>;
+    let base = sext(base) : bits<64>;
+    let other = trunc(other) : bits<56>;
+    let other = sext(other) : bits<64>;
+    let result = binop sub(base, other) : bits<64>;
+    static if flags {
+        emit_flags sub(result: result, a: base, b: other) : bits<64>;
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// `GMI Xd, Xn|SP, Xm`: Xm with the bit for Xn's allocation tag set.
+template tag_mask() @identity("aarch64.pointer.scalar") {
+    let base = read operand 1 : bits<64>;
+    let exclude = read operand 2 : bits<64>;
+    opaque () = mte_access() : bits<1>;
+    let tag = vec_extract(base, 14) : bits<4>;
+    let tag = zext(tag) : bits<64>;
+    let tag_bit = const 1 : bits<64>;
+    let tag_bit = binop shl(tag_bit, tag) : bits<64>;
+    let result = binop or(exclude, tag_bit) : bits<64>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// `IRG Xd|SP, Xn|SP{, Xm}`: insert a random permitted tag
+// (ChooseRandomNonExcludedTag over Xm[15:0] | GCR_EL1.Exclude). The binding
+// keeps RRND, the RGSR seed/tag updates, the disabled-MTE zero tag and the
+// entropy dependence.
+template random_tag() @identity("aarch64.pointer.scalar") {
+    let base = read operand 1 : bits<64>;
+    static if operand_count >= 3 {
+        let exclude = read operand 2 : bits<64>;
+    } else {
+        let exclude = const 0 : bits<64>;
+    }
+    let exclude_mask = trunc(exclude) : bits<16>;
+    opaque (tag) = mte_choose_tag_or_zero(exclude_mask) : bits<4>;
+    let result = snapshot(base) : bits<64>;
+    expand insert_tag(inout result, tag);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program ADDPT @slots(64) route "ADDPT" = checked<add>(0);
+program SUBPT @slots(64) route "SUBPT" = checked<sub>(0);
+program MADDPT @slots(64) route "MADDPT" = checked<add>(1);
+program MSUBPT @slots(64) route "MSUBPT" = checked<sub>(1);
+program ADDG @slots(64) route "ADDG" = tag_add<add>();
+program SUBG @slots(64) route "SUBG" = tag_add<sub>();
+program SUBP @slots(64) route "SUBP" = subtract_pointers(0);
+program SUBPS @slots(64) route "SUBPS" = subtract_pointers(1);
+program GMI @slots(64) route "GMI" = tag_mask();
+program IRG @slots(64) route "IRG" = random_tag();

@@ -1,0 +1,472 @@
+language asem 1.0;
+module arm64.fp_scale_pow2;
+import "sve_common.asem";
+import "fp_common.asem";
+// FSCALE/BFSCALE (FEAT_FP8 Advanced SIMD, SVE2 and SME2 forms), Arm 2026-03
+// pseudocode FPScale: an exact power-of-two scale of each element by the
+// signed integer in the matching element of the second source. Integer
+// normalization and rounding preserve every FPCR control (FIZ/AH/FZ/FZ16,
+// DN, RMode) and produce the ARM status word per element. Subnormal inputs
+// flush under FZ/FZ16 (or FIZ), output flush follows FZ; under AH the flushed
+// result keeps its sign and reports no inexact.
+// Decoder plumbing selects `FSCALE.*`/`BFSCALE.*` by form and arrangement.
+
+// Bit 0 BF16 (B16B16), bit 1 non-fixed, bits 8..9 fixed/SVE/SME: resolves the
+// optional instruction feature and FP access without reading FPMR.
+opaque intrinsic access {
+    identity: "aarch64.fp.scale.access";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// Metadata, VL, Pg, FPCR, four old destinations, four sources/scales, and four
+// 4096-bit ARM-status traces. Bit 29 of each trace word marks output flush:
+// UFC is cumulative, but cannot cause an underflow trap in that case. The
+// binding strips trace metadata and delivers enabled guest exceptions.
+opaque intrinsic effects {
+    identity: "aarch64.fp.scale.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+fragment scale_element(a: value, b: value, ah: value, fiz: value, fz: value, dn: value, ufe: value, rmode: value) -> (result, status) {
+    let sig = zext(a) : bits<128>;
+    let sign = vec_extract(a, lit(sub(bits, 1))) : bits<1>;
+    let tmp = const lit(sub(shl(1, frac), 1)) : bits<128>;
+    let sig = binop and(sig, tmp) : bits<128>;
+    let exp = zext(a) : bits<128>;
+    let tmp = const frac : bits<128>;
+    let exp = binop lshr(exp, tmp) : bits<128>;
+    let tmp = const lit(sub(shl(1, expbits), 1)) : bits<128>;
+    let exp = binop and(exp, tmp) : bits<128>;
+    let nan = cmp eq(exp, tmp);
+    let tmp = const 0 : bits<128>;
+    let infinite = cmp eq(sig, tmp);
+    let infinite = binop and(infinite, nan) : bits<1>;
+    let snan = cmp ne(sig, tmp);
+    let nan = binop and(nan, snan) : bits<1>;
+    let snan = vec_extract(a, lit(sub(frac, 1))) : bits<1>;
+    let snan = unop not(snan) : bits<1>;
+    let snan = binop and(snan, nan) : bits<1>;
+    let zero = cmp eq(exp, tmp);
+    let subnormal = cmp ne(sig, tmp);
+    let subnormal = binop and(subnormal, zero) : bits<1>;
+    let tmp = cmp eq(sig, tmp);
+    let zero = binop and(zero, tmp) : bits<1>;
+    let tmp = unop not(ah) : bits<1>;
+    let tmp = binop and(tmp, fz) : bits<1>;
+    let tmp = binop or(tmp, fiz) : bits<1>;
+    let flush = binop and(tmp, subnormal) : bits<1>;
+    static if half {
+        let flush = binop and(fz, subnormal) : bits<1>;
+        let idc = const 0 : bits<1>;
+    } else {
+        let tmp = unop not(ah) : bits<1>;
+        let tmp = binop and(tmp, fz) : bits<1>;
+        let aux = unop not(fiz) : bits<1>;
+        let aux = binop and(aux, ah) : bits<1>;
+        let tmp = binop or(tmp, aux) : bits<1>;
+        let idc = binop and(tmp, subnormal) : bits<1>;
+    }
+    let zero = binop or(zero, flush) : bits<1>;
+    let tmp = const 0 : bits<128>;
+    let tmp = cmp eq(exp, tmp);
+    let aux = const 0 : bits<128>;
+    let ext = const lit(shl(1, frac)) : bits<128>;
+    let ext = select(tmp, aux, ext);
+    let sig = binop or(sig, ext) : bits<128>;
+    let aux = const 1 : bits<128>;
+    let exp = binop umax(exp, aux) : bits<128>;
+    let aux = binop umax(sig, aux) : bits<128>;
+    let aux = unop clz(aux) : bits<128>;
+    let ext = const lit(sub(127, frac)) : bits<128>;
+    let aux = binop sub(aux, ext) : bits<128>;
+    let ext = const 127 : bits<128>;
+    let aux = binop and(aux, ext) : bits<128>;
+    let sig = binop shl(sig, aux) : bits<128>;
+    let exp = trunc(exp) : bits<16>;
+    let aux = trunc(aux) : bits<16>;
+    let exp = binop sub(exp, aux) : bits<16>;
+    let flush = sext(b) : bits<128>;
+    let tmp = const -4096 : bits<128>;
+    let flush = binop smax(flush, tmp) : bits<128>;
+    let tmp = const 4096 : bits<128>;
+    let flush = binop smin(flush, tmp) : bits<128>;
+    let flush = trunc(flush) : bits<16>;
+    let exp = binop add(exp, flush) : bits<16>;
+    let tmp = const 0 : bits<16>;
+    let tiny = cmp sle(exp, tmp);
+    let tmp = const 1 : bits<16>;
+    let flush = binop sub(tmp, exp) : bits<16>;
+    let tmp = const 0 : bits<16>;
+    let flush = binop smax(flush, tmp) : bits<16>;
+    let flush = zext(flush) : bits<128>;
+    let tmp = const 127 : bits<128>;
+    let flush = binop umin(flush, tmp) : bits<128>;
+    let kept = binop lshr(sig, flush) : bits<128>;
+    let tmp = const 1 : bits<128>;
+    let rest = binop shl(tmp, flush) : bits<128>;
+    let rest = binop sub(rest, tmp) : bits<128>;
+    let rest = binop and(rest, sig) : bits<128>;
+    let aux = const 1 : bits<128>;
+    let aux = binop umax(flush, aux) : bits<128>;
+    let aux = binop sub(aux, tmp) : bits<128>;
+    let aux = binop shl(tmp, aux) : bits<128>;
+    let up = cmp ugt(rest, aux);
+    let tie = cmp eq(rest, aux);
+    let odd = vec_extract(kept, 0) : bits<1>;
+    let tie = binop and(tie, odd) : bits<1>;
+    let up = binop or(up, tie) : bits<1>;
+    let tmp = const 0 : bits<128>;
+    let inexact = cmp ne(rest, tmp);
+    let tie = unop not(sign) : bits<1>;
+    let tie = binop and(tie, inexact) : bits<1>;
+    let odd = binop and(sign, inexact) : bits<1>;
+    let tmp = const 1 : bits<32>;
+    let tmp = cmp eq(rmode, tmp);
+    let up = select(tmp, tie, up);
+    let tmp = const 2 : bits<32>;
+    let tmp = cmp eq(rmode, tmp);
+    let up = select(tmp, odd, up);
+    let tmp = const 3 : bits<32>;
+    let tmp = cmp eq(rmode, tmp);
+    let aux = const 0 : bits<1>;
+    let up = select(tmp, aux, up);
+    let up = zext(up) : bits<128>;
+    let kept = binop add(kept, up) : bits<128>;
+    let tmp = const lit(shl(1, frac)) : bits<128>;
+    let tie = cmp uge(kept, tmp);
+    let tie = binop and(tie, tiny) : bits<1>;
+    let tmp = const 0 : bits<16>;
+    let exp = binop smax(exp, tmp) : bits<16>;
+    let tmp = const 1 : bits<16>;
+    let exp = select(tie, tmp, exp);
+    let tmp = const lit(sub(shl(1, expbits), 1)) : bits<16>;
+    let overflow = cmp uge(exp, tmp);
+    let result = zext(exp) : bits<128>;
+    let tmp = const frac : bits<128>;
+    let result = binop shl(result, tmp) : bits<128>;
+    let tmp = const lit(sub(shl(1, frac), 1)) : bits<128>;
+    let kept = binop and(kept, tmp) : bits<128>;
+    let result = binop or(result, kept) : bits<128>;
+    let result = trunc(result) : bits<bits>;
+    let tmp = const 0 : bits<32>;
+    let up = cmp eq(rmode, tmp);
+    let tmp = const 1 : bits<32>;
+    let tie = cmp eq(rmode, tmp);
+    let odd = unop not(sign) : bits<1>;
+    let tie = binop and(tie, odd) : bits<1>;
+    let up = binop or(up, tie) : bits<1>;
+    let tmp = const 2 : bits<32>;
+    let tie = cmp eq(rmode, tmp);
+    let tie = binop and(tie, sign) : bits<1>;
+    let up = binop or(up, tie) : bits<1>;
+    let tmp = const lit(shl(sub(shl(1, expbits), 1), frac)) : bits<bits>;
+    let aux = const lit(sub(shl(sub(shl(1, expbits), 1), frac), 1)) : bits<bits>;
+    let tmp = select(up, tmp, aux);
+    let result = select(overflow, tmp, result);
+    let inexact = binop or(inexact, overflow) : bits<1>;
+    let flushed = binop and(tiny, fz) : bits<1>;
+    let tmp = const 0 : bits<bits>;
+    let result = select(flushed, tmp, result);
+    let tmp = binop or(inexact, ufe) : bits<1>;
+    let tiny = binop and(tiny, tmp) : bits<1>;
+    let tiny = binop or(tiny, flushed) : bits<1>;
+    let tmp = unop not(ah) : bits<1>;
+    let tmp = binop and(tmp, flushed) : bits<1>;
+    let aux = const 0 : bits<1>;
+    let inexact = select(tmp, aux, inexact);
+    let tmp = binop and(flushed, ah) : bits<1>;
+    let inexact = binop or(inexact, tmp) : bits<1>;
+    let tmp = const lit(shl(sub(shl(1, expbits), 1), frac)) : bits<bits>;
+    let result = select(infinite, tmp, result);
+    let tmp = const 0 : bits<bits>;
+    let result = select(zero, tmp, result);
+    let tmp = zext(sign) : bits<bits>;
+    let aux = const lit(sub(bits, 1)) : bits<bits>;
+    let tmp = binop shl(tmp, aux) : bits<bits>;
+    let result = binop or(result, tmp) : bits<bits>;
+    let tmp = const lit(shl(1, sub(frac, 1))) : bits<bits>;
+    let tmp = binop or(a, tmp) : bits<bits>;
+    let aux = const lit(add(shl(sub(shl(1, expbits), 1), frac), shl(1, sub(frac, 1)))) : bits<bits>;
+    let ext = zext(ah) : bits<bits>;
+    let pos = const lit(sub(bits, 1)) : bits<bits>;
+    let ext = binop shl(ext, pos) : bits<bits>;
+    let aux = binop or(aux, ext) : bits<bits>;
+    let tmp = select(dn, aux, tmp);
+    let result = select(nan, tmp, result);
+    let status = zext(snan) : bits<32>;
+    let tmp = zext(overflow) : bits<32>;
+    let aux = const 2 : bits<32>;
+    let tmp = binop shl(tmp, aux) : bits<32>;
+    let status = binop or(status, tmp) : bits<32>;
+    let tmp = zext(tiny) : bits<32>;
+    let aux = const 3 : bits<32>;
+    let tmp = binop shl(tmp, aux) : bits<32>;
+    let status = binop or(status, tmp) : bits<32>;
+    let tmp = zext(inexact) : bits<32>;
+    let aux = const 4 : bits<32>;
+    let tmp = binop shl(tmp, aux) : bits<32>;
+    let status = binop or(status, tmp) : bits<32>;
+    let tmp = zext(idc) : bits<32>;
+    let aux = const 7 : bits<32>;
+    let tmp = binop shl(tmp, aux) : bits<32>;
+    let status = binop or(status, tmp) : bits<32>;
+    let tmp = zext(flushed) : bits<32>;
+    let aux = const 29 : bits<32>;
+    let tmp = binop shl(tmp, aux) : bits<32>;
+    let status = binop or(status, tmp) : bits<32>;
+    let tmp = binop or(nan, infinite) : bits<1>;
+    let tmp = binop or(tmp, zero) : bits<1>;
+    let aux = zext(snan) : bits<32>;
+    let status = select(tmp, aux, status);
+    let aux = zext(idc) : bits<32>;
+    let ext = const 7 : bits<32>;
+    let aux = binop shl(aux, ext) : bits<32>;
+    let status = binop or(status, aux) : bits<32>;
+}
+
+// One Z register: per element, the governing predicate and active length
+// select between the scaled value and the old destination (or, past VL, the
+// zero-upper choice); the ARM status of inactive elements is dropped.
+fragment scale_register(source: value, scale: value, dest: value, next: value, trace: value, pg: value, elements: value, zero_upper: value, zero_element: value, ah: value, fiz: value, fz: value, dn: value, ufe: value, rmode: value) {
+    static for lane in 0 .. lit(div(storage, bits)) {
+        let a = vec_extract(source, lane) : bits<elem_bits>;
+        let b = vec_extract(scale, lane) : bits<elem_bits>;
+        expand scale_element(a, b, ah, fiz, fz, dn, ufe, rmode) -> (result, status);
+        let position = const lane : bits<16>;
+        let active = cmp ult(position, elements);
+        let governed = vec_extract(pg, mul(lane, lit(div(bits, 8)))) : bits<1>;
+        let governed = binop and(governed, active) : bits<1>;
+        let tmp = const 0 : bits<32>;
+        let status = select(governed, status, tmp);
+        let trace = vec_insert(trace, status, lane);
+        let old = vec_extract(dest, lane) : bits<elem_bits>;
+        let result = select(governed, result, old);
+        static if fixed {
+            let old = const 0 : bits<bits>;
+        } else {
+            let old = select(zero_upper, zero_element, old);
+        }
+        let result = select(active, result, old);
+        let next = vec_insert(next, result, lane);
+    }
+}
+
+// Parameters: element width, BF16, IEEE half (FZ16 flushes), the format's
+// fraction and exponent widths; mode flags (fixed/SVE/SME2); SME2 register
+// count flags (x2, x4, either) and the multi-vector scale flag; the fixed
+// vector width and the storage width.
+template scale(bits: width, bfloat: width, half: width, frac: width, expbits: width, fixed: width, sve: width, sme: width, x2: width, x4: width, regs: width, multi: width, vector: width, storage: width) @identity("aarch64.fp.scale") @no_hoist {
+    let sel = const lit(add(add(bfloat, shl(sub(1, sve), 1)), add(mul(sve, 256), mul(sme, 512)))) : bits<16>;
+    opaque () = access(sel) : bits<1>;
+    static if fixed {
+        let vl = const vector : bits<16>;
+    } else {
+        static if sme {
+            let sel = const 6 : bits<8>;
+        } else {
+            let sel = const 0 : bits<8>;
+        }
+        // Current VL, clamped into 128..2048.
+        static for once in 0 .. 1 {
+            opaque (vl) = vector_length(sel) : bits<16>;
+            let sel = const 128 : bits<16>;
+            let vl = binop umax(vl, sel) : bits<16>;
+            let sel = const 2048 : bits<16>;
+            let vl = binop umin(vl, sel) : bits<16>;
+        }
+    }
+    let fpcr = read reg FPCR : bits<32>;
+    opaque (fpcr) = bfloat_controls(fpcr) : bits<32>;
+    let ah = vec_extract(fpcr, 1) : bits<1>;
+    let fiz = vec_extract(fpcr, 0) : bits<1>;
+    let fz = vec_extract(fpcr, lit(sub(24, mul(5, half)))) : bits<1>;
+    let dn = vec_extract(fpcr, 25) : bits<1>;
+    let ufe = vec_extract(fpcr, 11) : bits<1>;
+    let rmode = const 22 : bits<32>;
+    let rmode = binop lshr(fpcr, rmode) : bits<32>;
+    let three = const 3 : bits<32>;
+    let rmode = binop and(rmode, three) : bits<32>;
+    let elements = const bits : bits<16>;
+    let elements = binop udiv(vl, elements) : bits<16>;
+    let zero_element = const 0 : bits<bits>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    static if sve {
+        let pg = read operand 1 : bits<256>;
+    } else {
+        let pg = const -1 : bits<256>;
+    }
+    // Old destinations, sources and scales of up to four Z registers, plus
+    // one ARM-status trace each; absent registers read as zero.
+    static if fixed {
+        let d0 = read operand 0 : bits<storage>;
+        let n0 = read operand 1 : bits<storage>;
+        let m0 = read operand 2 : bits<storage>;
+    }
+    static if sve {
+        let d0 = read operand 0 : bits<storage>;
+        let n0 = read operand 2 : bits<storage>;
+        let m0 = read operand 3 : bits<storage>;
+    }
+    static if x2 {
+        let d0 = read operand 0 : bits<storage>;
+        let n0 = read operand 2 : bits<storage>;
+        let m0 = read operand 4 : bits<storage>;
+    }
+    static if x4 {
+        let d0 = read operand 0 : bits<storage>;
+        let n0 = read operand 4 : bits<storage>;
+        let m0 = read operand 8 : bits<storage>;
+    }
+    let t0 = const 0 : bits<4096>;
+    static if x2 {
+        let d1 = read operand 1 : bits<storage>;
+        let n1 = read operand 3 : bits<storage>;
+        static if multi {
+            let m1 = read operand 5 : bits<storage>;
+        } else {
+            let m1 = read operand 4 : bits<storage>;
+        }
+    }
+    static if x4 {
+        let d1 = read operand 1 : bits<storage>;
+        let n1 = read operand 5 : bits<storage>;
+        static if multi {
+            let m1 = read operand 9 : bits<storage>;
+        } else {
+            let m1 = read operand 8 : bits<storage>;
+        }
+    }
+    static if regs {
+    } else {
+        let d1 = const 0 : bits<storage>;
+        let n1 = const 0 : bits<storage>;
+        let m1 = const 0 : bits<storage>;
+    }
+    let t1 = const 0 : bits<4096>;
+    static if x4 {
+        let d2 = read operand 2 : bits<storage>;
+        let n2 = read operand 6 : bits<storage>;
+        static if multi {
+            let m2 = read operand 10 : bits<storage>;
+        } else {
+            let m2 = read operand 8 : bits<storage>;
+        }
+    } else {
+        let d2 = const 0 : bits<storage>;
+        let n2 = const 0 : bits<storage>;
+        let m2 = const 0 : bits<storage>;
+    }
+    let t2 = const 0 : bits<4096>;
+    static if x4 {
+        let d3 = read operand 3 : bits<storage>;
+        let n3 = read operand 7 : bits<storage>;
+        static if multi {
+            let m3 = read operand 11 : bits<storage>;
+        } else {
+            let m3 = read operand 8 : bits<storage>;
+        }
+    } else {
+        let d3 = const 0 : bits<storage>;
+        let n3 = const 0 : bits<storage>;
+        let m3 = const 0 : bits<storage>;
+    }
+    let t3 = const 0 : bits<4096>;
+    let next0 = snapshot(d0) : bits<storage>;
+    expand scale_register(n0, m0, d0, next0, t0, pg, elements, zero_upper, zero_element, ah, fiz, fz, dn, ufe, rmode);
+    static if regs {
+        let next1 = snapshot(d1) : bits<storage>;
+        expand scale_register(n1, m1, d1, next1, t1, pg, elements, zero_upper, zero_element, ah, fiz, fz, dn, ufe, rmode);
+    }
+    static if x4 {
+        let next2 = snapshot(d2) : bits<storage>;
+        expand scale_register(n2, m2, d2, next2, t2, pg, elements, zero_upper, zero_element, ah, fiz, fz, dn, ufe, rmode);
+        let next3 = snapshot(d3) : bits<storage>;
+        expand scale_register(n3, m3, d3, next3, t3, pg, elements, zero_upper, zero_element, ah, fiz, fz, dn, ufe, rmode);
+    }
+    // FPSR update, guest FP-exception delivery, then the commits.
+    let shape = const lit(add(add(bfloat, shl(sub(1, sve), 1)), add(mul(sve, 256), mul(sme, 512)))) : bits<16>;
+    let esize = const bits : bits<16>;
+    let registers = const lit(add(1, add(regs, mul(2, x4)))) : bits<8>;
+    opaque (raised) = effects(shape, vl, esize, registers, pg, fpcr, d0, d1, d2, d3, n0, n1, n2, n3, m0, m1, m2, m3, t0, t1, t2, t3) : bits<32>;
+    let fpsr = read reg FPSR : bits<32>;
+    let fpsr = binop or(fpsr, raised) : bits<32>;
+    write reg FPSR <- fpsr : bits<32>;
+    write operand 0 <- next0;
+    static if regs {
+        write operand 1 <- next1;
+    }
+    static if x4 {
+        write operand 2 <- next2;
+        write operand 3 <- next3;
+    }
+    finish fallthrough;
+}
+
+// Advanced SIMD: FSCALE.<T>.
+program FSCALE_4H route "FSCALE.4h" = scale(16, 0, 1, 10, 5, 1, 0, 0, 0, 0, 0, 0, 64, 128);
+program FSCALE_8H route "FSCALE.8h" = scale(16, 0, 1, 10, 5, 1, 0, 0, 0, 0, 0, 0, 128, 128);
+program FSCALE_2S route "FSCALE.2s" = scale(32, 0, 0, 23, 8, 1, 0, 0, 0, 0, 0, 0, 64, 128);
+program FSCALE_4S route "FSCALE.4s" = scale(32, 0, 0, 23, 8, 1, 0, 0, 0, 0, 0, 0, 128, 128);
+program FSCALE_2D route "FSCALE.2d" = scale(64, 0, 0, 52, 11, 1, 0, 0, 0, 0, 0, 0, 128, 128);
+
+// SVE2 predicated: FSCALE.z.<T>, BFSCALE.z.h.
+program FSCALE_Z_H route "FSCALE.z.h" = scale(16, 0, 1, 10, 5, 0, 1, 0, 0, 0, 0, 0, 2048, 2048);
+program FSCALE_Z_S route "FSCALE.z.s" = scale(32, 0, 0, 23, 8, 0, 1, 0, 0, 0, 0, 0, 2048, 2048);
+program FSCALE_Z_D route "FSCALE.z.d" = scale(64, 0, 0, 52, 11, 0, 1, 0, 0, 0, 0, 0, 2048, 2048);
+program BFSCALE_Z_H route "BFSCALE.z.h" = scale(16, 1, 0, 7, 8, 0, 1, 0, 0, 0, 0, 0, 2048, 2048);
+
+// SME2 multi-vector: <op>.x2/.x4 (single scale), .x2m/.x4m (multi-vector scale).
+program FSCALE_X2_H route "FSCALE.x2.h" = scale(16, 0, 1, 10, 5, 0, 0, 1, 1, 0, 1, 0, 2048, 2048);
+program FSCALE_X2_S route "FSCALE.x2.s" = scale(32, 0, 0, 23, 8, 0, 0, 1, 1, 0, 1, 0, 2048, 2048);
+program FSCALE_X2_D route "FSCALE.x2.d" = scale(64, 0, 0, 52, 11, 0, 0, 1, 1, 0, 1, 0, 2048, 2048);
+program FSCALE_X2M_H route "FSCALE.x2m.h" = scale(16, 0, 1, 10, 5, 0, 0, 1, 1, 0, 1, 1, 2048, 2048);
+program FSCALE_X2M_S route "FSCALE.x2m.s" = scale(32, 0, 0, 23, 8, 0, 0, 1, 1, 0, 1, 1, 2048, 2048);
+program FSCALE_X2M_D route "FSCALE.x2m.d" = scale(64, 0, 0, 52, 11, 0, 0, 1, 1, 0, 1, 1, 2048, 2048);
+program FSCALE_X4_H route "FSCALE.x4.h" = scale(16, 0, 1, 10, 5, 0, 0, 1, 0, 1, 1, 0, 2048, 2048);
+program FSCALE_X4_S route "FSCALE.x4.s" = scale(32, 0, 0, 23, 8, 0, 0, 1, 0, 1, 1, 0, 2048, 2048);
+program FSCALE_X4_D route "FSCALE.x4.d" = scale(64, 0, 0, 52, 11, 0, 0, 1, 0, 1, 1, 0, 2048, 2048);
+program FSCALE_X4M_H route "FSCALE.x4m.h" = scale(16, 0, 1, 10, 5, 0, 0, 1, 0, 1, 1, 1, 2048, 2048);
+program FSCALE_X4M_S route "FSCALE.x4m.s" = scale(32, 0, 0, 23, 8, 0, 0, 1, 0, 1, 1, 1, 2048, 2048);
+program FSCALE_X4M_D route "FSCALE.x4m.d" = scale(64, 0, 0, 52, 11, 0, 0, 1, 0, 1, 1, 1, 2048, 2048);
+program BFSCALE_X2_H route "BFSCALE.x2.h" = scale(16, 1, 0, 7, 8, 0, 0, 1, 1, 0, 1, 0, 2048, 2048);
+program BFSCALE_X2M_H route "BFSCALE.x2m.h" = scale(16, 1, 0, 7, 8, 0, 0, 1, 1, 0, 1, 1, 2048, 2048);
+program BFSCALE_X4_H route "BFSCALE.x4.h" = scale(16, 1, 0, 7, 8, 0, 0, 1, 0, 1, 1, 0, 2048, 2048);
+program BFSCALE_X4M_H route "BFSCALE.x4m.h" = scale(16, 1, 0, 7, 8, 0, 0, 1, 0, 1, 1, 1, 2048, 2048);

@@ -1,0 +1,1009 @@
+language asem 1.0;
+module x86.virtualization;
+import "registers.asem";
+
+// VMX instructions report VM-instruction success/failure through RFLAGS.
+// The VMCS/VMCB contents, privilege transitions, and VM exits remain opaque;
+// decoded operands and the architectural register/flag edges stay explicit.
+opaque intrinsic vmxon_state {
+    identity: "x86.vmxon";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: ();
+    registers: (all_flags conservative_clobber);
+    memory: none;
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, flags, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_flag_detail, missing_fault_detail);
+    };
+}
+
+opaque intrinsic vmclear_state {
+    identity: "x86.vmclear";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: ();
+    registers: (all_flags conservative_clobber);
+    memory: none;
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, flags, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_flag_detail, missing_fault_detail);
+    };
+}
+
+opaque intrinsic vmptrld_state {
+    identity: "x86.vmptrld";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: ();
+    registers: (all_flags conservative_clobber);
+    memory: none;
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, flags, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_flag_detail, missing_fault_detail);
+    };
+}
+
+opaque intrinsic vmxoff_state {
+    identity: "x86.vmxoff";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_flags conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, flags, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_flag_detail, missing_fault_detail);
+    };
+}
+
+opaque intrinsic vmlaunch_state {
+    identity: "x86.vmlaunch";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_flags conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: unknown;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, flags, control, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_flag_detail, missing_fault_detail);
+    };
+}
+
+opaque intrinsic vmresume_state {
+    identity: "x86.vmresume";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_flags conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: unknown;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, flags, control, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_flag_detail, missing_fault_detail);
+    };
+}
+
+opaque intrinsic vmptrst_state {
+    identity: "x86.vmptrst";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_flags conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, flags, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_flag_detail, missing_fault_detail);
+    };
+}
+
+opaque intrinsic vmread_state {
+    identity: "x86.vmread";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector);
+    outputs: ();
+    registers: (all_flags conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, flags, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_flag_detail, missing_fault_detail);
+    };
+}
+
+opaque intrinsic vmwrite_state {
+    identity: "x86.vmwrite";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value, value);
+    outputs: ();
+    registers: (all_flags conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, flags, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_flag_detail, missing_fault_detail);
+    };
+}
+
+opaque intrinsic invept_state {
+    identity: "x86.invept";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value, value);
+    outputs: ();
+    registers: (all_flags conservative_clobber);
+    memory: none;
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, flags, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_flag_detail, missing_fault_detail);
+    };
+}
+
+opaque intrinsic invvpid_state {
+    identity: "x86.invvpid";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value, value);
+    outputs: ();
+    registers: (all_flags conservative_clobber);
+    memory: none;
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, flags, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_flag_detail, missing_fault_detail);
+    };
+}
+
+opaque intrinsic vmcall_state {
+    identity: "x86.vmcall";
+    revision: 1;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: none;
+    // Outside VMX operation VMCALL is #UD. In VMX root operation it is #UD
+    // in unsupported modes and #GP below CPL 0; non-root execution exits to
+    // the VMM instead, which is the unknown control outcome.
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#GP" trigger privileged class fault condition none;
+    };
+    control: unknown;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, control, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic vmfunc_state {
+    identity: "x86.vmfunc";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value, value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic vmrun_state {
+    identity: "x86.vmrun";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: unknown;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, control, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic vmmcall_state {
+    identity: "x86.vmmcall";
+    revision: 1;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: none;
+    // AMD specifies #UD when SVM is absent or disabled, or when VMMCALL is not
+    // intercepted. An intercepted guest call exits to the VMM.
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: unknown;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, control, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic vmload_state {
+    identity: "x86.vmload";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic vmsave_state {
+    identity: "x86.vmsave";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic clgi_state {
+    identity: "x86.clgi";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic stgi_state {
+    identity: "x86.stgi";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic skinit_state {
+    identity: "x86.skinit";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic invlpga_state {
+    identity: "x86.invlpga";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value, value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic vmgexit_state {
+    identity: "x86.vmgexit";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: unknown;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, control, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+template vmxon() {
+    let value = read operand 0 : bits<operand_width(0)>;
+    opaque () = vmxon_state(value) : bits<1>;
+    finish fallthrough;
+}
+
+template vmclear() {
+    let value = read operand 0 : bits<operand_width(0)>;
+    opaque () = vmclear_state(value) : bits<1>;
+    finish fallthrough;
+}
+
+template vmptrld() {
+    let value = read operand 0 : bits<operand_width(0)>;
+    opaque () = vmptrld_state(value) : bits<1>;
+    finish fallthrough;
+}
+
+template vmptrst() {
+    opaque (value) = vmptrst_state() : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template vmxoff() {
+    opaque () = vmxoff_state() : bits<1>;
+    finish fallthrough;
+}
+
+template vmlaunch() {
+    opaque () = vmlaunch_state() : bits<1>;
+    finish fallthrough;
+}
+
+template vmresume() {
+    opaque () = vmresume_state() : bits<1>;
+    finish fallthrough;
+}
+
+template vmcall() {
+    opaque () = vmcall_state() : bits<1>;
+    finish fallthrough;
+}
+
+template vmmcall() {
+    opaque () = vmmcall_state() : bits<1>;
+    finish fallthrough;
+}
+
+template vmgexit() {
+    opaque () = vmgexit_state() : bits<1>;
+    finish fallthrough;
+}
+
+template clgi() {
+    opaque () = clgi_state() : bits<1>;
+    finish fallthrough;
+}
+
+template stgi() {
+    opaque () = stgi_state() : bits<1>;
+    finish fallthrough;
+}
+
+template vmxwrite() {
+    let first = read operand 0 : bits<operand_width(0)>;
+    let second = read operand 1 : bits<operand_width(1)>;
+    opaque () = vmwrite_state(first, second) : bits<1>;
+    finish fallthrough;
+}
+
+template invept() {
+    let first = read operand 0 : bits<operand_width(0)>;
+    let second = read operand 1 : bits<operand_width(1)>;
+    opaque () = invept_state(first, second) : bits<1>;
+    finish fallthrough;
+}
+
+template invvpid() {
+    let first = read operand 0 : bits<operand_width(0)>;
+    let second = read operand 1 : bits<operand_width(1)>;
+    opaque () = invvpid_state(first, second) : bits<1>;
+    finish fallthrough;
+}
+
+template vmread() {
+    let field = read operand 1 : bits<operand_width(1)>;
+    opaque (value) = vmread_state(field) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template vmfunc() {
+    let function = read reg RAX : bits<32>;
+    let index = read reg RCX : bits<32>;
+    opaque () = vmfunc_state(function, index) : bits<1>;
+    finish fallthrough;
+}
+
+template vmrun() {
+    let vmcb = read reg RAX : bits<64>;
+    opaque () = vmrun_state(vmcb) : bits<1>;
+    finish fallthrough;
+}
+
+template vmload() {
+    let vmcb = read reg RAX : bits<64>;
+    opaque () = vmload_state(vmcb) : bits<1>;
+    finish fallthrough;
+}
+
+template vmsave() {
+    let vmcb = read reg RAX : bits<64>;
+    opaque () = vmsave_state(vmcb) : bits<1>;
+    finish fallthrough;
+}
+
+template skinit() {
+    let address = read reg RAX : bits<32>;
+    opaque () = skinit_state(address) : bits<1>;
+    finish fallthrough;
+}
+
+template invlpga() {
+    let address = read reg RAX : bits<64>;
+    let asid = read reg RCX : bits<32>;
+    opaque () = invlpga_state(address, asid) : bits<1>;
+    finish fallthrough;
+}
+
+program VMXON route "VMXON" = vmxon();
+program VMCLEAR route "VMCLEAR" = vmclear();
+program VMPTRLD route "VMPTRLD" = vmptrld();
+program VMXOFF route "VMXOFF" = vmxoff();
+program VMLAUNCH route "VMLAUNCH" = vmlaunch();
+program VMRESUME route "VMRESUME" = vmresume();
+program VMPTRST route "VMPTRST" = vmptrst();
+program VMREAD route "VMREAD" = vmread();
+program VMWRITE route "VMWRITE" = vmxwrite();
+program INVEPT route "INVEPT" = invept();
+program INVVPID route "INVVPID" = invvpid();
+program VMCALL route "VMCALL" = vmcall();
+program VMFUNC route "VMFUNC" = vmfunc();
+program VMRUN route "VMRUN" = vmrun();
+program VMMCALL route "VMMCALL" = vmmcall();
+program VMLOAD route "VMLOAD" = vmload();
+program VMSAVE route "VMSAVE" = vmsave();
+program CLGI route "CLGI" = clgi();
+program STGI route "STGI" = stgi();
+program SKINIT route "SKINIT" = skinit();
+program INVLPGA route "INVLPGA" = invlpga();
+program VMGEXIT route "VMGEXIT" = vmgexit();
+
+form VMXON_M64 for VMXON {
+    decoder "Vmxon_m64";
+    family legacy;
+    modes(32, 64);
+    features(vmx);
+    lowering system;
+    operand 0 read mem any : bits<64>;
+}
+form VMCLEAR_M64 for VMCLEAR {
+    decoder "Vmclear_m64";
+    family legacy;
+    modes(32, 64);
+    features(vmx);
+    lowering system;
+    operand 0 read mem any : bits<64>;
+}
+form VMPTRLD_M64 for VMPTRLD {
+    decoder "Vmptrld_m64";
+    family legacy;
+    modes(32, 64);
+    features(vmx);
+    lowering system;
+    operand 0 read mem any : bits<64>;
+}
+form VMPTRST_M64 for VMPTRST {
+    decoder "Vmptrst_m64";
+    family legacy;
+    modes(32, 64);
+    features(vmx);
+    lowering system;
+    operand 0 write mem any : bits<64>;
+}
+form VMXOFF for VMXOFF {
+    decoder "Vmxoff";
+    family legacy;
+    modes(32, 64);
+    features(vmx);
+    lowering system;
+}
+form VMLAUNCH for VMLAUNCH {
+    decoder "Vmlaunch";
+    family legacy;
+    modes(32, 64);
+    features(vmx);
+    lowering system;
+}
+form VMRESUME for VMRESUME {
+    decoder "Vmresume";
+    family legacy;
+    modes(32, 64);
+    features(vmx);
+    lowering system;
+}
+form VMREAD_RM32_R32 for VMREAD {
+    decoder "Vmread_rm32_r32";
+    family legacy;
+    // The r32/m128 encoding does not exist in 64-bit mode: VMREAD/VMWRITE and
+    // INVEPT/INVVPID take 64-bit operands there, which is what the _R64_ forms
+    // below cover.
+    modes(32);
+    features(vmx);
+    lowering system;
+    operand 0 write rm gpr : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+}
+form VMREAD_RM64_R64 for VMREAD {
+    decoder "Vmread_rm64_r64";
+    family legacy;
+    modes(64);
+    features(vmx);
+    lowering system;
+    operand 0 write rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+}
+form VMWRITE_R32_RM32 for VMWRITE {
+    decoder "Vmwrite_r32_rm32";
+    family legacy;
+    // The r32/m128 encoding does not exist in 64-bit mode: VMREAD/VMWRITE and
+    // INVEPT/INVVPID take 64-bit operands there, which is what the _R64_ forms
+    // below cover.
+    modes(32);
+    features(vmx);
+    lowering system;
+    operand 0 read reg gpr : bits<32>;
+    operand 1 read rm gpr : bits<32>;
+}
+form VMWRITE_R64_RM64 for VMWRITE {
+    decoder "Vmwrite_r64_rm64";
+    family legacy;
+    modes(64);
+    features(vmx);
+    lowering system;
+    operand 0 read reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+}
+form INVEPT_R32_M128 for INVEPT {
+    decoder "Invept_r32_m128";
+    family legacy;
+    // The r32/m128 encoding does not exist in 64-bit mode: VMREAD/VMWRITE and
+    // INVEPT/INVVPID take 64-bit operands there, which is what the _R64_ forms
+    // below cover.
+    modes(32);
+    features(vmx);
+    lowering system;
+    operand 0 read reg gpr : bits<32>;
+    operand 1 read mem any : bits<128>;
+}
+form INVEPT_R64_M128 for INVEPT {
+    decoder "Invept_r64_m128";
+    family legacy;
+    modes(64);
+    features(vmx);
+    lowering system;
+    operand 0 read reg gpr : bits<64>;
+    operand 1 read mem any : bits<128>;
+}
+form INVVPID_R32_M128 for INVVPID {
+    decoder "Invvpid_r32_m128";
+    family legacy;
+    // The r32/m128 encoding does not exist in 64-bit mode: VMREAD/VMWRITE and
+    // INVEPT/INVVPID take 64-bit operands there, which is what the _R64_ forms
+    // below cover.
+    modes(32);
+    features(vmx);
+    lowering system;
+    operand 0 read reg gpr : bits<32>;
+    operand 1 read mem any : bits<128>;
+}
+form INVVPID_R64_M128 for INVVPID {
+    decoder "Invvpid_r64_m128";
+    family legacy;
+    modes(64);
+    features(vmx);
+    lowering system;
+    operand 0 read reg gpr : bits<64>;
+    operand 1 read mem any : bits<128>;
+}
+form VMCALL for VMCALL {
+    decoder "Vmcall";
+    family legacy;
+    modes(16, 32, 64);
+    features(vmx);
+    lowering system;
+}
+form VMFUNC for VMFUNC {
+    decoder "Vmfunc";
+    family legacy;
+    modes(16, 32, 64);
+    features(vmx);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RCX" reg read gpr : bits<32>;
+}
+
+form VMRUN_W for VMRUN {
+    decoder "Vmrunw";
+    family legacy;
+    // An *address-size* variant, not a mode variant: the 16-bit address size is
+    // reachable only where 16 bits is the default or 67h selects it.
+    modes(16, 32);
+    features(svm);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<64>;
+}
+form VMRUN_D for VMRUN {
+    decoder "Vmrund";
+    family legacy;
+    // An address-size variant, not a mode variant: a 32-bit address size is
+    // reachable in every mode (via 67h where it is not the default).
+    modes(16, 32, 64);
+    features(svm);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<64>;
+}
+form VMRUN_Q for VMRUN {
+    decoder "Vmrunq";
+    family legacy;
+    modes(64);
+    features(svm);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<64>;
+}
+form VMMCALL for VMMCALL {
+    decoder "Vmmcall";
+    family legacy;
+    modes(16, 32, 64);
+    features(svm);
+    lowering system;
+}
+form VMLOAD_W for VMLOAD {
+    decoder "Vmloadw";
+    family legacy;
+    // An *address-size* variant, not a mode variant: the 16-bit address size is
+    // reachable only where 16 bits is the default or 67h selects it.
+    modes(16, 32);
+    features(svm);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<64>;
+}
+form VMLOAD_D for VMLOAD {
+    decoder "Vmloadd";
+    family legacy;
+    // An address-size variant, not a mode variant: a 32-bit address size is
+    // reachable in every mode (via 67h where it is not the default).
+    modes(16, 32, 64);
+    features(svm);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<64>;
+}
+form VMLOAD_Q for VMLOAD {
+    decoder "Vmloadq";
+    family legacy;
+    modes(64);
+    features(svm);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<64>;
+}
+form VMSAVE_W for VMSAVE {
+    decoder "Vmsavew";
+    family legacy;
+    // An *address-size* variant, not a mode variant: the 16-bit address size is
+    // reachable only where 16 bits is the default or 67h selects it.
+    modes(16, 32);
+    features(svm);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<64>;
+}
+form VMSAVE_D for VMSAVE {
+    decoder "Vmsaved";
+    family legacy;
+    // An address-size variant, not a mode variant: a 32-bit address size is
+    // reachable in every mode (via 67h where it is not the default).
+    modes(16, 32, 64);
+    features(svm);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<64>;
+}
+form VMSAVE_Q for VMSAVE {
+    decoder "Vmsaveq";
+    family legacy;
+    modes(64);
+    features(svm);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<64>;
+}
+form CLGI for CLGI {
+    decoder "Clgi";
+    family legacy;
+    modes(16, 32, 64);
+    features(svm);
+    lowering system;
+}
+form STGI for STGI {
+    decoder "Stgi";
+    family legacy;
+    modes(16, 32, 64);
+    features(svm);
+    lowering system;
+}
+form SKINIT for SKINIT {
+    decoder "Skinit";
+    family legacy;
+    modes(16, 32, 64);
+    features(svm);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<32>;
+}
+form INVLPGA_W for INVLPGA {
+    decoder "Invlpgaw";
+    family legacy;
+    // An *address-size* variant, not a mode variant: the 16-bit address size is
+    // reachable only where 16 bits is the default or 67h selects it.
+    modes(16, 32);
+    features(svm);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<32>;
+}
+form INVLPGA_D for INVLPGA {
+    decoder "Invlpgad";
+    family legacy;
+    // An address-size variant, not a mode variant: a 32-bit address size is
+    // reachable in every mode (via 67h where it is not the default).
+    modes(16, 32, 64);
+    features(svm);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<32>;
+}
+form INVLPGA_Q for INVLPGA {
+    decoder "Invlpgaq";
+    family legacy;
+    modes(64);
+    features(svm);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<32>;
+}
+form VMGEXIT for VMGEXIT {
+    decoder "Vmgexit";
+    family legacy;
+    modes(16, 32, 64);
+    features(svm);
+    lowering system;
+}
+// F2 0F 01 D9 is the same VMGEXIT under the REPNE mandatory-prefix spelling.
+form VMGEXIT_F2 for VMGEXIT {
+    decoder "Vmgexit_F2";
+    family legacy;
+    modes(16, 32, 64);
+    features(svm);
+    lowering system;
+}

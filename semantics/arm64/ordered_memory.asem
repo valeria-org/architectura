@@ -1,0 +1,58 @@
+language asem 1.0;
+module arm64.ordered_memory;
+import "registers.asem";
+
+// A single-copy atomic access carries acquire/release directly. Zero-register
+// acquire loads keep the memory access and its faults but lose acquire ordering.
+template load_acquire() {
+    let address = effective_address operand 1;
+    static if operand_register_is(0, ZR) {
+        let loaded = load(address) : bits<operand_width(1)> ordered relaxed;
+    } else {
+        let loaded = load(address) : bits<operand_width(1)> ordered acquire;
+    }
+    let value = zext(loaded) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    writeback operand 1;
+    finish fallthrough;
+}
+
+template store_release() {
+    let address = effective_address operand 1;
+    let value = read operand 0 : bits<operand_width(1)>;
+    store(address, value) ordered release;
+    writeback operand 1;
+    finish fallthrough;
+}
+
+program LDAR route "LDAR" = load_acquire();
+program LDARB route "LDARB" = load_acquire();
+program LDARH route "LDARH" = load_acquire();
+template store_release_with_overlap() {
+    static if writeback_overlaps_register(0, 1) {
+        // 0=NONE, 1=UNKNOWN, 2=UNDEF, 3=NOP, scoped to this execution.
+        let selection = choose constrained_unpredictable scope instruction_execution key 4699000793708909056 : bits<2>;
+        let unknown_code = const 1 : bits<2>;
+        let unknown = cmp eq(selection, unknown_code);
+        let undefined_code = const 2 : bits<2>;
+        let undefined = cmp eq(selection, undefined_code);
+        fault OVERLAP_UNDEFINED when undefined;
+        let commit = cmp ult(selection, undefined_code);
+        let address = effective_address operand 1;
+        let original = read operand 0 : bits<operand_width(1)>;
+        let arbitrary = choose unspecified : bits<operand_width(1)>;
+        let value = select(unknown, arbitrary, original);
+        store_cond(address, value, commit) ordered release;
+        when commit { writeback operand 1; }
+    } else {
+        let plain_address @slot(0) = effective_address operand 1;
+        let plain_value @slot(1) = read operand 0 : bits<operand_width(1)>;
+        store(plain_address, plain_value) ordered release;
+        writeback operand 1;
+    }
+    finish fallthrough;
+}
+
+program STLR route "STLR" = store_release_with_overlap();
+program STLRB route "STLRB" = store_release();
+program STLRH route "STLRH" = store_release();

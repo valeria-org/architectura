@@ -1,0 +1,27 @@
+language asem 1.0;
+module arm64.neon_long_shift;
+
+// SHLL/SHLL2 Vd.<Tw>, Vn.<Tn>, #esize: sign-extend each narrow source lane to
+// the destination lane width, then shift left by the element size. SHLL reads
+// the low half of Vn, SHLL2 the high half (source lanes from `base`).
+fragment shift_left_long(base: const) {
+    let source = read operand 1 : bits<operand_width(1)>;
+    let result = const 0 : bits<operand_width(0)>;
+    let shift = const imm_of_operand(2) : bits<elem_bits>;
+    static for lane in 0 .. lane_count {
+        let narrow = vec_extract(source, add(lane, base)) : bits<shr(elem_bits, 1)>;
+        let wide = sext(narrow) : bits<elem_bits>;
+        let shifted = binop shl(wide, shift) : bits<elem_bits>;
+        let result = vec_insert(result, shifted, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+pattern SHLL {
+    expand shift_left_long(0);
+}
+
+pattern SHLL2 {
+    expand shift_left_long(lane_count);
+}

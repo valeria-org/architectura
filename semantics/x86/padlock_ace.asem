@@ -1,0 +1,2136 @@
+language asem 1.0;
+module x86.padlock_ace;
+import "registers.asem";
+import "choices.asem";
+
+// VIA PadLock / Zhaoxin Advanced Cryptography Engine: REP XCRYPTECB / CBC /
+// CTR / CFB / OFB (`F3 0F A7 C8/D0/D8/E0/E8`, iced `Xcrypt{ecb,cbc,ctr,cfb,
+// ofb}_16/_32/_64`).
+//
+// Sources: VIA PadLock Programming Guide rev 1.66, chapter 3 ("Advanced
+// Cryptography Engine"); Zhaoxin "Padlock Instruction Set Reference",
+// section 2. FIPS-197 for the cipher, the key expansion (§5.2) and the
+// equivalent inverse cipher (§5.3.5).
+//
+// Two routes per mnemonic:
+//
+//   * "XCRYPTxxx" (crypto expansion off): a structured opaque engine with every
+//     edge declared. What does not depend on memory contents stays exact
+//     outside it: ECX := 0, ESI += 16 * ECX, and EDI += 16 * ECX for ECB / CTR
+//     / OFB. EDI for CBC / CFB depends on CW[4] (digest mode) and EAX on the
+//     direction bit and on the vendor, so both come out of the engine.
+//   * "XCRYPTxxx.ir" (`OpaqueExpansion::crypto`): exact with declared choices.
+//     The root runs once per instruction (latch / control word / key schedule
+//     / alignment faults), then `finish rep` runs ONE 16-byte block per
+//     iteration reading the hidden ACE registers.
+//
+// Exact model (".ir"):
+//
+//   * EFLAGS[30] (the "keys loaded" latch) is not modelled register state, so
+//     it is an `environment` choice (key 9351). Latch 0: the 128-bit control
+//     word is loaded from [rDX] and the key material from [rBX] -- sixteen
+//     128-bit values when CW[7] (KEYGN) = 1, one 128-bit key otherwise -- and
+//     the result is written to ACE_CONTROL (system 656) and the key RAM (system
+//     657..672). Latch 1: the hidden registers are used unchanged and nothing
+//     is loaded. `load_cond` makes exactly the hardware's loads happen. The
+//     guide's "EFLAGS:30 is then set to 1" is the one effect not expressed: the
+//     bit is not register state here, so every XCRYPT sees a fresh environment
+//     choice (a superset of the hardware's behaviours).
+//   * Hardware key generation (KEYGN = 0, 128-bit key): FIPS-197 KeyExpansion
+//     with Nk = 4, continued past round 10 with Rcon[i] = x^(i-1) in GF(2^8)
+//     for the round counts beyond the key's natural one the guide says the
+//     hardware supports. Key RAM slot i holds round key i in the order the
+//     cipher consumes it, the same layout the guide prescribes for
+//     application-loaded keys: the forward schedule, or, for ECB / CBC
+//     decryption, the equivalent-inverse schedule in inverse order (slot 0 =
+//     w[Nr], slot i = InvMixColumns(w[Nr-i]), slot Nr = w[0]; FIPS-197 Fig. 15
+//     and the guide's "the real key comes last"). CFB / OFB / CTR run the
+//     forward cipher in both directions (the guide: "the IV is encrypted"), so
+//     they keep the forward schedule. Slots beyond Nr are never consumed and
+//     their contents are undocumented: `unspecified`.
+//   * The key RAM holds sixteen round keys, so a round count field of 0 (16
+//     rounds, per the guide) has no documented 17th round key: the round-16
+//     key is `unspecified`.
+//   * Undefined per the guide -> the block result and chaining value are
+//     `unspecified`: CW[6] (CIPHR) = 1, CW[8] (INTER, intermediate mode, not
+//     documented beyond its name), key size 3 (reserved), and KEYGN = 0 with a
+//     non-128-bit key size. The key RAM written for the last case is
+//     `unspecified` as well.
+//   * #GP (alignment): rDX, rBX and (except ECB) rAX must be 16-byte aligned;
+//     rSI / rDI must be aligned when CW[5] = 0, and always in ECB. The guide
+//     states these rules unconditionally, so they are checked at instruction
+//     start, before any load (rSI / rDI once CW[5] is known).
+//   * #UD when ACE is absent or disabled (CPUID C000_0001 EDX[6]/[7], MSR
+//     enable): an `environment` choice guarding the fault, as for PadLock RNG.
+//   * ESI / EDI / ECX advance by 16 / 16 / 1 per block at the address size
+//     (EFLAGS.DF ignored). In digest mode (CW[4] = 1) CBC and CFB do not
+//     advance EDI, regardless of direction (the guide).
+//   * Chaining value and vendor split (`implementation_defined`,
+//     machine-profile key 9393, shared by every PadLock unit: 1 = Zhaoxin
+//     reference, 0 = VIA guide):
+//       - Zhaoxin: EAX unchanged; [EAX] holds the updated IV / counter after
+//         every block, for every chained mode.
+//       - VIA: OFB, CTR and CBC/CFB decryption update [EAX]; CBC/CFB encryption
+//         leave [EAX] alone and change EAX itself. At each block boundary EAX
+//         addresses the stored block that is the next IV (the guide's restart
+//         contract; with CW[5] = 0 the output block is the only memory that
+//         holds it). The value VIA leaves in EAX at the end is undocumented:
+//         `unspecified`.
+//     Every block reads its chaining value from where the restart state puts
+//     it ([EAX]); that is the architectural iteration state, not an extra
+//     modelled buffer.
+//   * CTR: the last two bytes of the counter block are a 16-bit big-endian
+//     counter incremented (mod 2^16) per block; the first 14 bytes are the
+//     nonce. Zhaoxin's reference only says the IV is updated; the VIA counter
+//     format is used for both.
+//   * CW[5] = 1 needs 112 bytes of microcode scratch after the control word
+//     (ES:[rDX+16 .. rDX+127]) for CBC / CFB / OFB / CTR; when and what the
+//     microcode writes there is undocumented, so each 16-byte scratch chunk may
+//     be overwritten (an `unspecified` guard) with `unspecified` contents.
+//
+// Residuals (named, not modelled):
+//   * ECB with an odd initial ECX "processes one more data block from ESI than
+//     is stored" (two blocks are pipelined). Whether the last block has such a
+//     phantom partner depends on the parity of the *initial* count, which no
+//     per-iteration state carries, so that extra 16-byte read (and its
+//     possible fault) is not part of the ECB body.
+//   * An operand-size prefix raises #UD and REPNE is undefined: prefix
+//     admission (the forms forbid REPNE; the operand-size #UD has no form
+//     contract and is the decoder's).
+//   * Nehemiah-generation ACE, where CW[4] / CW[5] != 0 is undefined, and the
+//     C7 stepping-8 CTR erratum are not separate profiles.
+
+register ACE_KEY0 = system 657;
+register ACE_KEY1 = system 658;
+register ACE_KEY2 = system 659;
+register ACE_KEY3 = system 660;
+register ACE_KEY4 = system 661;
+register ACE_KEY5 = system 662;
+register ACE_KEY6 = system 663;
+register ACE_KEY7 = system 664;
+register ACE_KEY8 = system 665;
+register ACE_KEY9 = system 666;
+register ACE_KEY10 = system 667;
+register ACE_KEY11 = system 668;
+register ACE_KEY12 = system 669;
+register ACE_KEY13 = system 670;
+register ACE_KEY14 = system 671;
+register ACE_KEY15 = system 672;
+
+fault ACE_UNAVAILABLE = "#UD" trigger undefined class fault;
+fault ACE_MISALIGNED = "#GP" trigger alignment class fault;
+
+// ---------------------------------------------------------------------------
+// Default routes: structured opaque engines.
+//
+// Inputs: rDX (control word), rBX (key), rSI (source), rDI (destination) as
+// addresses, rCX (block count) as a value, and rAX (IV / counter) as an
+// address for the chained modes. Reads EFLAGS[30] (external) and reads/rewrites
+// the hidden ACE registers. The source / destination / key widths depend on
+// the count and on CW[7], hence `unknown` / `range`.
+// ---------------------------------------------------------------------------
+
+opaque intrinsic xcrypt_ecb_engine {
+    identity: "x86.padlock.xcryptecb";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address, address, address, address, value);
+    outputs: ();
+    registers: (register(ACE_CONTROL) : bits<128> conservative_clobber, register(ACE_KEY0) : bits<128> conservative_clobber, register(ACE_KEY1) : bits<128> conservative_clobber, register(ACE_KEY2) : bits<128> conservative_clobber, register(ACE_KEY3) : bits<128> conservative_clobber, register(ACE_KEY4) : bits<128> conservative_clobber, register(ACE_KEY5) : bits<128> conservative_clobber, register(ACE_KEY6) : bits<128> conservative_clobber, register(ACE_KEY7) : bits<128> conservative_clobber, register(ACE_KEY8) : bits<128> conservative_clobber, register(ACE_KEY9) : bits<128> conservative_clobber, register(ACE_KEY10) : bits<128> conservative_clobber, register(ACE_KEY11) : bits<128> conservative_clobber, register(ACE_KEY12) : bits<128> conservative_clobber, register(ACE_KEY13) : bits<128> conservative_clobber, register(ACE_KEY14) : bits<128> conservative_clobber, register(ACE_KEY15) : bits<128> conservative_clobber);
+    memory: events {
+        // Control word at ES:[rDX].
+        event read {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(128);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        // Key at ES:[rBX]: 16 bytes (CW[7] = 0) or 256 bytes (CW[7] = 1).
+        event read {
+            address: input(1);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(128, 2048);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        // Source blocks at ES:[rSI] (16 * ECX bytes, plus one block for an odd
+        // count).
+        event read {
+            address: input(2);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        // Result blocks at ES:[rDI].
+        event write {
+            address: input(3);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger alignment class fault condition none;
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: mixed;
+        choice_kinds: (environment, implementation_defined, unspecified);
+        facets: (external, registers, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, implementation_defined_result);
+    };
+}
+
+// CBC and CFB share a contract: outputs are the final rDI (CW[4] digest mode
+// leaves it unchanged) and the final rAX (VIA encryption moves it).
+opaque intrinsic xcrypt_cbc_engine {
+    identity: "x86.padlock.xcryptcbc";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address, address, address, address, value, address);
+    outputs: (value unknown, value unknown);
+    registers: (register(ACE_CONTROL) : bits<128> conservative_clobber, register(ACE_KEY0) : bits<128> conservative_clobber, register(ACE_KEY1) : bits<128> conservative_clobber, register(ACE_KEY2) : bits<128> conservative_clobber, register(ACE_KEY3) : bits<128> conservative_clobber, register(ACE_KEY4) : bits<128> conservative_clobber, register(ACE_KEY5) : bits<128> conservative_clobber, register(ACE_KEY6) : bits<128> conservative_clobber, register(ACE_KEY7) : bits<128> conservative_clobber, register(ACE_KEY8) : bits<128> conservative_clobber, register(ACE_KEY9) : bits<128> conservative_clobber, register(ACE_KEY10) : bits<128> conservative_clobber, register(ACE_KEY11) : bits<128> conservative_clobber, register(ACE_KEY12) : bits<128> conservative_clobber, register(ACE_KEY13) : bits<128> conservative_clobber, register(ACE_KEY14) : bits<128> conservative_clobber, register(ACE_KEY15) : bits<128> conservative_clobber);
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(128);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        // CW[5] = 1 microcode scratch at ES:[rDX+16 .. rDX+127].
+        event write {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(1);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(128, 2048);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(2);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(3);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        // VIA encryption: the next IV is re-read from the stored block EAX
+        // was moved to.
+        event read {
+            address: input(3);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        // IV at ES:[rAX]: read, and rewritten except for VIA encryption.
+        event read {
+            address: input(5);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(128);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(5);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(128);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger alignment class fault condition none;
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: mixed;
+        choice_kinds: (environment, implementation_defined, unspecified);
+        facets: (external, registers, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, implementation_defined_result);
+    };
+}
+
+opaque intrinsic xcrypt_cfb_engine {
+    identity: "x86.padlock.xcryptcfb";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address, address, address, address, value, address);
+    outputs: (value unknown, value unknown);
+    registers: (register(ACE_CONTROL) : bits<128> conservative_clobber, register(ACE_KEY0) : bits<128> conservative_clobber, register(ACE_KEY1) : bits<128> conservative_clobber, register(ACE_KEY2) : bits<128> conservative_clobber, register(ACE_KEY3) : bits<128> conservative_clobber, register(ACE_KEY4) : bits<128> conservative_clobber, register(ACE_KEY5) : bits<128> conservative_clobber, register(ACE_KEY6) : bits<128> conservative_clobber, register(ACE_KEY7) : bits<128> conservative_clobber, register(ACE_KEY8) : bits<128> conservative_clobber, register(ACE_KEY9) : bits<128> conservative_clobber, register(ACE_KEY10) : bits<128> conservative_clobber, register(ACE_KEY11) : bits<128> conservative_clobber, register(ACE_KEY12) : bits<128> conservative_clobber, register(ACE_KEY13) : bits<128> conservative_clobber, register(ACE_KEY14) : bits<128> conservative_clobber, register(ACE_KEY15) : bits<128> conservative_clobber);
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(128);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(1);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(128, 2048);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(2);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(3);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(3);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(5);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(128);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(5);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(128);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger alignment class fault condition none;
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: mixed;
+        choice_kinds: (environment, implementation_defined, unspecified);
+        facets: (external, registers, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, implementation_defined_result);
+    };
+}
+
+// CTR and OFB: EDI always advances and EAX is never changed (both vendors);
+// [rAX] (counter / IV) is rewritten every block.
+opaque intrinsic xcrypt_ctr_engine {
+    identity: "x86.padlock.xcryptctr";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address, address, address, address, value, address);
+    outputs: ();
+    registers: (register(ACE_CONTROL) : bits<128> conservative_clobber, register(ACE_KEY0) : bits<128> conservative_clobber, register(ACE_KEY1) : bits<128> conservative_clobber, register(ACE_KEY2) : bits<128> conservative_clobber, register(ACE_KEY3) : bits<128> conservative_clobber, register(ACE_KEY4) : bits<128> conservative_clobber, register(ACE_KEY5) : bits<128> conservative_clobber, register(ACE_KEY6) : bits<128> conservative_clobber, register(ACE_KEY7) : bits<128> conservative_clobber, register(ACE_KEY8) : bits<128> conservative_clobber, register(ACE_KEY9) : bits<128> conservative_clobber, register(ACE_KEY10) : bits<128> conservative_clobber, register(ACE_KEY11) : bits<128> conservative_clobber, register(ACE_KEY12) : bits<128> conservative_clobber, register(ACE_KEY13) : bits<128> conservative_clobber, register(ACE_KEY14) : bits<128> conservative_clobber, register(ACE_KEY15) : bits<128> conservative_clobber);
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(128);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(1);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(128, 2048);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(2);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(3);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(5);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(128);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(5);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(128);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger alignment class fault condition none;
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: mixed;
+        choice_kinds: (environment, unspecified);
+        facets: (external, registers, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic xcrypt_ofb_engine {
+    identity: "x86.padlock.xcryptofb";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address, address, address, address, value, address);
+    outputs: ();
+    registers: (register(ACE_CONTROL) : bits<128> conservative_clobber, register(ACE_KEY0) : bits<128> conservative_clobber, register(ACE_KEY1) : bits<128> conservative_clobber, register(ACE_KEY2) : bits<128> conservative_clobber, register(ACE_KEY3) : bits<128> conservative_clobber, register(ACE_KEY4) : bits<128> conservative_clobber, register(ACE_KEY5) : bits<128> conservative_clobber, register(ACE_KEY6) : bits<128> conservative_clobber, register(ACE_KEY7) : bits<128> conservative_clobber, register(ACE_KEY8) : bits<128> conservative_clobber, register(ACE_KEY9) : bits<128> conservative_clobber, register(ACE_KEY10) : bits<128> conservative_clobber, register(ACE_KEY11) : bits<128> conservative_clobber, register(ACE_KEY12) : bits<128> conservative_clobber, register(ACE_KEY13) : bits<128> conservative_clobber, register(ACE_KEY14) : bits<128> conservative_clobber, register(ACE_KEY15) : bits<128> conservative_clobber);
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(128);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(1);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: range(128, 2048);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(2);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(3);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(5);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(128);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(5);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(128);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger alignment class fault condition none;
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: mixed;
+        choice_kinds: (environment, unspecified);
+        facets: (external, registers, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+fragment ace_opaque_operands() -> (rdx, rbx, rsi, rdi, rcx, data_bytes) {
+    let rdx = read reg RDX : bits<addr_width>;
+    let rbx = read reg RBX : bits<addr_width>;
+    let rsi = read reg RSI : bits<addr_width>;
+    let rdi = read reg RDI : bits<addr_width>;
+    let rcx = read reg RCX : bits<addr_width>;
+    let block_shift = const 4 : bits<addr_width>;
+    let data_bytes = binop shl(rcx, block_shift) : bits<addr_width>;
+}
+
+// ESI += 16 * ECX, ECX := 0: independent of the control word.
+fragment ace_opaque_source_and_count(rsi: value, data_bytes: value) {
+    let final_rsi = binop add(rsi, data_bytes) : bits<addr_width>;
+    write reg RSI <- final_rsi : bits<addr_width>;
+    let final_rcx = const 0 : bits<addr_width>;
+    write reg RCX <- final_rcx : bits<addr_width>;
+}
+
+fragment ace_opaque_destination(rdi: value, data_bytes: value) {
+    let final_rdi = binop add(rdi, data_bytes) : bits<addr_width>;
+    write reg RDI <- final_rdi : bits<addr_width>;
+}
+
+template xcryptecb() {
+    expand ace_opaque_operands() -> (rdx, rbx, rsi, rdi, rcx, data_bytes);
+    opaque () = xcrypt_ecb_engine(rdx, rbx, rsi, rdi, rcx) : bits<addr_width>;
+    expand ace_opaque_source_and_count(rsi, data_bytes);
+    expand ace_opaque_destination(rdi, data_bytes);
+    finish fallthrough;
+}
+
+template xcryptcbc() {
+    expand ace_opaque_operands() -> (rdx, rbx, rsi, rdi, rcx, data_bytes);
+    let rax = read reg RAX : bits<addr_width>;
+    opaque (final_rdi, final_rax) = xcrypt_cbc_engine(rdx, rbx, rsi, rdi, rcx, rax) : bits<addr_width>;
+    expand ace_opaque_source_and_count(rsi, data_bytes);
+    write reg RDI <- final_rdi : bits<addr_width>;
+    write reg RAX <- final_rax : bits<addr_width>;
+    finish fallthrough;
+}
+
+template xcryptcfb() {
+    expand ace_opaque_operands() -> (rdx, rbx, rsi, rdi, rcx, data_bytes);
+    let rax = read reg RAX : bits<addr_width>;
+    opaque (final_rdi, final_rax) = xcrypt_cfb_engine(rdx, rbx, rsi, rdi, rcx, rax) : bits<addr_width>;
+    expand ace_opaque_source_and_count(rsi, data_bytes);
+    write reg RDI <- final_rdi : bits<addr_width>;
+    write reg RAX <- final_rax : bits<addr_width>;
+    finish fallthrough;
+}
+
+template xcryptctr() {
+    expand ace_opaque_operands() -> (rdx, rbx, rsi, rdi, rcx, data_bytes);
+    let rax = read reg RAX : bits<addr_width>;
+    opaque () = xcrypt_ctr_engine(rdx, rbx, rsi, rdi, rcx, rax) : bits<addr_width>;
+    expand ace_opaque_source_and_count(rsi, data_bytes);
+    expand ace_opaque_destination(rdi, data_bytes);
+    finish fallthrough;
+}
+
+template xcryptofb() {
+    expand ace_opaque_operands() -> (rdx, rbx, rsi, rdi, rcx, data_bytes);
+    let rax = read reg RAX : bits<addr_width>;
+    opaque () = xcrypt_ofb_engine(rdx, rbx, rsi, rdi, rcx, rax) : bits<addr_width>;
+    expand ace_opaque_source_and_count(rsi, data_bytes);
+    expand ace_opaque_destination(rdi, data_bytes);
+    finish fallthrough;
+}
+
+// ---------------------------------------------------------------------------
+// Exact routes: shared pieces.
+// ---------------------------------------------------------------------------
+
+// Decode the 128-bit control word `cw` (guide §3.2):
+//   [3:0] ROUND (0 = 16 rounds), [4] DGEST, [5] ALIGN, [6] CIPHR, [7] KEYGN,
+//   [8] INTER, [9] CRYPT (1 = decrypt), [11:10] KSIZE, [127:12] reserved.
+fragment ace_decode_control(cw: value) -> (nr, digest, align_bit, keygn, decrypt, hw_undefined, undefined_mode) {
+    let cw_low = trunc(cw) : bits<32>;
+    let round_mask = const 15 : bits<32>;
+    let round_field = binop and(cw_low, round_mask) : bits<32>;
+    let round_field8 = trunc(round_field) : bits<8>;
+    let round_zero = const 0 : bits<8>;
+    let round_max = const 16 : bits<8>;
+    let round_is_zero = cmp eq(round_field8, round_zero);
+    let nr = select(round_is_zero, round_max, round_field8);
+    let digest_shift = const 4 : bits<32>;
+    let digest_word = binop lshr(cw_low, digest_shift) : bits<32>;
+    let digest = trunc(digest_word) : bits<1>;
+    let align_shift = const 5 : bits<32>;
+    let align_word = binop lshr(cw_low, align_shift) : bits<32>;
+    let align_bit = trunc(align_word) : bits<1>;
+    let cipher_shift = const 6 : bits<32>;
+    let cipher_word = binop lshr(cw_low, cipher_shift) : bits<32>;
+    let cipher_bit = trunc(cipher_word) : bits<1>;
+    let keygn_shift = const 7 : bits<32>;
+    let keygn_word = binop lshr(cw_low, keygn_shift) : bits<32>;
+    let keygn = trunc(keygn_word) : bits<1>;
+    let inter_shift = const 8 : bits<32>;
+    let inter_word = binop lshr(cw_low, inter_shift) : bits<32>;
+    let inter_bit = trunc(inter_word) : bits<1>;
+    let crypt_shift = const 9 : bits<32>;
+    let crypt_word = binop lshr(cw_low, crypt_shift) : bits<32>;
+    let decrypt = trunc(crypt_word) : bits<1>;
+    let ksize_shift = const 10 : bits<32>;
+    let ksize_word = binop lshr(cw_low, ksize_shift) : bits<32>;
+    let ksize_mask = const 3 : bits<32>;
+    let ksize = binop and(ksize_word, ksize_mask) : bits<32>;
+    let ksize_128 = const 0 : bits<32>;
+    let ksize_wide = cmp ne(ksize, ksize_128);
+    let ksize_is_reserved = cmp eq(ksize, ksize_mask);
+    let hw_keys = unop not(keygn) : bits<1>;
+    // KEYGN = 0 with a key size other than 128 bits: undefined (guide).
+    let hw_undefined = binop and(hw_keys, ksize_wide) : bits<1>;
+    let undefined_mode = binop or(cipher_bit, inter_bit) : bits<1>;
+    let undefined_mode = binop or(undefined_mode, ksize_is_reserved) : bits<1>;
+    let undefined_mode = binop or(undefined_mode, hw_undefined) : bits<1>;
+}
+
+// #UD when ACE is absent/disabled; the pointer registers; #GP for a
+// misaligned control-word or key pointer.
+fragment ace_root_prologue() -> (rdx, rbx, rsi, rdi, rcx, addr_zero, align_mask) {
+    let unavailable = choose environment : bits<1>;
+    fault ACE_UNAVAILABLE when unavailable;
+    let rdx = read reg RDX : bits<addr_width>;
+    let rbx = read reg RBX : bits<addr_width>;
+    let rsi = read reg RSI : bits<addr_width>;
+    let rdi = read reg RDI : bits<addr_width>;
+    let rcx = read reg RCX : bits<addr_width>;
+    let addr_zero = const 0 : bits<addr_width>;
+    let align_mask = const 15 : bits<addr_width>;
+    let cw_offset = binop and(rdx, align_mask) : bits<addr_width>;
+    let cw_misaligned = cmp ne(cw_offset, addr_zero);
+    fault ACE_MISALIGNED when cw_misaligned;
+    let key_pointer_offset = binop and(rbx, align_mask) : bits<addr_width>;
+    let key_misaligned = cmp ne(key_pointer_offset, addr_zero);
+    fault ACE_MISALIGNED when key_misaligned;
+}
+
+// Chained modes: the IV / counter pointer must be 16-byte aligned.
+fragment ace_root_iv_check(align_mask: value, addr_zero: value) {
+    let rax = read reg RAX : bits<addr_width>;
+    let iv_offset = binop and(rax, align_mask) : bits<addr_width>;
+    let iv_misaligned = cmp ne(iv_offset, addr_zero);
+    fault ACE_MISALIGNED when iv_misaligned;
+}
+
+// EFLAGS[30] latch and the effective control word.
+fragment ace_root_control(rdx: value) -> (reload, cw, nr, align_bit, keygn, decrypt, hw_undefined) {
+    // Observed once, in the root, before the REP body: one produced value.
+    let latched = choose environment : bits<1>;
+    let reload = unop not(latched) : bits<1>;
+    let loaded_cw = load_cond(rdx, reload) : bits<128>;
+    let held_cw = read reg ACE_CONTROL : bits<128>;
+    let cw = select(reload, loaded_cw, held_cw);
+    expand ace_decode_control(cw) -> (nr, digest, align_bit, keygn, decrypt, hw_undefined, undefined_mode);
+}
+
+// Source / destination misalignment, tested once the control word is known.
+fragment ace_root_data_misalignment(rsi: value, align_mask: value, addr_zero: value, rdi: value) -> (data_misaligned) {
+    let source_offset = binop and(rsi, align_mask) : bits<addr_width>;
+    let source_misaligned = cmp ne(source_offset, addr_zero);
+    let dest_offset = binop and(rdi, align_mask) : bits<addr_width>;
+    let dest_misaligned = cmp ne(dest_offset, addr_zero);
+    let data_misaligned = binop or(source_misaligned, dest_misaligned) : bits<1>;
+}
+
+// Key material from [rBX]: the 128-bit key always (on reload), the further
+// fifteen 128-bit values only when CW[7] = 1.
+fragment ace_root_load_keys(rbx: value, reload: value, keygn: value) -> (key_base, mem_keys) {
+    let key_base = load_cond(rbx, reload) : bits<128>;
+    let load_schedule = binop and(reload, keygn) : bits<1>;
+    let mem_keys = const 0 : bits<2048>;
+    let mem_keys = vec_insert(mem_keys, key_base, 0);
+    static for index in 0 .. 15 {
+        let schedule_offset = const mul(add(index, 1), 16) : bits<addr_width>;
+        let schedule_address = binop add(rbx, schedule_offset) : bits<addr_width>;
+        let schedule_value = load_cond(schedule_address, load_schedule) : bits<128>;
+        let mem_keys = vec_insert(mem_keys, schedule_value, add(index, 1));
+    }
+}
+
+// FIPS-197 KeyExpansion (Nk = 4) of `key_base`: round keys w[4j .. 4j+3] for
+// j = 0 .. 16 in `fwd_sched`, Rcon continuing as successive GF(2^8) doublings.
+// `hw_sched` is the forward key RAM image (slots beyond Nr unspecified); the
+// ECB / CBC roots replace it by the inverse image when decrypting.
+fragment ace_root_hw_forward(key_base: value, nr: value) -> (fwd_sched, gf_one, gf_seven, gf_poly, hw_sched) {
+    let rk = snapshot(key_base) : bits<128>;
+    let fwd_sched = const 0 : bits<2176>;
+    let rcon = const 1 : bits<8>;
+    let rot_bits = const 8 : bits<32>;
+    let gf_one = const 1 : bits<8>;
+    let gf_seven = const 7 : bits<8>;
+    let gf_poly = const 27 : bits<8>;
+    static for step in 0 .. 17 {
+        let fwd_sched = vec_insert(fwd_sched, rk, step);
+        let w0 = vec_extract(rk, 0) : bits<32>;
+        let w1 = vec_extract(rk, 1) : bits<32>;
+        let w2 = vec_extract(rk, 2) : bits<32>;
+        let w3 = vec_extract(rk, 3) : bits<32>;
+        // RotWord([a0,a1,a2,a3]) = [a1,a2,a3,a0]: a0 is the low byte.
+        let rotated = binop ror(w3, rot_bits) : bits<32>;
+        let r0 = vec_extract(rotated, 0) : bits<8>;
+        let r1 = vec_extract(rotated, 1) : bits<8>;
+        let r2 = vec_extract(rotated, 2) : bits<8>;
+        let r3 = vec_extract(rotated, 3) : bits<8>;
+        let q0 = lut aes_sbox(r0) : bits<8>;
+        let q1 = lut aes_sbox(r1) : bits<8>;
+        let q2 = lut aes_sbox(r2) : bits<8>;
+        let q3 = lut aes_sbox(r3) : bits<8>;
+        let subword = const 0 : bits<32>;
+        let subword = vec_insert(subword, q0, 0);
+        let subword = vec_insert(subword, q1, 1);
+        let subword = vec_insert(subword, q2, 2);
+        let subword = vec_insert(subword, q3, 3);
+        let rcon_word = zext(rcon) : bits<32>;
+        let temp = binop xor(subword, rcon_word) : bits<32>;
+        let n0 = binop xor(w0, temp) : bits<32>;
+        let n1 = binop xor(w1, n0) : bits<32>;
+        let n2 = binop xor(w2, n1) : bits<32>;
+        let n3 = binop xor(w3, n2) : bits<32>;
+        let rk = vec_insert(rk, n0, 0);
+        let rk = vec_insert(rk, n1, 1);
+        let rk = vec_insert(rk, n2, 2);
+        let rk = vec_insert(rk, n3, 3);
+        let rcon_high = binop lshr(rcon, gf_seven) : bits<8>;
+        let rcon_mask = unop neg(rcon_high) : bits<8>;
+        let rcon_shifted = binop shl(rcon, gf_one) : bits<8>;
+        let rcon_reduce = binop and(gf_poly, rcon_mask) : bits<8>;
+        let rcon = binop xor(rcon_shifted, rcon_reduce) : bits<8>;
+    }
+    let hw_sched = const 0 : bits<2048>;
+    static for slot in 0 .. 16 {
+        let fwd_slot_no = const slot : bits<8>;
+        let fwd_in_use = cmp ule(fwd_slot_no, nr);
+        let fwd_round_key = vec_extract(fwd_sched, slot) : bits<128>;
+        let fwd_unused = choose unspecified : bits<128>;
+        let fwd_slot_key = select(fwd_in_use, fwd_round_key, fwd_unused);
+        let hw_sched = vec_insert(hw_sched, fwd_slot_key, slot);
+    }
+}
+
+// Equivalent-inverse key RAM image for ECB / CBC decryption (FIPS-197
+// §5.3.5): slot 0 = w[Nr], slot i = InvMixColumns(w[Nr-i]) for 0 < i < Nr,
+// slot Nr = w[0]; slots beyond Nr unspecified.
+fragment ace_root_hw_inverse(fwd_sched: value, gf_seven: value, gf_one: value, gf_poly: value, nr: value) -> (inv_hw_sched) {
+    let imc_sched = const 0 : bits<2176>;
+    static for step in 0 .. 17 {
+        let imc_source = vec_extract(fwd_sched, step) : bits<128>;
+        let imc_e = const 0 : bits<128>;
+        let imc_b = const 0 : bits<128>;
+        let imc_d = const 0 : bits<128>;
+        let imc_n9 = const 0 : bits<128>;
+        static for lane in 0 .. 16 {
+            let imc_byte = vec_extract(imc_source, lane) : bits<8>;
+            let imc_high = binop lshr(imc_byte, gf_seven) : bits<8>;
+            let imc_mask = unop neg(imc_high) : bits<8>;
+            let imc_x2 = binop shl(imc_byte, gf_one) : bits<8>;
+            let imc_reduce = binop and(gf_poly, imc_mask) : bits<8>;
+            let imc_x2 = binop xor(imc_x2, imc_reduce) : bits<8>;
+            let imc_high = binop lshr(imc_x2, gf_seven) : bits<8>;
+            let imc_mask = unop neg(imc_high) : bits<8>;
+            let imc_x4 = binop shl(imc_x2, gf_one) : bits<8>;
+            let imc_reduce = binop and(gf_poly, imc_mask) : bits<8>;
+            let imc_x4 = binop xor(imc_x4, imc_reduce) : bits<8>;
+            let imc_high = binop lshr(imc_x4, gf_seven) : bits<8>;
+            let imc_mask = unop neg(imc_high) : bits<8>;
+            let imc_x8 = binop shl(imc_x4, gf_one) : bits<8>;
+            let imc_reduce = binop and(gf_poly, imc_mask) : bits<8>;
+            let imc_x8 = binop xor(imc_x8, imc_reduce) : bits<8>;
+            let imc_ev = binop xor(imc_x8, imc_x4) : bits<8>;
+            let imc_ev = binop xor(imc_ev, imc_x2) : bits<8>;
+            let imc_bv = binop xor(imc_x8, imc_x2) : bits<8>;
+            let imc_bv = binop xor(imc_bv, imc_byte) : bits<8>;
+            let imc_dv = binop xor(imc_x8, imc_x4) : bits<8>;
+            let imc_dv = binop xor(imc_dv, imc_byte) : bits<8>;
+            let imc_nv = binop xor(imc_x8, imc_byte) : bits<8>;
+            let imc_e = vec_insert(imc_e, imc_ev, lane);
+            let imc_b = vec_insert(imc_b, imc_bv, lane);
+            let imc_d = vec_insert(imc_d, imc_dv, lane);
+            let imc_n9 = vec_insert(imc_n9, imc_nv, lane);
+        }
+        let imc_value = const 0 : bits<128>;
+        static for column in 0 .. 4 {
+            let imc_o0 = vec_extract(imc_e, add(mul(column, 4), 0)) : bits<8>;
+            let imc_o1 = vec_extract(imc_b, add(mul(column, 4), 1)) : bits<8>;
+            let imc_o2 = vec_extract(imc_d, add(mul(column, 4), 2)) : bits<8>;
+            let imc_o3 = vec_extract(imc_n9, add(mul(column, 4), 3)) : bits<8>;
+            let imc_out = binop xor(imc_o0, imc_o1) : bits<8>;
+            let imc_out = binop xor(imc_out, imc_o2) : bits<8>;
+            let imc_out = binop xor(imc_out, imc_o3) : bits<8>;
+            let imc_value = vec_insert(imc_value, imc_out, add(mul(column, 4), 0));
+            let imc_o0 = vec_extract(imc_n9, add(mul(column, 4), 0)) : bits<8>;
+            let imc_o1 = vec_extract(imc_e, add(mul(column, 4), 1)) : bits<8>;
+            let imc_o2 = vec_extract(imc_b, add(mul(column, 4), 2)) : bits<8>;
+            let imc_o3 = vec_extract(imc_d, add(mul(column, 4), 3)) : bits<8>;
+            let imc_out = binop xor(imc_o0, imc_o1) : bits<8>;
+            let imc_out = binop xor(imc_out, imc_o2) : bits<8>;
+            let imc_out = binop xor(imc_out, imc_o3) : bits<8>;
+            let imc_value = vec_insert(imc_value, imc_out, add(mul(column, 4), 1));
+            let imc_o0 = vec_extract(imc_d, add(mul(column, 4), 0)) : bits<8>;
+            let imc_o1 = vec_extract(imc_n9, add(mul(column, 4), 1)) : bits<8>;
+            let imc_o2 = vec_extract(imc_e, add(mul(column, 4), 2)) : bits<8>;
+            let imc_o3 = vec_extract(imc_b, add(mul(column, 4), 3)) : bits<8>;
+            let imc_out = binop xor(imc_o0, imc_o1) : bits<8>;
+            let imc_out = binop xor(imc_out, imc_o2) : bits<8>;
+            let imc_out = binop xor(imc_out, imc_o3) : bits<8>;
+            let imc_value = vec_insert(imc_value, imc_out, add(mul(column, 4), 2));
+            let imc_o0 = vec_extract(imc_b, add(mul(column, 4), 0)) : bits<8>;
+            let imc_o1 = vec_extract(imc_d, add(mul(column, 4), 1)) : bits<8>;
+            let imc_o2 = vec_extract(imc_n9, add(mul(column, 4), 2)) : bits<8>;
+            let imc_o3 = vec_extract(imc_e, add(mul(column, 4), 3)) : bits<8>;
+            let imc_out = binop xor(imc_o0, imc_o1) : bits<8>;
+            let imc_out = binop xor(imc_out, imc_o2) : bits<8>;
+            let imc_out = binop xor(imc_out, imc_o3) : bits<8>;
+            let imc_value = vec_insert(imc_value, imc_out, add(mul(column, 4), 3));
+        }
+        let imc_sched = vec_insert(imc_sched, imc_value, step);
+    }
+    let inv_first = const 0 : bits<8>;
+    let inv_hw_sched = const 0 : bits<2048>;
+    static for slot in 0 .. 16 {
+        let inv_slot_no = const slot : bits<8>;
+        // Wraps when slot > Nr; such slots are unspecified below.
+        let inv_source_no = binop sub(nr, inv_slot_no) : bits<8>;
+        let inv_plain = const 0 : bits<128>;
+        let inv_mixed = const 0 : bits<128>;
+        static for pick in 0 .. 17 {
+            let inv_pick_no = const pick : bits<8>;
+            let inv_hit = cmp eq(inv_pick_no, inv_source_no);
+            let inv_candidate = vec_extract(fwd_sched, pick) : bits<128>;
+            let inv_plain = select(inv_hit, inv_candidate, inv_plain);
+            let inv_candidate_imc = vec_extract(imc_sched, pick) : bits<128>;
+            let inv_mixed = select(inv_hit, inv_candidate_imc, inv_mixed);
+        }
+        let inv_not_first = cmp ne(inv_slot_no, inv_first);
+        let inv_before_last = cmp ult(inv_slot_no, nr);
+        let inv_middle = binop and(inv_not_first, inv_before_last) : bits<1>;
+        let inv_in_use = cmp ule(inv_slot_no, nr);
+        let inv_unused = choose unspecified : bits<128>;
+        let inv_outer = select(inv_in_use, inv_plain, inv_unused);
+        let inv_slot_key = select(inv_middle, inv_mixed, inv_outer);
+        let inv_hw_sched = vec_insert(inv_hw_sched, inv_slot_key, slot);
+    }
+}
+
+// Commit the control word and the key RAM image (`hw_sched` chosen by the
+// caller) when the latch was clear.
+fragment ace_root_commit(reload: value, cw: value, mem_keys: value, hw_sched: value, hw_undefined: value, keygn: value, rcx: value, addr_zero: value) -> (run) {
+    when reload {
+        write reg ACE_CONTROL <- cw : bits<128>;
+    }
+    let slot_mem = vec_extract(mem_keys, 0) : bits<128>;
+    let slot_hw = vec_extract(hw_sched, 0) : bits<128>;
+    let slot_undefined = choose unspecified : bits<128>;
+    let slot_generated = select(hw_undefined, slot_undefined, slot_hw);
+    let slot_key = select(keygn, slot_mem, slot_generated);
+    when reload {
+        write reg ACE_KEY0 <- slot_key : bits<128>;
+    }
+    let slot_mem = vec_extract(mem_keys, 1) : bits<128>;
+    let slot_hw = vec_extract(hw_sched, 1) : bits<128>;
+    let slot_undefined = choose unspecified : bits<128>;
+    let slot_generated = select(hw_undefined, slot_undefined, slot_hw);
+    let slot_key = select(keygn, slot_mem, slot_generated);
+    when reload {
+        write reg ACE_KEY1 <- slot_key : bits<128>;
+    }
+    let slot_mem = vec_extract(mem_keys, 2) : bits<128>;
+    let slot_hw = vec_extract(hw_sched, 2) : bits<128>;
+    let slot_undefined = choose unspecified : bits<128>;
+    let slot_generated = select(hw_undefined, slot_undefined, slot_hw);
+    let slot_key = select(keygn, slot_mem, slot_generated);
+    when reload {
+        write reg ACE_KEY2 <- slot_key : bits<128>;
+    }
+    let slot_mem = vec_extract(mem_keys, 3) : bits<128>;
+    let slot_hw = vec_extract(hw_sched, 3) : bits<128>;
+    let slot_undefined = choose unspecified : bits<128>;
+    let slot_generated = select(hw_undefined, slot_undefined, slot_hw);
+    let slot_key = select(keygn, slot_mem, slot_generated);
+    when reload {
+        write reg ACE_KEY3 <- slot_key : bits<128>;
+    }
+    let slot_mem = vec_extract(mem_keys, 4) : bits<128>;
+    let slot_hw = vec_extract(hw_sched, 4) : bits<128>;
+    let slot_undefined = choose unspecified : bits<128>;
+    let slot_generated = select(hw_undefined, slot_undefined, slot_hw);
+    let slot_key = select(keygn, slot_mem, slot_generated);
+    when reload {
+        write reg ACE_KEY4 <- slot_key : bits<128>;
+    }
+    let slot_mem = vec_extract(mem_keys, 5) : bits<128>;
+    let slot_hw = vec_extract(hw_sched, 5) : bits<128>;
+    let slot_undefined = choose unspecified : bits<128>;
+    let slot_generated = select(hw_undefined, slot_undefined, slot_hw);
+    let slot_key = select(keygn, slot_mem, slot_generated);
+    when reload {
+        write reg ACE_KEY5 <- slot_key : bits<128>;
+    }
+    let slot_mem = vec_extract(mem_keys, 6) : bits<128>;
+    let slot_hw = vec_extract(hw_sched, 6) : bits<128>;
+    let slot_undefined = choose unspecified : bits<128>;
+    let slot_generated = select(hw_undefined, slot_undefined, slot_hw);
+    let slot_key = select(keygn, slot_mem, slot_generated);
+    when reload {
+        write reg ACE_KEY6 <- slot_key : bits<128>;
+    }
+    let slot_mem = vec_extract(mem_keys, 7) : bits<128>;
+    let slot_hw = vec_extract(hw_sched, 7) : bits<128>;
+    let slot_undefined = choose unspecified : bits<128>;
+    let slot_generated = select(hw_undefined, slot_undefined, slot_hw);
+    let slot_key = select(keygn, slot_mem, slot_generated);
+    when reload {
+        write reg ACE_KEY7 <- slot_key : bits<128>;
+    }
+    let slot_mem = vec_extract(mem_keys, 8) : bits<128>;
+    let slot_hw = vec_extract(hw_sched, 8) : bits<128>;
+    let slot_undefined = choose unspecified : bits<128>;
+    let slot_generated = select(hw_undefined, slot_undefined, slot_hw);
+    let slot_key = select(keygn, slot_mem, slot_generated);
+    when reload {
+        write reg ACE_KEY8 <- slot_key : bits<128>;
+    }
+    let slot_mem = vec_extract(mem_keys, 9) : bits<128>;
+    let slot_hw = vec_extract(hw_sched, 9) : bits<128>;
+    let slot_undefined = choose unspecified : bits<128>;
+    let slot_generated = select(hw_undefined, slot_undefined, slot_hw);
+    let slot_key = select(keygn, slot_mem, slot_generated);
+    when reload {
+        write reg ACE_KEY9 <- slot_key : bits<128>;
+    }
+    let slot_mem = vec_extract(mem_keys, 10) : bits<128>;
+    let slot_hw = vec_extract(hw_sched, 10) : bits<128>;
+    let slot_undefined = choose unspecified : bits<128>;
+    let slot_generated = select(hw_undefined, slot_undefined, slot_hw);
+    let slot_key = select(keygn, slot_mem, slot_generated);
+    when reload {
+        write reg ACE_KEY10 <- slot_key : bits<128>;
+    }
+    let slot_mem = vec_extract(mem_keys, 11) : bits<128>;
+    let slot_hw = vec_extract(hw_sched, 11) : bits<128>;
+    let slot_undefined = choose unspecified : bits<128>;
+    let slot_generated = select(hw_undefined, slot_undefined, slot_hw);
+    let slot_key = select(keygn, slot_mem, slot_generated);
+    when reload {
+        write reg ACE_KEY11 <- slot_key : bits<128>;
+    }
+    let slot_mem = vec_extract(mem_keys, 12) : bits<128>;
+    let slot_hw = vec_extract(hw_sched, 12) : bits<128>;
+    let slot_undefined = choose unspecified : bits<128>;
+    let slot_generated = select(hw_undefined, slot_undefined, slot_hw);
+    let slot_key = select(keygn, slot_mem, slot_generated);
+    when reload {
+        write reg ACE_KEY12 <- slot_key : bits<128>;
+    }
+    let slot_mem = vec_extract(mem_keys, 13) : bits<128>;
+    let slot_hw = vec_extract(hw_sched, 13) : bits<128>;
+    let slot_undefined = choose unspecified : bits<128>;
+    let slot_generated = select(hw_undefined, slot_undefined, slot_hw);
+    let slot_key = select(keygn, slot_mem, slot_generated);
+    when reload {
+        write reg ACE_KEY13 <- slot_key : bits<128>;
+    }
+    let slot_mem = vec_extract(mem_keys, 14) : bits<128>;
+    let slot_hw = vec_extract(hw_sched, 14) : bits<128>;
+    let slot_undefined = choose unspecified : bits<128>;
+    let slot_generated = select(hw_undefined, slot_undefined, slot_hw);
+    let slot_key = select(keygn, slot_mem, slot_generated);
+    when reload {
+        write reg ACE_KEY14 <- slot_key : bits<128>;
+    }
+    let slot_mem = vec_extract(mem_keys, 15) : bits<128>;
+    let slot_hw = vec_extract(hw_sched, 15) : bits<128>;
+    let slot_undefined = choose unspecified : bits<128>;
+    let slot_generated = select(hw_undefined, slot_undefined, slot_hw);
+    let slot_key = select(keygn, slot_mem, slot_generated);
+    when reload {
+        write reg ACE_KEY15 <- slot_key : bits<128>;
+    }
+    let run = cmp ne(rcx, addr_zero);
+}
+
+// Per-block view of the hidden state: control word fields, the seventeen
+// round keys (`keys`, slot 16 -- needed only for 16 rounds -- unspecified),
+// the pointer / count registers.
+fragment ace_block_state() -> (nr, digest, align_bit, decrypt, undefined_mode, keys, rsi, rdi, addr_zero, block_bytes, next_count, last_block, undefined_block, undefined_chain) {
+    let cw = read reg ACE_CONTROL : bits<128>;
+    expand ace_decode_control(cw) -> (nr, digest, align_bit, keygn, decrypt, hw_undefined, undefined_mode);
+    let keys = const 0 : bits<2176>;
+    let key_slot = read reg ACE_KEY0 : bits<128>;
+    let keys = vec_insert(keys, key_slot, 0);
+    let key_slot = read reg ACE_KEY1 : bits<128>;
+    let keys = vec_insert(keys, key_slot, 1);
+    let key_slot = read reg ACE_KEY2 : bits<128>;
+    let keys = vec_insert(keys, key_slot, 2);
+    let key_slot = read reg ACE_KEY3 : bits<128>;
+    let keys = vec_insert(keys, key_slot, 3);
+    let key_slot = read reg ACE_KEY4 : bits<128>;
+    let keys = vec_insert(keys, key_slot, 4);
+    let key_slot = read reg ACE_KEY5 : bits<128>;
+    let keys = vec_insert(keys, key_slot, 5);
+    let key_slot = read reg ACE_KEY6 : bits<128>;
+    let keys = vec_insert(keys, key_slot, 6);
+    let key_slot = read reg ACE_KEY7 : bits<128>;
+    let keys = vec_insert(keys, key_slot, 7);
+    let key_slot = read reg ACE_KEY8 : bits<128>;
+    let keys = vec_insert(keys, key_slot, 8);
+    let key_slot = read reg ACE_KEY9 : bits<128>;
+    let keys = vec_insert(keys, key_slot, 9);
+    let key_slot = read reg ACE_KEY10 : bits<128>;
+    let keys = vec_insert(keys, key_slot, 10);
+    let key_slot = read reg ACE_KEY11 : bits<128>;
+    let keys = vec_insert(keys, key_slot, 11);
+    let key_slot = read reg ACE_KEY12 : bits<128>;
+    let keys = vec_insert(keys, key_slot, 12);
+    let key_slot = read reg ACE_KEY13 : bits<128>;
+    let keys = vec_insert(keys, key_slot, 13);
+    let key_slot = read reg ACE_KEY14 : bits<128>;
+    let keys = vec_insert(keys, key_slot, 14);
+    let key_slot = read reg ACE_KEY15 : bits<128>;
+    let keys = vec_insert(keys, key_slot, 15);
+    let key_slot = choose unspecified : bits<128>;
+    let keys = vec_insert(keys, key_slot, 16);
+    let rsi = read reg RSI : bits<addr_width>;
+    let rdi = read reg RDI : bits<addr_width>;
+    let rcx = read reg RCX : bits<addr_width>;
+    let addr_zero = const 0 : bits<addr_width>;
+    let block_bytes = const 16 : bits<addr_width>;
+    let count_one = const 1 : bits<addr_width>;
+    let next_count = binop sub(rcx, count_one) : bits<addr_width>;
+    let last_block = cmp eq(next_count, addr_zero);
+    let undefined_block = choose unspecified : bits<128>;
+    let undefined_chain = choose unspecified : bits<128>;
+}
+
+// ESI += 16, ECX -= 1.
+fragment ace_block_advance(rsi: value, block_bytes: value, next_count: value) {
+    let next_rsi = binop add(rsi, block_bytes) : bits<addr_width>;
+    write reg RSI <- next_rsi : bits<addr_width>;
+    write reg RCX <- next_count : bits<addr_width>;
+}
+
+// CW[5] = 1: each 16-byte chunk of the scratch area after the control word
+// may be overwritten with undocumented contents.
+fragment ace_block_scratch(align_bit: value) {
+    let rdx = read reg RDX : bits<addr_width>;
+    static for chunk in 0 .. 7 {
+        let scratch_offset = const mul(add(chunk, 1), 16) : bits<addr_width>;
+        let scratch_address = binop add(rdx, scratch_offset) : bits<addr_width>;
+        let scratch_touched = choose unspecified : bits<1>;
+        let scratch_write = binop and(align_bit, scratch_touched) : bits<1>;
+        let scratch_value = choose unspecified : bits<128>;
+        store_cond(scratch_address, scratch_value, scratch_write);
+    }
+}
+
+// CBC / CFB chaining writeback. Zhaoxin, and VIA decryption, store the next
+// IV at [rAX]; VIA encryption instead points rAX at the stored block holding
+// it (rDI before the advance), and the final rAX is unspecified.
+fragment ace_block_feedback_chain(decrypt: value, rax: value, next_chain: value, last_block: value, rdi: value, digest: value, addr_zero: value, block_bytes: value) {
+    let zhaoxin = choose PADLOCK_ZHAOXIN_VARIANT;
+    let via = unop not(zhaoxin) : bits<1>;
+    let encrypting = unop not(decrypt) : bits<1>;
+    let moves_pointer = binop and(via, encrypting) : bits<1>;
+    let chain_in_memory = unop not(moves_pointer) : bits<1>;
+    store_cond(rax, next_chain, chain_in_memory);
+    let final_pointer = choose unspecified : bits<addr_width>;
+    let chain_pointer = select(last_block, final_pointer, rdi);
+    when moves_pointer {
+        write reg RAX <- chain_pointer : bits<addr_width>;
+    }
+    // CW[4] digest mode: CBC / CFB never advance EDI.
+    let digest_step = select(digest, addr_zero, block_bytes);
+    let next_rdi = binop add(rdi, digest_step) : bits<addr_width>;
+    write reg RDI <- next_rdi : bits<addr_width>;
+}
+
+// AES forward cipher of `cipher_in` under `keys` with `nr` rounds (FIPS-197
+// Cipher(); rounds 1 .. Nr-1 full, round Nr without MixColumns).
+fragment aes_encrypt_block(keys: value, cipher_in: value, nr: value) -> (enc_state) {
+    let enc_one = const 1 : bits<8>;
+    let enc_seven = const 7 : bits<8>;
+    let enc_poly = const 27 : bits<8>;
+    let enc_first_key = vec_extract(keys, 0) : bits<128>;
+    let enc_state = binop xor(cipher_in, enc_first_key) : bits<128>;
+    static for round in 0 .. 16 {
+        let enc_round_no = const add(round, 1) : bits<8>;
+        let enc_round_key = vec_extract(keys, add(round, 1)) : bits<128>;
+        let enc_more = cmp ult(enc_round_no, nr);
+        let enc_final = cmp eq(enc_round_no, nr);
+        // SubBytes(ShiftRows(state)): byte i comes from byte 5i mod 16.
+        let enc_sub = const 0 : bits<128>;
+        static for lane in 0 .. 16 {
+            let enc_in_byte = vec_extract(enc_state, and(mul(lane, 5), 15)) : bits<8>;
+            let enc_out_byte = lut aes_sbox(enc_in_byte) : bits<8>;
+            let enc_sub = vec_insert(enc_sub, enc_out_byte, lane);
+        }
+        let enc_twice = const 0 : bits<128>;
+        static for lane in 0 .. 16 {
+            let enc_byte = vec_extract(enc_sub, lane) : bits<8>;
+            let enc_high = binop lshr(enc_byte, enc_seven) : bits<8>;
+            let enc_mask = unop neg(enc_high) : bits<8>;
+            let enc_shifted = binop shl(enc_byte, enc_one) : bits<8>;
+            let enc_reduce = binop and(enc_poly, enc_mask) : bits<8>;
+            let enc_doubled = binop xor(enc_shifted, enc_reduce) : bits<8>;
+            let enc_twice = vec_insert(enc_twice, enc_doubled, lane);
+        }
+        let enc_mixed = const 0 : bits<128>;
+        static for column in 0 .. 4 {
+            let enc_a0 = vec_extract(enc_sub, add(mul(column, 4), 0)) : bits<8>;
+            let enc_a1 = vec_extract(enc_sub, add(mul(column, 4), 1)) : bits<8>;
+            let enc_a2 = vec_extract(enc_sub, add(mul(column, 4), 2)) : bits<8>;
+            let enc_a3 = vec_extract(enc_sub, add(mul(column, 4), 3)) : bits<8>;
+            let enc_d0 = vec_extract(enc_twice, add(mul(column, 4), 0)) : bits<8>;
+            let enc_d1 = vec_extract(enc_twice, add(mul(column, 4), 1)) : bits<8>;
+            let enc_d2 = vec_extract(enc_twice, add(mul(column, 4), 2)) : bits<8>;
+            let enc_d3 = vec_extract(enc_twice, add(mul(column, 4), 3)) : bits<8>;
+            let enc_out = binop xor(enc_d0, enc_d1) : bits<8>;
+            let enc_out = binop xor(enc_out, enc_a1) : bits<8>;
+            let enc_out = binop xor(enc_out, enc_a2) : bits<8>;
+            let enc_out = binop xor(enc_out, enc_a3) : bits<8>;
+            let enc_mixed = vec_insert(enc_mixed, enc_out, add(mul(column, 4), 0));
+            let enc_out = binop xor(enc_a0, enc_d1) : bits<8>;
+            let enc_out = binop xor(enc_out, enc_d2) : bits<8>;
+            let enc_out = binop xor(enc_out, enc_a2) : bits<8>;
+            let enc_out = binop xor(enc_out, enc_a3) : bits<8>;
+            let enc_mixed = vec_insert(enc_mixed, enc_out, add(mul(column, 4), 1));
+            let enc_out = binop xor(enc_a0, enc_a1) : bits<8>;
+            let enc_out = binop xor(enc_out, enc_d2) : bits<8>;
+            let enc_out = binop xor(enc_out, enc_d3) : bits<8>;
+            let enc_out = binop xor(enc_out, enc_a3) : bits<8>;
+            let enc_mixed = vec_insert(enc_mixed, enc_out, add(mul(column, 4), 2));
+            let enc_out = binop xor(enc_d0, enc_a0) : bits<8>;
+            let enc_out = binop xor(enc_out, enc_a1) : bits<8>;
+            let enc_out = binop xor(enc_out, enc_a2) : bits<8>;
+            let enc_out = binop xor(enc_out, enc_d3) : bits<8>;
+            let enc_mixed = vec_insert(enc_mixed, enc_out, add(mul(column, 4), 3));
+        }
+        let enc_full = binop xor(enc_mixed, enc_round_key) : bits<128>;
+        let enc_last = binop xor(enc_sub, enc_round_key) : bits<128>;
+        let enc_step = select(enc_more, enc_full, enc_state);
+        let enc_state = select(enc_final, enc_last, enc_step);
+    }
+}
+
+// AES equivalent inverse cipher of `cipher_in` under `keys` (FIPS-197
+// EqInvCipher(), keys in consumption order: rounds 1 .. Nr-1 are
+// InvMixColumns(InvSubBytes(InvShiftRows(state))) ^ key, round Nr omits
+// InvMixColumns).
+fragment aes_decrypt_block(keys: value, cipher_in: value, nr: value) -> (dec_state) {
+    let dec_one = const 1 : bits<8>;
+    let dec_seven = const 7 : bits<8>;
+    let dec_poly = const 27 : bits<8>;
+    let dec_first_key = vec_extract(keys, 0) : bits<128>;
+    let dec_state = binop xor(cipher_in, dec_first_key) : bits<128>;
+    static for round in 0 .. 16 {
+        let dec_round_no = const add(round, 1) : bits<8>;
+        let dec_round_key = vec_extract(keys, add(round, 1)) : bits<128>;
+        let dec_more = cmp ult(dec_round_no, nr);
+        let dec_final = cmp eq(dec_round_no, nr);
+        // InvSubBytes(InvShiftRows(state)): byte i comes from byte 13i mod 16.
+        let dec_sub = const 0 : bits<128>;
+        static for lane in 0 .. 16 {
+            let dec_in_byte = vec_extract(dec_state, and(mul(lane, 13), 15)) : bits<8>;
+            let dec_out_byte = lut aes_inv_sbox(dec_in_byte) : bits<8>;
+            let dec_sub = vec_insert(dec_sub, dec_out_byte, lane);
+        }
+        // Coefficients 14, 11, 13, 9 of every byte, packed 4 x 128 bits.
+        let dec_coeff = const 0 : bits<512>;
+        static for lane in 0 .. 16 {
+            let dec_byte = vec_extract(dec_sub, lane) : bits<8>;
+            let dec_high = binop lshr(dec_byte, dec_seven) : bits<8>;
+            let dec_mask = unop neg(dec_high) : bits<8>;
+            let dec_shifted = binop shl(dec_byte, dec_one) : bits<8>;
+            let dec_reduce = binop and(dec_poly, dec_mask) : bits<8>;
+            let dec_x2 = binop xor(dec_shifted, dec_reduce) : bits<8>;
+            let dec_high = binop lshr(dec_x2, dec_seven) : bits<8>;
+            let dec_mask = unop neg(dec_high) : bits<8>;
+            let dec_shifted = binop shl(dec_x2, dec_one) : bits<8>;
+            let dec_reduce = binop and(dec_poly, dec_mask) : bits<8>;
+            let dec_x4 = binop xor(dec_shifted, dec_reduce) : bits<8>;
+            let dec_high = binop lshr(dec_x4, dec_seven) : bits<8>;
+            let dec_mask = unop neg(dec_high) : bits<8>;
+            let dec_shifted = binop shl(dec_x4, dec_one) : bits<8>;
+            let dec_reduce = binop and(dec_poly, dec_mask) : bits<8>;
+            let dec_x8 = binop xor(dec_shifted, dec_reduce) : bits<8>;
+            let dec_e = binop xor(dec_x8, dec_x4) : bits<8>;
+            let dec_e = binop xor(dec_e, dec_x2) : bits<8>;
+            let dec_b = binop xor(dec_x8, dec_x2) : bits<8>;
+            let dec_b = binop xor(dec_b, dec_byte) : bits<8>;
+            let dec_d = binop xor(dec_x8, dec_x4) : bits<8>;
+            let dec_d = binop xor(dec_d, dec_byte) : bits<8>;
+            let dec_n9 = binop xor(dec_x8, dec_byte) : bits<8>;
+            let dec_coeff = vec_insert(dec_coeff, dec_e, lane);
+            let dec_coeff = vec_insert(dec_coeff, dec_b, add(lane, 16));
+            let dec_coeff = vec_insert(dec_coeff, dec_d, add(lane, 32));
+            let dec_coeff = vec_insert(dec_coeff, dec_n9, add(lane, 48));
+        }
+        let dec_mixed = const 0 : bits<128>;
+        static for column in 0 .. 4 {
+            let dec_e0 = vec_extract(dec_coeff, add(mul(column, 4), 0)) : bits<8>;
+            let dec_b1 = vec_extract(dec_coeff, add(mul(column, 4), 17)) : bits<8>;
+            let dec_d2 = vec_extract(dec_coeff, add(mul(column, 4), 34)) : bits<8>;
+            let dec_n3 = vec_extract(dec_coeff, add(mul(column, 4), 51)) : bits<8>;
+            let dec_out = binop xor(dec_e0, dec_b1) : bits<8>;
+            let dec_out = binop xor(dec_out, dec_d2) : bits<8>;
+            let dec_out = binop xor(dec_out, dec_n3) : bits<8>;
+            let dec_mixed = vec_insert(dec_mixed, dec_out, add(mul(column, 4), 0));
+            let dec_n0 = vec_extract(dec_coeff, add(mul(column, 4), 48)) : bits<8>;
+            let dec_e1 = vec_extract(dec_coeff, add(mul(column, 4), 1)) : bits<8>;
+            let dec_b2 = vec_extract(dec_coeff, add(mul(column, 4), 18)) : bits<8>;
+            let dec_d3 = vec_extract(dec_coeff, add(mul(column, 4), 35)) : bits<8>;
+            let dec_out = binop xor(dec_n0, dec_e1) : bits<8>;
+            let dec_out = binop xor(dec_out, dec_b2) : bits<8>;
+            let dec_out = binop xor(dec_out, dec_d3) : bits<8>;
+            let dec_mixed = vec_insert(dec_mixed, dec_out, add(mul(column, 4), 1));
+            let dec_d0 = vec_extract(dec_coeff, add(mul(column, 4), 32)) : bits<8>;
+            let dec_n1 = vec_extract(dec_coeff, add(mul(column, 4), 49)) : bits<8>;
+            let dec_e2 = vec_extract(dec_coeff, add(mul(column, 4), 2)) : bits<8>;
+            let dec_b3 = vec_extract(dec_coeff, add(mul(column, 4), 19)) : bits<8>;
+            let dec_out = binop xor(dec_d0, dec_n1) : bits<8>;
+            let dec_out = binop xor(dec_out, dec_e2) : bits<8>;
+            let dec_out = binop xor(dec_out, dec_b3) : bits<8>;
+            let dec_mixed = vec_insert(dec_mixed, dec_out, add(mul(column, 4), 2));
+            let dec_b0 = vec_extract(dec_coeff, add(mul(column, 4), 16)) : bits<8>;
+            let dec_d1 = vec_extract(dec_coeff, add(mul(column, 4), 33)) : bits<8>;
+            let dec_n2 = vec_extract(dec_coeff, add(mul(column, 4), 50)) : bits<8>;
+            let dec_e3 = vec_extract(dec_coeff, add(mul(column, 4), 3)) : bits<8>;
+            let dec_out = binop xor(dec_b0, dec_d1) : bits<8>;
+            let dec_out = binop xor(dec_out, dec_n2) : bits<8>;
+            let dec_out = binop xor(dec_out, dec_e3) : bits<8>;
+            let dec_mixed = vec_insert(dec_mixed, dec_out, add(mul(column, 4), 3));
+        }
+        let dec_full = binop xor(dec_mixed, dec_round_key) : bits<128>;
+        let dec_last = binop xor(dec_sub, dec_round_key) : bits<128>;
+        let dec_step = select(dec_more, dec_full, dec_state);
+        let dec_state = select(dec_final, dec_last, dec_step);
+    }
+}
+
+subprogram ACE_COUNT_LATCH {
+    let count = read reg RCX : bits<addr_width>;
+    let zero = const 0 : bits<addr_width>;
+    let nonzero = cmp ne(count, zero);
+    finish loop_latch nonzero;
+}
+
+// ---------------------------------------------------------------------------
+// Exact routes: one block per REP iteration.
+// ---------------------------------------------------------------------------
+
+// ECB: out = AES(in) in the CW[9] direction.
+subprogram XCRYPT_ECB_BODY {
+    expand ace_block_state() -> (nr, digest, align_bit, decrypt, undefined_mode, keys, rsi, rdi, addr_zero, block_bytes, next_count, last_block, undefined_block, undefined_chain);
+    let source_block = load(rsi) : bits<128>;
+    let cipher_in = snapshot(source_block) : bits<128>;
+    let enc_state = aes_encrypt_block(keys, cipher_in, nr);
+    let dec_state = aes_decrypt_block(keys, cipher_in, nr);
+    let crypt_out = select(decrypt, dec_state, enc_state);
+    let out_block = select(undefined_mode, undefined_block, crypt_out);
+    store(rdi, out_block);
+    let next_rdi = binop add(rdi, block_bytes) : bits<addr_width>;
+    write reg RDI <- next_rdi : bits<addr_width>;
+    expand ace_block_advance(rsi, block_bytes, next_count);
+    finish fallthrough;
+}
+
+// CBC: encrypt C = E(P ^ IV); decrypt P = D(C) ^ IV; next IV = C.
+subprogram XCRYPT_CBC_BODY {
+    expand ace_block_state() -> (nr, digest, align_bit, decrypt, undefined_mode, keys, rsi, rdi, addr_zero, block_bytes, next_count, last_block, undefined_block, undefined_chain);
+    let rax = read reg RAX : bits<addr_width>;
+    let chain = load(rax) : bits<128>;
+    let source_block = load(rsi) : bits<128>;
+    let whitened = binop xor(source_block, chain) : bits<128>;
+    let cipher_in = select(decrypt, source_block, whitened);
+    let enc_state = aes_encrypt_block(keys, cipher_in, nr);
+    let dec_state = aes_decrypt_block(keys, cipher_in, nr);
+    let plain_out = binop xor(dec_state, chain) : bits<128>;
+    let crypt_out = select(decrypt, plain_out, enc_state);
+    let out_block = select(undefined_mode, undefined_block, crypt_out);
+    let ciphertext = select(decrypt, source_block, out_block);
+    let next_chain = select(undefined_mode, undefined_chain, ciphertext);
+    expand ace_block_scratch(align_bit);
+    store(rdi, out_block);
+    expand ace_block_feedback_chain(decrypt, rax, next_chain, last_block, rdi, digest, addr_zero, block_bytes);
+    expand ace_block_advance(rsi, block_bytes, next_count);
+    finish fallthrough;
+}
+
+// CFB: out = in ^ E(IV) in both directions; next IV = the ciphertext block.
+subprogram XCRYPT_CFB_BODY {
+    expand ace_block_state() -> (nr, digest, align_bit, decrypt, undefined_mode, keys, rsi, rdi, addr_zero, block_bytes, next_count, last_block, undefined_block, undefined_chain);
+    let rax = read reg RAX : bits<addr_width>;
+    let chain = load(rax) : bits<128>;
+    let source_block = load(rsi) : bits<128>;
+    let cipher_in = snapshot(chain) : bits<128>;
+    let enc_state = aes_encrypt_block(keys, cipher_in, nr);
+    let crypt_out = binop xor(source_block, enc_state) : bits<128>;
+    let out_block = select(undefined_mode, undefined_block, crypt_out);
+    let ciphertext = select(decrypt, source_block, out_block);
+    let next_chain = select(undefined_mode, undefined_chain, ciphertext);
+    expand ace_block_scratch(align_bit);
+    store(rdi, out_block);
+    expand ace_block_feedback_chain(decrypt, rax, next_chain, last_block, rdi, digest, addr_zero, block_bytes);
+    expand ace_block_advance(rsi, block_bytes, next_count);
+    finish fallthrough;
+}
+
+// OFB: O = E(IV); out = in ^ O; next IV = O, stored at [rAX] (both vendors).
+subprogram XCRYPT_OFB_BODY {
+    expand ace_block_state() -> (nr, digest, align_bit, decrypt, undefined_mode, keys, rsi, rdi, addr_zero, block_bytes, next_count, last_block, undefined_block, undefined_chain);
+    let rax = read reg RAX : bits<addr_width>;
+    let chain = load(rax) : bits<128>;
+    let source_block = load(rsi) : bits<128>;
+    let cipher_in = snapshot(chain) : bits<128>;
+    let enc_state = aes_encrypt_block(keys, cipher_in, nr);
+    let crypt_out = binop xor(source_block, enc_state) : bits<128>;
+    let out_block = select(undefined_mode, undefined_block, crypt_out);
+    let next_chain = select(undefined_mode, undefined_chain, enc_state);
+    expand ace_block_scratch(align_bit);
+    store(rdi, out_block);
+    store(rax, next_chain);
+    let next_rdi = binop add(rdi, block_bytes) : bits<addr_width>;
+    write reg RDI <- next_rdi : bits<addr_width>;
+    expand ace_block_advance(rsi, block_bytes, next_count);
+    finish fallthrough;
+}
+
+// CTR: out = in ^ E(counter); bytes 14..15 of [rAX] are a big-endian 16-bit
+// counter incremented per block (both vendors).
+subprogram XCRYPT_CTR_BODY {
+    expand ace_block_state() -> (nr, digest, align_bit, decrypt, undefined_mode, keys, rsi, rdi, addr_zero, block_bytes, next_count, last_block, undefined_block, undefined_chain);
+    let rax = read reg RAX : bits<addr_width>;
+    let counter = load(rax) : bits<128>;
+    let source_block = load(rsi) : bits<128>;
+    let cipher_in = snapshot(counter) : bits<128>;
+    let enc_state = aes_encrypt_block(keys, cipher_in, nr);
+    let crypt_out = binop xor(source_block, enc_state) : bits<128>;
+    let out_block = select(undefined_mode, undefined_block, crypt_out);
+    let counter_field = vec_extract(counter, 7) : bits<16>;
+    let counter_value = unop bswap(counter_field) : bits<16>;
+    let counter_one = const 1 : bits<16>;
+    let counter_value = binop add(counter_value, counter_one) : bits<16>;
+    let counter_field = unop bswap(counter_value) : bits<16>;
+    let stepped_counter = vec_insert(counter, counter_field, 7);
+    let next_chain = select(undefined_mode, undefined_chain, stepped_counter);
+    expand ace_block_scratch(align_bit);
+    store(rdi, out_block);
+    store(rax, next_chain);
+    let next_rdi = binop add(rdi, block_bytes) : bits<addr_width>;
+    write reg RDI <- next_rdi : bits<addr_width>;
+    expand ace_block_advance(rsi, block_bytes, next_count);
+    finish fallthrough;
+}
+
+// Roots: once-per-instruction work, then the block loop.
+
+template xcryptecb_ir() {
+    expand ace_root_prologue() -> (rdx, rbx, rsi, rdi, rcx, addr_zero, align_mask);
+    expand ace_root_control(rdx) -> (reload, cw, nr, align_bit, keygn, decrypt, hw_undefined);
+    let data_misaligned = ace_root_data_misalignment(rsi, align_mask, addr_zero, rdi);
+    // ECB requires aligned data even with CW[5] = 1.
+    fault ACE_MISALIGNED when data_misaligned;
+    let (key_base, mem_keys) = ace_root_load_keys(rbx, reload, keygn);
+    expand ace_root_hw_forward(key_base, nr) -> (fwd_sched, gf_one, gf_seven, gf_poly, hw_sched);
+    let inv_hw_sched = ace_root_hw_inverse(fwd_sched, gf_seven, gf_one, gf_poly, nr);
+    let hw_sched = select(decrypt, inv_hw_sched, hw_sched);
+    let run = ace_root_commit(reload, cw, mem_keys, hw_sched, hw_undefined, keygn, rcx, addr_zero);
+    finish rep run body XCRYPT_ECB_BODY latch ACE_COUNT_LATCH;
+}
+
+template xcryptcbc_ir() {
+    expand ace_root_prologue() -> (rdx, rbx, rsi, rdi, rcx, addr_zero, align_mask);
+    expand ace_root_iv_check(align_mask, addr_zero);
+    expand ace_root_control(rdx) -> (reload, cw, nr, align_bit, keygn, decrypt, hw_undefined);
+    let data_misaligned = ace_root_data_misalignment(rsi, align_mask, addr_zero, rdi);
+    let strict_alignment = unop not(align_bit) : bits<1>;
+    let data_fault = binop and(data_misaligned, strict_alignment) : bits<1>;
+    fault ACE_MISALIGNED when data_fault;
+    let (key_base, mem_keys) = ace_root_load_keys(rbx, reload, keygn);
+    expand ace_root_hw_forward(key_base, nr) -> (fwd_sched, gf_one, gf_seven, gf_poly, hw_sched);
+    let inv_hw_sched = ace_root_hw_inverse(fwd_sched, gf_seven, gf_one, gf_poly, nr);
+    let hw_sched = select(decrypt, inv_hw_sched, hw_sched);
+    let run = ace_root_commit(reload, cw, mem_keys, hw_sched, hw_undefined, keygn, rcx, addr_zero);
+    finish rep run body XCRYPT_CBC_BODY latch ACE_COUNT_LATCH;
+}
+
+template xcryptcfb_ir() {
+    expand ace_root_prologue() -> (rdx, rbx, rsi, rdi, rcx, addr_zero, align_mask);
+    expand ace_root_iv_check(align_mask, addr_zero);
+    expand ace_root_control(rdx) -> (reload, cw, nr, align_bit, keygn, decrypt, hw_undefined);
+    let data_misaligned = ace_root_data_misalignment(rsi, align_mask, addr_zero, rdi);
+    let strict_alignment = unop not(align_bit) : bits<1>;
+    let data_fault = binop and(data_misaligned, strict_alignment) : bits<1>;
+    fault ACE_MISALIGNED when data_fault;
+    let (key_base, mem_keys) = ace_root_load_keys(rbx, reload, keygn);
+    expand ace_root_hw_forward(key_base, nr) -> (fwd_sched, gf_one, gf_seven, gf_poly, hw_sched);
+    let run = ace_root_commit(reload, cw, mem_keys, hw_sched, hw_undefined, keygn, rcx, addr_zero);
+    finish rep run body XCRYPT_CFB_BODY latch ACE_COUNT_LATCH;
+}
+
+template xcryptofb_ir() {
+    expand ace_root_prologue() -> (rdx, rbx, rsi, rdi, rcx, addr_zero, align_mask);
+    expand ace_root_iv_check(align_mask, addr_zero);
+    expand ace_root_control(rdx) -> (reload, cw, nr, align_bit, keygn, decrypt, hw_undefined);
+    let data_misaligned = ace_root_data_misalignment(rsi, align_mask, addr_zero, rdi);
+    let strict_alignment = unop not(align_bit) : bits<1>;
+    let data_fault = binop and(data_misaligned, strict_alignment) : bits<1>;
+    fault ACE_MISALIGNED when data_fault;
+    let (key_base, mem_keys) = ace_root_load_keys(rbx, reload, keygn);
+    expand ace_root_hw_forward(key_base, nr) -> (fwd_sched, gf_one, gf_seven, gf_poly, hw_sched);
+    let run = ace_root_commit(reload, cw, mem_keys, hw_sched, hw_undefined, keygn, rcx, addr_zero);
+    finish rep run body XCRYPT_OFB_BODY latch ACE_COUNT_LATCH;
+}
+
+template xcryptctr_ir() {
+    expand ace_root_prologue() -> (rdx, rbx, rsi, rdi, rcx, addr_zero, align_mask);
+    expand ace_root_iv_check(align_mask, addr_zero);
+    expand ace_root_control(rdx) -> (reload, cw, nr, align_bit, keygn, decrypt, hw_undefined);
+    let data_misaligned = ace_root_data_misalignment(rsi, align_mask, addr_zero, rdi);
+    let strict_alignment = unop not(align_bit) : bits<1>;
+    let data_fault = binop and(data_misaligned, strict_alignment) : bits<1>;
+    fault ACE_MISALIGNED when data_fault;
+    let (key_base, mem_keys) = ace_root_load_keys(rbx, reload, keygn);
+    expand ace_root_hw_forward(key_base, nr) -> (fwd_sched, gf_one, gf_seven, gf_poly, hw_sched);
+    let run = ace_root_commit(reload, cw, mem_keys, hw_sched, hw_undefined, keygn, rcx, addr_zero);
+    finish rep run body XCRYPT_CTR_BODY latch ACE_COUNT_LATCH;
+}
+
+program XCRYPTECB route "XCRYPTECB" = xcryptecb();
+program XCRYPTCBC route "XCRYPTCBC" = xcryptcbc();
+program XCRYPTCTR route "XCRYPTCTR" = xcryptctr();
+program XCRYPTCFB route "XCRYPTCFB" = xcryptcfb();
+program XCRYPTOFB route "XCRYPTOFB" = xcryptofb();
+program XCRYPTECB_IR route "XCRYPTECB.ir" = xcryptecb_ir();
+program XCRYPTCBC_IR route "XCRYPTCBC.ir" = xcryptcbc_ir();
+program XCRYPTCTR_IR route "XCRYPTCTR.ir" = xcryptctr_ir();
+program XCRYPTCFB_IR route "XCRYPTCFB.ir" = xcryptcfb_ir();
+program XCRYPTOFB_IR route "XCRYPTOFB.ir" = xcryptofb_ir();
+
+form XCRYPTECB_16 for XCRYPTECB {
+    decoder "Xcryptecb_16";
+    family legacy;
+    modes(16, 32);
+    features(padlock_ace);
+    lowering crypto;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "ACE_CONTROL" reg read_write system : bits<128>;
+    implicit "ACE_KEY_RAM" state read_write;
+    implicit "EFLAGS_ACE_LATCH" state read_write : bits<1>;
+    implicit "CONTROL_WORD" memory read : bits<128>;
+    implicit "KEY" memory read;
+    implicit "SRC" memory read;
+    implicit "DEST" memory write;
+    memory implicit "CONTROL_WORD" read may_fault may_alias nonatomic;
+    memory implicit "KEY" read may_fault may_alias nonatomic;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XCRYPTECB_32 for XCRYPTECB {
+    decoder "Xcryptecb_32";
+    family legacy;
+    modes(16, 32, 64);
+    features(padlock_ace);
+    lowering crypto;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "ACE_CONTROL" reg read_write system : bits<128>;
+    implicit "ACE_KEY_RAM" state read_write;
+    implicit "EFLAGS_ACE_LATCH" state read_write : bits<1>;
+    implicit "CONTROL_WORD" memory read : bits<128>;
+    implicit "KEY" memory read;
+    implicit "SRC" memory read;
+    implicit "DEST" memory write;
+    memory implicit "CONTROL_WORD" read may_fault may_alias nonatomic;
+    memory implicit "KEY" read may_fault may_alias nonatomic;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XCRYPTECB_64 for XCRYPTECB {
+    decoder "Xcryptecb_64";
+    family legacy;
+    modes(64);
+    features(padlock_ace);
+    lowering crypto;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "ACE_CONTROL" reg read_write system : bits<128>;
+    implicit "ACE_KEY_RAM" state read_write;
+    implicit "EFLAGS_ACE_LATCH" state read_write : bits<1>;
+    implicit "CONTROL_WORD" memory read : bits<128>;
+    implicit "KEY" memory read;
+    implicit "SRC" memory read;
+    implicit "DEST" memory write;
+    memory implicit "CONTROL_WORD" read may_fault may_alias nonatomic;
+    memory implicit "KEY" read may_fault may_alias nonatomic;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XCRYPTCBC_16 for XCRYPTCBC {
+    decoder "Xcryptcbc_16";
+    family legacy;
+    modes(16, 32);
+    features(padlock_ace);
+    lowering crypto;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "ACE_CONTROL" reg read_write system : bits<128>;
+    implicit "ACE_KEY_RAM" state read_write;
+    implicit "EFLAGS_ACE_LATCH" state read_write : bits<1>;
+    implicit "CONTROL_WORD" memory read : bits<128>;
+    implicit "KEY" memory read;
+    implicit "SRC" memory read;
+    implicit "DEST" memory write;
+    implicit "IV" memory read_write : bits<128>;
+    implicit "SCRATCH" memory write;
+    memory implicit "CONTROL_WORD" read may_fault may_alias nonatomic;
+    memory implicit "KEY" read may_fault may_alias nonatomic;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    memory implicit "IV" read_write may_fault may_alias nonatomic;
+    memory implicit "SCRATCH" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XCRYPTCBC_32 for XCRYPTCBC {
+    decoder "Xcryptcbc_32";
+    family legacy;
+    modes(16, 32, 64);
+    features(padlock_ace);
+    lowering crypto;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "ACE_CONTROL" reg read_write system : bits<128>;
+    implicit "ACE_KEY_RAM" state read_write;
+    implicit "EFLAGS_ACE_LATCH" state read_write : bits<1>;
+    implicit "CONTROL_WORD" memory read : bits<128>;
+    implicit "KEY" memory read;
+    implicit "SRC" memory read;
+    implicit "DEST" memory write;
+    implicit "IV" memory read_write : bits<128>;
+    implicit "SCRATCH" memory write;
+    memory implicit "CONTROL_WORD" read may_fault may_alias nonatomic;
+    memory implicit "KEY" read may_fault may_alias nonatomic;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    memory implicit "IV" read_write may_fault may_alias nonatomic;
+    memory implicit "SCRATCH" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XCRYPTCBC_64 for XCRYPTCBC {
+    decoder "Xcryptcbc_64";
+    family legacy;
+    modes(64);
+    features(padlock_ace);
+    lowering crypto;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "ACE_CONTROL" reg read_write system : bits<128>;
+    implicit "ACE_KEY_RAM" state read_write;
+    implicit "EFLAGS_ACE_LATCH" state read_write : bits<1>;
+    implicit "CONTROL_WORD" memory read : bits<128>;
+    implicit "KEY" memory read;
+    implicit "SRC" memory read;
+    implicit "DEST" memory write;
+    implicit "IV" memory read_write : bits<128>;
+    implicit "SCRATCH" memory write;
+    memory implicit "CONTROL_WORD" read may_fault may_alias nonatomic;
+    memory implicit "KEY" read may_fault may_alias nonatomic;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    memory implicit "IV" read_write may_fault may_alias nonatomic;
+    memory implicit "SCRATCH" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XCRYPTCTR_16 for XCRYPTCTR {
+    decoder "Xcryptctr_16";
+    family legacy;
+    modes(16, 32);
+    features(padlock_ace);
+    lowering crypto;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "ACE_CONTROL" reg read_write system : bits<128>;
+    implicit "ACE_KEY_RAM" state read_write;
+    implicit "EFLAGS_ACE_LATCH" state read_write : bits<1>;
+    implicit "CONTROL_WORD" memory read : bits<128>;
+    implicit "KEY" memory read;
+    implicit "SRC" memory read;
+    implicit "DEST" memory write;
+    implicit "IV" memory read_write : bits<128>;
+    implicit "SCRATCH" memory write;
+    memory implicit "CONTROL_WORD" read may_fault may_alias nonatomic;
+    memory implicit "KEY" read may_fault may_alias nonatomic;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    memory implicit "IV" read_write may_fault may_alias nonatomic;
+    memory implicit "SCRATCH" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XCRYPTCTR_32 for XCRYPTCTR {
+    decoder "Xcryptctr_32";
+    family legacy;
+    modes(16, 32, 64);
+    features(padlock_ace);
+    lowering crypto;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "ACE_CONTROL" reg read_write system : bits<128>;
+    implicit "ACE_KEY_RAM" state read_write;
+    implicit "EFLAGS_ACE_LATCH" state read_write : bits<1>;
+    implicit "CONTROL_WORD" memory read : bits<128>;
+    implicit "KEY" memory read;
+    implicit "SRC" memory read;
+    implicit "DEST" memory write;
+    implicit "IV" memory read_write : bits<128>;
+    implicit "SCRATCH" memory write;
+    memory implicit "CONTROL_WORD" read may_fault may_alias nonatomic;
+    memory implicit "KEY" read may_fault may_alias nonatomic;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    memory implicit "IV" read_write may_fault may_alias nonatomic;
+    memory implicit "SCRATCH" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XCRYPTCTR_64 for XCRYPTCTR {
+    decoder "Xcryptctr_64";
+    family legacy;
+    modes(64);
+    features(padlock_ace);
+    lowering crypto;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "ACE_CONTROL" reg read_write system : bits<128>;
+    implicit "ACE_KEY_RAM" state read_write;
+    implicit "EFLAGS_ACE_LATCH" state read_write : bits<1>;
+    implicit "CONTROL_WORD" memory read : bits<128>;
+    implicit "KEY" memory read;
+    implicit "SRC" memory read;
+    implicit "DEST" memory write;
+    implicit "IV" memory read_write : bits<128>;
+    implicit "SCRATCH" memory write;
+    memory implicit "CONTROL_WORD" read may_fault may_alias nonatomic;
+    memory implicit "KEY" read may_fault may_alias nonatomic;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    memory implicit "IV" read_write may_fault may_alias nonatomic;
+    memory implicit "SCRATCH" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XCRYPTCFB_16 for XCRYPTCFB {
+    decoder "Xcryptcfb_16";
+    family legacy;
+    modes(16, 32);
+    features(padlock_ace);
+    lowering crypto;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "ACE_CONTROL" reg read_write system : bits<128>;
+    implicit "ACE_KEY_RAM" state read_write;
+    implicit "EFLAGS_ACE_LATCH" state read_write : bits<1>;
+    implicit "CONTROL_WORD" memory read : bits<128>;
+    implicit "KEY" memory read;
+    implicit "SRC" memory read;
+    implicit "DEST" memory write;
+    implicit "IV" memory read_write : bits<128>;
+    implicit "SCRATCH" memory write;
+    memory implicit "CONTROL_WORD" read may_fault may_alias nonatomic;
+    memory implicit "KEY" read may_fault may_alias nonatomic;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    memory implicit "IV" read_write may_fault may_alias nonatomic;
+    memory implicit "SCRATCH" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XCRYPTCFB_32 for XCRYPTCFB {
+    decoder "Xcryptcfb_32";
+    family legacy;
+    modes(16, 32, 64);
+    features(padlock_ace);
+    lowering crypto;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "ACE_CONTROL" reg read_write system : bits<128>;
+    implicit "ACE_KEY_RAM" state read_write;
+    implicit "EFLAGS_ACE_LATCH" state read_write : bits<1>;
+    implicit "CONTROL_WORD" memory read : bits<128>;
+    implicit "KEY" memory read;
+    implicit "SRC" memory read;
+    implicit "DEST" memory write;
+    implicit "IV" memory read_write : bits<128>;
+    implicit "SCRATCH" memory write;
+    memory implicit "CONTROL_WORD" read may_fault may_alias nonatomic;
+    memory implicit "KEY" read may_fault may_alias nonatomic;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    memory implicit "IV" read_write may_fault may_alias nonatomic;
+    memory implicit "SCRATCH" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XCRYPTCFB_64 for XCRYPTCFB {
+    decoder "Xcryptcfb_64";
+    family legacy;
+    modes(64);
+    features(padlock_ace);
+    lowering crypto;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "ACE_CONTROL" reg read_write system : bits<128>;
+    implicit "ACE_KEY_RAM" state read_write;
+    implicit "EFLAGS_ACE_LATCH" state read_write : bits<1>;
+    implicit "CONTROL_WORD" memory read : bits<128>;
+    implicit "KEY" memory read;
+    implicit "SRC" memory read;
+    implicit "DEST" memory write;
+    implicit "IV" memory read_write : bits<128>;
+    implicit "SCRATCH" memory write;
+    memory implicit "CONTROL_WORD" read may_fault may_alias nonatomic;
+    memory implicit "KEY" read may_fault may_alias nonatomic;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    memory implicit "IV" read_write may_fault may_alias nonatomic;
+    memory implicit "SCRATCH" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XCRYPTOFB_16 for XCRYPTOFB {
+    decoder "Xcryptofb_16";
+    family legacy;
+    modes(16, 32);
+    features(padlock_ace);
+    lowering crypto;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "ACE_CONTROL" reg read_write system : bits<128>;
+    implicit "ACE_KEY_RAM" state read_write;
+    implicit "EFLAGS_ACE_LATCH" state read_write : bits<1>;
+    implicit "CONTROL_WORD" memory read : bits<128>;
+    implicit "KEY" memory read;
+    implicit "SRC" memory read;
+    implicit "DEST" memory write;
+    implicit "IV" memory read_write : bits<128>;
+    implicit "SCRATCH" memory write;
+    memory implicit "CONTROL_WORD" read may_fault may_alias nonatomic;
+    memory implicit "KEY" read may_fault may_alias nonatomic;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    memory implicit "IV" read_write may_fault may_alias nonatomic;
+    memory implicit "SCRATCH" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XCRYPTOFB_32 for XCRYPTOFB {
+    decoder "Xcryptofb_32";
+    family legacy;
+    modes(16, 32, 64);
+    features(padlock_ace);
+    lowering crypto;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "ACE_CONTROL" reg read_write system : bits<128>;
+    implicit "ACE_KEY_RAM" state read_write;
+    implicit "EFLAGS_ACE_LATCH" state read_write : bits<1>;
+    implicit "CONTROL_WORD" memory read : bits<128>;
+    implicit "KEY" memory read;
+    implicit "SRC" memory read;
+    implicit "DEST" memory write;
+    implicit "IV" memory read_write : bits<128>;
+    implicit "SCRATCH" memory write;
+    memory implicit "CONTROL_WORD" read may_fault may_alias nonatomic;
+    memory implicit "KEY" read may_fault may_alias nonatomic;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    memory implicit "IV" read_write may_fault may_alias nonatomic;
+    memory implicit "SCRATCH" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XCRYPTOFB_64 for XCRYPTOFB {
+    decoder "Xcryptofb_64";
+    family legacy;
+    modes(64);
+    features(padlock_ace);
+    lowering crypto;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "ACE_CONTROL" reg read_write system : bits<128>;
+    implicit "ACE_KEY_RAM" state read_write;
+    implicit "EFLAGS_ACE_LATCH" state read_write : bits<1>;
+    implicit "CONTROL_WORD" memory read : bits<128>;
+    implicit "KEY" memory read;
+    implicit "SRC" memory read;
+    implicit "DEST" memory write;
+    implicit "IV" memory read_write : bits<128>;
+    implicit "SCRATCH" memory write;
+    memory implicit "CONTROL_WORD" read may_fault may_alias nonatomic;
+    memory implicit "KEY" read may_fault may_alias nonatomic;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    memory implicit "IV" read_write may_fault may_alias nonatomic;
+    memory implicit "SCRATCH" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}

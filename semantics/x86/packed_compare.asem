@@ -1,0 +1,313 @@
+language asem 1.0;
+module x86.packed_compare;
+
+// SSE packed integer min/max. Each route reproduces the explicit
+// packed_minmax! stream from archsem-x86/src/programs.rs: read both 128-bit
+// operands, build a zeroed result, then compare and select one lane at a time.
+template packed_min_unsigned(elem_bits: width, lane_count: width) {
+    let lhs = read operand 0 : bits<128>;
+    let rhs = read operand 1 : bits<128>;
+    let result = vec_binop umin(lhs, rhs) lanes(elem_bits, lane_count);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template packed_max_unsigned(elem_bits: width, lane_count: width) {
+    let lhs = read operand 0 : bits<128>;
+    let rhs = read operand 1 : bits<128>;
+    let result = vec_binop umax(lhs, rhs) lanes(elem_bits, lane_count);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template packed_min_signed(elem_bits: width, lane_count: width) {
+    let lhs = read operand 0 : bits<128>;
+    let rhs = read operand 1 : bits<128>;
+    let result = vec_binop smin(lhs, rhs) lanes(elem_bits, lane_count);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template packed_max_signed(elem_bits: width, lane_count: width) {
+    let lhs = read operand 0 : bits<128>;
+    let rhs = read operand 1 : bits<128>;
+    let result = vec_binop smax(lhs, rhs) lanes(elem_bits, lane_count);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// SSE packed compares materialize each comparison as an all-ones or zero
+// element by sign-extending the one-bit comparison result.
+template packed_cmp_eq(elem_bits: width, lane_count: width) {
+    let lhs = read operand 0 : bits<128>;
+    let rhs = read operand 1 : bits<128>;
+    let result = const 0 : bits<128>;
+    static for lane in 0 .. lane_count {
+        let a = vec_extract(lhs, lane) : bits<elem_bits>;
+        let b = vec_extract(rhs, lane) : bits<elem_bits>;
+        let equal = cmp eq(a, b);
+        let mask = sext(equal) : bits<elem_bits>;
+        let result = vec_insert(result, mask, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template packed_cmp_sgt(elem_bits: width, lane_count: width) {
+    let lhs = read operand 0 : bits<128>;
+    let rhs = read operand 1 : bits<128>;
+    let result = const 0 : bits<128>;
+    static for lane in 0 .. lane_count {
+        let a = vec_extract(lhs, lane) : bits<elem_bits>;
+        let b = vec_extract(rhs, lane) : bits<elem_bits>;
+        let greater = cmp sgt(a, b);
+        let mask = sext(greater) : bits<elem_bits>;
+        let result = vec_insert(result, mask, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// PABSB/W/D: per-lane signed absolute value, expressed exactly as
+// max(x, -x) from packed_abs!.
+template packed_abs(elem_bits: width, lane_count: width) {
+    let src = read operand 1 : bits<128>;
+    let negated = vec_unop neg(src) lanes(elem_bits, lane_count);
+    let result = vec_binop smax(src, negated) lanes(elem_bits, lane_count);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program PMINUB route "PMINUB" = packed_min_unsigned(8, 16);
+program PMAXUB route "PMAXUB" = packed_max_unsigned(8, 16);
+program PMINUW route "PMINUW" = packed_min_unsigned(16, 8);
+program PMAXUW route "PMAXUW" = packed_max_unsigned(16, 8);
+program PMINUD route "PMINUD" = packed_min_unsigned(32, 4);
+program PMAXUD route "PMAXUD" = packed_max_unsigned(32, 4);
+program PMINSB route "PMINSB" = packed_min_signed(8, 16);
+program PMAXSB route "PMAXSB" = packed_max_signed(8, 16);
+program PMINSW route "PMINSW" = packed_min_signed(16, 8);
+program PMAXSW route "PMAXSW" = packed_max_signed(16, 8);
+program PMINSD route "PMINSD" = packed_min_signed(32, 4);
+program PMAXSD route "PMAXSD" = packed_max_signed(32, 4);
+
+program PCMPEQB route "PCMPEQB" = packed_cmp_eq(8, 16);
+program PCMPEQW route "PCMPEQW" = packed_cmp_eq(16, 8);
+program PCMPEQD route "PCMPEQD" = packed_cmp_eq(32, 4);
+program PCMPEQQ route "PCMPEQQ" = packed_cmp_eq(64, 2);
+program PCMPGTB route "PCMPGTB" = packed_cmp_sgt(8, 16);
+program PCMPGTW route "PCMPGTW" = packed_cmp_sgt(16, 8);
+program PCMPGTD route "PCMPGTD" = packed_cmp_sgt(32, 4);
+program PCMPGTQ route "PCMPGTQ" = packed_cmp_sgt(64, 2);
+
+program PABSB route "PABSB" = packed_abs(8, 16);
+program PABSW route "PABSW" = packed_abs(16, 8);
+program PABSD route "PABSD" = packed_abs(32, 4);
+
+form PMINUB_XMM_XMMM128 for PMINUB {
+    decoder "Pminub_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_compare;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PMAXUB_XMM_XMMM128 for PMAXUB {
+    decoder "Pmaxub_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_compare;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PCMPEQB_XMM_XMMM128 for PCMPEQB {
+    decoder "Pcmpeqb_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_compare;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PCMPGTB_XMM_XMMM128 for PCMPGTB {
+    decoder "Pcmpgtb_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_compare;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PABSB_XMM_XMMM128 for PABSB {
+    decoder "Pabsb_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    lowering packed_compare;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PCMPGTW_XMM_XMMM128 for PCMPGTW {
+    decoder "Pcmpgtw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_compare;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PCMPGTD_XMM_XMMM128 for PCMPGTD {
+    decoder "Pcmpgtd_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_compare;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PCMPEQW_XMM_XMMM128 for PCMPEQW {
+    decoder "Pcmpeqw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_compare;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PCMPEQD_XMM_XMMM128 for PCMPEQD {
+    decoder "Pcmpeqd_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_compare;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PMINSW_XMM_XMMM128 for PMINSW {
+    decoder "Pminsw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_compare;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PMAXSW_XMM_XMMM128 for PMAXSW {
+    decoder "Pmaxsw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_compare;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PABSW_XMM_XMMM128 for PABSW {
+    decoder "Pabsw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    lowering packed_compare;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PABSD_XMM_XMMM128 for PABSD {
+    decoder "Pabsd_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    lowering packed_compare;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PCMPEQQ_XMM_XMMM128 for PCMPEQQ {
+    decoder "Pcmpeqq_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering packed_compare;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PCMPGTQ_XMM_XMMM128 for PCMPGTQ {
+    decoder "Pcmpgtq_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_2);
+    lowering packed_compare;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PMINSB_XMM_XMMM128 for PMINSB {
+    decoder "Pminsb_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering packed_compare;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PMINSD_XMM_XMMM128 for PMINSD {
+    decoder "Pminsd_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering packed_compare;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PMINUW_XMM_XMMM128 for PMINUW {
+    decoder "Pminuw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering packed_compare;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PMINUD_XMM_XMMM128 for PMINUD {
+    decoder "Pminud_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering packed_compare;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PMAXSB_XMM_XMMM128 for PMAXSB {
+    decoder "Pmaxsb_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering packed_compare;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PMAXSD_XMM_XMMM128 for PMAXSD {
+    decoder "Pmaxsd_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering packed_compare;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PMAXUW_XMM_XMMM128 for PMAXUW {
+    decoder "Pmaxuw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering packed_compare;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PMAXUD_XMM_XMMM128 for PMAXUD {
+    decoder "Pmaxud_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering packed_compare;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}

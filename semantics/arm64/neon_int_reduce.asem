@@ -1,0 +1,99 @@
+language asem 1.0;
+module arm64.neon_int_reduce;
+
+// AArch64 NEON integer reductions and pairwise-long adds.
+
+// ADDV/SMAXV/UMAXV/SMINV/UMINV Vd, Vn.<T>: fold every lane of Vn into one
+// scalar with a single lane-wise reduce. (`vec_reduce` kinds cannot be
+// template parameters, so each is spelled out.)
+pattern ADDV {
+    let vn     = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let result = vec_reduce add(vn) lanes(elem_bits, lane_count);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+pattern SMAXV {
+    let vn     = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let result = vec_reduce smax(vn) lanes(elem_bits, lane_count);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+pattern UMAXV {
+    let vn     = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let result = vec_reduce umax(vn) lanes(elem_bits, lane_count);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+pattern SMINV {
+    let vn     = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let result = vec_reduce smin(vn) lanes(elem_bits, lane_count);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+pattern UMINV {
+    let vn     = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let result = vec_reduce umin(vn) lanes(elem_bits, lane_count);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// SADDLV/UADDLV Vd, Vn.<T>: extend every lane to 2*elem_bits and sum them.
+template add_long_across(signed: width) {
+    let vn  = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let acc = const 0 : bits<shl(elem_bits, 1)>;
+    static for lane in 0 .. lane_count {
+        let elem = vec_extract(vn, lane) : bits<elem_bits>;
+        static if signed {
+            let widened = sext(elem) : bits<shl(elem_bits, 1)>;
+        } else {
+            let widened = zext(elem) : bits<shl(elem_bits, 1)>;
+        }
+        let acc = binop add(acc, widened) : bits<shl(elem_bits, 1)>;
+    }
+    write operand 0 <- acc;
+    finish fallthrough;
+}
+
+program SADDLV route "SADDLV" = add_long_across(1);
+program UADDLV route "UADDLV" = add_long_across(0);
+
+// [SU]ADDLP / [SU]ADALP Vd.<Ta>, Vn.<Tb>: destination lane i is the extended
+// sum of source lanes 2i and 2i+1 (elem_bits/lane_count describe the wide
+// destination), plus the old destination lane for the accumulating forms,
+// modulo the lane width. Lanes are built into a zero register so Q=0 forms
+// clear the upper half.
+template add_long_pairwise(signed: width, accumulate: width) {
+    static if accumulate {
+        let vd_old = read operand 0 : bits<operand_width(0)>;
+    }
+    let vn  = read operand 1 : bits<operand_width(1)>;
+    let acc = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. lane_count {
+        let lo = vec_extract(vn, shl(lane, 1)) : bits<shr(elem_bits, 1)>;
+        let hi = vec_extract(vn, add(shl(lane, 1), 1)) : bits<shr(elem_bits, 1)>;
+        static if signed {
+            let lo_ext = sext(lo) : bits<elem_bits>;
+            let hi_ext = sext(hi) : bits<elem_bits>;
+        } else {
+            let lo_ext = zext(lo) : bits<elem_bits>;
+            let hi_ext = zext(hi) : bits<elem_bits>;
+        }
+        let sum = binop add(lo_ext, hi_ext) : bits<elem_bits>;
+        static if accumulate {
+            let old_lane = vec_extract(vd_old, lane) : bits<elem_bits>;
+            let sum = binop add(old_lane, sum) : bits<elem_bits>;
+        }
+        let acc = vec_insert(acc, sum, lane);
+    }
+    write operand 0 <- acc;
+    finish fallthrough;
+}
+
+program SADDLP route "SADDLP" = add_long_pairwise(1, 0);
+program UADDLP route "UADDLP" = add_long_pairwise(0, 0);
+program SADALP route "SADALP" = add_long_pairwise(1, 1);
+program UADALP route "UADALP" = add_long_pairwise(0, 1);

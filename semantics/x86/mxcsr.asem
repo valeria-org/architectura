@@ -1,0 +1,154 @@
+language asem 1.0;
+module x86.mxcsr;
+import "registers.asem";
+
+// MXCSR <- m32, preserving the address/load/write order, with the reserved-bit
+// check ahead of the architectural write.
+//
+// LDMXCSR raises #GP(0) for every bit the executing CPU's mask reserves,
+// including DAZ on CPUs that do not support it. Consumers supply this mask
+// as explicit architectural capability state. Bits 31:18 and 16 are always
+// reserved, even if a malformed capability input sets them. Bit 17 is AMD's
+// misaligned-SSE mode (MXCSR.MM): CPUs with CPUID MisAlignSse report it in
+// MXCSR_MASK (0x0002FFFF) and accept it; Intel reserves it (mask bit clear),
+// so it is admitted exactly when the capability mask admits it. The
+// legacy-SSE alignment guard reads it as its waiver. CPU/OS activation faults
+// (#UD/#NM) remain the named environmental boundary in the coverage audit.
+template load_mxcsr() {
+    let addr = effective_address operand 0;
+    let value = load(addr) : bits<32>;
+    let cpu_mask = read reg MXCSR_MASK : bits<32>;
+    let low_mask = const 196607 : bits<32>;
+    let valid_mask = binop and(cpu_mask, low_mask) : bits<32>;
+    let ones = const 4294967295 : bits<32>;
+    let reserved_mask = binop xor(valid_mask, ones) : bits<32>;
+    let reserved_bits = binop and(value, reserved_mask) : bits<32>;
+    let zero = const 0 : bits<32>;
+    let reserved_set = cmp ne(reserved_bits, zero);
+    fault GP_RESERVED_MXCSR when reserved_set;
+    write reg MXCSR <- value : bits<32>;
+    finish fallthrough;
+}
+
+// m32 <- MXCSR, preserving the exact address/read/store slot order.
+//
+// stmxcsr.pdf: "The reserved bits in the MXCSR register are stored as 0s." The
+// stored image is therefore not the raw register: bits 31:16 are masked off
+// on the way out. LDMXCSR faults on those bits, but it is not the only writer —
+// FXRSTOR/XRSTOR load MXCSR from a memory image, and the architectural reset
+// value is not this model's to assume — so the guarantee has to be expressed
+// here rather than inferred from what else may have written the register.
+//
+// Bit 6 (DAZ) is validated against the explicit CPU mask by `load_mxcsr`.
+// Bit 17 (AMD MXCSR.MM) is a defined bit exactly where the CPU mask admits it,
+// so it is stored under that same capability mask and as 0 elsewhere.
+template store_mxcsr() {
+    let addr = effective_address operand 0;
+    let value = read reg MXCSR : bits<32>;
+    let cpu_mask = read reg MXCSR_MASK : bits<32>;
+    let mm_bit = const 131072 : bits<32>;
+    let mm_admitted = binop and(cpu_mask, mm_bit) : bits<32>;
+    let low_mask = const 65535 : bits<32>;
+    let defined_mask = binop or(low_mask, mm_admitted) : bits<32>;
+    let stored = binop and(value, defined_mask) : bits<32>;
+    store(addr, stored);
+    finish fallthrough;
+}
+
+program LDMXCSR  route "LDMXCSR"  = load_mxcsr();
+program VLDMXCSR route "VLDMXCSR" = load_mxcsr();
+program STMXCSR  route "STMXCSR"  = store_mxcsr();
+program VSTMXCSR route "VSTMXCSR" = store_mxcsr();
+
+form LDMXCSR_M32 for LDMXCSR {
+    decoder "Ldmxcsr_m32";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering mxcsr_load;
+    operand 0 read mem any : bits<32>;
+    implicit "MXCSR" reg write system : bits<32>;
+    implicit "MXCSR_MASK" reg read system : bits<32>;
+}
+form VLDMXCSR_M32 for VLDMXCSR {
+    decoder "VEX_Vldmxcsr_m32";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering mxcsr_load;
+    operand 0 read mem any : bits<32>;
+    implicit "MXCSR" reg write system : bits<32>;
+    implicit "MXCSR_MASK" reg read system : bits<32>;
+}
+form STMXCSR_M32 for STMXCSR {
+    decoder "Stmxcsr_m32";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering mxcsr_store;
+    operand 0 write mem any : bits<32>;
+    implicit "MXCSR" reg read system : bits<32>;
+    implicit "MXCSR_MASK" reg read system : bits<32>;
+}
+form VSTMXCSR_M32 for VSTMXCSR {
+    decoder "VEX_Vstmxcsr_m32";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering mxcsr_store;
+    operand 0 write mem any : bits<32>;
+    implicit "MXCSR" reg read system : bits<32>;
+    implicit "MXCSR_MASK" reg read system : bits<32>;
+}
+
+// Accumulate the IEEE exceptions in `raised` into MXCSR's sticky flags.
+//
+// `FpExceptionFlags` is a neutral layout, deliberately not MXCSR's: it orders
+// the bits INVALID, DIVIDE_BY_ZERO, OVERFLOW, UNDERFLOW, INEXACT,
+// SUBNORMAL_INPUT, while MXCSR orders them IE, DE, ZE, OE, UE, PE. The
+// permutation is therefore explicit rather than implied by a coincidence of
+// layouts, and it collapses to three masked pieces:
+//
+//   INVALID (0)                   stays at IE (0)
+//   DIVIDE_BY_ZERO..INEXACT (1-4) shift up one, to ZE..PE (2-5)
+//   SUBNORMAL_INPUT (5)           shifts down four, to DE (1)
+//
+// The flags are sticky, so the register is read and OR-ed into rather than
+// replaced. The caller must have bound `raised`; a fragment's free names
+// resolve in the caller's scope, so that is enforced by name resolution.
+fragment accumulate_mxcsr_status(raised: value) {
+    let mxcsr_one      = const 1 : bits<32>;
+    let mxcsr_four     = const 4 : bits<32>;
+    let mxcsr_mid_mask = const 30 : bits<32>;
+    let mxcsr_sub_mask = const 32 : bits<32>;
+    let mxcsr_invalid  = binop and(raised, mxcsr_one) : bits<32>;
+    let mxcsr_middle   = binop and(raised, mxcsr_mid_mask) : bits<32>;
+    let mxcsr_middle   = binop shl(mxcsr_middle, mxcsr_one) : bits<32>;
+    let mxcsr_denormal = binop and(raised, mxcsr_sub_mask) : bits<32>;
+    let mxcsr_denormal = binop lshr(mxcsr_denormal, mxcsr_four) : bits<32>;
+    let mxcsr_folded   = binop or(mxcsr_invalid, mxcsr_middle) : bits<32>;
+    let mxcsr_folded   = binop or(mxcsr_folded, mxcsr_denormal) : bits<32>;
+    let mxcsr_status   = read reg MXCSR : bits<32>;
+    let mxcsr_status   = binop or(mxcsr_status, mxcsr_folded) : bits<32>;
+    write reg MXCSR <- mxcsr_status : bits<32>;
+}
+
+// Fold `raised` unless the encoding suppresses all exceptions: EVEX `{sae}`
+// (the zmm VMIN/VMAX register forms) raises nothing and leaves the sticky
+// flags alone.
+fragment fold_status_unless_sae(raised: value) {
+    static if suppresses_all_exceptions {
+    } else {
+        expand accumulate_mxcsr_status(raised);
+    }
+}
+
+// `gated` is lane `lane`'s status `step` when that lane's write-mask bit is
+// set, else `quiet` (zero): a masked-off element is not converted and raises
+// nothing. The caller binds `write_mask` (all-ones without `{k}`) and `quiet`.
+fragment lane_status_gate(write_mask: value, step: value, quiet: value) -> (gated) {
+    let gate_index = const lane : bits<64>;
+    let gate_shifted = binop lshr(write_mask, gate_index) : bits<64>;
+    let gate_active = trunc(gate_shifted) : bits<1>;
+    let gated = select(gate_active, step, quiet);
+}

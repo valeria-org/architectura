@@ -1,0 +1,49 @@
+language asem 1.0;
+module arm64.neon_compare;
+
+// AArch64 NEON integer compares. Each lane becomes all ones when the compare
+// holds and all zeros otherwise; the mask is zero-extended to the register so
+// Q=0 forms clear the upper half. Operand 2 is either Vm or the decoder's
+// zero vector for the `#0` forms, so one template covers both encodings.
+template vec_cmp<Pred: cmp>() {
+    let a       = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let b       = read operand 2 : bits<mul(elem_bits, lane_count)>;
+    let mask    = vec_compare Pred(a, b) lanes(elem_bits, lane_count);
+    let widened = zext(mask) : bits<operand_width(0)>;
+    write operand 0 <- widened;
+    finish fallthrough;
+}
+
+program CMEQ route "CMEQ" = vec_cmp<eq>();
+program CMGT route "CMGT" = vec_cmp<sgt>();
+program CMGE route "CMGE" = vec_cmp<sge>();
+program CMHI route "CMHI" = vec_cmp<ugt>();
+program CMHS route "CMHS" = vec_cmp<uge>();
+program CMLT route "CMLT" = vec_cmp<slt>();
+program CMLE route "CMLE" = vec_cmp<sle>();
+
+// `CMTST Dd,Dn,Dm` / `CMTST Vd.<T>,Vn.<T>,Vm.<T>` — test corresponding
+// element bit intersections. Each result element is all ones exactly when
+// `(left & right) != 0`, otherwise all zeros. The scalar encoding is a
+// single 64-bit element; the vector encoding uses its decoded arrangement.
+pattern CMTST {
+    static if is_vector {
+        let a         = read operand 1 : bits<mul(elem_bits, lane_count)>;
+        let b         = read operand 2 : bits<mul(elem_bits, lane_count)>;
+        let intersect = vec_binop and(a, b) lanes(elem_bits, lane_count);
+        let zero      = const 0 : bits<mul(elem_bits, lane_count)>;
+        let mask      = vec_compare ne(intersect, zero) lanes(elem_bits, lane_count);
+        let widened   = zext(mask) : bits<operand_width(0)>;
+        write operand 0 <- widened;
+        finish fallthrough;
+    } else {
+        let a         = read operand 1 : bits<dst_width>;
+        let b         = read operand 2 : bits<dst_width>;
+        let intersect = binop and(a, b) : bits<dst_width>;
+        let zero      = const 0 : bits<dst_width>;
+        let nonzero   = cmp ne(intersect, zero);
+        let result    = sext(nonzero) : bits<dst_width>;
+        write operand 0 <- result;
+        finish fallthrough;
+    }
+}

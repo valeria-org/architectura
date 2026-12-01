@@ -1,0 +1,43 @@
+language asem 1.0;
+module arm64.execution_hints;
+
+// AArch64 hint-space instructions whose effect lies outside the modelled
+// architectural state. A source-form-preserving recompiler must retain them
+// rather than lower them to an ordinary NOP, so each is a `@preserve_form`
+// boundary: an adapter that cannot keep the decoded form rejects it. The
+// descriptor is the conservative generic opaque contract
+// (`OpaqueIntrinsic::pattern_opaque` of the mnemonic, as for x86 `PAUSE` in
+// semantics/x86/execution_hints.asem): no operands, an aggregate
+// architecture-state clobber, unknown memory and fault behaviour,
+// fall-through control. The wait/event and barrier hints (WFE, WFI, SEV, SEVL,
+// ESB, PSB, CSDB) have no program and are refused.
+
+// `YIELD` hints that the PE is in a spin loop (Arm ARM C6.2, YIELD).
+opaque intrinsic yield_form {
+    identity: "YIELD";
+    revision: 0;
+    reason: pattern_opaque;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: ();
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering, registers, flags);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, unsupported_form, missing_architectural_state);
+    };
+}
+
+pattern YIELD @preserve_form {
+    opaque () = yield_form() : bits<1>;
+    finish fallthrough;
+}
+

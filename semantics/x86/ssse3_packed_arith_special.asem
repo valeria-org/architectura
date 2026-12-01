@@ -1,0 +1,687 @@
+language asem 1.0;
+module x86.ssse3_packed_arith_special;
+
+// Explicit SSSE3/SSE2 packed arithmetic and special-lane streams.  The
+// templates retain the slot numbering and operation ordering of the matching
+// SemProgram statics in archsem-x86/src/programs.rs.
+
+template pmaddwd_sse(lanes: width) {
+    let lhs = read operand 0 : bits<128>;
+    let rhs = read operand 1 : bits<128>;
+    let result = const 0 : bits<128>;
+    static for lane in 0 .. lanes {
+        let lhs_even = vec_extract(lhs, mul(lane, 2)) : bits<16>;
+        let rhs_even = vec_extract(rhs, mul(lane, 2)) : bits<16>;
+        let lhs_odd = vec_extract(lhs, add(mul(lane, 2), 1)) : bits<16>;
+        let rhs_odd = vec_extract(rhs, add(mul(lane, 2), 1)) : bits<16>;
+        let product_even = binop mul_wide_s(lhs_even, rhs_even) : bits<16>;
+        let product_odd = binop mul_wide_s(lhs_odd, rhs_odd) : bits<16>;
+        let sum = binop add(product_even, product_odd) : bits<32>;
+        let result = vec_insert(result, sum, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template pmaddwd_avx() {
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    let rhs = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let lhs_even = vec_extract(lhs, mul(lane, 2)) : bits<16>;
+        let rhs_even = vec_extract(rhs, mul(lane, 2)) : bits<16>;
+        let lhs_odd = vec_extract(lhs, add(mul(lane, 2), 1)) : bits<16>;
+        let rhs_odd = vec_extract(rhs, add(mul(lane, 2), 1)) : bits<16>;
+        let product_even = binop mul_wide_s(lhs_even, rhs_even) : bits<16>;
+        let product_odd = binop mul_wide_s(lhs_odd, rhs_odd) : bits<16>;
+        let sum = binop add(product_even, product_odd) : bits<32>;
+        let result = vec_insert(result, sum, lane);
+    }
+    write masked operand 0 <- result lanes(32, shr(operand_width(0), 5));
+    finish fallthrough;
+}
+
+template pmaddubsw_sse() {
+    let lhs = read operand 0 : bits<128>;
+    let rhs = read operand 1 : bits<128>;
+    let result = const 0 : bits<128>;
+    static for lane in 0 .. 8 {
+        let lhs_even = vec_extract(lhs, mul(lane, 2)) : bits<8>;
+        let lhs_odd = vec_extract(lhs, add(mul(lane, 2), 1)) : bits<8>;
+        let rhs_even = vec_extract(rhs, mul(lane, 2)) : bits<8>;
+        let rhs_odd = vec_extract(rhs, add(mul(lane, 2), 1)) : bits<8>;
+        let lhs_even_wide = zext(lhs_even) : bits<32>;
+        let rhs_even_signed = sext(rhs_even) : bits<32>;
+        let product_even = binop mul(lhs_even_wide, rhs_even_signed) : bits<32>;
+        let lhs_odd_wide = zext(lhs_odd) : bits<32>;
+        let rhs_odd_signed = sext(rhs_odd) : bits<32>;
+        let product_odd = binop mul(lhs_odd_wide, rhs_odd_signed) : bits<32>;
+        let sum = binop add(product_even, product_odd) : bits<32>;
+        let max = const 32767 : bits<32>;
+        let min = const -32768 : bits<32>;
+        let above_max = cmp sgt(sum, max);
+        let upper = select(above_max, max, sum);
+        let below_min = cmp slt(upper, min);
+        let saturated = select(below_min, min, upper);
+        let element = trunc(saturated) : bits<16>;
+        let result = vec_insert(result, element, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template pmaddubsw_avx() {
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    let rhs = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 4) {
+        let lhs_even = vec_extract(lhs, mul(lane, 2)) : bits<8>;
+        let lhs_odd = vec_extract(lhs, add(mul(lane, 2), 1)) : bits<8>;
+        let rhs_even = vec_extract(rhs, mul(lane, 2)) : bits<8>;
+        let rhs_odd = vec_extract(rhs, add(mul(lane, 2), 1)) : bits<8>;
+        let lhs_even_wide = zext(lhs_even) : bits<32>;
+        let rhs_even_signed = sext(rhs_even) : bits<32>;
+        let product_even = binop mul(lhs_even_wide, rhs_even_signed) : bits<32>;
+        let lhs_odd_wide = zext(lhs_odd) : bits<32>;
+        let rhs_odd_signed = sext(rhs_odd) : bits<32>;
+        let product_odd = binop mul(lhs_odd_wide, rhs_odd_signed) : bits<32>;
+        let sum = binop add(product_even, product_odd) : bits<32>;
+        let max = const 32767 : bits<32>;
+        let min = const -32768 : bits<32>;
+        let above_max = cmp sgt(sum, max);
+        let upper = select(above_max, max, sum);
+        let below_min = cmp slt(upper, min);
+        let saturated = select(below_min, min, upper);
+        let element = trunc(saturated) : bits<16>;
+        let result = vec_insert(result, element, lane);
+    }
+    write masked operand 0 <- result lanes(16, shr(operand_width(0), 4));
+    finish fallthrough;
+}
+
+template phadd_sse<Op: binop>(elem_bits: width, lane_scale: width, log2_half: width, lane_mask: width, half: width, lanes: width) {
+    let lhs = read operand 0 : bits<128>;
+    let rhs = read operand 1 : bits<128>;
+    let result = const 0 : bits<128>;
+    static for lane in 0 .. lanes {
+        let left = vec_extract(lhs, add(mul(shr(lane, log2_half), lane_scale), mul(2, and(lane, lane_mask)))) : bits<elem_bits>;
+        let right = vec_extract(lhs, add(add(mul(shr(lane, log2_half), lane_scale), mul(2, and(lane, lane_mask))), 1)) : bits<elem_bits>;
+        let value = binop Op(left, right) : bits<elem_bits>;
+        let result = vec_insert(result, value, add(mul(shr(lane, log2_half), lane_scale), and(lane, lane_mask)));
+        let left = vec_extract(rhs, add(mul(shr(lane, log2_half), lane_scale), mul(2, and(lane, lane_mask)))) : bits<elem_bits>;
+        let right = vec_extract(rhs, add(add(mul(shr(lane, log2_half), lane_scale), mul(2, and(lane, lane_mask))), 1)) : bits<elem_bits>;
+        let value = binop Op(left, right) : bits<elem_bits>;
+        let result = vec_insert(result, value, add(add(mul(shr(lane, log2_half), lane_scale), and(lane, lane_mask)), half));
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template phadd_avx<Op: binop>(elem_bits: width, lane_scale: width, log2_half: width, lane_mask: width, half: width, log2_lanes: width, output_log2: width) {
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    let rhs = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+        let left = vec_extract(lhs, add(mul(shr(lane, log2_half), lane_scale), mul(2, and(lane, lane_mask)))) : bits<elem_bits>;
+        let right = vec_extract(lhs, add(add(mul(shr(lane, log2_half), lane_scale), mul(2, and(lane, lane_mask))), 1)) : bits<elem_bits>;
+        let value = binop Op(left, right) : bits<elem_bits>;
+        let result = vec_insert(result, value, add(mul(shr(lane, log2_half), lane_scale), and(lane, lane_mask)));
+        let left = vec_extract(rhs, add(mul(shr(lane, log2_half), lane_scale), mul(2, and(lane, lane_mask)))) : bits<elem_bits>;
+        let right = vec_extract(rhs, add(add(mul(shr(lane, log2_half), lane_scale), mul(2, and(lane, lane_mask))), 1)) : bits<elem_bits>;
+        let value = binop Op(left, right) : bits<elem_bits>;
+        let result = vec_insert(result, value, add(add(mul(shr(lane, log2_half), lane_scale), and(lane, lane_mask)), half));
+    }
+    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), output_log2));
+    finish fallthrough;
+}
+
+template phadd_sat_sse<Op: binop>() {
+    let lhs = read operand 0 : bits<128>;
+    let rhs = read operand 1 : bits<128>;
+    let result = const 0 : bits<128>;
+    static for lane in 0 .. 8 {
+        let lhs_left = vec_extract(lhs, add(sub(lane, and(lane, 7)), mul(2, and(lane, 3)))) : bits<16>;
+        let lhs_right = vec_extract(lhs, add(add(sub(lane, and(lane, 7)), mul(2, and(lane, 3))), 1)) : bits<16>;
+        let lhs_value = binop Op(lhs_left, lhs_right) : bits<16>;
+        let rhs_left = vec_extract(rhs, add(sub(lane, and(lane, 7)), mul(2, and(lane, 3)))) : bits<16>;
+        let rhs_right = vec_extract(rhs, add(add(sub(lane, and(lane, 7)), mul(2, and(lane, 3))), 1)) : bits<16>;
+        let rhs_value = binop Op(rhs_left, rhs_right) : bits<16>;
+        let source_half = const and(lane, 4) : bits<16>;
+        let zero = const 0 : bits<16>;
+        let take_lhs = cmp eq(source_half, zero);
+        let value = select(take_lhs, lhs_value, rhs_value);
+        let result = vec_insert(result, value, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template phadd_sat_avx<Op: binop>() {
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    let rhs = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 4) {
+        let lhs_left = vec_extract(lhs, add(sub(lane, and(lane, 7)), mul(2, and(lane, 3)))) : bits<16>;
+        let lhs_right = vec_extract(lhs, add(add(sub(lane, and(lane, 7)), mul(2, and(lane, 3))), 1)) : bits<16>;
+        let lhs_value = binop Op(lhs_left, lhs_right) : bits<16>;
+        let rhs_left = vec_extract(rhs, add(sub(lane, and(lane, 7)), mul(2, and(lane, 3)))) : bits<16>;
+        let rhs_right = vec_extract(rhs, add(add(sub(lane, and(lane, 7)), mul(2, and(lane, 3))), 1)) : bits<16>;
+        let rhs_value = binop Op(rhs_left, rhs_right) : bits<16>;
+        let source_half = const and(lane, 4) : bits<16>;
+        let zero = const 0 : bits<16>;
+        let take_lhs = cmp eq(source_half, zero);
+        let value = select(take_lhs, lhs_value, rhs_value);
+        let result = vec_insert(result, value, lane);
+    }
+    write masked operand 0 <- result lanes(16, shr(operand_width(0), 4));
+    finish fallthrough;
+}
+
+template mulhrsw_sse() {
+    let lhs = read operand 0 : bits<128>;
+    let rhs = read operand 1 : bits<128>;
+    let result = const 0 : bits<128>;
+    let shift = const 14 : bits<32>;
+    let one = const 1 : bits<32>;
+    static for lane in 0 .. 8 {
+        let lhs_elem = vec_extract(lhs, lane) : bits<16>;
+        let rhs_elem = vec_extract(rhs, lane) : bits<16>;
+        let product = binop mul_wide_s(lhs_elem, rhs_elem) : bits<16>;
+        let shifted = binop ashr(product, shift) : bits<32>;
+        let rounded = binop add(shifted, one) : bits<32>;
+        let high = binop ashr(rounded, one) : bits<32>;
+        let element = trunc(high) : bits<16>;
+        let result = vec_insert(result, element, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template mulhrsw_avx() {
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    let rhs = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    let shift = const 14 : bits<32>;
+    let one = const 1 : bits<32>;
+    static for lane in 0 .. shr(operand_width(0), 4) {
+        let lhs_elem = vec_extract(lhs, lane) : bits<16>;
+        let rhs_elem = vec_extract(rhs, lane) : bits<16>;
+        let product = binop mul_wide_s(lhs_elem, rhs_elem) : bits<16>;
+        let shifted = binop ashr(product, shift) : bits<32>;
+        let rounded = binop add(shifted, one) : bits<32>;
+        let high = binop ashr(rounded, one) : bits<32>;
+        let element = trunc(high) : bits<16>;
+        let result = vec_insert(result, element, lane);
+    }
+    write masked operand 0 <- result lanes(16, shr(operand_width(0), 4));
+    finish fallthrough;
+}
+
+template pshufb_sse() {
+    let source = read operand 0 : bits<128>;
+    let control = read operand 1 : bits<128>;
+    let result = const 0 : bits<128>;
+    static for lane in 0 .. 16 {
+        let control_byte = vec_extract(control, lane) : bits<8>;
+        let index_mask = const 15 : bits<8>;
+        let index = binop and(control_byte, index_mask) : bits<8>;
+        let widened_index = zext(index) : bits<128>;
+        let byte_shift = const 3 : bits<128>;
+        let index_shift = binop shl(widened_index, byte_shift) : bits<128>;
+        let lane_base = const shl(sub(lane, and(lane, 15)), 3) : bits<128>;
+        let bit_offset = binop add(index_shift, lane_base) : bits<128>;
+        let shifted_source = binop lshr(source, bit_offset) : bits<128>;
+        let byte_mask = const 255 : bits<128>;
+        let selected_wide = binop and(shifted_source, byte_mask) : bits<128>;
+        let selected = trunc(selected_wide) : bits<8>;
+        let high_bit = const 128 : bits<8>;
+        let high_bit_value = binop and(control_byte, high_bit) : bits<8>;
+        let zero_byte = const 0 : bits<8>;
+        let enabled = cmp eq(high_bit_value, zero_byte);
+        let zero_result = const 0 : bits<8>;
+        let value = select(enabled, selected, zero_result);
+        let result = vec_insert(result, value, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template pshufb_avx() {
+    let source = read operand 1 : bits<operand_width(0)>;
+    let control = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 3) {
+        let control_byte = vec_extract(control, lane) : bits<8>;
+        let index_mask = const 15 : bits<8>;
+        let index = binop and(control_byte, index_mask) : bits<8>;
+        let widened_index = zext(index) : bits<operand_width(0)>;
+        let byte_shift = const 3 : bits<operand_width(0)>;
+        let index_shift = binop shl(widened_index, byte_shift) : bits<operand_width(0)>;
+        let lane_base = const shl(sub(lane, and(lane, 15)), 3) : bits<operand_width(0)>;
+        let bit_offset = binop add(index_shift, lane_base) : bits<operand_width(0)>;
+        let shifted_source = binop lshr(source, bit_offset) : bits<operand_width(0)>;
+        let byte_mask = const 255 : bits<operand_width(0)>;
+        let selected_wide = binop and(shifted_source, byte_mask) : bits<operand_width(0)>;
+        let selected = trunc(selected_wide) : bits<8>;
+        let high_bit = const 128 : bits<8>;
+        let high_bit_value = binop and(control_byte, high_bit) : bits<8>;
+        let zero_byte = const 0 : bits<8>;
+        let enabled = cmp eq(high_bit_value, zero_byte);
+        let zero_result = const 0 : bits<8>;
+        let value = select(enabled, selected, zero_result);
+        let result = vec_insert(result, value, lane);
+    }
+    write masked operand 0 <- result lanes(8, shr(operand_width(0), 3));
+    finish fallthrough;
+}
+
+program PMADDWD route "PMADDWD" = pmaddwd_sse(4);
+program VPMADDWD route "VPMADDWD" = pmaddwd_avx();
+program PMADDUBSW route "PMADDUBSW" = pmaddubsw_sse();
+program VPMADDUBSW route "VPMADDUBSW" = pmaddubsw_avx();
+
+program PHADDW route "PHADDW" = phadd_sse<add>(16, 8, 2, 3, 4, 4);
+program PHADDD route "PHADDD" = phadd_sse<add>(32, 4, 1, 1, 2, 2);
+program PHSUBW route "PHSUBW" = phadd_sse<sub>(16, 8, 2, 3, 4, 4);
+program PHSUBD route "PHSUBD" = phadd_sse<sub>(32, 4, 1, 1, 2, 2);
+program VPHADDW route "VPHADDW" = phadd_avx<add>(16, 8, 2, 3, 4, 5, 4);
+program VPHADDD route "VPHADDD" = phadd_avx<add>(32, 4, 1, 1, 2, 6, 5);
+program VPHSUBW route "VPHSUBW" = phadd_avx<sub>(16, 8, 2, 3, 4, 5, 4);
+program VPHSUBD route "VPHSUBD" = phadd_avx<sub>(32, 4, 1, 1, 2, 6, 5);
+
+program PHADDSW route "PHADDSW" = phadd_sat_sse<add_sat_s>();
+program PHSUBSW route "PHSUBSW" = phadd_sat_sse<sub_sat_s>();
+program VPHADDSW route "VPHADDSW" = phadd_sat_avx<add_sat_s>();
+program VPHSUBSW route "VPHSUBSW" = phadd_sat_avx<sub_sat_s>();
+
+program PMULHRSW route "PMULHRSW" = mulhrsw_sse();
+program VPMULHRSW route "VPMULHRSW" = mulhrsw_avx();
+program PSHUFB route "PSHUFB" = pshufb_sse();
+
+form PMADDWD_XMM_XMMM128 for PMADDWD {
+    decoder "Pmaddwd_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_madd;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form VPMADDWD_XMM_XMM_XMMM128 for VPMADDWD {
+    decoder "VEX_Vpmaddwd_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering packed_madd;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form PSHUFB_XMM_XMMM128 for PSHUFB {
+    decoder "Pshufb_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    lowering byte_shuffle;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form VPMADDWD_YMM_YMM_YMMM256 for VPMADDWD {
+    decoder "VEX_Vpmaddwd_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering packed_madd;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VPMADDWD_XMM_K1Z_XMM_XMMM128 for VPMADDWD {
+    decoder "EVEX_Vpmaddwd_xmm_k1z_xmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering packed_madd;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPMADDWD_YMM_K1Z_YMM_YMMM256 for VPMADDWD {
+    decoder "EVEX_Vpmaddwd_ymm_k1z_ymm_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering packed_madd;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPMADDWD_ZMM_K1Z_ZMM_ZMMM512 for VPMADDWD {
+    decoder "EVEX_Vpmaddwd_zmm_k1z_zmm_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering packed_madd;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form PHADDW_XMM_XMMM128 for PHADDW {
+    decoder "Phaddw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    lowering vector_horizontal;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form VPHADDW_XMM_XMM_XMMM128 for VPHADDW {
+    decoder "VEX_Vphaddw_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPHADDW_YMM_YMM_YMMM256 for VPHADDW {
+    decoder "VEX_Vphaddw_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form PHADDD_XMM_XMMM128 for PHADDD {
+    decoder "Phaddd_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    lowering vector_horizontal;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form VPHADDD_XMM_XMM_XMMM128 for VPHADDD {
+    decoder "VEX_Vphaddd_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPHADDD_YMM_YMM_YMMM256 for VPHADDD {
+    decoder "VEX_Vphaddd_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form PHADDSW_XMM_XMMM128 for PHADDSW {
+    decoder "Phaddsw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    lowering vector_horizontal;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form VPHADDSW_XMM_XMM_XMMM128 for VPHADDSW {
+    decoder "VEX_Vphaddsw_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPHADDSW_YMM_YMM_YMMM256 for VPHADDSW {
+    decoder "VEX_Vphaddsw_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form PMADDUBSW_XMM_XMMM128 for PMADDUBSW {
+    decoder "Pmaddubsw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    lowering packed_madd;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form VPMADDUBSW_XMM_XMM_XMMM128 for VPMADDUBSW {
+    decoder "VEX_Vpmaddubsw_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering packed_madd;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPMADDUBSW_YMM_YMM_YMMM256 for VPMADDUBSW {
+    decoder "VEX_Vpmaddubsw_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering packed_madd;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VPMADDUBSW_XMM_K1Z_XMM_XMMM128 for VPMADDUBSW {
+    decoder "EVEX_Vpmaddubsw_xmm_k1z_xmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering packed_madd;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPMADDUBSW_YMM_K1Z_YMM_YMMM256 for VPMADDUBSW {
+    decoder "EVEX_Vpmaddubsw_ymm_k1z_ymm_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering packed_madd;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPMADDUBSW_ZMM_K1Z_ZMM_ZMMM512 for VPMADDUBSW {
+    decoder "EVEX_Vpmaddubsw_zmm_k1z_zmm_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering packed_madd;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form PHSUBW_XMM_XMMM128 for PHSUBW {
+    decoder "Phsubw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    lowering vector_horizontal;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form VPHSUBW_XMM_XMM_XMMM128 for VPHSUBW {
+    decoder "VEX_Vphsubw_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPHSUBW_YMM_YMM_YMMM256 for VPHSUBW {
+    decoder "VEX_Vphsubw_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form PHSUBD_XMM_XMMM128 for PHSUBD {
+    decoder "Phsubd_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    lowering vector_horizontal;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form VPHSUBD_XMM_XMM_XMMM128 for VPHSUBD {
+    decoder "VEX_Vphsubd_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPHSUBD_YMM_YMM_YMMM256 for VPHSUBD {
+    decoder "VEX_Vphsubd_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form PHSUBSW_XMM_XMMM128 for PHSUBSW {
+    decoder "Phsubsw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    lowering vector_horizontal;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form VPHSUBSW_XMM_XMM_XMMM128 for VPHSUBSW {
+    decoder "VEX_Vphsubsw_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPHSUBSW_YMM_YMM_YMMM256 for VPHSUBSW {
+    decoder "VEX_Vphsubsw_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_horizontal;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form PMULHRSW_XMM_XMMM128 for PMULHRSW {
+    decoder "Pmulhrsw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    lowering packed_mul;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form VPMULHRSW_XMM_XMM_XMMM128 for VPMULHRSW {
+    decoder "VEX_Vpmulhrsw_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering packed_mul;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPMULHRSW_YMM_YMM_YMMM256 for VPMULHRSW {
+    decoder "VEX_Vpmulhrsw_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering packed_mul;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VPMULHRSW_XMM_K1Z_XMM_XMMM128 for VPMULHRSW {
+    decoder "EVEX_Vpmulhrsw_xmm_k1z_xmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering packed_mul;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPMULHRSW_YMM_K1Z_YMM_YMMM256 for VPMULHRSW {
+    decoder "EVEX_Vpmulhrsw_ymm_k1z_ymm_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering packed_mul;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPMULHRSW_ZMM_K1Z_ZMM_ZMMM512 for VPMULHRSW {
+    decoder "EVEX_Vpmulhrsw_zmm_k1z_zmm_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering packed_mul;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}

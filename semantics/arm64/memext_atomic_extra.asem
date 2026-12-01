@@ -1,0 +1,418 @@
+language asem 1.0;
+module arm64.memext_atomic_extra;
+
+// FEAT_THE/FEAT_LSUI unprivileged integer atomics (LDTADD, LDTCLR, LDTSET,
+// SWPT, CAST, CASPT and their ordering variants) and the unprivileged
+// exclusive-monitor transfers (LDTXR/LDATXR, STTXR/STLTXR).
+//
+// Every access is a typed atomic event in the Unprivileged regime: the
+// AArch64_IsUnprivAccessPriv policy is retained by the event, so permission,
+// tag and translation faults belong to it. Ordering is explicit per route:
+// the decoder resolves A/L (including the Rt == XZR rule that drops the
+// acquire of an LD-form) when it selects the route.
+//
+// Operands: the decoded operands followed by the exact instruction word.
+//   LDT<op>/SWPT: 0 = Rs, 1 = Rt, 2 = [Xn], 3 = word.
+//   CAST:         0 = Rs, 1 = Rt, 2 = [Xn], 3 = word.
+//   CASPT:        0..3 = Rs, Rs+1, Rt, Rt+1, 4 = [Xn], 5 = word.
+//   LDTXR:        0 = Rt, 1 = [Xn], 2 = word.
+//   STTXR:        0 = Ws, 1 = Rt, 2 = [Xn], 3 = word.
+
+// word/address -> big-endian:u1. Checks the exact THE/LSUI feature and
+// execution controls and SP alignment. Retains AArch64_IsUnprivAccessPriv
+// policy in the typed event's Unprivileged regime; permission, tag and
+// translation faults belong to that event. The endian result must agree with
+// the guest memory request.
+opaque intrinsic unprivileged_atomic_access {
+    identity: "aarch64.unprivileged_atomic.access";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, registers, flags, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+atomic event ut_rmw_relaxed {
+    memory_operand: 2;
+    ordering: relaxed;
+    unit: access;
+    scope: system;
+    domain: full_system;
+    interleaving: event_indivisible;
+    reservation: none;
+    privilege: unprivileged;
+}
+
+atomic event ut_rmw_acquire {
+    memory_operand: 2;
+    ordering: acquire;
+    unit: access;
+    scope: system;
+    domain: full_system;
+    interleaving: event_indivisible;
+    reservation: none;
+    privilege: unprivileged;
+}
+
+atomic event ut_rmw_release {
+    memory_operand: 2;
+    ordering: release;
+    unit: access;
+    scope: system;
+    domain: full_system;
+    interleaving: event_indivisible;
+    reservation: none;
+    privilege: unprivileged;
+}
+
+atomic event ut_rmw_acquire_release {
+    memory_operand: 2;
+    ordering: acquire_release;
+    unit: access;
+    scope: system;
+    domain: full_system;
+    interleaving: event_indivisible;
+    reservation: none;
+    privilege: unprivileged;
+}
+
+atomic event ut_casp_relaxed {
+    memory_operand: 4;
+    ordering: relaxed;
+    unit: access;
+    scope: system;
+    domain: full_system;
+    interleaving: event_indivisible;
+    reservation: none;
+    privilege: unprivileged;
+}
+
+atomic event ut_casp_acquire {
+    memory_operand: 4;
+    ordering: acquire;
+    unit: access;
+    scope: system;
+    domain: full_system;
+    interleaving: event_indivisible;
+    reservation: none;
+    privilege: unprivileged;
+}
+
+atomic event ut_casp_release {
+    memory_operand: 4;
+    ordering: release;
+    unit: access;
+    scope: system;
+    domain: full_system;
+    interleaving: event_indivisible;
+    reservation: none;
+    privilege: unprivileged;
+}
+
+atomic event ut_casp_acquire_release {
+    memory_operand: 4;
+    ordering: acquire_release;
+    unit: access;
+    scope: system;
+    domain: full_system;
+    interleaving: event_indivisible;
+    reservation: none;
+    privilege: unprivileged;
+}
+
+atomic event ut_ldtxr_relaxed {
+    memory_operand: 1;
+    ordering: relaxed;
+    unit: access;
+    scope: system;
+    domain: full_system;
+    interleaving: event_indivisible;
+    reservation: establish(0);
+    privilege: unprivileged;
+}
+
+atomic event ut_ldtxr_acquire {
+    memory_operand: 1;
+    ordering: acquire;
+    unit: access;
+    scope: system;
+    domain: full_system;
+    interleaving: event_indivisible;
+    reservation: establish(0);
+    privilege: unprivileged;
+}
+
+atomic event ut_sttxr_relaxed {
+    memory_operand: 2;
+    ordering: relaxed;
+    unit: access;
+    scope: system;
+    domain: full_system;
+    interleaving: event_indivisible;
+    reservation: test_and_clear(0);
+    privilege: unprivileged;
+}
+
+atomic event ut_sttxr_release {
+    memory_operand: 2;
+    ordering: release;
+    unit: access;
+    scope: system;
+    domain: full_system;
+    interleaving: event_indivisible;
+    reservation: test_and_clear(0);
+    privilege: unprivileged;
+}
+
+// `LDTADD`: Rt = old [Xn]; [Xn] = old add Rs, at the access width.
+template ldtadd(w: width, acq: width, rel: width) @identity("aarch64.unprivileged_atomic") {
+    let word = read operand 3 : bits<32>;
+    let addr = memory_base operand 2;
+    opaque (big) = unprivileged_atomic_access(word, addr) : bits<1>;
+    let value = read operand 0 : bits<w>;
+    static if acq {
+        static if rel {
+            let old = atomic_rmw add(addr, value) using ut_rmw_acquire_release : bits<w>;
+        } else {
+            let old = atomic_rmw add(addr, value) using ut_rmw_acquire : bits<w>;
+        }
+    } else {
+        static if rel {
+            let old = atomic_rmw add(addr, value) using ut_rmw_release : bits<w>;
+        } else {
+            let old = atomic_rmw add(addr, value) using ut_rmw_relaxed : bits<w>;
+        }
+    }
+    write operand 1 <- old;
+    finish fallthrough;
+}
+
+// `LDTCLR`: Rt = old [Xn]; [Xn] = old clr Rs, at the access width.
+template ldtclr(w: width, acq: width, rel: width) @identity("aarch64.unprivileged_atomic") {
+    let word = read operand 3 : bits<32>;
+    let addr = memory_base operand 2;
+    opaque (big) = unprivileged_atomic_access(word, addr) : bits<1>;
+    let value = read operand 0 : bits<w>;
+    static if acq {
+        static if rel {
+            let old = atomic_rmw clr(addr, value) using ut_rmw_acquire_release : bits<w>;
+        } else {
+            let old = atomic_rmw clr(addr, value) using ut_rmw_acquire : bits<w>;
+        }
+    } else {
+        static if rel {
+            let old = atomic_rmw clr(addr, value) using ut_rmw_release : bits<w>;
+        } else {
+            let old = atomic_rmw clr(addr, value) using ut_rmw_relaxed : bits<w>;
+        }
+    }
+    write operand 1 <- old;
+    finish fallthrough;
+}
+
+// `LDTSET`: Rt = old [Xn]; [Xn] = old or Rs, at the access width.
+template ldtset(w: width, acq: width, rel: width) @identity("aarch64.unprivileged_atomic") {
+    let word = read operand 3 : bits<32>;
+    let addr = memory_base operand 2;
+    opaque (big) = unprivileged_atomic_access(word, addr) : bits<1>;
+    let value = read operand 0 : bits<w>;
+    static if acq {
+        static if rel {
+            let old = atomic_rmw or(addr, value) using ut_rmw_acquire_release : bits<w>;
+        } else {
+            let old = atomic_rmw or(addr, value) using ut_rmw_acquire : bits<w>;
+        }
+    } else {
+        static if rel {
+            let old = atomic_rmw or(addr, value) using ut_rmw_release : bits<w>;
+        } else {
+            let old = atomic_rmw or(addr, value) using ut_rmw_relaxed : bits<w>;
+        }
+    }
+    write operand 1 <- old;
+    finish fallthrough;
+}
+
+// `SWPT`: Rt = old [Xn]; [Xn] = old xchg Rs, at the access width.
+template swpt(w: width, acq: width, rel: width) @identity("aarch64.unprivileged_atomic") {
+    let word = read operand 3 : bits<32>;
+    let addr = memory_base operand 2;
+    opaque (big) = unprivileged_atomic_access(word, addr) : bits<1>;
+    let value = read operand 0 : bits<w>;
+    static if acq {
+        static if rel {
+            let old = atomic_rmw xchg(addr, value) using ut_rmw_acquire_release : bits<w>;
+        } else {
+            let old = atomic_rmw xchg(addr, value) using ut_rmw_acquire : bits<w>;
+        }
+    } else {
+        static if rel {
+            let old = atomic_rmw xchg(addr, value) using ut_rmw_release : bits<w>;
+        } else {
+            let old = atomic_rmw xchg(addr, value) using ut_rmw_relaxed : bits<w>;
+        }
+    }
+    write operand 1 <- old;
+    finish fallthrough;
+}
+
+// `CAST`: compare Rs with [Xn]; store Rt on match; Rs = old.
+template cast(acq: width, rel: width) @identity("aarch64.unprivileged_atomic") {
+    let word = read operand 3 : bits<32>;
+    let addr = memory_base operand 2;
+    opaque (big) = unprivileged_atomic_access(word, addr) : bits<1>;
+    let expected = read operand 0 : bits<64>;
+    let desired = read operand 1 : bits<64>;
+    static if acq {
+        static if rel {
+            atomic_cmpxchg (old, ok) = (addr, expected, desired) using ut_rmw_acquire_release failure_ordering acquire : bits<64>;
+        } else {
+            atomic_cmpxchg (old, ok) = (addr, expected, desired) using ut_rmw_acquire failure_ordering acquire : bits<64>;
+        }
+    } else {
+        static if rel {
+            atomic_cmpxchg (old, ok) = (addr, expected, desired) using ut_rmw_release failure_ordering relaxed : bits<64>;
+        } else {
+            atomic_cmpxchg (old, ok) = (addr, expected, desired) using ut_rmw_relaxed failure_ordering relaxed : bits<64>;
+        }
+    }
+    write operand 0 <- old;
+    finish fallthrough;
+}
+
+// `CASPT`: 128-bit pair compare-and-swap; register pairs are packed in guest
+// memory order (big-endian swaps the doublewords).
+template caspt(acq: width, rel: width) @identity("aarch64.unprivileged_atomic") {
+    let word = read operand 5 : bits<32>;
+    let addr = memory_base operand 4;
+    opaque (big) = unprivileged_atomic_access(word, addr) : bits<1>;
+    let s0 = read operand 0 : bits<64>;
+    let s1 = read operand 1 : bits<64>;
+    let t0 = read operand 2 : bits<64>;
+    let t1 = read operand 3 : bits<64>;
+    let first = select(big, s1, s0);
+    let second = select(big, s0, s1);
+    let expected = const 0 : bits<128>;
+    let expected = vec_insert(expected, first, 0);
+    let expected = vec_insert(expected, second, 1);
+    let first = select(big, t1, t0);
+    let second = select(big, t0, t1);
+    let desired = const 0 : bits<128>;
+    let desired = vec_insert(desired, first, 0);
+    let desired = vec_insert(desired, second, 1);
+    static if acq {
+        static if rel {
+            atomic_cmpxchg (old, ok) = (addr, expected, desired) using ut_casp_acquire_release failure_ordering acquire : bits<128>;
+        } else {
+            atomic_cmpxchg (old, ok) = (addr, expected, desired) using ut_casp_acquire failure_ordering acquire : bits<128>;
+        }
+    } else {
+        static if rel {
+            atomic_cmpxchg (old, ok) = (addr, expected, desired) using ut_casp_release failure_ordering relaxed : bits<128>;
+        } else {
+            atomic_cmpxchg (old, ok) = (addr, expected, desired) using ut_casp_relaxed failure_ordering relaxed : bits<128>;
+        }
+    }
+    let first = vec_extract(old, 0) : bits<64>;
+    let second = vec_extract(old, 1) : bits<64>;
+    let s0 = select(big, second, first);
+    let s1 = select(big, first, second);
+    write operand 0 <- s0;
+    write operand 1 <- s1;
+    finish fallthrough;
+}
+
+// `LDTXR`/`LDATXR`: unprivileged load-exclusive establishing reservation 0.
+template ldtxr(w: width, acq: width) @identity("aarch64.unprivileged_atomic") {
+    let word = read operand 2 : bits<32>;
+    let addr = memory_base operand 1;
+    opaque (big) = unprivileged_atomic_access(word, addr) : bits<1>;
+    static if acq {
+        let old = load_excl(addr) using ut_ldtxr_acquire : bits<w>;
+    } else {
+        let old = load_excl(addr) using ut_ldtxr_relaxed : bits<w>;
+    }
+    write operand 0 <- old;
+    finish fallthrough;
+}
+
+// `STTXR`/`STLTXR`: unprivileged store-exclusive testing and clearing
+// reservation 0; Ws = 0 on success, 1 on failure.
+template sttxr(w: width, rel: width) @identity("aarch64.unprivileged_atomic") {
+    let word = read operand 3 : bits<32>;
+    let addr = memory_base operand 2;
+    opaque (big) = unprivileged_atomic_access(word, addr) : bits<1>;
+    let value = read operand 1 : bits<w>;
+    static if rel {
+        store_excl (status) = (addr, value) using ut_sttxr_release : bits<w>;
+    } else {
+        store_excl (status) = (addr, value) using ut_sttxr_relaxed : bits<w>;
+    }
+    let status = unop not(status) : bits<1>;
+    let status = zext(status) : bits<32>;
+    write operand 0 <- status;
+    finish fallthrough;
+}
+
+program LDTADD_32 @slots(13) route "LDTADD.32" = ldtadd(32, 0, 0);
+program LDTADDA_32 @slots(13) route "LDTADDA.32" = ldtadd(32, 1, 0);
+program LDTADDL_32 @slots(13) route "LDTADDL.32" = ldtadd(32, 0, 1);
+program LDTADDAL_32 @slots(13) route "LDTADDAL.32" = ldtadd(32, 1, 1);
+program LDTADD_64 @slots(13) route "LDTADD.64" = ldtadd(64, 0, 0);
+program LDTADDA_64 @slots(13) route "LDTADDA.64" = ldtadd(64, 1, 0);
+program LDTADDL_64 @slots(13) route "LDTADDL.64" = ldtadd(64, 0, 1);
+program LDTADDAL_64 @slots(13) route "LDTADDAL.64" = ldtadd(64, 1, 1);
+program LDTCLR_32 @slots(13) route "LDTCLR.32" = ldtclr(32, 0, 0);
+program LDTCLRA_32 @slots(13) route "LDTCLRA.32" = ldtclr(32, 1, 0);
+program LDTCLRL_32 @slots(13) route "LDTCLRL.32" = ldtclr(32, 0, 1);
+program LDTCLRAL_32 @slots(13) route "LDTCLRAL.32" = ldtclr(32, 1, 1);
+program LDTCLR_64 @slots(13) route "LDTCLR.64" = ldtclr(64, 0, 0);
+program LDTCLRA_64 @slots(13) route "LDTCLRA.64" = ldtclr(64, 1, 0);
+program LDTCLRL_64 @slots(13) route "LDTCLRL.64" = ldtclr(64, 0, 1);
+program LDTCLRAL_64 @slots(13) route "LDTCLRAL.64" = ldtclr(64, 1, 1);
+program LDTSET_32 @slots(13) route "LDTSET.32" = ldtset(32, 0, 0);
+program LDTSETA_32 @slots(13) route "LDTSETA.32" = ldtset(32, 1, 0);
+program LDTSETL_32 @slots(13) route "LDTSETL.32" = ldtset(32, 0, 1);
+program LDTSETAL_32 @slots(13) route "LDTSETAL.32" = ldtset(32, 1, 1);
+program LDTSET_64 @slots(13) route "LDTSET.64" = ldtset(64, 0, 0);
+program LDTSETA_64 @slots(13) route "LDTSETA.64" = ldtset(64, 1, 0);
+program LDTSETL_64 @slots(13) route "LDTSETL.64" = ldtset(64, 0, 1);
+program LDTSETAL_64 @slots(13) route "LDTSETAL.64" = ldtset(64, 1, 1);
+program SWPT_32 @slots(13) route "SWPT.32" = swpt(32, 0, 0);
+program SWPTA_32 @slots(13) route "SWPTA.32" = swpt(32, 1, 0);
+program SWPTL_32 @slots(13) route "SWPTL.32" = swpt(32, 0, 1);
+program SWPTAL_32 @slots(13) route "SWPTAL.32" = swpt(32, 1, 1);
+program SWPT_64 @slots(13) route "SWPT.64" = swpt(64, 0, 0);
+program SWPTA_64 @slots(13) route "SWPTA.64" = swpt(64, 1, 0);
+program SWPTL_64 @slots(13) route "SWPTL.64" = swpt(64, 0, 1);
+program SWPTAL_64 @slots(13) route "SWPTAL.64" = swpt(64, 1, 1);
+program CAST @slots(13) route "CAST" = cast(0, 0);
+program CASAT @slots(13) route "CASAT" = cast(1, 0);
+program CASLT @slots(13) route "CASLT" = cast(0, 1);
+program CASALT @slots(13) route "CASALT" = cast(1, 1);
+program CASPT @slots(13) route "CASPT" = caspt(0, 0);
+program CASPAT @slots(13) route "CASPAT" = caspt(1, 0);
+program CASPLT @slots(13) route "CASPLT" = caspt(0, 1);
+program CASPALT @slots(13) route "CASPALT" = caspt(1, 1);
+program LDTXR_32 @slots(13) route "LDTXR.32" = ldtxr(32, 0);
+program LDATXR_32 @slots(13) route "LDATXR.32" = ldtxr(32, 1);
+program STTXR_32 @slots(13) route "STTXR.32" = sttxr(32, 0);
+program STLTXR_32 @slots(13) route "STLTXR.32" = sttxr(32, 1);
+program LDTXR_64 @slots(13) route "LDTXR.64" = ldtxr(64, 0);
+program LDATXR_64 @slots(13) route "LDATXR.64" = ldtxr(64, 1);
+program STTXR_64 @slots(13) route "STTXR.64" = sttxr(64, 0);
+program STLTXR_64 @slots(13) route "STLTXR.64" = sttxr(64, 1);

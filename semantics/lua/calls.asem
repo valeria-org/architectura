@@ -1,0 +1,317 @@
+language asem 1.0;
+module lua.calls;
+register LUA_LINK = physical 1 arch 7;
+
+// 5.4 closes captures before reading/resolving a tail-call target. Earlier
+// dialects close after target resolution in the frame service.
+opaque intrinsic close_tail_captures {
+    identity: "lua.runtime.upvalue.close";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, value, value);
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Call-frame services move dynamic ranges and execute callees. Operand
+// selection, address formation and returned control are explicit in ASEM.
+
+opaque intrinsic call_frame {
+    identity: "lua.runtime.call";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, value, value, address, value, address, value, value, address);
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic tail_frame {
+    identity: "lua.runtime.tailcall";
+    revision: 1;
+    reason: missing_semantic_model;
+    inputs: (address, value, value, address, value, value, value, address);
+    outputs: (predicate unknown);
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic return_frame {
+    identity: "lua.runtime.return";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, value, address, value, value, value);
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic vararg_frame {
+    identity: "lua.runtime.vararg";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, value, address, value);
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic prepare_frame {
+    identity: "lua.runtime.vararg.prepare";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, value);
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// The named template parameters are also the Rust normalizer's operand
+// schema. Only the program declarations bind them to decoder indices.
+fragment context {
+    let frame = read operand frame_reg : bits<64>;
+    let prototype = read operand prototype_id : bits<64>;
+}
+fragment call_arguments {
+    let callable = read operand slot_callable : bits<128>;
+    let arguments = effective_address operand input_base;
+    let nargs = read operand input_count : bits<64>;
+    let multiple = read operand input_multres : bits<64>;
+}
+template Call(frame_reg: width, prototype_id: width, slot_callable: width,
+              input_base: width, input_count: width, input_multres: width,
+              output_base: width, output_count: width, imm_return_to: width) {
+    expand context;
+    expand call_arguments;
+    let results = effective_address operand output_base;
+    let wanted = read operand output_count : bits<64>;
+    let return_to = read operand imm_return_to : bits<64>;
+    opaque () = call_frame(frame, prototype, callable, arguments, nargs, results, wanted, multiple, return_to) : bits<1>;
+    finish fallthrough;
+}
+template Tail(frame_reg: width, prototype_id: width, slot_callable: width,
+              input_base: width, input_count: width, input_multres: width,
+              flag_close: width, imm_return_to: width, flag_early_close: width,
+              flag_legacy_continuation: width) {
+    let link = read reg LUA_LINK : bits<64>;
+    expand context;
+    static if operand_imm_bit(flag_early_close, 0) {
+        let first = const 0 : bits<64>;
+        opaque () = close_tail_captures(frame, prototype, first) : bits<1>;
+    }
+    expand call_arguments;
+    let close = read operand flag_close : bits<64>;
+    let return_to = read operand imm_return_to : bits<64>;
+    opaque (did_tail) = tail_frame(frame, prototype, callable, arguments, nargs, multiple, close, return_to) : bits<1>;
+    // Legacy PUC native calls continue into the following RETURN instruction.
+    // All other cases complete/replace the activation and transfer to its caller.
+    static if operand_imm_bit(flag_legacy_continuation, 0) {
+        branch did_tail to indirect(link);
+    } else {
+        return link;
+    }
+}
+template Returning(frame_reg: width, prototype_id: width, input_base: width,
+                   input_count: width, input_multres: width, flag_close: width) {
+    let link = read reg LUA_LINK : bits<64>;
+    expand context;
+    let results = effective_address operand input_base;
+    let count = read operand input_count : bits<64>;
+    let multiple = read operand input_multres : bits<64>;
+    let close = read operand flag_close : bits<64>;
+    opaque () = return_frame(frame, prototype, results, count, multiple, close) : bits<1>;
+    return link;
+}
+template Varargs(frame_reg: width, prototype_id: width, output_base: width, output_count: width) {
+    expand context;
+    let destination = effective_address operand output_base;
+    let wanted = read operand output_count : bits<64>;
+    opaque () = vararg_frame(frame, prototype, destination, wanted) : bits<1>;
+    finish fallthrough;
+}
+template Prepare(frame_reg: width, prototype_id: width) {
+    expand context;
+    opaque () = prepare_frame(frame, prototype) : bits<1>;
+    finish fallthrough;
+}
+program FRAME_CALL route "FRAME_CALL" = Call(0, 1, 2, 3, 4, 5, 6, 7, 8);
+program FRAME_TAIL_CALL route "FRAME_TAIL_CALL" = Tail(0, 1, 2, 3, 4, 5, 6, 7, 8, 9);
+program FRAME_RETURN route "FRAME_RETURN" = Returning(0, 1, 2, 3, 4, 5);
+program FRAME_VARARG route "FRAME_VARARG" = Varargs(0, 1, 2, 3);
+program FRAME_VARARG_PREP route "FRAME_VARARG_PREP" = Prepare(0, 1);
+
+// Iterator scratch setup is instruction dataflow, followed by the same
+// two-argument frame call contract used for ordinary calls.
+template IteratorCall(frame_reg: width, prototype_id: width, slot_generator: width,
+                      slot_state: width, slot_control: width, output_base: width,
+                      slot_arg1: width, slot_arg2: width, slot_gap: width,
+                      output_count: width, imm_return_to: width, imm_continuation: width,
+                      cfg_reverse: width, cfg_fr2: width, cfg_state_first: width) {
+    expand context;
+    static if cfg_state_first {
+        let state = read operand slot_state : bits<128>;
+        let control = read operand slot_control : bits<128>;
+        write operand slot_arg1 <- state;
+        write operand slot_arg2 <- control;
+        let generator = read operand slot_generator : bits<128>;
+        write operand output_base <- generator;
+    } else {
+        static if cfg_reverse {
+            let control = read operand slot_control : bits<128>;
+            write operand slot_arg2 <- control;
+            let state = read operand slot_state : bits<128>;
+            write operand slot_arg1 <- state;
+            let generator = read operand slot_generator : bits<128>;
+            write operand output_base <- generator;
+        } else {
+            let generator = read operand slot_generator : bits<128>;
+            write operand output_base <- generator;
+            static if cfg_fr2 {
+                let nil = const 0 : bits<128>;
+                write operand slot_gap <- nil;
+            }
+            let state = read operand slot_state : bits<128>;
+            write operand slot_arg1 <- state;
+            let control = read operand slot_control : bits<128>;
+            write operand slot_arg2 <- control;
+        }
+    }
+    let callable = read operand output_base : bits<128>;
+    let arguments = effective_address operand slot_arg1;
+    let results = effective_address operand output_base;
+    let nargs = const 2 : bits<64>;
+    let wanted = read operand output_count : bits<64>;
+    let multiple = const 0 : bits<64>;
+    let return_to = read operand imm_return_to : bits<64>;
+    opaque () = call_frame(frame, prototype, callable, arguments, nargs, results, wanted, multiple, return_to) : bits<1>;
+    jump direct(imm_of_operand(imm_continuation));
+}
+program FRAME_ITERATOR_LEGACY route "FRAME_ITERATOR_LEGACY" = IteratorCall(0,1,2,3,4,5,6,7,8,9,10,11, 1,0,0);
+program FRAME_ITERATOR route "FRAME_ITERATOR" = IteratorCall(0,1,2,3,4,5,6,7,8,9,10,11, 1,0,0);
+program FRAME_ITERATOR54 route "FRAME_ITERATOR54" = IteratorCall(0,1,2,3,4,5,6,7,8,9,10,11, 0,0,0);
+program FRAME_ITERATOR_JIT route "FRAME_ITERATOR_JIT" = IteratorCall(0,1,2,3,4,5,6,7,8,9,10,11, 0,0,1);
+program FRAME_ITERATOR_JIT_FR2 route "FRAME_ITERATOR_JIT_FR2" = IteratorCall(0,1,2,3,4,5,6,7,8,9,10,11, 0,1,0);
+
+// The target binding traverses native table slots by cursor. On success the
+// specialized opcode branches over ITERL directly to its loop body; at end it
+// skips ITERL and continues after it. Generic calls use the ordinary route.
+opaque intrinsic jit_iter_step {
+    identity: "lua.runtime.jit.iter_step";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, value, address, value);
+    outputs: (value unknown, value unknown, value unknown);
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+template SpecialIterator(frame_reg: width, prototype_id: width, imm_pc: width,
+                         slot_state: width, slot_key: width, slot_value: width,
+                         imm_body: width, imm_exit: width) {
+    expand context;
+    let pc = read operand imm_pc : bits<64>;
+    let state = read operand slot_state : bits<128>;
+    opaque (found_word, key, value) = jit_iter_step(frame, prototype, pc, state) : bits<128>;
+    let found = trunc(found_word) : bits<1>;
+    let key_address = effective_address operand slot_key;
+    let value_address = effective_address operand slot_value;
+    store_cond(key_address, key, found);
+    store_cond(value_address, value, found);
+    let selector = zext(found) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(imm_body));
+        default to direct(imm_of_operand(imm_exit));
+    }
+}
+program FRAME_ITERATOR_JIT_SPECIAL route "FRAME_ITERATOR_JIT_SPECIAL" = SpecialIterator(0,1,2,3,4,5,6,7);

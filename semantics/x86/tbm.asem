@@ -1,0 +1,393 @@
+language asem 1.0;
+module x86.tbm;
+
+// AMD TBM bit operations. Each template spells the same nine-slot stream so
+// the operand-source choices remain byte-faithful to the handwritten macros.
+template blcfill() {
+    let source = read operand 1 : bits<dst_width>;
+    let one = const 1 : bits<dst_width>;
+    let next = binop add(source, one) : bits<dst_width>;
+    let result = binop and(source, next) : bits<dst_width>;
+    write operand 0 <- result;
+    let carry_value = const mask(dst_width) : bits<dst_width>;
+    let carry = cmp eq(source, carry_value);
+    // BLCFILL's carry reports "source was all-ones" rather than a property of the
+    // result. ZF/SF come from the result and OF is cleared; AF *and PF* are
+    // architecturally undefined for the TBM family (AMD APM Vol. 3), so the
+    // `logic` recipe cannot be used here — it would pin PF to the result's
+    // parity.
+    flags over(result: result, a: source, b: one) : bits<dst_width> {
+        carry     <- carry;
+        zero      <- zf;
+        sign      <- sf;
+        overflow  <- 0;
+        aux_carry <- undefined;
+        parity    <- undefined;
+    }
+    finish fallthrough;
+}
+
+template blci() {
+    let source = read operand 1 : bits<dst_width>;
+    let one = const 1 : bits<dst_width>;
+    let next = binop add(source, one) : bits<dst_width>;
+    let result = binop ornot(source, next) : bits<dst_width>;
+    write operand 0 <- result;
+    let carry_value = const mask(dst_width) : bits<dst_width>;
+    let carry = cmp eq(source, carry_value);
+    // BLCI's carry reports "source was all-ones" rather than a property of the
+    // result. ZF/SF come from the result and OF is cleared; AF *and PF* are
+    // architecturally undefined for the TBM family (AMD APM Vol. 3), so the
+    // `logic` recipe cannot be used here — it would pin PF to the result's
+    // parity.
+    flags over(result: result, a: source, b: one) : bits<dst_width> {
+        carry     <- carry;
+        zero      <- zf;
+        sign      <- sf;
+        overflow  <- 0;
+        aux_carry <- undefined;
+        parity    <- undefined;
+    }
+    finish fallthrough;
+}
+
+template blcic() {
+    let source = read operand 1 : bits<dst_width>;
+    let one = const 1 : bits<dst_width>;
+    let next = binop add(source, one) : bits<dst_width>;
+    let result = binop andnot(next, source) : bits<dst_width>;
+    write operand 0 <- result;
+    let carry_value = const mask(dst_width) : bits<dst_width>;
+    let carry = cmp eq(source, carry_value);
+    // BLCIC's carry reports "source was all-ones" rather than a property of the
+    // result. ZF/SF come from the result and OF is cleared; AF *and PF* are
+    // architecturally undefined for the TBM family (AMD APM Vol. 3), so the
+    // `logic` recipe cannot be used here — it would pin PF to the result's
+    // parity.
+    flags over(result: result, a: source, b: one) : bits<dst_width> {
+        carry     <- carry;
+        zero      <- zf;
+        sign      <- sf;
+        overflow  <- 0;
+        aux_carry <- undefined;
+        parity    <- undefined;
+    }
+    finish fallthrough;
+}
+
+template blcmsk() {
+    let source = read operand 1 : bits<dst_width>;
+    let one = const 1 : bits<dst_width>;
+    let next = binop add(source, one) : bits<dst_width>;
+    let result = binop xor(source, next) : bits<dst_width>;
+    write operand 0 <- result;
+    let carry_value = const mask(dst_width) : bits<dst_width>;
+    let carry = cmp eq(source, carry_value);
+    // BLCMSK's carry reports "source was all-ones" rather than a property of the
+    // result. ZF/SF come from the result and OF is cleared; AF *and PF* are
+    // architecturally undefined for the TBM family (AMD APM Vol. 3), so the
+    // `logic` recipe cannot be used here — it would pin PF to the result's
+    // parity.
+    flags over(result: result, a: source, b: one) : bits<dst_width> {
+        carry     <- carry;
+        zero      <- zf;
+        sign      <- sf;
+        overflow  <- 0;
+        aux_carry <- undefined;
+        parity    <- undefined;
+    }
+    finish fallthrough;
+}
+
+template blcs() {
+    let source = read operand 1 : bits<dst_width>;
+    let one = const 1 : bits<dst_width>;
+    let next = binop add(source, one) : bits<dst_width>;
+    let result = binop or(source, next) : bits<dst_width>;
+    write operand 0 <- result;
+    let carry_value = const mask(dst_width) : bits<dst_width>;
+    let carry = cmp eq(source, carry_value);
+    // BLCS's carry reports "source was all-ones" rather than a property of the
+    // result. ZF/SF come from the result and OF is cleared; AF *and PF* are
+    // architecturally undefined for the TBM family (AMD APM Vol. 3), so the
+    // `logic` recipe cannot be used here — it would pin PF to the result's
+    // parity.
+    flags over(result: result, a: source, b: one) : bits<dst_width> {
+        carry     <- carry;
+        zero      <- zf;
+        sign      <- sf;
+        overflow  <- 0;
+        aux_carry <- undefined;
+        parity    <- undefined;
+    }
+    finish fallthrough;
+}
+
+template blsfill() {
+    let source = read operand 1 : bits<dst_width>;
+    let one = const 1 : bits<dst_width>;
+    let next = binop sub(source, one) : bits<dst_width>;
+    let result = binop or(source, next) : bits<dst_width>;
+    write operand 0 <- result;
+    let carry_value = const 0 : bits<dst_width>;
+    let carry = cmp eq(source, carry_value);
+    // BLSFILL's carry reports "source was zero" rather than a property of the
+    // result. ZF/SF come from the result and OF is cleared; AF *and PF* are
+    // architecturally undefined for the TBM family (AMD APM Vol. 3), so the
+    // `logic` recipe cannot be used here — it would pin PF to the result's
+    // parity.
+    flags over(result: result, a: source, b: one) : bits<dst_width> {
+        carry     <- carry;
+        zero      <- zf;
+        sign      <- sf;
+        overflow  <- 0;
+        aux_carry <- undefined;
+        parity    <- undefined;
+    }
+    finish fallthrough;
+}
+
+template blsic() {
+    let source = read operand 1 : bits<dst_width>;
+    let one = const 1 : bits<dst_width>;
+    let next = binop sub(source, one) : bits<dst_width>;
+    let result = binop ornot(next, source) : bits<dst_width>;
+    write operand 0 <- result;
+    let carry_value = const 0 : bits<dst_width>;
+    let carry = cmp eq(source, carry_value);
+    // BLSIC's carry reports "source was zero" rather than a property of the
+    // result. ZF/SF come from the result and OF is cleared; AF *and PF* are
+    // architecturally undefined for the TBM family (AMD APM Vol. 3), so the
+    // `logic` recipe cannot be used here — it would pin PF to the result's
+    // parity.
+    flags over(result: result, a: source, b: one) : bits<dst_width> {
+        carry     <- carry;
+        zero      <- zf;
+        sign      <- sf;
+        overflow  <- 0;
+        aux_carry <- undefined;
+        parity    <- undefined;
+    }
+    finish fallthrough;
+}
+
+template t1mskc() {
+    let source = read operand 1 : bits<dst_width>;
+    let one = const 1 : bits<dst_width>;
+    let next = binop add(source, one) : bits<dst_width>;
+    let result = binop ornot(next, source) : bits<dst_width>;
+    write operand 0 <- result;
+    let carry_value = const mask(dst_width) : bits<dst_width>;
+    let carry = cmp eq(source, carry_value);
+    // T1MSKC's carry reports "source was all-ones" rather than a property of the
+    // result. ZF/SF come from the result and OF is cleared; AF *and PF* are
+    // architecturally undefined for the TBM family (AMD APM Vol. 3), so the
+    // `logic` recipe cannot be used here — it would pin PF to the result's
+    // parity.
+    flags over(result: result, a: source, b: one) : bits<dst_width> {
+        carry     <- carry;
+        zero      <- zf;
+        sign      <- sf;
+        overflow  <- 0;
+        aux_carry <- undefined;
+        parity    <- undefined;
+    }
+    finish fallthrough;
+}
+
+template tzmsk() {
+    let source = read operand 1 : bits<dst_width>;
+    let one = const 1 : bits<dst_width>;
+    let next = binop sub(source, one) : bits<dst_width>;
+    let result = binop andnot(next, source) : bits<dst_width>;
+    write operand 0 <- result;
+    let carry_value = const 0 : bits<dst_width>;
+    let carry = cmp eq(source, carry_value);
+    // TZMSK's carry reports "source was zero" rather than a property of the
+    // result. ZF/SF come from the result and OF is cleared; AF *and PF* are
+    // architecturally undefined for the TBM family (AMD APM Vol. 3), so the
+    // `logic` recipe cannot be used here — it would pin PF to the result's
+    // parity.
+    flags over(result: result, a: source, b: one) : bits<dst_width> {
+        carry     <- carry;
+        zero      <- zf;
+        sign      <- sf;
+        overflow  <- 0;
+        aux_carry <- undefined;
+        parity    <- undefined;
+    }
+    finish fallthrough;
+}
+
+program BLCFILL route "BLCFILL" = blcfill();
+program BLCI    route "BLCI"    = blci();
+program BLCIC   route "BLCIC"   = blcic();
+program BLCMSK  route "BLCMSK"  = blcmsk();
+program BLCS    route "BLCS"    = blcs();
+program BLSFILL route "BLSFILL" = blsfill();
+program BLSIC   route "BLSIC"   = blsic();
+program T1MSKC  route "T1MSKC"  = t1mskc();
+program TZMSK   route "TZMSK"   = tzmsk();
+
+form BLCFILL_R32_RM32 for BLCFILL {
+    decoder "XOP_Blcfill_r32_rm32";
+    family xop;
+    modes(32, 64);
+    features(tbm);
+    lowering bit_manip;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+}
+form BLCFILL_R64_RM64 for BLCFILL {
+    decoder "XOP_Blcfill_r64_rm64";
+    family xop;
+    modes(64);
+    features(tbm);
+    lowering bit_manip;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+}
+form BLSFILL_R32_RM32 for BLSFILL {
+    decoder "XOP_Blsfill_r32_rm32";
+    family xop;
+    modes(32, 64);
+    features(tbm);
+    lowering bit_manip;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+}
+form BLSFILL_R64_RM64 for BLSFILL {
+    decoder "XOP_Blsfill_r64_rm64";
+    family xop;
+    modes(64);
+    features(tbm);
+    lowering bit_manip;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+}
+form BLCS_R32_RM32 for BLCS {
+    decoder "XOP_Blcs_r32_rm32";
+    family xop;
+    modes(32, 64);
+    features(tbm);
+    lowering bit_manip;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+}
+form BLCS_R64_RM64 for BLCS {
+    decoder "XOP_Blcs_r64_rm64";
+    family xop;
+    modes(64);
+    features(tbm);
+    lowering bit_manip;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+}
+form BLCIC_R32_RM32 for BLCIC {
+    decoder "XOP_Blcic_r32_rm32";
+    family xop;
+    modes(32, 64);
+    features(tbm);
+    lowering bit_manip;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+}
+form BLCIC_R64_RM64 for BLCIC {
+    decoder "XOP_Blcic_r64_rm64";
+    family xop;
+    modes(64);
+    features(tbm);
+    lowering bit_manip;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+}
+form BLSIC_R32_RM32 for BLSIC {
+    decoder "XOP_Blsic_r32_rm32";
+    family xop;
+    modes(32, 64);
+    features(tbm);
+    lowering bit_manip;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+}
+form BLSIC_R64_RM64 for BLSIC {
+    decoder "XOP_Blsic_r64_rm64";
+    family xop;
+    modes(64);
+    features(tbm);
+    lowering bit_manip;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+}
+form T1MSKC_R32_RM32 for T1MSKC {
+    decoder "XOP_T1mskc_r32_rm32";
+    family xop;
+    modes(32, 64);
+    features(tbm);
+    lowering bit_manip;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+}
+form T1MSKC_R64_RM64 for T1MSKC {
+    decoder "XOP_T1mskc_r64_rm64";
+    family xop;
+    modes(64);
+    features(tbm);
+    lowering bit_manip;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+}
+form TZMSK_R32_RM32 for TZMSK {
+    decoder "XOP_Tzmsk_r32_rm32";
+    family xop;
+    modes(32, 64);
+    features(tbm);
+    lowering bit_manip;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+}
+form TZMSK_R64_RM64 for TZMSK {
+    decoder "XOP_Tzmsk_r64_rm64";
+    family xop;
+    modes(64);
+    features(tbm);
+    lowering bit_manip;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+}
+form BLCMSK_R32_RM32 for BLCMSK {
+    decoder "XOP_Blcmsk_r32_rm32";
+    family xop;
+    modes(32, 64);
+    features(tbm);
+    lowering bit_manip;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+}
+form BLCMSK_R64_RM64 for BLCMSK {
+    decoder "XOP_Blcmsk_r64_rm64";
+    family xop;
+    modes(64);
+    features(tbm);
+    lowering bit_manip;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+}
+form BLCI_R32_RM32 for BLCI {
+    decoder "XOP_Blci_r32_rm32";
+    family xop;
+    modes(32, 64);
+    features(tbm);
+    lowering bit_manip;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+}
+form BLCI_R64_RM64 for BLCI {
+    decoder "XOP_Blci_r64_rm64";
+    family xop;
+    modes(64);
+    features(tbm);
+    lowering bit_manip;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+}

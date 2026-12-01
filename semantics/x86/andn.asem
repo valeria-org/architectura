@@ -1,0 +1,51 @@
+language asem 1.0;
+module x86.andn;
+
+// BMI1 ANDN: `dst = ~src1 & src2`.
+//
+// ANDN defines only ZF/SF from the result, clears CF/OF, and leaves AF/PF
+// unspecified. The binding/effect order mirrors the handwritten 9-slot
+// SemProgram that this source replaces.
+
+template andn() {
+    let src1 = read operand 1 : bits<dst_width>;
+    let src2 = read operand 2 : bits<dst_width>;
+    let result = binop andnot(src2, src1) : bits<dst_width>;
+    write operand 0 <- result;
+    // ANDN clears CF/OF, sets ZF/SF from the result, and leaves AF/PF
+    // unspecified — this is x86's logic-op rule, but with PF undefined
+    // instead of derived from the result, so it does not match the
+    // canonical `logic` recipe and lowers to the derived-bit sequence.
+    flags over(result: result, a: src1, b: src2) : bits<dst_width> {
+        carry     <- 0;
+        zero      <- zf;
+        sign      <- sf;
+        overflow  <- 0;
+        aux_carry <- undefined;
+        parity    <- undefined;
+    }
+    finish fallthrough;
+}
+
+program ANDN route "ANDN" = andn();
+
+form ANDN_R32_R32_RM32 for ANDN {
+    decoder "VEX_Andn_r32_r32_rm32";
+    family vex;
+    modes(32, 64);
+    features(bmi1);
+    lowering bit_andnot;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg gpr : bits<32>;
+    operand 2 read rm gpr : bits<32>;
+}
+form ANDN_R64_R64_RM64 for ANDN {
+    decoder "VEX_Andn_r64_r64_rm64";
+    family vex;
+    modes(64);
+    features(bmi1);
+    lowering bit_andnot;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    operand 2 read rm gpr : bits<64>;
+}

@@ -1,0 +1,79 @@
+language asem 1.0;
+module x86.ptest;
+
+// PTEST and VPTEST use whole-register bitwise tests.  Keep the bindings in
+// the same order as the hand-written `ptest!` stream: the first comparison
+// drives ZF, the reversed AndNot comparison drives CF, and the remaining
+// flags are explicitly cleared.
+template ptest_fixed() {
+    let lhs      = read operand 0 : bits<128>;
+    let rhs      = read operand 1 : bits<128>;
+    let zeroes   = const 0 : bits<128>;
+    let both     = binop and(lhs, rhs) : bits<128>;
+    let zf_bit   = cmp eq(both, zeroes);
+    let outside  = binop andnot(rhs, lhs) : bits<128>;
+    let cf_bit   = cmp eq(outside, zeroes);
+    flags {
+        zero      <- zf_bit;
+        carry     <- cf_bit;
+        sign      <- 0;
+        overflow  <- 0;
+        aux_carry <- 0;
+        parity    <- 0;
+    }
+    finish fallthrough;
+}
+
+template vptest() {
+    let lhs      = read operand 0 : bits<operand_width(0)>;
+    let rhs      = read operand 1 : bits<operand_width(0)>;
+    let zeroes   = const 0 : bits<operand_width(0)>;
+    let both     = binop and(lhs, rhs) : bits<operand_width(0)>;
+    let zf_bit   = cmp eq(both, zeroes);
+    let outside  = binop andnot(rhs, lhs) : bits<operand_width(0)>;
+    let cf_bit   = cmp eq(outside, zeroes);
+    flags {
+        zero      <- zf_bit;
+        carry     <- cf_bit;
+        sign      <- 0;
+        overflow  <- 0;
+        aux_carry <- 0;
+        parity    <- 0;
+    }
+    finish fallthrough;
+}
+
+program PTEST  route "PTEST"  = ptest_fixed();
+program VPTEST route "VPTEST" = vptest();
+
+form PTEST_XMM_XMMM128 for PTEST {
+    decoder "Ptest_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering vector_test;
+    operand 0 read reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form VPTEST_XMM_XMMM128 for VPTEST {
+    decoder "VEX_Vptest_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_test;
+    operand 0 read reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+// `VEX.256.66.0F38.WIG 17 /r  VPTEST ymm1, ymm2/m256` (ptest.pdf), whose
+// Operation block is stated separately over `SRC[255:0]`. The `vptest` template
+// is already width-generic on `operand_width(0)`, so the 256-bit encoding needs
+// only its form — the sibling VTESTPS/VTESTPD declare both widths the same way.
+form VPTEST_YMM_YMMM256 for VPTEST {
+    decoder "VEX_Vptest_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_test;
+    operand 0 read reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+}

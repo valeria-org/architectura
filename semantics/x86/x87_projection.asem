@@ -1,0 +1,1214 @@
+language asem 1.0;
+module x86.x87_projection;
+import "registers.asem";
+
+// The x87 forms in the *native projection* shape: programs for consumers that
+// lift x87 rows through `run_program_with_limits` and keep the stack as
+// TOP-relative virtual slots (Amethyst, ADR-1060). They are not a dispatch
+// route. `archsem_x86::programs::program_for` stays `None` for every x87
+// mnemonic, because `x87_exact.rs` owns the default lift. A consumer finds
+// these programs by iced `Code` through `archsem_x86::x87_projection`.
+//
+// The shape matches the projection the consumer already runs (Architectura
+// 3ede149's `x87_arithmetic.asem` rows):
+//
+// - TOP is `read reg X87_TOP : bits<8>`. A stack index is `(TOP + i) & 7` or
+//   `(TOP - i) & 7` with a build-time constant `i` (`operand_reg_num(k) - 128`
+//   for ST(i)). The consumer tracks TOP through exactly those operations.
+// - Stack values move only through `x86.x87.stack.read(top, idx)` and
+//   `x86.x87.stack.write(top, idx, value)`. No program reads or writes a
+//   physical ST register, and none builds a select tree over the slots.
+// - The tag word (FPTW, physical indexes) changes only through the
+//   `x86.x87.tag.*` intrinsics, plain integer ops, and the consumer's existing
+//   `x86.x87.tags.refresh` core (the FNSAVE/FRSTOR m108 rows use it already).
+// - Every numeric step and every exception the instruction raises is an FP
+//   micro-op rounded by FPCW (RC and PC). The consumer derives the x87 status
+//   of those ops, ORs it into FSW with ES/B, and binds C1. A status that no
+//   arithmetic step raises (FXTRACT's ZE, the truncation's PE, FBSTP's IE for
+//   an 18-digit overflow) comes from an FPCW op whose operand integer IR
+//   chooses, so that op's x87 status is exactly the instruction's. No program
+//   writes FSW exception bits itself.
+// - Pointer state (FIP, FCS, FOP, FDP, FDS) is not modelled. Stored images take
+//   it from the consumer's typed opaque `x86.x87.fnsave.env`; loaded images
+//   drop it.
+//
+// Not modelled here, as in every projection row: stack faults (#IS, SF, the C1
+// overflow/underflow indicator), the unmasked-exception responses (the
+// consumer delivers the masked response), and the deferred #MF of the waiting
+// forms (FSTENV and FSAVE share FNSTENV's and FNSAVE's program).
+
+opaque intrinsic x87_stack_read {
+    identity: "x86.x87.stack.read";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value);
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, fp_status, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic x87_stack_write {
+    identity: "x86.x87.stack.write";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value, value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, fp_status, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic x87_tag_classify_write {
+    identity: "x86.x87.tag.classify_write";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value, value, value);
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, fp_status, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+opaque intrinsic x87_tag_copy {
+    identity: "x86.x87.tag.copy";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value, value, value);
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, fp_status, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+opaque intrinsic x87_tag_mark_empty {
+    identity: "x86.x87.tag.mark_empty";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value, value);
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, fp_status, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+// `tags.refresh(tags, idx0..idx7, st0..st7)`: `tags` with the tag of every
+// physical register `idx_i` that `tags` marks non-empty recomputed from its
+// value `st_i` (zero 01, special 10, valid 00); an empty tag (11) stays empty
+// (SDM Vol. 1 §8.1.7). This is the consumer's existing core; the descriptor is
+// its `core!("x86.x87.tags.refresh", 17, 1)`.
+opaque intrinsic x87_tags_refresh {
+    identity: "x86.x87.tags.refresh";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value, value, value, value, value, value, value, value, value,
+             value, value, value, value, value, value, value, value);
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, fp_status, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+// `fnsave.env(fcw, fsw, ftw)`: the seven environment dwords of the 32-bit
+// protected-mode image (SDM Vol. 1 Figure 8-9). The low halves of dwords 0-2
+// are the given words. FIP, FCS:FOP, FDP, FDS and the reserved halves are the
+// consumer's untracked pointer state. The 16-bit image (Figure 8-10's
+// protected-mode layout) is the low half of each dword. This is the consumer's
+// existing core; the descriptor is its `core!("x86.x87.fnsave.env", 3, 7)`.
+opaque intrinsic x87_fnsave_env {
+    identity: "x86.x87.fnsave.env";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value, value, value);
+    outputs: (value defined, value defined, value defined, value defined,
+              value defined, value defined, value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, fp_status, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+// ───────────────────────────── shared pieces ─────────────────────────────
+
+// TOP, the mask, and ST(0)'s physical index.
+fragment top_of_stack() -> (top, mask, top_physical) {
+    let top = read reg X87_TOP : bits<8>;
+    let mask = const 7 : bits<8>;
+    let top_physical = binop and(top, mask) : bits<8>;
+}
+
+// The physical index TOP - 1 a push writes. Reads: `top`, `mask`.
+fragment push_slot(top: value, mask: value) -> (pushed) {
+    let one = const 1 : bits<8>;
+    let push_sum = binop sub(top, one) : bits<8>;
+    let pushed = binop and(push_sum, mask) : bits<8>;
+}
+
+// Mark ST(0) empty and move TOP up. Reads: `top`, `mask`, `top_physical`.
+fragment pop(top_physical: value, top: value, mask: value) {
+    let pop_tags = read reg FPTW : bits<16>;
+    opaque (popped_tags) = x87_tag_mark_empty(pop_tags, top_physical) : bits<16>;
+    write reg FPTW <- popped_tags : bits<16>;
+    let pop_one = const 1 : bits<8>;
+    let pop_sum = binop add(top, pop_one) : bits<8>;
+    let pop_top = binop and(pop_sum, mask) : bits<8>;
+    write reg X87_TOP <- pop_top : bits<8>;
+}
+
+// Sign, biased exponent and significand of `source`.
+fragment fields(source: value) -> (biased, sign, significand, zero16, zero64, exponent_zero, integer_bit, integer_clear, unsupported) {
+    let sixty_four = const 64 : bits<80>;
+    let high_wide = binop lshr(source, sixty_four) : bits<80>;
+    let high = trunc(high_wide) : bits<16>;
+    let exponent_mask = const 32767 : bits<16>;
+    let biased = binop and(high, exponent_mask) : bits<16>;
+    let fifteen = const 15 : bits<16>;
+    let sign_word = binop lshr(high, fifteen) : bits<16>;
+    let sign = trunc(sign_word) : bits<1>;
+    let significand = trunc(source) : bits<64>;
+    let zero16 = const 0 : bits<16>;
+    let zero64 = const 0 : bits<64>;
+    let exponent_zero = cmp eq(biased, zero16);
+    let exponent_nonzero = cmp ne(biased, zero16);
+    // 1 << 63, the explicit integer bit.
+    let integer_bit = const -9223372036854775808 : bits<64>;
+    let explicit_bit = binop and(significand, integer_bit) : bits<64>;
+    let integer_clear = cmp eq(explicit_bit, zero64);
+    // Unnormals, pseudo-infinities and pseudo-NaNs: a nonzero exponent with
+    // the integer bit clear (SDM Vol. 1 §8.2.2, unsupported encodings).
+    let unsupported = binop and(exponent_nonzero, integer_clear) : bits<1>;
+}
+
+// The x87 QNaN floating-point indefinite, FFFF C000000000000000h.
+fragment indefinite_value() -> (indefinite) {
+    let indefinite_high = const 65535 : bits<80>;
+    let indefinite_shift = const 64 : bits<80>;
+    let indefinite_top = binop shl(indefinite_high, indefinite_shift) : bits<80>;
+    // C000000000000000h.
+    let indefinite_low64 = const -4611686018427387904 : bits<64>;
+    let indefinite_low = zext(indefinite_low64) : bits<80>;
+    let indefinite = binop or(indefinite_top, indefinite_low) : bits<80>;
+}
+
+// Bit 79, the sign of an 80-bit value.
+fragment sign_mask_value() -> (sign_mask) {
+    let sign_one = const 1 : bits<80>;
+    let sign_position = const 79 : bits<80>;
+    let sign_mask = binop shl(sign_one, sign_position) : bits<80>;
+}
+
+// ST(i) of operand `k` for the register forms: `src` is its physical index.
+fragment st_operand_one(top: value, mask: value) -> (src) {
+    let logical_src = const sub(operand_reg_num(1), 128) : bits<8>;
+    let src_sum = binop add(top, logical_src) : bits<8>;
+    let src = binop and(src_sum, mask) : bits<8>;
+}
+
+fragment st_operand_zero(top: value, mask: value) -> (src) {
+    let logical_src = const sub(operand_reg_num(0), 128) : bits<8>;
+    let src_sum = binop add(top, logical_src) : bits<8>;
+    let src = binop and(src_sum, mask) : bits<8>;
+}
+
+// ──────────────────── FIADD/FIMUL/FISUB/FISUBR/FIDIV/FIDIVR ────────────────────
+//
+// The m16int/m32int operand converts exactly to 80 bits (a signed integer of
+// at most 64 bits always fits the 64-bit significand), then the operation
+// rounds under FPCW like the m32fp/m64fp forms (SDM Vol. 2A FADD/FSUB/FSUBR/
+// FMUL/FDIV/FDIVR, `FIADD m32int`: ST(0) <- ST(0) + ConvertToDoubleExtended
+// Precision(SRC)).
+
+fragment integer_operand() -> (top, top_physical, converted, st0) {
+    let (top, mask, top_physical) = top_of_stack();
+    let integer = read operand 0 : bits<operand_width(0)>;
+    let converted = int_to_fp_ex signed(integer) : bits<80> round(control_reg FPCW);
+    opaque (st0) = x87_stack_read(top, top_physical) : bits<80>;
+}
+
+fragment integer_result(top: value, top_physical: value, result: value) {
+    opaque () = x87_stack_write(top, top_physical, result) : bits<1>;
+    let tags = read reg FPTW : bits<16>;
+    opaque (new_tags) = x87_tag_classify_write(tags, top_physical, result) : bits<16>;
+    write reg FPTW <- new_tags : bits<16>;
+}
+
+template integer_add() {
+    let (top, top_physical, converted, st0) = integer_operand();
+    let result = fp_binop_ex add(st0, converted) : bits<80> round(control_reg FPCW);
+    expand integer_result(top, top_physical, result);
+    finish fallthrough;
+}
+
+template integer_mul() {
+    let (top, top_physical, converted, st0) = integer_operand();
+    let result = fp_binop_ex mul(st0, converted) : bits<80> round(control_reg FPCW);
+    expand integer_result(top, top_physical, result);
+    finish fallthrough;
+}
+
+template integer_sub() {
+    let (top, top_physical, converted, st0) = integer_operand();
+    let result = fp_binop_ex sub(st0, converted) : bits<80> round(control_reg FPCW);
+    expand integer_result(top, top_physical, result);
+    finish fallthrough;
+}
+
+template integer_reverse_sub() {
+    let (top, top_physical, converted, st0) = integer_operand();
+    let result = fp_binop_ex sub(converted, st0) : bits<80> round(control_reg FPCW);
+    expand integer_result(top, top_physical, result);
+    finish fallthrough;
+}
+
+template integer_div() {
+    let (top, top_physical, converted, st0) = integer_operand();
+    let result = fp_binop_ex div(st0, converted) : bits<80> round(control_reg FPCW);
+    expand integer_result(top, top_physical, result);
+    finish fallthrough;
+}
+
+template integer_reverse_div() {
+    let (top, top_physical, converted, st0) = integer_operand();
+    let result = fp_binop_ex div(converted, st0) : bits<80> round(control_reg FPCW);
+    expand integer_result(top, top_physical, result);
+    finish fallthrough;
+}
+
+// ───────────────────────────────── FCMOVcc ─────────────────────────────────
+//
+// SDM Vol. 2A FCMOVcc: when the condition holds, ST(0) <- ST(i); otherwise
+// nothing changes. The tag follows the value (`tag.copy` of ST(i)'s tag).
+// Reads: `condition`.
+
+fragment conditional_move(condition: value) {
+    let (top, mask, top_physical) = top_of_stack();
+    let src = st_operand_one(top, mask);
+    opaque (st0) = x87_stack_read(top, top_physical) : bits<80>;
+    opaque (sti) = x87_stack_read(top, src) : bits<80>;
+    let result = select(condition, sti, st0);
+    opaque () = x87_stack_write(top, top_physical, result) : bits<1>;
+    let tags = read reg FPTW : bits<16>;
+    opaque (copied_tags) = x87_tag_copy(tags, top_physical, src) : bits<16>;
+    let new_tags = select(condition, copied_tags, tags);
+    write reg FPTW <- new_tags : bits<16>;
+}
+
+template move_below() {
+    let condition = read flag carry;
+    expand conditional_move(condition);
+    finish fallthrough;
+}
+
+template move_equal() {
+    let condition = read flag zero;
+    expand conditional_move(condition);
+    finish fallthrough;
+}
+
+template move_below_equal() {
+    let carry_flag = read flag carry;
+    let zero_flag = read flag zero;
+    let condition = binop or(carry_flag, zero_flag) : bits<1>;
+    expand conditional_move(condition);
+    finish fallthrough;
+}
+
+template move_unordered() {
+    let condition = read flag parity;
+    expand conditional_move(condition);
+    finish fallthrough;
+}
+
+template move_not_below() {
+    let carry_flag = read flag carry;
+    let condition = unop not(carry_flag) : bits<1>;
+    expand conditional_move(condition);
+    finish fallthrough;
+}
+
+template move_not_equal() {
+    let zero_flag = read flag zero;
+    let condition = unop not(zero_flag) : bits<1>;
+    expand conditional_move(condition);
+    finish fallthrough;
+}
+
+template move_not_below_equal() {
+    let carry_flag = read flag carry;
+    let zero_flag = read flag zero;
+    let either = binop or(carry_flag, zero_flag) : bits<1>;
+    let condition = unop not(either) : bits<1>;
+    expand conditional_move(condition);
+    finish fallthrough;
+}
+
+template move_not_unordered() {
+    let parity_flag = read flag parity;
+    let condition = unop not(parity_flag) : bits<1>;
+    expand conditional_move(condition);
+    finish fallthrough;
+}
+
+// ───────────────────────────────── FISTTP ─────────────────────────────────
+//
+// SDM Vol. 2A FISTTP: ST(0) converts to the m16/m32/m64 integer truncating
+// toward zero whatever FPCW.RC says, then the stack pops. A NaN, an infinity,
+// an unsupported encoding or a truncated value outside the destination raises
+// IE and stores the integer indefinite; an exact conversion raises nothing; an
+// inexact one in range raises PE (and nothing else: no #D).
+//
+// The truncation is integer IR: the fraction bits below the binary point are
+// cleared, which leaves a value whose FPCW-controlled conversion cannot round.
+// That conversion produces the stored integer and the IE. The PE is the
+// inexactness of rounding ST(0) itself to an integral value under FPCW, which
+// is the same whichever direction RC rounds; that probe sees ST(0) only when
+// the truncation is inexact and in range, and +0 otherwise, so it never raises
+// PE beside IE. Both are FPCW-controlled, so the consumer attributes the status
+// (and binds C1 as for every rounding row; truncation never rounds up, so C1
+// is architecturally 0 here).
+
+template truncating_store_pop() {
+    let (top, mask, top_physical) = top_of_stack();
+    opaque (source) = x87_stack_read(top, top_physical) : bits<80>;
+    expand fields(source) -> (biased, sign, significand, zero16, zero64, exponent_zero, integer_bit, integer_clear, unsupported);
+    let indefinite = indefinite_value();
+    let sign_mask = sign_mask_value();
+    // Fraction bits: BIAS + 63 - exponent, all of them below 1.0, none from
+    // 2^63 up (and none for an infinity or NaN).
+    let biased64 = zext(biased) : bits<64>;
+    let integral_exponent = const 16446 : bits<64>;
+    let unit_exponent = const 16383 : bits<64>;
+    let integral = cmp uge(biased64, integral_exponent);
+    let below_one = cmp ult(biased64, unit_exponent);
+    let fraction_count = binop sub(integral_exponent, biased64) : bits<64>;
+    let sixty_three = const 63 : bits<64>;
+    let bounded_count = binop umin(fraction_count, sixty_three) : bits<64>;
+    let one64 = const 1 : bits<64>;
+    let unit = binop shl(one64, bounded_count) : bits<64>;
+    let low_mask = binop sub(unit, one64) : bits<64>;
+    let all_ones = const -1 : bits<64>;
+    let below_mask = select(below_one, all_ones, low_mask);
+    let fraction_mask = select(integral, zero64, below_mask);
+    let fraction = binop and(significand, fraction_mask) : bits<64>;
+    let kept_significand = binop andnot(significand, fraction_mask) : bits<64>;
+    // The truncated value: sign and exponent with the fraction cleared, or the
+    // signed zero below 1.0.
+    let low_bits64 = const -1 : bits<64>;
+    let low_bits = zext(low_bits64) : bits<80>;
+    let sign_and_exponent = binop andnot(source, low_bits) : bits<80>;
+    let kept_wide = zext(kept_significand) : bits<80>;
+    let cleared = binop or(sign_and_exponent, kept_wide) : bits<80>;
+    let signed_zero = binop and(source, sign_mask) : bits<80>;
+    let truncated = select(below_one, signed_zero, cleared);
+    let conversion_input = select(unsupported, indefinite, truncated);
+    let integer = fp_to_int_ex signed(conversion_input) : bits<operand_width(0)> round(control_reg FPCW);
+    write operand 0 <- integer;
+    // In range: |t| < 2^(w-1), or t = -2^(w-1) exactly.
+    let range_exponent = const add(16382, operand_width(0)) : bits<64>;
+    let below_range = cmp ult(biased64, range_exponent);
+    let at_range = cmp eq(biased64, range_exponent);
+    let minimum_significand = cmp eq(kept_significand, integer_bit);
+    let at_limit = binop and(at_range, minimum_significand) : bits<1>;
+    let at_minimum = binop and(at_limit, sign) : bits<1>;
+    let in_range = binop or(below_range, at_minimum) : bits<1>;
+    let has_fraction = cmp ne(fraction, zero64);
+    let supported = unop not(unsupported) : bits<1>;
+    let fraction_in_range = binop and(has_fraction, in_range) : bits<1>;
+    let inexact = binop and(fraction_in_range, supported) : bits<1>;
+    let zero80 = const 0 : bits<80>;
+    // Use a normal non-integer (1.5 = 0x3fff_c000_0000_0000_0000) rather than
+    // the raw `source` so rounding raises PE when `inexact` without raising a
+    // spurious DE on denormal inputs (FISTTP never signals #D).
+    let one_half_sig = const -4611686018427387904 : bits<64>;
+    let one_half_exp = const 16383 : bits<16>;
+    let one_point_five = zext(one_half_sig) : bits<80>;
+    let one_point_five = vec_insert(one_point_five, one_half_exp, 4);
+    let precision_probe = select(inexact, one_point_five, zero80);
+    let rounded = fp_unop_ex round(precision_probe) : bits<80> round(control_reg FPCW);
+    expand pop(top_physical, top, mask);
+    finish fallthrough;
+}
+
+// ───────────────────────────────── FXTRACT ─────────────────────────────────
+//
+// SDM Vol. 2A FXTRACT: TEMP <- significand(ST(0)); ST(0) <- exponent(ST(0));
+// push TEMP. The exponent is the unbiased exponent as an exact real; the
+// significand keeps the sign with exponent 3FFFh. A denormal is normalized
+// first (its exponent counts the leading zeros) and raises DE. A zero gives
+// -inf and the zero itself, and raises ZE. An infinity gives +inf and itself.
+// A NaN gives the quieted NaN twice (IE for an SNaN); an unsupported encoding
+// gives the indefinite twice and raises IE.
+//
+// The statuses are FPCW ops: `x - x` (an infinity replaced by +0) is exact for
+// every finite operand, raises DE exactly for a denormal, and for a NaN or an
+// unsupported encoding is the x87 NaN response itself (IE for an SNaN or the
+// unsupported encoding, the quieted NaN or the indefinite as its value).
+// `-1 / x` with x replaced by +1 unless ST(0) is a zero is -inf with ZE
+// exactly for a zero. The exponent conversion is exact.
+
+template extract() {
+    let (top, mask, top_physical) = top_of_stack();
+    let pushed = push_slot(top, mask);
+    opaque (source) = x87_stack_read(top, top_physical) : bits<80>;
+    expand fields(source) -> (biased, sign, significand, zero16, zero64, exponent_zero, integer_bit, integer_clear, unsupported);
+    let sign_mask = sign_mask_value();
+    let max_exponent = const 32767 : bits<16>;
+    let exponent_max = cmp eq(biased, max_exponent);
+    let significand_zero = cmp eq(significand, zero64);
+    let significand_nonzero = cmp ne(significand, zero64);
+    let zero_operand = binop and(exponent_zero, significand_zero) : bits<1>;
+    let denormal = binop and(exponent_zero, significand_nonzero) : bits<1>;
+    let one64 = const 1 : bits<64>;
+    let fraction_part = binop shl(significand, one64) : bits<64>;
+    let fraction_zero = cmp eq(fraction_part, zero64);
+    let integer_set = unop not(integer_clear) : bits<1>;
+    let infinite_exponent = binop and(exponent_max, integer_set) : bits<1>;
+    let infinity = binop and(infinite_exponent, fraction_zero) : bits<1>;
+    let not_infinity = unop not(infinity) : bits<1>;
+    let max_or_unsupported = binop or(exponent_max, unsupported) : bits<1>;
+    let not_a_number = binop and(max_or_unsupported, not_infinity) : bits<1>;
+    // IE / DE, and the NaN result.
+    let zero80 = const 0 : bits<80>;
+    let difference_operand = select(infinity, zero80, source);
+    let difference = fp_binop_ex sub(difference_operand, difference_operand) : bits<80> round(control_reg FPCW);
+    // ZE, and the zero's exponent.
+    let one_high = const 16383 : bits<80>;
+    let one_shift = const 64 : bits<80>;
+    let one_top = binop shl(one_high, one_shift) : bits<80>;
+    let integer_bit_wide = zext(integer_bit) : bits<80>;
+    let positive_one = binop or(one_top, integer_bit_wide) : bits<80>;
+    let minus_one = binop or(positive_one, sign_mask) : bits<80>;
+    let divisor = select(zero_operand, zero80, positive_one);
+    let zero_exponent = fp_binop_ex div(minus_one, divisor) : bits<80> round(control_reg FPCW);
+    // The exponent as an integer; a denormal (or pseudo-denormal) is
+    // normalized: its exponent is 1 minus its leading zeros.
+    let probe = binop or(significand, one64) : bits<64>;
+    let leading = unop clz(probe) : bits<64>;
+    let sixty_three = const 63 : bits<64>;
+    let shift = binop umin(leading, sixty_three) : bits<64>;
+    let normalized = binop shl(significand, shift) : bits<64>;
+    let biased32 = zext(biased) : bits<32>;
+    let leading32 = trunc(leading) : bits<32>;
+    let one32 = const 1 : bits<32>;
+    let denormal_exponent = binop sub(one32, leading32) : bits<32>;
+    let exponent32 = select(denormal, denormal_exponent, biased32);
+    let bias32 = const 16383 : bits<32>;
+    let unbiased = binop sub(exponent32, bias32) : bits<32>;
+    let exponent_value = int_to_fp_ex signed(unbiased) : bits<80> round(control_reg FPCW);
+    let significand_bits = select(denormal, normalized, significand);
+    let signed_part = binop and(source, sign_mask) : bits<80>;
+    let significand_wide = zext(significand_bits) : bits<80>;
+    let scaled_part = binop or(signed_part, one_top) : bits<80>;
+    let significand_value = binop or(scaled_part, significand_wide) : bits<80>;
+    let infinity_high = const 32767 : bits<80>;
+    let infinity_top = binop shl(infinity_high, one_shift) : bits<80>;
+    let positive_infinity = binop or(infinity_top, integer_bit_wide) : bits<80>;
+    let exponent_nan = select(not_a_number, difference, exponent_value);
+    let exponent_infinity = select(infinity, positive_infinity, exponent_nan);
+    let exponent_out = select(zero_operand, zero_exponent, exponent_infinity);
+    let significand_nan = select(not_a_number, difference, significand_value);
+    let source_kept = binop or(zero_operand, infinity) : bits<1>;
+    let significand_out = select(source_kept, source, significand_nan);
+    write reg X87_TOP <- pushed : bits<8>;
+    opaque () = x87_stack_write(top, top_physical, exponent_out) : bits<1>;
+    opaque () = x87_stack_write(top, pushed, significand_out) : bits<1>;
+    let tags = read reg FPTW : bits<16>;
+    opaque (exponent_tags) = x87_tag_classify_write(tags, top_physical, exponent_out) : bits<16>;
+    opaque (new_tags) = x87_tag_classify_write(exponent_tags, pushed, significand_out) : bits<16>;
+    write reg FPTW <- new_tags : bits<16>;
+    finish fallthrough;
+}
+
+// ───────────────────────────── FFREE / FFREEP ─────────────────────────────
+//
+// SDM Vol. 2A FFREE: TAG(i) <- 11B; the register and TOP are unchanged.
+// FFREEP (undocumented DF C0+i): the same, then the stack pops.
+
+template free_register() {
+    let (top, mask, top_physical) = top_of_stack();
+    let src = st_operand_zero(top, mask);
+    let tags = read reg FPTW : bits<16>;
+    opaque (new_tags) = x87_tag_mark_empty(tags, src) : bits<16>;
+    write reg FPTW <- new_tags : bits<16>;
+    finish fallthrough;
+}
+
+template free_register_pop() {
+    let (top, mask, top_physical) = top_of_stack();
+    let src = st_operand_zero(top, mask);
+    let tags = read reg FPTW : bits<16>;
+    opaque (freed_tags) = x87_tag_mark_empty(tags, src) : bits<16>;
+    opaque (new_tags) = x87_tag_mark_empty(freed_tags, top_physical) : bits<16>;
+    write reg FPTW <- new_tags : bits<16>;
+    let pop_one = const 1 : bits<8>;
+    let pop_sum = binop add(top, pop_one) : bits<8>;
+    let pop_top = binop and(pop_sum, mask) : bits<8>;
+    write reg X87_TOP <- pop_top : bits<8>;
+    finish fallthrough;
+}
+
+// ───────────────────────────────── FBLD ─────────────────────────────────
+//
+// SDM Vol. 2A FBLD: the 18 packed BCD digits (bits 71:0, most significant
+// first) and the sign (bit 79) convert exactly to 80 bits and push; -0 loads
+// as -0. A digit above 9 makes the result undefined: an unspecified choice.
+// FBLD raises no numeric exception (#IS only).
+
+template bcd_load() {
+    let raw = read operand 0 : bits<80>;
+    let nibble_mask = const 15 : bits<64>;
+    let nine = const 9 : bits<64>;
+    let ten = const 10 : bits<64>;
+    let accumulated = const 0 : bits<64>;
+    let invalid = const 0 : bits<1>;
+    static for position in { 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 } {
+        let digit_shift = const mul(position, 4) : bits<80>;
+        let shifted = binop lshr(raw, digit_shift) : bits<80>;
+        let low = trunc(shifted) : bits<64>;
+        let digit = binop and(low, nibble_mask) : bits<64>;
+        let bad_digit = cmp ugt(digit, nine);
+        let invalid = binop or(invalid, bad_digit) : bits<1>;
+        let scaled = binop mul(accumulated, ten) : bits<64>;
+        let accumulated = binop add(scaled, digit) : bits<64>;
+    }
+    let magnitude = int_to_fp_ex signed(accumulated) : bits<80> round(control_reg FPCW);
+    let sign_mask = sign_mask_value();
+    let sign_bit = binop and(raw, sign_mask) : bits<80>;
+    let value = binop or(magnitude, sign_bit) : bits<80>;
+    let undefined = choose unspecified : bits<80>;
+    let loaded = select(invalid, undefined, value);
+    let (top, mask, top_physical) = top_of_stack();
+    let pushed = push_slot(top, mask);
+    write reg X87_TOP <- pushed : bits<8>;
+    opaque () = x87_stack_write(top, pushed, loaded) : bits<1>;
+    let tags = read reg FPTW : bits<16>;
+    opaque (new_tags) = x87_tag_classify_write(tags, pushed, loaded) : bits<16>;
+    write reg FPTW <- new_tags : bits<16>;
+    finish fallthrough;
+}
+
+// ───────────────────────────────── FBSTP ─────────────────────────────────
+//
+// SDM Vol. 2A FBSTP: ST(0) rounds to an integer under FPCW.RC and stores as
+// 18 packed BCD digits with the sign of ST(0) in bit 79, then the stack pops.
+// A NaN, an infinity, an unsupported encoding or a rounded magnitude above
+// 10^18 - 1 raises IE and stores the BCD indefinite (the 80-bit QNaN
+// indefinite pattern). An inexact in-range conversion raises PE; no #D.
+//
+// Whether the rounded magnitude leaves the 18 digits is decided before
+// rounding: |x| >= 10^18 always leaves, |x| <= 10^18 - 1 never does, and
+// between them (biased exponent 16442, so the 64-bit significand holds the
+// integer part over four fraction bits) only an integer part of 10^18 - 1
+// with a nonzero fraction that RC rounds up does. The operand of the one
+// FPCW-controlled conversion is then the indefinite (IE, no PE) or ST(0)
+// (PE exactly when inexact); its value is the signed integer whose magnitude
+// the digits encode.
+
+template bcd_store_pop() {
+    let (top, mask, top_physical) = top_of_stack();
+    opaque (source) = x87_stack_read(top, top_physical) : bits<80>;
+    expand fields(source) -> (biased, sign, significand, zero16, zero64, exponent_zero, integer_bit, integer_clear, unsupported);
+    let indefinite = indefinite_value();
+    let sign_mask = sign_mask_value();
+    let max_exponent = const 32767 : bits<16>;
+    let exponent_max = cmp eq(biased, max_exponent);
+    let invalid_encoding = binop or(exponent_max, unsupported) : bits<1>;
+    let band_exponent = const 16442 : bits<16>;
+    let above_band = cmp ugt(biased, band_exponent);
+    let in_band = cmp eq(biased, band_exponent);
+    let four = const 4 : bits<64>;
+    let integer_part = binop lshr(significand, four) : bits<64>;
+    let limit = const 1000000000000000000 : bits<64>;
+    let reaches_limit = cmp uge(integer_part, limit);
+    let at_limit = binop and(in_band, reaches_limit) : bits<1>;
+    let nines = const 999999999999999999 : bits<64>;
+    let at_nines = cmp eq(integer_part, nines);
+    let fraction_mask = const 15 : bits<64>;
+    let fraction = binop and(significand, fraction_mask) : bits<64>;
+    let has_fraction = cmp ne(fraction, zero64);
+    let half_mask = const 8 : bits<64>;
+    let half = binop and(significand, half_mask) : bits<64>;
+    let at_least_half = cmp ne(half, zero64);
+    let control = read reg FPCW : bits<16>;
+    let rc_shift = const 10 : bits<16>;
+    let rc_high = binop lshr(control, rc_shift) : bits<16>;
+    let rc_mask = const 3 : bits<16>;
+    let rc = binop and(rc_high, rc_mask) : bits<16>;
+    let rc_down_code = const 1 : bits<16>;
+    let rc_up_code = const 2 : bits<16>;
+    let to_nearest = cmp eq(rc, zero16);
+    let toward_negative = cmp eq(rc, rc_down_code);
+    let toward_positive = cmp eq(rc, rc_up_code);
+    let positive = unop not(sign) : bits<1>;
+    let nearest_up = binop and(to_nearest, at_least_half) : bits<1>;
+    let negative_up = binop and(toward_negative, sign) : bits<1>;
+    let positive_up = binop and(toward_positive, positive) : bits<1>;
+    let directed_up = binop or(negative_up, positive_up) : bits<1>;
+    let rounds_up = binop or(nearest_up, directed_up) : bits<1>;
+    let band_nines = binop and(in_band, at_nines) : bits<1>;
+    let band_fraction = binop and(band_nines, has_fraction) : bits<1>;
+    let band_overflow = binop and(band_fraction, rounds_up) : bits<1>;
+    let beyond = binop or(above_band, at_limit) : bits<1>;
+    let out_of_range = binop or(beyond, band_overflow) : bits<1>;
+    let invalid = binop or(invalid_encoding, out_of_range) : bits<1>;
+    let conversion_input = select(invalid, indefinite, source);
+    let integer = fp_to_int_ex signed(conversion_input) : bits<64> round(control_reg FPCW);
+    let zero_integer = const 0 : bits<64>;
+    let negated = binop sub(zero_integer, integer) : bits<64>;
+    let negative = cmp slt(integer, zero_integer);
+    let remaining = select(negative, negated, integer);
+    let packed = const 0 : bits<80>;
+    static for position in { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17 } {
+        let ten = const 10 : bits<64>;
+        let digit = binop urem(remaining, ten) : bits<64>;
+        let remaining = binop udiv(remaining, ten) : bits<64>;
+        let digit_wide = zext(digit) : bits<80>;
+        let digit_shift = const mul(position, 4) : bits<80>;
+        let placed = binop shl(digit_wide, digit_shift) : bits<80>;
+        let packed = binop or(packed, placed) : bits<80>;
+    }
+    let sign_bit = binop and(source, sign_mask) : bits<80>;
+    let signed_digits = binop or(packed, sign_bit) : bits<80>;
+    let stored = select(invalid, indefinite, signed_digits);
+    write operand 0 <- stored;
+    expand pop(top_physical, top, mask);
+    finish fallthrough;
+}
+
+// ─────────────────────── FNSTENV / FSTENV / FLDENV ───────────────────────
+//
+// SDM Vol. 1 §8.1.10 (Figures 8-9 to 8-12) and Vol. 2A FNSTENV/FLDENV. The
+// 28-byte image (32-bit operand size) is seven dwords, the 14-byte image
+// (16-bit operand size) seven words. The protected-mode layouts (Figures 8-9
+// and 8-11) hold FCW, FSW (with TOP), FTW, FIP, FCS (with FOP in the 32-bit
+// image), FDP, FDS. The real-address-mode layouts (Figures 8-10 and 8-12;
+// AMD uses the same) hold the same first three fields, then the linear
+// instruction pointer FCS * 16 + FIP with FOP beside its upper bits, and the
+// linear data pointer FDS * 16 + FDP; they are the images of real-address
+// decode mode (`archsem_x86::x87_projection::program_for_code`). The stored
+// tag word is the full one: every non-empty tag recomputed from its register.
+// FNSTENV then masks every exception (FCW[5:0] = 3Fh). FLDENV loads FCW
+// (reserved bit 6 reads as one, bits 15:13 as zero), FSW (bit 7 ES and bit 15
+// B summarize the unmasked exceptions, TOP is bits 13:11) and the tag word, of
+// which only empty versus non-empty is taken (SDM Vol. 1 §8.1.7). Its pointer
+// fields are not modelled, and the three fields it loads sit at the same
+// offsets in both layouts, so one load program serves both modes.
+
+// The eight physical indexes TOP + i and their values. Reads: `top`, `mask`.
+fragment stack_frame(top: value, mask: value) -> (p0, p1, p2, p3, p4, p5, p6, p7) {
+    let p0 = binop and(top, mask) : bits<8>;
+    let i1 = const 1 : bits<8>;
+    let s1 = binop add(top, i1) : bits<8>;
+    let p1 = binop and(s1, mask) : bits<8>;
+    let i2 = const 2 : bits<8>;
+    let s2 = binop add(top, i2) : bits<8>;
+    let p2 = binop and(s2, mask) : bits<8>;
+    let i3 = const 3 : bits<8>;
+    let s3 = binop add(top, i3) : bits<8>;
+    let p3 = binop and(s3, mask) : bits<8>;
+    let i4 = const 4 : bits<8>;
+    let s4 = binop add(top, i4) : bits<8>;
+    let p4 = binop and(s4, mask) : bits<8>;
+    let i5 = const 5 : bits<8>;
+    let s5 = binop add(top, i5) : bits<8>;
+    let p5 = binop and(s5, mask) : bits<8>;
+    let i6 = const 6 : bits<8>;
+    let s6 = binop add(top, i6) : bits<8>;
+    let p6 = binop and(s6, mask) : bits<8>;
+    let i7 = const 7 : bits<8>;
+    let s7 = binop add(top, i7) : bits<8>;
+    let p7 = binop and(s7, mask) : bits<8>;
+}
+
+fragment stack_values(top: value, p0: value, p1: value, p2: value, p3: value, p4: value, p5: value, p6: value, p7: value) -> (v0, v1, v2, v3, v4, v5, v6, v7) {
+    opaque (v0) = x87_stack_read(top, p0) : bits<80>;
+    opaque (v1) = x87_stack_read(top, p1) : bits<80>;
+    opaque (v2) = x87_stack_read(top, p2) : bits<80>;
+    opaque (v3) = x87_stack_read(top, p3) : bits<80>;
+    opaque (v4) = x87_stack_read(top, p4) : bits<80>;
+    opaque (v5) = x87_stack_read(top, p5) : bits<80>;
+    opaque (v6) = x87_stack_read(top, p6) : bits<80>;
+    opaque (v7) = x87_stack_read(top, p7) : bits<80>;
+}
+
+// FCW, FSW with TOP, and the recomputed tag word, as the environment's first
+// three fields store them; then the seven environment dwords. Reads nothing;
+// binds `top`, `mask`, `p0`..`p7`, `v0`..`v7`, `control`, `d0`..`d6`.
+fragment stored_environment() -> (control, v0, v1, v2, v3, v4, v5, v6, v7, d0, d1, d2, d3, d4, d5, d6) {
+    let (top, mask, top_physical) = top_of_stack();
+    let control = read reg FPCW : bits<16>;
+    let status = read reg FPSW : bits<16>;
+    let top_field_mask = const 14336 : bits<16>;
+    let status_rest = binop andnot(status, top_field_mask) : bits<16>;
+    let top_word = zext(top_physical) : bits<16>;
+    let top_shift = const 11 : bits<16>;
+    let top_field = binop shl(top_word, top_shift) : bits<16>;
+    let status_word = binop or(status_rest, top_field) : bits<16>;
+    let tags = read reg FPTW : bits<16>;
+    expand stack_frame(top, mask) -> (p0, p1, p2, p3, p4, p5, p6, p7);
+    expand stack_values(top, p0, p1, p2, p3, p4, p5, p6, p7) -> (v0, v1, v2, v3, v4, v5, v6, v7);
+    opaque (tag_word) = x87_tags_refresh(tags, p0, p1, p2, p3, p4, p5, p6, p7, v0, v1, v2, v3, v4, v5, v6, v7) : bits<16>;
+    opaque (d0, d1, d2, d3, d4, d5, d6) = x87_fnsave_env(control, status_word, tag_word) : bits<32>;
+}
+
+// The 16-bit image's words: the low half of each environment dword.
+fragment environment_words(d0: value, d1: value, d2: value, d3: value, d4: value, d5: value, d6: value) -> (w0, w1, w2, w3, w4, w5, w6) {
+    let w0 = trunc(d0) : bits<16>;
+    let w1 = trunc(d1) : bits<16>;
+    let w2 = trunc(d2) : bits<16>;
+    let w3 = trunc(d3) : bits<16>;
+    let w4 = trunc(d4) : bits<16>;
+    let w5 = trunc(d5) : bits<16>;
+    let w6 = trunc(d6) : bits<16>;
+}
+
+fragment store_words(w0: value, w1: value, w2: value, w3: value, w4: value, w5: value, w6: value) -> (base) {
+    let base = effective_address operand 0;
+    store(base, w0);
+    let o1 = const 2 : bits<addr_width>;
+    let a1 = binop add(base, o1) : bits<addr_width>;
+    store(a1, w1);
+    let o2 = const 4 : bits<addr_width>;
+    let a2 = binop add(base, o2) : bits<addr_width>;
+    store(a2, w2);
+    let o3 = const 6 : bits<addr_width>;
+    let a3 = binop add(base, o3) : bits<addr_width>;
+    store(a3, w3);
+    let o4 = const 8 : bits<addr_width>;
+    let a4 = binop add(base, o4) : bits<addr_width>;
+    store(a4, w4);
+    let o5 = const 10 : bits<addr_width>;
+    let a5 = binop add(base, o5) : bits<addr_width>;
+    store(a5, w5);
+    let o6 = const 12 : bits<addr_width>;
+    let a6 = binop add(base, o6) : bits<addr_width>;
+    store(a6, w6);
+}
+
+// The real-address-mode pointer fields, formed from the protected-mode
+// environment dwords the consumer's `x86.x87.fnsave.env` returns (FIP in `d3`,
+// FCS and FOP in `d4`, FDP in `d5`, FDS in `d6`): the linear pointers
+// `selector * 16 + offset`, bits 15:0 in one field and the upper bits in bits
+// 27:12 of the next (19:16 in bits 15:12 of the 16-bit image's word), whose
+// bits 10:0 are FOP beside FIP and zero beside FDP. The reserved upper halves
+// of the 32-bit image take the consumer's reserved value (the upper half of
+// `d0`). Reads `d0`, `d3`..`d6`; binds `real3`..`real6`.
+fragment real_pointers(d4: value, d3: value, d6: value, d5: value, d0: value) -> (real3, real4, real5, real6) {
+    let low_mask = const 65535 : bits<32>;
+    let selector_shift = const 4 : bits<32>;
+    let half_shift = const 16 : bits<32>;
+    let high_field_shift = const 12 : bits<32>;
+    let code_selector = binop and(d4, low_mask) : bits<32>;
+    let code_base = binop shl(code_selector, selector_shift) : bits<32>;
+    let ip_linear = binop add(code_base, d3) : bits<32>;
+    let data_selector = binop and(d6, low_mask) : bits<32>;
+    let data_base = binop shl(data_selector, selector_shift) : bits<32>;
+    let dp_linear = binop add(data_base, d5) : bits<32>;
+    let fop_high = binop lshr(d4, half_shift) : bits<32>;
+    let fop_mask = const 2047 : bits<32>;
+    let fop = binop and(fop_high, fop_mask) : bits<32>;
+    let reserved_mask = const 4294901760 : bits<32>;
+    let reserved = binop and(d0, reserved_mask) : bits<32>;
+    let ip_low = binop and(ip_linear, low_mask) : bits<32>;
+    let real3 = binop or(reserved, ip_low) : bits<32>;
+    let ip_high = binop lshr(ip_linear, half_shift) : bits<32>;
+    let ip_high_field = binop shl(ip_high, high_field_shift) : bits<32>;
+    let real4 = binop or(ip_high_field, fop) : bits<32>;
+    let dp_low = binop and(dp_linear, low_mask) : bits<32>;
+    let real5 = binop or(reserved, dp_low) : bits<32>;
+    let dp_high = binop lshr(dp_linear, half_shift) : bits<32>;
+    let real6 = binop shl(dp_high, high_field_shift) : bits<32>;
+}
+
+// The 16-bit real-address-mode image's words (SDM Vol. 1 Figure 8-10).
+fragment real_environment_words(d4: value, d3: value, d6: value, d5: value, d0: value, d1: value, d2: value) -> (w0, w1, w2, w3, w4, w5, w6) {
+    let (real3, real4, real5, real6) = real_pointers(d4, d3, d6, d5, d0);
+    let w0 = trunc(d0) : bits<16>;
+    let w1 = trunc(d1) : bits<16>;
+    let w2 = trunc(d2) : bits<16>;
+    let w3 = trunc(real3) : bits<16>;
+    let w4 = trunc(real4) : bits<16>;
+    let w5 = trunc(real5) : bits<16>;
+    let w6 = trunc(real6) : bits<16>;
+}
+
+fragment mask_exceptions(control: value) {
+    let all_masked = const 63 : bits<16>;
+    let masked_control = binop or(control, all_masked) : bits<16>;
+    write reg FPCW <- masked_control : bits<16>;
+}
+
+template store_environment_16() {
+    expand stored_environment() -> (control, v0, v1, v2, v3, v4, v5, v6, v7, d0, d1, d2, d3, d4, d5, d6);
+    expand environment_words(d0, d1, d2, d3, d4, d5, d6) -> (w0, w1, w2, w3, w4, w5, w6);
+    let base = store_words(w0, w1, w2, w3, w4, w5, w6);
+    expand mask_exceptions(control);
+    finish fallthrough;
+}
+
+template store_environment_real_16() {
+    expand stored_environment() -> (control, v0, v1, v2, v3, v4, v5, v6, v7, d0, d1, d2, d3, d4, d5, d6);
+    expand real_environment_words(d4, d3, d6, d5, d0, d1, d2) -> (w0, w1, w2, w3, w4, w5, w6);
+    let base = store_words(w0, w1, w2, w3, w4, w5, w6);
+    expand mask_exceptions(control);
+    finish fallthrough;
+}
+
+template store_environment_32() {
+    expand stored_environment() -> (control, v0, v1, v2, v3, v4, v5, v6, v7, d0, d1, d2, d3, d4, d5, d6);
+    let base = effective_address operand 0;
+    store(base, d0);
+    let o1 = const 4 : bits<addr_width>;
+    let a1 = binop add(base, o1) : bits<addr_width>;
+    store(a1, d1);
+    let o2 = const 8 : bits<addr_width>;
+    let a2 = binop add(base, o2) : bits<addr_width>;
+    store(a2, d2);
+    let o3 = const 12 : bits<addr_width>;
+    let a3 = binop add(base, o3) : bits<addr_width>;
+    store(a3, d3);
+    let o4 = const 16 : bits<addr_width>;
+    let a4 = binop add(base, o4) : bits<addr_width>;
+    store(a4, d4);
+    let o5 = const 20 : bits<addr_width>;
+    let a5 = binop add(base, o5) : bits<addr_width>;
+    store(a5, d5);
+    let o6 = const 24 : bits<addr_width>;
+    let a6 = binop add(base, o6) : bits<addr_width>;
+    store(a6, d6);
+    expand mask_exceptions(control);
+    finish fallthrough;
+}
+
+template store_environment_real_32() {
+    expand stored_environment() -> (control, v0, v1, v2, v3, v4, v5, v6, v7, d0, d1, d2, d3, d4, d5, d6);
+    let (real3, real4, real5, real6) = real_pointers(d4, d3, d6, d5, d0);
+    let base = effective_address operand 0;
+    store(base, d0);
+    let o1 = const 4 : bits<addr_width>;
+    let a1 = binop add(base, o1) : bits<addr_width>;
+    store(a1, d1);
+    let o2 = const 8 : bits<addr_width>;
+    let a2 = binop add(base, o2) : bits<addr_width>;
+    store(a2, d2);
+    let o3 = const 12 : bits<addr_width>;
+    let a3 = binop add(base, o3) : bits<addr_width>;
+    store(a3, real3);
+    let o4 = const 16 : bits<addr_width>;
+    let a4 = binop add(base, o4) : bits<addr_width>;
+    store(a4, real4);
+    let o5 = const 20 : bits<addr_width>;
+    let a5 = binop add(base, o5) : bits<addr_width>;
+    store(a5, real5);
+    let o6 = const 24 : bits<addr_width>;
+    let a6 = binop add(base, o6) : bits<addr_width>;
+    store(a6, real6);
+    expand mask_exceptions(control);
+    finish fallthrough;
+}
+
+// The loaded control and status words. Reads: `raw_control`, `raw_status`;
+// binds `loaded_control`, `loaded_status`, `loaded_top`.
+fragment loaded_words(raw_control: value, raw_status: value) -> (loaded_control, loaded_status, loaded_top) {
+    let control_bits = const 7999 : bits<16>;
+    let control_kept = binop and(raw_control, control_bits) : bits<16>;
+    let control_fixed = const 64 : bits<16>;
+    let loaded_control = binop or(control_kept, control_fixed) : bits<16>;
+    let status_bits = const 32639 : bits<16>;
+    let status_kept = binop and(raw_status, status_bits) : bits<16>;
+    let unmasked = binop andnot(status_kept, loaded_control) : bits<16>;
+    let exception_bits = const 63 : bits<16>;
+    let pending_bits = binop and(unmasked, exception_bits) : bits<16>;
+    let no_bits = const 0 : bits<16>;
+    let pending = cmp ne(pending_bits, no_bits);
+    let summary_bits = const 32896 : bits<16>;
+    let summary = select(pending, summary_bits, no_bits);
+    let loaded_status = binop or(status_kept, summary) : bits<16>;
+    let top_shift = const 11 : bits<16>;
+    let top_high = binop lshr(loaded_status, top_shift) : bits<16>;
+    let top_bits = const 7 : bits<16>;
+    let top_field = binop and(top_high, top_bits) : bits<16>;
+    let loaded_top = trunc(top_field) : bits<8>;
+}
+
+// FLDENV: the physical registers keep their values; their tags are the
+// image's empty/non-empty, recomputed from the current values (read through
+// the frame of the TOP before the load, which names every physical index).
+fragment load_environment(raw_control: value, raw_status: value, raw_tags: value) {
+    let (loaded_control, loaded_status, loaded_top) = loaded_words(raw_control, raw_status);
+    let (top, mask, top_physical) = top_of_stack();
+    expand stack_frame(top, mask) -> (p0, p1, p2, p3, p4, p5, p6, p7);
+    expand stack_values(top, p0, p1, p2, p3, p4, p5, p6, p7) -> (v0, v1, v2, v3, v4, v5, v6, v7);
+    opaque (tag_word) = x87_tags_refresh(raw_tags, p0, p1, p2, p3, p4, p5, p6, p7, v0, v1, v2, v3, v4, v5, v6, v7) : bits<16>;
+    write reg FPCW <- loaded_control : bits<16>;
+    write reg FPSW <- loaded_status : bits<16>;
+    write reg FPTW <- tag_word : bits<16>;
+    write reg X87_TOP <- loaded_top : bits<8>;
+}
+
+template load_environment_16() {
+    let base = effective_address operand 0;
+    let raw_control = load(base) : bits<16>;
+    let o1 = const 2 : bits<addr_width>;
+    let a1 = binop add(base, o1) : bits<addr_width>;
+    let raw_status = load(a1) : bits<16>;
+    let o2 = const 4 : bits<addr_width>;
+    let a2 = binop add(base, o2) : bits<addr_width>;
+    let raw_tags = load(a2) : bits<16>;
+    expand load_environment(raw_control, raw_status, raw_tags);
+    finish fallthrough;
+}
+
+template load_environment_32() {
+    let base = effective_address operand 0;
+    let raw_control = load(base) : bits<16>;
+    let o1 = const 4 : bits<addr_width>;
+    let a1 = binop add(base, o1) : bits<addr_width>;
+    let raw_status = load(a1) : bits<16>;
+    let o2 = const 8 : bits<addr_width>;
+    let a2 = binop add(base, o2) : bits<addr_width>;
+    let raw_tags = load(a2) : bits<16>;
+    expand load_environment(raw_control, raw_status, raw_tags);
+    finish fallthrough;
+}
+
+// ───────────────────── FNSAVE / FSAVE / FRSTOR m94byte ─────────────────────
+//
+// SDM Vol. 1 §8.1.10 and Vol. 2A FSAVE/FRSTOR, 16-bit operand size: the
+// 14-byte environment (the protected-mode or, in real-address decode mode, the
+// real-address-mode layout), then ST(0)..ST(7) at +14, ten bytes each, in
+// stack order. FNSAVE then initializes the FPU as FNINIT does (FCW 037Fh, FSW
+// 0, TOP 0, every tag empty). FRSTOR loads the environment as FLDENV does and
+// ST(i) into the register TOP + i of the loaded TOP; the tag word follows the
+// loaded registers. Every image load precedes the first register write.
+//
+// The image is addressed contiguously from the effective address, which wraps
+// once at its address size: `addr_width` is that address's width, so no field
+// wraps back to offset 0 on its own.
+
+// The register images after the environment, then FNINIT. Reads `base`,
+// `v0`..`v7`.
+fragment saved_registers_then_init(base: value, v0: value, v1: value, v2: value, v3: value, v4: value, v5: value, v6: value, v7: value) {
+    let r0 = const 14 : bits<addr_width>;
+    let b0 = binop add(base, r0) : bits<addr_width>;
+    store(b0, v0);
+    let r1 = const 24 : bits<addr_width>;
+    let b1 = binop add(base, r1) : bits<addr_width>;
+    store(b1, v1);
+    let r2 = const 34 : bits<addr_width>;
+    let b2 = binop add(base, r2) : bits<addr_width>;
+    store(b2, v2);
+    let r3 = const 44 : bits<addr_width>;
+    let b3 = binop add(base, r3) : bits<addr_width>;
+    store(b3, v3);
+    let r4 = const 54 : bits<addr_width>;
+    let b4 = binop add(base, r4) : bits<addr_width>;
+    store(b4, v4);
+    let r5 = const 64 : bits<addr_width>;
+    let b5 = binop add(base, r5) : bits<addr_width>;
+    store(b5, v5);
+    let r6 = const 74 : bits<addr_width>;
+    let b6 = binop add(base, r6) : bits<addr_width>;
+    store(b6, v6);
+    let r7 = const 84 : bits<addr_width>;
+    let b7 = binop add(base, r7) : bits<addr_width>;
+    store(b7, v7);
+    let init_control = const 895 : bits<16>;
+    write reg FPCW <- init_control : bits<16>;
+    let init_status = const 0 : bits<16>;
+    write reg FPSW <- init_status : bits<16>;
+    let init_tags = const 65535 : bits<16>;
+    write reg FPTW <- init_tags : bits<16>;
+    let init_top = const 0 : bits<8>;
+    write reg X87_TOP <- init_top : bits<8>;
+}
+
+template save_state_16() {
+    expand stored_environment() -> (control, v0, v1, v2, v3, v4, v5, v6, v7, d0, d1, d2, d3, d4, d5, d6);
+    expand environment_words(d0, d1, d2, d3, d4, d5, d6) -> (w0, w1, w2, w3, w4, w5, w6);
+    let base = store_words(w0, w1, w2, w3, w4, w5, w6);
+    expand saved_registers_then_init(base, v0, v1, v2, v3, v4, v5, v6, v7);
+    finish fallthrough;
+}
+
+template save_state_real_16() {
+    expand stored_environment() -> (control, v0, v1, v2, v3, v4, v5, v6, v7, d0, d1, d2, d3, d4, d5, d6);
+    expand real_environment_words(d4, d3, d6, d5, d0, d1, d2) -> (w0, w1, w2, w3, w4, w5, w6);
+    let base = store_words(w0, w1, w2, w3, w4, w5, w6);
+    expand saved_registers_then_init(base, v0, v1, v2, v3, v4, v5, v6, v7);
+    finish fallthrough;
+}
+
+template restore_state_16() {
+    let base = effective_address operand 0;
+    let raw_control = load(base) : bits<16>;
+    let o1 = const 2 : bits<addr_width>;
+    let a1 = binop add(base, o1) : bits<addr_width>;
+    let raw_status = load(a1) : bits<16>;
+    let o2 = const 4 : bits<addr_width>;
+    let a2 = binop add(base, o2) : bits<addr_width>;
+    let raw_tags = load(a2) : bits<16>;
+    let r0 = const 14 : bits<addr_width>;
+    let b0 = binop add(base, r0) : bits<addr_width>;
+    let v0 = load(b0) : bits<80>;
+    let r1 = const 24 : bits<addr_width>;
+    let b1 = binop add(base, r1) : bits<addr_width>;
+    let v1 = load(b1) : bits<80>;
+    let r2 = const 34 : bits<addr_width>;
+    let b2 = binop add(base, r2) : bits<addr_width>;
+    let v2 = load(b2) : bits<80>;
+    let r3 = const 44 : bits<addr_width>;
+    let b3 = binop add(base, r3) : bits<addr_width>;
+    let v3 = load(b3) : bits<80>;
+    let r4 = const 54 : bits<addr_width>;
+    let b4 = binop add(base, r4) : bits<addr_width>;
+    let v4 = load(b4) : bits<80>;
+    let r5 = const 64 : bits<addr_width>;
+    let b5 = binop add(base, r5) : bits<addr_width>;
+    let v5 = load(b5) : bits<80>;
+    let r6 = const 74 : bits<addr_width>;
+    let b6 = binop add(base, r6) : bits<addr_width>;
+    let v6 = load(b6) : bits<80>;
+    let r7 = const 84 : bits<addr_width>;
+    let b7 = binop add(base, r7) : bits<addr_width>;
+    let v7 = load(b7) : bits<80>;
+    let (loaded_control, loaded_status, loaded_top) = loaded_words(raw_control, raw_status);
+    write reg FPCW <- loaded_control : bits<16>;
+    write reg FPSW <- loaded_status : bits<16>;
+    write reg X87_TOP <- loaded_top : bits<8>;
+    // The frame of the restored TOP.
+    let top = read reg X87_TOP : bits<8>;
+    let mask = const 7 : bits<8>;
+    expand stack_frame(top, mask) -> (p0, p1, p2, p3, p4, p5, p6, p7);
+    opaque () = x87_stack_write(top, p0, v0) : bits<1>;
+    opaque () = x87_stack_write(top, p1, v1) : bits<1>;
+    opaque () = x87_stack_write(top, p2, v2) : bits<1>;
+    opaque () = x87_stack_write(top, p3, v3) : bits<1>;
+    opaque () = x87_stack_write(top, p4, v4) : bits<1>;
+    opaque () = x87_stack_write(top, p5, v5) : bits<1>;
+    opaque () = x87_stack_write(top, p6, v6) : bits<1>;
+    opaque () = x87_stack_write(top, p7, v7) : bits<1>;
+    opaque (tag_word) = x87_tags_refresh(raw_tags, p0, p1, p2, p3, p4, p5, p6, p7, v0, v1, v2, v3, v4, v5, v6, v7) : bits<16>;
+    write reg FPTW <- tag_word : bits<16>;
+    finish fallthrough;
+}
+
+// ───────────────────────────────── routes ─────────────────────────────────
+//
+// A route is a mnemonic, suffixed with the image size where one mnemonic has
+// several image layouts, and with `.real` for the real-address-mode layout of
+// a stored image. `archsem_x86::x87_projection::program_for_code` maps each
+// iced `Code` and decode mode to its route.
+
+program FIADD route "FIADD" = integer_add();
+program FIMUL route "FIMUL" = integer_mul();
+program FISUB route "FISUB" = integer_sub();
+program FISUBR route "FISUBR" = integer_reverse_sub();
+program FIDIV route "FIDIV" = integer_div();
+program FIDIVR route "FIDIVR" = integer_reverse_div();
+program FCMOVB route "FCMOVB" = move_below();
+program FCMOVE route "FCMOVE" = move_equal();
+program FCMOVBE route "FCMOVBE" = move_below_equal();
+program FCMOVU route "FCMOVU" = move_unordered();
+program FCMOVNB route "FCMOVNB" = move_not_below();
+program FCMOVNE route "FCMOVNE" = move_not_equal();
+program FCMOVNBE route "FCMOVNBE" = move_not_below_equal();
+program FCMOVNU route "FCMOVNU" = move_not_unordered();
+program FISTTP route "FISTTP" = truncating_store_pop();
+program FXTRACT route "FXTRACT" = extract();
+program FFREE route "FFREE" = free_register();
+program FFREEP route "FFREEP" = free_register_pop();
+program FBLD route "FBLD" = bcd_load();
+program FBSTP route "FBSTP" = bcd_store_pop();
+program FNSTENV_M14 route "FNSTENV.m14" = store_environment_16();
+program FNSTENV_M28 route "FNSTENV.m28" = store_environment_32();
+program FLDENV_M14 route "FLDENV.m14" = load_environment_16();
+program FLDENV_M28 route "FLDENV.m28" = load_environment_32();
+program FNSAVE_M94 route "FNSAVE.m94" = save_state_16();
+program FRSTOR_M94 route "FRSTOR.m94" = restore_state_16();
+program FNSTENV_REAL_M14 route "FNSTENV.real.m14" = store_environment_real_16();
+program FNSTENV_REAL_M28 route "FNSTENV.real.m28" = store_environment_real_32();
+program FNSAVE_REAL_M94 route "FNSAVE.real.m94" = save_state_real_16();

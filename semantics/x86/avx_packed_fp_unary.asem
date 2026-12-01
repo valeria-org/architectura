@@ -1,0 +1,193 @@
+language asem 1.0;
+module x86.avx_packed_fp_unary;
+import "mxcsr.asem";
+
+// AVX/EVEX packed floating-point unary operations. A lane whose write-mask bit
+// is clear is not computed (`IF k1[j] OR *no writemask* THEN … ELSE …`), so it
+// raises nothing: each lane's IEEE status is gated by that bit before it is
+// accumulated. VEX forms read an all-ones write mask, so every lane folds.
+template avx_packed_fp_unary(elem_bits: width, log2_lanes: width) {
+    let source = read vector operand 1 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    let scratch = const 0 : bits<operand_width(0)>;
+    let write_mask = read write_mask : bits<64>;
+    let quiet = const 0 : bits<32>;
+    let raised = const 0 : bits<32>;
+    static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+        let lane_index = const lane : bits<64>;
+        let lane_shifted = binop lshr(write_mask, lane_index) : bits<64>;
+        let active = trunc(lane_shifted) : bits<1>;
+        let elem = vec_extract(source, lane) : bits<elem_bits>;
+        static if has_embedded_rounding {
+            let result = fp_unop_ex sqrt(elem) : bits<elem_bits> round(embedded, control_reg MXCSR);
+        } else {
+            let result = fp_unop_ex sqrt(elem) : bits<elem_bits> round(control_reg MXCSR) status(step);
+            let gated = select(active, step, quiet);
+            let raised = binop or(raised, gated) : bits<32>;
+        }
+        let scratch = vec_insert(scratch, result, lane);
+    }
+    write masked operand 0 <- scratch lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    // `{er}` implies SAE: nothing is raised and the sticky flags stay put.
+    static if suppresses_all_exceptions {
+    } else {
+        expand accumulate_mxcsr_status(raised);
+    }
+    finish fallthrough;
+}
+
+program VSQRTPS route "VSQRTPS" = avx_packed_fp_unary(32, 5);
+program VSQRTPD route "VSQRTPD" = avx_packed_fp_unary(64, 6);
+
+form VSQRTPS_XMM_XMMM128 for VSQRTPS {
+    decoder "VEX_Vsqrtps_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering fp_alu;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+
+form VSQRTPS_YMM_YMMM256 for VSQRTPS {
+    decoder "VEX_Vsqrtps_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering fp_alu;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+
+form VSQRTPD_XMM_XMMM128 for VSQRTPD {
+    decoder "VEX_Vsqrtpd_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering fp_alu;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+
+form VSQRTPD_YMM_YMMM256 for VSQRTPD {
+    decoder "VEX_Vsqrtpd_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering fp_alu;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+
+// EVEX VSQRTP[SD].  The 128/256-bit encodings take an embedded broadcast on the
+// rm source; the 512-bit encoding spends EVEX.b on `{er}` instead, which is the
+// `has_embedded_rounding` branch of `avx_packed_fp_unary`.
+form VSQRTPS_XMM_K1Z_XMMM128 for VSQRTPS {
+    decoder "EVEX_Vsqrtps_xmm_k1z_xmmm128b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering fp_alu;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 1 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VSQRTPS_YMM_K1Z_YMMM256 for VSQRTPS {
+    decoder "EVEX_Vsqrtps_ymm_k1z_ymmm256b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering fp_alu;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 1 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VSQRTPS_ZMM_K1Z_ZMMM512_ER for VSQRTPS {
+    decoder "EVEX_Vsqrtps_zmm_k1z_zmmm512b32_er";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering fp_alu;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    rounding(nearest, down, up, zero);
+    evex_b broadcast operand 1 bits<32> register rounding optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VSQRTPD_XMM_K1Z_XMMM128 for VSQRTPD {
+    decoder "EVEX_Vsqrtpd_xmm_k1z_xmmm128b64";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering fp_alu;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 1 bits<64> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VSQRTPD_YMM_K1Z_YMMM256 for VSQRTPD {
+    decoder "EVEX_Vsqrtpd_ymm_k1z_ymmm256b64";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering fp_alu;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 1 bits<64> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VSQRTPD_ZMM_K1Z_ZMMM512_ER for VSQRTPD {
+    decoder "EVEX_Vsqrtpd_zmm_k1z_zmmm512b64_er";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering fp_alu;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    rounding(nearest, down, up, zero);
+    evex_b broadcast operand 1 bits<64> register rounding optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}

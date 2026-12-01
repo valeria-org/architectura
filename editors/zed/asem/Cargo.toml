@@ -1,0 +1,19 @@
+# Deliberately its own workspace: this crate is compiled to
+# `wasm32-wasip2` by Zed's extension builder, never by the Architectura
+# workspace's `cargo build`.
+[workspace]
+
+[package]
+name = "zed-asem"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "Zed editor extension registering the Asem language and the archsem-lsp language server."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+zed_extension_api = "0.7"

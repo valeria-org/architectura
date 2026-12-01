@@ -1,0 +1,444 @@
+language asem 1.0;
+module x86.flags_stack;
+import "registers.asem";
+
+// The non-condition-code RFLAGS state is kept in a system register.  The
+// individual condition-code bits remain the canonical Asem flags, while DF is
+// the direct one-bit register used by the x86 program streams.
+
+// PUSHF/POPF are IOPL-sensitive in virtual-8086 mode: with IOPL < 3 they are
+// #GP(0) unless CR4.VME applies (16-bit operand size only).
+fault VIRTUAL_8086_IOPL = "#GP" trigger privileged class fault;
+
+// The current privilege level as the processor derives it (the rule
+// `segmentation.rs` uses): 0 in real-address mode (CR0.PE = 0), 3 in
+// virtual-8086 mode (EFLAGS.VM = 1), and CS.RPL in protected and IA-32e mode.
+// Real-address and virtual-8086 code only ever runs with 16-bit defaults, so
+// only the 16-bit lift mode (`mode16`) reads CR0/EFLAGS.VM: a 32-bit default
+// code segment implies CR0.PE = 1 and VM = 0, and 64-bit mode has neither, so
+// there CPL is CS.RPL. `priv_v86_low_iopl` is virtual-8086 mode with IOPL < 3,
+// where PUSHF/POPF trap to the monitor.
+fragment flags_privilege() -> (cpl, priv_v86_low_iopl) {
+    let priv_cs = read reg CS : bits<16>;
+    let priv_rpl_mask = const 3 : bits<16>;
+    static if mode16 {
+        let priv_rpl = binop and(priv_cs, priv_rpl_mask) : bits<16>;
+        let priv_cr0 = read reg CR0 : bits<64>;
+        let priv_pe_mask = const 1 : bits<64>;
+        let priv_pe = binop and(priv_cr0, priv_pe_mask) : bits<64>;
+        let priv_pe_zero = const 0 : bits<64>;
+        let priv_protected = cmp ne(priv_pe, priv_pe_zero);
+        let priv_control = read reg RFLAGS_CONTROL : bits<64>;
+        let priv_vm_mask = const 131072 : bits<64>;
+        let priv_vm = binop and(priv_control, priv_vm_mask) : bits<64>;
+        let priv_zero64 = const 0 : bits<64>;
+        let priv_vm_set = cmp ne(priv_vm, priv_zero64);
+        let priv_v86 = binop and(priv_protected, priv_vm_set) : bits<1>;
+        let priv_ring0 = const 0 : bits<16>;
+        let priv_ring3 = const 3 : bits<16>;
+        let priv_protected_cpl = select(priv_vm_set, priv_ring3, priv_rpl);
+        let cpl = select(priv_protected, priv_protected_cpl, priv_ring0);
+        let priv_iopl_mask = const 12288 : bits<64>;
+        let priv_iopl = binop and(priv_control, priv_iopl_mask) : bits<64>;
+        let priv_iopl3 = cmp eq(priv_iopl, priv_iopl_mask);
+        let priv_iopl_low = unop not(priv_iopl3) : bits<1>;
+        let priv_v86_low_iopl = binop and(priv_v86, priv_iopl_low) : bits<1>;
+    } else {
+        let cpl = binop and(priv_cs, priv_rpl_mask) : bits<16>;
+        let priv_v86_low_iopl = const 0 : bits<1>;
+    }
+}
+
+// CR4.VME (virtual-mode extensions), consulted only by the 16-bit forms and
+// only in the 16-bit lift mode (the only one hosting virtual-8086 code).
+// `vme_case` is virtual-8086 mode with IOPL < 3 under CR4.VME; `iopl_trap` is
+// the same mode without it, which is #GP(0).
+fragment virtual_mode_extensions(priv_v86_low_iopl: value) -> (vme_case, iopl_trap) {
+    static if mode16 {
+        let priv_cr4 = read reg CR4 : bits<64>;
+        let priv_vme_mask = const 1 : bits<64>;
+        let priv_vme_bit = binop and(priv_cr4, priv_vme_mask) : bits<64>;
+        let priv_vme_zero = const 0 : bits<64>;
+        let priv_vme = cmp ne(priv_vme_bit, priv_vme_zero);
+    } else {
+        let priv_vme = const 0 : bits<1>;
+    }
+    let vme_case = binop and(priv_v86_low_iopl, priv_vme) : bits<1>;
+    let priv_no_vme = unop not(priv_vme) : bits<1>;
+    let iopl_trap = binop and(priv_v86_low_iopl, priv_no_vme) : bits<1>;
+}
+
+// Build the 16/32-bit PUSHF image.  The explicit control mask preserves the
+// width-specific reserved/RF/VM behavior of the handwritten programs.
+// `virtual_flags` is set for the 16-bit form: under CR4.VME in
+// virtual-8086 mode with IOPL < 3 it pushes VIF in the IF position and IOPL 3.
+template pushf_narrow(
+    stack_bits: width,
+    stack_bytes: width,
+    control_mask: width,
+    virtual_flags: width
+) {
+    let (cpl, priv_v86_low_iopl) = flags_privilege();
+    static if virtual_flags {
+        let (vme_case, iopl_trap) = virtual_mode_extensions(priv_v86_low_iopl);
+        fault VIRTUAL_8086_IOPL when iopl_trap;
+    } else {
+        fault VIRTUAL_8086_IOPL when priv_v86_low_iopl;
+    }
+    let control = read reg RFLAGS_CONTROL : bits<64>;
+    let mask = const control_mask : bits<64>;
+    let masked = binop and(control, mask) : bits<64>;
+    let narrow = trunc(masked) : bits<stack_bits>;
+    let reserved = const 2 : bits<stack_bits>;
+    let image = binop or(narrow, reserved) : bits<stack_bits>;
+    static if virtual_flags {
+        let vif_shift = const 10 : bits<64>;
+        let vif_moved = binop lshr(control, vif_shift) : bits<64>;
+        let if_bit = const 512 : bits<64>;
+        let vif_as_if = binop and(vif_moved, if_bit) : bits<64>;
+        let vif_narrow = trunc(vif_as_if) : bits<stack_bits>;
+        let if_iopl = const 12800 : bits<stack_bits>;
+        let without_if_iopl = binop andnot(image, if_iopl) : bits<stack_bits>;
+        let iopl3 = const 12288 : bits<stack_bits>;
+        let virtual_iopl = binop or(without_if_iopl, iopl3) : bits<stack_bits>;
+        let virtual_image = binop or(virtual_iopl, vif_narrow) : bits<stack_bits>;
+        let image = select(vme_case, virtual_image, image);
+    }
+
+    let carry = read flag carry;
+    let carry_wide = zext(carry) : bits<stack_bits>;
+    let carry_shift = const 0 : bits<stack_bits>;
+    let carry_placed = binop shl(carry_wide, carry_shift) : bits<stack_bits>;
+    let image_carry = binop or(image, carry_placed) : bits<stack_bits>;
+
+    let parity = read flag parity;
+    let parity_wide = zext(parity) : bits<stack_bits>;
+    let parity_shift = const 2 : bits<stack_bits>;
+    let parity_placed = binop shl(parity_wide, parity_shift) : bits<stack_bits>;
+    let image_parity = binop or(image_carry, parity_placed) : bits<stack_bits>;
+
+    let aux_carry = read flag aux_carry;
+    let aux_carry_wide = zext(aux_carry) : bits<stack_bits>;
+    let aux_carry_shift = const 4 : bits<stack_bits>;
+    let aux_carry_placed = binop shl(aux_carry_wide, aux_carry_shift) : bits<stack_bits>;
+    let image_aux_carry = binop or(image_parity, aux_carry_placed) : bits<stack_bits>;
+
+    let zero = read flag zero;
+    let zero_wide = zext(zero) : bits<stack_bits>;
+    let zero_shift = const 6 : bits<stack_bits>;
+    let zero_placed = binop shl(zero_wide, zero_shift) : bits<stack_bits>;
+    let image_zero = binop or(image_aux_carry, zero_placed) : bits<stack_bits>;
+
+    let sign = read flag sign;
+    let sign_wide = zext(sign) : bits<stack_bits>;
+    let sign_shift = const 7 : bits<stack_bits>;
+    let sign_placed = binop shl(sign_wide, sign_shift) : bits<stack_bits>;
+    let image_sign = binop or(image_zero, sign_placed) : bits<stack_bits>;
+
+    let direction = read reg DF : bits<1>;
+    let direction_wide = zext(direction) : bits<stack_bits>;
+    let direction_shift = const 10 : bits<stack_bits>;
+    let direction_placed = binop shl(direction_wide, direction_shift) : bits<stack_bits>;
+    let image_direction = binop or(image_sign, direction_placed) : bits<stack_bits>;
+
+    let overflow = read flag overflow;
+    let overflow_wide = zext(overflow) : bits<stack_bits>;
+    let overflow_shift = const 11 : bits<stack_bits>;
+    let overflow_placed = binop shl(overflow_wide, overflow_shift) : bits<stack_bits>;
+    let image_overflow = binop or(image_direction, overflow_placed) : bits<stack_bits>;
+
+    let sp = read reg stack_pointer : bits<addr_width>;
+    let bytes = const stack_bytes : bits<addr_width>;
+    let new_sp = binop sub(sp, bytes) : bits<addr_width>;
+    store(new_sp, image_overflow);
+    write reg stack_pointer <- new_sp : bits<addr_width>;
+    finish fallthrough;
+}
+
+// PUSHFQ assembles the full 64-bit RFLAGS image before pushing it.
+template pushf_wide() {
+    let image = const 2 : bits<64>;
+
+    let carry = read flag carry;
+    let carry_wide = zext(carry) : bits<64>;
+    let carry_shift = const 0 : bits<64>;
+    let carry_placed = binop shl(carry_wide, carry_shift) : bits<64>;
+    let image_carry = binop or(image, carry_placed) : bits<64>;
+
+    let parity = read flag parity;
+    let parity_wide = zext(parity) : bits<64>;
+    let parity_shift = const 2 : bits<64>;
+    let parity_placed = binop shl(parity_wide, parity_shift) : bits<64>;
+    let image_parity = binop or(image_carry, parity_placed) : bits<64>;
+
+    let aux_carry = read flag aux_carry;
+    let aux_carry_wide = zext(aux_carry) : bits<64>;
+    let aux_carry_shift = const 4 : bits<64>;
+    let aux_carry_placed = binop shl(aux_carry_wide, aux_carry_shift) : bits<64>;
+    let image_aux_carry = binop or(image_parity, aux_carry_placed) : bits<64>;
+
+    let zero = read flag zero;
+    let zero_wide = zext(zero) : bits<64>;
+    let zero_shift = const 6 : bits<64>;
+    let zero_placed = binop shl(zero_wide, zero_shift) : bits<64>;
+    let image_zero = binop or(image_aux_carry, zero_placed) : bits<64>;
+
+    let sign = read flag sign;
+    let sign_wide = zext(sign) : bits<64>;
+    let sign_shift = const 7 : bits<64>;
+    let sign_placed = binop shl(sign_wide, sign_shift) : bits<64>;
+    let image_sign = binop or(image_zero, sign_placed) : bits<64>;
+
+    let direction = read reg DF : bits<1>;
+    let direction_wide = zext(direction) : bits<64>;
+    let direction_shift = const 10 : bits<64>;
+    let direction_placed = binop shl(direction_wide, direction_shift) : bits<64>;
+    let image_direction = binop or(image_sign, direction_placed) : bits<64>;
+
+    let overflow = read flag overflow;
+    let overflow_wide = zext(overflow) : bits<64>;
+    let overflow_shift = const 11 : bits<64>;
+    let overflow_placed = binop shl(overflow_wide, overflow_shift) : bits<64>;
+    let image_overflow = binop or(image_direction, overflow_placed) : bits<64>;
+
+    let control = read reg RFLAGS_CONTROL : bits<64>;
+    let mask = const 3961600 : bits<64>;
+    let masked = binop and(control, mask) : bits<64>;
+    let image_control = binop or(image_overflow, masked) : bits<64>;
+
+    let sp = read reg stack_pointer : bits<addr_width>;
+    let bytes = const 8 : bits<addr_width>;
+    let new_sp = binop sub(sp, bytes) : bits<addr_width>;
+    store(new_sp, image_control);
+    write reg stack_pointer <- new_sp : bits<addr_width>;
+    finish fallthrough;
+}
+
+// The narrow POPF forms share the same privilege-gated control-state update.
+// `writable_mask` is the width-specific preserved control mask with RF/IF/IOPL
+// handled separately. `clear_rf` distinguishes the two operand sizes: a 32-bit
+// POPFD clears RF, while a 16-bit POPF writes only FLAGS[15:0] and therefore
+// leaves RF (bit 16) — and every other bit above 15 — untouched.
+// `virtual_flags` is set for the 16-bit form: under CR4.VME in virtual-8086
+// mode with IOPL < 3 it loads VIF from the image's IF, leaves IF and IOPL
+// alone, and is #GP(0) when the image sets TF or sets IF while VIP is pending.
+// Real-address mode runs at CPL 0, so IF and IOPL are always writable there.
+template popf_narrow(
+    stack_bits: width,
+    stack_bytes: width,
+    writable_mask: width,
+    clear_rf: width,
+    virtual_flags: width
+) {
+    let (cpl, priv_v86_low_iopl) = flags_privilege();
+    static if virtual_flags {
+        let (vme_case, iopl_trap) = virtual_mode_extensions(priv_v86_low_iopl);
+        fault VIRTUAL_8086_IOPL when iopl_trap;
+    } else {
+        fault VIRTUAL_8086_IOPL when priv_v86_low_iopl;
+    }
+    let sp = read reg stack_pointer : bits<addr_width>;
+    let value = load(sp) : bits<stack_bits>;
+    static if virtual_flags {
+        let image_tf_mask = const 256 : bits<stack_bits>;
+        let image_tf = binop and(value, image_tf_mask) : bits<stack_bits>;
+        let image_zero = const 0 : bits<stack_bits>;
+        let tf_set = cmp ne(image_tf, image_zero);
+        let image_if_mask = const 512 : bits<stack_bits>;
+        let image_if = binop and(value, image_if_mask) : bits<stack_bits>;
+        let if_set = cmp ne(image_if, image_zero);
+        let vip_control = read reg RFLAGS_CONTROL : bits<64>;
+        let vip_mask = const 1048576 : bits<64>;
+        let vip = binop and(vip_control, vip_mask) : bits<64>;
+        let vip_zero = const 0 : bits<64>;
+        let vip_set = cmp ne(vip, vip_zero);
+        let pending = binop and(vip_set, if_set) : bits<1>;
+        let vme_violation = binop or(tf_set, pending) : bits<1>;
+        let vme_fault = binop and(vme_case, vme_violation) : bits<1>;
+        fault VIRTUAL_8086_IOPL when vme_fault;
+    }
+    let bytes = const stack_bytes : bits<addr_width>;
+    let new_sp = binop add(sp, bytes) : bits<addr_width>;
+    write reg stack_pointer <- new_sp : bits<addr_width>;
+
+    // Each status flag is one bit of the loaded RFLAGS image; the reserved
+    // bits (1, 3, 5, 8, 9, and everything above bit 11) are not reflected
+    // into any flag.
+    flags over(result: value, a: value, b: value) : bits<stack_bits> {
+        carry     <- bit(value, 0);
+        parity    <- bit(value, 2);
+        aux_carry <- bit(value, 4);
+        zero      <- bit(value, 6);
+        sign      <- bit(value, 7);
+        overflow  <- bit(value, 11);
+    }
+
+    let direction_shift = const 10 : bits<stack_bits>;
+    let direction_shifted = binop lshr(value, direction_shift) : bits<stack_bits>;
+    let direction = trunc(direction_shifted) : bits<1>;
+    write reg DF <- direction : bits<1>;
+
+    let control = read reg RFLAGS_CONTROL : bits<64>;
+    let value_wide = zext(value) : bits<64>;
+    // `cpl` is the mode-aware privilege level from `flags_privilege`.
+    let iopl_shift = const 12 : bits<64>;
+    let iopl_shifted = binop lshr(control, iopl_shift) : bits<64>;
+    let iopl_mask = const 3 : bits<64>;
+    let iopl = binop and(iopl_shifted, iopl_mask) : bits<64>;
+    let cpl_wide = zext(cpl) : bits<64>;
+    let if_allowed = cmp ule(cpl_wide, iopl);
+    let if_bits = const 512 : bits<64>;
+    let zero_wide = const 0 : bits<64>;
+    let if_update = select(if_allowed, if_bits, zero_wide);
+    let zero_cpl = const 0 : bits<16>;
+    let iopl_allowed = cmp eq(cpl, zero_cpl);
+    let iopl_bits = const 12288 : bits<64>;
+    let iopl_update = select(iopl_allowed, iopl_bits, zero_wide);
+    let writable = const writable_mask : bits<64>;
+    let writable_if = binop or(writable, if_update) : bits<64>;
+    let writable_all = binop or(writable_if, iopl_update) : bits<64>;
+    static if clear_rf {
+        let rf_bit = const 65536 : bits<64>;
+        let no_rf = binop andnot(control, rf_bit) : bits<64>;
+        let retained = binop andnot(no_rf, writable_all) : bits<64>;
+    } else {
+        let retained = binop andnot(control, writable_all) : bits<64>;
+    }
+    let incoming = binop and(value_wide, writable_all) : bits<64>;
+    let updated = binop or(retained, incoming) : bits<64>;
+    static if virtual_flags {
+        let vif_shift = const 10 : bits<64>;
+        let image_if_as_vif = binop shl(value_wide, vif_shift) : bits<64>;
+        let vif_bit = const 524288 : bits<64>;
+        let new_vif = binop and(image_if_as_vif, vif_bit) : bits<64>;
+        let without_vif = binop andnot(updated, vif_bit) : bits<64>;
+        let virtual_update = binop or(without_vif, new_vif) : bits<64>;
+        let updated = select(vme_case, virtual_update, updated);
+    }
+    write reg RFLAGS_CONTROL <- updated : bits<64>;
+    finish fallthrough;
+}
+
+// POPFQ has the same gates as POPFD, but its stack pointer and loaded image
+// are explicitly 64-bit in the handwritten stream.
+template popf_wide() {
+    let sp = read reg stack_pointer : bits<64>;
+    let loaded = load(sp) : bits<64>;
+    let bytes = const 8 : bits<64>;
+    let new_sp = binop add(sp, bytes) : bits<64>;
+    write reg stack_pointer <- new_sp : bits<64>;
+
+    // Each status flag is one bit of the loaded RFLAGS image; the reserved
+    // bits (1, 3, 5, 8, 9, and everything above bit 11) are not reflected
+    // into any flag.
+    flags over(result: loaded, a: loaded, b: loaded) : bits<64> {
+        carry     <- bit(loaded, 0);
+        parity    <- bit(loaded, 2);
+        aux_carry <- bit(loaded, 4);
+        zero      <- bit(loaded, 6);
+        sign      <- bit(loaded, 7);
+        overflow  <- bit(loaded, 11);
+    }
+
+    let direction_shift = const 10 : bits<64>;
+    let direction_shifted = binop lshr(loaded, direction_shift) : bits<64>;
+    let direction = trunc(direction_shifted) : bits<1>;
+    write reg DF <- direction : bits<1>;
+
+    let control = read reg RFLAGS_CONTROL : bits<64>;
+    let cpl_reg = read reg CS : bits<16>;
+    let cpl_mask = const 3 : bits<16>;
+    let cpl = binop and(cpl_reg, cpl_mask) : bits<16>;
+    let iopl_shift = const 12 : bits<64>;
+    let iopl_shifted = binop lshr(control, iopl_shift) : bits<64>;
+    let iopl_mask = const 3 : bits<64>;
+    let iopl = binop and(iopl_shifted, iopl_mask) : bits<64>;
+    let cpl_wide = zext(cpl) : bits<64>;
+    let if_allowed = cmp ule(cpl_wide, iopl);
+    let if_bits = const 512 : bits<64>;
+    let zero_wide = const 0 : bits<64>;
+    let if_update = select(if_allowed, if_bits, zero_wide);
+    let zero_cpl = const 0 : bits<16>;
+    let iopl_allowed = cmp eq(cpl, zero_cpl);
+    let iopl_bits = const 12288 : bits<64>;
+    let iopl_update = select(iopl_allowed, iopl_bits, zero_wide);
+    let writable = const 2375936 : bits<64>;
+    let writable_if = binop or(writable, if_update) : bits<64>;
+    let writable_all = binop or(writable_if, iopl_update) : bits<64>;
+    let rf_bit = const 65536 : bits<64>;
+    let no_rf = binop andnot(control, rf_bit) : bits<64>;
+    let retained = binop andnot(no_rf, writable_all) : bits<64>;
+    let incoming = binop and(loaded, writable_all) : bits<64>;
+    let cpl_reg = binop or(retained, incoming) : bits<64>;
+    write reg RFLAGS_CONTROL <- cpl_reg : bits<64>;
+    finish fallthrough;
+}
+
+program PUSHF route "PUSHF" = pushf_narrow(16, 2, 29440, 1);
+program PUSHFD route "PUSHFD" = pushf_narrow(32, 4, 3961600, 0);
+program PUSHFQ route "PUSHFQ" = pushf_wide();
+program POPF route "POPF" = popf_narrow(16, 2, 16640, 0, 1);
+program POPFD route "POPFD" = popf_narrow(32, 4, 2375936, 1, 0);
+program POPFQ route "POPFQ" = popf_wide();
+
+form PUSHF for PUSHF {
+    decoder "Pushfw";
+    family legacy;
+    modes(16, 32, 64);
+    lowering stack_flags;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "DF" flag read : bits<1>;
+}
+form PUSHFD for PUSHFD {
+    decoder "Pushfd";
+    family legacy;
+    // A 32-bit operand size for 9C/9D is unreachable in 64-bit mode: the
+    // default is 64-bit and 66h selects 16-bit.
+    modes(16, 32);
+    lowering stack_flags;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "DF" flag read : bits<1>;
+}
+form PUSHFQ for PUSHFQ {
+    decoder "Pushfq";
+    family legacy;
+    modes(64);
+    lowering stack_flags;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "DF" flag read : bits<1>;
+}
+form POPF for POPF {
+    decoder "Popfw";
+    family legacy;
+    modes(16, 32, 64);
+    lowering stack_flags;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read_write system : bits<64>;
+    implicit "DF" flag write : bits<1>;
+}
+form POPFD for POPFD {
+    decoder "Popfd";
+    family legacy;
+    modes(16, 32);
+    lowering stack_flags;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read_write system : bits<64>;
+    implicit "DF" flag write : bits<1>;
+}
+form POPFQ for POPFQ {
+    decoder "Popfq";
+    family legacy;
+    modes(64);
+    lowering stack_flags;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read_write system : bits<64>;
+    implicit "DF" flag write : bits<1>;
+}

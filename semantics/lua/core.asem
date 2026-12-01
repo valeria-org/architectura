@@ -1,0 +1,209 @@
+language asem 1.0;
+module lua.core;
+
+register LUA_LINK = physical 1 arch 7;
+
+// Execute a complete bytecode operation over the abstract boxed VM state.
+// The final input is the number of inline payload words at pc+4. Constants,
+// closure metadata, debug information and payloads are retained in the chunk.
+// For a conditional route the result is true iff its explicit target is taken.
+// Calls summarize the full invocation and resume in the current activation.
+// Unknown memory includes frame slots, variable top/multres, globals, tables,
+// open upvalues, allocation/GC and arbitrary metamethod/callback side effects.
+opaque intrinsic lua_execute {
+    identity: "lua.runtime.execute";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, value, value, address, value, value);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, control, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+fragment execute {
+    let frame = read operand 0 : bits<64>;
+    let dialect = read operand 1 : bits<64>;
+    let prototype = read operand 2 : bits<64>;
+    let pc = read operand 3 : bits<64>;
+    let word = read operand 4 : bits<64>;
+    let payload_count = read operand 5 : bits<64>;
+    opaque (taken) = lua_execute(frame, dialect, prototype, pc, word, payload_count) : bits<1>;
+}
+
+// Abstract boxed values: low 64 bits = payload, high 64 bits = type tag.
+// nil=0; false=0x10000000000000000; true=0x10000000000000001;
+// integer tag=2; float tag=3; runtime object tags are >=4.
+template move() {
+    let value = read operand 1 : bits<128>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+template noop() {
+    finish fallthrough;
+}
+template constant() {
+    let value = read operand 1 : bits<128>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+template constant_jump() {
+    let value = read operand 1 : bits<128>;
+    write operand 0 <- value;
+    jump direct(imm_of_operand(2));
+}
+template not_() {
+    let value = read operand 1 : bits<128>;
+    let nil = const 0 : bits<128>;
+    let tag = const 1 : bits<128>;
+    let shift = const 64 : bits<128>;
+    let false_value = binop shl(tag, shift) : bits<128>;
+    let true_value = binop or(false_value, tag) : bits<128>;
+    let is_nil = cmp eq(value, nil);
+    let is_false = cmp eq(value, false_value);
+    let falsy = binop or(is_nil, is_false) : bits<1>;
+    let result = select(falsy, true_value, false_value);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+template jump_() {
+    jump direct(imm_of_operand(0));
+}
+fragment truth_test {
+    let value = read operand 1 : bits<128>;
+    let nil = const 0 : bits<128>;
+    let one = const 1 : bits<128>;
+    let shift = const 64 : bits<128>;
+    let false_value = binop shl(one, shift) : bits<128>;
+    let is_nil = cmp eq(value, nil);
+    let is_false = cmp eq(value, false_value);
+    let falsy = binop or(is_nil, is_false) : bits<1>;
+    let zero = const 0 : bits<1>;
+    let truthy = cmp eq(falsy, zero);
+    let expected = read operand 2 : bits<1>;
+    let skip = cmp ne(truthy, expected);
+}
+template test() {
+    expand truth_test;
+    branch skip to direct(imm_of_operand(3));
+}
+template runtime() {
+    expand execute;
+    finish fallthrough;
+}
+template runtime_jump() {
+    expand execute;
+    jump direct(imm_of_operand(6));
+}
+template runtime_branch() {
+    expand execute;
+    branch taken to direct(imm_of_operand(6));
+}
+template runtime_return() {
+    // A return may close upvalues/to-be-closed variables and run callbacks.
+    // Preserve this activation's return destination before those effects.
+    let continuation = read reg LUA_LINK : bits<64>;
+    expand execute;
+    return continuation;
+}
+
+program MOVE route "MOVE" = move();
+program NOOP route "NOOP" = noop();
+program CONSTANT route "CONSTANT" = constant();
+program CONSTANT_JUMP route "CONSTANT_JUMP" = constant_jump();
+program NOT route "NOT" = not_();
+program TEST route "TEST" = test();
+program JUMP route "JUMP" = jump_();
+opaque intrinsic jit_isnext {
+    identity: "lua.runtime.jit.isnext";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, value, address, address, value, value, value);
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+template jit_isnext_() {
+    let frame = read operand 0 : bits<64>;
+    let prototype = read operand 1 : bits<64>;
+    let pc = read operand 2 : bits<64>;
+    let target = read operand 3 : bits<64>;
+    let generator = read operand 4 : bits<128>;
+    let state = read operand 5 : bits<128>;
+    let control = read operand 6 : bits<128>;
+    opaque () = jit_isnext(frame, prototype, pc, target, generator, state, control) : bits<1>;
+    jump direct(imm_of_operand(3));
+}
+program JIT_ISNEXT route "JIT_ISNEXT" = jit_isnext_();
+program RUNTIME route "RUNTIME" = runtime();
+program RUNTIME_JUMP route "RUNTIME_JUMP" = runtime_jump();
+program RUNTIME_BRANCH route "RUNTIME_BRANCH" = runtime_branch();
+program RUNTIME_RETURN route "RUNTIME_RETURN" = runtime_return();
+
+template nil_range() {
+    let first = effective_address operand 0;
+    let nil = const 0 : bits<128>;
+    static for i in 0 .. imm_of_operand(1) {
+        let offset = const mul(i, 16) : bits<64>;
+        let address = binop add(first, offset) : bits<64>;
+        store(address, nil);
+    }
+    finish fallthrough;
+}
+template move_continue() {
+    let value = read operand 1 : bits<128>;
+    write operand 0 <- value;
+    jump direct(imm_of_operand(2));
+}
+template test_copy_guard() {
+    expand truth_test;
+    let keep = cmp eq(skip, zero);
+    let selector = zext(keep) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(3));
+        default to direct(imm_of_operand(4));
+    }
+}
+template runtime_continue() {
+    expand execute;
+    jump direct(imm_of_operand(6));
+}
+program NIL_RANGE route "NIL_RANGE" = nil_range();
+program MOVE_CONTINUE route "MOVE_CONTINUE" = move_continue();
+program TEST_COPY_GUARD route "TEST_COPY_GUARD" = test_copy_guard();
+program RUNTIME_CONTINUE route "RUNTIME_CONTINUE" = runtime_continue();
+
+template runtime_branch_continue() {
+    expand execute;
+    let selector = zext(taken) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(6));
+        default to direct(imm_of_operand(7));
+    }
+}
+program RUNTIME_BRANCH_CONTINUE route "RUNTIME_BRANCH_CONTINUE" = runtime_branch_continue();

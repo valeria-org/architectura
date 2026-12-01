@@ -1,0 +1,1549 @@
+language asem 1.0;
+module x86.avx_vex_extensions;
+
+// Later VEX extensions that still occupy the AVX 128/256-bit encoding space:
+// SHA512, SM3, SM4, and AVX-NE-CONVERT. Default programs stay compact opaque
+// boundaries; `OpaqueExpansion::crypto` selects the `.ir` routes below.
+
+opaque intrinsic vsha512rnds2 {
+    identity: "x86.vsha512rnds2";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+opaque intrinsic vsha512msg1 {
+    identity: "x86.vsha512msg1";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+opaque intrinsic vsha512msg2 {
+    identity: "x86.vsha512msg2";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+opaque intrinsic vsm3msg1 {
+    identity: "x86.vsm3msg1";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+opaque intrinsic vsm3msg2 {
+    identity: "x86.vsm3msg2";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+opaque intrinsic vsm3rnds2 {
+    identity: "x86.vsm3rnds2";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+opaque intrinsic vsm4key4 {
+    identity: "x86.vsm4key4";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+opaque intrinsic vsm4rnds4 {
+    identity: "x86.vsm4rnds4";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+opaque intrinsic vcvtneps2bf16 {
+    identity: "x86.vcvtneps2bf16";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+opaque intrinsic vcvtne_mem_ps {
+    identity: "x86.vcvtne_mem_ps";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+opaque intrinsic vbcstne_ps {
+    identity: "x86.vbcstne_ps";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+template sha512_rnds2() {
+    let dst = read operand 0 : bits<256>;
+    let src1 = read operand 1 : bits<256>;
+    let src2 = read operand 2 : bits<128>;
+    opaque (result) = vsha512rnds2(dst, src1, src2) : bits<256>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template sha512_msg1() {
+    let dst = read operand 0 : bits<256>;
+    let src = read operand 1 : bits<128>;
+    opaque (result) = vsha512msg1(dst, src) : bits<256>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template sha512_msg2() {
+    let dst = read operand 0 : bits<256>;
+    let src = read operand 1 : bits<256>;
+    opaque (result) = vsha512msg2(dst, src) : bits<256>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template sm3_binary() {
+    let dst = read operand 0 : bits<128>;
+    let src1 = read operand 1 : bits<128>;
+    let src2 = read operand 2 : bits<128>;
+    opaque (result) = vsm3msg1(dst, src1, src2) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template sm3_msg2() {
+    let dst = read operand 0 : bits<128>;
+    let src1 = read operand 1 : bits<128>;
+    let src2 = read operand 2 : bits<128>;
+    opaque (result) = vsm3msg2(dst, src1, src2) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template sm3_rnds2() {
+    let dst = read operand 0 : bits<128>;
+    let src1 = read operand 1 : bits<128>;
+    let src2 = read operand 2 : bits<128>;
+    let imm = read operand 3 : bits<8>;
+    opaque (result) = vsm3rnds2(dst, src1, src2, imm) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template sm4_key4() {
+    let src1 = read operand 1 : bits<operand_width(0)>;
+    let src2 = read operand 2 : bits<operand_width(0)>;
+    opaque (result) = vsm4key4(src1, src2) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template sm4_rnds4() {
+    let src1 = read operand 1 : bits<operand_width(0)>;
+    let src2 = read operand 2 : bits<operand_width(0)>;
+    opaque (result) = vsm4rnds4(src1, src2) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// The destination is half the source width (xmm<-xmm keeps the low 64 bits and
+// zeroes the rest, xmm<-ymm, ymm<-zmm); the opaque conversion yields the packed
+// BF16 lanes in the low half of a destination-width value with zeroed upper
+// lanes. EVEX adds an m32bcst source and per-element {k1}{z} masking over the
+// KL = source-element-count result lanes; lanes above KL stay zero
+// unconditionally, so the mask is applied by hand as in packed_conversions'
+// `avx_fp_convert_narrow` rather than with `write masked`.
+template cvtneps2bf16() {
+    let source = read vector operand 1 : lanes(32, shr(operand_vector_width(1), 5));
+    opaque (converted) = vcvtneps2bf16(source) : bits<operand_width(0)>;
+    static if has_write_mask {
+        static if mask_zeroing {
+            let old_dest = const 0 : bits<operand_width(0)>;
+        } else {
+            let old_dest = read operand 0 : bits<operand_width(0)>;
+        }
+        let mask = read write_mask : bits<64>;
+        let result = const 0 : bits<operand_width(0)>;
+        static for lane in 0 .. shr(operand_vector_width(1), 5) {
+            let element = vec_extract(converted, lane) : bits<16>;
+            let lane_index = const lane : bits<64>;
+            let shifted = binop lshr(mask, lane_index) : bits<64>;
+            let active = trunc(shifted) : bits<1>;
+            let fallback = vec_extract(old_dest, lane) : bits<16>;
+            let selected = select(active, element, fallback);
+            let result = vec_insert(result, selected, lane);
+        }
+        write operand 0 <- result;
+    } else {
+        write operand 0 <- converted;
+    }
+    finish fallthrough;
+}
+
+template cvtne_mem_to_ps() {
+    let source = read operand 1 : bits<operand_width(0)>;
+    opaque (result) = vcvtne_mem_ps(source) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template bcstne_to_ps() {
+    let source = read operand 1 : bits<16>;
+    opaque (result) = vbcstne_ps(source) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// Exact SHA-512 / SM3 / SM4 / NE-CONVERT streams. Selected by route "*.ir"
+// when the emitter asks for crypto expansion. Arithmetic matches the Intel
+// intrinsic operation comments (sha512intrin / sm3intrin / sm4intrin /
+// avxneconvertintrin).
+
+template sha512_rnds2_ir() {
+    let dest = read operand 0 : bits<256>;
+    let src = read operand 1 : bits<256>;
+    let wk = read operand 2 : bits<128>;
+    let a = vec_extract(src, 3) : bits<64>;
+    let b = vec_extract(src, 2) : bits<64>;
+    let e = vec_extract(src, 1) : bits<64>;
+    let f = vec_extract(src, 0) : bits<64>;
+    let c = vec_extract(dest, 3) : bits<64>;
+    let d = vec_extract(dest, 2) : bits<64>;
+    let g = vec_extract(dest, 1) : bits<64>;
+    let h = vec_extract(dest, 0) : bits<64>;
+    let wk0 = vec_extract(wk, 0) : bits<64>;
+    let wk1 = vec_extract(wk, 1) : bits<64>;
+    let r14 = const 14 : bits<64>;
+    let r18 = const 18 : bits<64>;
+    let r41 = const 41 : bits<64>;
+    let r28 = const 28 : bits<64>;
+    let r34 = const 34 : bits<64>;
+    let r39 = const 39 : bits<64>;
+
+    let ch = binop and(e, f) : bits<64>;
+    let chn = binop andnot(g, e) : bits<64>;
+    let ch = binop xor(ch, chn) : bits<64>;
+    let s1 = binop ror(e, r14) : bits<64>;
+    let t = binop ror(e, r18) : bits<64>;
+    let s1 = binop xor(s1, t) : bits<64>;
+    let t = binop ror(e, r41) : bits<64>;
+    let s1 = binop xor(s1, t) : bits<64>;
+    let t1 = binop add(h, s1) : bits<64>;
+    let t1 = binop add(t1, ch) : bits<64>;
+    let t1 = binop add(t1, wk0) : bits<64>;
+    let maj = binop and(a, b) : bits<64>;
+    let t = binop and(a, c) : bits<64>;
+    let maj = binop xor(maj, t) : bits<64>;
+    let t = binop and(b, c) : bits<64>;
+    let maj = binop xor(maj, t) : bits<64>;
+    let s0 = binop ror(a, r28) : bits<64>;
+    let t = binop ror(a, r34) : bits<64>;
+    let s0 = binop xor(s0, t) : bits<64>;
+    let t = binop ror(a, r39) : bits<64>;
+    let s0 = binop xor(s0, t) : bits<64>;
+    let t2 = binop add(s0, maj) : bits<64>;
+    let new_a = binop add(t1, t2) : bits<64>;
+    let new_e = binop add(t1, d) : bits<64>;
+    let h = binop or(g, g) : bits<64>;
+    let g = binop or(f, f) : bits<64>;
+    let f = binop or(e, e) : bits<64>;
+    let e = binop or(new_e, new_e) : bits<64>;
+    let d = binop or(c, c) : bits<64>;
+    let c = binop or(b, b) : bits<64>;
+    let b = binop or(a, a) : bits<64>;
+    let a = binop or(new_a, new_a) : bits<64>;
+
+    let ch = binop and(e, f) : bits<64>;
+    let chn = binop andnot(g, e) : bits<64>;
+    let ch = binop xor(ch, chn) : bits<64>;
+    let s1 = binop ror(e, r14) : bits<64>;
+    let t = binop ror(e, r18) : bits<64>;
+    let s1 = binop xor(s1, t) : bits<64>;
+    let t = binop ror(e, r41) : bits<64>;
+    let s1 = binop xor(s1, t) : bits<64>;
+    let t1 = binop add(h, s1) : bits<64>;
+    let t1 = binop add(t1, ch) : bits<64>;
+    let t1 = binop add(t1, wk1) : bits<64>;
+    let maj = binop and(a, b) : bits<64>;
+    let t = binop and(a, c) : bits<64>;
+    let maj = binop xor(maj, t) : bits<64>;
+    let t = binop and(b, c) : bits<64>;
+    let maj = binop xor(maj, t) : bits<64>;
+    let s0 = binop ror(a, r28) : bits<64>;
+    let t = binop ror(a, r34) : bits<64>;
+    let s0 = binop xor(s0, t) : bits<64>;
+    let t = binop ror(a, r39) : bits<64>;
+    let s0 = binop xor(s0, t) : bits<64>;
+    let t2 = binop add(s0, maj) : bits<64>;
+    let new_a = binop add(t1, t2) : bits<64>;
+    let new_e = binop add(t1, d) : bits<64>;
+
+    let result = const 0 : bits<256>;
+    let result = vec_insert(result, new_e, 1);
+    let result = vec_insert(result, e, 0);
+    let result = vec_insert(result, new_a, 3);
+    let result = vec_insert(result, a, 2);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template sha512_msg1_ir() {
+    let dest = read operand 0 : bits<256>;
+    let src = read operand 1 : bits<128>;
+    let r1 = const 1 : bits<64>;
+    let r8 = const 8 : bits<64>;
+    let r7 = const 7 : bits<64>;
+    let w0 = vec_extract(dest, 0) : bits<64>;
+    let w1 = vec_extract(dest, 1) : bits<64>;
+    let w2 = vec_extract(dest, 2) : bits<64>;
+    let w3 = vec_extract(dest, 3) : bits<64>;
+    let w4 = vec_extract(src, 0) : bits<64>;
+    let s0 = binop ror(w4, r1) : bits<64>;
+    let t = binop ror(w4, r8) : bits<64>;
+    let s0 = binop xor(s0, t) : bits<64>;
+    let t = binop lshr(w4, r7) : bits<64>;
+    let s0 = binop xor(s0, t) : bits<64>;
+    let d3 = binop add(w3, s0) : bits<64>;
+    let s0 = binop ror(w3, r1) : bits<64>;
+    let t = binop ror(w3, r8) : bits<64>;
+    let s0 = binop xor(s0, t) : bits<64>;
+    let t = binop lshr(w3, r7) : bits<64>;
+    let s0 = binop xor(s0, t) : bits<64>;
+    let d2 = binop add(w2, s0) : bits<64>;
+    let s0 = binop ror(w2, r1) : bits<64>;
+    let t = binop ror(w2, r8) : bits<64>;
+    let s0 = binop xor(s0, t) : bits<64>;
+    let t = binop lshr(w2, r7) : bits<64>;
+    let s0 = binop xor(s0, t) : bits<64>;
+    let d1 = binop add(w1, s0) : bits<64>;
+    let s0 = binop ror(w1, r1) : bits<64>;
+    let t = binop ror(w1, r8) : bits<64>;
+    let s0 = binop xor(s0, t) : bits<64>;
+    let t = binop lshr(w1, r7) : bits<64>;
+    let s0 = binop xor(s0, t) : bits<64>;
+    let d0 = binop add(w0, s0) : bits<64>;
+    let result = const 0 : bits<256>;
+    let result = vec_insert(result, d0, 0);
+    let result = vec_insert(result, d1, 1);
+    let result = vec_insert(result, d2, 2);
+    let result = vec_insert(result, d3, 3);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template sha512_msg2_ir() {
+    let dest = read operand 0 : bits<256>;
+    let src = read operand 1 : bits<256>;
+    let r19 = const 19 : bits<64>;
+    let r61 = const 61 : bits<64>;
+    let r6 = const 6 : bits<64>;
+    let a0 = vec_extract(dest, 0) : bits<64>;
+    let a1 = vec_extract(dest, 1) : bits<64>;
+    let a2 = vec_extract(dest, 2) : bits<64>;
+    let a3 = vec_extract(dest, 3) : bits<64>;
+    let w14 = vec_extract(src, 2) : bits<64>;
+    let w15 = vec_extract(src, 3) : bits<64>;
+    let s1 = binop ror(w14, r19) : bits<64>;
+    let t = binop ror(w14, r61) : bits<64>;
+    let s1 = binop xor(s1, t) : bits<64>;
+    let t = binop lshr(w14, r6) : bits<64>;
+    let s1 = binop xor(s1, t) : bits<64>;
+    let w16 = binop add(a0, s1) : bits<64>;
+    let s1 = binop ror(w15, r19) : bits<64>;
+    let t = binop ror(w15, r61) : bits<64>;
+    let s1 = binop xor(s1, t) : bits<64>;
+    let t = binop lshr(w15, r6) : bits<64>;
+    let s1 = binop xor(s1, t) : bits<64>;
+    let w17 = binop add(a1, s1) : bits<64>;
+    let s1 = binop ror(w16, r19) : bits<64>;
+    let t = binop ror(w16, r61) : bits<64>;
+    let s1 = binop xor(s1, t) : bits<64>;
+    let t = binop lshr(w16, r6) : bits<64>;
+    let s1 = binop xor(s1, t) : bits<64>;
+    let w18 = binop add(a2, s1) : bits<64>;
+    let s1 = binop ror(w17, r19) : bits<64>;
+    let t = binop ror(w17, r61) : bits<64>;
+    let s1 = binop xor(s1, t) : bits<64>;
+    let t = binop lshr(w17, r6) : bits<64>;
+    let s1 = binop xor(s1, t) : bits<64>;
+    let w19 = binop add(a3, s1) : bits<64>;
+    let result = const 0 : bits<256>;
+    let result = vec_insert(result, w16, 0);
+    let result = vec_insert(result, w17, 1);
+    let result = vec_insert(result, w18, 2);
+    let result = vec_insert(result, w19, 3);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template sm3_msg1_ir() {
+    let dest = read operand 0 : bits<128>;
+    let src1 = read operand 1 : bits<128>;
+    let src2 = read operand 2 : bits<128>;
+    let r15 = const 15 : bits<32>;
+    let r23 = const 23 : bits<32>;
+    let w0 = vec_extract(src2, 0) : bits<32>;
+    let w1 = vec_extract(src2, 1) : bits<32>;
+    let w2 = vec_extract(src2, 2) : bits<32>;
+    let w3 = vec_extract(src2, 3) : bits<32>;
+    let w7 = vec_extract(dest, 0) : bits<32>;
+    let w8 = vec_extract(dest, 1) : bits<32>;
+    let w9 = vec_extract(dest, 2) : bits<32>;
+    let w10 = vec_extract(dest, 3) : bits<32>;
+    let w13 = vec_extract(src1, 0) : bits<32>;
+    let w14 = vec_extract(src1, 1) : bits<32>;
+    let w15 = vec_extract(src1, 2) : bits<32>;
+    let tmp = binop rol(w13, r15) : bits<32>;
+    let tmp = binop xor(w7, tmp) : bits<32>;
+    let tmp = binop xor(tmp, w0) : bits<32>;
+    let p = binop rol(tmp, r15) : bits<32>;
+    let p = binop xor(tmp, p) : bits<32>;
+    let t = binop rol(tmp, r23) : bits<32>;
+    let d0 = binop xor(p, t) : bits<32>;
+    let tmp = binop rol(w14, r15) : bits<32>;
+    let tmp = binop xor(w8, tmp) : bits<32>;
+    let tmp = binop xor(tmp, w1) : bits<32>;
+    let p = binop rol(tmp, r15) : bits<32>;
+    let p = binop xor(tmp, p) : bits<32>;
+    let t = binop rol(tmp, r23) : bits<32>;
+    let d1 = binop xor(p, t) : bits<32>;
+    let tmp = binop rol(w15, r15) : bits<32>;
+    let tmp = binop xor(w9, tmp) : bits<32>;
+    let tmp = binop xor(tmp, w2) : bits<32>;
+    let p = binop rol(tmp, r15) : bits<32>;
+    let p = binop xor(tmp, p) : bits<32>;
+    let t = binop rol(tmp, r23) : bits<32>;
+    let d2 = binop xor(p, t) : bits<32>;
+    let tmp = binop xor(w10, w3) : bits<32>;
+    let p = binop rol(tmp, r15) : bits<32>;
+    let p = binop xor(tmp, p) : bits<32>;
+    let t = binop rol(tmp, r23) : bits<32>;
+    let d3 = binop xor(p, t) : bits<32>;
+    let result = const 0 : bits<128>;
+    let result = vec_insert(result, d0, 0);
+    let result = vec_insert(result, d1, 1);
+    let result = vec_insert(result, d2, 2);
+    let result = vec_insert(result, d3, 3);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template sm3_msg2_ir() {
+    let dest = read operand 0 : bits<128>;
+    let src1 = read operand 1 : bits<128>;
+    let src2 = read operand 2 : bits<128>;
+    let r7 = const 7 : bits<32>;
+    let r6 = const 6 : bits<32>;
+    let r15 = const 15 : bits<32>;
+    let r30 = const 30 : bits<32>;
+    let wt0 = vec_extract(dest, 0) : bits<32>;
+    let wt1 = vec_extract(dest, 1) : bits<32>;
+    let wt2 = vec_extract(dest, 2) : bits<32>;
+    let wt3 = vec_extract(dest, 3) : bits<32>;
+    let w3 = vec_extract(src1, 0) : bits<32>;
+    let w4 = vec_extract(src1, 1) : bits<32>;
+    let w5 = vec_extract(src1, 2) : bits<32>;
+    let w6 = vec_extract(src1, 3) : bits<32>;
+    let w10 = vec_extract(src2, 0) : bits<32>;
+    let w11 = vec_extract(src2, 1) : bits<32>;
+    let w12 = vec_extract(src2, 2) : bits<32>;
+    let w13 = vec_extract(src2, 3) : bits<32>;
+    let t = binop rol(w3, r7) : bits<32>;
+    let t = binop xor(t, w10) : bits<32>;
+    let w16 = binop xor(t, wt0) : bits<32>;
+    let t = binop rol(w4, r7) : bits<32>;
+    let t = binop xor(t, w11) : bits<32>;
+    let w17 = binop xor(t, wt1) : bits<32>;
+    let t = binop rol(w5, r7) : bits<32>;
+    let t = binop xor(t, w12) : bits<32>;
+    let w18 = binop xor(t, wt2) : bits<32>;
+    let t = binop rol(w6, r7) : bits<32>;
+    let t = binop xor(t, w13) : bits<32>;
+    let w19 = binop xor(t, wt3) : bits<32>;
+    let t = binop rol(w16, r6) : bits<32>;
+    let w19 = binop xor(w19, t) : bits<32>;
+    let t = binop rol(w16, r15) : bits<32>;
+    let w19 = binop xor(w19, t) : bits<32>;
+    let t = binop rol(w16, r30) : bits<32>;
+    let w19 = binop xor(w19, t) : bits<32>;
+    let result = const 0 : bits<128>;
+    let result = vec_insert(result, w16, 0);
+    let result = vec_insert(result, w17, 1);
+    let result = vec_insert(result, w18, 2);
+    let result = vec_insert(result, w19, 3);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template sm3_rnds2_ir() {
+    let dest = read operand 0 : bits<128>;
+    let src1 = read operand 1 : bits<128>;
+    let src2 = read operand 2 : bits<128>;
+    let a = vec_extract(src1, 3) : bits<32>;
+    let b = vec_extract(src1, 2) : bits<32>;
+    let e = vec_extract(src1, 1) : bits<32>;
+    let f = vec_extract(src1, 0) : bits<32>;
+    let c = vec_extract(dest, 3) : bits<32>;
+    let d = vec_extract(dest, 2) : bits<32>;
+    let g = vec_extract(dest, 1) : bits<32>;
+    let h = vec_extract(dest, 0) : bits<32>;
+    let w0 = vec_extract(src2, 0) : bits<32>;
+    let w1 = vec_extract(src2, 1) : bits<32>;
+    let w4 = vec_extract(src2, 2) : bits<32>;
+    let w5 = vec_extract(src2, 3) : bits<32>;
+    let r9 = const 9 : bits<32>;
+    let r12 = const 12 : bits<32>;
+    let r7 = const 7 : bits<32>;
+    let r17 = const 17 : bits<32>;
+    let r19 = const 19 : bits<32>;
+    let one = const 1 : bits<32>;
+    let c = binop rol(c, r9) : bits<32>;
+    let d = binop rol(d, r9) : bits<32>;
+    let g = binop rol(g, r19) : bits<32>;
+    let h = binop rol(h, r19) : bits<32>;
+    let imm8 = read operand 3 : bits<8>;
+    let round = zext(imm8) : bits<32>;
+    let mask62 = const 62 : bits<32>;
+    let round = binop and(round, mask62) : bits<32>;
+    let sixteen = const 16 : bits<32>;
+    let early = cmp ult(round, sixteen);
+    let tj_early = const 2043437337 : bits<32>;
+    let tj_late = const 2055708042 : bits<32>;
+    let tj = select(early, tj_early, tj_late);
+    let thirtyone = const 31 : bits<32>;
+    let rotc = binop and(round, thirtyone) : bits<32>;
+    let tj = binop rol(tj, rotc) : bits<32>;
+
+    let ff_xor = binop xor(a, b) : bits<32>;
+    let ff_xor = binop xor(ff_xor, c) : bits<32>;
+    let ff_maj = binop and(a, b) : bits<32>;
+    let t = binop and(a, c) : bits<32>;
+    let ff_maj = binop xor(ff_maj, t) : bits<32>;
+    let t = binop and(b, c) : bits<32>;
+    let ff_maj = binop xor(ff_maj, t) : bits<32>;
+    let ff = select(early, ff_xor, ff_maj);
+    let gg_xor = binop xor(e, f) : bits<32>;
+    let gg_xor = binop xor(gg_xor, g) : bits<32>;
+    let gg_late = binop and(e, f) : bits<32>;
+    let t = binop andnot(g, e) : bits<32>;
+    let gg_late = binop xor(gg_late, t) : bits<32>;
+    let gg = select(early, gg_xor, gg_late);
+    let rol_a = binop rol(a, r12) : bits<32>;
+    let s1 = binop add(rol_a, e) : bits<32>;
+    let s1 = binop add(s1, tj) : bits<32>;
+    let s1 = binop rol(s1, r7) : bits<32>;
+    let s2 = binop xor(s1, rol_a) : bits<32>;
+    let wx = binop xor(w0, w4) : bits<32>;
+    let t1 = binop add(ff, d) : bits<32>;
+    let t1 = binop add(t1, s2) : bits<32>;
+    let t1 = binop add(t1, wx) : bits<32>;
+    let t2 = binop add(gg, h) : bits<32>;
+    let t2 = binop add(t2, s1) : bits<32>;
+    let t2 = binop add(t2, w0) : bits<32>;
+    let d = binop or(c, c) : bits<32>;
+    let c = binop rol(b, r9) : bits<32>;
+    let b = binop or(a, a) : bits<32>;
+    let a = binop or(t1, t1) : bits<32>;
+    let h = binop or(g, g) : bits<32>;
+    let g = binop rol(f, r19) : bits<32>;
+    let f = binop or(e, e) : bits<32>;
+    let p0 = binop rol(t2, r9) : bits<32>;
+    let p0 = binop xor(t2, p0) : bits<32>;
+    let t = binop rol(t2, r17) : bits<32>;
+    let e = binop xor(p0, t) : bits<32>;
+    let tj = binop rol(tj, one) : bits<32>;
+
+    let ff_xor = binop xor(a, b) : bits<32>;
+    let ff_xor = binop xor(ff_xor, c) : bits<32>;
+    let ff_maj = binop and(a, b) : bits<32>;
+    let t = binop and(a, c) : bits<32>;
+    let ff_maj = binop xor(ff_maj, t) : bits<32>;
+    let t = binop and(b, c) : bits<32>;
+    let ff_maj = binop xor(ff_maj, t) : bits<32>;
+    let ff = select(early, ff_xor, ff_maj);
+    let gg_xor = binop xor(e, f) : bits<32>;
+    let gg_xor = binop xor(gg_xor, g) : bits<32>;
+    let gg_late = binop and(e, f) : bits<32>;
+    let t = binop andnot(g, e) : bits<32>;
+    let gg_late = binop xor(gg_late, t) : bits<32>;
+    let gg = select(early, gg_xor, gg_late);
+    let rol_a = binop rol(a, r12) : bits<32>;
+    let s1 = binop add(rol_a, e) : bits<32>;
+    let s1 = binop add(s1, tj) : bits<32>;
+    let s1 = binop rol(s1, r7) : bits<32>;
+    let s2 = binop xor(s1, rol_a) : bits<32>;
+    let wx = binop xor(w1, w5) : bits<32>;
+    let t1 = binop add(ff, d) : bits<32>;
+    let t1 = binop add(t1, s2) : bits<32>;
+    let t1 = binop add(t1, wx) : bits<32>;
+    let t2 = binop add(gg, h) : bits<32>;
+    let t2 = binop add(t2, s1) : bits<32>;
+    let t2 = binop add(t2, w1) : bits<32>;
+    let b = binop or(a, a) : bits<32>;
+    let a = binop or(t1, t1) : bits<32>;
+    let f = binop or(e, e) : bits<32>;
+    let p0 = binop rol(t2, r9) : bits<32>;
+    let p0 = binop xor(t2, p0) : bits<32>;
+    let t = binop rol(t2, r17) : bits<32>;
+    let e = binop xor(p0, t) : bits<32>;
+
+    let result = const 0 : bits<128>;
+    let result = vec_insert(result, f, 0);
+    let result = vec_insert(result, e, 1);
+    let result = vec_insert(result, b, 2);
+    let result = vec_insert(result, a, 3);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template sm4_key4_ir() {
+    let src1 = read operand 1 : bits<operand_width(0)>;
+    let src2 = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    let sh8 = const 8 : bits<32>;
+    let sh16 = const 16 : bits<32>;
+    let sh24 = const 24 : bits<32>;
+    let r13 = const 13 : bits<32>;
+    let r23 = const 23 : bits<32>;
+    static for lane in 0 .. shr(operand_width(0), 7) {
+        let state = vec_extract(src1, lane) : bits<128>;
+        let keys = vec_extract(src2, lane) : bits<128>;
+        let p0 = vec_extract(state, 0) : bits<32>;
+        let p1 = vec_extract(state, 1) : bits<32>;
+        let p2 = vec_extract(state, 2) : bits<32>;
+        let p3 = vec_extract(state, 3) : bits<32>;
+        let k0 = vec_extract(keys, 0) : bits<32>;
+        let k1 = vec_extract(keys, 1) : bits<32>;
+        let k2 = vec_extract(keys, 2) : bits<32>;
+        let k3 = vec_extract(keys, 3) : bits<32>;
+        let x = binop xor(p1, p2) : bits<32>;
+        let x = binop xor(x, p3) : bits<32>;
+        let x = binop xor(x, k0) : bits<32>;
+        let b0 = trunc(x) : bits<8>;
+        let b1w = binop lshr(x, sh8) : bits<32>;
+        let b1 = trunc(b1w) : bits<8>;
+        let b2w = binop lshr(x, sh16) : bits<32>;
+        let b2 = trunc(b2w) : bits<8>;
+        let b3w = binop lshr(x, sh24) : bits<32>;
+        let b3 = trunc(b3w) : bits<8>;
+        let s0 = lut sm4_sbox(b0) : bits<8>;
+        let s1 = lut sm4_sbox(b1) : bits<8>;
+        let s2 = lut sm4_sbox(b2) : bits<8>;
+        let s3 = lut sm4_sbox(b3) : bits<8>;
+        let w0 = zext(s0) : bits<32>;
+        let w1 = zext(s1) : bits<32>;
+        let w1 = binop shl(w1, sh8) : bits<32>;
+        let w2 = zext(s2) : bits<32>;
+        let w2 = binop shl(w2, sh16) : bits<32>;
+        let w3 = zext(s3) : bits<32>;
+        let w3 = binop shl(w3, sh24) : bits<32>;
+        let sub = binop or(w0, w1) : bits<32>;
+        let sub = binop or(sub, w2) : bits<32>;
+        let sub = binop or(sub, w3) : bits<32>;
+        let t = binop rol(sub, r13) : bits<32>;
+        let y = binop xor(sub, t) : bits<32>;
+        let t = binop rol(sub, r23) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let c = binop xor(p0, y) : bits<32>;
+        let p0 = binop or(p1, p1) : bits<32>;
+        let p1 = binop or(p2, p2) : bits<32>;
+        let p2 = binop or(p3, p3) : bits<32>;
+        let p3 = binop or(c, c) : bits<32>;
+        let x = binop xor(p1, p2) : bits<32>;
+        let x = binop xor(x, p3) : bits<32>;
+        let x = binop xor(x, k1) : bits<32>;
+        let b0 = trunc(x) : bits<8>;
+        let b1w = binop lshr(x, sh8) : bits<32>;
+        let b1 = trunc(b1w) : bits<8>;
+        let b2w = binop lshr(x, sh16) : bits<32>;
+        let b2 = trunc(b2w) : bits<8>;
+        let b3w = binop lshr(x, sh24) : bits<32>;
+        let b3 = trunc(b3w) : bits<8>;
+        let s0 = lut sm4_sbox(b0) : bits<8>;
+        let s1 = lut sm4_sbox(b1) : bits<8>;
+        let s2 = lut sm4_sbox(b2) : bits<8>;
+        let s3 = lut sm4_sbox(b3) : bits<8>;
+        let w0 = zext(s0) : bits<32>;
+        let w1 = zext(s1) : bits<32>;
+        let w1 = binop shl(w1, sh8) : bits<32>;
+        let w2 = zext(s2) : bits<32>;
+        let w2 = binop shl(w2, sh16) : bits<32>;
+        let w3 = zext(s3) : bits<32>;
+        let w3 = binop shl(w3, sh24) : bits<32>;
+        let sub = binop or(w0, w1) : bits<32>;
+        let sub = binop or(sub, w2) : bits<32>;
+        let sub = binop or(sub, w3) : bits<32>;
+        let t = binop rol(sub, r13) : bits<32>;
+        let y = binop xor(sub, t) : bits<32>;
+        let t = binop rol(sub, r23) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let c = binop xor(p0, y) : bits<32>;
+        let p0 = binop or(p1, p1) : bits<32>;
+        let p1 = binop or(p2, p2) : bits<32>;
+        let p2 = binop or(p3, p3) : bits<32>;
+        let p3 = binop or(c, c) : bits<32>;
+        let x = binop xor(p1, p2) : bits<32>;
+        let x = binop xor(x, p3) : bits<32>;
+        let x = binop xor(x, k2) : bits<32>;
+        let b0 = trunc(x) : bits<8>;
+        let b1w = binop lshr(x, sh8) : bits<32>;
+        let b1 = trunc(b1w) : bits<8>;
+        let b2w = binop lshr(x, sh16) : bits<32>;
+        let b2 = trunc(b2w) : bits<8>;
+        let b3w = binop lshr(x, sh24) : bits<32>;
+        let b3 = trunc(b3w) : bits<8>;
+        let s0 = lut sm4_sbox(b0) : bits<8>;
+        let s1 = lut sm4_sbox(b1) : bits<8>;
+        let s2 = lut sm4_sbox(b2) : bits<8>;
+        let s3 = lut sm4_sbox(b3) : bits<8>;
+        let w0 = zext(s0) : bits<32>;
+        let w1 = zext(s1) : bits<32>;
+        let w1 = binop shl(w1, sh8) : bits<32>;
+        let w2 = zext(s2) : bits<32>;
+        let w2 = binop shl(w2, sh16) : bits<32>;
+        let w3 = zext(s3) : bits<32>;
+        let w3 = binop shl(w3, sh24) : bits<32>;
+        let sub = binop or(w0, w1) : bits<32>;
+        let sub = binop or(sub, w2) : bits<32>;
+        let sub = binop or(sub, w3) : bits<32>;
+        let t = binop rol(sub, r13) : bits<32>;
+        let y = binop xor(sub, t) : bits<32>;
+        let t = binop rol(sub, r23) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let c = binop xor(p0, y) : bits<32>;
+        let p0 = binop or(p1, p1) : bits<32>;
+        let p1 = binop or(p2, p2) : bits<32>;
+        let p2 = binop or(p3, p3) : bits<32>;
+        let p3 = binop or(c, c) : bits<32>;
+        let x = binop xor(p1, p2) : bits<32>;
+        let x = binop xor(x, p3) : bits<32>;
+        let x = binop xor(x, k3) : bits<32>;
+        let b0 = trunc(x) : bits<8>;
+        let b1w = binop lshr(x, sh8) : bits<32>;
+        let b1 = trunc(b1w) : bits<8>;
+        let b2w = binop lshr(x, sh16) : bits<32>;
+        let b2 = trunc(b2w) : bits<8>;
+        let b3w = binop lshr(x, sh24) : bits<32>;
+        let b3 = trunc(b3w) : bits<8>;
+        let s0 = lut sm4_sbox(b0) : bits<8>;
+        let s1 = lut sm4_sbox(b1) : bits<8>;
+        let s2 = lut sm4_sbox(b2) : bits<8>;
+        let s3 = lut sm4_sbox(b3) : bits<8>;
+        let w0 = zext(s0) : bits<32>;
+        let w1 = zext(s1) : bits<32>;
+        let w1 = binop shl(w1, sh8) : bits<32>;
+        let w2 = zext(s2) : bits<32>;
+        let w2 = binop shl(w2, sh16) : bits<32>;
+        let w3 = zext(s3) : bits<32>;
+        let w3 = binop shl(w3, sh24) : bits<32>;
+        let sub = binop or(w0, w1) : bits<32>;
+        let sub = binop or(sub, w2) : bits<32>;
+        let sub = binop or(sub, w3) : bits<32>;
+        let t = binop rol(sub, r13) : bits<32>;
+        let y = binop xor(sub, t) : bits<32>;
+        let t = binop rol(sub, r23) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let c = binop xor(p0, y) : bits<32>;
+        let p0 = binop or(p1, p1) : bits<32>;
+        let p1 = binop or(p2, p2) : bits<32>;
+        let p2 = binop or(p3, p3) : bits<32>;
+        let p3 = binop or(c, c) : bits<32>;
+        let out = const 0 : bits<128>;
+        let out = vec_insert(out, p0, 0);
+        let out = vec_insert(out, p1, 1);
+        let out = vec_insert(out, p2, 2);
+        let out = vec_insert(out, p3, 3);
+        let result = vec_insert(result, out, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template sm4_rnds4_ir() {
+    let src1 = read operand 1 : bits<operand_width(0)>;
+    let src2 = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    let sh8 = const 8 : bits<32>;
+    let sh16 = const 16 : bits<32>;
+    let sh24 = const 24 : bits<32>;
+    let r2 = const 2 : bits<32>;
+    let r10 = const 10 : bits<32>;
+    let r18 = const 18 : bits<32>;
+    static for lane in 0 .. shr(operand_width(0), 7) {
+        let state = vec_extract(src1, lane) : bits<128>;
+        let keys = vec_extract(src2, lane) : bits<128>;
+        let p0 = vec_extract(state, 0) : bits<32>;
+        let p1 = vec_extract(state, 1) : bits<32>;
+        let p2 = vec_extract(state, 2) : bits<32>;
+        let p3 = vec_extract(state, 3) : bits<32>;
+        let k0 = vec_extract(keys, 0) : bits<32>;
+        let k1 = vec_extract(keys, 1) : bits<32>;
+        let k2 = vec_extract(keys, 2) : bits<32>;
+        let k3 = vec_extract(keys, 3) : bits<32>;
+        let x = binop xor(p1, p2) : bits<32>;
+        let x = binop xor(x, p3) : bits<32>;
+        let x = binop xor(x, k0) : bits<32>;
+        let b0 = trunc(x) : bits<8>;
+        let b1w = binop lshr(x, sh8) : bits<32>;
+        let b1 = trunc(b1w) : bits<8>;
+        let b2w = binop lshr(x, sh16) : bits<32>;
+        let b2 = trunc(b2w) : bits<8>;
+        let b3w = binop lshr(x, sh24) : bits<32>;
+        let b3 = trunc(b3w) : bits<8>;
+        let s0 = lut sm4_sbox(b0) : bits<8>;
+        let s1 = lut sm4_sbox(b1) : bits<8>;
+        let s2 = lut sm4_sbox(b2) : bits<8>;
+        let s3 = lut sm4_sbox(b3) : bits<8>;
+        let w0 = zext(s0) : bits<32>;
+        let w1 = zext(s1) : bits<32>;
+        let w1 = binop shl(w1, sh8) : bits<32>;
+        let w2 = zext(s2) : bits<32>;
+        let w2 = binop shl(w2, sh16) : bits<32>;
+        let w3 = zext(s3) : bits<32>;
+        let w3 = binop shl(w3, sh24) : bits<32>;
+        let sub = binop or(w0, w1) : bits<32>;
+        let sub = binop or(sub, w2) : bits<32>;
+        let sub = binop or(sub, w3) : bits<32>;
+        let y = binop rol(sub, r2) : bits<32>;
+        let y = binop xor(sub, y) : bits<32>;
+        let t = binop rol(sub, r10) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let t = binop rol(sub, r18) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let t = binop rol(sub, sh24) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let c = binop xor(p0, y) : bits<32>;
+        let p0 = binop or(p1, p1) : bits<32>;
+        let p1 = binop or(p2, p2) : bits<32>;
+        let p2 = binop or(p3, p3) : bits<32>;
+        let p3 = binop or(c, c) : bits<32>;
+        let x = binop xor(p1, p2) : bits<32>;
+        let x = binop xor(x, p3) : bits<32>;
+        let x = binop xor(x, k1) : bits<32>;
+        let b0 = trunc(x) : bits<8>;
+        let b1w = binop lshr(x, sh8) : bits<32>;
+        let b1 = trunc(b1w) : bits<8>;
+        let b2w = binop lshr(x, sh16) : bits<32>;
+        let b2 = trunc(b2w) : bits<8>;
+        let b3w = binop lshr(x, sh24) : bits<32>;
+        let b3 = trunc(b3w) : bits<8>;
+        let s0 = lut sm4_sbox(b0) : bits<8>;
+        let s1 = lut sm4_sbox(b1) : bits<8>;
+        let s2 = lut sm4_sbox(b2) : bits<8>;
+        let s3 = lut sm4_sbox(b3) : bits<8>;
+        let w0 = zext(s0) : bits<32>;
+        let w1 = zext(s1) : bits<32>;
+        let w1 = binop shl(w1, sh8) : bits<32>;
+        let w2 = zext(s2) : bits<32>;
+        let w2 = binop shl(w2, sh16) : bits<32>;
+        let w3 = zext(s3) : bits<32>;
+        let w3 = binop shl(w3, sh24) : bits<32>;
+        let sub = binop or(w0, w1) : bits<32>;
+        let sub = binop or(sub, w2) : bits<32>;
+        let sub = binop or(sub, w3) : bits<32>;
+        let y = binop rol(sub, r2) : bits<32>;
+        let y = binop xor(sub, y) : bits<32>;
+        let t = binop rol(sub, r10) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let t = binop rol(sub, r18) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let t = binop rol(sub, sh24) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let c = binop xor(p0, y) : bits<32>;
+        let p0 = binop or(p1, p1) : bits<32>;
+        let p1 = binop or(p2, p2) : bits<32>;
+        let p2 = binop or(p3, p3) : bits<32>;
+        let p3 = binop or(c, c) : bits<32>;
+        let x = binop xor(p1, p2) : bits<32>;
+        let x = binop xor(x, p3) : bits<32>;
+        let x = binop xor(x, k2) : bits<32>;
+        let b0 = trunc(x) : bits<8>;
+        let b1w = binop lshr(x, sh8) : bits<32>;
+        let b1 = trunc(b1w) : bits<8>;
+        let b2w = binop lshr(x, sh16) : bits<32>;
+        let b2 = trunc(b2w) : bits<8>;
+        let b3w = binop lshr(x, sh24) : bits<32>;
+        let b3 = trunc(b3w) : bits<8>;
+        let s0 = lut sm4_sbox(b0) : bits<8>;
+        let s1 = lut sm4_sbox(b1) : bits<8>;
+        let s2 = lut sm4_sbox(b2) : bits<8>;
+        let s3 = lut sm4_sbox(b3) : bits<8>;
+        let w0 = zext(s0) : bits<32>;
+        let w1 = zext(s1) : bits<32>;
+        let w1 = binop shl(w1, sh8) : bits<32>;
+        let w2 = zext(s2) : bits<32>;
+        let w2 = binop shl(w2, sh16) : bits<32>;
+        let w3 = zext(s3) : bits<32>;
+        let w3 = binop shl(w3, sh24) : bits<32>;
+        let sub = binop or(w0, w1) : bits<32>;
+        let sub = binop or(sub, w2) : bits<32>;
+        let sub = binop or(sub, w3) : bits<32>;
+        let y = binop rol(sub, r2) : bits<32>;
+        let y = binop xor(sub, y) : bits<32>;
+        let t = binop rol(sub, r10) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let t = binop rol(sub, r18) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let t = binop rol(sub, sh24) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let c = binop xor(p0, y) : bits<32>;
+        let p0 = binop or(p1, p1) : bits<32>;
+        let p1 = binop or(p2, p2) : bits<32>;
+        let p2 = binop or(p3, p3) : bits<32>;
+        let p3 = binop or(c, c) : bits<32>;
+        let x = binop xor(p1, p2) : bits<32>;
+        let x = binop xor(x, p3) : bits<32>;
+        let x = binop xor(x, k3) : bits<32>;
+        let b0 = trunc(x) : bits<8>;
+        let b1w = binop lshr(x, sh8) : bits<32>;
+        let b1 = trunc(b1w) : bits<8>;
+        let b2w = binop lshr(x, sh16) : bits<32>;
+        let b2 = trunc(b2w) : bits<8>;
+        let b3w = binop lshr(x, sh24) : bits<32>;
+        let b3 = trunc(b3w) : bits<8>;
+        let s0 = lut sm4_sbox(b0) : bits<8>;
+        let s1 = lut sm4_sbox(b1) : bits<8>;
+        let s2 = lut sm4_sbox(b2) : bits<8>;
+        let s3 = lut sm4_sbox(b3) : bits<8>;
+        let w0 = zext(s0) : bits<32>;
+        let w1 = zext(s1) : bits<32>;
+        let w1 = binop shl(w1, sh8) : bits<32>;
+        let w2 = zext(s2) : bits<32>;
+        let w2 = binop shl(w2, sh16) : bits<32>;
+        let w3 = zext(s3) : bits<32>;
+        let w3 = binop shl(w3, sh24) : bits<32>;
+        let sub = binop or(w0, w1) : bits<32>;
+        let sub = binop or(sub, w2) : bits<32>;
+        let sub = binop or(sub, w3) : bits<32>;
+        let y = binop rol(sub, r2) : bits<32>;
+        let y = binop xor(sub, y) : bits<32>;
+        let t = binop rol(sub, r10) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let t = binop rol(sub, r18) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let t = binop rol(sub, sh24) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let c = binop xor(p0, y) : bits<32>;
+        let p0 = binop or(p1, p1) : bits<32>;
+        let p1 = binop or(p2, p2) : bits<32>;
+        let p2 = binop or(p3, p3) : bits<32>;
+        let p3 = binop or(c, c) : bits<32>;
+        let out = const 0 : bits<128>;
+        let out = vec_insert(out, p0, 0);
+        let out = vec_insert(out, p1, 1);
+        let out = vec_insert(out, p2, 2);
+        let out = vec_insert(out, p3, 3);
+        let result = vec_insert(result, out, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// Shapes, broadcast, and masking follow `cvtneps2bf16` above.
+template cvtneps2bf16_ir() {
+    let source = read vector operand 1 : lanes(32, shr(operand_vector_width(1), 5));
+    let result = const 0 : bits<operand_width(0)>;
+    let abs_mask = const 2147483647 : bits<32>;
+    let inf = const 2139095040 : bits<32>;
+    let sixteen = const 16 : bits<32>;
+    let one = const 1 : bits<32>;
+    let bias0 = const 32767 : bits<32>;
+    let qnan_bit = const 64 : bits<32>;
+    let min_normal = const 8388608 : bits<32>;
+    let sign_mask = const 2147483648 : bits<32>;
+    static if has_write_mask {
+        let mask = read write_mask : bits<64>;
+        static if mask_zeroing {
+            let old_dest = const 0 : bits<operand_width(0)>;
+        } else {
+            let old_dest = read operand 0 : bits<operand_width(0)>;
+        }
+    } else {
+        let mask = const 0 : bits<64>;
+        let old_dest = const 0 : bits<operand_width(0)>;
+    }
+    static for lane in 0 .. shr(operand_vector_width(1), 5) {
+        let src = vec_extract(source, lane) : bits<32>;
+        let absv = binop and(src, abs_mask) : bits<32>;
+        let is_nan = cmp ugt(absv, inf);
+        let is_denorm = cmp ult(absv, min_normal);
+        let lsb = binop lshr(src, sixteen) : bits<32>;
+        let lsb = binop and(lsb, one) : bits<32>;
+        let bias = binop add(bias0, lsb) : bits<32>;
+        let rounded = binop add(src, bias) : bits<32>;
+        let bf = binop lshr(rounded, sixteen) : bits<32>;
+        let qnan = binop lshr(src, sixteen) : bits<32>;
+        let qnan = binop or(qnan, qnan_bit) : bits<32>;
+        let signed_zero = binop and(src, sign_mask) : bits<32>;
+        let signed_zero = binop lshr(signed_zero, sixteen) : bits<32>;
+        let bf = select(is_nan, qnan, bf);
+        let bf = select(is_denorm, signed_zero, bf);
+        let bf16 = trunc(bf) : bits<16>;
+        static if has_write_mask {
+            let lane_index = const lane : bits<64>;
+            let shifted = binop lshr(mask, lane_index) : bits<64>;
+            let active = trunc(shifted) : bits<1>;
+            let fallback = vec_extract(old_dest, lane) : bits<16>;
+            let bf16 = select(active, bf16, fallback);
+        }
+        let result = vec_insert(result, bf16, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template cvtne_even_bf16_ir() {
+    let source = read operand 1 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    let sixteen = const 16 : bits<32>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let bf = vec_extract(source, mul(2, lane)) : bits<16>;
+        let wide = zext(bf) : bits<32>;
+        let f32 = binop shl(wide, sixteen) : bits<32>;
+        let result = vec_insert(result, f32, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template cvtne_odd_bf16_ir() {
+    let source = read operand 1 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    let sixteen = const 16 : bits<32>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let bf = vec_extract(source, add(mul(2, lane), 1)) : bits<16>;
+        let wide = zext(bf) : bits<32>;
+        let f32 = binop shl(wide, sixteen) : bits<32>;
+        let result = vec_insert(result, f32, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template cvtne_even_ph_ir() {
+    let source = read operand 1 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let f16 = vec_extract(source, mul(2, lane)) : bits<16>;
+        let f32 = fp_convert(f16) from bits<16> to bits<32>;
+        let result = vec_insert(result, f32, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template cvtne_odd_ph_ir() {
+    let source = read operand 1 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let f16 = vec_extract(source, add(mul(2, lane), 1)) : bits<16>;
+        let f32 = fp_convert(f16) from bits<16> to bits<32>;
+        let result = vec_insert(result, f32, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template bcstne_bf16_ir() {
+    let source = read operand 1 : bits<16>;
+    let sixteen = const 16 : bits<32>;
+    let wide = zext(source) : bits<32>;
+    let f32 = binop shl(wide, sixteen) : bits<32>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let result = vec_insert(result, f32, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template bcstne_ph_ir() {
+    let source = read operand 1 : bits<16>;
+    let f32 = fp_convert(source) from bits<16> to bits<32>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let result = vec_insert(result, f32, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program VSHA512RNDS2 route "VSHA512RNDS2" = sha512_rnds2();
+program VSHA512MSG1 route "VSHA512MSG1" = sha512_msg1();
+program VSHA512MSG2 route "VSHA512MSG2" = sha512_msg2();
+program VSM3MSG1 route "VSM3MSG1" = sm3_binary();
+program VSM3MSG2 route "VSM3MSG2" = sm3_msg2();
+program VSM3RNDS2 route "VSM3RNDS2" = sm3_rnds2();
+program VSM4KEY4 route "VSM4KEY4" = sm4_key4();
+program VSM4RNDS4 route "VSM4RNDS4" = sm4_rnds4();
+program VCVTNEPS2BF16 route "VCVTNEPS2BF16" = cvtneps2bf16();
+program VCVTNEOPH2PS route "VCVTNEOPH2PS" = cvtne_mem_to_ps();
+program VCVTNEEPH2PS route "VCVTNEEPH2PS" = cvtne_mem_to_ps();
+program VCVTNEEBF162PS route "VCVTNEEBF162PS" = cvtne_mem_to_ps();
+program VCVTNEOBF162PS route "VCVTNEOBF162PS" = cvtne_mem_to_ps();
+program VBCSTNESH2PS route "VBCSTNESH2PS" = bcstne_to_ps();
+program VBCSTNEBF162PS route "VBCSTNEBF162PS" = bcstne_to_ps();
+program VSHA512RNDS2_IR route "VSHA512RNDS2.ir" = sha512_rnds2_ir();
+program VSHA512MSG1_IR route "VSHA512MSG1.ir" = sha512_msg1_ir();
+program VSHA512MSG2_IR route "VSHA512MSG2.ir" = sha512_msg2_ir();
+program VSM3MSG1_IR route "VSM3MSG1.ir" = sm3_msg1_ir();
+program VSM3MSG2_IR route "VSM3MSG2.ir" = sm3_msg2_ir();
+program VSM3RNDS2_IR route "VSM3RNDS2.ir" = sm3_rnds2_ir();
+program VSM4KEY4_IR route "VSM4KEY4.ir" = sm4_key4_ir();
+program VSM4RNDS4_IR route "VSM4RNDS4.ir" = sm4_rnds4_ir();
+program VCVTNEPS2BF16_IR route "VCVTNEPS2BF16.ir" = cvtneps2bf16_ir();
+program VCVTNEOPH2PS_IR route "VCVTNEOPH2PS.ir" = cvtne_odd_ph_ir();
+program VCVTNEEPH2PS_IR route "VCVTNEEPH2PS.ir" = cvtne_even_ph_ir();
+program VCVTNEEBF162PS_IR route "VCVTNEEBF162PS.ir" = cvtne_even_bf16_ir();
+program VCVTNEOBF162PS_IR route "VCVTNEOBF162PS.ir" = cvtne_odd_bf16_ir();
+program VBCSTNESH2PS_IR route "VBCSTNESH2PS.ir" = bcstne_ph_ir();
+program VBCSTNEBF162PS_IR route "VBCSTNEBF162PS.ir" = bcstne_bf16_ir();
+
+form VSHA512RNDS2_YMM_YMM_XMM for VSHA512RNDS2 {
+    decoder "VEX_Vsha512rnds2_ymm_ymm_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx, sha512);
+    lowering crypto;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read reg vector : bits<128>;
+}
+form VSHA512MSG1_YMM_XMM for VSHA512MSG1 {
+    decoder "VEX_Vsha512msg1_ymm_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx, sha512);
+    lowering crypto;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<128>;
+}
+form VSHA512MSG2_YMM_YMM for VSHA512MSG2 {
+    decoder "VEX_Vsha512msg2_ymm_ymm";
+    family vex;
+    modes(32, 64);
+    features(avx, sha512);
+    lowering crypto;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+}
+
+form VSM3MSG1_XMM_XMM_XMMM128 for VSM3MSG1 {
+    decoder "VEX_Vsm3msg1_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx, sm3);
+    lowering crypto;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VSM3MSG2_XMM_XMM_XMMM128 for VSM3MSG2 {
+    decoder "VEX_Vsm3msg2_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx, sm3);
+    lowering crypto;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VSM3RNDS2_XMM_XMM_XMMM128_IMM8 for VSM3RNDS2 {
+    decoder "VEX_Vsm3rnds2_xmm_xmm_xmmm128_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx, sm3);
+    lowering crypto;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+}
+
+form VSM4KEY4_XMM_XMM_XMMM128 for VSM4KEY4 {
+    decoder "VEX_Vsm4key4_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx, sm4);
+    lowering crypto;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VSM4KEY4_YMM_YMM_YMMM256 for VSM4KEY4 {
+    decoder "VEX_Vsm4key4_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx, sm4);
+    lowering crypto;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VSM4RNDS4_XMM_XMM_XMMM128 for VSM4RNDS4 {
+    decoder "VEX_Vsm4rnds4_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx, sm4);
+    lowering crypto;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VSM4RNDS4_YMM_YMM_YMMM256 for VSM4RNDS4 {
+    decoder "VEX_Vsm4rnds4_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx, sm4);
+    lowering crypto;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+
+form VCVTNEPS2BF16_XMM_XMMM128 for VCVTNEPS2BF16 {
+    decoder "VEX_Vcvtneps2bf16_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx_ne_convert);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form VCVTNEPS2BF16_XMM_YMMM256 for VCVTNEPS2BF16 {
+    decoder "VEX_Vcvtneps2bf16_xmm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx_ne_convert);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<256>;
+}
+form VCVTNEOPH2PS_XMM_M128 for VCVTNEOPH2PS {
+    decoder "VEX_Vcvtneoph2ps_xmm_m128";
+    family vex;
+    modes(32, 64);
+    features(avx_ne_convert);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read mem any : bits<128>;
+}
+form VCVTNEOPH2PS_YMM_M256 for VCVTNEOPH2PS {
+    decoder "VEX_Vcvtneoph2ps_ymm_m256";
+    family vex;
+    modes(32, 64);
+    features(avx_ne_convert);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read mem any : bits<256>;
+}
+form VCVTNEEPH2PS_XMM_M128 for VCVTNEEPH2PS {
+    decoder "VEX_Vcvtneeph2ps_xmm_m128";
+    family vex;
+    modes(32, 64);
+    features(avx_ne_convert);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read mem any : bits<128>;
+}
+form VCVTNEEPH2PS_YMM_M256 for VCVTNEEPH2PS {
+    decoder "VEX_Vcvtneeph2ps_ymm_m256";
+    family vex;
+    modes(32, 64);
+    features(avx_ne_convert);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read mem any : bits<256>;
+}
+form VCVTNEEBF162PS_XMM_M128 for VCVTNEEBF162PS {
+    decoder "VEX_Vcvtneebf162ps_xmm_m128";
+    family vex;
+    modes(32, 64);
+    features(avx_ne_convert);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read mem any : bits<128>;
+}
+form VCVTNEEBF162PS_YMM_M256 for VCVTNEEBF162PS {
+    decoder "VEX_Vcvtneebf162ps_ymm_m256";
+    family vex;
+    modes(32, 64);
+    features(avx_ne_convert);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read mem any : bits<256>;
+}
+form VCVTNEOBF162PS_XMM_M128 for VCVTNEOBF162PS {
+    decoder "VEX_Vcvtneobf162ps_xmm_m128";
+    family vex;
+    modes(32, 64);
+    features(avx_ne_convert);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read mem any : bits<128>;
+}
+form VCVTNEOBF162PS_YMM_M256 for VCVTNEOBF162PS {
+    decoder "VEX_Vcvtneobf162ps_ymm_m256";
+    family vex;
+    modes(32, 64);
+    features(avx_ne_convert);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read mem any : bits<256>;
+}
+form VBCSTNESH2PS_XMM_M16 for VBCSTNESH2PS {
+    decoder "VEX_Vbcstnesh2ps_xmm_m16";
+    family vex;
+    modes(32, 64);
+    features(avx_ne_convert);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read mem any : bits<16>;
+}
+form VBCSTNESH2PS_YMM_M16 for VBCSTNESH2PS {
+    decoder "VEX_Vbcstnesh2ps_ymm_m16";
+    family vex;
+    modes(32, 64);
+    features(avx_ne_convert);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read mem any : bits<16>;
+}
+form VBCSTNEBF162PS_XMM_M16 for VBCSTNEBF162PS {
+    decoder "VEX_Vbcstnebf162ps_xmm_m16";
+    family vex;
+    modes(32, 64);
+    features(avx_ne_convert);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read mem any : bits<16>;
+}
+form VBCSTNEBF162PS_YMM_M16 for VBCSTNEBF162PS {
+    decoder "VEX_Vbcstnebf162ps_ymm_m16";
+    family vex;
+    modes(32, 64);
+    features(avx_ne_convert);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read mem any : bits<16>;
+}
+form EVEX_VCVTNEPS2BF16_XMM_K1Z_XMMM128B32 for VCVTNEPS2BF16 {
+    decoder "EVEX_Vcvtneps2bf16_xmm_k1z_xmmm128b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bf16);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 1 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form EVEX_VCVTNEPS2BF16_XMM_K1Z_YMMM256B32 for VCVTNEPS2BF16 {
+    decoder "EVEX_Vcvtneps2bf16_xmm_k1z_ymmm256b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bf16);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 1 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form EVEX_VCVTNEPS2BF16_YMM_K1Z_ZMMM512B32 for VCVTNEPS2BF16 {
+    decoder "EVEX_Vcvtneps2bf16_ymm_k1z_zmmm512b32";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512bf16);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 1 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}

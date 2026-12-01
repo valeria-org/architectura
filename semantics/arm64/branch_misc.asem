@@ -1,0 +1,55 @@
+language asem 1.0;
+module arm64.branch_misc;
+import "registers.asem";
+
+// AArch64 branch-with-link, register branches, and PC-relative addresses.
+// Pure B/B.cond/CBZ/TBZ edges remain decoder-owned CFG metadata; these forms
+// have architectural dataflow or a computed target. Addresses are 64-bit.
+
+// `BL label`: X30 = next_address (return-address-before-transfer semantics);
+// the branch target is the decoder-resolved direct immediate operand.
+pattern BL @slots(1) {
+    let return_address = const next_addr : bits<64>;
+    write reg LR <- return_address : bits<64>;
+    call direct(imm_of_operand(0)) link return_address timing before_transfer;
+}
+
+// `BLR Xn`: the indirect target is captured (slot 0) before X30 is
+// overwritten (slot 1), which matters for `BLR X30`.
+pattern BLR @slots(2) {
+    let target = read operand 0 : bits<64>;
+    let return_address = const next_addr : bits<64>;
+    write reg LR <- return_address : bits<64>;
+    call indirect(target) link return_address timing before_transfer;
+}
+
+// `BR Xn`: an indirect jump with no link-register write.
+pattern BR @slots(1) {
+    let target = read operand 0 : bits<64>;
+    jump indirect(target);
+}
+
+// `RET {Xn}`: farm64 elides the architectural default X30, so support both
+// the zero-operand alias (return address from LR) and an explicitly named
+// return register.
+pattern RET @slots(1) {
+    static if operand_count >= 1 {
+        let target = read operand 0 : bits<64>;
+        return target;
+    } else {
+        let target = read reg LR : bits<64>;
+        return target;
+    }
+}
+
+// `ADR`/`ADRP` arrive from farm64 with an already-resolved absolute label,
+// represented as an immediate operand (operand 1); this is a value-only
+// PC-relative address compute with no control transfer.
+template adr() {
+    let target = read operand 1 : bits<dst_width>;
+    write operand 0 <- target;
+    finish fallthrough;
+}
+
+program ADR @slots(1) route "ADR" = adr();
+program ADRP @slots(1) route "ADRP" = adr();

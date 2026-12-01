@@ -1,0 +1,235 @@
+language asem 1.0;
+module arm64.neon_permute;
+
+// AdvSIMD permutes: REV64/REV32/REV16 (and the scalar REV32/REV16 byte
+// reversals sharing those mnemonics), ZIP1/2, TRN1/2, UZP1/2, EXT, ADDP and
+// the TBL/TBX table lookups.
+
+// REV64/REV32/REV16 Vd, Vn - reverse the order of the elem_bits-wide elements
+// within every `container`-bit group: destination element i takes source
+// element i ^ (container / esize - 1).
+fragment reverse_in_containers(container: const) {
+    let src = read operand 1 : bits<operand_width(1)>;
+    let acc = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. lane_count {
+        let elem = vec_extract(src, xor(lane, sub(div(container, elem_bits), 1))) : bits<elem_bits>;
+        let acc = vec_insert(acc, elem, lane);
+    }
+    write operand 0 <- acc;
+}
+
+// Scalar REV32 Xd, Xn reverses the bytes of each 32-bit word: a full byte
+// swap followed by a 32-bit rotation restores the word order.
+fragment reverse_word_bytes() {
+    let val = read operand 1 : bits<dst_width>;
+    let bswapped = unop bswap(val) : bits<dst_width>;
+    let amt = const 32 : bits<dst_width>;
+    let rotated = binop ror(bswapped, amt) : bits<dst_width>;
+    write operand 0 <- rotated;
+}
+
+// Scalar REV16 swaps the two bytes of every halfword. The masks are 64-bit
+// literals; ordinary width truncation gives the 32-bit form.
+fragment reverse_halfword_bytes() {
+    let val = read operand 1 : bits<dst_width>;
+    let lo_mask = const 0x00ff_00ff_00ff_00ff : bits<dst_width>;
+    let lo = binop and(val, lo_mask) : bits<dst_width>;
+    let shift_amt = const 8 : bits<dst_width>;
+    let lo_shifted = binop shl(lo, shift_amt) : bits<dst_width>;
+    let hi_mask = const 0xff00_ff00_ff00_ff00 : bits<dst_width>;
+    let hi = binop and(val, hi_mask) : bits<dst_width>;
+    let hi_shifted = binop lshr(hi, shift_amt) : bits<dst_width>;
+    let swapped = binop or(lo_shifted, hi_shifted) : bits<dst_width>;
+    write operand 0 <- swapped;
+}
+
+pattern REV64 {
+    expand reverse_in_containers(64);
+    finish fallthrough;
+}
+
+// REV32/REV16 also name the scalar (general-register) byte reversals.
+pattern REV32 {
+    static if is_vector {
+        expand reverse_in_containers(32);
+        finish fallthrough;
+    } else {
+        expand reverse_word_bytes();
+        finish fallthrough;
+    }
+}
+
+pattern REV16 {
+    static if is_vector {
+        expand reverse_in_containers(16);
+        finish fallthrough;
+    } else {
+        expand reverse_halfword_bytes();
+        finish fallthrough;
+    }
+}
+
+// ZIP1/ZIP2 Vd, Vn, Vm - interleave the low (ZIP1) or high (ZIP2) halves:
+// even lanes take Vn[i/2 + base], odd lanes Vm[i/2 + base], where base is 0
+// or lanes/2.
+template zip(high: width) {
+    let vn = read operand 1 : bits<operand_width(1)>;
+    let vm = read operand 2 : bits<operand_width(2)>;
+    let acc = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. lane_count {
+        static if high {
+            static if lane_even {
+                let elem = vec_extract(vn, add(shr(lane, 1), shr(lane_count, 1))) : bits<elem_bits>;
+            } else {
+                let elem = vec_extract(vm, add(shr(lane, 1), shr(lane_count, 1))) : bits<elem_bits>;
+            }
+        } else {
+            static if lane_even {
+                let elem = vec_extract(vn, shr(lane, 1)) : bits<elem_bits>;
+            } else {
+                let elem = vec_extract(vm, shr(lane, 1)) : bits<elem_bits>;
+            }
+        }
+        let acc = vec_insert(acc, elem, lane);
+    }
+    write operand 0 <- acc;
+    finish fallthrough;
+}
+
+program ZIP1 route "ZIP1" = zip(0);
+program ZIP2 route "ZIP2" = zip(1);
+
+// TRN1/TRN2 Vd, Vn, Vm - transpose: TRN1 interleaves the even source lanes
+// (Vn[i] in even lanes, Vm[i-1] in odd lanes), TRN2 the odd ones (Vn[i+1],
+// Vm[i]).
+template trn(odd: width) {
+    let vn = read operand 1 : bits<operand_width(1)>;
+    let vm = read operand 2 : bits<operand_width(2)>;
+    let acc = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. lane_count {
+        static if odd {
+            static if lane_even {
+                let elem = vec_extract(vn, add(lane, 1)) : bits<elem_bits>;
+            } else {
+                let elem = vec_extract(vm, lane) : bits<elem_bits>;
+            }
+        } else {
+            static if lane_even {
+                let elem = vec_extract(vn, lane) : bits<elem_bits>;
+            } else {
+                let elem = vec_extract(vm, sub(lane, 1)) : bits<elem_bits>;
+            }
+        }
+        let acc = vec_insert(acc, elem, lane);
+    }
+    write operand 0 <- acc;
+    finish fallthrough;
+}
+
+program TRN1 route "TRN1" = trn(0);
+program TRN2 route "TRN2" = trn(1);
+
+// Lane `index` of the Vn:Vm concatenation: both candidates (index mod lanes,
+// from Vn and from Vm) are read and the pick is a runtime select on
+// `index < lanes`, so the split point need not be static.
+fragment concat_element(vn: value, vm: value, index: const) -> (elem) {
+    let from_n = vec_extract(vn, and(index, sub(lane_count, 1))) : bits<elem_bits>;
+    let from_m = vec_extract(vm, and(index, sub(lane_count, 1))) : bits<elem_bits>;
+    let idx = const index : bits<32>;
+    let lanes = const lane_count : bits<32>;
+    let take_n = cmp ult(idx, lanes);
+    let elem = select(take_n, from_n, from_m);
+}
+
+// UZP1/UZP2 Vd, Vn, Vm - unzip: output lane k is concatenation element 2k
+// (UZP1) or 2k+1 (UZP2).
+template uzp(odd: width) @no_hoist {
+    let vn = read operand 1 : bits<operand_width(1)>;
+    let vm = read operand 2 : bits<operand_width(2)>;
+    let acc = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. lane_count {
+        static if odd {
+            expand concat_element(vn, vm, add(shl(lane, 1), 1)) -> (elem);
+        } else {
+            expand concat_element(vn, vm, shl(lane, 1)) -> (elem);
+        }
+        let acc = vec_insert(acc, elem, lane);
+    }
+    write operand 0 <- acc;
+    finish fallthrough;
+}
+
+program UZP1 route "UZP1" = uzp(0);
+program UZP2 route "UZP2" = uzp(1);
+
+// EXT Vd, Vn, Vm, #idx - extract the window of the Vn:Vm concatenation that
+// starts at element `idx` (immediate operand 3): output lane i is
+// concatenation element idx + i.
+pattern EXT @no_hoist {
+    let vn = read operand 1 : bits<operand_width(1)>;
+    let vm = read operand 2 : bits<operand_width(2)>;
+    let acc = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. lane_count {
+        expand concat_element(vn, vm, add(imm_of_operand(3), lane)) -> (elem);
+        let acc = vec_insert(acc, elem, lane);
+    }
+    write operand 0 <- acc;
+    finish fallthrough;
+}
+
+// Vector ADDP Vd, Vn, Vm pairwise-adds the Vn:Vm concatenation: output lane i
+// is concat[2i] + concat[2i+1]. Both elements of a pair sit in one register,
+// chosen on `2i < lanes`.
+fragment pairwise_add_vector() {
+    let vn = read operand 1 : bits<operand_width(1)>;
+    let vm = read operand 2 : bits<operand_width(2)>;
+    let acc = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. lane_count {
+        let n_even = vec_extract(vn, and(shl(lane, 1), sub(lane_count, 1))) : bits<elem_bits>;
+        let n_odd = vec_extract(vn, and(add(shl(lane, 1), 1), sub(lane_count, 1))) : bits<elem_bits>;
+        let m_even = vec_extract(vm, and(shl(lane, 1), sub(lane_count, 1))) : bits<elem_bits>;
+        let m_odd = vec_extract(vm, and(add(shl(lane, 1), 1), sub(lane_count, 1))) : bits<elem_bits>;
+        let idx = const shl(lane, 1) : bits<32>;
+        let lanes = const lane_count : bits<32>;
+        let take_n = cmp ult(idx, lanes);
+        let even = select(take_n, n_even, m_even);
+        let odd = select(take_n, n_odd, m_odd);
+        let sum = binop add(even, odd) : bits<elem_bits>;
+        let acc = vec_insert(acc, sum, lane);
+    }
+    write operand 0 <- acc;
+}
+
+// Scalar ADDP Dd, Vn.2D adds the two source lanes.
+fragment pairwise_add_scalar() {
+    let src = read operand 1 : bits<operand_width(1)>;
+    let lo = vec_extract(src, 0) : bits<elem_bits>;
+    let hi = vec_extract(src, 1) : bits<elem_bits>;
+    let result = binop add(lo, hi) : bits<elem_bits>;
+    write operand 0 <- result;
+}
+
+// farm64 retains the source arrangement of the scalar form, so the operand
+// count (three for the vector form), not `is_vector`, selects the form.
+pattern ADDP @no_hoist {
+    static if operand_count >= 3 {
+        expand pairwise_add_vector();
+        finish fallthrough;
+    } else {
+        expand pairwise_add_scalar();
+        finish fallthrough;
+    }
+}
+
+// TBL/TBX Vd, {Vn..}, Vm - AdvSIMD byte-table lookup over the register list
+// concatenated in architectural order, with a runtime index per byte. TBL
+// zeroes a byte whose index is out of range; TBX (`preserving`) keeps the old
+// destination byte.
+pattern TBL {
+    table_lookup operand 0 <- operand 1, operand 2;
+    finish fallthrough;
+}
+pattern TBX {
+    table_lookup preserving operand 0 <- operand 1, operand 2;
+    finish fallthrough;
+}

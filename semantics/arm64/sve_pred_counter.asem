@@ -1,0 +1,390 @@
+language asem 1.0;
+module arm64.sve_pred_counter;
+import "sve_common.asem";
+// Arm 2026-03 pseudocode: SVE2.1/SME2 predicate-as-counter operations —
+// WHILE<cc> (predicate-as-counter and predicate-pair forms), PTRUE (counter),
+// PEXT (single and pair) and CNTP (predicate-as-counter):
+// https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+// A predicate-as-counter PN holds, in its low 16 bits, an element-size marker
+// (lowest set bit of PN[3:0]), an element count above it and an invert bit
+// (PN[15]). `size` is the encoded element size: log2 of its bytes.
+
+// VL (access kind 5) and one mask bit per vector byte below VL.
+fragment counter_prologue() -> (vl, active_mask, clear) {
+    let access = const 5 : bits<8>;
+    expand sve_vl_query(access) -> (vl);
+    let byte_shift = const 3 : bits<16>;
+    let pl = binop lshr(vl, byte_shift) : bits<16>;
+    let active_mask = const 0 : bits<256>;
+    let clear = const 0 : bits<1>;
+    static for bit in 0 .. 256 {
+        let position = const bit : bits<16>;
+        let in_pl = cmp ult(position, pl);
+        let active_mask = vec_insert(active_mask, in_pl, bit);
+    }
+}
+
+// Bits beyond the current VL keep their old value or become zero.
+fragment write_predicate(old: bits<256>, result: bits<256>, active_mask: bits<256>, register: const) {
+    let inactive = unop not(active_mask) : bits<256>;
+    let old_upper = binop and(old, inactive) : bits<256>;
+    let preserved = binop or(result, old_upper) : bits<256>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    let written = select(zero_upper, result, preserved);
+    write operand register <- written;
+}
+
+// CounterToPredicate field decode of PN<15:0> (also imported by the SME2
+// group units): the element size in bytes is the lowest set bit of PN<3:0>
+// (`esize`, clamped to 1 when PN<3:0> is zero, which is the all-false
+// `valid = 0` encoding); the element count is PN<14:0> >> (log2(esize) + 1)
+// restricted to the bits below log2(VL bytes); PN<15> inverts the predicate.
+fragment decode_counter(pn: value, vl: value) -> (esize, count, invert, vl_bytes, valid) {
+    let pn16 = trunc(pn) : bits<16>;
+    let esize = const 15 : bits<16>;
+    let esize = binop and(pn16, esize) : bits<16>;
+    let zero = const 0 : bits<16>;
+    let valid = cmp ne(esize, zero);
+    let scratch = unop neg(esize) : bits<16>;
+    let esize = binop and(esize, scratch) : bits<16>;
+    let one = const 1 : bits<16>;
+    let esize = select(valid, esize, one);
+    let esize = binop umax(esize, one) : bits<16>;
+    let shift = unop ctz(esize) : bits<16>;
+    let shift = binop add(shift, one) : bits<16>;
+    let bound = const 15 : bits<16>;
+    let shift = binop umin(shift, bound) : bits<16>;
+    let scratch = binop lshr(vl, one) : bits<16>;
+    let width = unop clz(scratch) : bits<16>;
+    let bound = const 16 : bits<16>;
+    let width = binop sub(bound, width) : bits<16>;
+    let bound = const 15 : bits<16>;
+    let width = binop umin(width, bound) : bits<16>;
+    let bound = binop shl(one, width) : bits<16>;
+    let bound = binop sub(bound, one) : bits<16>;
+    let count = binop and(pn16, bound) : bits<16>;
+    let count = binop lshr(count, shift) : bits<16>;
+    let invert = vec_extract(pn16, 15) : bits<1>;
+    let scratch = const 3 : bits<16>;
+    let vl_bytes = binop lshr(vl, scratch) : bits<16>;
+}
+
+// Whether predicate bit `bit` (a byte position) is an active element: it
+// must start an element (`bit % esize == 0`) whose index is below `count`,
+// XOR the inversion, and the counter must be valid.
+fragment counter_bit(bit: value, esize: value, count: value, invert: value, valid: value) -> (active) {
+    let element = binop udiv(bit, esize) : bits<16>;
+    let offset = const 1 : bits<16>;
+    let offset = binop sub(esize, offset) : bits<16>;
+    let offset = binop and(bit, offset) : bits<16>;
+    let zero = const 0 : bits<16>;
+    let aligned = cmp eq(offset, zero);
+    let below = cmp ult(element, count);
+    let below = binop xor(below, invert) : bits<1>;
+    let below = binop and(below, valid) : bits<1>;
+    let active = binop and(below, aligned) : bits<1>;
+}
+
+// One register of a WHILE pair: register `register` covers the predicate
+// bits from register * PL. Counting up, the first `count` elements are
+// active; counting down, the last `count` (from `remaining` onward).
+fragment while_pair_register(register: const, vl: bits<16>, active_mask: bits<256>, group: bits<16>, count: bits<16>, remaining: bits<16>, zero: bits<16>) {
+    let old = read operand register : bits<256>;
+    let result = const 0 : bits<256>;
+    let first = const register : bits<16>;
+    let byte_shift = const 3 : bits<16>;
+    let pl = binop lshr(vl, byte_shift) : bits<16>;
+    let first = binop mul(first, pl) : bits<16>;
+    static for bit in 0 .. 256 {
+        let position = const bit : bits<16>;
+        let position = binop add(position, first) : bits<16>;
+        let element = binop udiv(position, group) : bits<16>;
+        let misalign = const 1 : bits<16>;
+        let misalign = binop sub(group, misalign) : bits<16>;
+        let misalign = binop and(position, misalign) : bits<16>;
+        let aligned = cmp eq(misalign, zero);
+        static if descending {
+            let set = cmp uge(element, remaining);
+        } else {
+            let set = cmp ult(element, count);
+        }
+        let in_vl = vec_extract(active_mask, bit) : bits<1>;
+        let set = binop and(set, aligned) : bits<1>;
+        let set = binop and(set, in_vl) : bits<1>;
+        let result = vec_insert(result, set, bit);
+    }
+    expand write_predicate(old, result, active_mask, register);
+}
+
+// WHILE<cc> Xn, Xm: count the leading elements, up to `multiplier` vectors
+// of `size` elements, for which `Holds(Xn, Xm)` stays true while Xn steps
+// up by one (or down for GT/GE/HI/HS). NZCV: N = descending ? all : some,
+// Z = none, C = descending ? none : not all, V = 0. The predicate-as-counter
+// form writes the count to PN; the pair form expands it to two predicates.
+template while_counter<Holds: cmp>(size: width, descending: width, pair: width, multiplier: width) @identity("aarch64.sve.predicate.counter") @no_hoist {
+    expand counter_prologue() -> (vl, active_mask, clear);
+    let element_size = const lit(shl(8, size)) : bits<16>;
+    let limit = binop udiv(vl, element_size) : bits<16>;
+    let factor = const multiplier : bits<16>;
+    let limit = binop mul(limit, factor) : bits<16>;
+    let counter = read operand add(pair, 1) : bits<64>;
+    let bound = read operand add(pair, 2) : bits<64>;
+    let holds = const 1 : bits<1>;
+    let count = const 0 : bits<16>;
+    let step = const 1 : bits<64>;
+    let zero = const 0 : bits<16>;
+    static for element in 0 .. lit(div(mul(multiplier, 2048), shl(8, size))) {
+        let index = const element : bits<16>;
+        let in_limit = cmp ult(index, limit);
+        let test = cmp Holds(counter, bound);
+        let holds = binop and(holds, test) : bits<1>;
+        let active = binop and(holds, in_limit) : bits<1>;
+        let increment = zext(active) : bits<16>;
+        let count = binop add(count, increment) : bits<16>;
+        static if descending {
+            let counter = binop sub(counter, step) : bits<64>;
+        } else {
+            let counter = binop add(counter, step) : bits<64>;
+        }
+    }
+    let none = cmp eq(count, zero);
+    let all = cmp eq(count, limit);
+    let some = unop not(none) : bits<1>;
+    let partial = unop not(all) : bits<1>;
+    static if descending {
+        write flag sign <- all;
+    } else {
+        write flag sign <- some;
+    }
+    write flag zero <- none;
+    static if descending {
+        write flag carry <- none;
+    } else {
+        write flag carry <- partial;
+    }
+    write flag overflow <- clear;
+    static if pair {
+        let group = const lit(shl(1, size)) : bits<16>;
+        let remaining = binop sub(limit, count) : bits<16>;
+        expand while_pair_register(0, vl, active_mask, group, count, remaining, zero);
+        expand while_pair_register(1, vl, active_mask, group, count, remaining, zero);
+    } else {
+        // PN = invert << 15 | count << (size + 1) | size marker; counting
+        // down stores the inactive leading count with the invert bit set,
+        // and no active element encodes as zero.
+        let old = read operand 0 : bits<256>;
+        let result = const 0 : bits<256>;
+        static if descending {
+            let encoded = binop sub(limit, count) : bits<16>;
+        } else {
+            let encoded = select(all, zero, count);
+        }
+        let count_shift = const lit(add(size, 1)) : bits<16>;
+        let encoded = binop shl(encoded, count_shift) : bits<16>;
+        let size_marker = const lit(shl(1, size)) : bits<16>;
+        let encoded = binop or(encoded, size_marker) : bits<16>;
+        let invert = const 32768 : bits<16>;
+        static if descending {
+            // The select is dead: the invert bit is always set counting down.
+            let invert = select(clear, invert, zero);
+            let invert = const 32768 : bits<16>;
+        } else {
+            let invert = select(all, invert, zero);
+        }
+        let encoded = binop or(encoded, invert) : bits<16>;
+        let encoded = select(none, zero, encoded);
+        let result = vec_insert(result, encoded, 0);
+        expand write_predicate(old, result, active_mask, 0);
+    }
+    finish fallthrough;
+}
+
+// PTRUE PNd.T: invert set with a zero count, i.e. every element active.
+template ptrue(size: width) @identity("aarch64.sve.predicate.counter") @no_hoist {
+    expand counter_prologue() -> (vl, active_mask, clear);
+    let old = read operand 0 : bits<256>;
+    let result = const 0 : bits<256>;
+    let all_active = const lit(add(32768, shl(1, size))) : bits<16>;
+    let result = vec_insert(result, all_active, 0);
+    expand write_predicate(old, result, active_mask, 0);
+    finish fallthrough;
+}
+
+// One destination of PEXT: predicate part `part` of the counter, i.e. the
+// counter bits from part * PL (VL in bytes).
+fragment extract_register(register: const, part: const, active_mask: bits<256>, vl_bytes: bits<16>, esize: bits<16>, count: bits<16>, invert: bits<1>, valid: bits<1>) {
+    let old = read operand register : bits<256>;
+    let result = const 0 : bits<256>;
+    let first = const part : bits<16>;
+    let first = binop mul(first, vl_bytes) : bits<16>;
+    static for bit in 0 .. 256 {
+        let position = const bit : bits<16>;
+        let position = binop add(position, first) : bits<16>;
+        expand counter_bit(position, esize, count, invert, valid) -> (set);
+        let in_vl = vec_extract(active_mask, bit) : bits<1>;
+        let set = binop and(set, in_vl) : bits<1>;
+        let result = vec_insert(result, set, bit);
+    }
+    expand write_predicate(old, result, active_mask, register);
+}
+
+// PEXT Pd, PNn[index] and PEXT { Pd1, Pd2 }, PNn[index]: expand predicate
+// part `index` (parts `2 * index` and `2 * index + 1` for the pair).
+template extract(pair: width, index: width) @identity("aarch64.sve.predicate.counter") @no_hoist {
+    expand counter_prologue() -> (vl, active_mask, clear);
+    let raw = read operand add(pair, 1) : bits<256>;
+    expand decode_counter(raw, vl) -> (esize, count, invert, vl_bytes, valid);
+    expand extract_register(0, lit(mul(index, add(pair, 1))), active_mask, vl_bytes, esize, count, invert, valid);
+    static if pair {
+        expand extract_register(1, lit(add(mul(index, 2), 1)), active_mask, vl_bytes, esize, count, invert, valid);
+    }
+    finish fallthrough;
+}
+
+// CNTP Xd, PNn.T, VLx2/VLx4: active elements among the first `multiplier`
+// vectors' worth of the counter.
+template count_active(size: width, multiplier: width) @identity("aarch64.sve.predicate.counter") @no_hoist {
+    expand counter_prologue() -> (vl, active_mask, clear);
+    let raw = read operand 1 : bits<256>;
+    expand decode_counter(raw, vl) -> (esize, count, invert, vl_bytes, valid);
+    let limit = const multiplier : bits<16>;
+    let limit = binop mul(limit, vl_bytes) : bits<16>;
+    let total = const 0 : bits<64>;
+    let one = const 1 : bits<64>;
+    let nothing = const 0 : bits<64>;
+    static for element in 0 .. lit(div(8192, shl(8, size))) {
+        let position = const mul(element, lit(shl(1, size))) : bits<16>;
+        let in_limit = cmp ult(position, limit);
+        expand counter_bit(position, esize, count, invert, valid) -> (set);
+        let set = binop and(set, in_limit) : bits<1>;
+        let increment = select(set, one, nothing);
+        let total = binop add(total, increment) : bits<64>;
+    }
+    write operand 0 <- total;
+    finish fallthrough;
+}
+
+program PTRUE_B route "PTRUE.b" = ptrue(0);
+program PTRUE_H route "PTRUE.h" = ptrue(1);
+program PTRUE_S route "PTRUE.s" = ptrue(2);
+program PTRUE_D route "PTRUE.d" = ptrue(3);
+
+program PEXT_0 route "PEXT.0" = extract(0, 0);
+program PEXT_1 route "PEXT.1" = extract(0, 1);
+program PEXT_2 route "PEXT.2" = extract(0, 2);
+program PEXT_3 route "PEXT.3" = extract(0, 3);
+program PEXT_PAIR_0 route "PEXT.pair.0" = extract(1, 0);
+program PEXT_PAIR_1 route "PEXT.pair.1" = extract(1, 1);
+
+program CNTP_B_VLX2 route "CNTP.b.vlx2" = count_active(0, 2);
+program CNTP_B_VLX4 route "CNTP.b.vlx4" = count_active(0, 4);
+program CNTP_H_VLX2 route "CNTP.h.vlx2" = count_active(1, 2);
+program CNTP_H_VLX4 route "CNTP.h.vlx4" = count_active(1, 4);
+program CNTP_S_VLX2 route "CNTP.s.vlx2" = count_active(2, 2);
+program CNTP_S_VLX4 route "CNTP.s.vlx4" = count_active(2, 4);
+program CNTP_D_VLX2 route "CNTP.d.vlx2" = count_active(3, 2);
+program CNTP_D_VLX4 route "CNTP.d.vlx4" = count_active(3, 4);
+
+program WHILELT_B_VLX2 route "WHILELT.b.vlx2" = while_counter<slt>(0, 0, 0, 2);
+program WHILELT_B_VLX4 route "WHILELT.b.vlx4" = while_counter<slt>(0, 0, 0, 4);
+program WHILELT_B_PAIR route "WHILELT.b.pair" = while_counter<slt>(0, 0, 1, 2);
+program WHILELT_H_VLX2 route "WHILELT.h.vlx2" = while_counter<slt>(1, 0, 0, 2);
+program WHILELT_H_VLX4 route "WHILELT.h.vlx4" = while_counter<slt>(1, 0, 0, 4);
+program WHILELT_H_PAIR route "WHILELT.h.pair" = while_counter<slt>(1, 0, 1, 2);
+program WHILELT_S_VLX2 route "WHILELT.s.vlx2" = while_counter<slt>(2, 0, 0, 2);
+program WHILELT_S_VLX4 route "WHILELT.s.vlx4" = while_counter<slt>(2, 0, 0, 4);
+program WHILELT_S_PAIR route "WHILELT.s.pair" = while_counter<slt>(2, 0, 1, 2);
+program WHILELT_D_VLX2 route "WHILELT.d.vlx2" = while_counter<slt>(3, 0, 0, 2);
+program WHILELT_D_VLX4 route "WHILELT.d.vlx4" = while_counter<slt>(3, 0, 0, 4);
+program WHILELT_D_PAIR route "WHILELT.d.pair" = while_counter<slt>(3, 0, 1, 2);
+
+program WHILELE_B_VLX2 route "WHILELE.b.vlx2" = while_counter<sle>(0, 0, 0, 2);
+program WHILELE_B_VLX4 route "WHILELE.b.vlx4" = while_counter<sle>(0, 0, 0, 4);
+program WHILELE_B_PAIR route "WHILELE.b.pair" = while_counter<sle>(0, 0, 1, 2);
+program WHILELE_H_VLX2 route "WHILELE.h.vlx2" = while_counter<sle>(1, 0, 0, 2);
+program WHILELE_H_VLX4 route "WHILELE.h.vlx4" = while_counter<sle>(1, 0, 0, 4);
+program WHILELE_H_PAIR route "WHILELE.h.pair" = while_counter<sle>(1, 0, 1, 2);
+program WHILELE_S_VLX2 route "WHILELE.s.vlx2" = while_counter<sle>(2, 0, 0, 2);
+program WHILELE_S_VLX4 route "WHILELE.s.vlx4" = while_counter<sle>(2, 0, 0, 4);
+program WHILELE_S_PAIR route "WHILELE.s.pair" = while_counter<sle>(2, 0, 1, 2);
+program WHILELE_D_VLX2 route "WHILELE.d.vlx2" = while_counter<sle>(3, 0, 0, 2);
+program WHILELE_D_VLX4 route "WHILELE.d.vlx4" = while_counter<sle>(3, 0, 0, 4);
+program WHILELE_D_PAIR route "WHILELE.d.pair" = while_counter<sle>(3, 0, 1, 2);
+
+program WHILELO_B_VLX2 route "WHILELO.b.vlx2" = while_counter<ult>(0, 0, 0, 2);
+program WHILELO_B_VLX4 route "WHILELO.b.vlx4" = while_counter<ult>(0, 0, 0, 4);
+program WHILELO_B_PAIR route "WHILELO.b.pair" = while_counter<ult>(0, 0, 1, 2);
+program WHILELO_H_VLX2 route "WHILELO.h.vlx2" = while_counter<ult>(1, 0, 0, 2);
+program WHILELO_H_VLX4 route "WHILELO.h.vlx4" = while_counter<ult>(1, 0, 0, 4);
+program WHILELO_H_PAIR route "WHILELO.h.pair" = while_counter<ult>(1, 0, 1, 2);
+program WHILELO_S_VLX2 route "WHILELO.s.vlx2" = while_counter<ult>(2, 0, 0, 2);
+program WHILELO_S_VLX4 route "WHILELO.s.vlx4" = while_counter<ult>(2, 0, 0, 4);
+program WHILELO_S_PAIR route "WHILELO.s.pair" = while_counter<ult>(2, 0, 1, 2);
+program WHILELO_D_VLX2 route "WHILELO.d.vlx2" = while_counter<ult>(3, 0, 0, 2);
+program WHILELO_D_VLX4 route "WHILELO.d.vlx4" = while_counter<ult>(3, 0, 0, 4);
+program WHILELO_D_PAIR route "WHILELO.d.pair" = while_counter<ult>(3, 0, 1, 2);
+
+program WHILELS_B_VLX2 route "WHILELS.b.vlx2" = while_counter<ule>(0, 0, 0, 2);
+program WHILELS_B_VLX4 route "WHILELS.b.vlx4" = while_counter<ule>(0, 0, 0, 4);
+program WHILELS_B_PAIR route "WHILELS.b.pair" = while_counter<ule>(0, 0, 1, 2);
+program WHILELS_H_VLX2 route "WHILELS.h.vlx2" = while_counter<ule>(1, 0, 0, 2);
+program WHILELS_H_VLX4 route "WHILELS.h.vlx4" = while_counter<ule>(1, 0, 0, 4);
+program WHILELS_H_PAIR route "WHILELS.h.pair" = while_counter<ule>(1, 0, 1, 2);
+program WHILELS_S_VLX2 route "WHILELS.s.vlx2" = while_counter<ule>(2, 0, 0, 2);
+program WHILELS_S_VLX4 route "WHILELS.s.vlx4" = while_counter<ule>(2, 0, 0, 4);
+program WHILELS_S_PAIR route "WHILELS.s.pair" = while_counter<ule>(2, 0, 1, 2);
+program WHILELS_D_VLX2 route "WHILELS.d.vlx2" = while_counter<ule>(3, 0, 0, 2);
+program WHILELS_D_VLX4 route "WHILELS.d.vlx4" = while_counter<ule>(3, 0, 0, 4);
+program WHILELS_D_PAIR route "WHILELS.d.pair" = while_counter<ule>(3, 0, 1, 2);
+
+program WHILEGT_B_VLX2 route "WHILEGT.b.vlx2" = while_counter<sgt>(0, 1, 0, 2);
+program WHILEGT_B_VLX4 route "WHILEGT.b.vlx4" = while_counter<sgt>(0, 1, 0, 4);
+program WHILEGT_B_PAIR route "WHILEGT.b.pair" = while_counter<sgt>(0, 1, 1, 2);
+program WHILEGT_H_VLX2 route "WHILEGT.h.vlx2" = while_counter<sgt>(1, 1, 0, 2);
+program WHILEGT_H_VLX4 route "WHILEGT.h.vlx4" = while_counter<sgt>(1, 1, 0, 4);
+program WHILEGT_H_PAIR route "WHILEGT.h.pair" = while_counter<sgt>(1, 1, 1, 2);
+program WHILEGT_S_VLX2 route "WHILEGT.s.vlx2" = while_counter<sgt>(2, 1, 0, 2);
+program WHILEGT_S_VLX4 route "WHILEGT.s.vlx4" = while_counter<sgt>(2, 1, 0, 4);
+program WHILEGT_S_PAIR route "WHILEGT.s.pair" = while_counter<sgt>(2, 1, 1, 2);
+program WHILEGT_D_VLX2 route "WHILEGT.d.vlx2" = while_counter<sgt>(3, 1, 0, 2);
+program WHILEGT_D_VLX4 route "WHILEGT.d.vlx4" = while_counter<sgt>(3, 1, 0, 4);
+program WHILEGT_D_PAIR route "WHILEGT.d.pair" = while_counter<sgt>(3, 1, 1, 2);
+
+program WHILEGE_B_VLX2 route "WHILEGE.b.vlx2" = while_counter<sge>(0, 1, 0, 2);
+program WHILEGE_B_VLX4 route "WHILEGE.b.vlx4" = while_counter<sge>(0, 1, 0, 4);
+program WHILEGE_B_PAIR route "WHILEGE.b.pair" = while_counter<sge>(0, 1, 1, 2);
+program WHILEGE_H_VLX2 route "WHILEGE.h.vlx2" = while_counter<sge>(1, 1, 0, 2);
+program WHILEGE_H_VLX4 route "WHILEGE.h.vlx4" = while_counter<sge>(1, 1, 0, 4);
+program WHILEGE_H_PAIR route "WHILEGE.h.pair" = while_counter<sge>(1, 1, 1, 2);
+program WHILEGE_S_VLX2 route "WHILEGE.s.vlx2" = while_counter<sge>(2, 1, 0, 2);
+program WHILEGE_S_VLX4 route "WHILEGE.s.vlx4" = while_counter<sge>(2, 1, 0, 4);
+program WHILEGE_S_PAIR route "WHILEGE.s.pair" = while_counter<sge>(2, 1, 1, 2);
+program WHILEGE_D_VLX2 route "WHILEGE.d.vlx2" = while_counter<sge>(3, 1, 0, 2);
+program WHILEGE_D_VLX4 route "WHILEGE.d.vlx4" = while_counter<sge>(3, 1, 0, 4);
+program WHILEGE_D_PAIR route "WHILEGE.d.pair" = while_counter<sge>(3, 1, 1, 2);
+
+program WHILEHI_B_VLX2 route "WHILEHI.b.vlx2" = while_counter<ugt>(0, 1, 0, 2);
+program WHILEHI_B_VLX4 route "WHILEHI.b.vlx4" = while_counter<ugt>(0, 1, 0, 4);
+program WHILEHI_B_PAIR route "WHILEHI.b.pair" = while_counter<ugt>(0, 1, 1, 2);
+program WHILEHI_H_VLX2 route "WHILEHI.h.vlx2" = while_counter<ugt>(1, 1, 0, 2);
+program WHILEHI_H_VLX4 route "WHILEHI.h.vlx4" = while_counter<ugt>(1, 1, 0, 4);
+program WHILEHI_H_PAIR route "WHILEHI.h.pair" = while_counter<ugt>(1, 1, 1, 2);
+program WHILEHI_S_VLX2 route "WHILEHI.s.vlx2" = while_counter<ugt>(2, 1, 0, 2);
+program WHILEHI_S_VLX4 route "WHILEHI.s.vlx4" = while_counter<ugt>(2, 1, 0, 4);
+program WHILEHI_S_PAIR route "WHILEHI.s.pair" = while_counter<ugt>(2, 1, 1, 2);
+program WHILEHI_D_VLX2 route "WHILEHI.d.vlx2" = while_counter<ugt>(3, 1, 0, 2);
+program WHILEHI_D_VLX4 route "WHILEHI.d.vlx4" = while_counter<ugt>(3, 1, 0, 4);
+program WHILEHI_D_PAIR route "WHILEHI.d.pair" = while_counter<ugt>(3, 1, 1, 2);
+
+program WHILEHS_B_VLX2 route "WHILEHS.b.vlx2" = while_counter<uge>(0, 1, 0, 2);
+program WHILEHS_B_VLX4 route "WHILEHS.b.vlx4" = while_counter<uge>(0, 1, 0, 4);
+program WHILEHS_B_PAIR route "WHILEHS.b.pair" = while_counter<uge>(0, 1, 1, 2);
+program WHILEHS_H_VLX2 route "WHILEHS.h.vlx2" = while_counter<uge>(1, 1, 0, 2);
+program WHILEHS_H_VLX4 route "WHILEHS.h.vlx4" = while_counter<uge>(1, 1, 0, 4);
+program WHILEHS_H_PAIR route "WHILEHS.h.pair" = while_counter<uge>(1, 1, 1, 2);
+program WHILEHS_S_VLX2 route "WHILEHS.s.vlx2" = while_counter<uge>(2, 1, 0, 2);
+program WHILEHS_S_VLX4 route "WHILEHS.s.vlx4" = while_counter<uge>(2, 1, 0, 4);
+program WHILEHS_S_PAIR route "WHILEHS.s.pair" = while_counter<uge>(2, 1, 1, 2);
+program WHILEHS_D_VLX2 route "WHILEHS.d.vlx2" = while_counter<uge>(3, 1, 0, 2);
+program WHILEHS_D_VLX4 route "WHILEHS.d.vlx4" = while_counter<uge>(3, 1, 0, 4);
+program WHILEHS_D_PAIR route "WHILEHS.d.pair" = while_counter<uge>(3, 1, 1, 2);

@@ -1,0 +1,539 @@
+language asem 1.0;
+module x86.monitor_wait;
+import "registers.asem";
+
+// Address-range monitoring and timed waits. The armed monitor, the C-state
+// selection, the wake events, and the OS time limit (IA32_UMWAIT_CONTROL) are
+// microarchitectural/environment state, so each instruction is a structured
+// boundary whose every architectural edge is explicit: the decoded or implicit
+// address/hint/extension/deadline registers are inputs, the monitored line is a
+// may-fault access to the data space (MONITOR is checked like a load for
+// segment and page faults), and the WAITPKG status is the carry flag.
+//
+// A wait always resumes at the next instruction (an interrupt that wakes it is
+// delivered *after* the instruction), so control is fall-through.
+
+// MONITOR: rAX (address size) is the effective address of the range, ECX the
+// extensions (must be zero, else #GP), EDX the hints. CPL > 0 without the
+// ring-3 enable is #UD.
+opaque intrinsic monitor_arm {
+    identity: "x86.monitor";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, value, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: normal_data;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// MONITORX (AMD): the MONITOR operand contract at any privilege level.
+opaque intrinsic monitorx_arm {
+    identity: "x86.monitorx";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, value, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: normal_data;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// MWAIT: EAX hints (target C-state), ECX extensions (bit 0: interrupts
+// break the wait even when masked).
+opaque intrinsic mwait_state {
+    identity: "x86.mwait";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value, value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: may {
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// MWAITX (AMD): EAX hints, ECX extensions (bit 1 enables the timer), EBX the
+// maximum wait in TSC-rate ticks.
+opaque intrinsic mwaitx_state {
+    identity: "x86.mwaitx";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value, value, value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: may {
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// UMONITOR r16/r32/r64: the register (address-size wide) is the effective
+// address of the monitored range in DS.
+opaque intrinsic umonitor_arm {
+    identity: "x86.umonitor";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: normal_data;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// UMWAIT r32: the register's bit 0 selects C0.1/C0.2 (bits 31:1 reserved,
+// #GP), EDX:EAX is the TSC deadline. The output is the CF result: 1 when the
+// wait ended because the OS time limit expired.
+opaque intrinsic umwait_state {
+    identity: "x86.umwait";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value, value, value);
+    outputs: (predicate unknown);
+    registers: ();
+    memory: none;
+    faults: may {
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// TPAUSE r32: the UMWAIT contract without an armed monitor.
+opaque intrinsic tpause_state {
+    identity: "x86.tpause";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value, value, value);
+    outputs: (predicate unknown);
+    registers: ();
+    memory: none;
+    faults: may {
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+template monitor() {
+    let address = read reg RAX : bits<addr_width>;
+    let extensions = read reg RCX : bits<32>;
+    let hints = read reg RDX : bits<32>;
+    opaque () = monitor_arm(address, extensions, hints) : bits<1>;
+    finish fallthrough;
+}
+
+template monitorx() {
+    let address = read reg RAX : bits<addr_width>;
+    let extensions = read reg RCX : bits<32>;
+    let hints = read reg RDX : bits<32>;
+    opaque () = monitorx_arm(address, extensions, hints) : bits<1>;
+    finish fallthrough;
+}
+
+template mwait() {
+    let hints = read reg RAX : bits<32>;
+    let extensions = read reg RCX : bits<32>;
+    opaque () = mwait_state(hints, extensions) : bits<1>;
+    finish fallthrough;
+}
+
+template mwaitx() {
+    let hints = read reg RAX : bits<32>;
+    let extensions = read reg RCX : bits<32>;
+    let timeout = read reg RBX : bits<32>;
+    opaque () = mwaitx_state(hints, extensions, timeout) : bits<1>;
+    finish fallthrough;
+}
+
+template umonitor() {
+    let address = read operand 0 : bits<operand_width(0)>;
+    opaque () = umonitor_arm(address) : bits<1>;
+    finish fallthrough;
+}
+
+// The control word is the register's low 32 bits; the r64 spelling is the same
+// instruction with REX.W ignored.
+fragment wait_control() -> (control, deadline_low, deadline_high) {
+    static if operand_width(0) >= 64 {
+        let wide = read operand 0 : bits<64>;
+        let control = trunc(wide) : bits<32>;
+    } else {
+        let control = read operand 0 : bits<32>;
+    }
+    let deadline_low = read reg RAX : bits<32>;
+    let deadline_high = read reg RDX : bits<32>;
+}
+
+// CF reports an OS-time-limit wake; OF, SF, ZF, AF and PF are cleared.
+template umwait() {
+    let (control, deadline_low, deadline_high) = wait_control();
+    opaque (expired) = umwait_state(control, deadline_low, deadline_high) : bits<1>;
+    flags {
+        carry     <- expired;
+        zero      <- 0;
+        sign      <- 0;
+        parity    <- 0;
+        overflow  <- 0;
+        aux_carry <- 0;
+    }
+    finish fallthrough;
+}
+
+template tpause() {
+    let (control, deadline_low, deadline_high) = wait_control();
+    opaque (expired) = tpause_state(control, deadline_low, deadline_high) : bits<1>;
+    flags {
+        carry     <- expired;
+        zero      <- 0;
+        sign      <- 0;
+        parity    <- 0;
+        overflow  <- 0;
+        aux_carry <- 0;
+    }
+    finish fallthrough;
+}
+
+program MONITOR route "MONITOR" = monitor();
+program MONITORX route "MONITORX" = monitorx();
+program MWAIT route "MWAIT" = mwait();
+program MWAITX route "MWAITX" = mwaitx();
+program UMONITOR route "UMONITOR" = umonitor();
+program UMWAIT route "UMWAIT" = umwait();
+program TPAUSE route "TPAUSE" = tpause();
+
+// MONITOR's address-size variants: rAX at the address size is the monitored address,
+// ECX the extensions and EDX the hints. The 16-bit address size is reachable
+// only where 16 bits is the default or 67h selects it; a 32-bit address size
+// is reachable in every mode.
+form MONITOR_W for MONITOR {
+    decoder "Monitorw";
+    family legacy;
+    modes(16, 32);
+    features(monitor);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+
+form MONITOR_D for MONITOR {
+    decoder "Monitord";
+    family legacy;
+    modes(16, 32, 64);
+    features(monitor);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+
+form MONITOR_Q for MONITOR {
+    decoder "Monitorq";
+    family legacy;
+    modes(64);
+    features(monitor);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+
+form MWAIT for MWAIT {
+    decoder "Mwait";
+    family legacy;
+    modes(16, 32, 64);
+    features(monitor);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RCX" reg read gpr : bits<32>;
+}
+
+// MONITORX's address-size variants: rAX at the address size is the monitored address,
+// ECX the extensions and EDX the hints. The 16-bit address size is reachable
+// only where 16 bits is the default or 67h selects it; a 32-bit address size
+// is reachable in every mode.
+form MONITORX_W for MONITORX {
+    decoder "Monitorxw";
+    family legacy;
+    modes(16, 32);
+    features(monitorx);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+
+form MONITORX_D for MONITORX {
+    decoder "Monitorxd";
+    family legacy;
+    modes(16, 32, 64);
+    features(monitorx);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+
+form MONITORX_Q for MONITORX {
+    decoder "Monitorxq";
+    family legacy;
+    modes(64);
+    features(monitorx);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+
+form MWAITX for MWAITX {
+    decoder "Mwaitx";
+    family legacy;
+    modes(16, 32, 64);
+    features(monitorx);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "RBX" reg read gpr : bits<32>;
+}
+
+// TPAUSE/UMWAIT: the register operand is the control word (REX.W ignored), EDX:EAX
+// the TSC deadline; CF reports an OS time-limit wake, the other status flags
+// are cleared.
+form TPAUSE_R32 for TPAUSE {
+    decoder "Tpause_r32";
+    family legacy;
+    modes(16, 32, 64);
+    features(waitpkg);
+    lowering system;
+    operand 0 read reg gpr : bits<32>;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+}
+
+form TPAUSE_R64 for TPAUSE {
+    decoder "Tpause_r64";
+    family legacy;
+    modes(64);
+    features(waitpkg);
+    lowering system;
+    operand 0 read reg gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+}
+
+// UMONITOR's register operand is the monitored address at the address size.
+form UMONITOR_R16 for UMONITOR {
+    decoder "Umonitor_r16";
+    family legacy;
+    modes(16, 32);
+    features(waitpkg);
+    lowering system;
+    operand 0 read reg gpr : bits<16>;
+}
+
+form UMONITOR_R32 for UMONITOR {
+    decoder "Umonitor_r32";
+    family legacy;
+    modes(16, 32, 64);
+    features(waitpkg);
+    lowering system;
+    operand 0 read reg gpr : bits<32>;
+}
+
+form UMONITOR_R64 for UMONITOR {
+    decoder "Umonitor_r64";
+    family legacy;
+    modes(64);
+    features(waitpkg);
+    lowering system;
+    operand 0 read reg gpr : bits<64>;
+}
+
+form UMWAIT_R32 for UMWAIT {
+    decoder "Umwait_r32";
+    family legacy;
+    modes(16, 32, 64);
+    features(waitpkg);
+    lowering system;
+    operand 0 read reg gpr : bits<32>;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+}
+
+form UMWAIT_R64 for UMWAIT {
+    decoder "Umwait_r64";
+    family legacy;
+    modes(64);
+    features(waitpkg);
+    lowering system;
+    operand 0 read reg gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+}

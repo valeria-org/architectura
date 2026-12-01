@@ -1,0 +1,16 @@
+# Asem has no tree-sitter grammar. All highlighting comes from the language
+# server's semantic tokens (see semantic_token_rules.json), which is why this
+# language deliberately declares no `grammar`.
+name = "Asem"
+code_fence_block_name = "asem"
+path_suffixes = ["asem"]
+line_comments = ["// "]
+block_comment = ["/* ", " */"]
+autoclose_before = ";:,=}])>"
+tab_size = 4
+hard_tabs = false
+brackets = [
+    { start = "{", end = "}", close = true, newline = true },
+    { start = "(", end = ")", close = true, newline = false },
+    { start = "\"", end = "\"", close = true, newline = false },
+]

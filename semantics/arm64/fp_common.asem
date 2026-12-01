@@ -1,0 +1,317 @@
+language asem 1.0;
+module arm64.fp_common;
+import "registers.asem";
+// Shared FP declarations: the control, access and operation bindings used by
+// more than one scalar, SVE, SME, BF16 or FP8 unit (FPCR and FPSR come from
+// `registers.asem`). Imported by those units; this file defines no programs.
+
+// Effective FPCR controls (AH, merging, FIZ) as the guest resolves them: read
+// by FPRoundInt, the scalar/AdvSIMD compares and min/max, and FJCVTZS.
+opaque intrinsic round_controls {
+    identity: "aarch64.fp.round.controls";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, opaque_primitive);
+    };
+}
+
+// FPCR with the AFP-only AH/FIZ/NEP bits cleared when FEAT_AFP is absent, and
+// UFE cleared when streaming without FA64 (an exact tiny result cannot trap).
+opaque intrinsic bfloat_controls {
+    identity: "aarch64.fp.bfloat.controls";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, opaque_primitive);
+    };
+}
+
+// Effective FPCR (AH/FIZ/NEP per FEAT_AFP support).
+opaque intrinsic compare_controls {
+    identity: "aarch64.sve.fp.compare.controls";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+// Effective FPCR: AFP bits cleared when absent, EBF cleared when EBF16 is.
+opaque intrinsic bfloat_arithmetic_controls {
+    identity: "aarch64.fp.bfloat.arithmetic.controls";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, opaque_primitive);
+    };
+}
+
+// FP8 arithmetic access. Selector: family 0 FMA, 1 DOT2, 2 DOT4, 3 matrix16,
+// 4 matrix32; mode in bits 8..9 (0 fixed Advanced SIMD, 1 SVE, 2 SME ZA);
+// bit 10 indexed; bit 11 32-bit destination. Inputs the selector and PSTATE.SM;
+// returns VL (SVL for SME) after CheckFPMREnabled and the family's
+// feature/access checks (SVE matrix forms check NonStreaming).
+opaque intrinsic fp8_access {
+    identity: "aarch64.fp8.arithmetic.access";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// FP8DotAddFP{M,E*8}: products E, effective FPCR, FPMR, the M-bit
+// accumulator and the two E-byte FP8 vectors; returns M bits.
+opaque intrinsic fp8_dot_add {
+    identity: "aarch64.fp8.dot_add";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+// FP min/max: whether a conditional underflow (`conditional_uf`) is reported
+// under the guest's effective controls.
+opaque intrinsic underflow_enabled {
+    identity: "aarch64.fp.minmax.underflow_enabled";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, opaque_primitive);
+    };
+}
+
+// Effective sign-manipulation controls from the relevant FPCR bits.
+opaque intrinsic sign_controls {
+    identity: "aarch64.fp.sign.controls";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, opaque_primitive);
+    };
+}
+
+// Selector: 0 BFAdd, 1 BFSub, 2 BFMul, 3 BFMulAdd, 4 BFMax, 5 BFMin,
+// 6 BFMaxNum, 7 BFMinNum, 8 BFDotAdd, 9 BFMulAddH, 10/11 BFMaxNum/BFMinNum
+// with altfp=false (BFCLAMP). Inputs: selector:u8, flags:u16 (bit0 ZA, bit1
+// product subtraction), effective FPCR:u32, accumulator, A, B (BFDotAdd takes
+// packed BF16 pairs). Output:u64, low word the result (BF16 zero-extended),
+// high word the ARM cumulative status. Pure and non-trapping.
+opaque intrinsic bfloat_operation {
+    identity: "aarch64.fp.bfloat.operation";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+// Flags bit 0 vector group, bit 1 scalable absolute min/max, bit 2 fixed SIMD.
+// The binding checks SVE2/SME2 (or FAMINMAX) support, streaming restrictions
+// and ordinary FP access before the arithmetic.
+opaque intrinsic misc_access {
+    identity: "aarch64.fp.misc.access";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Effective AFP.AH for the SVE forms that negate or take an absolute value.
+fragment effective_ah() -> (fpcr, ah) {
+    let fpcr = read reg FPCR : bits<32>;
+    opaque (fpcr) = compare_controls(fpcr) : bits<32>;
+    let ah = vec_extract(fpcr, 1) : bits<1>;
+}
+
+// FPNeg (negate) or the sign-preserving identity under effective AFP.AH: a
+// NaN keeps its sign when AH is set. Without AH the sign bit is flipped
+// (negate) or kept (and with all-ones).
+fragment fp_sign_adjust(value: inout bits<elem_bits>, ah: bits<1>, negate: const) -> (mask, magnitude, nan) {
+    let mask = const mask(sub(elem_bits, 1)) : bits<elem_bits>;
+    let magnitude = binop and(value, mask) : bits<elem_bits>;
+    static if elem_bits_eq(16) {
+        let nan = const 0x7c00 : bits<elem_bits>;
+    } else {
+        static if elem_bits_eq(32) {
+            let nan = const 0x7f800000 : bits<elem_bits>;
+        } else {
+            let nan = const 0x7ff0000000000000 : bits<elem_bits>;
+        }
+    }
+    let nan = cmp ugt(magnitude, nan);
+    let nan = binop and(nan, ah) : bits<1>;
+    static if negate {
+        let mask = const shl(1, sub(elem_bits, 1)) : bits<elem_bits>;
+        let magnitude = binop xor(value, mask) : bits<elem_bits>;
+    } else {
+        let mask = snapshot(mask) : bits<elem_bits>;
+        let magnitude = binop and(value, mask) : bits<elem_bits>;
+    }
+    let value = select(nan, value, magnitude);
+}
+
+// One ARM status record per SVE lane: IEEE bits 0..4 and bit 5 moved to bit 7
+// (input denormal); inactive lanes record zero.
+fragment lane_status(status: bits<32>, active: bits<1>, trace: value) -> (k, record, high) {
+    let k = const 31 : bits<32>;
+    let record = binop and(status, k) : bits<32>;
+    let k = const 32 : bits<32>;
+    let high = binop and(status, k) : bits<32>;
+    let k = const 2 : bits<32>;
+    let high = binop shl(high, k) : bits<32>;
+    let record = binop or(record, high) : bits<32>;
+    let k = const 0 : bits<32>;
+    let record = select(active, record, k);
+    let trace = vec_insert(trace, record, lane);
+}

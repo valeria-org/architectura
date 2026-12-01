@@ -1,0 +1,677 @@
+language asem 1.0;
+module x86.avx_logic;
+
+// Plain AVX 3-operand whole-register bitwise logic. These explicit programs
+// reproduce the hand-written avx_wholereg! streams from
+// archsem-x86/src/programs.rs.
+template avx_wholereg<Op: binop>() {
+    let lhs    = read operand 1 : bits<operand_width(0)>;
+    let rhs    = read operand 2 : bits<operand_width(0)>;
+    let result = binop Op(lhs, rhs) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template avx_wholereg_andnot() {
+    let lhs    = read operand 1 : bits<operand_width(0)>;
+    let rhs    = read operand 2 : bits<operand_width(0)>;
+    let result = binop andnot(rhs, lhs) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// VANDPS/VANDPD/VORPS/VORPD/VXORPS/VXORPD/VANDNPS/VANDNPD share their rows
+// with the EVEX AVX512DQ encodings, which add a `{k1}{z}` element write mask
+// and an `m32bcst`/`m64bcst` memory broadcast.  Both are static: VEX encodings
+// (no broadcast, no write mask) resolve to exactly the `avx_wholereg` stream
+// above, while EVEX splats one element into the second source and merges or
+// zeroes per 32/64-bit element, as the VPANDD/Q programs in avx_int_basic do.
+// The operation itself is bitwise, so one whole-register binop serves every
+// element width.
+template avx_fp_logic<Op: binop>(elem_bits: width, log2_lanes: width) {
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    static if has_broadcast {
+        let scratch = read operand 2 : bits<elem_bits>;
+        let rhs = vec_broadcast(scratch) lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    } else {
+        let rhs = read operand 2 : bits<operand_width(0)>;
+    }
+    let scratch = binop Op(lhs, rhs) : bits<operand_width(0)>;
+    static if has_write_mask {
+        write masked operand 0 <- scratch lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    } else {
+        write operand 0 <- scratch;
+    }
+    finish fallthrough;
+}
+
+template avx_fp_logic_andnot(elem_bits: width, log2_lanes: width) {
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    static if has_broadcast {
+        let scratch = read operand 2 : bits<elem_bits>;
+        let rhs = vec_broadcast(scratch) lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    } else {
+        let rhs = read operand 2 : bits<operand_width(0)>;
+    }
+    let scratch = binop andnot(rhs, lhs) : bits<operand_width(0)>;
+    static if has_write_mask {
+        write masked operand 0 <- scratch lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    } else {
+        write operand 0 <- scratch;
+    }
+    finish fallthrough;
+}
+
+program VPAND  route "VPAND"  = avx_wholereg<and>();
+program VPOR   route "VPOR"   = avx_wholereg<or>();
+program VPXOR  route "VPXOR"  = avx_wholereg<xor>();
+program VPANDN route "VPANDN" = avx_wholereg_andnot();
+program VANDPS  route "VANDPS"  = avx_fp_logic<and>(32, 5);
+program VANDPD  route "VANDPD"  = avx_fp_logic<and>(64, 6);
+program VORPS   route "VORPS"   = avx_fp_logic<or>(32, 5);
+program VORPD   route "VORPD"   = avx_fp_logic<or>(64, 6);
+program VXORPS  route "VXORPS"  = avx_fp_logic<xor>(32, 5);
+program VXORPD  route "VXORPD"  = avx_fp_logic<xor>(64, 6);
+program VANDNPS route "VANDNPS" = avx_fp_logic_andnot(32, 5);
+program VANDNPD route "VANDNPD" = avx_fp_logic_andnot(64, 6);
+
+form VPAND_XMM_XMM_XMMM128 for VPAND {
+    decoder "VEX_Vpand_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(AVX);
+    lowering alu_and;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+
+form VPAND_YMM_YMM_YMMM256 for VPAND {
+    decoder "VEX_Vpand_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(AVX2);
+    lowering alu_and;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+
+form VPOR_XMM_XMM_XMMM128 for VPOR {
+    decoder "VEX_Vpor_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(AVX);
+    lowering alu_or;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+
+form VPOR_YMM_YMM_YMMM256 for VPOR {
+    decoder "VEX_Vpor_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(AVX2);
+    lowering alu_or;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+
+form VPXOR_XMM_XMM_XMMM128 for VPXOR {
+    decoder "VEX_Vpxor_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(AVX);
+    lowering alu_xor;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+
+form VPXOR_YMM_YMM_YMMM256 for VPXOR {
+    decoder "VEX_Vpxor_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(AVX2);
+    lowering alu_xor;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+
+form VPANDN_XMM_XMM_XMMM128 for VPANDN {
+    decoder "VEX_Vpandn_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(AVX);
+    lowering alu_andnot;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+
+form VPANDN_YMM_YMM_YMMM256 for VPANDN {
+    decoder "VEX_Vpandn_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(AVX2);
+    lowering alu_andnot;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+
+form VANDPS_XMM_XMM_XMMM128 for VANDPS {
+    decoder "VEX_Vandps_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(AVX);
+    lowering alu_and;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VANDPS_YMM_YMM_YMMM256 for VANDPS {
+    decoder "VEX_Vandps_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(AVX);
+    lowering alu_and;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VANDPS_XMM_K1Z_XMM_XMMM128B32 for VANDPS {
+    decoder "EVEX_Vandps_xmm_k1z_xmm_xmmm128b32";
+    family evex;
+    modes(32, 64);
+    features(AVX512VL, AVX512DQ);
+    lowering alu_and;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VANDPS_YMM_K1Z_YMM_YMMM256B32 for VANDPS {
+    decoder "EVEX_Vandps_ymm_k1z_ymm_ymmm256b32";
+    family evex;
+    modes(32, 64);
+    features(AVX512VL, AVX512DQ);
+    lowering alu_and;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VANDPS_ZMM_K1Z_ZMM_ZMMM512B32 for VANDPS {
+    decoder "EVEX_Vandps_zmm_k1z_zmm_zmmm512b32";
+    family evex;
+    modes(32, 64);
+    features(AVX512DQ);
+    lowering alu_and;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VANDPD_XMM_XMM_XMMM128 for VANDPD {
+    decoder "VEX_Vandpd_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(AVX);
+    lowering alu_and;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VANDPD_YMM_YMM_YMMM256 for VANDPD {
+    decoder "VEX_Vandpd_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(AVX);
+    lowering alu_and;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VANDPD_XMM_K1Z_XMM_XMMM128B64 for VANDPD {
+    decoder "EVEX_Vandpd_xmm_k1z_xmm_xmmm128b64";
+    family evex;
+    modes(32, 64);
+    features(AVX512VL, AVX512DQ);
+    lowering alu_and;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<64>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VANDPD_YMM_K1Z_YMM_YMMM256B64 for VANDPD {
+    decoder "EVEX_Vandpd_ymm_k1z_ymm_ymmm256b64";
+    family evex;
+    modes(32, 64);
+    features(AVX512VL, AVX512DQ);
+    lowering alu_and;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    alternative operand 2 mem any : bits<64>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VANDPD_ZMM_K1Z_ZMM_ZMMM512B64 for VANDPD {
+    decoder "EVEX_Vandpd_zmm_k1z_zmm_zmmm512b64";
+    family evex;
+    modes(32, 64);
+    features(AVX512DQ);
+    lowering alu_and;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    alternative operand 2 mem any : bits<64>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VANDNPS_XMM_XMM_XMMM128 for VANDNPS {
+    decoder "VEX_Vandnps_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(AVX);
+    lowering alu_andnot;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VANDNPS_YMM_YMM_YMMM256 for VANDNPS {
+    decoder "VEX_Vandnps_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(AVX);
+    lowering alu_andnot;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VANDNPS_XMM_K1Z_XMM_XMMM128B32 for VANDNPS {
+    decoder "EVEX_Vandnps_xmm_k1z_xmm_xmmm128b32";
+    family evex;
+    modes(32, 64);
+    features(AVX512VL, AVX512DQ);
+    lowering alu_andnot;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VANDNPS_YMM_K1Z_YMM_YMMM256B32 for VANDNPS {
+    decoder "EVEX_Vandnps_ymm_k1z_ymm_ymmm256b32";
+    family evex;
+    modes(32, 64);
+    features(AVX512VL, AVX512DQ);
+    lowering alu_andnot;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VANDNPS_ZMM_K1Z_ZMM_ZMMM512B32 for VANDNPS {
+    decoder "EVEX_Vandnps_zmm_k1z_zmm_zmmm512b32";
+    family evex;
+    modes(32, 64);
+    features(AVX512DQ);
+    lowering alu_andnot;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VANDNPD_XMM_XMM_XMMM128 for VANDNPD {
+    decoder "VEX_Vandnpd_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(AVX);
+    lowering alu_andnot;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VANDNPD_YMM_YMM_YMMM256 for VANDNPD {
+    decoder "VEX_Vandnpd_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(AVX);
+    lowering alu_andnot;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VANDNPD_XMM_K1Z_XMM_XMMM128B64 for VANDNPD {
+    decoder "EVEX_Vandnpd_xmm_k1z_xmm_xmmm128b64";
+    family evex;
+    modes(32, 64);
+    features(AVX512VL, AVX512DQ);
+    lowering alu_andnot;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<64>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VANDNPD_YMM_K1Z_YMM_YMMM256B64 for VANDNPD {
+    decoder "EVEX_Vandnpd_ymm_k1z_ymm_ymmm256b64";
+    family evex;
+    modes(32, 64);
+    features(AVX512VL, AVX512DQ);
+    lowering alu_andnot;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    alternative operand 2 mem any : bits<64>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VANDNPD_ZMM_K1Z_ZMM_ZMMM512B64 for VANDNPD {
+    decoder "EVEX_Vandnpd_zmm_k1z_zmm_zmmm512b64";
+    family evex;
+    modes(32, 64);
+    features(AVX512DQ);
+    lowering alu_andnot;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    alternative operand 2 mem any : bits<64>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VORPS_XMM_XMM_XMMM128 for VORPS {
+    decoder "VEX_Vorps_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(AVX);
+    lowering alu_or;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VORPS_YMM_YMM_YMMM256 for VORPS {
+    decoder "VEX_Vorps_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(AVX);
+    lowering alu_or;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VORPS_XMM_K1Z_XMM_XMMM128B32 for VORPS {
+    decoder "EVEX_Vorps_xmm_k1z_xmm_xmmm128b32";
+    family evex;
+    modes(32, 64);
+    features(AVX512VL, AVX512DQ);
+    lowering alu_or;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VORPS_YMM_K1Z_YMM_YMMM256B32 for VORPS {
+    decoder "EVEX_Vorps_ymm_k1z_ymm_ymmm256b32";
+    family evex;
+    modes(32, 64);
+    features(AVX512VL, AVX512DQ);
+    lowering alu_or;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VORPS_ZMM_K1Z_ZMM_ZMMM512B32 for VORPS {
+    decoder "EVEX_Vorps_zmm_k1z_zmm_zmmm512b32";
+    family evex;
+    modes(32, 64);
+    features(AVX512DQ);
+    lowering alu_or;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VORPD_XMM_XMM_XMMM128 for VORPD {
+    decoder "VEX_Vorpd_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(AVX);
+    lowering alu_or;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VORPD_YMM_YMM_YMMM256 for VORPD {
+    decoder "VEX_Vorpd_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(AVX);
+    lowering alu_or;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VORPD_XMM_K1Z_XMM_XMMM128B64 for VORPD {
+    decoder "EVEX_Vorpd_xmm_k1z_xmm_xmmm128b64";
+    family evex;
+    modes(32, 64);
+    features(AVX512VL, AVX512DQ);
+    lowering alu_or;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<64>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VORPD_YMM_K1Z_YMM_YMMM256B64 for VORPD {
+    decoder "EVEX_Vorpd_ymm_k1z_ymm_ymmm256b64";
+    family evex;
+    modes(32, 64);
+    features(AVX512VL, AVX512DQ);
+    lowering alu_or;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    alternative operand 2 mem any : bits<64>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VORPD_ZMM_K1Z_ZMM_ZMMM512B64 for VORPD {
+    decoder "EVEX_Vorpd_zmm_k1z_zmm_zmmm512b64";
+    family evex;
+    modes(32, 64);
+    features(AVX512DQ);
+    lowering alu_or;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    alternative operand 2 mem any : bits<64>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VXORPS_XMM_XMM_XMMM128 for VXORPS {
+    decoder "VEX_Vxorps_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(AVX);
+    lowering alu_xor;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VXORPS_YMM_YMM_YMMM256 for VXORPS {
+    decoder "VEX_Vxorps_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(AVX);
+    lowering alu_xor;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VXORPS_XMM_K1Z_XMM_XMMM128B32 for VXORPS {
+    decoder "EVEX_Vxorps_xmm_k1z_xmm_xmmm128b32";
+    family evex;
+    modes(32, 64);
+    features(AVX512VL, AVX512DQ);
+    lowering alu_xor;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VXORPS_YMM_K1Z_YMM_YMMM256B32 for VXORPS {
+    decoder "EVEX_Vxorps_ymm_k1z_ymm_ymmm256b32";
+    family evex;
+    modes(32, 64);
+    features(AVX512VL, AVX512DQ);
+    lowering alu_xor;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VXORPS_ZMM_K1Z_ZMM_ZMMM512B32 for VXORPS {
+    decoder "EVEX_Vxorps_zmm_k1z_zmm_zmmm512b32";
+    family evex;
+    modes(32, 64);
+    features(AVX512DQ);
+    lowering alu_xor;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VXORPD_XMM_XMM_XMMM128 for VXORPD {
+    decoder "VEX_Vxorpd_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(AVX);
+    lowering alu_xor;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VXORPD_YMM_YMM_YMMM256 for VXORPD {
+    decoder "VEX_Vxorpd_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(AVX);
+    lowering alu_xor;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VXORPD_XMM_K1Z_XMM_XMMM128B64 for VXORPD {
+    decoder "EVEX_Vxorpd_xmm_k1z_xmm_xmmm128b64";
+    family evex;
+    modes(32, 64);
+    features(AVX512VL, AVX512DQ);
+    lowering alu_xor;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<64>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VXORPD_YMM_K1Z_YMM_YMMM256B64 for VXORPD {
+    decoder "EVEX_Vxorpd_ymm_k1z_ymm_ymmm256b64";
+    family evex;
+    modes(32, 64);
+    features(AVX512VL, AVX512DQ);
+    lowering alu_xor;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    alternative operand 2 mem any : bits<64>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VXORPD_ZMM_K1Z_ZMM_ZMMM512B64 for VXORPD {
+    decoder "EVEX_Vxorpd_zmm_k1z_zmm_zmmm512b64";
+    family evex;
+    modes(32, 64);
+    features(AVX512DQ);
+    lowering alu_xor;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    alternative operand 2 mem any : bits<64>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}

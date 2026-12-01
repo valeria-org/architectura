@@ -1,0 +1,92 @@
+language asem 1.0;
+module arm64.neon_unary_mixed_saturating;
+import "registers.asem";
+
+// SQABS/SQNEG and the mixed-signedness accumulates SUQADD/USQADD. Every lane
+// saturates to the destination element range; any saturation ORs the sticky
+// FPSR.QC bit (bit 27).
+
+// FPSR.QC |= saturated (sticky).
+fragment set_qc(saturated: bits<1>) {
+    let old_fpsr = read reg FPSR : bits<32>;
+    let flag = zext(saturated) : bits<32>;
+    let position = const 27 : bits<32>;
+    let qc = binop shl(flag, position) : bits<32>;
+    let updated = binop or(old_fpsr, qc) : bits<32>;
+    write reg FPSR <- updated : bits<32>;
+}
+
+// SQABS/SQNEG: saturating negate (of negative lanes only when `absolute`).
+// Only the most-negative element saturates.
+template saturating_negate(absolute: width) {
+    let source = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let result = const 0 : bits<operand_width(0)>;
+    let zero = const 0 : bits<elem_bits>;
+    let minimum = const shl(1, sub(elem_bits, 1)) : bits<elem_bits>;
+    let saturated = const 0 : bits<1>;
+    static for lane in 0 .. lane_count {
+        let x = vec_extract(source, lane) : bits<elem_bits>;
+        let negated = binop sub_sat_s(zero, x) : bits<elem_bits>;
+        let negative = cmp slt(x, zero);
+        static if absolute {
+            let out = select(negative, negated, x);
+        } else {
+            let out = select(negative, negated, negated);
+        }
+        let lane_sat = cmp eq(x, minimum);
+        let saturated = binop or(saturated, lane_sat) : bits<1>;
+        let result = vec_insert(result, out, lane);
+    }
+    expand set_qc(saturated);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// SUQADD (signed_dest = 1): signed Vd + unsigned Vn, clamped to signed.
+// USQADD (signed_dest = 0): unsigned Vd + signed Vn, clamped to unsigned.
+// The sum is exact in esize + 2 bits.
+template mixed_saturating_accumulate(signed_dest: width) {
+    let source = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let old = read operand 0 : bits<mul(elem_bits, lane_count)>;
+    let result = const 0 : bits<operand_width(0)>;
+    let saturated = const 0 : bits<1>;
+    static if signed_dest {
+        let lo = const shl(1, sub(elem_bits, 1)) : bits<elem_bits>;
+        let lower = sext(lo) : bits<add(elem_bits, 2)>;
+        let hi = const mask(sub(elem_bits, 1)) : bits<elem_bits>;
+        let upper = sext(hi) : bits<add(elem_bits, 2)>;
+    } else {
+        let lo = const 0 : bits<elem_bits>;
+        let lower = zext(lo) : bits<add(elem_bits, 2)>;
+        let hi = const mask(elem_bits) : bits<elem_bits>;
+        let upper = zext(hi) : bits<add(elem_bits, 2)>;
+    }
+    static for lane in 0 .. lane_count {
+        let x = vec_extract(source, lane) : bits<elem_bits>;
+        let d = vec_extract(old, lane) : bits<elem_bits>;
+        static if signed_dest {
+            let sx = zext(x) : bits<add(elem_bits, 2)>;
+            let sd = sext(d) : bits<add(elem_bits, 2)>;
+        } else {
+            let sx = sext(x) : bits<add(elem_bits, 2)>;
+            let sd = zext(d) : bits<add(elem_bits, 2)>;
+        }
+        let sum = binop add(sx, sd) : bits<add(elem_bits, 2)>;
+        let low = cmp slt(sum, lower);
+        let high = cmp sgt(sum, upper);
+        let clamped_low = select(low, lower, sum);
+        let clamped = select(high, upper, clamped_low);
+        let lane_sat = binop or(low, high) : bits<1>;
+        let saturated = binop or(saturated, lane_sat) : bits<1>;
+        let out = trunc(clamped) : bits<elem_bits>;
+        let result = vec_insert(result, out, lane);
+    }
+    expand set_qc(saturated);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program SQABS  route "SQABS"  = saturating_negate(1);
+program SQNEG  route "SQNEG"  = saturating_negate(0);
+program SUQADD route "SUQADD" = mixed_saturating_accumulate(1);
+program USQADD route "USQADD" = mixed_saturating_accumulate(0);

@@ -1,0 +1,193 @@
+language asem 1.0;
+module x86.fences;
+
+template lfence() {
+    fence combined acquire reads;
+    finish fallthrough;
+}
+
+template sfence() {
+    fence memory release writes;
+    finish fallthrough;
+}
+
+template mfence() {
+    fence memory sequentially_consistent reads_and_writes;
+    finish fallthrough;
+}
+
+program LFENCE route "LFENCE" = lfence();
+program SFENCE route "SFENCE" = sfence();
+program MFENCE route "MFENCE" = mfence();
+
+form LFENCE_LEGACY for LFENCE {
+    decoder "Lfence";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering fence_acquire;
+}
+
+form SFENCE_LEGACY for SFENCE {
+    decoder "Sfence";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering fence_release;
+}
+
+form MFENCE_LEGACY for MFENCE {
+    decoder "Mfence";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering fence_seq_cst;
+}
+
+form LFENCE_E9 for LFENCE {
+    decoder "Lfence_E9";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering fence_acquire;
+}
+form LFENCE_EA for LFENCE {
+    decoder "Lfence_EA";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering fence_acquire;
+}
+form LFENCE_EB for LFENCE {
+    decoder "Lfence_EB";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering fence_acquire;
+}
+form LFENCE_EC for LFENCE {
+    decoder "Lfence_EC";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering fence_acquire;
+}
+form LFENCE_ED for LFENCE {
+    decoder "Lfence_ED";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering fence_acquire;
+}
+form LFENCE_EE for LFENCE {
+    decoder "Lfence_EE";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering fence_acquire;
+}
+form LFENCE_EF for LFENCE {
+    decoder "Lfence_EF";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering fence_acquire;
+}
+form MFENCE_F1 for MFENCE {
+    decoder "Mfence_F1";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering fence_seq_cst;
+}
+form MFENCE_F2 for MFENCE {
+    decoder "Mfence_F2";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering fence_seq_cst;
+}
+form MFENCE_F3 for MFENCE {
+    decoder "Mfence_F3";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering fence_seq_cst;
+}
+form MFENCE_F4 for MFENCE {
+    decoder "Mfence_F4";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering fence_seq_cst;
+}
+form MFENCE_F5 for MFENCE {
+    decoder "Mfence_F5";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering fence_seq_cst;
+}
+form MFENCE_F6 for MFENCE {
+    decoder "Mfence_F6";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering fence_seq_cst;
+}
+form MFENCE_F7 for MFENCE {
+    decoder "Mfence_F7";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering fence_seq_cst;
+}
+form SFENCE_F9 for SFENCE {
+    decoder "Sfence_F9";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering fence_release;
+}
+form SFENCE_FA for SFENCE {
+    decoder "Sfence_FA";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering fence_release;
+}
+form SFENCE_FB for SFENCE {
+    decoder "Sfence_FB";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering fence_release;
+}
+form SFENCE_FC for SFENCE {
+    decoder "Sfence_FC";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering fence_release;
+}
+form SFENCE_FD for SFENCE {
+    decoder "Sfence_FD";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering fence_release;
+}
+form SFENCE_FE for SFENCE {
+    decoder "Sfence_FE";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering fence_release;
+}
+form SFENCE_FF for SFENCE {
+    decoder "Sfence_FF";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering fence_release;
+}

@@ -1,0 +1,61 @@
+language asem 1.0;
+module arm64.load_store_pair;
+
+// AArch64 load/store register-pair family. Each program issues two memory accesses at addresses one
+// register-width apart: the first at the decoded effective address of
+// operand 2 (the memory operand, which already encodes base + immediate
+// offset per the addressing-mode decode), the second at `first + dst_width/8`
+// bytes (LDP/STP) or `first + 4` bytes (LDPSW, whose element stride is fixed
+// at 4 bytes regardless of destination width).
+//
+// Each program ends with a `writeback operand 2;` statement, which lowers
+// straight to `MicroOpRef::ApplyWriteback { op: 2 }` and conditionally
+// commits the pre-/post-indexed address-register update encoded in the
+// decoded memory operand (a no-op for the plain offset addressing form).
+
+// LDP Xt1, Xt2, [Xn, #imm] -- load a consecutive register pair.
+// LDNP shares this program (its non-temporal hint is not an architectural
+// memory event), so the route selector maps LDNP onto this route.
+pattern LDP {
+    let addr   = effective_address operand 2;
+    let val1   = load(addr) : bits<dst_width>;
+    let stride = const shr(dst_width, 3) : bits<addr_width>;
+    let addr2  = binop add(addr, stride) : bits<addr_width>;
+    let val2   = load(addr2) : bits<dst_width>;
+    write operand 0 <- val1;
+    write operand 1 <- val2;
+    writeback operand 2;
+    finish fallthrough;
+}
+
+// STP Rt1, Rt2, [Xn, #imm] -- store a consecutive register pair.
+// STNP shares this program (its non-temporal allocation hint is not an
+// architectural memory event), so the route selector maps STNP here.
+pattern STP {
+    transaction permitted_memory_subset;
+    let addr   = effective_address operand 2;
+    let val1   = read operand 0 : bits<dst_width>;
+    store(addr, val1);
+    let stride = const shr(dst_width, 3) : bits<addr_width>;
+    let addr2  = binop add(addr, stride) : bits<addr_width>;
+    let val2   = read operand 1 : bits<dst_width>;
+    store(addr2, val2);
+    writeback operand 2;
+    finish fallthrough;
+}
+
+// LDPSW Xt1, Xt2, [Xn, #imm] -- load a pair of 32-bit words, each sign-extended
+// to 64. Element stride is fixed at 4 bytes (not dst_width/8).
+pattern LDPSW {
+    let addr    = effective_address operand 2;
+    let word1   = load(addr) : bits<32>;
+    let val1    = sext(word1) : bits<dst_width>;
+    let stride  = const 4 : bits<addr_width>;
+    let addr2   = binop add(addr, stride) : bits<addr_width>;
+    let word2   = load(addr2) : bits<32>;
+    let val2    = sext(word2) : bits<dst_width>;
+    write operand 0 <- val1;
+    write operand 1 <- val2;
+    writeback operand 2;
+    finish fallthrough;
+}

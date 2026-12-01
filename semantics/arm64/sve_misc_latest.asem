@@ -1,0 +1,181 @@
+language asem 1.0;
+module arm64.sve_misc_latest;
+import "sve_common.asem";
+// Arm 2026.06 SVE2.3 pairwise arithmetic ADDQP, ADDSUBP, SUBP (predicated) and
+// the six-bit table lookup LUTI6 (byte and halfword forms).
+// Arm 2026.06 Future Architecture XML; shared pseudocode:
+// https://www.scs.stanford.edu/~zyedidia/arm64/shared_pseudocode.html
+// The guest access check resolves SVE2p3/SME2p3, FP/SVE access, the
+// non-streaming/FA64 restriction for byte LUTI6 and the current-VL minimums
+// (256 for byte, 512 for halfword LUTI6) before any register is read. Elements
+// beyond VL follow the SVE upper-storage choice.
+
+// One pairwise element: the element pair (index, index+1) taken from `first`
+// or, when the one-bit `use_second` is set, from `second`; the pair is added,
+// or subtracted when the one-bit `minus` is set.
+fragment pair_lane(first: value, second: value, use_second: value, minus: value, index: const, esize: const) -> (result) {
+    let a = vec_extract(first, index) : bits<esize>;
+    let b = vec_extract(first, add(index, 1)) : bits<esize>;
+    let a2 = vec_extract(second, index) : bits<esize>;
+    let b2 = vec_extract(second, add(index, 1)) : bits<esize>;
+    let a = select(use_second, a2, a);
+    let b = select(use_second, b2, b);
+    let sum = binop add(a, b) : bits<esize>;
+    let difference = binop sub(a, b) : bits<esize>;
+    let result = select(minus, difference, sum);
+}
+
+// LUTI6 element `lane`: the six-bit index at bit 6*(high*elements + lane) of
+// the packed index register (which may straddle a 512-bit storage chunk; both
+// chunks are captured and joined), then the table element it selects from
+// the two 32-entry, 512-bit table halves.
+fragment luti6_lane(indices: value, table_lo: value, table_hi: value, elements: value, lane: const, high: const, esize: const) -> (result) {
+    let pos = const high : bits<16>;
+    let pos = binop mul(pos, elements) : bits<16>;
+    let element = const lane : bits<16>;
+    let pos = binop add(pos, element) : bits<16>;
+    let six = const 6 : bits<16>;
+    let pos = binop mul(pos, six) : bits<16>;
+    let nine = const 9 : bits<16>;
+    let chunk = binop lshr(pos, nine) : bits<16>;
+    let low_mask = const 511 : bits<16>;
+    let offset = binop and(pos, low_mask) : bits<16>;
+    let offset = zext(offset) : bits<512>;
+    let low = const 0 : bits<512>;
+    let high_part = const 0 : bits<512>;
+    let one = const 1 : bits<16>;
+    let next = binop add(chunk, one) : bits<16>;
+    static for part in { 0, 1, 2, 3 } {
+        let which = const part : bits<16>;
+        let storage = vec_extract(indices, part) : bits<512>;
+        let hit = cmp eq(chunk, which);
+        let low = select(hit, storage, low);
+        let hit = cmp eq(next, which);
+        let high_part = select(hit, storage, high_part);
+    }
+    let low = binop lshr(low, offset) : bits<512>;
+    let zero = const 0 : bits<512>;
+    let straddles = cmp ne(offset, zero);
+    let up = const 512 : bits<512>;
+    let up = binop sub(up, offset) : bits<512>;
+    let wide_mask = const 511 : bits<512>;
+    let up = binop and(up, wide_mask) : bits<512>;
+    let high_part = binop shl(high_part, up) : bits<512>;
+    let zero = const 0 : bits<512>;
+    let high_part = select(straddles, high_part, zero);
+    let low = binop or(low, high_part) : bits<512>;
+    let index6 = trunc(low) : bits<6>;
+    let limit = const 31 : bits<16>;
+    let index = zext(index6) : bits<16>;
+    let upper = cmp ugt(index, limit);
+    let index = binop and(index, limit) : bits<16>;
+    let table = select(upper, table_hi, table_lo);
+    let ebits = const esize : bits<16>;
+    let bit = binop mul(index, ebits) : bits<16>;
+    let bit_mask = const 511 : bits<16>;
+    let bit = binop and(bit, bit_mask) : bits<16>;
+    let bit = zext(bit) : bits<512>;
+    let storage = vec_extract(table, 0) : bits<512>;
+    let storage = binop lshr(storage, bit) : bits<512>;
+    let result = trunc(storage) : bits<esize>;
+}
+
+// SUBP merging predication: an inactive element keeps Zdn.
+fragment keep_inactive(zd: value, result: value, pg: value, lane: const, esize: const) {
+    let active = vec_extract(pg, mul(lane, div(esize, 8))) : bits<1>;
+    let old = vec_extract(zd, lane) : bits<esize>;
+    let result = select(active, result, old);
+}
+
+// Commit element `lane`; elements beyond VL take the upper-storage choice.
+fragment commit_lane(zd: value, result: value, elements: value, zero: value, zero_upper: value, lane: const, esize: const) {
+    let index = const lane : bits<16>;
+    let in_range = cmp ult(index, elements);
+    let old = vec_extract(zd, lane) : bits<esize>;
+    let old = select(zero_upper, zero, old);
+    let result = select(in_range, result, old);
+    let zd = vec_insert(zd, result, lane);
+}
+
+// esize: element bits. subtract: ADDSUBP (odd results subtract). predicated:
+// SUBP Zdn, Pg/M (always subtract; inactive elements keep Zdn). lookup: LUTI6
+// with `high` the halfword form's encoded index bit 23.
+template v23(esize: width, subtract: width, predicated: width, lookup: width, high: width) @identity("aarch64.sve.v23") {
+    let word = const insn_word : bits<32>;
+    let streaming = read reg SM : bits<1>;
+    opaque (vl) = v23_access(word, streaming) : bits<16>;
+    let limit = const 128 : bits<16>;
+    let vl = binop umax(vl, limit) : bits<16>;
+    let limit = const 2048 : bits<16>;
+    let vl = binop umin(vl, limit) : bits<16>;
+    let limit = const esize : bits<16>;
+    let elements = binop udiv(vl, limit) : bits<16>;
+    let zd = read operand 0 : bits<2048>;
+    static if predicated {
+        let first = read operand 2 : bits<2048>;
+        let second = read operand 3 : bits<2048>;
+    } else {
+        let first = read operand 1 : bits<2048>;
+        static if lookup {
+            let second = read operand 3 : bits<2048>;
+        } else {
+            let second = read operand 2 : bits<2048>;
+        }
+    }
+    let zero = const 0 : bits<esize>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    static if predicated {
+        let pg = read operand 1 : bits<256>;
+    }
+    static if lookup {
+        let table2 = read operand 2 : bits<2048>;
+        let table_lo = vec_extract(first, 0) : bits<512>;
+        let table_hi = vec_extract(table2, 0) : bits<512>;
+    }
+    static for lane in 0 .. div(2048, esize) {
+        static if lookup {
+            expand luti6_lane(second, table_lo, table_hi, elements, lane, high, esize) -> (result);
+        } else {
+            static if subtract {
+                // ADDSUBP/SUBP: result 2p+odd pairs elements 2p, 2p+1 of Zn
+                // (even results) or Zm (odd results); ADDSUBP subtracts for
+                // odd results, SUBP always.
+                let odd = const and(lane, 1) : bits<1>;
+                static if predicated {
+                    let minus = const 1 : bits<1>;
+                } else {
+                    let minus = snapshot(odd) : bits<1>;
+                }
+                expand pair_lane(first, second, odd, minus, mul(div(lane, 2), 2), esize) -> (result);
+                static if predicated {
+                    expand keep_inactive(zd, result, pg, lane, esize);
+                }
+            } else {
+                // ADDQP pairs within each 128-bit segment: the first half of a
+                // segment's results comes from Zn, the second half from Zm.
+                let half = const div(and(lane, sub(div(128, esize), 1)), div(64, esize)) : bits<1>;
+                let minus = const 0 : bits<1>;
+                expand pair_lane(first, second, half, minus, add(mul(div(lane, div(128, esize)), div(128, esize)), mul(and(lane, sub(div(64, esize), 1)), 2)), esize) -> (result);
+            }
+        }
+        expand commit_lane(zd, result, elements, zero, zero_upper, lane, esize);
+    }
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+program ADDQP_B route "ADDQP.b" = v23(8, 0, 0, 0, 0);
+program ADDQP_H route "ADDQP.h" = v23(16, 0, 0, 0, 0);
+program ADDQP_S route "ADDQP.s" = v23(32, 0, 0, 0, 0);
+program ADDQP_D route "ADDQP.d" = v23(64, 0, 0, 0, 0);
+program ADDSUBP_B route "ADDSUBP.b" = v23(8, 1, 0, 0, 0);
+program ADDSUBP_H route "ADDSUBP.h" = v23(16, 1, 0, 0, 0);
+program ADDSUBP_S route "ADDSUBP.s" = v23(32, 1, 0, 0, 0);
+program ADDSUBP_D route "ADDSUBP.d" = v23(64, 1, 0, 0, 0);
+program SUBP_B route "SUBP.b" = v23(8, 1, 1, 0, 0);
+program SUBP_H route "SUBP.h" = v23(16, 1, 1, 0, 0);
+program SUBP_S route "SUBP.s" = v23(32, 1, 1, 0, 0);
+program SUBP_D route "SUBP.d" = v23(64, 1, 1, 0, 0);
+program LUTI6_B route "LUTI6.b" = v23(8, 0, 0, 1, 0);
+program LUTI6_H_I0 route "LUTI6.h.i0" = v23(16, 0, 0, 1, 0);
+program LUTI6_H_I1 route "LUTI6.h.i1" = v23(16, 0, 0, 1, 1);

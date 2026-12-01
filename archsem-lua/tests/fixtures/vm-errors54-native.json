@@ -1,0 +1,2716 @@
+[
+  {
+    "case": "call_local",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:2: attempt to call a nil value (local 'target')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "call_global",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:3: attempt to call a nil value (global 'absent_global')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "call_field",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:4: attempt to call a nil value (field 'missing')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "call_method",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:5: attempt to call a nil value (method 'missing')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "call_index",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:6: attempt to call a nil value (field 'integer index')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "call_upvalue",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:7: attempt to call a boolean value (upvalue 'left')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "index",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:8: attempt to index a boolean value (local 'left')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "newindex",
+    "args": [
+      "int:2",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:9: attempt to index a number value (local 'left')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "key",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:10: table index is nil",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "key",
+    "args": [
+      "table",
+      "nan"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:10: table index is NaN",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "len",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:11: attempt to get length of a boolean value (local 'left')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "arith",
+    "args": [
+      "named:Widget",
+      "int:2"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:12: attempt to perform arithmetic on a Widget value (local 'left')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "arith",
+    "args": [
+      "false",
+      "int:2"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:12: attempt to perform arithmetic on a boolean value (local 'left')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "arith",
+    "args": [
+      "int:2",
+      "false"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:12: attempt to perform arithmetic on a boolean value (local 'right')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "arith_const",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:13: attempt to perform arithmetic on a boolean value (local 'left')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "arith_flip",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:14: attempt to perform arithmetic on a boolean value (local 'left')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "unm",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:15: attempt to perform arithmetic on a boolean value (local 'left')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "bit",
+    "args": [
+      "float:1.5",
+      "int:1"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:16: number (local 'left') has no integer representation",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "bit",
+    "args": [
+      "int:1",
+      "float:1.5"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:16: number (local 'right') has no integer representation",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "bit_const",
+    "args": [
+      "float:1.5",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:17: number (local 'left') has no integer representation",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "bnot",
+    "args": [
+      "float:1.5",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:18: number (local 'left') has no integer representation",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "bit",
+    "args": [
+      "string:x",
+      "int:2"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:16: attempt to perform bitwise operation on a string value (local 'left')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "compare",
+    "args": [
+      "named:X",
+      "named:Y"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:19: attempt to compare X with Y",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "compare",
+    "args": [
+      "named:X",
+      "named:X"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:19: attempt to compare two X values",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "compare",
+    "args": [
+      "nil",
+      "false"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:19: attempt to compare nil with boolean",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "concat",
+    "args": [
+      "false",
+      "string:x"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:20: attempt to concatenate a boolean value (local 'left')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "concat",
+    "args": [
+      "string:x",
+      "false"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:20: attempt to concatenate a boolean value (local 'right')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "div_zero",
+    "args": [
+      "int:1",
+      "int:0"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:21: attempt to divide by zero",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "mod_zero",
+    "args": [
+      "int:1",
+      "int:0"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:22: attempt to perform 'n%0'",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "for_initial",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:23: bad 'for' initial value (number expected, got boolean)",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "for_limit",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:24: bad 'for' limit (number expected, got boolean)",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "for_step",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:25: bad 'for' step (number expected, got boolean)",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "for_step",
+    "args": [
+      "int:0",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:25: 'for' step is zero",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "close_bad",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:26: variable 'resource' got a non-closable value",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "close_method",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:27: attempt to call a boolean value (metamethod 'close')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "close_unwind",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "attempt to call a boolean value",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "meta_call",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:32: attempt to call a boolean value (metamethod 'add')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "index_redirect",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:33: attempt to index a boolean value",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "newindex_redirect",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:34: attempt to index a boolean value",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "index_loop",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:35: '__index' chain too long; possible loop",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "newindex_loop",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:36: '__newindex' chain too long; possible loop",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "scoped_error",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:39: attempt to get length of a boolean value (local 'left')",
+    "observed": [
+      "vm-errors54.lua:39: attempt to get length of a boolean value (local 'left')"
+    ],
+    "handlers": []
+  },
+  {
+    "case": "arith",
+    "args": [
+      "string:bad",
+      "int:2"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:12: attempt to add a 'string' with a 'number'",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "arith",
+    "args": [
+      "int:2",
+      "string:bad"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:12: attempt to add a 'number' with a 'string'",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "arith_const",
+    "args": [
+      "string:bad",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:13: attempt to add a 'string' with a 'number'",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "unm",
+    "args": [
+      "string:bad",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:15: attempt to unm a 'string' with a 'string'",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "div_zero",
+    "args": [
+      "string:1",
+      "string:0"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "attempt to divide by zero",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "mod_zero",
+    "args": [
+      "string:1",
+      "string:0"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "attempt to perform 'n%0'",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "for_close_bad",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:42: variable '(for state)' got a non-closable value",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "for_iterator",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:43: attempt to call a boolean value (for iterator 'for iterator')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "call_constant",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:44: attempt to call a string value (constant 'literal')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "call_flow",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors54.lua:45: attempt to call a nil value",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "call_local",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:2: attempt to call a nil value (local 'target')",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:2: attempt to call a nil value (local 'target')"
+    ]
+  },
+  {
+    "case": "call_global",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:3: attempt to call a nil value (global 'absent_global')",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:3: attempt to call a nil value (global 'absent_global')"
+    ]
+  },
+  {
+    "case": "call_field",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:4: attempt to call a nil value (field 'missing')",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:4: attempt to call a nil value (field 'missing')"
+    ]
+  },
+  {
+    "case": "call_method",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:5: attempt to call a nil value (method 'missing')",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:5: attempt to call a nil value (method 'missing')"
+    ]
+  },
+  {
+    "case": "call_index",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:6: attempt to call a nil value (field 'integer index')",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:6: attempt to call a nil value (field 'integer index')"
+    ]
+  },
+  {
+    "case": "call_upvalue",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:7: attempt to call a boolean value (upvalue 'left')",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:7: attempt to call a boolean value (upvalue 'left')"
+    ]
+  },
+  {
+    "case": "index",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:8: attempt to index a boolean value (local 'left')",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:8: attempt to index a boolean value (local 'left')"
+    ]
+  },
+  {
+    "case": "newindex",
+    "args": [
+      "int:2",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:9: attempt to index a number value (local 'left')",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:9: attempt to index a number value (local 'left')"
+    ]
+  },
+  {
+    "case": "key",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:10: table index is nil",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:10: table index is nil"
+    ]
+  },
+  {
+    "case": "key",
+    "args": [
+      "table",
+      "nan"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:10: table index is NaN",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:10: table index is NaN"
+    ]
+  },
+  {
+    "case": "len",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:11: attempt to get length of a boolean value (local 'left')",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:11: attempt to get length of a boolean value (local 'left')"
+    ]
+  },
+  {
+    "case": "arith",
+    "args": [
+      "named:Widget",
+      "int:2"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:12: attempt to perform arithmetic on a Widget value (local 'left')",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:12: attempt to perform arithmetic on a Widget value (local 'left')"
+    ]
+  },
+  {
+    "case": "arith",
+    "args": [
+      "false",
+      "int:2"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:12: attempt to perform arithmetic on a boolean value (local 'left')",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:12: attempt to perform arithmetic on a boolean value (local 'left')"
+    ]
+  },
+  {
+    "case": "arith",
+    "args": [
+      "int:2",
+      "false"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:12: attempt to perform arithmetic on a boolean value (local 'right')",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:12: attempt to perform arithmetic on a boolean value (local 'right')"
+    ]
+  },
+  {
+    "case": "arith_const",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:13: attempt to perform arithmetic on a boolean value (local 'left')",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:13: attempt to perform arithmetic on a boolean value (local 'left')"
+    ]
+  },
+  {
+    "case": "arith_flip",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:14: attempt to perform arithmetic on a boolean value (local 'left')",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:14: attempt to perform arithmetic on a boolean value (local 'left')"
+    ]
+  },
+  {
+    "case": "unm",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:15: attempt to perform arithmetic on a boolean value (local 'left')",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:15: attempt to perform arithmetic on a boolean value (local 'left')"
+    ]
+  },
+  {
+    "case": "bit",
+    "args": [
+      "float:1.5",
+      "int:1"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:16: number (local 'left') has no integer representation",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:16: number (local 'left') has no integer representation"
+    ]
+  },
+  {
+    "case": "bit",
+    "args": [
+      "int:1",
+      "float:1.5"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:16: number (local 'right') has no integer representation",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:16: number (local 'right') has no integer representation"
+    ]
+  },
+  {
+    "case": "bit_const",
+    "args": [
+      "float:1.5",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:17: number (local 'left') has no integer representation",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:17: number (local 'left') has no integer representation"
+    ]
+  },
+  {
+    "case": "bnot",
+    "args": [
+      "float:1.5",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:18: number (local 'left') has no integer representation",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:18: number (local 'left') has no integer representation"
+    ]
+  },
+  {
+    "case": "bit",
+    "args": [
+      "string:x",
+      "int:2"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:16: attempt to perform bitwise operation on a string value (local 'left')",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:16: attempt to perform bitwise operation on a string value (local 'left')"
+    ]
+  },
+  {
+    "case": "compare",
+    "args": [
+      "named:X",
+      "named:Y"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:19: attempt to compare X with Y",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:19: attempt to compare X with Y"
+    ]
+  },
+  {
+    "case": "compare",
+    "args": [
+      "named:X",
+      "named:X"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:19: attempt to compare two X values",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:19: attempt to compare two X values"
+    ]
+  },
+  {
+    "case": "compare",
+    "args": [
+      "nil",
+      "false"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:19: attempt to compare nil with boolean",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:19: attempt to compare nil with boolean"
+    ]
+  },
+  {
+    "case": "concat",
+    "args": [
+      "false",
+      "string:x"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:20: attempt to concatenate a boolean value (local 'left')",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:20: attempt to concatenate a boolean value (local 'left')"
+    ]
+  },
+  {
+    "case": "concat",
+    "args": [
+      "string:x",
+      "false"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:20: attempt to concatenate a boolean value (local 'right')",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:20: attempt to concatenate a boolean value (local 'right')"
+    ]
+  },
+  {
+    "case": "div_zero",
+    "args": [
+      "int:1",
+      "int:0"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:21: attempt to divide by zero",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:21: attempt to divide by zero"
+    ]
+  },
+  {
+    "case": "mod_zero",
+    "args": [
+      "int:1",
+      "int:0"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:22: attempt to perform 'n%0'",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:22: attempt to perform 'n%0'"
+    ]
+  },
+  {
+    "case": "for_initial",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:23: bad 'for' initial value (number expected, got boolean)",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:23: bad 'for' initial value (number expected, got boolean)"
+    ]
+  },
+  {
+    "case": "for_limit",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:24: bad 'for' limit (number expected, got boolean)",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:24: bad 'for' limit (number expected, got boolean)"
+    ]
+  },
+  {
+    "case": "for_step",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:25: bad 'for' step (number expected, got boolean)",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:25: bad 'for' step (number expected, got boolean)"
+    ]
+  },
+  {
+    "case": "for_step",
+    "args": [
+      "int:0",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:25: 'for' step is zero",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:25: 'for' step is zero"
+    ]
+  },
+  {
+    "case": "close_bad",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:26: variable 'resource' got a non-closable value",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:26: variable 'resource' got a non-closable value"
+    ]
+  },
+  {
+    "case": "close_method",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:27: attempt to call a boolean value (metamethod 'close')",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:27: attempt to call a boolean value (metamethod 'close')"
+    ]
+  },
+  {
+    "case": "close_unwind",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:attempt to call a boolean value",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:30: attempt to divide by zero",
+      "attempt to call a boolean value"
+    ]
+  },
+  {
+    "case": "meta_call",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:32: attempt to call a boolean value (metamethod 'add')",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:32: attempt to call a boolean value (metamethod 'add')"
+    ]
+  },
+  {
+    "case": "index_redirect",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:33: attempt to index a boolean value",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:33: attempt to index a boolean value"
+    ]
+  },
+  {
+    "case": "newindex_redirect",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:34: attempt to index a boolean value",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:34: attempt to index a boolean value"
+    ]
+  },
+  {
+    "case": "index_loop",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:35: '__index' chain too long; possible loop",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:35: '__index' chain too long; possible loop"
+    ]
+  },
+  {
+    "case": "newindex_loop",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:36: '__newindex' chain too long; possible loop",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:36: '__newindex' chain too long; possible loop"
+    ]
+  },
+  {
+    "case": "scoped_error",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:39: attempt to get length of a boolean value (local 'left')",
+    "observed": [
+      "handled:vm-errors54.lua:39: attempt to get length of a boolean value (local 'left')"
+    ],
+    "handlers": [
+      "vm-errors54.lua:39: attempt to get length of a boolean value (local 'left')"
+    ]
+  },
+  {
+    "case": "arith",
+    "args": [
+      "string:bad",
+      "int:2"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:12: attempt to add a 'string' with a 'number'",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:12: attempt to add a 'string' with a 'number'"
+    ]
+  },
+  {
+    "case": "arith",
+    "args": [
+      "int:2",
+      "string:bad"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:12: attempt to add a 'number' with a 'string'",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:12: attempt to add a 'number' with a 'string'"
+    ]
+  },
+  {
+    "case": "arith_const",
+    "args": [
+      "string:bad",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:13: attempt to add a 'string' with a 'number'",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:13: attempt to add a 'string' with a 'number'"
+    ]
+  },
+  {
+    "case": "unm",
+    "args": [
+      "string:bad",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:15: attempt to unm a 'string' with a 'string'",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:15: attempt to unm a 'string' with a 'string'"
+    ]
+  },
+  {
+    "case": "div_zero",
+    "args": [
+      "string:1",
+      "string:0"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:attempt to divide by zero",
+    "observed": [],
+    "handlers": [
+      "attempt to divide by zero"
+    ]
+  },
+  {
+    "case": "mod_zero",
+    "args": [
+      "string:1",
+      "string:0"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:attempt to perform 'n%0'",
+    "observed": [],
+    "handlers": [
+      "attempt to perform 'n%0'"
+    ]
+  },
+  {
+    "case": "for_close_bad",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:42: variable '(for state)' got a non-closable value",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:42: variable '(for state)' got a non-closable value"
+    ]
+  },
+  {
+    "case": "for_iterator",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:43: attempt to call a boolean value (for iterator 'for iterator')",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:43: attempt to call a boolean value (for iterator 'for iterator')"
+    ]
+  },
+  {
+    "case": "call_constant",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:44: attempt to call a string value (constant 'literal')",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:44: attempt to call a string value (constant 'literal')"
+    ]
+  },
+  {
+    "case": "call_flow",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors54.lua:45: attempt to call a nil value",
+    "observed": [],
+    "handlers": [
+      "vm-errors54.lua:45: attempt to call a nil value"
+    ]
+  },
+  {
+    "case": "call_local",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to call a nil value",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "call_global",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to call a nil value (field 'absent_global')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "call_field",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to call a nil value (field 'missing')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "call_method",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to call a nil value (method 'missing')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "call_index",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to call a nil value (field 'integer index')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "call_upvalue",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to call a boolean value (upvalue '?')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "index",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to index a boolean value",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "newindex",
+    "args": [
+      "int:2",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to index a number value",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "key",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: table index is nil",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "key",
+    "args": [
+      "table",
+      "nan"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: table index is NaN",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "len",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to get length of a boolean value",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "arith",
+    "args": [
+      "named:Widget",
+      "int:2"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to perform arithmetic on a Widget value",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "arith",
+    "args": [
+      "false",
+      "int:2"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to perform arithmetic on a boolean value",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "arith",
+    "args": [
+      "int:2",
+      "false"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to perform arithmetic on a boolean value",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "arith_const",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to perform arithmetic on a boolean value",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "arith_flip",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to perform arithmetic on a boolean value",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "unm",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to perform arithmetic on a boolean value",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "bit",
+    "args": [
+      "float:1.5",
+      "int:1"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: number has no integer representation",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "bit",
+    "args": [
+      "int:1",
+      "float:1.5"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: number has no integer representation",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "bit_const",
+    "args": [
+      "float:1.5",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: number has no integer representation",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "bnot",
+    "args": [
+      "float:1.5",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: number has no integer representation",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "bit",
+    "args": [
+      "string:x",
+      "int:2"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to perform bitwise operation on a string value",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "compare",
+    "args": [
+      "named:X",
+      "named:Y"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to compare X with Y",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "compare",
+    "args": [
+      "named:X",
+      "named:X"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to compare two X values",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "compare",
+    "args": [
+      "nil",
+      "false"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to compare nil with boolean",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "concat",
+    "args": [
+      "false",
+      "string:x"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to concatenate a boolean value",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "concat",
+    "args": [
+      "string:x",
+      "false"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to concatenate a boolean value",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "div_zero",
+    "args": [
+      "int:1",
+      "int:0"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to divide by zero",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "mod_zero",
+    "args": [
+      "int:1",
+      "int:0"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to perform 'n%0'",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "for_initial",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: bad 'for' initial value (number expected, got boolean)",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "for_limit",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: bad 'for' limit (number expected, got boolean)",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "for_step",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: bad 'for' step (number expected, got boolean)",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "for_step",
+    "args": [
+      "int:0",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: 'for' step is zero",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "close_bad",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: variable '(temporary)' got a non-closable value",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "close_method",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to call a boolean value (metamethod 'close')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "close_unwind",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "attempt to call a boolean value",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "meta_call",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to call a boolean value (metamethod 'add')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "index_redirect",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to index a boolean value",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "newindex_redirect",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to index a boolean value",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "index_loop",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: '__index' chain too long; possible loop",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "newindex_loop",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: '__newindex' chain too long; possible loop",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "scoped_error",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to get length of a boolean value",
+    "observed": [
+      "?:-1: attempt to get length of a boolean value"
+    ],
+    "handlers": []
+  },
+  {
+    "case": "arith",
+    "args": [
+      "string:bad",
+      "int:2"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "attempt to add a 'string' with a 'number'",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "arith",
+    "args": [
+      "int:2",
+      "string:bad"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "attempt to add a 'number' with a 'string'",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "arith_const",
+    "args": [
+      "string:bad",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "attempt to add a 'string' with a 'number'",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "unm",
+    "args": [
+      "string:bad",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "attempt to unm a 'string' with a 'string'",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "div_zero",
+    "args": [
+      "string:1",
+      "string:0"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "attempt to divide by zero",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "mod_zero",
+    "args": [
+      "string:1",
+      "string:0"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "attempt to perform 'n%0'",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "for_close_bad",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: variable '(temporary)' got a non-closable value",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "for_iterator",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to call a boolean value (for iterator 'for iterator')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "call_constant",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to call a string value (constant 'literal')",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "call_flow",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:-1: attempt to call a nil value",
+    "observed": [],
+    "handlers": []
+  },
+  {
+    "case": "call_local",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to call a nil value",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to call a nil value"
+    ]
+  },
+  {
+    "case": "call_global",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to call a nil value (field 'absent_global')",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to call a nil value (field 'absent_global')"
+    ]
+  },
+  {
+    "case": "call_field",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to call a nil value (field 'missing')",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to call a nil value (field 'missing')"
+    ]
+  },
+  {
+    "case": "call_method",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to call a nil value (method 'missing')",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to call a nil value (method 'missing')"
+    ]
+  },
+  {
+    "case": "call_index",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to call a nil value (field 'integer index')",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to call a nil value (field 'integer index')"
+    ]
+  },
+  {
+    "case": "call_upvalue",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to call a boolean value (upvalue '?')",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to call a boolean value (upvalue '?')"
+    ]
+  },
+  {
+    "case": "index",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to index a boolean value",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to index a boolean value"
+    ]
+  },
+  {
+    "case": "newindex",
+    "args": [
+      "int:2",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to index a number value",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to index a number value"
+    ]
+  },
+  {
+    "case": "key",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: table index is nil",
+    "observed": [],
+    "handlers": [
+      "?:-1: table index is nil"
+    ]
+  },
+  {
+    "case": "key",
+    "args": [
+      "table",
+      "nan"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: table index is NaN",
+    "observed": [],
+    "handlers": [
+      "?:-1: table index is NaN"
+    ]
+  },
+  {
+    "case": "len",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to get length of a boolean value",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to get length of a boolean value"
+    ]
+  },
+  {
+    "case": "arith",
+    "args": [
+      "named:Widget",
+      "int:2"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to perform arithmetic on a Widget value",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to perform arithmetic on a Widget value"
+    ]
+  },
+  {
+    "case": "arith",
+    "args": [
+      "false",
+      "int:2"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to perform arithmetic on a boolean value",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to perform arithmetic on a boolean value"
+    ]
+  },
+  {
+    "case": "arith",
+    "args": [
+      "int:2",
+      "false"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to perform arithmetic on a boolean value",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to perform arithmetic on a boolean value"
+    ]
+  },
+  {
+    "case": "arith_const",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to perform arithmetic on a boolean value",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to perform arithmetic on a boolean value"
+    ]
+  },
+  {
+    "case": "arith_flip",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to perform arithmetic on a boolean value",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to perform arithmetic on a boolean value"
+    ]
+  },
+  {
+    "case": "unm",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to perform arithmetic on a boolean value",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to perform arithmetic on a boolean value"
+    ]
+  },
+  {
+    "case": "bit",
+    "args": [
+      "float:1.5",
+      "int:1"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: number has no integer representation",
+    "observed": [],
+    "handlers": [
+      "?:-1: number has no integer representation"
+    ]
+  },
+  {
+    "case": "bit",
+    "args": [
+      "int:1",
+      "float:1.5"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: number has no integer representation",
+    "observed": [],
+    "handlers": [
+      "?:-1: number has no integer representation"
+    ]
+  },
+  {
+    "case": "bit_const",
+    "args": [
+      "float:1.5",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: number has no integer representation",
+    "observed": [],
+    "handlers": [
+      "?:-1: number has no integer representation"
+    ]
+  },
+  {
+    "case": "bnot",
+    "args": [
+      "float:1.5",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: number has no integer representation",
+    "observed": [],
+    "handlers": [
+      "?:-1: number has no integer representation"
+    ]
+  },
+  {
+    "case": "bit",
+    "args": [
+      "string:x",
+      "int:2"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to perform bitwise operation on a string value",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to perform bitwise operation on a string value"
+    ]
+  },
+  {
+    "case": "compare",
+    "args": [
+      "named:X",
+      "named:Y"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to compare X with Y",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to compare X with Y"
+    ]
+  },
+  {
+    "case": "compare",
+    "args": [
+      "named:X",
+      "named:X"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to compare two X values",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to compare two X values"
+    ]
+  },
+  {
+    "case": "compare",
+    "args": [
+      "nil",
+      "false"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to compare nil with boolean",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to compare nil with boolean"
+    ]
+  },
+  {
+    "case": "concat",
+    "args": [
+      "false",
+      "string:x"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to concatenate a boolean value",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to concatenate a boolean value"
+    ]
+  },
+  {
+    "case": "concat",
+    "args": [
+      "string:x",
+      "false"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to concatenate a boolean value",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to concatenate a boolean value"
+    ]
+  },
+  {
+    "case": "div_zero",
+    "args": [
+      "int:1",
+      "int:0"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to divide by zero",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to divide by zero"
+    ]
+  },
+  {
+    "case": "mod_zero",
+    "args": [
+      "int:1",
+      "int:0"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to perform 'n%0'",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to perform 'n%0'"
+    ]
+  },
+  {
+    "case": "for_initial",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: bad 'for' initial value (number expected, got boolean)",
+    "observed": [],
+    "handlers": [
+      "?:-1: bad 'for' initial value (number expected, got boolean)"
+    ]
+  },
+  {
+    "case": "for_limit",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: bad 'for' limit (number expected, got boolean)",
+    "observed": [],
+    "handlers": [
+      "?:-1: bad 'for' limit (number expected, got boolean)"
+    ]
+  },
+  {
+    "case": "for_step",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: bad 'for' step (number expected, got boolean)",
+    "observed": [],
+    "handlers": [
+      "?:-1: bad 'for' step (number expected, got boolean)"
+    ]
+  },
+  {
+    "case": "for_step",
+    "args": [
+      "int:0",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: 'for' step is zero",
+    "observed": [],
+    "handlers": [
+      "?:-1: 'for' step is zero"
+    ]
+  },
+  {
+    "case": "close_bad",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: variable '(temporary)' got a non-closable value",
+    "observed": [],
+    "handlers": [
+      "?:-1: variable '(temporary)' got a non-closable value"
+    ]
+  },
+  {
+    "case": "close_method",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to call a boolean value (metamethod 'close')",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to call a boolean value (metamethod 'close')"
+    ]
+  },
+  {
+    "case": "close_unwind",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:attempt to call a boolean value",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to divide by zero",
+      "attempt to call a boolean value"
+    ]
+  },
+  {
+    "case": "meta_call",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to call a boolean value (metamethod 'add')",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to call a boolean value (metamethod 'add')"
+    ]
+  },
+  {
+    "case": "index_redirect",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to index a boolean value",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to index a boolean value"
+    ]
+  },
+  {
+    "case": "newindex_redirect",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to index a boolean value",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to index a boolean value"
+    ]
+  },
+  {
+    "case": "index_loop",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: '__index' chain too long; possible loop",
+    "observed": [],
+    "handlers": [
+      "?:-1: '__index' chain too long; possible loop"
+    ]
+  },
+  {
+    "case": "newindex_loop",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: '__newindex' chain too long; possible loop",
+    "observed": [],
+    "handlers": [
+      "?:-1: '__newindex' chain too long; possible loop"
+    ]
+  },
+  {
+    "case": "scoped_error",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to get length of a boolean value",
+    "observed": [
+      "handled:?:-1: attempt to get length of a boolean value"
+    ],
+    "handlers": [
+      "?:-1: attempt to get length of a boolean value"
+    ]
+  },
+  {
+    "case": "arith",
+    "args": [
+      "string:bad",
+      "int:2"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:attempt to add a 'string' with a 'number'",
+    "observed": [],
+    "handlers": [
+      "attempt to add a 'string' with a 'number'"
+    ]
+  },
+  {
+    "case": "arith",
+    "args": [
+      "int:2",
+      "string:bad"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:attempt to add a 'number' with a 'string'",
+    "observed": [],
+    "handlers": [
+      "attempt to add a 'number' with a 'string'"
+    ]
+  },
+  {
+    "case": "arith_const",
+    "args": [
+      "string:bad",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:attempt to add a 'string' with a 'number'",
+    "observed": [],
+    "handlers": [
+      "attempt to add a 'string' with a 'number'"
+    ]
+  },
+  {
+    "case": "unm",
+    "args": [
+      "string:bad",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:attempt to unm a 'string' with a 'string'",
+    "observed": [],
+    "handlers": [
+      "attempt to unm a 'string' with a 'string'"
+    ]
+  },
+  {
+    "case": "div_zero",
+    "args": [
+      "string:1",
+      "string:0"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:attempt to divide by zero",
+    "observed": [],
+    "handlers": [
+      "attempt to divide by zero"
+    ]
+  },
+  {
+    "case": "mod_zero",
+    "args": [
+      "string:1",
+      "string:0"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:attempt to perform 'n%0'",
+    "observed": [],
+    "handlers": [
+      "attempt to perform 'n%0'"
+    ]
+  },
+  {
+    "case": "for_close_bad",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: variable '(temporary)' got a non-closable value",
+    "observed": [],
+    "handlers": [
+      "?:-1: variable '(temporary)' got a non-closable value"
+    ]
+  },
+  {
+    "case": "for_iterator",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to call a boolean value (for iterator 'for iterator')",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to call a boolean value (for iterator 'for iterator')"
+    ]
+  },
+  {
+    "case": "call_constant",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to call a string value (constant 'literal')",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to call a string value (constant 'literal')"
+    ]
+  },
+  {
+    "case": "call_flow",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:-1: attempt to call a nil value",
+    "observed": [],
+    "handlers": [
+      "?:-1: attempt to call a nil value"
+    ]
+  }
+]

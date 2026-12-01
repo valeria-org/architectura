@@ -1,0 +1,122 @@
+language asem 1.0;
+module x86.bit_scan;
+import "choices.asem";
+
+// BSF/BSR with a zero source leave the destination's operand-size bits
+// unchanged on Intel and AMD hardware alike. The 16- and 64-bit forms (and the
+// 32-bit form outside 64-bit mode, whose upper half is not architecturally
+// visible) therefore write back the old destination for a zero source, which
+// changes nothing.
+// The one vendor split is BSF/BSR r32 in 64-bit mode: AMD preserves
+// RAX[63:32] (APM: destination unchanged), while Intel's 32-bit write clears it
+// (Intel's CPU architect, as quoted in Linux arch/x86/include/asm/bitops.h).
+// That is implementation-defined choice key 8710 (1 = upper half preserved): the
+// zero-extending 32-bit write is skipped for a zero source only when it is 1.
+// ZF reports whether the source was zero directly; the other five arithmetic
+// flags are each independently unspecified.
+fragment write_scan_result(source_zero: value, result: value, source: value, zero: value) {
+    let destination = read operand 0 : bits<dst_width>;
+    let selected = select(source_zero, destination, result);
+    static if dst_width_eq(32) {
+        static if long_mode {
+            let source_nonzero = cmp ne(source, zero);
+            let preserves_upper = choose BIT_SCAN_ZERO_PRESERVES_UPPER32;
+            let clears_upper = unop not(preserves_upper) : bits<1>;
+            let rewrite = binop and(source_zero, clears_upper) : bits<1>;
+            let writes = binop or(source_nonzero, rewrite) : bits<1>;
+            when writes {
+                write decoded operand 0 <- selected : bits<32> parent bits<64> zero_extend;
+            }
+        } else {
+            write operand 0 <- selected;
+        }
+    } else {
+        write operand 0 <- selected;
+    }
+}
+
+template bsf() {
+    let source = read operand 1 : bits<dst_width>;
+    let result = unop ctz(source) : bits<dst_width>;
+    let zero = const 0 : bits<dst_width>;
+    let source_zero = cmp eq(source, zero);
+    expand write_scan_result(source_zero, result, source, zero);
+    flags {
+        zero <- source_zero;
+        rest  <- undefined;
+    }
+    finish fallthrough;
+}
+
+program BSF route "BSF" = bsf();
+
+template bsr() {
+    let source = read operand 1 : bits<dst_width>;
+    let leading_zeroes = unop clz(source) : bits<dst_width>;
+    let top_bit = const sub(dst_width, 1) : bits<dst_width>;
+    let result = binop sub(top_bit, leading_zeroes) : bits<dst_width>;
+    let zero = const 0 : bits<dst_width>;
+    let source_zero = cmp eq(source, zero);
+    expand write_scan_result(source_zero, result, source, zero);
+    flags {
+        zero <- source_zero;
+        rest  <- undefined;
+    }
+    finish fallthrough;
+}
+
+program BSR route "BSR" = bsr();
+
+form BSF_R16_RM16 for BSF {
+    decoder "Bsf_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering bit_scan;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+}
+
+form BSF_R32_RM32 for BSF {
+    decoder "Bsf_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering bit_scan;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+}
+
+form BSF_R64_RM64 for BSF {
+    decoder "Bsf_r64_rm64";
+    family legacy;
+    modes(64);
+    lowering bit_scan;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+}
+
+form BSR_R16_RM16 for BSR {
+    decoder "Bsr_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering bit_scan;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+}
+
+form BSR_R32_RM32 for BSR {
+    decoder "Bsr_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering bit_scan;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+}
+
+form BSR_R64_RM64 for BSR {
+    decoder "Bsr_r64_rm64";
+    family legacy;
+    modes(64);
+    lowering bit_scan;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+}

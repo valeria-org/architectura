@@ -1,0 +1,203 @@
+language asem 1.0;
+module arm64.bf_lsfe_atomic;
+import "registers.asem";
+
+// FEAT_LSFE floating-point atomic memory operations: LDF{ADD,MAX,MIN,MAXNM,MINNM}
+// with their acquire/release aliases, the store-only STF* aliases, and the BF16
+// LDBF*/STBF* forms. Source capture, FPCR normalization and the V destination
+// commit are dataflow; the indivisible guest memory lease and MemAtomicFP's
+// numerical helper are explicit opaque boundaries.
+
+// word, rawFPCR -> effectiveFPCR32. Check LSFE, BF16/FP16 optional features,
+// AArch64_CheckFPEnabled and execution controls before reading the FP operand
+// or checking SP alignment. Clear unimplemented AFP/EBF controls. No FPSR write.
+opaque intrinsic lsfe_controls {
+    identity: "aarch64.lsfe.controls";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// word/address -> oldvalue, lease and numeric-active (all E bits). Check SP
+// alignment, translation/tag/permissions, endian-read and exclusives. Retain
+// the original FP atomic descriptor, acquire/release (including store
+// aliases), streaming tag policy and non-WB-shareable Atomic_NOP alternatives.
+// A NOP returns an arbitrary oldvalue and active=0. Otherwise hold the
+// shareability atomic interval until finish. No GPR/V/FPSR modification or
+// host FP effects.
+opaque intrinsic lsfe_prepare {
+    identity: "aarch64.lsfe.prepare";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+// selector:u8 (0 ADD, 1 MAX, 2 MIN, 3 MAXNM, 4 MINNM), BF16:u1, normalized
+// FPCR:u32, old/source:E -> new:E. MemAtomicFP's FP/BF helper with AH=0, DN=1,
+// FZ=(originalFZ OR FIZ), normal FZ16/RMode and altfp=false. fpexc=false: no
+// FPSR accumulation or traps, including BF16 arithmetic, and no host floating
+// environment dependence. A binding must honour the declared datatype and its
+// rounding/NaN/flush behaviour; FP16 is never substituted for BF16.
+opaque intrinsic lsfe_numeric {
+    identity: "aarch64.fp.atomic.operation";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+// word, lease:E, new:E, active:u1. A false active does nothing. Otherwise
+// perform the original store-only tag check, endian write/external abort and
+// SPE sampling, and release the same atomic interval. Every fault precedes
+// the V commit. No FP effects.
+opaque intrinsic lsfe_finish {
+    identity: "aarch64.lsfe.finish";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+// kind: MemAtomicFP selector; bf: BF16 datatype; ew: element bits; load:
+// LDF*/LDBF* (Vt destination at operand 1, memory at operand 2) versus the
+// store-only aliases (memory at operand 1). The encoding word is the operand
+// appended after the decoded operands.
+template lsfe(kind: width, bf: width, ew: width, load: width) @identity("aarch64.lsfe") @no_hoist {
+    static if load {
+        let word = read operand 3 : bits<32>;
+    } else {
+        let word = read operand 2 : bits<32>;
+    }
+    let fpcr = read reg FPCR : bits<32>;
+    opaque (fpcr) = lsfe_controls(word, fpcr) : bits<32>;
+    let source = read operand 0 : bits<ew>;
+    static if load {
+        let base = memory_base operand 2;
+    } else {
+        let base = memory_base operand 1;
+    }
+    // Normalize AH/DN and merge FIZ into FZ before the pure numerical primitive.
+    let control_bit = vec_extract(fpcr, 24) : bits<1>;
+    let fiz = vec_extract(fpcr, 0) : bits<1>;
+    let control_bit = binop or(control_bit, fiz) : bits<1>;
+    let fpcr = vec_insert(fpcr, control_bit, 24);
+    let control_bit = const 0 : bits<1>;
+    let fpcr = vec_insert(fpcr, control_bit, 1);
+    let control_bit = const 1 : bits<1>;
+    let fpcr = vec_insert(fpcr, control_bit, 25);
+    opaque (old, lease, active) = lsfe_prepare(word, base) : bits<ew>;
+    let active = trunc(active) : bits<1>;
+    let selector = const kind : bits<8>;
+    let bfloat = const bf : bits<1>;
+    opaque (updated) = lsfe_numeric(selector, bfloat, fpcr, old, source) : bits<ew>;
+    opaque () = lsfe_finish(word, lease, updated, active) : bits<ew>;
+    static if load {
+        let old = zext(old) : bits<128>;
+        write decoded operand 1 <- old : bits<128> parent bits<128> zero_extend;
+    }
+    finish fallthrough;
+}
+
+program LDFADD_16 route "LDFADD.16" = lsfe(0, 0, 16, 1);
+program LDFADD_32 route "LDFADD.32" = lsfe(0, 0, 32, 1);
+program LDFADD_64 route "LDFADD.64" = lsfe(0, 0, 64, 1);
+program LDFMAX_16 route "LDFMAX.16" = lsfe(1, 0, 16, 1);
+program LDFMAX_32 route "LDFMAX.32" = lsfe(1, 0, 32, 1);
+program LDFMAX_64 route "LDFMAX.64" = lsfe(1, 0, 64, 1);
+program LDFMIN_16 route "LDFMIN.16" = lsfe(2, 0, 16, 1);
+program LDFMIN_32 route "LDFMIN.32" = lsfe(2, 0, 32, 1);
+program LDFMIN_64 route "LDFMIN.64" = lsfe(2, 0, 64, 1);
+program LDFMAXNM_16 route "LDFMAXNM.16" = lsfe(3, 0, 16, 1);
+program LDFMAXNM_32 route "LDFMAXNM.32" = lsfe(3, 0, 32, 1);
+program LDFMAXNM_64 route "LDFMAXNM.64" = lsfe(3, 0, 64, 1);
+program LDFMINNM_16 route "LDFMINNM.16" = lsfe(4, 0, 16, 1);
+program LDFMINNM_32 route "LDFMINNM.32" = lsfe(4, 0, 32, 1);
+program LDFMINNM_64 route "LDFMINNM.64" = lsfe(4, 0, 64, 1);
+program LDBFADD_16 route "LDBFADD.16" = lsfe(0, 1, 16, 1);
+program LDBFMAX_16 route "LDBFMAX.16" = lsfe(1, 1, 16, 1);
+program LDBFMIN_16 route "LDBFMIN.16" = lsfe(2, 1, 16, 1);
+program LDBFMAXNM_16 route "LDBFMAXNM.16" = lsfe(3, 1, 16, 1);
+program LDBFMINNM_16 route "LDBFMINNM.16" = lsfe(4, 1, 16, 1);
+program STFADD_16 route "STFADD.16" = lsfe(0, 0, 16, 0);
+program STFADD_32 route "STFADD.32" = lsfe(0, 0, 32, 0);
+program STFADD_64 route "STFADD.64" = lsfe(0, 0, 64, 0);
+program STFMAX_16 route "STFMAX.16" = lsfe(1, 0, 16, 0);
+program STFMAX_32 route "STFMAX.32" = lsfe(1, 0, 32, 0);
+program STFMAX_64 route "STFMAX.64" = lsfe(1, 0, 64, 0);
+program STFMIN_16 route "STFMIN.16" = lsfe(2, 0, 16, 0);
+program STFMIN_32 route "STFMIN.32" = lsfe(2, 0, 32, 0);
+program STFMIN_64 route "STFMIN.64" = lsfe(2, 0, 64, 0);
+program STFMAXNM_16 route "STFMAXNM.16" = lsfe(3, 0, 16, 0);
+program STFMAXNM_32 route "STFMAXNM.32" = lsfe(3, 0, 32, 0);
+program STFMAXNM_64 route "STFMAXNM.64" = lsfe(3, 0, 64, 0);
+program STFMINNM_16 route "STFMINNM.16" = lsfe(4, 0, 16, 0);
+program STFMINNM_32 route "STFMINNM.32" = lsfe(4, 0, 32, 0);
+program STFMINNM_64 route "STFMINNM.64" = lsfe(4, 0, 64, 0);
+program STBFADD_16 route "STBFADD.16" = lsfe(0, 1, 16, 0);
+program STBFMAX_16 route "STBFMAX.16" = lsfe(1, 1, 16, 0);
+program STBFMIN_16 route "STBFMIN.16" = lsfe(2, 1, 16, 0);
+program STBFMAXNM_16 route "STBFMAXNM.16" = lsfe(3, 1, 16, 0);
+program STBFMINNM_16 route "STBFMINNM.16" = lsfe(4, 1, 16, 0);

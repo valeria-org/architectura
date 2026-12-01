@@ -1,0 +1,144 @@
+language asem 1.0;
+module arm64.neon_i8mm;
+
+// Snapshot operands before any destination update. All accumulation wraps at 32 bits.
+fragment usdot_body {
+    let old = read operand 0 : bits<mul(elem_bits, lane_count)>;
+    let first = read operand 1 : bits<operand_width(1)>;
+    let second = read operand 2 : bits<operand_width(2)>;
+    let result = zext(old) : bits<mul(elem_bits, lane_count)>;
+    static for lane in 0 .. lane_count {
+        let block_first = vec_extract(first, lane) : bits<32>;
+        static if operand_has_lane(2) {
+            let block_second = vec_extract(second, operand_lane(2)) : bits<32>;
+        } else {
+            let block_second = vec_extract(second, lane) : bits<32>;
+        }
+        let acc = vec_extract(old, lane) : bits<32>;
+        static for byte in 0 .. 4 {
+            let a = vec_extract(block_first, byte) : bits<8>;
+            let b = vec_extract(block_second, byte) : bits<8>;
+            let a = zext(a) : bits<32>;
+            let b = sext(b) : bits<32>;
+            let product = binop mul(a, b) : bits<32>;
+            let acc = binop add(acc, product) : bits<32>;
+        }
+        let result = vec_insert(result, acc, lane);
+    }
+    let full = zext(result) : bits<128>;
+    write operand 0 <- full;
+    finish fallthrough;
+}
+template usdot() { expand usdot_body; }
+program USDOT route "USDOT" = usdot();
+
+fragment sudot_body {
+    let old = read operand 0 : bits<mul(elem_bits, lane_count)>;
+    let first = read operand 1 : bits<operand_width(1)>;
+    let second = read operand 2 : bits<operand_width(2)>;
+    let result = zext(old) : bits<mul(elem_bits, lane_count)>;
+    static for lane in 0 .. lane_count {
+        let block_first = vec_extract(first, lane) : bits<32>;
+        static if operand_has_lane(2) {
+            let block_second = vec_extract(second, operand_lane(2)) : bits<32>;
+        } else {
+            let block_second = vec_extract(second, lane) : bits<32>;
+        }
+        let acc = vec_extract(old, lane) : bits<32>;
+        static for byte in 0 .. 4 {
+            let a = vec_extract(block_first, byte) : bits<8>;
+            let b = vec_extract(block_second, byte) : bits<8>;
+            let a = sext(a) : bits<32>;
+            let b = zext(b) : bits<32>;
+            let product = binop mul(a, b) : bits<32>;
+            let acc = binop add(acc, product) : bits<32>;
+        }
+        let result = vec_insert(result, acc, lane);
+    }
+    let full = zext(result) : bits<128>;
+    write operand 0 <- full;
+    finish fallthrough;
+}
+template sudot() { expand sudot_body; }
+program SUDOT route "SUDOT" = sudot();
+
+// Contiguous 8-byte rows in Vn, contiguous 8-byte columns in Vm.
+fragment smmla_body {
+    let old = read operand 0 : bits<128>;
+    let first = read operand 1 : bits<operand_width(1)>;
+    let second = read operand 2 : bits<operand_width(2)>;
+    let result = zext(old) : bits<128>;
+    static for lane in 0 .. 4 {
+        let block_first = vec_extract(first, shr(lane, 1)) : bits<64>;
+        let block_second = vec_extract(second, and(lane, 1)) : bits<64>;
+        let acc = vec_extract(old, lane) : bits<32>;
+        static for byte in 0 .. 8 {
+            let a = vec_extract(block_first, byte) : bits<8>;
+            let b = vec_extract(block_second, byte) : bits<8>;
+            let a = sext(a) : bits<32>;
+            let b = sext(b) : bits<32>;
+            let product = binop mul(a, b) : bits<32>;
+            let acc = binop add(acc, product) : bits<32>;
+        }
+        let result = vec_insert(result, acc, lane);
+    }
+    let full = zext(result) : bits<128>;
+    write operand 0 <- full;
+    finish fallthrough;
+}
+template smmla() { expand smmla_body; }
+program SMMLA route "SMMLA" = smmla();
+
+// Contiguous 8-byte rows in Vn, contiguous 8-byte columns in Vm.
+fragment ummla_body {
+    let old = read operand 0 : bits<128>;
+    let first = read operand 1 : bits<operand_width(1)>;
+    let second = read operand 2 : bits<operand_width(2)>;
+    let result = zext(old) : bits<128>;
+    static for lane in 0 .. 4 {
+        let block_first = vec_extract(first, shr(lane, 1)) : bits<64>;
+        let block_second = vec_extract(second, and(lane, 1)) : bits<64>;
+        let acc = vec_extract(old, lane) : bits<32>;
+        static for byte in 0 .. 8 {
+            let a = vec_extract(block_first, byte) : bits<8>;
+            let b = vec_extract(block_second, byte) : bits<8>;
+            let a = zext(a) : bits<32>;
+            let b = zext(b) : bits<32>;
+            let product = binop mul(a, b) : bits<32>;
+            let acc = binop add(acc, product) : bits<32>;
+        }
+        let result = vec_insert(result, acc, lane);
+    }
+    let full = zext(result) : bits<128>;
+    write operand 0 <- full;
+    finish fallthrough;
+}
+template ummla() { expand ummla_body; }
+program UMMLA route "UMMLA" = ummla();
+
+// Contiguous 8-byte rows in Vn, contiguous 8-byte columns in Vm.
+fragment usmmla_body {
+    let old = read operand 0 : bits<128>;
+    let first = read operand 1 : bits<operand_width(1)>;
+    let second = read operand 2 : bits<operand_width(2)>;
+    let result = zext(old) : bits<128>;
+    static for lane in 0 .. 4 {
+        let block_first = vec_extract(first, shr(lane, 1)) : bits<64>;
+        let block_second = vec_extract(second, and(lane, 1)) : bits<64>;
+        let acc = vec_extract(old, lane) : bits<32>;
+        static for byte in 0 .. 8 {
+            let a = vec_extract(block_first, byte) : bits<8>;
+            let b = vec_extract(block_second, byte) : bits<8>;
+            let a = zext(a) : bits<32>;
+            let b = sext(b) : bits<32>;
+            let product = binop mul(a, b) : bits<32>;
+            let acc = binop add(acc, product) : bits<32>;
+        }
+        let result = vec_insert(result, acc, lane);
+    }
+    let full = zext(result) : bits<128>;
+    write operand 0 <- full;
+    finish fallthrough;
+}
+template usmmla() { expand usmmla_body; }
+program USMMLA route "USMMLA" = usmmla();

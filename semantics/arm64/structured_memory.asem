@@ -1,0 +1,48 @@
+language asem 1.0;
+module arm64.structured_memory;
+
+// NEON structured load/store (`LD1`-`LD4`, `LD1R`-`LD4R`, `ST1`-`ST4`), both
+// multiple- and single-structure forms, with or without post-index
+// writeback. One structured access takes the register list from operand 0
+// and the element size/lane count from the decoded arrangement; the memory
+// operand (operand 1) carries the address, any single-structure lane index
+// and the writeback. `LDn`/`STn` with n >= 2 de-interleave/interleave the
+// structures across the list; `LDnR` loads one structure and replicates each
+// element to every lane of its register.
+//
+// A multi-register store may fault part-way: the architecture permits any
+// subset of its element writes to have been performed, so stores declare the
+// permitted-memory-subset transaction model.
+
+template load(interleave: width, replicate: width) {
+    static if replicate {
+        structured_load(list: operand 0, mem: operand 1, interleave: false, replicate: true);
+    } else {
+        static if interleave {
+            structured_load(list: operand 0, mem: operand 1, interleave: true, replicate: false);
+        } else {
+            structured_load(list: operand 0, mem: operand 1, interleave: false, replicate: false);
+        }
+    }
+    finish fallthrough;
+}
+
+template store(interleave: width) {
+    transaction permitted_memory_subset;
+    static if interleave {
+        structured_store(list: operand 0, mem: operand 1, interleave: true);
+    } else {
+        structured_store(list: operand 0, mem: operand 1, interleave: false);
+    }
+    finish fallthrough;
+}
+
+program LD1 @slots(1) route "LD1" = load(0, 0);
+program LD2 @slots(1) route "LD2" = load(1, 0);
+program LD3 @slots(1) route "LD3" = load(1, 0);
+program LD4 @slots(1) route "LD4" = load(1, 0);
+program LD1R @slots(1) route "LD1R" = load(0, 1);
+program ST1 @slots(1) route "ST1" = store(0);
+program ST2 @slots(1) route "ST2" = store(1);
+program ST3 @slots(1) route "ST3" = store(1);
+program ST4 @slots(1) route "ST4" = store(1);

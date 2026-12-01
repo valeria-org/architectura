@@ -1,0 +1,856 @@
+language asem 1.0;
+module x86.scalar_half_moves;
+
+// Explicit scalar and half-register move families.  These templates mirror the
+// existing handwritten SemPrograms instruction-for-instruction: form selection
+// is static, memory operands keep their original widths, and VEX forms retain
+// the source-vector merge stream that supplies their architectural upper lanes.
+
+template mov_scalar(elem_bits: width) {
+    static if operand_is_memory(0) {
+        let base = read operand 1 : bits<128>;
+        let element = vec_extract(base, 0) : bits<elem_bits>;
+        write operand 0 <- element;
+        finish fallthrough;
+    } else {
+        static if operand_is_register(1) {
+            let base = read operand 0 : bits<128>;
+            let element = read operand 1 : bits<128>;
+            let value = vec_extract(element, 0) : bits<elem_bits>;
+            let result = vec_insert(base, value, 0);
+            write operand 0 <- result;
+            finish fallthrough;
+        } else {
+            let base = read operand 1 : bits<elem_bits>;
+            let element = zext(base) : bits<128>;
+            write operand 0 <- element;
+            finish fallthrough;
+        }
+    }
+}
+
+template vmov_scalar(elem_bits: width) {
+    let mask = read write_mask : bits<64>;
+    let one = const 1 : bits<64>;
+    let masked = binop and(mask, one) : bits<64>;
+    let zero = const 0 : bits<64>;
+    let active = cmp ne(masked, zero);
+    static if operand_is_memory(0) {
+        let source = read operand 1 : bits<128>;
+        let stored_element = vec_extract(source, 0) : bits<elem_bits>;
+        let destination_address = effective_address operand 0;
+        store_cond(destination_address, stored_element, active);
+        finish fallthrough;
+    } else {
+        static if operand_count >= 3 {
+            let upper = read operand 1 : bits<128>;
+            static if operand_is_memory(2) {
+                let source_address = effective_address operand 2;
+                let element = load_cond(source_address, active) : bits<elem_bits>;
+            } else {
+                let third_source = read operand 2 : bits<128>;
+                let element = vec_extract(third_source, 0) : bits<elem_bits>;
+            }
+        } else {
+            let upper = const 0 : bits<128>;
+            static if operand_is_memory(1) {
+                let source_address = effective_address operand 1;
+                let element = load_cond(source_address, active) : bits<elem_bits>;
+            } else {
+                let third_source = read operand 1 : bits<128>;
+                let element = vec_extract(third_source, 0) : bits<elem_bits>;
+            }
+        }
+        static if has_write_mask {
+            static if mask_zeroing {
+                let fallback = const 0 : bits<elem_bits>;
+            } else {
+                let source = read operand 0 : bits<128>;
+                let fallback = vec_extract(source, 0) : bits<elem_bits>;
+            }
+            let selected = select(active, element, fallback);
+        } else {
+            let selected = snapshot(element) : bits<elem_bits>;
+        }
+        let result = vec_insert(upper, selected, 0);
+        write operand 0 <- result;
+        finish fallthrough;
+    }
+}
+
+template movd_movq(elem_bits: width) {
+    static if operand_width(0) >= 128 {
+        let source = read operand 1 : bits<elem_bits>;
+        let result = zext(source) : bits<128>;
+        write operand 0 <- result;
+        finish fallthrough;
+    } else {
+        let source = read operand 1 : bits<128>;
+        let result = vec_extract(source, 0) : bits<elem_bits>;
+        write operand 0 <- result;
+        finish fallthrough;
+    }
+}
+
+template mov_half(lane: width) {
+    static if operand_is_memory(0) {
+        let source = read operand 1 : bits<128>;
+        let element = vec_extract(source, lane) : bits<64>;
+        write operand 0 <- element;
+        finish fallthrough;
+    } else {
+        let source = read operand 0 : bits<128>;
+        let element = read operand 1 : bits<64>;
+        let result = vec_insert(source, element, lane);
+        write operand 0 <- result;
+        finish fallthrough;
+    }
+}
+
+template mov_reg_half(source_lane: width, destination_lane: width) {
+    let destination = read operand 0 : bits<128>;
+    let source = read operand 1 : bits<128>;
+    let element = vec_extract(source, source_lane) : bits<64>;
+    let result = vec_insert(destination, element, destination_lane);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template vmov_half(lane: width) {
+    static if operand_is_memory(0) {
+        let source = read operand 1 : bits<128>;
+        let element = vec_extract(source, lane) : bits<64>;
+        write operand 0 <- element;
+        finish fallthrough;
+    } else {
+        let source = read operand 1 : bits<128>;
+        let element = read operand 2 : bits<64>;
+        let result = vec_insert(source, element, lane);
+        write operand 0 <- result;
+        finish fallthrough;
+    }
+}
+
+template vmov_reg_half(source2_lane: width, destination_lane: width) {
+    let source1 = read operand 1 : bits<128>;
+    let source2 = read operand 2 : bits<128>;
+    let element = vec_extract(source2, source2_lane) : bits<64>;
+    let result = vec_insert(source1, element, destination_lane);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program MOVSS  route "MOVSS"  = mov_scalar(32);
+program MOVSD  route "MOVSD"  = mov_scalar(64);
+program VMOVSS route "VMOVSS" = vmov_scalar(32);
+program VMOVSD route "VMOVSD" = vmov_scalar(64);
+
+program MOVD  route "MOVD"  = movd_movq(32);
+program MOVQ  route "MOVQ"  = movd_movq(64);
+program VMOVD route "VMOVD" = movd_movq(32);
+program VMOVQ route "VMOVQ" = movd_movq(64);
+
+program MOVLPS route "MOVLPS" = mov_half(0);
+program MOVLPD route "MOVLPD" = mov_half(0);
+program MOVHPS route "MOVHPS" = mov_half(1);
+program MOVHPD route "MOVHPD" = mov_half(1);
+
+program MOVLHPS route "MOVLHPS" = mov_reg_half(0, 1);
+program MOVHLPS route "MOVHLPS" = mov_reg_half(1, 0);
+
+program VMOVLPS route "VMOVLPS" = vmov_half(0);
+program VMOVLPD route "VMOVLPD" = vmov_half(0);
+program VMOVHPS route "VMOVHPS" = vmov_half(1);
+program VMOVHPD route "VMOVHPD" = vmov_half(1);
+
+program VMOVLHPS route "VMOVLHPS" = vmov_reg_half(0, 1);
+program VMOVHLPS route "VMOVHLPS" = vmov_reg_half(1, 0);
+
+program VMOVSH route "VMOVSH" = vmov_scalar(16);
+
+form MOVSS_XMM_XMMM32 for MOVSS {
+    decoder "Movss_xmm_xmmm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering scalar_move;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<32>;
+}
+form MOVSS_XMMM32_XMM for MOVSS {
+    decoder "Movss_xmmm32_xmm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering scalar_move;
+    operand 0 read_write rm vector : bits<128>;
+    alternative operand 0 mem any : bits<32>;
+    operand 1 read reg vector : bits<128>;
+}
+form MOVSD_XMM_XMMM64 for MOVSD {
+    decoder "Movsd_xmm_xmmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering scalar_move;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<64>;
+}
+form MOVSD_XMMM64_XMM for MOVSD {
+    decoder "Movsd_xmmm64_xmm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering scalar_move;
+    operand 0 read_write rm vector : bits<128>;
+    alternative operand 0 mem any : bits<64>;
+    operand 1 read reg vector : bits<128>;
+}
+form VMOVSS_XMM_XMM_XMM for VMOVSS {
+    decoder "VEX_Vmovss_xmm_xmm_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering scalar_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+}
+form VMOVSS_XMM_M32 for VMOVSS {
+    decoder "VEX_Vmovss_xmm_m32";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering scalar_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read mem any : bits<32>;
+}
+form VMOVSS_XMM_XMM_XMM_0F11 for VMOVSS {
+    decoder "VEX_Vmovss_xmm_xmm_xmm_0F11";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering scalar_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+}
+form VMOVSS_M32_XMM for VMOVSS {
+    decoder "VEX_Vmovss_m32_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering scalar_move;
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg vector : bits<128>;
+}
+form VMOVSD_XMM_XMM_XMM for VMOVSD {
+    decoder "VEX_Vmovsd_xmm_xmm_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering scalar_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+}
+form VMOVSD_XMM_M64 for VMOVSD {
+    decoder "VEX_Vmovsd_xmm_m64";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering scalar_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read mem any : bits<64>;
+}
+form VMOVSD_XMM_XMM_XMM_0F11 for VMOVSD {
+    decoder "VEX_Vmovsd_xmm_xmm_xmm_0F11";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering scalar_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+}
+form VMOVSD_M64_XMM for VMOVSD {
+    decoder "VEX_Vmovsd_m64_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering scalar_move;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<128>;
+}
+
+// EVEX/legacy/VEX realizations completing decoder-identity coverage.
+form EVEX_VMOVSS_XMM_K1Z_XMM_XMM for VMOVSS {
+    decoder "EVEX_Vmovss_xmm_k1z_xmm_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering scalar_move;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVSS_XMM_K1Z_M32 for VMOVSS {
+    decoder "EVEX_Vmovss_xmm_k1z_m32";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering scalar_move;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<32>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVSD_XMM_K1Z_XMM_XMM for VMOVSD {
+    decoder "EVEX_Vmovsd_xmm_k1z_xmm_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering scalar_move;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVSD_XMM_K1Z_M64 for VMOVSD {
+    decoder "EVEX_Vmovsd_xmm_k1z_m64";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering scalar_move;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<64>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVSS_XMM_K1Z_XMM_XMM_0F11 for VMOVSS {
+    decoder "EVEX_Vmovss_xmm_k1z_xmm_xmm_0F11";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering scalar_move;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVSS_M32_K1_XMM for VMOVSS {
+    decoder "EVEX_Vmovss_m32_k1_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering scalar_move;
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VMOVSD_XMM_K1Z_XMM_XMM_0F11 for VMOVSD {
+    decoder "EVEX_Vmovsd_xmm_k1z_xmm_xmm_0F11";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering scalar_move;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVSD_M64_K1_XMM for VMOVSD {
+    decoder "EVEX_Vmovsd_m64_k1_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering scalar_move;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form MOVHLPS_XMM_XMM for MOVHLPS {
+    decoder "Movhlps_xmm_xmm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering vector_move;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+}
+form MOVLPS_XMM_M64 for MOVLPS {
+    decoder "Movlps_xmm_m64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering vector_move;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<64>;
+}
+form VMOVHLPS_XMM_XMM_XMM for VMOVHLPS {
+    decoder "VEX_Vmovhlps_xmm_xmm_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+}
+form VMOVLPS_XMM_XMM_M64 for VMOVLPS {
+    decoder "VEX_Vmovlps_xmm_xmm_m64";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read mem any : bits<64>;
+}
+form EVEX_VMOVHLPS_XMM_XMM_XMM for VMOVHLPS {
+    decoder "EVEX_Vmovhlps_xmm_xmm_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+}
+form EVEX_VMOVLPS_XMM_XMM_M64 for VMOVLPS {
+    decoder "EVEX_Vmovlps_xmm_xmm_m64";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read mem any : bits<64>;
+}
+form MOVLPD_XMM_M64 for MOVLPD {
+    decoder "Movlpd_xmm_m64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering vector_move;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<64>;
+}
+form VMOVLPD_XMM_XMM_M64 for VMOVLPD {
+    decoder "VEX_Vmovlpd_xmm_xmm_m64";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read mem any : bits<64>;
+}
+form EVEX_VMOVLPD_XMM_XMM_M64 for VMOVLPD {
+    decoder "EVEX_Vmovlpd_xmm_xmm_m64";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read mem any : bits<64>;
+}
+form MOVLPS_M64_XMM for MOVLPS {
+    decoder "Movlps_m64_xmm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering vector_move;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<128>;
+}
+form VMOVLPS_M64_XMM for VMOVLPS {
+    decoder "VEX_Vmovlps_m64_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<128>;
+}
+form EVEX_VMOVLPS_M64_XMM for VMOVLPS {
+    decoder "EVEX_Vmovlps_m64_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<128>;
+}
+form MOVLPD_M64_XMM for MOVLPD {
+    decoder "Movlpd_m64_xmm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering vector_move;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<128>;
+}
+form VMOVLPD_M64_XMM for VMOVLPD {
+    decoder "VEX_Vmovlpd_m64_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<128>;
+}
+form EVEX_VMOVLPD_M64_XMM for VMOVLPD {
+    decoder "EVEX_Vmovlpd_m64_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<128>;
+}
+form MOVLHPS_XMM_XMM for MOVLHPS {
+    decoder "Movlhps_xmm_xmm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering vector_move;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+}
+form VMOVLHPS_XMM_XMM_XMM for VMOVLHPS {
+    decoder "VEX_Vmovlhps_xmm_xmm_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+}
+form EVEX_VMOVLHPS_XMM_XMM_XMM for VMOVLHPS {
+    decoder "EVEX_Vmovlhps_xmm_xmm_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+}
+form MOVHPS_XMM_M64 for MOVHPS {
+    decoder "Movhps_xmm_m64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering vector_move;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<64>;
+}
+form VMOVHPS_XMM_XMM_M64 for VMOVHPS {
+    decoder "VEX_Vmovhps_xmm_xmm_m64";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read mem any : bits<64>;
+}
+form EVEX_VMOVHPS_XMM_XMM_M64 for VMOVHPS {
+    decoder "EVEX_Vmovhps_xmm_xmm_m64";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read mem any : bits<64>;
+}
+form MOVHPD_XMM_M64 for MOVHPD {
+    decoder "Movhpd_xmm_m64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering vector_move;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<64>;
+}
+form VMOVHPD_XMM_XMM_M64 for VMOVHPD {
+    decoder "VEX_Vmovhpd_xmm_xmm_m64";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read mem any : bits<64>;
+}
+form EVEX_VMOVHPD_XMM_XMM_M64 for VMOVHPD {
+    decoder "EVEX_Vmovhpd_xmm_xmm_m64";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read mem any : bits<64>;
+}
+form MOVHPS_M64_XMM for MOVHPS {
+    decoder "Movhps_m64_xmm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering vector_move;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<128>;
+}
+form VMOVHPS_M64_XMM for VMOVHPS {
+    decoder "VEX_Vmovhps_m64_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<128>;
+}
+form EVEX_VMOVHPS_M64_XMM for VMOVHPS {
+    decoder "EVEX_Vmovhps_m64_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<128>;
+}
+form MOVHPD_M64_XMM for MOVHPD {
+    decoder "Movhpd_m64_xmm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering vector_move;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<128>;
+}
+form VMOVHPD_M64_XMM for VMOVHPD {
+    decoder "VEX_Vmovhpd_m64_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<128>;
+}
+form EVEX_VMOVHPD_M64_XMM for VMOVHPD {
+    decoder "EVEX_Vmovhpd_m64_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<128>;
+}
+form MOVD_XMM_RM32 for MOVD {
+    decoder "Movd_xmm_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering copy;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm gpr : bits<32>;
+}
+form MOVQ_XMM_RM64 for MOVQ {
+    decoder "Movq_xmm_rm64";
+    family legacy;
+    modes(64);
+    features(sse2);
+    lowering copy;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm gpr : bits<64>;
+}
+form VMOVD_XMM_RM32 for VMOVD {
+    decoder "VEX_Vmovd_xmm_rm32";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering copy;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm gpr : bits<32>;
+}
+form VMOVQ_XMM_RM64 for VMOVQ {
+    decoder "VEX_Vmovq_xmm_rm64";
+    family vex;
+    modes(64);
+    features(avx);
+    lowering copy;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm gpr : bits<64>;
+}
+form EVEX_VMOVD_XMM_RM32 for VMOVD {
+    decoder "EVEX_Vmovd_xmm_rm32";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering copy;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm gpr : bits<32>;
+}
+form EVEX_VMOVQ_XMM_RM64 for VMOVQ {
+    decoder "EVEX_Vmovq_xmm_rm64";
+    family evex;
+    modes(64);
+    features(avx512f);
+    lowering copy;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm gpr : bits<64>;
+}
+form MOVD_RM32_XMM for MOVD {
+    decoder "Movd_rm32_xmm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering copy;
+    operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg vector : bits<128>;
+}
+form MOVQ_RM64_XMM for MOVQ {
+    decoder "Movq_rm64_xmm";
+    family legacy;
+    modes(64);
+    features(sse2);
+    lowering copy;
+    operand 0 write rm gpr : bits<64>;
+    operand 1 read reg vector : bits<128>;
+}
+form VMOVD_RM32_XMM for VMOVD {
+    decoder "VEX_Vmovd_rm32_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering copy;
+    operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg vector : bits<128>;
+}
+form VMOVQ_RM64_XMM for VMOVQ {
+    decoder "VEX_Vmovq_rm64_xmm";
+    family vex;
+    modes(64);
+    features(avx);
+    lowering copy;
+    operand 0 write rm gpr : bits<64>;
+    operand 1 read reg vector : bits<128>;
+}
+form EVEX_VMOVD_RM32_XMM for VMOVD {
+    decoder "EVEX_Vmovd_rm32_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering copy;
+    operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg vector : bits<128>;
+}
+form EVEX_VMOVQ_RM64_XMM for VMOVQ {
+    decoder "EVEX_Vmovq_rm64_xmm";
+    family evex;
+    modes(64);
+    features(avx512f);
+    lowering copy;
+    operand 0 write rm gpr : bits<64>;
+    operand 1 read reg vector : bits<128>;
+}
+form MOVQ_XMM_XMMM64 for MOVQ {
+    decoder "Movq_xmm_xmmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering copy;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<64>;
+}
+form VMOVQ_XMM_XMMM64 for VMOVQ {
+    decoder "VEX_Vmovq_xmm_xmmm64";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering copy;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<64>;
+}
+form EVEX_VMOVQ_XMM_XMMM64 for VMOVQ {
+    decoder "EVEX_Vmovq_xmm_xmmm64";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering copy;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<64>;
+}
+form MOVQ_XMMM64_XMM for MOVQ {
+    decoder "Movq_xmmm64_xmm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering copy;
+    operand 0 write rm vector : bits<64>;
+    operand 1 read reg vector : bits<128>;
+}
+form VMOVQ_XMMM64_XMM for VMOVQ {
+    decoder "VEX_Vmovq_xmmm64_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering copy;
+    operand 0 write rm vector : bits<64>;
+    operand 1 read reg vector : bits<128>;
+}
+form EVEX_VMOVQ_XMMM64_XMM for VMOVQ {
+    decoder "EVEX_Vmovq_xmmm64_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering copy;
+    operand 0 write rm vector : bits<64>;
+    operand 1 read reg vector : bits<128>;
+}
+form EVEX_VMOVSH_XMM_K1Z_M16 for VMOVSH {
+    decoder "EVEX_Vmovsh_xmm_k1z_m16";
+    family evex;
+    modes(32, 64);
+    features(avx512_fp16);
+    lowering scalar_move;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<16>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVSH_M16_K1_XMM for VMOVSH {
+    decoder "EVEX_Vmovsh_m16_k1_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512_fp16);
+    lowering scalar_move;
+    operand 0 write mem any : bits<16>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VMOVSH_XMM_K1Z_XMM_XMM for VMOVSH {
+    decoder "EVEX_Vmovsh_xmm_k1z_xmm_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512_fp16);
+    lowering scalar_move;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVSH_XMM_K1Z_XMM_XMM_MAP5_11 for VMOVSH {
+    decoder "EVEX_Vmovsh_xmm_k1z_xmm_xmm_MAP5_11";
+    family evex;
+    modes(32, 64);
+    features(avx512_fp16);
+    lowering scalar_move;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read reg vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}

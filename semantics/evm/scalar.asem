@@ -1,0 +1,253 @@
+language asem 1.0;
+module evm.scalar;
+
+// Ethereum Virtual Machine arithmetic, comparison, bitwise, and stack semantics.
+//
+// Hand-authored over the top-first operand layout in archsem-evm/src/route.rs.
+
+register EVM_SP = physical 4094 arch 6;
+fault EVM_STACK_UNDERFLOW = "evm.stack_underflow" trigger software class trap;
+fault EVM_STACK_OVERFLOW = "evm.stack_overflow" trigger software class trap;
+
+// ── arithmetic (Yellow Paper appendix H, 0x01–0x0b) ─────────────────────────
+//
+// Every operation is modulo 2^256. Division and remainder by zero give zero
+// rather than faulting, and the signed forms are two's complement with
+// SDIV(-2^255, -1) = -2^255: each partial case is selected around an
+// operation made total by substituting a divisor of 1.
+template binary<Op: binop>() stack evm (a, b) -> (result) {
+    let result = binop Op(a, b) : bits<256>;
+}
+program ADD route "ADD" = binary<add>();
+program MUL route "MUL" = binary<mul>();
+program SUB route "SUB" = binary<sub>();
+program AND route "AND" = binary<and>();
+program OR route "OR" = binary<or>();
+program XOR route "XOR" = binary<xor>();
+
+template evm_div() stack evm (a, b) -> (r) {
+    let zero = const 0 : bits<256>;
+    let one = const 1 : bits<256>;
+    let by_zero = cmp eq(b, zero);
+    let divisor = select(by_zero, one, b);
+    let q = binop udiv(a, divisor) : bits<256>;
+    let r = select(by_zero, zero, q);
+}
+program DIV route "DIV" = evm_div();
+
+template evm_mod() stack evm (a, b) -> (r) {
+    let zero = const 0 : bits<256>;
+    let one = const 1 : bits<256>;
+    let by_zero = cmp eq(b, zero);
+    let divisor = select(by_zero, one, b);
+    let m = binop urem(a, divisor) : bits<256>;
+    let r = select(by_zero, zero, m);
+}
+program MOD route "MOD" = evm_mod();
+
+template evm_sdiv() stack evm (a, b) -> (r) {
+    let zero = const 0 : bits<256>;
+    let one = const 1 : bits<256>;
+    let minus_one = const sub(0, 1) : bits<256>;
+    let by_zero = cmp eq(b, zero);
+    let nonzero = select(by_zero, one, b);
+    let by_minus_one = cmp eq(nonzero, minus_one);
+    let divisor = select(by_minus_one, one, nonzero);
+    let q = binop sdiv(a, divisor) : bits<256>;
+    let negated = binop sub(zero, a) : bits<256>;
+    let signed_q = select(by_minus_one, negated, q);
+    let r = select(by_zero, zero, signed_q);
+}
+program SDIV route "SDIV" = evm_sdiv();
+
+template evm_smod() stack evm (a, b) -> (r) {
+    let zero = const 0 : bits<256>;
+    let one = const 1 : bits<256>;
+    let minus_one = const sub(0, 1) : bits<256>;
+    let by_zero = cmp eq(b, zero);
+    let nonzero = select(by_zero, one, b);
+    let by_minus_one = cmp eq(nonzero, minus_one);
+    let divisor = select(by_minus_one, one, nonzero);
+    // The result takes the dividend's sign (truncated remainder).
+    let r = binop srem(a, divisor) : bits<256>;
+}
+program SMOD route "SMOD" = evm_smod();
+
+template evm_addmod() stack evm (a, b, n) -> (r) {
+    // The intermediate add is not reduced modulo 2^256.
+    let wide_a = zext(a) : bits<512>;
+    let wide_b = zext(b) : bits<512>;
+    let wide_n = zext(n) : bits<512>;
+    let wide_zero = const 0 : bits<512>;
+    let wide_one = const 1 : bits<512>;
+    let by_zero = cmp eq(wide_n, wide_zero);
+    let modulus = select(by_zero, wide_one, wide_n);
+    let wide = binop add(wide_a, wide_b) : bits<512>;
+    let reduced = binop urem(wide, modulus) : bits<512>;
+    let narrow = trunc(reduced) : bits<256>;
+    let zero = const 0 : bits<256>;
+    let r = select(by_zero, zero, narrow);
+}
+program ADDMOD route "ADDMOD" = evm_addmod();
+
+template evm_mulmod() stack evm (a, b, n) -> (r) {
+    // The intermediate mul is not reduced modulo 2^256.
+    let wide_a = zext(a) : bits<512>;
+    let wide_b = zext(b) : bits<512>;
+    let wide_n = zext(n) : bits<512>;
+    let wide_zero = const 0 : bits<512>;
+    let wide_one = const 1 : bits<512>;
+    let by_zero = cmp eq(wide_n, wide_zero);
+    let modulus = select(by_zero, wide_one, wide_n);
+    let wide = binop mul(wide_a, wide_b) : bits<512>;
+    let reduced = binop urem(wide, modulus) : bits<512>;
+    let narrow = trunc(reduced) : bits<256>;
+    let zero = const 0 : bits<256>;
+    let r = select(by_zero, zero, narrow);
+}
+program MULMOD route "MULMOD" = evm_mulmod();
+
+template evm_exp() stack evm (base, exponent) -> (r) {
+    // Square and multiply over all 256 exponent bits, least significant first.
+    let one = const 1 : bits<256>;
+    let zero = const 0 : bits<256>;
+    let r = const 1 : bits<256>;
+    let power = snapshot(base) : bits<256>;
+    let rest = snapshot(exponent) : bits<256>;
+    static for i in 0 .. 256 {
+        let low = binop and(rest, one) : bits<256>;
+        let set = cmp ne(low, zero);
+        let product = binop mul(r, power) : bits<256>;
+        let r = select(set, product, r);
+        let power = binop mul(power, power) : bits<256>;
+        let rest = binop lshr(rest, one) : bits<256>;
+    }
+}
+program EXP route "EXP" = evm_exp();
+
+template evm_signextend() stack evm (size, x) -> (r) {
+    // Extend from bit 8 * size + 7 when size < 31; otherwise x is unchanged.
+    let c31 = const 31 : bits<256>;
+    let narrow = cmp ult(size, c31);
+    let zero = const 0 : bits<256>;
+    let bytes = select(narrow, size, zero);
+    let c8 = const 8 : bits<256>;
+    let bits = binop mul(bytes, c8) : bits<256>;
+    let c248 = const 248 : bits<256>;
+    let shift = binop sub(c248, bits) : bits<256>;
+    let up = binop shl(x, shift) : bits<256>;
+    let extended = binop ashr(up, shift) : bits<256>;
+    let r = select(narrow, extended, x);
+}
+program SIGNEXTEND route "SIGNEXTEND" = evm_signextend();
+
+
+// ── comparison and bitwise logic (0x10–0x1e) ────────────────────────────────
+template compare<Op: cmp>() stack evm (a, b) -> (r) {
+    let holds = cmp Op(a, b);
+    let r = zext(holds) : bits<256>;
+}
+program LT route "LT" = compare<ult>();
+program GT route "GT" = compare<ugt>();
+program SLT route "SLT" = compare<slt>();
+program SGT route "SGT" = compare<sgt>();
+program EQ route "EQ" = compare<eq>();
+
+template evm_iszero() stack evm (a) -> (r) {
+    let zero = const 0 : bits<256>;
+    let holds = cmp eq(a, zero);
+    let r = zext(holds) : bits<256>;
+}
+program ISZERO route "ISZERO" = evm_iszero();
+
+template evm_not() stack evm (a) -> (r) {
+    let r = unop not(a) : bits<256>;
+}
+program NOT route "NOT" = evm_not();
+
+template evm_byte() stack evm (index, x) -> (r) {
+    // Byte `index` counted from the most significant; 0 from index 32 on.
+    let c32 = const 32 : bits<256>;
+    let inside = cmp ult(index, c32);
+    let zero = const 0 : bits<256>;
+    let at = select(inside, index, zero);
+    let c8 = const 8 : bits<256>;
+    let bits = binop mul(at, c8) : bits<256>;
+    let c248 = const 248 : bits<256>;
+    let shift = binop sub(c248, bits) : bits<256>;
+    let moved = binop lshr(x, shift) : bits<256>;
+    let c255 = const 255 : bits<256>;
+    let picked = binop and(moved, c255) : bits<256>;
+    let r = select(inside, picked, zero);
+}
+program BYTE route "BYTE" = evm_byte();
+
+template evm_shl() stack evm (shift, value) -> (r) {
+    // Shifting by 256 or more leaves no bit of the value: the count is
+    // masked into range for the operation and the result selected.
+    let c256 = const 256 : bits<256>;
+    let inside = cmp ult(shift, c256);
+    let c255 = const 255 : bits<256>;
+    let count = binop and(shift, c255) : bits<256>;
+    let moved = binop shl(value, count) : bits<256>;
+    let zero = const 0 : bits<256>;
+    let r = select(inside, moved, zero);
+}
+program SHL route "SHL" = evm_shl();
+
+template evm_shr() stack evm (shift, value) -> (r) {
+    // Shifting by 256 or more leaves no bit of the value: the count is
+    // masked into range for the operation and the result selected.
+    let c256 = const 256 : bits<256>;
+    let inside = cmp ult(shift, c256);
+    let c255 = const 255 : bits<256>;
+    let count = binop and(shift, c255) : bits<256>;
+    let moved = binop lshr(value, count) : bits<256>;
+    let zero = const 0 : bits<256>;
+    let r = select(inside, moved, zero);
+}
+program SHR route "SHR" = evm_shr();
+
+template evm_sar() stack evm (shift, value) -> (r) {
+    // Shifting by 256 or more leaves no bit of the value: the count is
+    // masked into range for the operation and the result selected.
+    let c256 = const 256 : bits<256>;
+    let inside = cmp ult(shift, c256);
+    let c255 = const 255 : bits<256>;
+    let count = binop and(shift, c255) : bits<256>;
+    let moved = binop ashr(value, count) : bits<256>;
+    let sign_fill = binop ashr(value, c255) : bits<256>;
+    let r = select(inside, moved, sign_fill);
+}
+program SAR route "SAR" = evm_sar();
+
+template evm_clz() stack evm (a) -> (r) {
+    // EIP-7939: the count of leading zero bits, 256 for zero.
+    let zero = const 0 : bits<256>;
+    let is_zero = cmp eq(a, zero);
+    let counted = unop clz(a) : bits<256>;
+    let c256 = const 256 : bits<256>;
+    let r = select(is_zero, c256, counted);
+}
+program CLZ route "CLZ" = evm_clz();
+
+
+// ── stack (0x50, 0x5f–0x9f) ─────────────────────────────────────────────────
+template evm_pop() stack evm (_) -> () {}
+program POP route "POP" = evm_pop();
+
+// PUSH0-PUSH32, PC, and CODESIZE: the decoder supplies the 256-bit value.
+template evm_push() stack evm () -> (value) {
+    let value = read operand 1 : bits<256>;
+}
+program PUSH route "PUSH" = evm_push();
+
+// The decoder supplies n for DUP1..DUP16; the pushed word retains its identity.
+template evm_dup() stack evm peek(value) -> (value) {
+}
+program DUP route "DUP" = evm_dup();
+
+// SWAPn: operands 0 and 1 are the top and the word n below it; operand 2
+// is n + 1, the depth the exchange needs.
+template evm_swap() stack evm swap() {}
+program SWAP route "SWAP" = evm_swap();

@@ -1,0 +1,372 @@
+language asem 1.0;
+module arm64.sme_multiply;
+// SME2 multi-vector multiply-add/subtract into ZA array vectors: FMLA/FMLS,
+// BFMLA/BFMLS, the widening FMLAL/FMLSL/BFMLAL/BFMLSL/FMLALL (FP16, BF16 and
+// FP8 sources) and the integer SMLAL/SMLSL/UMLAL/UMLSL (two-way) and
+// SMLALL/SMLSLL/UMLALL/UMLSLL/SUMLALL/USMLALL (four-way) forms, with single,
+// multi-vector and indexed second operands.
+// Arm 2026-03 pseudocode (FMLA (multiple and single vector), SMLALL, ZAvector):
+// https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+//
+// ZA vector `v` of group `g`, member `m` (`span` consecutive vectors per
+// group) is ZA[(Wv + offset) mod (SVL/8/groups), rounded down to a multiple
+// of `span`, + g * SVL/8/groups + m]. Each member widens source element
+// `lane * span + m` into accumulator lane `lane`. Every member row is read
+// before any is written, and all writes follow the computation. Lanes at or
+// above SVL/bits keep their old value or are zeroed, by the SVEZEROUPPER
+// CONSTRAINED UNPREDICTABLE choice.
+import "sme_arith_common.asem";
+
+// `groups` vector groups of `span` ZA vectors each, accumulating `bits`-bit
+// lanes from `source_bits`-bit source elements. The first source is a group
+// of `first_count` vectors (1 or `groups`), the second a group of
+// `second_count`; `indexed` second sources select element
+// `operand_lane(1 + first_count)` of each 128-bit segment. `floating`,
+// `bfloat` and `fp8` select the arithmetic (integer otherwise, with
+// `signed_a`/`signed_b` extension); `subtract` negates the products. The
+// offset field `field` of the instruction word counts spans; `requirements`
+// is the `request_bits`-wide access mask.
+template multiply_array(bits: width, source_bits: width, groups: width, span: width, first_count: width, second_count: width, indexed: width, floating: width, bfloat: width, fp8: width, signed_a: width, signed_b: width, subtract: width, field: width, requirements: width, request_bits: width) @identity("aarch64.sme.integer.multiply.array") @no_hoist {
+    static if fp8 {
+        let request = const lit(add(512, add(shl(indexed, 10), shl(div(bits, 32), 11)))) : bits<16>;
+        let streaming = read reg SM : bits<1>;
+        opaque (fp8_svl) = fp8_access(request, streaming) : bits<16>;
+        let bound = const 128 : bits<16>;
+        let fp8_svl = binop umax(fp8_svl, bound) : bits<16>;
+        let bound = const 2048 : bits<16>;
+        let fp8_svl = binop umin(fp8_svl, bound) : bits<16>;
+    }
+    expand sme_access(requirements, request_bits) -> (svl);
+    // First vector of group 0: (Wv + offset) mod (SVL/8/groups), aligned down
+    // to the span.
+    let base = read operand 0 : bits<32>;
+    let offset = const mul(and(insn_word, field), span) : bits<32>;
+    let base = binop add(base, offset) : bits<32>;
+    let three = const 3 : bits<16>;
+    let svl_bytes = binop lshr(svl, three) : bits<16>;
+    let group_count = const groups : bits<16>;
+    let stride = binop udiv(svl_bytes, group_count) : bits<16>;
+    let modulus = zext(stride) : bits<32>;
+    let base = binop urem(base, modulus) : bits<32>;
+    let alignment = const lit(sub(0, span)) : bits<32>;
+    let base = binop and(base, alignment) : bits<32>;
+    let first = trunc(base) : bits<16>;
+    let dim = const bits : bits<16>;
+    let dim = binop udiv(svl, dim) : bits<16>;
+    let zero = const 0 : bits<bits>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 0x534d455a45524f55 : bits<1>;
+    static if fp8 {
+        let fpcr = read reg FPCR : bits<32>;
+        opaque (fpcr) = compare_controls(fpcr) : bits<32>;
+        let fpmr = read reg FPMR : bits<64>;
+        let products = const 1 : bits<8>;
+    }
+    static if bfloat {
+        // BFMulAdd for BF16 accumulators, BFMulAddH for FP32.
+        let fpcr = read reg FPCR : bits<32>;
+        opaque (fpcr) = bfloat_arithmetic_controls(fpcr) : bits<32>;
+        let operation = const lit(add(3, mul(6, div(bits, 32)))) : bits<8>;
+        let flags = const lit(add(1, shl(subtract, 1))) : bits<16>;
+    }
+    static if fp8 {
+    } else {
+        static if floating {
+            // The default NaN's sign follows the effective FPCR.AH.
+            let fpcr = read reg FPCR : bits<32>;
+            opaque (fpcr) = compare_controls(fpcr) : bits<32>;
+            let nan = vec_extract(fpcr, 1) : bits<1>;
+            let nan = zext(nan) : bits<bits>;
+            let k = const lit(sub(bits, 1)) : bits<bits>;
+            let nan = binop shl(nan, k) : bits<bits>;
+            let k = const lit(add(shl(mask(exponent_bits[div(bits, 16)]), fraction_bits[div(bits, 16)]), shl(1, sub(fraction_bits[div(bits, 16)], 1)))) : bits<bits>;
+            let nan = binop or(nan, k) : bits<bits>;
+        }
+    }
+    static for g in {0 .. groups} {
+        let first_source[g] = read operand add(1, mul(g, div(first_count, groups))) : bits<2048>;
+        let second_source[g] = read operand add(add(1, first_count), mul(g, div(second_count, groups))) : bits<2048>;
+        static for part in {0 .. span} {
+            let index = const g : bits<16>;
+            let index = binop mul(index, stride) : bits<16>;
+            let index = binop add(index, first) : bits<16>;
+            let member = const part : bits<16>;
+            let index = binop add(index, member) : bits<16>;
+            let index = trunc(index) : bits<8>;
+            let row_index[add(mul(g, span), part)] = snapshot(index) : bits<8>;
+            let row[add(mul(g, span), part)] = read reg ZA[index] : bits<2048>;
+        }
+    }
+    static for g in {0 .. groups} {
+        static for part in {0 .. span} {
+            let result[add(mul(g, span), part)] = snapshot(row[add(mul(g, span), part)]) : bits<2048>;
+            static for lane in 0 .. div(2048, bits) {
+                let acc = vec_extract(row[add(mul(g, span), part)], lane) : bits<bits>;
+                let sum = snapshot(acc) : bits<bits>;
+                let a = vec_extract(first_source[g], add(mul(lane, div(bits, source_bits)), part)) : bits<source_bits>;
+                static if indexed {
+                    let position = const add(mul(div(lane, div(128, bits)), div(128, source_bits)), add(mul(operand_lane(add(1, first_count)), div(bits, source_bits)), part)) : bits<16>;
+                    expand storage_element(second_source[g], position, source_bits, 4) -> (b);
+                } else {
+                    let b = vec_extract(second_source[g], add(mul(lane, div(bits, source_bits)), part)) : bits<source_bits>;
+                }
+                static if fp8 {
+                    opaque (sum) = fp8_dot_add(products, fpcr, fpmr, acc, a, b) : bits<bits>;
+                } else {
+                    static if bfloat {
+                        opaque (packed) = bfloat_operation(operation, flags, fpcr, acc, a, b) : bits<64>;
+                        let sum = trunc(packed) : bits<bits>;
+                    } else {
+                        static if floating {
+                            static if lit(sub(bits, source_bits)) {
+                                let a = fp_convert_ex(a) from bits<source_bits> to bits<bits> round(control_reg FPCR);
+                                let b = fp_convert_ex(b) from bits<source_bits> to bits<bits> round(control_reg FPCR);
+                            }
+                            static if subtract {
+                                let sign = const lit(shl(1, sub(bits, 1))) : bits<bits>;
+                                let a = binop xor(a, sign) : bits<bits>;
+                            }
+                            let sum = fp_fma_ex(a, b, acc) : bits<bits> round(control_reg FPCR);
+                            expand default_nan(sum, nan, bits);
+                        } else {
+                            static if signed_a {
+                                let a = sext(a) : bits<bits>;
+                            } else {
+                                let a = zext(a) : bits<bits>;
+                            }
+                            static if signed_b {
+                                let b = sext(b) : bits<bits>;
+                            } else {
+                                let b = zext(b) : bits<bits>;
+                            }
+                            let product = binop mul(a, b) : bits<bits>;
+                            static if subtract {
+                                let sum = binop sub(sum, product) : bits<bits>;
+                            } else {
+                                let sum = binop add(sum, product) : bits<bits>;
+                            }
+                        }
+                    }
+                }
+                let lane_number = const lane : bits<16>;
+                let active = cmp ult(lane_number, dim);
+                let upper = select(zero_upper, zero, acc);
+                let sum = select(active, sum, upper);
+                let result[add(mul(g, span), part)] = vec_insert(result[add(mul(g, span), part)], sum, lane);
+            }
+        }
+    }
+    static for member in {0 .. mul(groups, span)} {
+        let index = snapshot(row_index[member]) : bits<8>;
+        write reg ZA[index] <- result[member] : bits<2048>;
+    }
+    finish fallthrough;
+}
+
+program BFMLA_HH_VG2_INDEX route "BFMLA.hh.vg2.index" = multiply_array(16, 16, 2, 1, 2, 1, 1, 0, 1, 0, 0, 0, 0, 7, 1091, 16);
+program BFMLA_HH_VG2_MULTI route "BFMLA.hh.vg2.multi" = multiply_array(16, 16, 2, 1, 2, 2, 0, 0, 1, 0, 0, 0, 0, 7, 1091, 16);
+program BFMLA_HH_VG2_SINGLE route "BFMLA.hh.vg2.single" = multiply_array(16, 16, 2, 1, 2, 1, 0, 0, 1, 0, 0, 0, 0, 7, 1091, 16);
+program BFMLA_HH_VG4_INDEX route "BFMLA.hh.vg4.index" = multiply_array(16, 16, 4, 1, 4, 1, 1, 0, 1, 0, 0, 0, 0, 7, 1091, 16);
+program BFMLA_HH_VG4_MULTI route "BFMLA.hh.vg4.multi" = multiply_array(16, 16, 4, 1, 4, 4, 0, 0, 1, 0, 0, 0, 0, 7, 1091, 16);
+program BFMLA_HH_VG4_SINGLE route "BFMLA.hh.vg4.single" = multiply_array(16, 16, 4, 1, 4, 1, 0, 0, 1, 0, 0, 0, 0, 7, 1091, 16);
+program BFMLAL_SH_VG1_INDEX route "BFMLAL.sh.vg1.index" = multiply_array(32, 16, 1, 2, 1, 1, 1, 0, 1, 0, 0, 0, 0, 7, 8259, 16);
+program BFMLAL_SH_VG1_SINGLE route "BFMLAL.sh.vg1.single" = multiply_array(32, 16, 1, 2, 1, 1, 0, 0, 1, 0, 0, 0, 0, 7, 8259, 16);
+program BFMLAL_SH_VG2_INDEX route "BFMLAL.sh.vg2.index" = multiply_array(32, 16, 2, 2, 2, 1, 1, 0, 1, 0, 0, 0, 0, 3, 8259, 16);
+program BFMLAL_SH_VG2_MULTI route "BFMLAL.sh.vg2.multi" = multiply_array(32, 16, 2, 2, 2, 2, 0, 0, 1, 0, 0, 0, 0, 3, 8259, 16);
+program BFMLAL_SH_VG2_SINGLE route "BFMLAL.sh.vg2.single" = multiply_array(32, 16, 2, 2, 2, 1, 0, 0, 1, 0, 0, 0, 0, 3, 8259, 16);
+program BFMLAL_SH_VG4_INDEX route "BFMLAL.sh.vg4.index" = multiply_array(32, 16, 4, 2, 4, 1, 1, 0, 1, 0, 0, 0, 0, 3, 8259, 16);
+program BFMLAL_SH_VG4_MULTI route "BFMLAL.sh.vg4.multi" = multiply_array(32, 16, 4, 2, 4, 4, 0, 0, 1, 0, 0, 0, 0, 3, 8259, 16);
+program BFMLAL_SH_VG4_SINGLE route "BFMLAL.sh.vg4.single" = multiply_array(32, 16, 4, 2, 4, 1, 0, 0, 1, 0, 0, 0, 0, 3, 8259, 16);
+program BFMLS_HH_VG2_INDEX route "BFMLS.hh.vg2.index" = multiply_array(16, 16, 2, 1, 2, 1, 1, 0, 1, 0, 0, 0, 1, 7, 1091, 16);
+program BFMLS_HH_VG2_MULTI route "BFMLS.hh.vg2.multi" = multiply_array(16, 16, 2, 1, 2, 2, 0, 0, 1, 0, 0, 0, 1, 7, 1091, 16);
+program BFMLS_HH_VG2_SINGLE route "BFMLS.hh.vg2.single" = multiply_array(16, 16, 2, 1, 2, 1, 0, 0, 1, 0, 0, 0, 1, 7, 1091, 16);
+program BFMLS_HH_VG4_INDEX route "BFMLS.hh.vg4.index" = multiply_array(16, 16, 4, 1, 4, 1, 1, 0, 1, 0, 0, 0, 1, 7, 1091, 16);
+program BFMLS_HH_VG4_MULTI route "BFMLS.hh.vg4.multi" = multiply_array(16, 16, 4, 1, 4, 4, 0, 0, 1, 0, 0, 0, 1, 7, 1091, 16);
+program BFMLS_HH_VG4_SINGLE route "BFMLS.hh.vg4.single" = multiply_array(16, 16, 4, 1, 4, 1, 0, 0, 1, 0, 0, 0, 1, 7, 1091, 16);
+program BFMLSL_SH_VG1_INDEX route "BFMLSL.sh.vg1.index" = multiply_array(32, 16, 1, 2, 1, 1, 1, 0, 1, 0, 0, 0, 1, 7, 8259, 16);
+program BFMLSL_SH_VG1_SINGLE route "BFMLSL.sh.vg1.single" = multiply_array(32, 16, 1, 2, 1, 1, 0, 0, 1, 0, 0, 0, 1, 7, 8259, 16);
+program BFMLSL_SH_VG2_INDEX route "BFMLSL.sh.vg2.index" = multiply_array(32, 16, 2, 2, 2, 1, 1, 0, 1, 0, 0, 0, 1, 3, 8259, 16);
+program BFMLSL_SH_VG2_MULTI route "BFMLSL.sh.vg2.multi" = multiply_array(32, 16, 2, 2, 2, 2, 0, 0, 1, 0, 0, 0, 1, 3, 8259, 16);
+program BFMLSL_SH_VG2_SINGLE route "BFMLSL.sh.vg2.single" = multiply_array(32, 16, 2, 2, 2, 1, 0, 0, 1, 0, 0, 0, 1, 3, 8259, 16);
+program BFMLSL_SH_VG4_INDEX route "BFMLSL.sh.vg4.index" = multiply_array(32, 16, 4, 2, 4, 1, 1, 0, 1, 0, 0, 0, 1, 3, 8259, 16);
+program BFMLSL_SH_VG4_MULTI route "BFMLSL.sh.vg4.multi" = multiply_array(32, 16, 4, 2, 4, 4, 0, 0, 1, 0, 0, 0, 1, 3, 8259, 16);
+program BFMLSL_SH_VG4_SINGLE route "BFMLSL.sh.vg4.single" = multiply_array(32, 16, 4, 2, 4, 1, 0, 0, 1, 0, 0, 0, 1, 3, 8259, 16);
+program FMLA_DD_VG2_INDEX route "FMLA.dd.vg2.index" = multiply_array(64, 64, 2, 1, 2, 1, 1, 1, 0, 0, 0, 0, 0, 7, 579, 16);
+program FMLA_DD_VG2_MULTI route "FMLA.dd.vg2.multi" = multiply_array(64, 64, 2, 1, 2, 2, 0, 1, 0, 0, 0, 0, 0, 7, 579, 16);
+program FMLA_DD_VG2_SINGLE route "FMLA.dd.vg2.single" = multiply_array(64, 64, 2, 1, 2, 1, 0, 1, 0, 0, 0, 0, 0, 7, 579, 16);
+program FMLA_DD_VG4_INDEX route "FMLA.dd.vg4.index" = multiply_array(64, 64, 4, 1, 4, 1, 1, 1, 0, 0, 0, 0, 0, 7, 579, 16);
+program FMLA_DD_VG4_MULTI route "FMLA.dd.vg4.multi" = multiply_array(64, 64, 4, 1, 4, 4, 0, 1, 0, 0, 0, 0, 0, 7, 579, 16);
+program FMLA_DD_VG4_SINGLE route "FMLA.dd.vg4.single" = multiply_array(64, 64, 4, 1, 4, 1, 0, 1, 0, 0, 0, 0, 0, 7, 579, 16);
+program FMLA_HH_VG2_INDEX route "FMLA.hh.vg2.index" = multiply_array(16, 16, 2, 1, 2, 1, 1, 1, 0, 0, 0, 0, 0, 7, 2115, 16);
+program FMLA_HH_VG2_MULTI route "FMLA.hh.vg2.multi" = multiply_array(16, 16, 2, 1, 2, 2, 0, 1, 0, 0, 0, 0, 0, 7, 2115, 16);
+program FMLA_HH_VG2_SINGLE route "FMLA.hh.vg2.single" = multiply_array(16, 16, 2, 1, 2, 1, 0, 1, 0, 0, 0, 0, 0, 7, 2115, 16);
+program FMLA_HH_VG4_INDEX route "FMLA.hh.vg4.index" = multiply_array(16, 16, 4, 1, 4, 1, 1, 1, 0, 0, 0, 0, 0, 7, 2115, 16);
+program FMLA_HH_VG4_MULTI route "FMLA.hh.vg4.multi" = multiply_array(16, 16, 4, 1, 4, 4, 0, 1, 0, 0, 0, 0, 0, 7, 2115, 16);
+program FMLA_HH_VG4_SINGLE route "FMLA.hh.vg4.single" = multiply_array(16, 16, 4, 1, 4, 1, 0, 1, 0, 0, 0, 0, 0, 7, 2115, 16);
+program FMLA_SS_VG2_INDEX route "FMLA.ss.vg2.index" = multiply_array(32, 32, 2, 1, 2, 1, 1, 1, 0, 0, 0, 0, 0, 7, 67, 8);
+program FMLA_SS_VG2_MULTI route "FMLA.ss.vg2.multi" = multiply_array(32, 32, 2, 1, 2, 2, 0, 1, 0, 0, 0, 0, 0, 7, 67, 8);
+program FMLA_SS_VG2_SINGLE route "FMLA.ss.vg2.single" = multiply_array(32, 32, 2, 1, 2, 1, 0, 1, 0, 0, 0, 0, 0, 7, 67, 8);
+program FMLA_SS_VG4_INDEX route "FMLA.ss.vg4.index" = multiply_array(32, 32, 4, 1, 4, 1, 1, 1, 0, 0, 0, 0, 0, 7, 67, 8);
+program FMLA_SS_VG4_MULTI route "FMLA.ss.vg4.multi" = multiply_array(32, 32, 4, 1, 4, 4, 0, 1, 0, 0, 0, 0, 0, 7, 67, 8);
+program FMLA_SS_VG4_SINGLE route "FMLA.ss.vg4.single" = multiply_array(32, 32, 4, 1, 4, 1, 0, 1, 0, 0, 0, 0, 0, 7, 67, 8);
+program FMLAL_HB_VG1_INDEX route "FMLAL.hb.vg1.index" = multiply_array(16, 8, 1, 2, 1, 1, 1, 1, 0, 1, 0, 0, 0, 7, 4163, 16);
+program FMLAL_HB_VG1_SINGLE route "FMLAL.hb.vg1.single" = multiply_array(16, 8, 1, 2, 1, 1, 0, 1, 0, 1, 0, 0, 0, 7, 4163, 16);
+program FMLAL_HB_VG2_INDEX route "FMLAL.hb.vg2.index" = multiply_array(16, 8, 2, 2, 2, 1, 1, 1, 0, 1, 0, 0, 0, 3, 4163, 16);
+program FMLAL_HB_VG2_MULTI route "FMLAL.hb.vg2.multi" = multiply_array(16, 8, 2, 2, 2, 2, 0, 1, 0, 1, 0, 0, 0, 3, 4163, 16);
+program FMLAL_HB_VG2_SINGLE route "FMLAL.hb.vg2.single" = multiply_array(16, 8, 2, 2, 2, 1, 0, 1, 0, 1, 0, 0, 0, 3, 4163, 16);
+program FMLAL_HB_VG4_INDEX route "FMLAL.hb.vg4.index" = multiply_array(16, 8, 4, 2, 4, 1, 1, 1, 0, 1, 0, 0, 0, 3, 4163, 16);
+program FMLAL_HB_VG4_MULTI route "FMLAL.hb.vg4.multi" = multiply_array(16, 8, 4, 2, 4, 4, 0, 1, 0, 1, 0, 0, 0, 3, 4163, 16);
+program FMLAL_HB_VG4_SINGLE route "FMLAL.hb.vg4.single" = multiply_array(16, 8, 4, 2, 4, 1, 0, 1, 0, 1, 0, 0, 0, 3, 4163, 16);
+program FMLAL_SH_VG1_INDEX route "FMLAL.sh.vg1.index" = multiply_array(32, 16, 1, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 7, 67, 8);
+program FMLAL_SH_VG1_SINGLE route "FMLAL.sh.vg1.single" = multiply_array(32, 16, 1, 2, 1, 1, 0, 1, 0, 0, 0, 0, 0, 7, 67, 8);
+program FMLAL_SH_VG2_INDEX route "FMLAL.sh.vg2.index" = multiply_array(32, 16, 2, 2, 2, 1, 1, 1, 0, 0, 0, 0, 0, 3, 67, 8);
+program FMLAL_SH_VG2_MULTI route "FMLAL.sh.vg2.multi" = multiply_array(32, 16, 2, 2, 2, 2, 0, 1, 0, 0, 0, 0, 0, 3, 67, 8);
+program FMLAL_SH_VG2_SINGLE route "FMLAL.sh.vg2.single" = multiply_array(32, 16, 2, 2, 2, 1, 0, 1, 0, 0, 0, 0, 0, 3, 67, 8);
+program FMLAL_SH_VG4_INDEX route "FMLAL.sh.vg4.index" = multiply_array(32, 16, 4, 2, 4, 1, 1, 1, 0, 0, 0, 0, 0, 3, 67, 8);
+program FMLAL_SH_VG4_MULTI route "FMLAL.sh.vg4.multi" = multiply_array(32, 16, 4, 2, 4, 4, 0, 1, 0, 0, 0, 0, 0, 3, 67, 8);
+program FMLAL_SH_VG4_SINGLE route "FMLAL.sh.vg4.single" = multiply_array(32, 16, 4, 2, 4, 1, 0, 1, 0, 0, 0, 0, 0, 3, 67, 8);
+program FMLALL_SB_VG1_INDEX route "FMLALL.sb.vg1.index" = multiply_array(32, 8, 1, 4, 1, 1, 1, 1, 0, 1, 0, 0, 0, 3, 131139, 32);
+program FMLALL_SB_VG1_SINGLE route "FMLALL.sb.vg1.single" = multiply_array(32, 8, 1, 4, 1, 1, 0, 1, 0, 1, 0, 0, 0, 3, 131139, 32);
+program FMLALL_SB_VG2_INDEX route "FMLALL.sb.vg2.index" = multiply_array(32, 8, 2, 4, 2, 1, 1, 1, 0, 1, 0, 0, 0, 1, 131139, 32);
+program FMLALL_SB_VG2_MULTI route "FMLALL.sb.vg2.multi" = multiply_array(32, 8, 2, 4, 2, 2, 0, 1, 0, 1, 0, 0, 0, 1, 131139, 32);
+program FMLALL_SB_VG2_SINGLE route "FMLALL.sb.vg2.single" = multiply_array(32, 8, 2, 4, 2, 1, 0, 1, 0, 1, 0, 0, 0, 1, 131139, 32);
+program FMLALL_SB_VG4_INDEX route "FMLALL.sb.vg4.index" = multiply_array(32, 8, 4, 4, 4, 1, 1, 1, 0, 1, 0, 0, 0, 1, 131139, 32);
+program FMLALL_SB_VG4_MULTI route "FMLALL.sb.vg4.multi" = multiply_array(32, 8, 4, 4, 4, 4, 0, 1, 0, 1, 0, 0, 0, 1, 131139, 32);
+program FMLALL_SB_VG4_SINGLE route "FMLALL.sb.vg4.single" = multiply_array(32, 8, 4, 4, 4, 1, 0, 1, 0, 1, 0, 0, 0, 1, 131139, 32);
+program FMLS_DD_VG2_INDEX route "FMLS.dd.vg2.index" = multiply_array(64, 64, 2, 1, 2, 1, 1, 1, 0, 0, 0, 0, 1, 7, 579, 16);
+program FMLS_DD_VG2_MULTI route "FMLS.dd.vg2.multi" = multiply_array(64, 64, 2, 1, 2, 2, 0, 1, 0, 0, 0, 0, 1, 7, 579, 16);
+program FMLS_DD_VG2_SINGLE route "FMLS.dd.vg2.single" = multiply_array(64, 64, 2, 1, 2, 1, 0, 1, 0, 0, 0, 0, 1, 7, 579, 16);
+program FMLS_DD_VG4_INDEX route "FMLS.dd.vg4.index" = multiply_array(64, 64, 4, 1, 4, 1, 1, 1, 0, 0, 0, 0, 1, 7, 579, 16);
+program FMLS_DD_VG4_MULTI route "FMLS.dd.vg4.multi" = multiply_array(64, 64, 4, 1, 4, 4, 0, 1, 0, 0, 0, 0, 1, 7, 579, 16);
+program FMLS_DD_VG4_SINGLE route "FMLS.dd.vg4.single" = multiply_array(64, 64, 4, 1, 4, 1, 0, 1, 0, 0, 0, 0, 1, 7, 579, 16);
+program FMLS_HH_VG2_INDEX route "FMLS.hh.vg2.index" = multiply_array(16, 16, 2, 1, 2, 1, 1, 1, 0, 0, 0, 0, 1, 7, 2115, 16);
+program FMLS_HH_VG2_MULTI route "FMLS.hh.vg2.multi" = multiply_array(16, 16, 2, 1, 2, 2, 0, 1, 0, 0, 0, 0, 1, 7, 2115, 16);
+program FMLS_HH_VG2_SINGLE route "FMLS.hh.vg2.single" = multiply_array(16, 16, 2, 1, 2, 1, 0, 1, 0, 0, 0, 0, 1, 7, 2115, 16);
+program FMLS_HH_VG4_INDEX route "FMLS.hh.vg4.index" = multiply_array(16, 16, 4, 1, 4, 1, 1, 1, 0, 0, 0, 0, 1, 7, 2115, 16);
+program FMLS_HH_VG4_MULTI route "FMLS.hh.vg4.multi" = multiply_array(16, 16, 4, 1, 4, 4, 0, 1, 0, 0, 0, 0, 1, 7, 2115, 16);
+program FMLS_HH_VG4_SINGLE route "FMLS.hh.vg4.single" = multiply_array(16, 16, 4, 1, 4, 1, 0, 1, 0, 0, 0, 0, 1, 7, 2115, 16);
+program FMLS_SS_VG2_INDEX route "FMLS.ss.vg2.index" = multiply_array(32, 32, 2, 1, 2, 1, 1, 1, 0, 0, 0, 0, 1, 7, 67, 8);
+program FMLS_SS_VG2_MULTI route "FMLS.ss.vg2.multi" = multiply_array(32, 32, 2, 1, 2, 2, 0, 1, 0, 0, 0, 0, 1, 7, 67, 8);
+program FMLS_SS_VG2_SINGLE route "FMLS.ss.vg2.single" = multiply_array(32, 32, 2, 1, 2, 1, 0, 1, 0, 0, 0, 0, 1, 7, 67, 8);
+program FMLS_SS_VG4_INDEX route "FMLS.ss.vg4.index" = multiply_array(32, 32, 4, 1, 4, 1, 1, 1, 0, 0, 0, 0, 1, 7, 67, 8);
+program FMLS_SS_VG4_MULTI route "FMLS.ss.vg4.multi" = multiply_array(32, 32, 4, 1, 4, 4, 0, 1, 0, 0, 0, 0, 1, 7, 67, 8);
+program FMLS_SS_VG4_SINGLE route "FMLS.ss.vg4.single" = multiply_array(32, 32, 4, 1, 4, 1, 0, 1, 0, 0, 0, 0, 1, 7, 67, 8);
+program FMLSL_SH_VG1_INDEX route "FMLSL.sh.vg1.index" = multiply_array(32, 16, 1, 2, 1, 1, 1, 1, 0, 0, 0, 0, 1, 7, 67, 8);
+program FMLSL_SH_VG1_SINGLE route "FMLSL.sh.vg1.single" = multiply_array(32, 16, 1, 2, 1, 1, 0, 1, 0, 0, 0, 0, 1, 7, 67, 8);
+program FMLSL_SH_VG2_INDEX route "FMLSL.sh.vg2.index" = multiply_array(32, 16, 2, 2, 2, 1, 1, 1, 0, 0, 0, 0, 1, 3, 67, 8);
+program FMLSL_SH_VG2_MULTI route "FMLSL.sh.vg2.multi" = multiply_array(32, 16, 2, 2, 2, 2, 0, 1, 0, 0, 0, 0, 1, 3, 67, 8);
+program FMLSL_SH_VG2_SINGLE route "FMLSL.sh.vg2.single" = multiply_array(32, 16, 2, 2, 2, 1, 0, 1, 0, 0, 0, 0, 1, 3, 67, 8);
+program FMLSL_SH_VG4_INDEX route "FMLSL.sh.vg4.index" = multiply_array(32, 16, 4, 2, 4, 1, 1, 1, 0, 0, 0, 0, 1, 3, 67, 8);
+program FMLSL_SH_VG4_MULTI route "FMLSL.sh.vg4.multi" = multiply_array(32, 16, 4, 2, 4, 4, 0, 1, 0, 0, 0, 0, 1, 3, 67, 8);
+program FMLSL_SH_VG4_SINGLE route "FMLSL.sh.vg4.single" = multiply_array(32, 16, 4, 2, 4, 1, 0, 1, 0, 0, 0, 0, 1, 3, 67, 8);
+program SMLAL_SH_VG1_INDEX route "SMLAL.sh.vg1.index" = multiply_array(32, 16, 1, 2, 1, 1, 1, 0, 0, 0, 1, 1, 0, 7, 67, 8);
+program SMLAL_SH_VG1_SINGLE route "SMLAL.sh.vg1.single" = multiply_array(32, 16, 1, 2, 1, 1, 0, 0, 0, 0, 1, 1, 0, 7, 67, 8);
+program SMLAL_SH_VG2_INDEX route "SMLAL.sh.vg2.index" = multiply_array(32, 16, 2, 2, 2, 1, 1, 0, 0, 0, 1, 1, 0, 3, 67, 8);
+program SMLAL_SH_VG2_MULTI route "SMLAL.sh.vg2.multi" = multiply_array(32, 16, 2, 2, 2, 2, 0, 0, 0, 0, 1, 1, 0, 3, 67, 8);
+program SMLAL_SH_VG2_SINGLE route "SMLAL.sh.vg2.single" = multiply_array(32, 16, 2, 2, 2, 1, 0, 0, 0, 0, 1, 1, 0, 3, 67, 8);
+program SMLAL_SH_VG4_INDEX route "SMLAL.sh.vg4.index" = multiply_array(32, 16, 4, 2, 4, 1, 1, 0, 0, 0, 1, 1, 0, 3, 67, 8);
+program SMLAL_SH_VG4_MULTI route "SMLAL.sh.vg4.multi" = multiply_array(32, 16, 4, 2, 4, 4, 0, 0, 0, 0, 1, 1, 0, 3, 67, 8);
+program SMLAL_SH_VG4_SINGLE route "SMLAL.sh.vg4.single" = multiply_array(32, 16, 4, 2, 4, 1, 0, 0, 0, 0, 1, 1, 0, 3, 67, 8);
+program SMLALL_DH_VG1_INDEX route "SMLALL.dh.vg1.index" = multiply_array(64, 16, 1, 4, 1, 1, 1, 0, 0, 0, 1, 1, 0, 3, 195, 8);
+program SMLALL_DH_VG1_SINGLE route "SMLALL.dh.vg1.single" = multiply_array(64, 16, 1, 4, 1, 1, 0, 0, 0, 0, 1, 1, 0, 3, 195, 8);
+program SMLALL_DH_VG2_INDEX route "SMLALL.dh.vg2.index" = multiply_array(64, 16, 2, 4, 2, 1, 1, 0, 0, 0, 1, 1, 0, 1, 195, 8);
+program SMLALL_DH_VG2_MULTI route "SMLALL.dh.vg2.multi" = multiply_array(64, 16, 2, 4, 2, 2, 0, 0, 0, 0, 1, 1, 0, 1, 195, 8);
+program SMLALL_DH_VG2_SINGLE route "SMLALL.dh.vg2.single" = multiply_array(64, 16, 2, 4, 2, 1, 0, 0, 0, 0, 1, 1, 0, 1, 195, 8);
+program SMLALL_DH_VG4_INDEX route "SMLALL.dh.vg4.index" = multiply_array(64, 16, 4, 4, 4, 1, 1, 0, 0, 0, 1, 1, 0, 1, 195, 8);
+program SMLALL_DH_VG4_MULTI route "SMLALL.dh.vg4.multi" = multiply_array(64, 16, 4, 4, 4, 4, 0, 0, 0, 0, 1, 1, 0, 1, 195, 8);
+program SMLALL_DH_VG4_SINGLE route "SMLALL.dh.vg4.single" = multiply_array(64, 16, 4, 4, 4, 1, 0, 0, 0, 0, 1, 1, 0, 1, 195, 8);
+program SMLALL_SB_VG1_INDEX route "SMLALL.sb.vg1.index" = multiply_array(32, 8, 1, 4, 1, 1, 1, 0, 0, 0, 1, 1, 0, 3, 67, 8);
+program SMLALL_SB_VG1_SINGLE route "SMLALL.sb.vg1.single" = multiply_array(32, 8, 1, 4, 1, 1, 0, 0, 0, 0, 1, 1, 0, 3, 67, 8);
+program SMLALL_SB_VG2_INDEX route "SMLALL.sb.vg2.index" = multiply_array(32, 8, 2, 4, 2, 1, 1, 0, 0, 0, 1, 1, 0, 1, 67, 8);
+program SMLALL_SB_VG2_MULTI route "SMLALL.sb.vg2.multi" = multiply_array(32, 8, 2, 4, 2, 2, 0, 0, 0, 0, 1, 1, 0, 1, 67, 8);
+program SMLALL_SB_VG2_SINGLE route "SMLALL.sb.vg2.single" = multiply_array(32, 8, 2, 4, 2, 1, 0, 0, 0, 0, 1, 1, 0, 1, 67, 8);
+program SMLALL_SB_VG4_INDEX route "SMLALL.sb.vg4.index" = multiply_array(32, 8, 4, 4, 4, 1, 1, 0, 0, 0, 1, 1, 0, 1, 67, 8);
+program SMLALL_SB_VG4_MULTI route "SMLALL.sb.vg4.multi" = multiply_array(32, 8, 4, 4, 4, 4, 0, 0, 0, 0, 1, 1, 0, 1, 67, 8);
+program SMLALL_SB_VG4_SINGLE route "SMLALL.sb.vg4.single" = multiply_array(32, 8, 4, 4, 4, 1, 0, 0, 0, 0, 1, 1, 0, 1, 67, 8);
+program SMLSL_SH_VG1_INDEX route "SMLSL.sh.vg1.index" = multiply_array(32, 16, 1, 2, 1, 1, 1, 0, 0, 0, 1, 1, 1, 7, 67, 8);
+program SMLSL_SH_VG1_SINGLE route "SMLSL.sh.vg1.single" = multiply_array(32, 16, 1, 2, 1, 1, 0, 0, 0, 0, 1, 1, 1, 7, 67, 8);
+program SMLSL_SH_VG2_INDEX route "SMLSL.sh.vg2.index" = multiply_array(32, 16, 2, 2, 2, 1, 1, 0, 0, 0, 1, 1, 1, 3, 67, 8);
+program SMLSL_SH_VG2_MULTI route "SMLSL.sh.vg2.multi" = multiply_array(32, 16, 2, 2, 2, 2, 0, 0, 0, 0, 1, 1, 1, 3, 67, 8);
+program SMLSL_SH_VG2_SINGLE route "SMLSL.sh.vg2.single" = multiply_array(32, 16, 2, 2, 2, 1, 0, 0, 0, 0, 1, 1, 1, 3, 67, 8);
+program SMLSL_SH_VG4_INDEX route "SMLSL.sh.vg4.index" = multiply_array(32, 16, 4, 2, 4, 1, 1, 0, 0, 0, 1, 1, 1, 3, 67, 8);
+program SMLSL_SH_VG4_MULTI route "SMLSL.sh.vg4.multi" = multiply_array(32, 16, 4, 2, 4, 4, 0, 0, 0, 0, 1, 1, 1, 3, 67, 8);
+program SMLSL_SH_VG4_SINGLE route "SMLSL.sh.vg4.single" = multiply_array(32, 16, 4, 2, 4, 1, 0, 0, 0, 0, 1, 1, 1, 3, 67, 8);
+program SMLSLL_DH_VG1_INDEX route "SMLSLL.dh.vg1.index" = multiply_array(64, 16, 1, 4, 1, 1, 1, 0, 0, 0, 1, 1, 1, 3, 195, 8);
+program SMLSLL_DH_VG1_SINGLE route "SMLSLL.dh.vg1.single" = multiply_array(64, 16, 1, 4, 1, 1, 0, 0, 0, 0, 1, 1, 1, 3, 195, 8);
+program SMLSLL_DH_VG2_INDEX route "SMLSLL.dh.vg2.index" = multiply_array(64, 16, 2, 4, 2, 1, 1, 0, 0, 0, 1, 1, 1, 1, 195, 8);
+program SMLSLL_DH_VG2_MULTI route "SMLSLL.dh.vg2.multi" = multiply_array(64, 16, 2, 4, 2, 2, 0, 0, 0, 0, 1, 1, 1, 1, 195, 8);
+program SMLSLL_DH_VG2_SINGLE route "SMLSLL.dh.vg2.single" = multiply_array(64, 16, 2, 4, 2, 1, 0, 0, 0, 0, 1, 1, 1, 1, 195, 8);
+program SMLSLL_DH_VG4_INDEX route "SMLSLL.dh.vg4.index" = multiply_array(64, 16, 4, 4, 4, 1, 1, 0, 0, 0, 1, 1, 1, 1, 195, 8);
+program SMLSLL_DH_VG4_MULTI route "SMLSLL.dh.vg4.multi" = multiply_array(64, 16, 4, 4, 4, 4, 0, 0, 0, 0, 1, 1, 1, 1, 195, 8);
+program SMLSLL_DH_VG4_SINGLE route "SMLSLL.dh.vg4.single" = multiply_array(64, 16, 4, 4, 4, 1, 0, 0, 0, 0, 1, 1, 1, 1, 195, 8);
+program SMLSLL_SB_VG1_INDEX route "SMLSLL.sb.vg1.index" = multiply_array(32, 8, 1, 4, 1, 1, 1, 0, 0, 0, 1, 1, 1, 3, 67, 8);
+program SMLSLL_SB_VG1_SINGLE route "SMLSLL.sb.vg1.single" = multiply_array(32, 8, 1, 4, 1, 1, 0, 0, 0, 0, 1, 1, 1, 3, 67, 8);
+program SMLSLL_SB_VG2_INDEX route "SMLSLL.sb.vg2.index" = multiply_array(32, 8, 2, 4, 2, 1, 1, 0, 0, 0, 1, 1, 1, 1, 67, 8);
+program SMLSLL_SB_VG2_MULTI route "SMLSLL.sb.vg2.multi" = multiply_array(32, 8, 2, 4, 2, 2, 0, 0, 0, 0, 1, 1, 1, 1, 67, 8);
+program SMLSLL_SB_VG2_SINGLE route "SMLSLL.sb.vg2.single" = multiply_array(32, 8, 2, 4, 2, 1, 0, 0, 0, 0, 1, 1, 1, 1, 67, 8);
+program SMLSLL_SB_VG4_INDEX route "SMLSLL.sb.vg4.index" = multiply_array(32, 8, 4, 4, 4, 1, 1, 0, 0, 0, 1, 1, 1, 1, 67, 8);
+program SMLSLL_SB_VG4_MULTI route "SMLSLL.sb.vg4.multi" = multiply_array(32, 8, 4, 4, 4, 4, 0, 0, 0, 0, 1, 1, 1, 1, 67, 8);
+program SMLSLL_SB_VG4_SINGLE route "SMLSLL.sb.vg4.single" = multiply_array(32, 8, 4, 4, 4, 1, 0, 0, 0, 0, 1, 1, 1, 1, 67, 8);
+program SUMLALL_SB_VG1_INDEX route "SUMLALL.sb.vg1.index" = multiply_array(32, 8, 1, 4, 1, 1, 1, 0, 0, 0, 1, 0, 0, 3, 67, 8);
+program SUMLALL_SB_VG2_INDEX route "SUMLALL.sb.vg2.index" = multiply_array(32, 8, 2, 4, 2, 1, 1, 0, 0, 0, 1, 0, 0, 1, 67, 8);
+program SUMLALL_SB_VG2_SINGLE route "SUMLALL.sb.vg2.single" = multiply_array(32, 8, 2, 4, 2, 1, 0, 0, 0, 0, 1, 0, 0, 1, 67, 8);
+program SUMLALL_SB_VG4_INDEX route "SUMLALL.sb.vg4.index" = multiply_array(32, 8, 4, 4, 4, 1, 1, 0, 0, 0, 1, 0, 0, 1, 67, 8);
+program SUMLALL_SB_VG4_SINGLE route "SUMLALL.sb.vg4.single" = multiply_array(32, 8, 4, 4, 4, 1, 0, 0, 0, 0, 1, 0, 0, 1, 67, 8);
+program UMLAL_SH_VG1_INDEX route "UMLAL.sh.vg1.index" = multiply_array(32, 16, 1, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0, 7, 67, 8);
+program UMLAL_SH_VG1_SINGLE route "UMLAL.sh.vg1.single" = multiply_array(32, 16, 1, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 7, 67, 8);
+program UMLAL_SH_VG2_INDEX route "UMLAL.sh.vg2.index" = multiply_array(32, 16, 2, 2, 2, 1, 1, 0, 0, 0, 0, 0, 0, 3, 67, 8);
+program UMLAL_SH_VG2_MULTI route "UMLAL.sh.vg2.multi" = multiply_array(32, 16, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 3, 67, 8);
+program UMLAL_SH_VG2_SINGLE route "UMLAL.sh.vg2.single" = multiply_array(32, 16, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 3, 67, 8);
+program UMLAL_SH_VG4_INDEX route "UMLAL.sh.vg4.index" = multiply_array(32, 16, 4, 2, 4, 1, 1, 0, 0, 0, 0, 0, 0, 3, 67, 8);
+program UMLAL_SH_VG4_MULTI route "UMLAL.sh.vg4.multi" = multiply_array(32, 16, 4, 2, 4, 4, 0, 0, 0, 0, 0, 0, 0, 3, 67, 8);
+program UMLAL_SH_VG4_SINGLE route "UMLAL.sh.vg4.single" = multiply_array(32, 16, 4, 2, 4, 1, 0, 0, 0, 0, 0, 0, 0, 3, 67, 8);
+program UMLALL_DH_VG1_INDEX route "UMLALL.dh.vg1.index" = multiply_array(64, 16, 1, 4, 1, 1, 1, 0, 0, 0, 0, 0, 0, 3, 195, 8);
+program UMLALL_DH_VG1_SINGLE route "UMLALL.dh.vg1.single" = multiply_array(64, 16, 1, 4, 1, 1, 0, 0, 0, 0, 0, 0, 0, 3, 195, 8);
+program UMLALL_DH_VG2_INDEX route "UMLALL.dh.vg2.index" = multiply_array(64, 16, 2, 4, 2, 1, 1, 0, 0, 0, 0, 0, 0, 1, 195, 8);
+program UMLALL_DH_VG2_MULTI route "UMLALL.dh.vg2.multi" = multiply_array(64, 16, 2, 4, 2, 2, 0, 0, 0, 0, 0, 0, 0, 1, 195, 8);
+program UMLALL_DH_VG2_SINGLE route "UMLALL.dh.vg2.single" = multiply_array(64, 16, 2, 4, 2, 1, 0, 0, 0, 0, 0, 0, 0, 1, 195, 8);
+program UMLALL_DH_VG4_INDEX route "UMLALL.dh.vg4.index" = multiply_array(64, 16, 4, 4, 4, 1, 1, 0, 0, 0, 0, 0, 0, 1, 195, 8);
+program UMLALL_DH_VG4_MULTI route "UMLALL.dh.vg4.multi" = multiply_array(64, 16, 4, 4, 4, 4, 0, 0, 0, 0, 0, 0, 0, 1, 195, 8);
+program UMLALL_DH_VG4_SINGLE route "UMLALL.dh.vg4.single" = multiply_array(64, 16, 4, 4, 4, 1, 0, 0, 0, 0, 0, 0, 0, 1, 195, 8);
+program UMLALL_SB_VG1_INDEX route "UMLALL.sb.vg1.index" = multiply_array(32, 8, 1, 4, 1, 1, 1, 0, 0, 0, 0, 0, 0, 3, 67, 8);
+program UMLALL_SB_VG1_SINGLE route "UMLALL.sb.vg1.single" = multiply_array(32, 8, 1, 4, 1, 1, 0, 0, 0, 0, 0, 0, 0, 3, 67, 8);
+program UMLALL_SB_VG2_INDEX route "UMLALL.sb.vg2.index" = multiply_array(32, 8, 2, 4, 2, 1, 1, 0, 0, 0, 0, 0, 0, 1, 67, 8);
+program UMLALL_SB_VG2_MULTI route "UMLALL.sb.vg2.multi" = multiply_array(32, 8, 2, 4, 2, 2, 0, 0, 0, 0, 0, 0, 0, 1, 67, 8);
+program UMLALL_SB_VG2_SINGLE route "UMLALL.sb.vg2.single" = multiply_array(32, 8, 2, 4, 2, 1, 0, 0, 0, 0, 0, 0, 0, 1, 67, 8);
+program UMLALL_SB_VG4_INDEX route "UMLALL.sb.vg4.index" = multiply_array(32, 8, 4, 4, 4, 1, 1, 0, 0, 0, 0, 0, 0, 1, 67, 8);
+program UMLALL_SB_VG4_MULTI route "UMLALL.sb.vg4.multi" = multiply_array(32, 8, 4, 4, 4, 4, 0, 0, 0, 0, 0, 0, 0, 1, 67, 8);
+program UMLALL_SB_VG4_SINGLE route "UMLALL.sb.vg4.single" = multiply_array(32, 8, 4, 4, 4, 1, 0, 0, 0, 0, 0, 0, 0, 1, 67, 8);
+program UMLSL_SH_VG1_INDEX route "UMLSL.sh.vg1.index" = multiply_array(32, 16, 1, 2, 1, 1, 1, 0, 0, 0, 0, 0, 1, 7, 67, 8);
+program UMLSL_SH_VG1_SINGLE route "UMLSL.sh.vg1.single" = multiply_array(32, 16, 1, 2, 1, 1, 0, 0, 0, 0, 0, 0, 1, 7, 67, 8);
+program UMLSL_SH_VG2_INDEX route "UMLSL.sh.vg2.index" = multiply_array(32, 16, 2, 2, 2, 1, 1, 0, 0, 0, 0, 0, 1, 3, 67, 8);
+program UMLSL_SH_VG2_MULTI route "UMLSL.sh.vg2.multi" = multiply_array(32, 16, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 1, 3, 67, 8);
+program UMLSL_SH_VG2_SINGLE route "UMLSL.sh.vg2.single" = multiply_array(32, 16, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0, 1, 3, 67, 8);
+program UMLSL_SH_VG4_INDEX route "UMLSL.sh.vg4.index" = multiply_array(32, 16, 4, 2, 4, 1, 1, 0, 0, 0, 0, 0, 1, 3, 67, 8);
+program UMLSL_SH_VG4_MULTI route "UMLSL.sh.vg4.multi" = multiply_array(32, 16, 4, 2, 4, 4, 0, 0, 0, 0, 0, 0, 1, 3, 67, 8);
+program UMLSL_SH_VG4_SINGLE route "UMLSL.sh.vg4.single" = multiply_array(32, 16, 4, 2, 4, 1, 0, 0, 0, 0, 0, 0, 1, 3, 67, 8);
+program UMLSLL_DH_VG1_INDEX route "UMLSLL.dh.vg1.index" = multiply_array(64, 16, 1, 4, 1, 1, 1, 0, 0, 0, 0, 0, 1, 3, 195, 8);
+program UMLSLL_DH_VG1_SINGLE route "UMLSLL.dh.vg1.single" = multiply_array(64, 16, 1, 4, 1, 1, 0, 0, 0, 0, 0, 0, 1, 3, 195, 8);
+program UMLSLL_DH_VG2_INDEX route "UMLSLL.dh.vg2.index" = multiply_array(64, 16, 2, 4, 2, 1, 1, 0, 0, 0, 0, 0, 1, 1, 195, 8);
+program UMLSLL_DH_VG2_MULTI route "UMLSLL.dh.vg2.multi" = multiply_array(64, 16, 2, 4, 2, 2, 0, 0, 0, 0, 0, 0, 1, 1, 195, 8);
+program UMLSLL_DH_VG2_SINGLE route "UMLSLL.dh.vg2.single" = multiply_array(64, 16, 2, 4, 2, 1, 0, 0, 0, 0, 0, 0, 1, 1, 195, 8);
+program UMLSLL_DH_VG4_INDEX route "UMLSLL.dh.vg4.index" = multiply_array(64, 16, 4, 4, 4, 1, 1, 0, 0, 0, 0, 0, 1, 1, 195, 8);
+program UMLSLL_DH_VG4_MULTI route "UMLSLL.dh.vg4.multi" = multiply_array(64, 16, 4, 4, 4, 4, 0, 0, 0, 0, 0, 0, 1, 1, 195, 8);
+program UMLSLL_DH_VG4_SINGLE route "UMLSLL.dh.vg4.single" = multiply_array(64, 16, 4, 4, 4, 1, 0, 0, 0, 0, 0, 0, 1, 1, 195, 8);
+program UMLSLL_SB_VG1_INDEX route "UMLSLL.sb.vg1.index" = multiply_array(32, 8, 1, 4, 1, 1, 1, 0, 0, 0, 0, 0, 1, 3, 67, 8);
+program UMLSLL_SB_VG1_SINGLE route "UMLSLL.sb.vg1.single" = multiply_array(32, 8, 1, 4, 1, 1, 0, 0, 0, 0, 0, 0, 1, 3, 67, 8);
+program UMLSLL_SB_VG2_INDEX route "UMLSLL.sb.vg2.index" = multiply_array(32, 8, 2, 4, 2, 1, 1, 0, 0, 0, 0, 0, 1, 1, 67, 8);
+program UMLSLL_SB_VG2_MULTI route "UMLSLL.sb.vg2.multi" = multiply_array(32, 8, 2, 4, 2, 2, 0, 0, 0, 0, 0, 0, 1, 1, 67, 8);
+program UMLSLL_SB_VG2_SINGLE route "UMLSLL.sb.vg2.single" = multiply_array(32, 8, 2, 4, 2, 1, 0, 0, 0, 0, 0, 0, 1, 1, 67, 8);
+program UMLSLL_SB_VG4_INDEX route "UMLSLL.sb.vg4.index" = multiply_array(32, 8, 4, 4, 4, 1, 1, 0, 0, 0, 0, 0, 1, 1, 67, 8);
+program UMLSLL_SB_VG4_MULTI route "UMLSLL.sb.vg4.multi" = multiply_array(32, 8, 4, 4, 4, 4, 0, 0, 0, 0, 0, 0, 1, 1, 67, 8);
+program UMLSLL_SB_VG4_SINGLE route "UMLSLL.sb.vg4.single" = multiply_array(32, 8, 4, 4, 4, 1, 0, 0, 0, 0, 0, 0, 1, 1, 67, 8);
+program USMLALL_SB_VG1_INDEX route "USMLALL.sb.vg1.index" = multiply_array(32, 8, 1, 4, 1, 1, 1, 0, 0, 0, 0, 1, 0, 3, 67, 8);
+program USMLALL_SB_VG1_SINGLE route "USMLALL.sb.vg1.single" = multiply_array(32, 8, 1, 4, 1, 1, 0, 0, 0, 0, 0, 1, 0, 3, 67, 8);
+program USMLALL_SB_VG2_INDEX route "USMLALL.sb.vg2.index" = multiply_array(32, 8, 2, 4, 2, 1, 1, 0, 0, 0, 0, 1, 0, 1, 67, 8);
+program USMLALL_SB_VG2_MULTI route "USMLALL.sb.vg2.multi" = multiply_array(32, 8, 2, 4, 2, 2, 0, 0, 0, 0, 0, 1, 0, 1, 67, 8);
+program USMLALL_SB_VG2_SINGLE route "USMLALL.sb.vg2.single" = multiply_array(32, 8, 2, 4, 2, 1, 0, 0, 0, 0, 0, 1, 0, 1, 67, 8);
+program USMLALL_SB_VG4_INDEX route "USMLALL.sb.vg4.index" = multiply_array(32, 8, 4, 4, 4, 1, 1, 0, 0, 0, 0, 1, 0, 1, 67, 8);
+program USMLALL_SB_VG4_MULTI route "USMLALL.sb.vg4.multi" = multiply_array(32, 8, 4, 4, 4, 4, 0, 0, 0, 0, 0, 1, 0, 1, 67, 8);
+program USMLALL_SB_VG4_SINGLE route "USMLALL.sb.vg4.single" = multiply_array(32, 8, 4, 4, 4, 1, 0, 0, 0, 0, 0, 1, 0, 1, 67, 8);
+// SUMLALL has no single-vector encoding; this instance only backs the
+// mnemonic prototype.
+program SUMLALL_SB_VG1_SINGLE route "SUMLALL.sb.vg1.single" = multiply_array(32, 8, 1, 4, 1, 1, 0, 0, 0, 0, 1, 0, 0, 3, 67, 8);

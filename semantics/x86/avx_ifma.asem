@@ -1,0 +1,164 @@
+language asem 1.0;
+module x86.avx_ifma;
+
+// AVX-512 IFMA VPMADD52* operates independently on each qword lane.  The
+// source qwords contribute their low 52 bits to a 104-bit unsigned product;
+// LUQ consumes the low 52 bits while HUQ consumes bits 52..103.  Keep every
+// intermediate in the same explicitly allocated slot as the handwritten
+// SemPrograms so parity can compare the complete action stream.
+template vpmadd52(shift: width) {
+    let destination = read operand 0 : bits<operand_width(0)>;
+    let source_a = read operand 1 : bits<operand_width(0)>;
+    static if has_broadcast {
+        // EVEX m64bcst: splat the qword multiplicand across every lane.
+        let scalar_b = read operand 2 : bits<64>;
+        let source_b = vec_broadcast(scalar_b) lanes(64, shr(operand_width(0), 6));
+    } else {
+        let source_b = read operand 2 : bits<operand_width(0)>;
+    }
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 6) {
+        let accumulator = vec_extract(destination, lane) : bits<64>;
+        let a = vec_extract(source_a, lane) : bits<64>;
+        let b = vec_extract(source_b, lane) : bits<64>;
+        let mask52 = const 4503599627370495 : bits<64>;
+        let a52 = binop and(a, mask52) : bits<64>;
+        let b52 = binop and(b, mask52) : bits<64>;
+        let product = binop mul_wide_u(a52, b52) : bits<64>;
+        let shift_bits = const shift : bits<128>;
+        let shifted = binop lshr(product, shift_bits) : bits<128>;
+        let truncated = trunc(shifted) : bits<64>;
+        let chunk = binop and(truncated, mask52) : bits<64>;
+        let accumulator = binop add(accumulator, chunk) : bits<64>;
+        let result = vec_insert(result, accumulator, lane);
+    }
+    write masked operand 0 <- result lanes(64, shr(operand_width(0), 6));
+    finish fallthrough;
+}
+
+program VPMADD52LUQ route "VPMADD52LUQ" = vpmadd52(0);
+program VPMADD52HUQ route "VPMADD52HUQ" = vpmadd52(52);
+form VPMADD52LUQ_XMM_XMM_XMMM128 for VPMADD52LUQ {
+    decoder "VEX_Vpmadd52luq_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx_ifma);
+    lowering vector_integer;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPMADD52LUQ_YMM_YMM_YMMM256 for VPMADD52LUQ {
+    decoder "VEX_Vpmadd52luq_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx_ifma);
+    lowering vector_integer;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VPMADD52HUQ_XMM_XMM_XMMM128 for VPMADD52HUQ {
+    decoder "VEX_Vpmadd52huq_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx_ifma);
+    lowering vector_integer;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPMADD52HUQ_YMM_YMM_YMMM256 for VPMADD52HUQ {
+    decoder "VEX_Vpmadd52huq_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx_ifma);
+    lowering vector_integer;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form EVEX_VPMADD52LUQ_XMM_K1Z_XMM_XMMM128B64 for VPMADD52LUQ {
+    decoder "EVEX_Vpmadd52luq_xmm_k1z_xmm_xmmm128b64";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512ifma);
+    lowering vector_integer;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<64> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VPMADD52LUQ_YMM_K1Z_YMM_YMMM256B64 for VPMADD52LUQ {
+    decoder "EVEX_Vpmadd52luq_ymm_k1z_ymm_ymmm256b64";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512ifma);
+    lowering vector_integer;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<64> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VPMADD52LUQ_ZMM_K1Z_ZMM_ZMMM512B64 for VPMADD52LUQ {
+    decoder "EVEX_Vpmadd52luq_zmm_k1z_zmm_zmmm512b64";
+    family evex;
+    modes(32, 64);
+    features(avx512ifma);
+    lowering vector_integer;
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<64> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VPMADD52HUQ_XMM_K1Z_XMM_XMMM128B64 for VPMADD52HUQ {
+    decoder "EVEX_Vpmadd52huq_xmm_k1z_xmm_xmmm128b64";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512ifma);
+    lowering vector_integer;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<64> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VPMADD52HUQ_YMM_K1Z_YMM_YMMM256B64 for VPMADD52HUQ {
+    decoder "EVEX_Vpmadd52huq_ymm_k1z_ymm_ymmm256b64";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512ifma);
+    lowering vector_integer;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<64> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VPMADD52HUQ_ZMM_K1Z_ZMM_ZMMM512B64 for VPMADD52HUQ {
+    decoder "EVEX_Vpmadd52huq_zmm_k1z_zmm_zmmm512b64";
+    family evex;
+    modes(32, 64);
+    features(avx512ifma);
+    lowering vector_integer;
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<64> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}

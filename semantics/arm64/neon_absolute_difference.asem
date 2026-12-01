@@ -1,0 +1,74 @@
+language asem 1.0;
+module arm64.neon_absolute_difference;
+
+// Signed/unsigned max-minus-min retains the unsigned absolute magnitude.
+// Accumulation wraps at the destination lane width and never changes FPSR.QC.
+// Sources are read before the sole destination write; Q=0 clears the high half.
+// The non-accumulating forms add the difference to zero.
+
+// {S,U}AB{D,A}: same-width lanes.
+template absdiff_same<Max: binop, Min: binop>(accumulate: width) {
+    let a = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let b = read operand 2 : bits<mul(elem_bits, lane_count)>;
+    static if accumulate {
+        let old = read operand 0 : bits<mul(elem_bits, lane_count)>;
+    } else {
+        let old = const 0 : bits<mul(elem_bits, lane_count)>;
+    }
+    let maximum = vec_binop Max(a, b) lanes(elem_bits, lane_count);
+    let minimum = vec_binop Min(a, b) lanes(elem_bits, lane_count);
+    let difference = vec_binop sub(maximum, minimum) lanes(elem_bits, lane_count);
+    let sum = vec_binop add(old, difference) lanes(elem_bits, lane_count);
+    let result = zext(sum) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// {S,U}AB{D,A}L{2}: widen narrow lanes (high half for the `2` forms) first.
+template absdiff_long<Max: binop, Min: binop>(signed: width, accumulate: width, high: width) {
+    let a = read operand 1 : bits<operand_width(1)>;
+    let b = read operand 2 : bits<operand_width(2)>;
+    static if accumulate {
+        let result = read operand 0 : bits<operand_width(0)>;
+    } else {
+        let result = const 0 : bits<operand_width(0)>;
+    }
+    static for lane in 0 .. lane_count {
+        static if high {
+            let narrow_a = vec_extract(a, add(lane, lane_count)) : bits<shr(elem_bits, 1)>;
+            let narrow_b = vec_extract(b, add(lane, lane_count)) : bits<shr(elem_bits, 1)>;
+        } else {
+            let narrow_a = vec_extract(a, lane) : bits<shr(elem_bits, 1)>;
+            let narrow_b = vec_extract(b, lane) : bits<shr(elem_bits, 1)>;
+        }
+        static if signed {
+            let wide_a = sext(narrow_a) : bits<elem_bits>;
+            let wide_b = sext(narrow_b) : bits<elem_bits>;
+        } else {
+            let wide_a = zext(narrow_a) : bits<elem_bits>;
+            let wide_b = zext(narrow_b) : bits<elem_bits>;
+        }
+        let maximum = binop Max(wide_a, wide_b) : bits<elem_bits>;
+        let minimum = binop Min(wide_a, wide_b) : bits<elem_bits>;
+        let difference = binop sub(maximum, minimum) : bits<elem_bits>;
+        let old = vec_extract(result, lane) : bits<elem_bits>;
+        let sum = binop add(old, difference) : bits<elem_bits>;
+        let result = vec_insert(result, sum, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program SABD route "SABD" = absdiff_same<smax, smin>(0);
+program UABD route "UABD" = absdiff_same<umax, umin>(0);
+program SABA route "SABA" = absdiff_same<smax, smin>(1);
+program UABA route "UABA" = absdiff_same<umax, umin>(1);
+
+program SABDL  route "SABDL"  = absdiff_long<smax, smin>(1, 0, 0);
+program UABDL  route "UABDL"  = absdiff_long<umax, umin>(0, 0, 0);
+program SABDL2 route "SABDL2" = absdiff_long<smax, smin>(1, 0, 1);
+program UABDL2 route "UABDL2" = absdiff_long<umax, umin>(0, 0, 1);
+program SABAL  route "SABAL"  = absdiff_long<smax, smin>(1, 1, 0);
+program UABAL  route "UABAL"  = absdiff_long<umax, umin>(0, 1, 0);
+program SABAL2 route "SABAL2" = absdiff_long<smax, smin>(1, 1, 1);
+program UABAL2 route "UABAL2" = absdiff_long<umax, umin>(0, 1, 1);

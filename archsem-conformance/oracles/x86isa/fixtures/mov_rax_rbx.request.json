@@ -1,0 +1,113 @@
+{
+  "schema": "archsem.external-oracle-request",
+  "version": {
+    "major": 1,
+    "minor": 0
+  },
+  "core_canonical_wire_revision": 2,
+  "case_id": "x86.x86isa.mov-r64-r64-0001",
+  "instruction": {
+    "architecture": "x86",
+    "profile": "long64",
+    "context": [
+      {
+        "key": "app-view",
+        "value": "true"
+      },
+      {
+        "key": "mode",
+        "value": "64-bit"
+      },
+      {
+        "key": "step-count",
+        "value": "1"
+      }
+    ],
+    "address": 4096,
+    "bytes": [72, 137, 216]
+  },
+  "initial_state": {
+    "registers": [
+      {
+        "name": "rax",
+        "value": {
+          "bits": 64,
+          "limbs": [4369]
+        }
+      },
+      {
+        "name": "rbx",
+        "value": {
+          "bits": 64,
+          "limbs": [8738]
+        }
+      },
+      {
+        "name": "rip",
+        "value": {
+          "bits": 64,
+          "limbs": [4096]
+        }
+      }
+    ],
+    "flags": [
+      {
+        "name": "rflags",
+        "value": {
+          "bits": 64,
+          "limbs": [2]
+        }
+      }
+    ],
+    "memory": [
+      {
+        "address_space": "linear",
+        "address": {
+          "bits": 64,
+          "limbs": [4096]
+        },
+        "value": {
+          "bits": 8,
+          "limbs": [72]
+        }
+      },
+      {
+        "address_space": "linear",
+        "address": {
+          "bits": 64,
+          "limbs": [4097]
+        },
+        "value": {
+          "bits": 8,
+          "limbs": [137]
+        }
+      },
+      {
+        "address_space": "linear",
+        "address": {
+          "bits": 64,
+          "limbs": [4098]
+        },
+        "value": {
+          "bits": 8,
+          "limbs": [216]
+        }
+      }
+    ]
+  },
+  "supplied_choices": [],
+  "environment": [
+    {
+      "name": "execution-view",
+      "value": {
+        "type": "text",
+        "value": "x86isa-application-level-single-instruction"
+      }
+    }
+  ],
+  "requested_model": {
+    "name": "acl2-x86isa",
+    "version": "ACL2 8.5; Ubuntu acl2-books 8.5dfsg-5build3",
+    "model_revision": "x86isa-concat-sha256:cd581818d11651829aeba548cc7be140ebf8b8659f32be49e043b0a3f3e4cb51"
+  }
+}

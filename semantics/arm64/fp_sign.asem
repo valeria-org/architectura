@@ -1,0 +1,90 @@
+language asem 1.0;
+module arm64.fp_sign;
+import "fp_common.asem";
+
+// FPAbs/FPNeg preserve NaN payloads and signaling bits. With effective AH,
+// they also preserve NaN signs. FPUnpack ignores AHP for H, so its NaN
+// classification is always IEEE. Neither operation raises flags.
+pattern FABS {
+    let source = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let control = read reg FPCR : bits<32>;
+    static if is_vector {
+        let relevant_mask = const 4294967291 : bits<32>;
+        let relevant = binop and(control, relevant_mask) : bits<32>;
+    } else {
+        let relevant = binop or(control, control) : bits<32>;
+    }
+    opaque (effective) = sign_controls(relevant) : bits<2>;
+    let ah = trunc(effective) : bits<1>;
+    let one2 = const 1 : bits<2>;
+    let merging = binop lshr(effective, one2) : bits<2>;
+    let merging = trunc(merging) : bits<1>;
+    let magnitude_mask = const mask(sub(elem_bits,1)) : bits<elem_bits>;
+    static if elem_bits_eq(16) {
+        let infinity = const 31744 : bits<elem_bits>;
+    } else {
+        let infinity = const shl(mask(add(5,mul(3,div(elem_bits,32)))),sub(elem_bits,add(6,mul(3,div(elem_bits,32))))) : bits<elem_bits>;
+    }
+    let full = const 0 : bits<128>;
+    static for lane in 0 .. lane_count {
+        let value = vec_extract(source, lane) : bits<elem_bits>;
+        let magnitude = binop and(value, magnitude_mask) : bits<elem_bits>;
+        let nan = cmp ugt(magnitude, infinity);
+        let preserve = binop and(nan, ah) : bits<1>;
+        let result = select(preserve, value, magnitude);
+        let full = vec_insert(full, result, lane);
+    }
+    static if is_vector {
+        write operand 0 <- full;
+    } else {
+        let parent = read decoded operand 0 parent bits<128>;
+        let result = vec_extract(full,0) : bits<elem_bits>;
+        let merged = vec_insert(parent,result,0);
+        let full = select(merging,merged,full);
+        write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+    }
+    finish fallthrough;
+}
+
+pattern FNEG {
+    let source = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let control = read reg FPCR : bits<32>;
+    static if is_vector {
+        let relevant_mask = const 4294967291 : bits<32>;
+        let relevant = binop and(control, relevant_mask) : bits<32>;
+    } else {
+        let relevant = binop or(control, control) : bits<32>;
+    }
+    opaque (effective) = sign_controls(relevant) : bits<2>;
+    let ah = trunc(effective) : bits<1>;
+    let one2 = const 1 : bits<2>;
+    let merging = binop lshr(effective, one2) : bits<2>;
+    let merging = trunc(merging) : bits<1>;
+    let sign_mask = const shl(1,sub(elem_bits,1)) : bits<elem_bits>;
+    let magnitude_mask = const mask(sub(elem_bits,1)) : bits<elem_bits>;
+    static if elem_bits_eq(16) {
+        let infinity = const 31744 : bits<elem_bits>;
+    } else {
+        let infinity = const shl(mask(add(5,mul(3,div(elem_bits,32)))),sub(elem_bits,add(6,mul(3,div(elem_bits,32))))) : bits<elem_bits>;
+    }
+    let full = const 0 : bits<128>;
+    static for lane in 0 .. lane_count {
+        let value = vec_extract(source, lane) : bits<elem_bits>;
+        let magnitude = binop and(value, magnitude_mask) : bits<elem_bits>;
+        let nan = cmp ugt(magnitude, infinity);
+        let preserve = binop and(nan, ah) : bits<1>;
+        let negative = binop xor(value,sign_mask) : bits<elem_bits>;
+        let result = select(preserve,value,negative);
+        let full = vec_insert(full, result, lane);
+    }
+    static if is_vector {
+        write operand 0 <- full;
+    } else {
+        let parent = read decoded operand 0 parent bits<128>;
+        let result = vec_extract(full,0) : bits<elem_bits>;
+        let merged = vec_insert(parent,result,0);
+        let full = select(merging,merged,full);
+        write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+    }
+    finish fallthrough;
+}

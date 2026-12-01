@@ -1,0 +1,897 @@
+language asem 1.0;
+module x86.non_temporal;
+
+// The non-temporal and direct-store family.
+//
+// Every route here used to emit a typed load or store micro-op, and that is the
+// one thing they must not do. A plain x86 store carries the architecture's
+// normal store-ordering guarantee; a non-temporal store does not. It bypasses
+// the caches and is weakly ordered with respect to other stores, so software
+// must issue an SFENCE before another agent may rely on having seen it. Emitting
+// an ordinary store would tell a consumer that ordering is already guaranteed,
+// and the fence becomes deletable. The same argument runs the other way for
+// MOVNTDQA/VMOVNTDQA: a streaming load from WC memory may be reordered against
+// other loads, which an ordinary load micro-op says cannot happen.
+//
+// The neutral memory-request vocabulary has no way to say "this access, but
+// weakly ordered and without cache allocation", so each route is a structured
+// opaque boundary instead. That is not a shrug: the memory event still states
+// the exact address, the exact data, the exact width where the mnemonic has
+// only one, the address space, and the endianness, and it marks the ordering
+// `unordered`. Precisely one thing is left opaque -- the cache policy that has
+// no vocabulary -- and it is named in the fidelity `reasons`.
+//
+// This is also why these are `opaque_dataflow` rather than `partial`. A partial
+// claim means "there is an approximation here that would be wrong to emit", and
+// checked lifting refuses it outright. An exact boundary with a named opaque
+// facet is admitted, so these routes lift. (MOVNTQ, the MMX form, shares this
+// boundary from `mmx.asem`, which owns every MMX-register encoding.)
+//
+// MOVDIRI is included because its residual is identical even though its hint is
+// not. It is a direct store rather than a non-temporal one -- it writes through
+// to memory without reading the line for ownership -- but it is weakly ordered
+// in the same way and needs the same fence.
+
+// MOVNTI: 32- or 64-bit GPR.
+opaque intrinsic movnti_store {
+    identity: "x86.movnti";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, memory, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_ordering_detail);
+    };
+}
+
+template movnti() {
+    let address = effective_address operand 0;
+    let value = read operand 1 : bits<operand_width(0)>;
+    opaque () = movnti_store(address, value) : bits<1>;
+    finish fallthrough;
+}
+
+// MOVDIRI: 32- or 64-bit GPR, direct store.
+opaque intrinsic movdiri_store {
+    identity: "x86.movdiri";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, memory, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_ordering_detail);
+    };
+}
+
+template movdiri() {
+    let address = effective_address operand 0;
+    let value = read operand 1 : bits<operand_width(0)>;
+    opaque () = movdiri_store(address, value) : bits<1>;
+    finish fallthrough;
+}
+
+// MOVNTPS: packed single.
+opaque intrinsic movntps_store {
+    identity: "x86.movntps";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(128);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, memory, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_ordering_detail);
+    };
+}
+
+template movntps() {
+    let address = effective_address operand 0;
+    let value = read operand 1 : bits<operand_width(0)>;
+    opaque () = movntps_store(address, value) : bits<1>;
+    finish fallthrough;
+}
+
+// MOVNTPD: packed double.
+opaque intrinsic movntpd_store {
+    identity: "x86.movntpd";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(128);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, memory, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_ordering_detail);
+    };
+}
+
+template movntpd() {
+    let address = effective_address operand 0;
+    let value = read operand 1 : bits<operand_width(0)>;
+    opaque () = movntpd_store(address, value) : bits<1>;
+    finish fallthrough;
+}
+
+// MOVNTDQ: packed integer.
+opaque intrinsic movntdq_store {
+    identity: "x86.movntdq";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(128);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, memory, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_ordering_detail);
+    };
+}
+
+template movntdq() {
+    let address = effective_address operand 0;
+    let value = read operand 1 : bits<operand_width(0)>;
+    opaque () = movntdq_store(address, value) : bits<1>;
+    finish fallthrough;
+}
+
+// VMOVNTDQ: 128-, 256-, or 512-bit.
+opaque intrinsic vmovntdq_store {
+    identity: "x86.vmovntdq";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, memory, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_ordering_detail);
+    };
+}
+
+template vmovntdq() {
+    let address = effective_address operand 0;
+    let value = read operand 1 : bits<operand_width(0)>;
+    opaque () = vmovntdq_store(address, value) : bits<1>;
+    finish fallthrough;
+}
+
+// VMOVNTPS: 128-, 256-, or 512-bit.
+opaque intrinsic vmovntps_store {
+    identity: "x86.vmovntps";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, memory, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_ordering_detail);
+    };
+}
+
+template vmovntps() {
+    let address = effective_address operand 0;
+    let value = read operand 1 : bits<operand_width(0)>;
+    opaque () = vmovntps_store(address, value) : bits<1>;
+    finish fallthrough;
+}
+
+// VMOVNTPD: 128-, 256-, or 512-bit.
+opaque intrinsic vmovntpd_store {
+    identity: "x86.vmovntpd";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, memory, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_ordering_detail);
+    };
+}
+
+template vmovntpd() {
+    let address = effective_address operand 0;
+    let value = read operand 1 : bits<operand_width(0)>;
+    opaque () = vmovntpd_store(address, value) : bits<1>;
+    finish fallthrough;
+}
+
+// MOVNTDQA: 128-bit streaming load.
+opaque intrinsic movntdqa_load {
+    identity: "x86.movntdqa";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address);
+    // The loaded value is deterministic -- it is whatever memory holds. What
+    // is opaque is the streaming path that produced it, not the value.
+    outputs: (value defined);
+    registers: ();
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: output(0);
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(128);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, memory, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_ordering_detail);
+    };
+}
+
+template movntdqa() {
+    let address = effective_address operand 1;
+    opaque (value) = movntdqa_load(address) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+// VMOVNTDQA: 128-, 256-, or 512-bit streaming load.
+opaque intrinsic vmovntdqa_load {
+    identity: "x86.vmovntdqa";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address);
+    // The loaded value is deterministic -- it is whatever memory holds. What
+    // is opaque is the streaming path that produced it, not the value.
+    outputs: (value defined);
+    registers: ();
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: output(0);
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, memory, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_ordering_detail);
+    };
+}
+
+template vmovntdqa() {
+    let address = effective_address operand 1;
+    opaque (value) = vmovntdqa_load(address) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+// MOVDIR64B moves 64 bytes as a single direct store. It is the one member of
+// this family whose destination is not an explicit memory operand: operand 0 is
+// a *register holding the destination address*, and operand 1 is the 64-byte
+// source in memory. Both accesses are declared below.
+//
+// Its residual is larger than the rest of the family's. Beyond the direct-store
+// cache policy, the 64-byte write is architecturally atomic with respect to
+// other agents, and the neutral memory-request vocabulary has no way to request
+// a 64-byte indivisible write -- `atomic_rmw`, `atomic_cmpxchg`, and the
+// exclusive pair are all read-modify-write shapes, and this is a pure store.
+// Declaring the write `non_atomic` here would be the false direction, so the
+// event says `unknown` and the boundary carries the claim.
+opaque intrinsic movdir64b_transfer {
+    identity: "x86.movdir64b";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address, address);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event read {
+            address: input(1);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(512);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(512);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: unknown;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, memory, ordering, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_ordering_detail);
+    };
+}
+
+template movdir64b() {
+    let destination = read operand 0 : bits<addr_width>;
+    let source = effective_address operand 1;
+    opaque () = movdir64b_transfer(destination, source) : bits<1>;
+    finish fallthrough;
+}
+
+program MOVNTI route "MOVNTI" = movnti();
+program MOVDIRI route "MOVDIRI" = movdiri();
+program MOVNTPS route "MOVNTPS" = movntps();
+program MOVNTPD route "MOVNTPD" = movntpd();
+program MOVNTDQ route "MOVNTDQ" = movntdq();
+program VMOVNTDQ route "VMOVNTDQ" = vmovntdq();
+program VMOVNTPS route "VMOVNTPS" = vmovntps();
+program VMOVNTPD route "VMOVNTPD" = vmovntpd();
+program MOVNTDQA route "MOVNTDQA" = movntdqa();
+program VMOVNTDQA route "VMOVNTDQA" = vmovntdqa();
+program MOVDIR64B route "MOVDIR64B" = movdir64b();
+
+// Store forms: the memory destination is operand 0.
+form MOVNTI_M32 for MOVNTI {
+    decoder "Movnti_m32_r32";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering non_temporal_store;
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form MOVNTI_M64 for MOVNTI {
+    decoder "Movnti_m64_r64";
+    family legacy;
+    modes(64);
+    features(sse2);
+    lowering non_temporal_store;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form MOVDIRI_M32 for MOVDIRI {
+    decoder "Movdiri_m32_r32";
+    family legacy;
+    modes(16, 32, 64);
+    features(movdiri);
+    lowering non_temporal_store;
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form MOVDIRI_M64 for MOVDIRI {
+    decoder "Movdiri_m64_r64";
+    family legacy;
+    modes(64);
+    features(movdiri);
+    lowering non_temporal_store;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form MOVNTPS_M128 for MOVNTPS {
+    decoder "Movntps_m128_xmm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering non_temporal_store;
+    operand 0 write mem any : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form MOVNTPD_M128 for MOVNTPD {
+    decoder "Movntpd_m128_xmm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering non_temporal_store;
+    operand 0 write mem any : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form MOVNTDQ_M128 for MOVNTDQ {
+    decoder "Movntdq_m128_xmm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering non_temporal_store;
+    operand 0 write mem any : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VMOVNTDQ_VEX_M128 for VMOVNTDQ {
+    decoder "VEX_Vmovntdq_m128_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering non_temporal_store;
+    operand 0 write mem any : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VMOVNTDQ_VEX_M256 for VMOVNTDQ {
+    decoder "VEX_Vmovntdq_m256_ymm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering non_temporal_store;
+    operand 0 write mem any : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VMOVNTDQ_EVEX_M128 for VMOVNTDQ {
+    decoder "EVEX_Vmovntdq_m128_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering non_temporal_store;
+    operand 0 write mem any : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VMOVNTDQ_EVEX_M256 for VMOVNTDQ {
+    decoder "EVEX_Vmovntdq_m256_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering non_temporal_store;
+    operand 0 write mem any : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VMOVNTDQ_EVEX_M512 for VMOVNTDQ {
+    decoder "EVEX_Vmovntdq_m512_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering non_temporal_store;
+    operand 0 write mem any : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VMOVNTPS_VEX_M128 for VMOVNTPS {
+    decoder "VEX_Vmovntps_m128_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering non_temporal_store;
+    operand 0 write mem any : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VMOVNTPS_VEX_M256 for VMOVNTPS {
+    decoder "VEX_Vmovntps_m256_ymm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering non_temporal_store;
+    operand 0 write mem any : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VMOVNTPS_EVEX_M128 for VMOVNTPS {
+    decoder "EVEX_Vmovntps_m128_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering non_temporal_store;
+    operand 0 write mem any : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VMOVNTPS_EVEX_M256 for VMOVNTPS {
+    decoder "EVEX_Vmovntps_m256_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering non_temporal_store;
+    operand 0 write mem any : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VMOVNTPS_EVEX_M512 for VMOVNTPS {
+    decoder "EVEX_Vmovntps_m512_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering non_temporal_store;
+    operand 0 write mem any : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VMOVNTPD_VEX_M128 for VMOVNTPD {
+    decoder "VEX_Vmovntpd_m128_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering non_temporal_store;
+    operand 0 write mem any : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VMOVNTPD_VEX_M256 for VMOVNTPD {
+    decoder "VEX_Vmovntpd_m256_ymm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering non_temporal_store;
+    operand 0 write mem any : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VMOVNTPD_EVEX_M128 for VMOVNTPD {
+    decoder "EVEX_Vmovntpd_m128_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering non_temporal_store;
+    operand 0 write mem any : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VMOVNTPD_EVEX_M256 for VMOVNTPD {
+    decoder "EVEX_Vmovntpd_m256_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering non_temporal_store;
+    operand 0 write mem any : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VMOVNTPD_EVEX_M512 for VMOVNTPD {
+    decoder "EVEX_Vmovntpd_m512_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering non_temporal_store;
+    operand 0 write mem any : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+
+// Load forms: the memory source is operand 1.
+form MOVNTDQA_XMM_M128 for MOVNTDQA {
+    decoder "Movntdqa_xmm_m128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering non_temporal_load;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read mem any : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VMOVNTDQA_VEX_XMM for VMOVNTDQA {
+    decoder "VEX_Vmovntdqa_xmm_m128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering non_temporal_load;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read mem any : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VMOVNTDQA_VEX_YMM for VMOVNTDQA {
+    decoder "VEX_Vmovntdqa_ymm_m256";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering non_temporal_load;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read mem any : bits<256>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VMOVNTDQA_EVEX_XMM for VMOVNTDQA {
+    decoder "EVEX_Vmovntdqa_xmm_m128";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering non_temporal_load;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read mem any : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VMOVNTDQA_EVEX_YMM for VMOVNTDQA {
+    decoder "EVEX_Vmovntdqa_ymm_m256";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering non_temporal_load;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read mem any : bits<256>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VMOVNTDQA_EVEX_ZMM for VMOVNTDQA {
+    decoder "EVEX_Vmovntdqa_zmm_m512";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering non_temporal_load;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read mem any : bits<512>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+// MOVDIR64B's destination-address register is 16, 32, or 64 bits wide depending
+// on the address size; the source is always a 64-byte memory operand.
+form MOVDIR64B_R16 for MOVDIR64B {
+    decoder "Movdir64b_r16_m512";
+    family legacy;
+    modes(16, 32);
+    features(movdir64b);
+    lowering store_direct;
+    operand 0 read reg gpr : bits<16>;
+    operand 1 read mem any : bits<512>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form MOVDIR64B_R32 for MOVDIR64B {
+    decoder "Movdir64b_r32_m512";
+    family legacy;
+    modes(16, 32, 64);
+    features(movdir64b);
+    lowering store_direct;
+    operand 0 read reg gpr : bits<32>;
+    operand 1 read mem any : bits<512>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form MOVDIR64B_R64 for MOVDIR64B {
+    decoder "Movdir64b_r64_m512";
+    family legacy;
+    modes(64);
+    features(movdir64b);
+    lowering store_direct;
+    operand 0 read reg gpr : bits<64>;
+    operand 1 read mem any : bits<512>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}

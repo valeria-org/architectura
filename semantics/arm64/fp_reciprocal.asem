@@ -1,0 +1,467 @@
+language asem 1.0;
+module arm64.fp_reciprocal;
+
+import "fp_common.asem";
+
+opaque intrinsic frecpx_effects {
+    identity: "aarch64.frecpx.effects";
+    revision: 1;
+    reason: architecture_intrinsic;
+    inputs: (value, value);
+    outputs: ();
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+opaque intrinsic frecps_effects {
+    identity: "aarch64.frecps.effects";
+    revision: 1;
+    reason: architecture_intrinsic;
+    inputs: (value, value, value);
+    outputs: ();
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+opaque intrinsic frsqrts_effects {
+    identity: "aarch64.frsqrts.effects";
+    revision: 1;
+    reason: architecture_intrinsic;
+    inputs: (value, value, value);
+    outputs: ();
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// FPRecpX's value/status graph for one `bits`-bit element. `exception_trace`
+// holds the (IDC, primary) stage bytes. The SVE forms (sve_fp_special.asem)
+// expand it per element.
+fragment recip_exponent_graph(operand: value, control: value, bits: const)
+        -> (nep, result, status_zero, exception_trace, raised, trap_raised) @retain_slots {
+    let one32 = const 1 : bits<32>;
+    let ah_wide = binop lshr(control, one32) : bits<32>;
+    let ah = trunc(ah_wide) : bits<1>;
+    let two32 = const 2 : bits<32>;
+    let nep_wide = binop lshr(control, two32) : bits<32>;
+    let nep = trunc(nep_wide) : bits<1>;
+    let dn_shift = const 25 : bits<32>;
+    let dn_wide = binop lshr(control, dn_shift) : bits<32>;
+    let dn = trunc(dn_wide) : bits<1>;
+    let zero = const 0 : bits<bits>;
+    let sign_mask = const shl(1, sub(bits, 1)) : bits<bits>;
+    let magnitude_mask = const mask(sub(bits, 1)) : bits<bits>;
+    let fraction_mask = const mask(sub(bits, add(6, mul(3, div(bits, 32))))) : bits<bits>;
+    let fraction_shift = const sub(bits, add(6, mul(3, div(bits, 32)))) : bits<bits>;
+    let infinity = const shl(mask(add(5, mul(3, div(bits, 32)))), sub(bits, add(6, mul(3, div(bits, 32))))) : bits<bits>;
+    let quiet = const shl(1, sub(sub(bits, add(6, mul(3, div(bits, 32)))), 1)) : bits<bits>;
+    let default_nan = binop or(infinity, quiet) : bits<bits>;
+    let default_sign = select(ah, sign_mask, zero);
+    let default_nan = binop or(default_nan, default_sign) : bits<bits>;
+    let sign = binop and(operand, sign_mask) : bits<bits>;
+    let magnitude = binop and(operand, magnitude_mask) : bits<bits>;
+    let is_nan = cmp ugt(magnitude, infinity);
+    let exp = binop and(operand, infinity) : bits<bits>;
+    let exp_zero = cmp eq(exp, zero);
+    let complemented = binop xor(exp, infinity) : bits<bits>;
+    let one_exp = const shl(1, sub(bits, add(6, mul(3, div(bits, 32))))) : bits<bits>;
+    let max_exp = binop sub(infinity, one_exp) : bits<bits>;
+    let exponent = select(exp_zero, max_exp, complemented);
+    let numeric = binop or(sign, exponent) : bits<bits>;
+    let propagated = binop or(operand, quiet) : bits<bits>;
+    let nan = select(dn, default_nan, propagated);
+    let result = select(is_nan, nan, numeric);
+    let status_zero = const 0 : bits<32>;
+    let status_ioc = const 1 : bits<32>;
+    let status_idc = const 128 : bits<32>;
+    let fpexc = unop not(ah) : bits<1>;
+    // FPUnpack raises InputDenorm only for S/D under FZ. FP16 inputs are
+    // flushed by FZ16 alone and never raise IDC.
+    static if eq(bits, 16) {
+        let fz = const 0 : bits<1>;
+    } else {
+        let fz_shift = const 24 : bits<32>;
+        let fz_wide = binop lshr(control, fz_shift) : bits<32>;
+        let fz = trunc(fz_wide) : bits<1>;
+    }
+    let fraction = binop and(operand, fraction_mask) : bits<bits>;
+    let frac_nonzero = cmp ne(fraction, zero);
+    let subnormal = binop and(exp_zero, frac_nonzero) : bits<1>;
+    let input_denormal = binop and(subnormal, fz) : bits<1>;
+    let input_denormal = binop and(input_denormal, fpexc) : bits<1>;
+    let quiet_bits = binop and(operand, quiet) : bits<bits>;
+    let quiet_zero = cmp eq(quiet_bits, zero);
+    let snan = binop and(is_nan, quiet_zero) : bits<1>;
+    let invalid = binop and(snan, fpexc) : bits<1>;
+    let input_stage = select(input_denormal, status_idc, status_zero);
+    let primary_stage = select(invalid, status_ioc, status_zero);
+    let stage8 = const 8 : bits<32>;
+    let primary_word = binop shl(primary_stage, stage8) : bits<32>;
+    let exception_trace = binop or(input_stage, primary_word) : bits<32>;
+    let raised = binop or(input_stage, primary_stage) : bits<32>;
+    let trap_raised = binop or(raised, status_zero) : bits<32>;
+}
+
+// FPRecipStepFused (`rsqrt` 0: 2 - a*b) or FPRSqrtStepFused (`rsqrt` 1:
+// (3 - a*b)/2) for `lanes` elements of `bits` bits; `addend` is 2.0 or 1.5.
+// Each lane records four stage bytes (first IDC, second IDC, primary, IXC) in
+// `exception_trace`. The SVE forms (sve_fp_special.asem) expand it per element.
+fragment step_fused_graph(first: value, second: value, control: value, bits: const, lanes: const,
+                          rsqrt: const)
+        -> (nep, sticky_underflow, status_zero, status_ufc, raised, exception_trace, full, result) @retain_slots {
+    let one32 = const 1 : bits<32>;
+    let ah_wide = binop lshr(control, one32) : bits<32>;
+    let ah = trunc(ah_wide) : bits<1>;
+    let two32 = const 2 : bits<32>;
+    let nep_wide = binop lshr(control, two32) : bits<32>;
+    let nep = trunc(nep_wide) : bits<1>;
+    let dn_shift = const 25 : bits<32>;
+    let dn_wide = binop lshr(control, dn_shift) : bits<32>;
+    let dn = trunc(dn_wide) : bits<1>;
+    let zero = const 0 : bits<bits>;
+    let sign_mask = const shl(1, sub(bits, 1)) : bits<bits>;
+    let magnitude_mask = const mask(sub(bits, 1)) : bits<bits>;
+    let fraction_mask = const mask(sub(bits, add(6, mul(3, div(bits, 32))))) : bits<bits>;
+    let fraction_shift = const sub(bits, add(6, mul(3, div(bits, 32)))) : bits<bits>;
+    let infinity = const shl(mask(add(5, mul(3, div(bits, 32)))), sub(bits, add(6, mul(3, div(bits, 32))))) : bits<bits>;
+    let quiet = const shl(1, sub(sub(bits, add(6, mul(3, div(bits, 32)))), 1)) : bits<bits>;
+    let default_nan = binop or(infinity, quiet) : bits<bits>;
+    let default_sign = select(ah, sign_mask, zero);
+    let default_nan = binop or(default_nan, default_sign) : bits<bits>;
+    // S/D: AH forces FIZ/FZ input and output flushing; only an ordinary FZ
+    // input flush raises IDC. FP16: FPUnpack never raises IDC, and inputs and
+    // outputs flush under FZ16 alone. A half residue (2 - a*b, or (3 - a*b)/2)
+    // can be an exact subnormal, so the numeric stage also keeps UFC; under
+    // FZ16 that UFC is the output flush, which updates FPSR but never traps.
+    static if eq(bits, 16) {
+        let fz16_shift = const 19 : bits<32>;
+        let fz16_wide = binop lshr(control, fz16_shift) : bits<32>;
+        let flush = trunc(fz16_wide) : bits<1>;
+        let sticky_underflow = trunc(fz16_wide) : bits<1>;
+        let fz = const 0 : bits<1>;
+        let output_flush = const 0 : bits<1>;
+        let numeric_mask = const 28 : bits<32>;
+    } else {
+        let fiz = trunc(control) : bits<1>;
+        let fz_shift = const 24 : bits<32>;
+        let fz_wide = binop lshr(control, fz_shift) : bits<32>;
+        let fz = trunc(fz_wide) : bits<1>;
+        let flush = binop or(ah, fiz) : bits<1>;
+        let flush = binop or(flush, fz) : bits<1>;
+        let sticky_underflow = const 0 : bits<1>;
+        let output_flush = trunc(ah_wide) : bits<1>;
+        let numeric_mask = const 20 : bits<32>;
+    }
+    static if rsqrt {
+        let one = const 1 : bits<bits>;
+        let one_exp = const shl(1, sub(bits, add(6, mul(3, div(bits, 32))))) : bits<bits>;
+        // All-one exponent shifted right once is the encoding of positive 1.5.
+        let addend = binop lshr(infinity, one) : bits<bits>;
+        let above = binop add(addend, one) : bits<bits>;
+        let below = binop sub(addend, one) : bits<bits>;
+        let rmode_shift = const 22 : bits<32>;
+        let rmode_wide = binop lshr(control, rmode_shift) : bits<32>;
+        let rmode = trunc(rmode_wide) : bits<2>;
+        let round_up = const 1 : bits<2>;
+        let round_down = const 2 : bits<2>;
+        let round_zero = const 3 : bits<2>;
+        let upward = cmp eq(rmode, round_up);
+        let downward = cmp eq(rmode, round_down);
+        let zero_ward = cmp eq(rmode, round_zero);
+        let lower_mode = binop or(downward, zero_ward) : bits<1>;
+    } else {
+        let addend = const shl(1, sub(bits, 2)) : bits<bits>;
+    }
+    let status_zero = const 0 : bits<32>;
+    let status_ioc = const 1 : bits<32>;
+    let status_idc = const 128 : bits<32>;
+    let status_ufc = const 8 : bits<32>;
+    let status_ixc = const 16 : bits<32>;
+    let range_mask = const 12 : bits<32>;
+    let fpexc = unop not(ah) : bits<1>;
+    let stage8 = const 8 : bits<32>;
+    let stage16 = const 16 : bits<32>;
+    let stage24 = const 24 : bits<32>;
+    let raised = const 0 : bits<32>;
+    let exception_trace = const 0 : bits<mul(32, lanes)>;
+    let full = const 0 : bits<128>;
+    static for lane in 0 .. lanes {
+        let a = vec_extract(first, lane) : bits<bits>;
+        let b = vec_extract(second, lane) : bits<bits>;
+        let magnitude_a = binop and(a, magnitude_mask) : bits<bits>;
+        let magnitude_b = binop and(b, magnitude_mask) : bits<bits>;
+        let nan_a = cmp ugt(magnitude_a, infinity);
+        let nan_b = cmp ugt(magnitude_b, infinity);
+        let inf_a = cmp eq(magnitude_a, infinity);
+        let inf_b = cmp eq(magnitude_b, infinity);
+        let quiet_a = binop and(a, quiet) : bits<bits>;
+        let quiet_b = binop and(b, quiet) : bits<bits>;
+        let signal_a = cmp eq(quiet_a, zero);
+        let signal_b = cmp eq(quiet_b, zero);
+        let signal_a = binop and(signal_a, nan_a) : bits<1>;
+        let signal_b = binop and(signal_b, nan_b) : bits<1>;
+        // IDC is caused by architectural FZ input flushing, not by the
+        // neutral FMA's SUBNORMAL_INPUT flag. Preserve both unpack stages.
+        let raw_exp_a = binop and(a, infinity) : bits<bits>;
+        let raw_exp_b = binop and(b, infinity) : bits<bits>;
+        let raw_frac_a = binop and(a, fraction_mask) : bits<bits>;
+        let raw_frac_b = binop and(b, fraction_mask) : bits<bits>;
+        let raw_exp_zero_a = cmp eq(raw_exp_a, zero);
+        let raw_exp_zero_b = cmp eq(raw_exp_b, zero);
+        let raw_frac_nonzero_a = cmp ne(raw_frac_a, zero);
+        let raw_frac_nonzero_b = cmp ne(raw_frac_b, zero);
+        let subnormal_a = binop and(raw_exp_zero_a, raw_frac_nonzero_a) : bits<1>;
+        let subnormal_b = binop and(raw_exp_zero_b, raw_frac_nonzero_b) : bits<1>;
+        let idc_a = binop and(subnormal_a, fz) : bits<1>;
+        let idc_b = binop and(subnormal_b, fz) : bits<1>;
+        let idc_a = binop and(idc_a, fpexc) : bits<1>;
+        let idc_b = binop and(idc_b, fpexc) : bits<1>;
+        let first_stage = select(idc_a, status_idc, status_zero);
+        let second_stage = select(idc_b, status_idc, status_zero);
+        let signaling = binop or(signal_a, signal_b) : bits<1>;
+        let signaling = binop and(signaling, fpexc) : bits<1>;
+        let any_nan = binop or(nan_a, nan_b) : bits<1>;
+        let any_inf = binop or(inf_a, inf_b) : bits<1>;
+        let exceptional = binop or(any_nan, any_inf) : bits<1>;
+        let negated = binop xor(a, sign_mask) : bits<bits>;
+        let preserve_nan = binop and(ah, nan_a) : bits<1>;
+        let a = select(preserve_nan, a, negated);
+        let choose_a = select(signal_b, signal_a, nan_a);
+        let both_nan = binop and(nan_a, nan_b) : bits<1>;
+        let prefer_a = binop and(ah, both_nan) : bits<1>;
+        let choose_a = binop or(choose_a, prefer_a) : bits<1>;
+        let chosen = select(choose_a, a, b);
+        let chosen = binop or(chosen, quiet) : bits<bits>;
+        let nan_result = select(dn, default_nan, chosen);
+        let exp_a = binop and(a, infinity) : bits<bits>;
+        let exp_b = binop and(b, infinity) : bits<bits>;
+        let exp_zero_a = cmp eq(exp_a, zero);
+        let exp_zero_b = cmp eq(exp_b, zero);
+        let flush_a = binop and(exp_zero_a, flush) : bits<1>;
+        let flush_b = binop and(exp_zero_b, flush) : bits<1>;
+        let sign_a = binop and(a, sign_mask) : bits<bits>;
+        let sign_b = binop and(b, sign_mask) : bits<bits>;
+        let a = select(flush_a, sign_a, a);
+        let b = select(flush_b, sign_b, b);
+        let magnitude_a = binop and(a, magnitude_mask) : bits<bits>;
+        let magnitude_b = binop and(b, magnitude_mask) : bits<bits>;
+        let zero_a = cmp eq(magnitude_a, zero);
+        let zero_b = cmp eq(magnitude_b, zero);
+        let special_a = binop and(zero_a, inf_b) : bits<1>;
+        let special_b = binop and(zero_b, inf_a) : bits<1>;
+        let special = binop or(special_a, special_b) : bits<1>;
+        let product_sign = binop xor(sign_a, sign_b) : bits<bits>;
+        let infinite = binop or(product_sign, infinity) : bits<bits>;
+        let infinite = select(special, addend, infinite);
+        static if rsqrt {
+            // An exponent >= 2 permits EXACT halving with no lost significand.
+            // Scaling either operand preserves (3 + a*b)/2 as 1.5 + (a/2)*b.
+            let scale_a = cmp ugt(exp_a, one_exp);
+            let scale_b = cmp ugt(exp_b, one_exp);
+            let scalable = binop or(scale_a, scale_b) : bits<1>;
+            let tiny = unop not(scalable) : bits<1>;
+            let half_a = binop sub(a, one_exp) : bits<bits>;
+            let half_b = binop sub(b, one_exp) : bits<bits>;
+            let scaled_a = select(scale_a, half_a, a);
+            let scaled_b = select(scale_a, b, half_b);
+            let inactive = binop or(exceptional, tiny) : bits<1>;
+            let finite_a = select(inactive, zero, scaled_a);
+            let finite_b = select(inactive, zero, scaled_b);
+        } else {
+            let finite_a = select(exceptional, zero, a);
+            let finite_b = select(exceptional, zero, b);
+        }
+        let rounded = fp_fma_ex(finite_a, finite_b, addend) : bits<bits> round(control_reg FPCR) status(dynamic_status);
+        let nearest = fp_fma_ex(finite_a, finite_b, addend) : bits<bits> round(static nearest) status(nearest_status);
+        let rounded = select(ah, nearest, rounded);
+        static if rsqrt {
+            // If both raw exponents are <= 1, |a*b/2| is strictly below half
+            // an ulp at 1.5. Keep its nonzero sign for directed rounding; rounding
+            // the halved input first would discard this information.
+            let nonzero_a = unop not(zero_a) : bits<1>;
+            let nonzero_b = unop not(zero_b) : bits<1>;
+            let nonzero = binop and(nonzero_a, nonzero_b) : bits<1>;
+            let positive = cmp eq(product_sign, zero);
+            let higher = binop and(positive, upward) : bits<1>;
+            let negative = unop not(positive) : bits<1>;
+            let tiny_lower = binop and(negative, lower_mode) : bits<1>;
+            let tiny_result = select(higher, above, addend);
+            let tiny_result = select(tiny_lower, below, tiny_result);
+            let tiny_result = select(nonzero, tiny_result, addend);
+            let tiny_result = select(ah, addend, tiny_result);
+            let rounded = select(tiny, tiny_result, rounded);
+        }
+        let rounded_exp = binop and(rounded, infinity) : bits<bits>;
+        let rounded_subnormal = cmp eq(rounded_exp, zero);
+        let flush_result = binop and(rounded_subnormal, output_flush) : bits<1>;
+        let rounded_sign = binop and(rounded, sign_mask) : bits<bits>;
+        let rounded = select(flush_result, rounded_sign, rounded);
+        let result = select(any_inf, infinite, rounded);
+        let result = select(any_nan, nan_result, result);
+        // Finite S/D refinements can raise only OFC and IXC; FP16 can also
+        // raise UFC. AH suppresses all exceptions, including those of the
+        // discarded FMA.
+        let numeric_flags = binop and(dynamic_status, numeric_mask) : bits<32>;
+        let numeric_flags = select(fpexc, numeric_flags, status_zero);
+        let range_stage = binop and(numeric_flags, range_mask) : bits<32>;
+        let primary_stage = select(signaling, status_ioc, range_stage);
+        let inexact_stage = binop and(numeric_flags, status_ixc) : bits<32>;
+        static if rsqrt {
+            let tiny_inexact = binop and(tiny, nonzero) : bits<1>;
+            let active = unop not(exceptional) : bits<1>;
+            let tiny_inexact = binop and(tiny_inexact, active) : bits<1>;
+            let tiny_inexact = binop and(tiny_inexact, fpexc) : bits<1>;
+            let tiny_stage = select(tiny_inexact, status_ixc, status_zero);
+            let inexact_stage = binop or(inexact_stage, tiny_stage) : bits<32>;
+        }
+        let lane_raised = binop or(first_stage, second_stage) : bits<32>;
+        let lane_raised = binop or(lane_raised, primary_stage) : bits<32>;
+        let lane_raised = binop or(lane_raised, inexact_stage) : bits<32>;
+        let raised = binop or(raised, lane_raised) : bits<32>;
+        let second_word = binop shl(second_stage, stage8) : bits<32>;
+        let primary_word = binop shl(primary_stage, stage16) : bits<32>;
+        let inexact_word = binop shl(inexact_stage, stage24) : bits<32>;
+        let lane_trace = binop or(first_stage, second_word) : bits<32>;
+        let lane_trace = binop or(lane_trace, primary_word) : bits<32>;
+        let lane_trace = binop or(lane_trace, inexact_word) : bits<32>;
+        let exception_trace = vec_insert(exception_trace, lane_trace, lane);
+        let full = vec_insert(full, result, lane);
+    }
+}
+
+// Reciprocal exponent is an encoding operation, not floating-point division.
+// NEP merges the old destination parent. The state marker precedes the write.
+pattern FRECPX {
+    let operand = read operand 1 : bits<elem_bits>;
+    let parent = read decoded operand 0 parent bits<128>;
+    let control = read reg FPCR : bits<32>;
+    expand recip_exponent_graph(operand, control, elem_bits)
+        -> (nep, result, status_zero, exception_trace, raised, trap_raised);
+    opaque () = frecpx_effects(operand, exception_trace) : bits<elem_bits>;
+    // A matching raw enable bit leaves accumulation to the guest trap adapter.
+    // With no enabled raised exception, the sticky update is fully explicit.
+    let enable_shift = const 8 : bits<32>;
+    let enables = binop lshr(control, enable_shift) : bits<32>;
+    let enabled_raised = binop and(trap_raised, enables) : bits<32>;
+    let untrapped = cmp eq(enabled_raised, status_zero);
+    let old_fpsr = read reg FPSR : bits<32>;
+    let new_fpsr = binop or(old_fpsr, raised) : bits<32>;
+    let status_changed = cmp ne(old_fpsr, new_fpsr);
+    let write_status = binop and(untrapped, status_changed) : bits<1>;
+    when write_status { write reg FPSR <- new_fpsr : bits<32>; }
+
+    let clear = zext(result) : bits<128>;
+    let merged = vec_insert(parent, result, 0);
+    let full = select(nep, merged, clear);
+    write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+    finish fallthrough;
+}
+
+// Two fused results carry explicit IEEE rounding. AH selects RNE and forces
+// input/output flushing; exceptional inputs are handled by the integer graph,
+// so neither FMA evaluates an invalid 0*infinity or a NaN payload.
+// Scalar NEP merges the FIRST SOURCE parent, not the old destination.
+pattern FRECPS {
+    let first = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let second = read operand 2 : bits<mul(elem_bits, lane_count)>;
+    let parent = read decoded operand 1 parent bits<128>;
+    let control = read reg FPCR : bits<32>;
+    expand step_fused_graph(first, second, control, elem_bits, lane_count, 0)
+        -> (nep, sticky_underflow, status_zero, status_ufc, raised, exception_trace, full, result);
+    opaque () = frecps_effects(first, second, exception_trace) : bits<mul(elem_bits, lane_count)>;
+    let enable_shift = const 8 : bits<32>;
+    let enables = binop lshr(control, enable_shift) : bits<32>;
+    let sticky_only = select(sticky_underflow, status_ufc, status_zero);
+    let trappable = unop not(sticky_only) : bits<32>;
+    let trap_raised = binop and(raised, trappable) : bits<32>;
+    let enabled_raised = binop and(trap_raised, enables) : bits<32>;
+    let untrapped = cmp eq(enabled_raised, status_zero);
+    let old_fpsr = read reg FPSR : bits<32>;
+    let new_fpsr = binop or(old_fpsr, raised) : bits<32>;
+    let status_changed = cmp ne(old_fpsr, new_fpsr);
+    let write_status = binop and(untrapped, status_changed) : bits<1>;
+    when write_status { write reg FPSR <- new_fpsr : bits<32>; }
+    static if is_vector {
+        write operand 0 <- full;
+    } else {
+        let result = vec_extract(full, 0) : bits<elem_bits>;
+        let merged = vec_insert(parent, result, 0);
+        let full = select(nep, merged, full);
+        write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+    }
+    finish fallthrough;
+}
+
+// Single-rounded reciprocal square-root step. Exact operand scaling avoids
+// overflowing or rounding the intermediate 3-a*b; a directed tiny-product
+// branch retains information that cannot survive rounding a/2 to the input
+// format. NaNs, infinities, scalar NEP and the FP-state boundary match the
+// architectural FPRSqrtStepFused rules.
+pattern FRSQRTS {
+    let first = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let second = read operand 2 : bits<mul(elem_bits, lane_count)>;
+    let parent = read decoded operand 1 parent bits<128>;
+    let control = read reg FPCR : bits<32>;
+    expand step_fused_graph(first, second, control, elem_bits, lane_count, 1)
+        -> (nep, sticky_underflow, status_zero, status_ufc, raised, exception_trace, full, result);
+    opaque () = frsqrts_effects(first, second, exception_trace) : bits<mul(elem_bits, lane_count)>;
+    let enable_shift = const 8 : bits<32>;
+    let enables = binop lshr(control, enable_shift) : bits<32>;
+    let sticky_only = select(sticky_underflow, status_ufc, status_zero);
+    let trappable = unop not(sticky_only) : bits<32>;
+    let trap_raised = binop and(raised, trappable) : bits<32>;
+    let enabled_raised = binop and(trap_raised, enables) : bits<32>;
+    let untrapped = cmp eq(enabled_raised, status_zero);
+    let old_fpsr = read reg FPSR : bits<32>;
+    let new_fpsr = binop or(old_fpsr, raised) : bits<32>;
+    let status_changed = cmp ne(old_fpsr, new_fpsr);
+    let write_status = binop and(untrapped, status_changed) : bits<1>;
+    when write_status { write reg FPSR <- new_fpsr : bits<32>; }
+    static if is_vector {
+        write operand 0 <- full;
+    } else {
+        let result = vec_extract(full, 0) : bits<elem_bits>;
+        let merged = vec_insert(parent, result, 0);
+        let full = select(nep, merged, full);
+        write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+    }
+    finish fallthrough;
+}

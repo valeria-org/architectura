@@ -1,0 +1,494 @@
+language asem 1.0;
+module arm64.fp_scalar_arith;
+import "registers.asem";
+
+// Scalar and AdvSIMD floating-point moves and arithmetic. Each `*_effects`
+// boundary is the deterministic FPCR read / FPSR cumulative-flag (and possible
+// trap) update of the preceding numeric operation: the value dataflow is exact,
+// the status/trap edge stays a narrow opaque. It follows every lane's numeric
+// operation and precedes the destination write.
+
+opaque intrinsic fadd_effects {
+    identity: "aarch64.fadd.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value, value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fsub_effects {
+    identity: "aarch64.fsub.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value, value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fmul_effects {
+    identity: "aarch64.fmul.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value, value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fmulx_effects {
+    identity: "aarch64.fmulx.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value, value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fdiv_effects {
+    identity: "aarch64.fdiv.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value, value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fsqrt_effects {
+    identity: "aarch64.fsqrt.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fabd_effects {
+    identity: "aarch64.fabd.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value, value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fmadd_effects {
+    identity: "aarch64.fmadd.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value, value, value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fmsub_effects {
+    identity: "aarch64.fmsub.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value, value, value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fnmadd_effects {
+    identity: "aarch64.fnmadd.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value, value, value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fnmsub_effects {
+    identity: "aarch64.fnmsub.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value, value, value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// `FMOV` is a bit-preserving move, not an FP conversion. One mnemonic covers
+// scalar register/immediate forms, GP<->FP transfers, lane-1 D<->X transfers,
+// and AdvSIMD floating immediates; farm64 retains lane metadata and
+// materializes floating immediates as their exact IEEE bitvectors. Every arm
+// moves `value` (`source` is the raw input it is derived from).
+pattern FMOV {
+    static if operand_is_immediate(1) {
+        static if is_vector {
+            let source = const imm_of_operand(1) : bits<elem_bits>;
+            let value = vec_broadcast(source) lanes(elem_bits, lane_count);
+            write operand 0 <- value;
+            finish fallthrough;
+        } else {
+            let source = const imm_of_operand(1) : bits<dst_width>;
+            write operand 0 <- source;
+            finish fallthrough;
+        }
+    } else {
+        static if operand_has_lane(0) {
+            // `FMOV Vd.D[1], Xn` preserves the destination's low qword.
+            let source = read operand 0 : bits<operand_width(0)>;
+            let value = read operand 1 : bits<operand_lane_bits(0)>;
+            let combined = vec_insert(source, value, operand_lane(0));
+            write operand 0 <- combined;
+            finish fallthrough;
+        } else {
+            static if operand_has_lane(1) {
+                // `FMOV Xd, Vn.D[1]` extracts the selected qword exactly:
+                // shift the lane's bit offset down, then truncate.
+                let source = read operand 1 : bits<operand_width(1)>;
+                let value = const mul(operand_lane(1), operand_lane_bits(1)) : bits<operand_width(1)>;
+                let combined = binop lshr(source, value) : bits<operand_width(1)>;
+                let value = trunc(combined) : bits<dst_width>;
+                write operand 0 <- value;
+                finish fallthrough;
+            } else {
+                static if dst_width_eq(16) {
+                    // Half-precision GP transfers use only the low 16 bits of Wn.
+                    static if operand_width(1) >= 32 {
+                        let source = read operand 1 : bits<operand_width(1)>;
+                        let value = trunc(source) : bits<dst_width>;
+                    } else {
+                        let value = read operand 1 : bits<dst_width>;
+                    }
+                    write operand 0 <- value;
+                    finish fallthrough;
+                } else {
+                    static if dst_width_eq(32) {
+                        // ... and zero-extend when moving Hn back to Wd.
+                        static if operand_width(1) >= 32 {
+                            let value = read operand 1 : bits<dst_width>;
+                        } else {
+                            let source = read operand 1 : bits<operand_width(1)>;
+                            let value = zext(source) : bits<dst_width>;
+                        }
+                        write operand 0 <- value;
+                        finish fallthrough;
+                    } else {
+                        let value = read operand 1 : bits<dst_width>;
+                        write operand 0 <- value;
+                        finish fallthrough;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// By-element `<Vd.<T>|Sd|Dd>, <Vn.<T>|Sn|Dn>, Vm.<Ts>[i]`: broadcast lane `i`
+// of `Vm` across the active result lanes. Scalar-indexed forms report no
+// packed shape, but there `elem_bits == dst_width` and `lane_count == 1`, so
+// the same body yields exactly one result element.
+fragment fp_arith_indexed(op: fp_binop, effects: opaque) {
+    let lhs = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let rhs = read operand 2 : bits<operand_width(2)>;
+    let element = vec_extract(rhs, operand_lane(2)) : bits<elem_bits>;
+    let broadcast = vec_broadcast(element) lanes(elem_bits, lane_count);
+    let result = vec_fp_binop op(lhs, broadcast) lanes(elem_bits, lane_count);
+    opaque () = effects(lhs, rhs) : bits<mul(elem_bits, lane_count)>;
+    let full = zext(result) : bits<operand_width(0)>;
+    write operand 0 <- full;
+}
+
+// Packed `Vd.<T>, Vn.<T>, Vm.<T>`. A farm64 `Vn.<T>` names the 128-bit V
+// register even when Q=0, so the reads cover only the active arrangement and
+// the explicit zero-extension performs the architectural upper-half clearing.
+fragment fp_arith_packed(op: fp_binop, effects: opaque) {
+    let lhs = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let rhs = read operand 2 : bits<mul(elem_bits, lane_count)>;
+    let result = vec_fp_binop op(lhs, rhs) lanes(elem_bits, lane_count);
+    opaque () = effects(lhs, rhs) : bits<mul(elem_bits, lane_count)>;
+    let full = zext(result) : bits<operand_width(0)>;
+    write operand 0 <- full;
+}
+
+// `FADD/FSUB/FMUL/FMULX/FDIV` -- indexed element, packed vector, or scalar
+// `Sd/Dd` arithmetic. The lane test comes first because scalar-indexed forms
+// are not `is_vector` even though their third operand is a V-register lane.
+template fp_arith<OP: fp_binop, EFFECTS: opaque>() {
+    static if operand_has_lane(2) {
+        expand fp_arith_indexed(OP, EFFECTS);
+        finish fallthrough;
+    } else {
+        static if is_vector {
+            expand fp_arith_packed(OP, EFFECTS);
+            finish fallthrough;
+        } else {
+            let lhs = read operand 1 : bits<dst_width>;
+            let rhs = read operand 2 : bits<dst_width>;
+            let result = fp_binop OP(lhs, rhs) : bits<dst_width>;
+            opaque () = EFFECTS(lhs, rhs) : bits<dst_width>;
+            write operand 0 <- result;
+            finish fallthrough;
+        }
+    }
+}
+program FADD route "FADD" = fp_arith<add, fadd_effects>();
+program FSUB route "FSUB" = fp_arith<sub, fsub_effects>();
+program FMUL route "FMUL" = fp_arith<mul, fmul_effects>();
+// FMULX: 0 * inf and inf * 0 give 2.0 with the operands' sign product.
+program FMULX route "FMULX" = fp_arith<mulx, fmulx_effects>();
+program FDIV route "FDIV" = fp_arith<div, fdiv_effects>();
+
+// `FSQRT` -- scalar `Sd, Sn`, or packed `Vd.<T>, Vn.<T>` folded per lane.
+pattern FSQRT {
+    static if is_vector {
+        let source = read operand 1 : bits<mul(elem_bits, lane_count)>;
+        let root = vec_fp_unop sqrt(source) lanes(elem_bits, lane_count);
+        opaque () = fsqrt_effects(source) : bits<mul(elem_bits, lane_count)>;
+        let full = zext(root) : bits<operand_width(0)>;
+        write operand 0 <- full;
+        finish fallthrough;
+    } else {
+        let source = read operand 1 : bits<dst_width>;
+        let root = fp_unop sqrt(source) : bits<dst_width>;
+        opaque () = fsqrt_effects(source) : bits<dst_width>;
+        write operand 0 <- root;
+        finish fallthrough;
+    }
+}
+
+// `FABD` -- `|a - b|`, scalar or per lane. Every exception comes from the
+// subtraction (`FPAbs` raises none).
+pattern FABD {
+    static if is_vector {
+        let lhs = read operand 1 : bits<mul(elem_bits, lane_count)>;
+        let rhs = read operand 2 : bits<mul(elem_bits, lane_count)>;
+        let difference = vec_fp_binop sub(lhs, rhs) lanes(elem_bits, lane_count);
+        let magnitude = vec_fp_unop abs(difference) lanes(elem_bits, lane_count);
+        opaque () = fabd_effects(lhs, rhs) : bits<mul(elem_bits, lane_count)>;
+        let full = zext(magnitude) : bits<operand_width(0)>;
+        write operand 0 <- full;
+        finish fallthrough;
+    } else {
+        let lhs = read operand 1 : bits<dst_width>;
+        let rhs = read operand 2 : bits<dst_width>;
+        let difference = fp_binop sub(lhs, rhs) : bits<dst_width>;
+        let magnitude = fp_unop abs(difference) : bits<dst_width>;
+        opaque () = fabd_effects(lhs, rhs) : bits<dst_width>;
+        write operand 0 <- magnitude;
+        finish fallthrough;
+    }
+}
+
+// `FMADD/FMSUB/FNMADD/FNMSUB Sd, Sn, Sm, Sa` -- fused `+-(Sn*Sm) +- Sa`, one
+// rounding. `fp_fma(a, b, c) = a*b + c` has no sign flags, so the negated
+// variants pre-negate the product (via `Sn`) and/or the addend, exactly as Arm
+// applies `FPNeg` (which raises nothing) before `FPMulAdd`.
+pattern FMADD {
+    let n = read operand 1 : bits<dst_width>;
+    let m = read operand 2 : bits<dst_width>;
+    let a = read operand 3 : bits<dst_width>;
+    let result = fp_fma(n, m, a) : bits<dst_width>;
+    opaque () = fmadd_effects(n, m, a) : bits<dst_width>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// a - n*m
+pattern FMSUB {
+    let n = read operand 1 : bits<dst_width>;
+    let m = read operand 2 : bits<dst_width>;
+    let a = read operand 3 : bits<dst_width>;
+    let neg_n = fp_unop neg(n) : bits<dst_width>;
+    let result = fp_fma(neg_n, m, a) : bits<dst_width>;
+    opaque () = fmsub_effects(n, m, a) : bits<dst_width>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// -(n*m) - a
+pattern FNMADD {
+    let n = read operand 1 : bits<dst_width>;
+    let m = read operand 2 : bits<dst_width>;
+    let a = read operand 3 : bits<dst_width>;
+    let neg_n = fp_unop neg(n) : bits<dst_width>;
+    let neg_a = fp_unop neg(a) : bits<dst_width>;
+    let result = fp_fma(neg_n, m, neg_a) : bits<dst_width>;
+    opaque () = fnmadd_effects(n, m, a) : bits<dst_width>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// n*m - a
+pattern FNMSUB {
+    let n = read operand 1 : bits<dst_width>;
+    let m = read operand 2 : bits<dst_width>;
+    let a = read operand 3 : bits<dst_width>;
+    let neg_a = fp_unop neg(a) : bits<dst_width>;
+    let result = fp_fma(n, m, neg_a) : bits<dst_width>;
+    opaque () = fnmsub_effects(n, m, a) : bits<dst_width>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// `FCSEL Sd, Sn, Sm, cond` = cond ? Sn : Sm, a bit-preserving select that
+// raises no FP exception (the shared conditional-select shape; the
+// two-operand arm keeps the destination).
+pattern FCSEL {
+    let cond = eval_cond insn_predicate;
+    let taken = read operand 1 : bits<dst_width>;
+    static if operand_count >= 3 {
+        let other = read operand 2 : bits<dst_width>;
+    } else {
+        let other = read operand 0 : bits<dst_width>;
+    }
+    let result = select(cond, taken, other);
+    write operand 0 <- result;
+    finish fallthrough;
+}

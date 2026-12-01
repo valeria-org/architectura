@@ -1,0 +1,299 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  format:
+    name: Format
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out architectura
+        uses: actions/checkout@v6
+        with:
+          path: architectura
+      - name: Install the MSRV toolchain
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal --component rustfmt
+          rustup default 1.88.0
+      - name: Check formatting
+        working-directory: architectura
+        run: cargo fmt --all -- --check
+
+  lean-verification:
+    name: Lean IR-simplifier proof
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out architectura
+        uses: actions/checkout@v6
+        with:
+          path: architectura
+      - name: Check the machine-verified simplifier contract
+        uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: architectura/formal
+          build: true
+          build-args: --wfail
+          test: false
+          use-mathlib-cache: false
+      - name: Recheck the aggregate theorem at trust level zero
+        working-directory: architectura/formal
+        run: |
+          lake env lean -t 0 Archsem.lean
+          lake env lean -t 0 AxiomAudit.lean
+
+  platforms:
+    name: Default tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    steps:
+      - name: Check out architectura
+        uses: actions/checkout@v6
+        with:
+          path: architectura
+      - name: Install the MSRV toolchain
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal
+          rustup default 1.88.0
+      - name: Test default workspace members
+        working-directory: architectura
+        run: cargo test --locked
+
+  wasm:
+    name: WebAssembly portability (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [wasm32-unknown-unknown, wasm32-wasip1]
+    steps:
+      - name: Check out architectura
+        uses: actions/checkout@v6
+        with:
+          path: architectura
+      - name: Install the MSRV toolchain and WASM target
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal
+          rustup target add --toolchain 1.88.0 ${{ matrix.target }}
+          rustup default 1.88.0
+      - name: Check portable crates with all supported features
+        working-directory: architectura
+        run: >-
+          cargo check --locked --target ${{ matrix.target }} --all-targets
+          --all-features -p archsem-core -p archsem-record -p archsem-ir
+          -p archsem-simplify -p archsem-symex -p archsem-ref
+          -p archsem-conformance -p archsem-x86 -p archsem-arm64
+
+  offline:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Core and recorder serde
+            command: cargo test --locked -p archsem-core -p archsem-record --all-features
+          - name: iced-x86 adapter
+            command: cargo test --locked -p archsem-x86 --features iced
+          - name: fARM64 adapter
+            command: cargo test --locked -p archsem-arm64 --features farm64
+          - name: fNET CIL adapter
+            command: cargo test --locked -p archsem-cil --features cil
+          - name: fLUA Lua bytecode adapter
+            command: cargo test --locked -p archsem-lua --features lua
+          - name: evm-disassembler adapter
+            command: cargo test --locked -p archsem-evm --features evm
+          - name: CPython 3.11.9 wordcode adapter
+            command: cargo test --locked -p archsem-python --features python
+          - name: Offline all-feature workspace
+            command: ARCHSEM_REQUIRE_CXX=1 cargo test --locked --workspace --all-targets --all-features --exclude archsem-llvm
+          - name: fARM64 observed-form coverage
+            command: cargo run --locked -p archsem-arm64 --features farm64 --example code_sweep -- --check
+    steps:
+      - name: Check out architectura
+        uses: actions/checkout@v6
+        with:
+          path: architectura
+      - name: Install the MSRV toolchain
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal
+          rustup default 1.88.0
+      - name: Run ${{ matrix.name }}
+        working-directory: architectura
+        run: ${{ matrix.command }}
+
+  clippy:
+    name: Strict Clippy
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out architectura
+        uses: actions/checkout@v6
+        with:
+          path: architectura
+      - name: Install the MSRV toolchain
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal --component clippy
+          rustup default 1.88.0
+      - name: Lint every environment-independent target
+        working-directory: architectura
+        run: >-
+          cargo clippy --locked --workspace --all-targets --all-features
+          --exclude archsem-llvm -- -D warnings
+
+  cmake-consumer:
+    name: C/C++ consumer (CMake, ${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: static
+            flags: -DARCHSEM_SHARED=OFF
+          - name: shared
+            flags: -DARCHSEM_SHARED=ON
+          - name: static + symex
+            flags: -DARCHSEM_SHARED=OFF -DARCHSEM_SYMEX=ON
+    steps:
+      - name: Check out architectura
+        uses: actions/checkout@v6
+        with:
+          path: architectura
+      - name: Install the MSRV toolchain
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal
+          rustup default 1.88.0
+      - name: Configure
+        working-directory: architectura
+        run: cmake -S archsem-capi -B build/capi ${{ matrix.flags }}
+      - name: Build the library, examples, and smoke test
+        working-directory: architectura
+        run: cmake --build build/capi --parallel
+      - name: Run them
+        working-directory: architectura
+        run: ctest --test-dir build/capi --output-on-failure
+
+  fuzz-smoke:
+    name: Fuzz target smoke and lint
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out architectura
+        uses: actions/checkout@v6
+        with:
+          path: architectura
+      - name: Install the MSRV toolchain
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal --component clippy
+          rustup default 1.88.0
+      - name: Compile every fuzz target and feature combination
+        working-directory: architectura
+        run: >-
+          cargo check --locked --manifest-path fuzz/Cargo.toml
+          --all-targets --all-features
+      - name: Lint every fuzz target and feature combination
+        working-directory: architectura
+        run: >-
+          cargo clippy --locked --manifest-path fuzz/Cargo.toml
+          --all-targets --all-features -- -D warnings
+
+  performance-contracts:
+    name: Provider performance contracts
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out architectura
+        uses: actions/checkout@v6
+        with:
+          path: architectura
+      - name: Install the MSRV toolchain
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal
+          rustup default 1.88.0
+      - name: Check deterministic performance contracts
+        working-directory: architectura
+        run: >-
+          cargo test --locked -p archsem-benchmarks
+          --bench semantics_pipeline -- --check
+
+  docs:
+    name: Strict API documentation
+    runs-on: ubuntu-24.04
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - name: Check out architectura
+        uses: actions/checkout@v6
+        with:
+          path: architectura
+      - name: Install the MSRV toolchain
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal
+          rustup default 1.88.0
+      - name: Build environment-independent documentation
+        working-directory: architectura
+        run: >-
+          cargo doc --locked --workspace --all-features --no-deps
+          --exclude archsem-llvm
+
+  semver:
+    name: Public API compatibility
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out architectura with the PR baseline
+        uses: actions/checkout@v6
+        with:
+          path: architectura
+          fetch-depth: 0
+      - name: Check public library APIs against the base revision
+        # Breaking changes are still permitted while the 0.2 contract is being
+        # finalized. Keep the report visible without blocking that deliberate
+        # transition; remove this override when the 0.2 line is cut.
+        continue-on-error: true
+        uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          manifest-path: architectura/Cargo.toml
+          baseline-rev: ${{ github.event.pull_request.base.sha }}
+          feature-group: all-features
+          package: archsem-core, archsem-record, archsem-ir, archsem-simplify, archsem-symex, archsem-ref, archsem-x86, archsem-arm64, archsem-wasm, archsem-evm, archsem-cil, archsem-lua
+
+  llvm:
+    name: LLVM 21 backend
+    runs-on: ubuntu-24.04
+    env:
+      LLVM_SYS_211_PREFIX: /usr/lib/llvm-21
+    steps:
+      - name: Check out architectura
+        uses: actions/checkout@v6
+        with:
+          path: architectura
+      - name: Install the MSRV toolchain
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal --component clippy
+          rustup default 1.88.0
+      - name: Install LLVM 21
+        run: |
+          wget --quiet https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 21
+          sudo apt-get install --yes libedit-dev libffi-dev libpolly-21-dev libxml2-dev libzstd-dev zlib1g-dev
+      - name: Test the LLVM adapter
+        working-directory: architectura
+        run: cargo test --locked -p archsem-llvm
+      - name: Lint the LLVM adapter
+        working-directory: architectura
+        run: cargo clippy --locked -p archsem-llvm --all-targets -- -D warnings

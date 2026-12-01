@@ -1,0 +1,12 @@
+/target/
+/artifacts/
+/coverage/
+
+# libFuzzer names auto-generated corpus entries by their 40-hex-char SHA-1. Those
+# are regenerated, not committed; named seeds and findings stay tracked. (gitignore
+# has no regex or repetition, hence the spelled-out class.)
+/corpus/*/[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]
+
+# `seed_x86_fp_corpus` writes `<MNEMONIC>_<encoding>_<n>` samples (README: seeds are
+# regenerated, not committed). Named findings start lowercase, so they stay tracked.
+/corpus/x86_decode_lift/[A-Z]*_[0-9]*

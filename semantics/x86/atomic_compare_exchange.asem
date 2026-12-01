@@ -1,0 +1,178 @@
+language asem 1.0;
+module x86.atomic_compare_exchange;
+import "registers.asem";
+import "atomic_alu.asem";
+
+// The locked x86 atomic families use one explicit, sequentially-consistent
+// full-system event.  The event is indivisible at the memory access.
+
+// CMPXCHG returns the pre-operation memory value on both compare paths.  That
+// returned value is the architectural failure writeback to EAX/RAX and the
+// value used for the subtraction flags.  The accumulator is written only on
+// failure: a 32-bit write zero-extends, so writing the equal value on success
+// would clear RAX[63:32], which the CPU leaves intact.  The atomic event owns the memory
+// update; there is no load/select/store approximation here.
+template cmpxchg() {
+    let expected = read reg RAX : bits<dst_width>;
+    let desired = read operand 1 : bits<dst_width>;
+    let addr = effective_address operand 0;
+    atomic_cmpxchg (old, success) = (addr, expected, desired)
+        using x86_atomic_event failure_ordering same_as_event : bits<dst_width>;
+    let result = binop sub(expected, old) : bits<dst_width>;
+    emit_flags sub(result: result, a: expected, b: old) : bits<dst_width>;
+    let failed = unop not(success) : bits<1>;
+    when failed {
+        write reg RAX <- old : bits<dst_width>;
+    }
+    finish fallthrough;
+}
+
+// XADD's AtomicRmw performs the memory add and returns old memory.  X86 writes
+// that old value to the register source; flags use old memory plus the source.
+template xadd() {
+    let addr = effective_address operand 0;
+    let src = read operand 1 : bits<dst_width>;
+    let old = atomic_rmw add(addr, src) using x86_atomic_event : bits<dst_width>;
+    let result = binop add(old, src) : bits<dst_width>;
+    emit_flags add(result: result, a: old, b: src) : bits<dst_width>;
+    write operand 1 <- old;
+    finish fallthrough;
+}
+
+program CMPXCHG atomic route "CMPXCHG" = cmpxchg();
+program XADD atomic route "XADD" = xadd();
+
+// These are the LOCK realizations, so they require the prefix. `optional` handed
+// a plain, non-LOCK `cmpxchg [mem], r` or `xadd [mem], r` this program — an
+// indivisible, sequentially-consistent RMW that a non-LOCK encoding does not
+// perform. The non-LOCK encodings keep the ordinary CMPXCHG/XADD programs.
+//
+// Their memory contract is `locked` rather than `atomic` for the same reason:
+// the atomicity here comes from the LOCK prefix, matching the BTS/BTR/BTC LOCK
+// realizations in `atomic_bitops.asem`.
+ form CMPXCHG_RM8_R8 for CMPXCHG {
+     decoder "Cmpxchg_rm8_r8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering atomic_rmw;
+     operand 0 read_write mem any : bits<8>;
+     operand 1 read reg gpr : bits<8>;
+     implicit "RAX" reg read_write gpr : bits<8>;
+     prefix lock required;
+     memory operand 0 read_write may_fault may_alias locked;
+ }
+ form CMPXCHG_RM16_R16 for CMPXCHG {
+     decoder "Cmpxchg_rm16_r16";
+     family legacy;
+     modes(16, 32, 64);
+     lowering atomic_rmw;
+     operand 0 read_write mem any : bits<16>;
+     operand 1 read reg gpr : bits<16>;
+     implicit "RAX" reg read_write gpr : bits<16>;
+     prefix lock required;
+     memory operand 0 read_write may_fault may_alias locked;
+ }
+ form CMPXCHG_RM32_R32 for CMPXCHG {
+     decoder "Cmpxchg_rm32_r32";
+     family legacy;
+     modes(16, 32, 64);
+     lowering atomic_rmw;
+     operand 0 read_write mem any : bits<32>;
+     operand 1 read reg gpr : bits<32>;
+     implicit "RAX" reg read_write gpr : bits<32>;
+     prefix lock required;
+     memory operand 0 read_write may_fault may_alias locked;
+ }
+ form XADD_RM8_R8 for XADD {
+     decoder "Xadd_rm8_r8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering atomic_rmw;
+     operand 0 read_write mem any : bits<8>;
+     operand 1 read_write reg gpr : bits<8> parent bits<64> preserve;
+     prefix lock required;
+     memory operand 0 read_write may_fault may_alias locked;
+ }
+ form XADD_RM16_R16 for XADD {
+     decoder "Xadd_rm16_r16";
+     family legacy;
+     modes(16, 32, 64);
+     lowering atomic_rmw;
+     operand 0 read_write mem any : bits<16>;
+     operand 1 read_write reg gpr : bits<16> parent bits<64> preserve;
+     prefix lock required;
+     memory operand 0 read_write may_fault may_alias locked;
+ }
+ form XADD_RM32_R32 for XADD {
+     decoder "Xadd_rm32_r32";
+     family legacy;
+     modes(16, 32, 64);
+     lowering atomic_rmw;
+     operand 0 read_write mem any : bits<32>;
+     operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+     prefix lock required;
+     memory operand 0 read_write may_fault may_alias locked;
+ }
+
+
+form CMPXCHG_RM64_R64 for CMPXCHG {
+    decoder "Cmpxchg_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    prefix lock required;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+
+// The 486 A-step 0F A6/A7 encodings of CMPXCHG; the same LOCK realization.
+form CMPXCHG486_RM8_R8 for CMPXCHG {
+    decoder "Cmpxchg486_rm8_r8";
+    family legacy;
+    modes(16, 32);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<8>;
+    operand 1 read reg gpr : bits<8>;
+    implicit "RAX" reg read_write gpr : bits<8>;
+    prefix lock required;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPXCHG486_RM16_R16 for CMPXCHG {
+    decoder "Cmpxchg486_rm16_r16";
+    family legacy;
+    modes(16, 32);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<16>;
+    operand 1 read reg gpr : bits<16>;
+    implicit "RAX" reg read_write gpr : bits<16>;
+    prefix lock required;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPXCHG486_RM32_R32 for CMPXCHG {
+    decoder "Cmpxchg486_rm32_r32";
+    family legacy;
+    modes(16, 32);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+    implicit "RAX" reg read_write gpr : bits<32>;
+    prefix lock required;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+
+form XADD_RM64_R64 for XADD {
+    decoder "Xadd_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    prefix lock required;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+
+// The LOCK CMPXCHG8B/CMPXCHG16B realizations are
+// `atomic_compare_exchange_wide.asem`; the plain CMPXCHG/CMPXCHG8B/CMPXCHG16B
+// realizations are `compare_exchange.asem`.

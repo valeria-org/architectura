@@ -1,0 +1,436 @@
+language asem 1.0;
+module x86.pack_sse;
+
+// Packed narrowing with signed/unsigned saturation. These explicit programs
+// reproduce the former pack_body!, pack_sse!, and pack_avx! streams from
+// archsem-x86/src/programs.rs, including the 14-slot allocation and the
+// source-lane parity mapping within each 128-bit lane.
+
+template pack_sse(
+    in_eb: width,
+    out_eb: width,
+    half: width,
+    half_mask: width,
+    log2half: width,
+    operand_mask: width,
+    lower_bound: width,
+    upper_bound: width,
+    lane_count: width
+) {
+    let src0 = read operand 0 : bits<128>;
+    let src1 = read operand 1 : bits<128>;
+    let result = const 0 : bits<128>;
+    static for lane in 0 .. lane_count {
+        let src0_elem = vec_extract(
+            src0,
+            add(
+                shr(sub(lane, and(lane, operand_mask)), 1),
+                and(lane, half_mask)
+            )
+        ) : bits<in_eb>;
+        let src1_elem = vec_extract(
+            src1,
+            add(
+                shr(sub(lane, and(lane, operand_mask)), 1),
+                and(lane, half_mask)
+            )
+        ) : bits<in_eb>;
+        let use_src0 = const xor(shr(and(lane, half), log2half), 1) : bits<1>;
+        let selected = select(use_src0, src0_elem, src1_elem);
+        let upper = const upper_bound : bits<in_eb>;
+        let above_upper = cmp sgt(selected, upper);
+        let upper_clamped = select(above_upper, upper, selected);
+        let lower = const lower_bound : bits<in_eb>;
+        let below_lower = cmp slt(upper_clamped, lower);
+        let lower_clamped = select(below_lower, lower, upper_clamped);
+        let narrowed = trunc(lower_clamped) : bits<out_eb>;
+        let result = vec_insert(result, narrowed, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template pack_avx(
+    in_eb: width,
+    out_eb: width,
+    log2_out_eb: width,
+    half: width,
+    half_mask: width,
+    log2half: width,
+    operand_mask: width,
+    lower_bound: width,
+    upper_bound: width
+) {
+    let src0 = read operand 1 : bits<operand_width(0)>;
+    let src1 = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), log2_out_eb) {
+        let src0_elem = vec_extract(
+            src0,
+            add(
+                shr(sub(lane, and(lane, operand_mask)), 1),
+                and(lane, half_mask)
+            )
+        ) : bits<in_eb>;
+        let src1_elem = vec_extract(
+            src1,
+            add(
+                shr(sub(lane, and(lane, operand_mask)), 1),
+                and(lane, half_mask)
+            )
+        ) : bits<in_eb>;
+        let use_src0 = const xor(shr(and(lane, half), log2half), 1) : bits<1>;
+        let selected = select(use_src0, src0_elem, src1_elem);
+        let upper = const upper_bound : bits<in_eb>;
+        let above_upper = cmp sgt(selected, upper);
+        let upper_clamped = select(above_upper, upper, selected);
+        let lower = const lower_bound : bits<in_eb>;
+        let below_lower = cmp slt(upper_clamped, lower);
+        let lower_clamped = select(below_lower, lower, upper_clamped);
+        let narrowed = trunc(lower_clamped) : bits<out_eb>;
+        let result = vec_insert(result, narrowed, lane);
+    }
+    write masked operand 0 <- result lanes(out_eb, shr(operand_width(0), log2_out_eb));
+    finish fallthrough;
+}
+
+// EVEX VPACK{SS,US}DW admit `{1toN}`: the rm source may be one dword
+// broadcast across the lanes. The word-to-byte packs have no broadcast form
+// and keep the plain fourteen-slot `pack_avx` stream.
+template pack_avx_broadcast(
+    in_eb: width,
+    out_eb: width,
+    log2_out_eb: width,
+    half: width,
+    half_mask: width,
+    log2half: width,
+    operand_mask: width,
+    lower_bound: width,
+    upper_bound: width
+) {
+    let src0 = read operand 1 : bits<operand_width(0)>;
+    static if has_broadcast {
+        let scalar = read operand 2 : bits<in_eb>;
+        let src1 = vec_broadcast(scalar) lanes(in_eb, shr(operand_width(0), add(log2_out_eb, 1)));
+    } else {
+        let src1 = read operand 2 : bits<operand_width(0)>;
+    }
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), log2_out_eb) {
+        let src0_elem = vec_extract(
+            src0,
+            add(
+                shr(sub(lane, and(lane, operand_mask)), 1),
+                and(lane, half_mask)
+            )
+        ) : bits<in_eb>;
+        let src1_elem = vec_extract(
+            src1,
+            add(
+                shr(sub(lane, and(lane, operand_mask)), 1),
+                and(lane, half_mask)
+            )
+        ) : bits<in_eb>;
+        let use_src0 = const xor(shr(and(lane, half), log2half), 1) : bits<1>;
+        let selected = select(use_src0, src0_elem, src1_elem);
+        let upper = const upper_bound : bits<in_eb>;
+        let above_upper = cmp sgt(selected, upper);
+        let upper_clamped = select(above_upper, upper, selected);
+        let lower = const lower_bound : bits<in_eb>;
+        let below_lower = cmp slt(upper_clamped, lower);
+        let lower_clamped = select(below_lower, lower, upper_clamped);
+        let narrowed = trunc(lower_clamped) : bits<out_eb>;
+        let result = vec_insert(result, narrowed, lane);
+    }
+    write masked operand 0 <- result lanes(out_eb, shr(operand_width(0), log2_out_eb));
+    finish fallthrough;
+}
+
+program PACKSSWB route "PACKSSWB" = pack_sse(16, 8, 8, 7, 3, 15, -128, 127, 16);
+program PACKSSDW route "PACKSSDW" = pack_sse(32, 16, 4, 3, 2, 7, -32768, 32767, 8);
+program PACKUSWB route "PACKUSWB" = pack_sse(16, 8, 8, 7, 3, 15, 0, 255, 16);
+program PACKUSDW route "PACKUSDW" = pack_sse(32, 16, 4, 3, 2, 7, 0, 65535, 8);
+
+program VPACKSSWB route "VPACKSSWB" = pack_avx(16, 8, 3, 8, 7, 3, 15, -128, 127);
+program VPACKSSDW route "VPACKSSDW" = pack_avx_broadcast(32, 16, 4, 4, 3, 2, 7, -32768, 32767);
+program VPACKUSWB route "VPACKUSWB" = pack_avx(16, 8, 3, 8, 7, 3, 15, 0, 255);
+program VPACKUSDW route "VPACKUSDW" = pack_avx_broadcast(32, 16, 4, 4, 3, 2, 7, 0, 65535);
+
+form PACKSSWB_XMM_XMMM128 for PACKSSWB {
+    decoder "Packsswb_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_narrow;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PACKSSDW_XMM_XMMM128 for PACKSSDW {
+    decoder "Packssdw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_narrow;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PACKUSWB_XMM_XMMM128 for PACKUSWB {
+    decoder "Packuswb_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_narrow;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PACKUSDW_XMM_XMMM128 for PACKUSDW {
+    decoder "Packusdw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering packed_narrow;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form VPACKSSWB_XMM_XMM_XMMM128 for VPACKSSWB {
+    decoder "VEX_Vpacksswb_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering packed_narrow;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPACKSSWB_YMM_YMM_YMMM256 for VPACKSSWB {
+    decoder "VEX_Vpacksswb_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering packed_narrow;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VPACKSSWB_XMM_K1Z_XMM_XMMM128 for VPACKSSWB {
+    decoder "EVEX_Vpacksswb_xmm_k1z_xmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering packed_narrow;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPACKSSWB_YMM_K1Z_YMM_YMMM256 for VPACKSSWB {
+    decoder "EVEX_Vpacksswb_ymm_k1z_ymm_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering packed_narrow;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPACKSSWB_ZMM_K1Z_ZMM_ZMMM512 for VPACKSSWB {
+    decoder "EVEX_Vpacksswb_zmm_k1z_zmm_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering packed_narrow;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPACKUSWB_XMM_XMM_XMMM128 for VPACKUSWB {
+    decoder "VEX_Vpackuswb_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering packed_narrow;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPACKUSWB_YMM_YMM_YMMM256 for VPACKUSWB {
+    decoder "VEX_Vpackuswb_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering packed_narrow;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VPACKUSWB_XMM_K1Z_XMM_XMMM128 for VPACKUSWB {
+    decoder "EVEX_Vpackuswb_xmm_k1z_xmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering packed_narrow;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPACKUSWB_YMM_K1Z_YMM_YMMM256 for VPACKUSWB {
+    decoder "EVEX_Vpackuswb_ymm_k1z_ymm_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering packed_narrow;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPACKUSWB_ZMM_K1Z_ZMM_ZMMM512 for VPACKUSWB {
+    decoder "EVEX_Vpackuswb_zmm_k1z_zmm_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering packed_narrow;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPACKSSDW_XMM_XMM_XMMM128 for VPACKSSDW {
+    decoder "VEX_Vpackssdw_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering packed_narrow;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPACKSSDW_YMM_YMM_YMMM256 for VPACKSSDW {
+    decoder "VEX_Vpackssdw_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering packed_narrow;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VPACKUSDW_XMM_XMM_XMMM128 for VPACKUSDW {
+    decoder "VEX_Vpackusdw_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering packed_narrow;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPACKUSDW_YMM_YMM_YMMM256 for VPACKUSDW {
+    decoder "VEX_Vpackusdw_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering packed_narrow;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VPACKSSDW_XMM_K1Z_XMM_XMMM128 for VPACKSSDW {
+    decoder "EVEX_Vpackssdw_xmm_k1z_xmm_xmmm128b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering packed_narrow;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPACKSSDW_YMM_K1Z_YMM_YMMM256 for VPACKSSDW {
+    decoder "EVEX_Vpackssdw_ymm_k1z_ymm_ymmm256b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering packed_narrow;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPACKSSDW_ZMM_K1Z_ZMM_ZMMM512 for VPACKSSDW {
+    decoder "EVEX_Vpackssdw_zmm_k1z_zmm_zmmm512b32";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering packed_narrow;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPACKUSDW_XMM_K1Z_XMM_XMMM128 for VPACKUSDW {
+    decoder "EVEX_Vpackusdw_xmm_k1z_xmm_xmmm128b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering packed_narrow;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPACKUSDW_YMM_K1Z_YMM_YMMM256 for VPACKUSDW {
+    decoder "EVEX_Vpackusdw_ymm_k1z_ymm_ymmm256b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering packed_narrow;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPACKUSDW_ZMM_K1Z_ZMM_ZMMM512 for VPACKUSDW {
+    decoder "EVEX_Vpackusdw_zmm_k1z_zmm_zmmm512b32";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering packed_narrow;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}

@@ -1,0 +1,405 @@
+language asem 1.0;
+module x86.avx_compress_expand;
+
+// Exact translations of the handwritten VPCOMPRESS*/VPEXPAND* programs.
+// The cursor is the runtime popcount of the mask prefix, and therefore remains
+// an ordinary value in the stream rather than a compile-time loop index.
+
+template compress(elem_bits: width, log2_lanes: width, byte_width: width) {
+    static if operand_is_memory(0) {
+        let address = effective_address operand 0;
+        let source = read operand 1 : bits<operand_width(1)>;
+        let mask = read write_mask : bits<64>;
+        let cursor = const 0 : bits<addr_width>;
+        let element_bytes = const byte_width : bits<addr_width>;
+
+        static for lane in 0 .. shr(operand_width(1), log2_lanes) {
+            let lane_index = const lane : bits<64>;
+            let shifted_mask = binop lshr(mask, lane_index) : bits<64>;
+            let one = const 1 : bits<64>;
+            let selected = binop and(shifted_mask, one) : bits<64>;
+            let zero = const 0 : bits<64>;
+            let active = cmp ne(selected, zero);
+            let value = vec_extract(source, lane) : bits<elem_bits>;
+            let byte_offset = binop mul(cursor, element_bytes) : bits<addr_width>;
+            let destination = binop add(address, byte_offset) : bits<addr_width>;
+            store_cond(destination, value, active);
+            let cursor_increment = zext(selected) : bits<addr_width>;
+            let cursor = binop add(cursor, cursor_increment) : bits<addr_width>;
+        }
+
+        finish fallthrough;
+    } else {
+        let source = read operand 1 : bits<operand_width(1)>;
+        let mask = read write_mask : bits<64>;
+        let result = const 0 : bits<operand_width(1)>;
+        let cursor = const 0 : bits<operand_width(1)>;
+
+        static for lane in 0 .. shr(operand_width(1), log2_lanes) {
+            let lane_index = const lane : bits<64>;
+            let shifted_mask = binop lshr(mask, lane_index) : bits<64>;
+            let one = const 1 : bits<64>;
+            let selected = binop and(shifted_mask, one) : bits<64>;
+            let value = vec_extract(source, lane) : bits<elem_bits>;
+            let widened_value = zext(value) : bits<operand_width(1)>;
+            let element_width = const elem_bits : bits<operand_width(1)>;
+            let bit_offset = binop mul(cursor, element_width) : bits<operand_width(1)>;
+            let positioned = binop shl(widened_value, bit_offset) : bits<operand_width(1)>;
+            let selected_wide = zext(selected) : bits<operand_width(1)>;
+            let zero = const 0 : bits<operand_width(1)>;
+            let keep = unop neg(selected_wide) : bits<operand_width(1)>;
+            let selected_value = binop and(positioned, keep) : bits<operand_width(1)>;
+            let result = binop or(result, selected_value) : bits<operand_width(1)>;
+            let cursor = binop add(cursor, selected_wide) : bits<operand_width(1)>;
+        }
+
+        static if has_write_mask {
+            static if mask_zeroing {
+                let final_result = snapshot(result) : bits<operand_width(1)>;
+            } else {
+                let merge_element_width = const elem_bits : bits<operand_width(1)>;
+                let split = binop mul(cursor, merge_element_width) : bits<operand_width(1)>;
+                let vector_width = const operand_width(1) : bits<operand_width(1)>;
+                let is_full = cmp ult(split, vector_width);
+                let merge_zero = const 0 : bits<operand_width(1)>;
+                let split = select(is_full, split, merge_zero);
+                let merge_one = const 1 : bits<operand_width(1)>;
+                let boundary = binop shl(merge_one, split) : bits<operand_width(1)>;
+                let below_boundary = binop sub(boundary, merge_one) : bits<operand_width(1)>;
+                let keepmask = unop not(below_boundary) : bits<operand_width(1)>;
+                let keepmask = select(is_full, keepmask, merge_zero);
+                let old = read operand 0 : bits<operand_width(1)>;
+                let preserved = binop and(old, keepmask) : bits<operand_width(1)>;
+                let final_result = binop or(result, preserved) : bits<operand_width(1)>;
+            }
+        } else {
+            let final_result = snapshot(result) : bits<operand_width(1)>;
+        }
+
+        write operand 0 <- final_result;
+        finish fallthrough;
+    }
+}
+
+template expand(elem_bits: width, log2_lanes: width, byte_width: width) {
+    static if operand_is_memory(1) {
+        let address = effective_address operand 1;
+        let mask = read write_mask : bits<64>;
+        let result = const 0 : bits<operand_width(0)>;
+        let cursor = const 0 : bits<addr_width>;
+        let element_bytes = const byte_width : bits<addr_width>;
+
+        static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+            let lane_index = const lane : bits<64>;
+            let shifted_mask = binop lshr(mask, lane_index) : bits<64>;
+            let one = const 1 : bits<64>;
+            let selected = binop and(shifted_mask, one) : bits<64>;
+            let zero = const 0 : bits<64>;
+            let active = cmp ne(selected, zero);
+            let byte_offset = binop mul(cursor, element_bytes) : bits<addr_width>;
+            let source_address = binop add(address, byte_offset) : bits<addr_width>;
+            let value = load_cond(source_address, active) : bits<elem_bits>;
+            let result = vec_insert(result, value, lane);
+            let cursor_increment = zext(selected) : bits<addr_width>;
+            let cursor = binop add(cursor, cursor_increment) : bits<addr_width>;
+        }
+
+        write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
+        finish fallthrough;
+    } else {
+        let source = read operand 1 : bits<operand_width(1)>;
+        let mask = read write_mask : bits<64>;
+        let result = const 0 : bits<operand_width(0)>;
+        let cursor = const 0 : bits<operand_width(1)>;
+
+        static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+            let lane_index = const lane : bits<64>;
+            let shifted_mask = binop lshr(mask, lane_index) : bits<64>;
+            let one = const 1 : bits<64>;
+            let selected = binop and(shifted_mask, one) : bits<64>;
+            let element_width = const elem_bits : bits<operand_width(1)>;
+            let bit_offset = binop mul(cursor, element_width) : bits<operand_width(1)>;
+            let shifted_source = binop lshr(source, bit_offset) : bits<operand_width(1)>;
+            let value = trunc(shifted_source) : bits<elem_bits>;
+            let result = vec_insert(result, value, lane);
+            let cursor_increment = zext(selected) : bits<operand_width(1)>;
+            let cursor = binop add(cursor, cursor_increment) : bits<operand_width(1)>;
+        }
+
+        write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
+        finish fallthrough;
+    }
+}
+
+program VPCOMPRESSB route "VPCOMPRESSB" = compress(8, 3, 1);
+program VPCOMPRESSW route "VPCOMPRESSW" = compress(16, 4, 2);
+program VPCOMPRESSD route "VPCOMPRESSD" = compress(32, 5, 4);
+program VPCOMPRESSQ route "VPCOMPRESSQ" = compress(64, 6, 8);
+program VPEXPANDB route "VPEXPANDB" = expand(8, 3, 1);
+program VPEXPANDW route "VPEXPANDW" = expand(16, 4, 2);
+program VPEXPANDD route "VPEXPANDD" = expand(32, 5, 4);
+program VPEXPANDQ route "VPEXPANDQ" = expand(64, 6, 8);
+
+form VPCOMPRESSB_128_K1Z for VPCOMPRESSB {
+    decoder "EVEX_Vpcompressb_xmmm128_k1z_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vbmi2, avx512vl);
+    lowering vector_compress;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+
+form VPEXPANDB_128_K1Z for VPEXPANDB {
+    decoder "EVEX_Vpexpandb_xmm_k1z_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vbmi2, avx512vl);
+    lowering vector_expand;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+
+form VPCOMPRESSW_128_K1Z for VPCOMPRESSW {
+    decoder "EVEX_Vpcompressw_xmmm128_k1z_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vbmi2, avx512vl);
+    lowering vector_compress;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+
+form VPEXPANDW_128_K1Z for VPEXPANDW {
+    decoder "EVEX_Vpexpandw_xmm_k1z_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vbmi2, avx512vl);
+    lowering vector_expand;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+
+form VPCOMPRESSD_128_K1Z for VPCOMPRESSD {
+    decoder "EVEX_Vpcompressd_xmmm128_k1z_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering vector_compress;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+
+form VPEXPANDD_128_K1Z for VPEXPANDD {
+    decoder "EVEX_Vpexpandd_xmm_k1z_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering vector_expand;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+
+form VPCOMPRESSQ_128_K1Z for VPCOMPRESSQ {
+    decoder "EVEX_Vpcompressq_xmmm128_k1z_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering vector_compress;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+
+form VPEXPANDQ_128_K1Z for VPEXPANDQ {
+    decoder "EVEX_Vpexpandq_xmm_k1z_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering vector_expand;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+
+form VPCOMPRESSB_256_K1Z for VPCOMPRESSB {
+    decoder "EVEX_Vpcompressb_ymmm256_k1z_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512vbmi2, avx512vl);
+    lowering vector_compress;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+
+form VPEXPANDB_256_K1Z for VPEXPANDB {
+    decoder "EVEX_Vpexpandb_ymm_k1z_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vbmi2, avx512vl);
+    lowering vector_expand;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+
+form VPCOMPRESSW_256_K1Z for VPCOMPRESSW {
+    decoder "EVEX_Vpcompressw_ymmm256_k1z_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512vbmi2, avx512vl);
+    lowering vector_compress;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+
+form VPEXPANDW_256_K1Z for VPEXPANDW {
+    decoder "EVEX_Vpexpandw_ymm_k1z_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vbmi2, avx512vl);
+    lowering vector_expand;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+
+form VPCOMPRESSD_256_K1Z for VPCOMPRESSD {
+    decoder "EVEX_Vpcompressd_ymmm256_k1z_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering vector_compress;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+
+form VPEXPANDD_256_K1Z for VPEXPANDD {
+    decoder "EVEX_Vpexpandd_ymm_k1z_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering vector_expand;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+
+form VPCOMPRESSQ_256_K1Z for VPCOMPRESSQ {
+    decoder "EVEX_Vpcompressq_ymmm256_k1z_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering vector_compress;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+
+form VPEXPANDQ_256_K1Z for VPEXPANDQ {
+    decoder "EVEX_Vpexpandq_ymm_k1z_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering vector_expand;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+
+form VPCOMPRESSB_512_K1Z for VPCOMPRESSB {
+    decoder "EVEX_Vpcompressb_zmmm512_k1z_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vbmi2);
+    lowering vector_compress;
+    operand 0 write rm vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+
+form VPEXPANDB_512_K1Z for VPEXPANDB {
+    decoder "EVEX_Vpexpandb_zmm_k1z_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512vbmi2);
+    lowering vector_expand;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+
+form VPCOMPRESSW_512_K1Z for VPCOMPRESSW {
+    decoder "EVEX_Vpcompressw_zmmm512_k1z_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vbmi2);
+    lowering vector_compress;
+    operand 0 write rm vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+
+form VPEXPANDW_512_K1Z for VPEXPANDW {
+    decoder "EVEX_Vpexpandw_zmm_k1z_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512vbmi2);
+    lowering vector_expand;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+
+form VPCOMPRESSD_512_K1Z for VPCOMPRESSD {
+    decoder "EVEX_Vpcompressd_zmmm512_k1z_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_compress;
+    operand 0 write rm vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+
+form VPEXPANDD_512_K1Z for VPEXPANDD {
+    decoder "EVEX_Vpexpandd_zmm_k1z_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_expand;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+
+form VPCOMPRESSQ_512_K1Z for VPCOMPRESSQ {
+    decoder "EVEX_Vpcompressq_zmmm512_k1z_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_compress;
+    operand 0 write rm vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+
+form VPEXPANDQ_512_K1Z for VPEXPANDQ {
+    decoder "EVEX_Vpexpandq_zmm_k1z_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_expand;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}

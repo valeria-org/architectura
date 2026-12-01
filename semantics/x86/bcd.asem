@@ -1,0 +1,315 @@
+language asem 1.0;
+module x86.bcd;
+import "registers.asem";
+
+// Decimal-arithmetic adjustments (AAA, AAS, DAA, DAS, AAM, AAD) and SALC.
+// Every one of these encodings is invalid in 64-bit mode, so the forms are
+// declared for modes 16 and 32 only.
+//
+// Only the accumulator's AL/AH bytes are architectural outputs. The AX-wide
+// routes write `RAX` at 16 bits and the AL-only routes at 8 bits; a sub-32-bit
+// GPR write preserves the remaining bits of EAX/RAX.
+//
+// Semantics follow the Intel SDM Vol. 2A pseudocode. AAA and AAS use the
+// documented AX-wide adjust (`AX <- AX + 106H` / `AX <- AX - 6; AH <- AH - 1`),
+// so a carry or borrow out of AL propagates into AH exactly as on current
+// processors. Flags the SDM lists as undefined are fresh `unspecified` choices.
+
+// AAM with a zero immediate base raises the shared `DE` fault
+// (`registers.asem`), the same one DIV/IDIV raise.
+
+// AAA: IF ((AL AND 0FH) > 9) OR AF THEN AX <- AX + 106H; AF <- CF <- 1
+//      ELSE AF <- CF <- 0; AL <- AL AND 0FH.
+// OF, SF, ZF, and PF are undefined.
+template aaa() {
+    let ax = read reg RAX : bits<16>;
+    let af_in = read flag aux_carry;
+    let al = trunc(ax) : bits<8>;
+    let nibble_mask = const 15 : bits<8>;
+    let low_nibble = binop and(al, nibble_mask) : bits<8>;
+    let nine = const 9 : bits<8>;
+    let nibble_over = cmp ugt(low_nibble, nine);
+    let adjust = binop or(nibble_over, af_in) : bits<1>;
+    let bias = const 262 : bits<16>;
+    let biased = binop add(ax, bias) : bits<16>;
+    let sum = select(adjust, biased, ax);
+    // AH:AL <- AH : (AL AND 0FH), i.e. AX AND FF0FH.
+    let keep_mask = const 65295 : bits<16>;
+    let result = binop and(sum, keep_mask) : bits<16>;
+    write reg RAX <- result : bits<16>;
+    flags {
+        carry     <- adjust;
+        aux_carry <- adjust;
+        overflow  <- undefined;
+        sign      <- undefined;
+        zero      <- undefined;
+        parity    <- undefined;
+    }
+    finish fallthrough;
+}
+
+// AAS: IF ((AL AND 0FH) > 9) OR AF THEN AX <- AX - 6; AH <- AH - 1;
+//      AF <- CF <- 1 ELSE AF <- CF <- 0; AL <- AL AND 0FH.
+// `AX - 6` borrows from AH when AL < 6, and `AH - 1` is AX - 100H, so the
+// adjusted value is AX - 106H. OF, SF, ZF, and PF are undefined.
+template aas() {
+    let ax = read reg RAX : bits<16>;
+    let af_in = read flag aux_carry;
+    let al = trunc(ax) : bits<8>;
+    let nibble_mask = const 15 : bits<8>;
+    let low_nibble = binop and(al, nibble_mask) : bits<8>;
+    let nine = const 9 : bits<8>;
+    let nibble_over = cmp ugt(low_nibble, nine);
+    let adjust = binop or(nibble_over, af_in) : bits<1>;
+    let bias = const 262 : bits<16>;
+    let biased = binop sub(ax, bias) : bits<16>;
+    let difference = select(adjust, biased, ax);
+    let keep_mask = const 65295 : bits<16>;
+    let result = binop and(difference, keep_mask) : bits<16>;
+    write reg RAX <- result : bits<16>;
+    flags {
+        carry     <- adjust;
+        aux_carry <- adjust;
+        overflow  <- undefined;
+        sign      <- undefined;
+        zero      <- undefined;
+        parity    <- undefined;
+    }
+    finish fallthrough;
+}
+
+// DAA: both adjustments test the *old* AL and old CF.
+//   IF ((AL AND 0FH) > 9) OR AF THEN AL <- AL + 6; AF <- 1 ELSE AF <- 0;
+//   IF (old_AL > 99H) OR old_CF THEN AL <- AL + 60H; CF <- 1 ELSE CF <- 0.
+// The first step's carry is overwritten by the second step's unconditional CF
+// assignment, so CF is exactly the high-adjust condition. SF/ZF/PF follow the
+// final AL; OF is undefined.
+template daa() {
+    let al = read reg RAX : bits<8>;
+    let old_al = snapshot(al) : bits<8>;
+    let af_in = read flag aux_carry;
+    let cf_in = read flag carry;
+    let nibble_mask = const 15 : bits<8>;
+    let low_nibble = binop and(old_al, nibble_mask) : bits<8>;
+    let nine = const 9 : bits<8>;
+    let nibble_over = cmp ugt(low_nibble, nine);
+    let low_adjust = binop or(nibble_over, af_in) : bits<1>;
+    let six = const 6 : bits<8>;
+    let low_sum = binop add(old_al, six) : bits<8>;
+    let stage = select(low_adjust, low_sum, old_al);
+    let ninety_nine = const 153 : bits<8>;
+    let byte_over = cmp ugt(old_al, ninety_nine);
+    let high_adjust = binop or(byte_over, cf_in) : bits<1>;
+    let sixty = const 96 : bits<8>;
+    let high_sum = binop add(stage, sixty) : bits<8>;
+    let adjusted = select(high_adjust, high_sum, stage);
+    write reg RAX <- adjusted : bits<8>;
+    flags over(result: adjusted, a: old_al, b: stage) : bits<8> {
+        zero      <- zf;
+        sign      <- sf;
+        parity    <- pf;
+        carry     <- high_adjust;
+        aux_carry <- low_adjust;
+        overflow  <- undefined;
+    }
+    finish fallthrough;
+}
+
+// DAS:
+//   IF ((AL AND 0FH) > 9) OR AF THEN AL <- AL - 6;
+//       CF <- old_CF OR (borrow from AL - 6); AF <- 1 ELSE AF <- 0;
+//   IF (old_AL > 99H) OR old_CF THEN AL <- AL - 60H; CF <- 1.
+// Unlike DAA the second step has no ELSE, so a borrow from the low adjust
+// survives into CF. SF/ZF/PF follow the final AL; OF is undefined.
+template das() {
+    let al = read reg RAX : bits<8>;
+    let old_al = snapshot(al) : bits<8>;
+    let af_in = read flag aux_carry;
+    let cf_in = read flag carry;
+    let nibble_mask = const 15 : bits<8>;
+    let low_nibble = binop and(old_al, nibble_mask) : bits<8>;
+    let nine = const 9 : bits<8>;
+    let nibble_over = cmp ugt(low_nibble, nine);
+    let low_adjust = binop or(nibble_over, af_in) : bits<1>;
+    let six = const 6 : bits<8>;
+    let low_difference = binop sub(old_al, six) : bits<8>;
+    let stage = select(low_adjust, low_difference, old_al);
+    let low_borrow = cmp ult(old_al, six);
+    let adjust_borrow = binop and(low_adjust, low_borrow) : bits<1>;
+    let ninety_nine = const 153 : bits<8>;
+    let byte_over = cmp ugt(old_al, ninety_nine);
+    let high_adjust = binop or(byte_over, cf_in) : bits<1>;
+    let sixty = const 96 : bits<8>;
+    let high_difference = binop sub(stage, sixty) : bits<8>;
+    let adjusted = select(high_adjust, high_difference, stage);
+    let carry_out = binop or(high_adjust, adjust_borrow) : bits<1>;
+    write reg RAX <- adjusted : bits<8>;
+    flags over(result: adjusted, a: old_al, b: stage) : bits<8> {
+        zero      <- zf;
+        sign      <- sf;
+        parity    <- pf;
+        carry     <- carry_out;
+        aux_carry <- low_adjust;
+        overflow  <- undefined;
+    }
+    finish fallthrough;
+}
+
+// AAM imm8: AH <- AL / imm8; AL <- AL MOD imm8. A zero base raises #DE before
+// any architectural write. The division uses a sanitized divisor, as DIV does,
+// so no partial operation is evaluated on the faulting path. SF/ZF/PF follow
+// the new AL; OF, AF, and CF are undefined.
+template aam() {
+    let base = read operand 0 : bits<8>;
+    let al = read reg RAX : bits<8>;
+    let zero_byte = const 0 : bits<8>;
+    let base_zero = cmp eq(base, zero_byte);
+    fault DE when base_zero;
+    let one = const 1 : bits<8>;
+    let safe_base = select(base_zero, one, base);
+    let quotient = binop udiv(al, safe_base) : bits<8>;
+    let remainder = binop urem(al, safe_base) : bits<8>;
+    let quotient_wide = zext(quotient) : bits<16>;
+    let remainder_wide = zext(remainder) : bits<16>;
+    let shift = const 8 : bits<16>;
+    let quotient_high = binop shl(quotient_wide, shift) : bits<16>;
+    let result = binop or(quotient_high, remainder_wide) : bits<16>;
+    write reg RAX <- result : bits<16>;
+    flags over(result: remainder, a: al, b: safe_base) : bits<8> {
+        zero      <- zf;
+        sign      <- sf;
+        parity    <- pf;
+        carry     <- undefined;
+        overflow  <- undefined;
+        aux_carry <- undefined;
+    }
+    finish fallthrough;
+}
+
+// AAD imm8: AL <- (AL + (AH * imm8)) AND FFH; AH <- 0. Only the low byte of the
+// product and sum survives, so the arithmetic is carried out at 8 bits. SF/ZF/PF
+// follow the new AL; OF, AF, and CF are undefined.
+template aad() {
+    let base = read operand 0 : bits<8>;
+    let ax = read reg RAX : bits<16>;
+    let al = trunc(ax) : bits<8>;
+    let shift = const 8 : bits<16>;
+    let ah_wide = binop lshr(ax, shift) : bits<16>;
+    let ah = trunc(ah_wide) : bits<8>;
+    let product = binop mul(ah, base) : bits<8>;
+    let sum = binop add(al, product) : bits<8>;
+    let result = zext(sum) : bits<16>;
+    write reg RAX <- result : bits<16>;
+    flags over(result: sum, a: al, b: product) : bits<8> {
+        zero      <- zf;
+        sign      <- sf;
+        parity    <- pf;
+        carry     <- undefined;
+        overflow  <- undefined;
+        aux_carry <- undefined;
+    }
+    finish fallthrough;
+}
+
+// SALC (undocumented D6): AL <- CF ? FFH : 00H. No flag changes. Intel and AMD
+// both implement it outside 64-bit mode with this fixed behavior.
+template salc() {
+    let cf_in = read flag carry;
+    let all_ones = const 255 : bits<8>;
+    let zero_byte = const 0 : bits<8>;
+    let value = select(cf_in, all_ones, zero_byte);
+    write reg RAX <- value : bits<8>;
+    finish fallthrough;
+}
+
+program AAA  route "AAA"  = aaa();
+program AAS  route "AAS"  = aas();
+program DAA  route "DAA"  = daa();
+program DAS  route "DAS"  = das();
+program AAM  route "AAM"  = aam();
+program AAD  route "AAD"  = aad();
+program SALC route "SALC" = salc();
+
+form AAA for AAA {
+    decoder "Aaa";
+    family legacy;
+    modes(16, 32);
+    implicit "RAX" reg read_write gpr : bits<16>;
+    implicit "AF" flag read_write : bits<1>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+}
+form AAS for AAS {
+    decoder "Aas";
+    family legacy;
+    modes(16, 32);
+    implicit "RAX" reg read_write gpr : bits<16>;
+    implicit "AF" flag read_write : bits<1>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+}
+form DAA for DAA {
+    decoder "Daa";
+    family legacy;
+    modes(16, 32);
+    implicit "RAX" reg read_write gpr : bits<8>;
+    implicit "AF" flag read_write : bits<1>;
+    implicit "CF" flag read_write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+}
+form DAS for DAS {
+    decoder "Das";
+    family legacy;
+    modes(16, 32);
+    implicit "RAX" reg read_write gpr : bits<8>;
+    implicit "AF" flag read_write : bits<1>;
+    implicit "CF" flag read_write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+}
+form AAM_IMM8 for AAM {
+    decoder "Aam_imm8";
+    family legacy;
+    modes(16, 32);
+    operand 0 read imm any : bits<8>;
+    // Reads AL and writes the full AX result, so no single width states both
+    // extents; the access is declared without one (as for MUL r/m8).
+    implicit "RAX" reg read_write gpr;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+}
+form AAD_IMM8 for AAD {
+    decoder "Aad_imm8";
+    family legacy;
+    modes(16, 32);
+    operand 0 read imm any : bits<8>;
+    implicit "RAX" reg read_write gpr : bits<16>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+}
+form SALC for SALC {
+    decoder "Salc";
+    family legacy;
+    modes(16, 32);
+    implicit "RAX" reg write gpr : bits<8>;
+    implicit "CF" flag read : bits<1>;
+}

@@ -1,0 +1,246 @@
+language asem 1.0;
+module x86.stack_push_pop;
+
+// PUSH/POP migrated from the shared Pattern::Push and Pattern::Pop routes.
+//
+// Two widths are in play and they are not interchangeable.  The stack *slot* is
+// the instruction's operand size, `dst_width` — what is read, stored, and loaded
+// — while the stack *pointer* arithmetic happens at `addr_width`, from the mode
+// profile.  The pointer moves by `dst_width / 8` bytes, written as a shift
+// rather than a division so it stays one constant.
+//
+// The slot is *not* `stack_width`.  That is the mode's default stack operand
+// size, and a `66` prefix overrides it: `66 8F /0` in 32-bit mode pops two
+// bytes and advances ESP by two, not four.  Using the mode constant loaded the
+// wrong width and moved the pointer by the wrong amount on every non-default
+// operand size, in all three modes.  The per-encoding widths the forms below
+// already declare are the same widths `dst_width` reports, which is why the
+// forms need no change.
+
+template push() {
+    let value = read operand 0 : bits<dst_width>;
+    let sp = read reg stack_pointer : bits<addr_width>;
+    let slot = const shr(dst_width, 3) : bits<addr_width>;
+    let new_sp = binop sub(sp, slot) : bits<addr_width>;
+    store(new_sp, value);
+    write reg stack_pointer <- new_sp : bits<addr_width>;
+    finish fallthrough;
+}
+
+// POP loads through the *old* stack pointer and only then advances it, and the
+// destination is written last: `POP rsp` must end with the loaded value, not
+// with the incremented pointer.
+template pop() {
+    let sp = read reg stack_pointer : bits<addr_width>;
+    let value = load(sp) : bits<dst_width>;
+    let slot = const shr(dst_width, 3) : bits<addr_width>;
+    let new_sp = binop add(sp, slot) : bits<addr_width>;
+    write reg stack_pointer <- new_sp : bits<addr_width>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+// Note: For `POP [rsp + disp]`, `WriteOp(0)` evaluates the memory operand's
+// effective address using the post-increment `stack_pointer`, so `new_sp` must
+// be written before `write operand 0` in the current `WriteOp` contract.
+program PUSH route "PUSH" = push();
+program POP @allow(fault_after_commit) route "POP" = pop();
+
+// The general-purpose register, r/m, and immediate encodings.  The segment
+// register pushes/pops (`Pushw_ES`, `Popd_DS`, ...) are not admitted here: their
+// operand is a 16-bit selector narrower than the stack slot, and a POP loads a
+// descriptor. They are the `PUSH_SREG`/`POP_SREG` routes of
+// `segmentation.asem`.
+form PUSH_R16 for PUSH {
+    decoder "Push_r16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering stack_push;
+    operand 0 read reg gpr : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSH_R32 for PUSH {
+    decoder "Push_r32";
+    family legacy;
+    modes(16, 32);
+    lowering stack_push;
+    operand 0 read reg gpr : bits<32>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSH_R64 for PUSH {
+    decoder "Push_r64";
+    family legacy;
+    modes(64);
+    lowering stack_push;
+    operand 0 read reg gpr : bits<64>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSH_RM16 for PUSH {
+    decoder "Push_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering stack_push;
+    operand 0 read rm gpr : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory operand 0 read may_fault may_alias nonatomic;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSH_RM32 for PUSH {
+    decoder "Push_rm32";
+    family legacy;
+    modes(16, 32);
+    lowering stack_push;
+    operand 0 read rm gpr : bits<32>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory operand 0 read may_fault may_alias nonatomic;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSH_RM64 for PUSH {
+    decoder "Push_rm64";
+    family legacy;
+    modes(64);
+    lowering stack_push;
+    operand 0 read rm gpr : bits<64>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory operand 0 read may_fault may_alias nonatomic;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSH_IMM16 for PUSH {
+    decoder "Push_imm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering stack_push;
+    operand 0 read imm any : bits<16>;
+    immediate operand 0 signed priority 0;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSHD_IMM32 for PUSH {
+    decoder "Pushd_imm32";
+    family legacy;
+    modes(16, 32);
+    lowering stack_push;
+    operand 0 read imm any : bits<32>;
+    immediate operand 0 signed priority 0;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSHQ_IMM32 for PUSH {
+    decoder "Pushq_imm32";
+    family legacy;
+    modes(64);
+    lowering stack_push;
+    operand 0 read imm any : bits<32> value sign_extend to bits<64>;
+    immediate operand 0 signed priority 0;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSHW_IMM8 for PUSH {
+    decoder "Pushw_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering stack_push;
+    operand 0 read imm any : bits<8> value sign_extend to bits<16>;
+    immediate operand 0 signed priority 1;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSHD_IMM8 for PUSH {
+    decoder "Pushd_imm8";
+    family legacy;
+    modes(16, 32);
+    lowering stack_push;
+    operand 0 read imm any : bits<8> value sign_extend to bits<32>;
+    immediate operand 0 signed priority 1;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSHQ_IMM8 for PUSH {
+    decoder "Pushq_imm8";
+    family legacy;
+    modes(64);
+    lowering stack_push;
+    operand 0 read imm any : bits<8> value sign_extend to bits<64>;
+    immediate operand 0 signed priority 1;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+
+form POP_R16 for POP {
+    decoder "Pop_r16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering stack_pop;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+form POP_R32 for POP {
+    decoder "Pop_r32";
+    family legacy;
+    modes(16, 32);
+    lowering stack_pop;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+form POP_R64 for POP {
+    decoder "Pop_r64";
+    family legacy;
+    modes(64);
+    lowering stack_pop;
+    operand 0 write reg gpr : bits<64>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+form POP_RM16 for POP {
+    decoder "Pop_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering stack_pop;
+    operand 0 write rm gpr : bits<16> parent bits<64> preserve;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory read;
+    memory operand 0 write may_fault may_alias nonatomic;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+form POP_RM32 for POP {
+    decoder "Pop_rm32";
+    family legacy;
+    modes(16, 32);
+    lowering stack_pop;
+    operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory read;
+    memory operand 0 write may_fault may_alias nonatomic;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+form POP_RM64 for POP {
+    decoder "Pop_rm64";
+    family legacy;
+    modes(64);
+    lowering stack_pop;
+    operand 0 write rm gpr : bits<64>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory read;
+    memory operand 0 write may_fault may_alias nonatomic;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}

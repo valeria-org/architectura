@@ -1,0 +1,25 @@
+language asem 1.0;
+module x86.vector;
+
+// A 4-lane packed single-precision FP add (VADDPS-style), demonstrating
+// `static for` (emit-time unrolling) with per-lane vector element ops. The loop
+// variable `lane` resolves to the current lane index; `vec_extract`/`vec_insert`
+// read and write one element per iteration, and the accumulator (`acc`) is
+// re-bound in place so all four lanes land in one destination value.
+//
+// This mirrors the structure of the hand-written x86 packed-FP programs
+// (Unroll{count, body:[VExtract, VExtract, FpBinOp, VInsert]}); the parity is
+// enforced structurally by archsem-lang/tests/vector_ops.rs.
+pattern packed_fp_add {
+    let lhs = read operand 1 : bits<128>;
+    let rhs = read operand 2 : bits<128>;
+    let acc = const 0 : bits<128>;
+    static for lane in 0 .. 4 {
+        let a   = vec_extract(lhs, lane) : bits<32>;
+        let b   = vec_extract(rhs, lane) : bits<32>;
+        let s   = fp_binop add(a, b) : bits<32>;
+        let acc = vec_insert(acc, s, lane);
+    }
+    write operand 0 <- acc;
+    finish fallthrough;
+}

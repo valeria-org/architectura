@@ -1,0 +1,1635 @@
+language asem 1.0;
+module x86.crypto;
+import "registers.asem";
+
+// SHA256RNDS2 has an implicit XMM0 source (`VEC0`).
+
+// AES-NI's S-boxes are constant byte tables.  ASEM's builtin LUT operation
+// makes the round, last-round, inverse-round, and key-assist transforms exact
+// dataflow rather than opaque intrinsics.  Memory reads remain explicit in the
+// surrounding templates, so their ordinary fault/alias behavior is preserved.
+
+template crc32() {
+    let accumulator = read operand 0 : bits<32>;
+    let source = read operand 1 : bits<operand_width(1)>;
+    let polynomial = const 2197175160 : bits<32>;
+    let one = const 1 : bits<32>;
+    let zero = const 0 : bits<32>;
+    let source_zero = const 0 : bits<operand_width(1)>;
+
+    // Reflected CRC-32C, one bit per source bit, matching the native stream.
+    static for bit in 0 .. operand_width(1) {
+        let bit_index = const bit : bits<operand_width(1)>;
+        let shifted = binop lshr(source, bit_index) : bits<operand_width(1)>;
+        let source_one = const 1 : bits<operand_width(1)>;
+        let source_bit = binop and(shifted, source_one) : bits<operand_width(1)>;
+        let bit_set = cmp ne(source_bit, source_zero);
+        let bit_wide = zext(bit_set) : bits<32>;
+        let accumulator = binop xor(accumulator, bit_wide) : bits<32>;
+        let feedback = binop and(accumulator, one) : bits<32>;
+        let accumulator = binop lshr(accumulator, one) : bits<32>;
+        let mask = unop neg(feedback) : bits<32>;
+        let selected = binop and(polynomial, mask) : bits<32>;
+        let accumulator = binop xor(accumulator, selected) : bits<32>;
+    }
+
+    let result = zext(accumulator) : bits<operand_width(0)>;
+    write operand 0 <- result;
+
+    // CRC32 affects no flags: the SDM's "Flags Affected" section for CRC32 is
+    // "None", so every status flag keeps its architectural prior value and this
+    // program deliberately has no flag tail.
+    finish fallthrough;
+}
+
+template sha1_msg1() {
+    let v0 = read operand 0 : bits<128>;
+    let v1 = read operand 1 : bits<128>;
+    let v2 = vec_extract(v0, 3) : bits<32>;
+    let v3 = vec_extract(v0, 2) : bits<32>;
+    let v4 = vec_extract(v0, 1) : bits<32>;
+    let v5 = vec_extract(v0, 0) : bits<32>;
+    let v6 = vec_extract(v1, 3) : bits<32>;
+    let v7 = vec_extract(v1, 2) : bits<32>;
+    let v8 = const 0 : bits<128>;
+    let v9 = binop xor(v4, v2) : bits<32>;
+    let v8 = vec_insert(v8, v9, 3);
+    let v9 = binop xor(v5, v3) : bits<32>;
+    let v8 = vec_insert(v8, v9, 2);
+    let v9 = binop xor(v6, v4) : bits<32>;
+    let v8 = vec_insert(v8, v9, 1);
+    let v9 = binop xor(v7, v5) : bits<32>;
+    let v8 = vec_insert(v8, v9, 0);
+    write operand 0 <- v8;
+    finish fallthrough;
+}
+
+template sha1_msg2() {
+    let v0 = read operand 0 : bits<128>;
+    let v1 = read operand 1 : bits<128>;
+    let v2 = const 1 : bits<32>;
+    let v3 = vec_extract(v1, 2) : bits<32>;
+    let v4 = vec_extract(v1, 1) : bits<32>;
+    let v5 = vec_extract(v1, 0) : bits<32>;
+    let v6 = vec_extract(v0, 3) : bits<32>;
+    let v6 = binop xor(v6, v3) : bits<32>;
+    let v7 = binop rol(v6, v2) : bits<32>;
+    let v6 = vec_extract(v0, 2) : bits<32>;
+    let v6 = binop xor(v6, v4) : bits<32>;
+    let v8 = binop rol(v6, v2) : bits<32>;
+    let v6 = vec_extract(v0, 1) : bits<32>;
+    let v6 = binop xor(v6, v5) : bits<32>;
+    let v9 = binop rol(v6, v2) : bits<32>;
+    let v6 = vec_extract(v0, 0) : bits<32>;
+    let v6 = binop xor(v6, v7) : bits<32>;
+    let v10 = binop rol(v6, v2) : bits<32>;
+    let v11 = const 0 : bits<128>;
+    let v11 = vec_insert(v11, v7, 3);
+    let v11 = vec_insert(v11, v8, 2);
+    let v11 = vec_insert(v11, v9, 1);
+    let v11 = vec_insert(v11, v10, 0);
+    write operand 0 <- v11;
+    finish fallthrough;
+}
+
+template sha1_nexte() {
+    let v0 = read operand 0 : bits<128>;
+    let v1 = read operand 1 : bits<128>;
+    let v2 = const 30 : bits<32>;
+    let v3 = vec_extract(v0, 3) : bits<32>;
+    let v3 = binop rol(v3, v2) : bits<32>;
+    let v4 = vec_extract(v1, 3) : bits<32>;
+    let v5 = binop add(v4, v3) : bits<32>;
+    let v1 = vec_insert(v1, v5, 3);
+    write operand 0 <- v1;
+    finish fallthrough;
+}
+
+template sha256_msg1() {
+    let destination = read operand 0 : bits<128>;
+    let source = read operand 1 : bits<128>;
+    let seven = const 7 : bits<32>;
+    let eighteen = const 18 : bits<32>;
+    let three = const 3 : bits<32>;
+    let result = const 0 : bits<128>;
+
+    let word = vec_extract(destination, 1) : bits<32>;
+    let r7 = binop ror(word, seven) : bits<32>;
+    let r18 = binop ror(word, eighteen) : bits<32>;
+        let r7 = binop xor(r7, r18) : bits<32>;
+    let shr3 = binop lshr(word, three) : bits<32>;
+        let r7 = binop xor(r7, shr3) : bits<32>;
+    let base = vec_extract(destination, 0) : bits<32>;
+        let sum = binop add(base, r7) : bits<32>;
+    let result = vec_insert(result, sum, 0);
+
+    let word = vec_extract(destination, 2) : bits<32>;
+    let r7 = binop ror(word, seven) : bits<32>;
+    let r18 = binop ror(word, eighteen) : bits<32>;
+        let r7 = binop xor(r7, r18) : bits<32>;
+    let shr3 = binop lshr(word, three) : bits<32>;
+        let r7 = binop xor(r7, shr3) : bits<32>;
+    let base = vec_extract(destination, 1) : bits<32>;
+        let sum = binop add(base, r7) : bits<32>;
+    let result = vec_insert(result, sum, 1);
+
+    let word = vec_extract(destination, 3) : bits<32>;
+    let r7 = binop ror(word, seven) : bits<32>;
+    let r18 = binop ror(word, eighteen) : bits<32>;
+        let r7 = binop xor(r7, r18) : bits<32>;
+    let shr3 = binop lshr(word, three) : bits<32>;
+        let r7 = binop xor(r7, shr3) : bits<32>;
+    let base = vec_extract(destination, 2) : bits<32>;
+        let sum = binop add(base, r7) : bits<32>;
+    let result = vec_insert(result, sum, 2);
+
+    let word = vec_extract(source, 0) : bits<32>;
+    let r7 = binop ror(word, seven) : bits<32>;
+    let r18 = binop ror(word, eighteen) : bits<32>;
+        let r7 = binop xor(r7, r18) : bits<32>;
+    let shr3 = binop lshr(word, three) : bits<32>;
+        let r7 = binop xor(r7, shr3) : bits<32>;
+    let base = vec_extract(destination, 3) : bits<32>;
+        let sum = binop add(base, r7) : bits<32>;
+    let result = vec_insert(result, sum, 3);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template sha256_msg2() {
+    let destination = read operand 0 : bits<128>;
+    let source = read operand 1 : bits<128>;
+    let seventeen = const 17 : bits<32>;
+    let nineteen = const 19 : bits<32>;
+    let ten = const 10 : bits<32>;
+
+    let word = vec_extract(source, 2) : bits<32>;
+    let r17 = binop ror(word, seventeen) : bits<32>;
+    let r19 = binop ror(word, nineteen) : bits<32>;
+    let r17 = binop xor(r17, r19) : bits<32>;
+    let shr10 = binop lshr(word, ten) : bits<32>;
+    let r17 = binop xor(r17, shr10) : bits<32>;
+    let result0 = vec_extract(destination, 0) : bits<32>;
+    let result0 = binop add(result0, r17) : bits<32>;
+
+    let word = vec_extract(source, 3) : bits<32>;
+    let r17 = binop ror(word, seventeen) : bits<32>;
+    let r19 = binop ror(word, nineteen) : bits<32>;
+    let r17 = binop xor(r17, r19) : bits<32>;
+    let shr10 = binop lshr(word, ten) : bits<32>;
+    let r17 = binop xor(r17, shr10) : bits<32>;
+    let result1 = vec_extract(destination, 1) : bits<32>;
+    let result1 = binop add(result1, r17) : bits<32>;
+
+    let r17 = binop ror(result0, seventeen) : bits<32>;
+    let r19 = binop ror(result0, nineteen) : bits<32>;
+    let r17 = binop xor(r17, r19) : bits<32>;
+    let shr10 = binop lshr(result0, ten) : bits<32>;
+    let r17 = binop xor(r17, shr10) : bits<32>;
+    let result2 = vec_extract(destination, 2) : bits<32>;
+    let result2 = binop add(result2, r17) : bits<32>;
+
+    let r17 = binop ror(result1, seventeen) : bits<32>;
+    let r19 = binop ror(result1, nineteen) : bits<32>;
+    let r17 = binop xor(r17, r19) : bits<32>;
+    let shr10 = binop lshr(result1, ten) : bits<32>;
+    let r17 = binop xor(r17, shr10) : bits<32>;
+    let result3 = vec_extract(destination, 3) : bits<32>;
+    let result3 = binop add(result3, r17) : bits<32>;
+
+    let result = const 0 : bits<128>;
+    let result = vec_insert(result, result0, 0);
+    let result = vec_insert(result, result1, 1);
+    let result = vec_insert(result, result2, 2);
+    let result = vec_insert(result, result3, 3);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template sha1_rounds4() {
+    let destination = read operand 0 : bits<128>;
+    let source = read operand 1 : bits<128>;
+    let a = vec_extract(destination, 3) : bits<32>;
+    let b = vec_extract(destination, 2) : bits<32>;
+    let c = vec_extract(destination, 1) : bits<32>;
+    let d = vec_extract(destination, 0) : bits<32>;
+    let zero = const 0 : bits<32>;
+    let mode = const and(imm_of_operand(2), 3) : bits<32>;
+    let scratch12 = const 0 : bits<32>;
+    let is_ch = cmp eq(mode, scratch12);
+    let scratch12 = const 1 : bits<32>;
+    let is_parity = cmp eq(mode, scratch12);
+    let scratch12 = const 2 : bits<32>;
+    let is_maj = cmp eq(mode, scratch12);
+    let k = const 3395469782 : bits<32>;
+    let scratch12 = const 2400959708 : bits<32>;
+    let k = select(is_maj, scratch12, k);
+    let scratch12 = const 1859775393 : bits<32>;
+    let k = select(is_parity, scratch12, k);
+    let scratch12 = const 1518500249 : bits<32>;
+    let k = select(is_ch, scratch12, k);
+
+    static for round in 0 .. 4 {
+        let scratch12 = vec_extract(source, sub(3, round)) : bits<32>;
+        let function = binop and(b, c) : bits<32>;
+        let scratch14 = binop andnot(d, b) : bits<32>;
+        let function = binop xor(function, scratch14) : bits<32>;
+        let scratch14 = binop xor(b, c) : bits<32>;
+        let scratch14 = binop xor(scratch14, d) : bits<32>;
+        let majority = binop and(b, c) : bits<32>;
+        let majority_alt = binop and(b, d) : bits<32>;
+        let majority = binop xor(majority, majority_alt) : bits<32>;
+        let majority_alt = binop and(c, d) : bits<32>;
+        let majority = binop xor(majority, majority_alt) : bits<32>;
+        let selected = select(is_ch, function, scratch14);
+        let selected = select(is_maj, majority, selected);
+        let rotate = const 5 : bits<32>;
+        let rotate = binop rol(a, rotate) : bits<32>;
+        let next = binop add(selected, rotate) : bits<32>;
+        let next = binop add(next, scratch12) : bits<32>;
+        let next = binop add(next, zero) : bits<32>;
+        let next = binop add(next, k) : bits<32>;
+        let rotate_count = const 30 : bits<32>;
+        let rotate_b = binop rol(b, rotate_count) : bits<32>;
+        let zero = binop or(d, d) : bits<32>;
+        let d = binop or(c, c) : bits<32>;
+        let c = binop or(rotate_b, rotate_b) : bits<32>;
+        let b = binop or(a, a) : bits<32>;
+        let a = binop or(next, next) : bits<32>;
+    }
+
+    let result = const 0 : bits<128>;
+    let result = vec_insert(result, a, 3);
+    let result = vec_insert(result, b, 2);
+    let result = vec_insert(result, c, 1);
+    let result = vec_insert(result, d, 0);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template sha256_rounds2() {
+    let destination = read operand 0 : bits<128>;
+    let source = read operand 1 : bits<128>;
+    let constants = read reg VEC0 : bits<128>;
+    let s3 = vec_extract(source, 3) : bits<32>;
+    let s4 = vec_extract(source, 2) : bits<32>;
+    let s5 = vec_extract(destination, 3) : bits<32>;
+    let s6 = vec_extract(destination, 2) : bits<32>;
+    let s7 = vec_extract(source, 1) : bits<32>;
+    let s8 = vec_extract(source, 0) : bits<32>;
+    let s9 = vec_extract(destination, 1) : bits<32>;
+    let s10 = vec_extract(destination, 0) : bits<32>;
+    let two = const 2 : bits<32>;
+    let thirteen = const 13 : bits<32>;
+    let twenty_two = const 22 : bits<32>;
+    let six = const 6 : bits<32>;
+    let eleven = const 11 : bits<32>;
+    let twenty_five = const 25 : bits<32>;
+
+    static for round in 0 .. 2 {
+        let round_constant = vec_extract(constants, round) : bits<32>;
+        let choose = binop and(s7, s8) : bits<32>;
+        let scratch = binop andnot(s9, s7) : bits<32>;
+        let choose = binop xor(choose, scratch) : bits<32>;
+        let scratch = binop ror(s7, six) : bits<32>;
+        let scratch_alt = binop ror(s7, eleven) : bits<32>;
+        let scratch = binop xor(scratch, scratch_alt) : bits<32>;
+        let scratch_alt = binop ror(s7, twenty_five) : bits<32>;
+        let scratch = binop xor(scratch, scratch_alt) : bits<32>;
+        let next = binop add(choose, scratch) : bits<32>;
+        let next = binop add(next, round_constant) : bits<32>;
+        let next = binop add(next, s10) : bits<32>;
+        let choose = binop and(s3, s4) : bits<32>;
+        let scratch = binop and(s3, s5) : bits<32>;
+        let choose = binop xor(choose, scratch) : bits<32>;
+        let scratch = binop and(s4, s5) : bits<32>;
+        let choose = binop xor(choose, scratch) : bits<32>;
+        let scratch = binop ror(s3, two) : bits<32>;
+        let scratch_alt = binop ror(s3, thirteen) : bits<32>;
+        let scratch = binop xor(scratch, scratch_alt) : bits<32>;
+        let scratch_alt = binop ror(s3, twenty_two) : bits<32>;
+        let scratch = binop xor(scratch, scratch_alt) : bits<32>;
+        let sum = binop add(next, choose) : bits<32>;
+        let sum = binop add(sum, scratch) : bits<32>;
+        let next_b = binop add(next, s6) : bits<32>;
+        let s10 = binop or(s9, s9) : bits<32>;
+        let s9 = binop or(s8, s8) : bits<32>;
+        let s8 = binop or(s7, s7) : bits<32>;
+        let s7 = binop or(next_b, next_b) : bits<32>;
+        let s6 = binop or(s5, s5) : bits<32>;
+        let s5 = binop or(s4, s4) : bits<32>;
+        let s4 = binop or(s3, s3) : bits<32>;
+        let s3 = binop or(sum, sum) : bits<32>;
+    }
+
+    let result = const 0 : bits<128>;
+    let result = vec_insert(result, s3, 3);
+    let result = vec_insert(result, s4, 2);
+    let result = vec_insert(result, s7, 1);
+    let result = vec_insert(result, s8, 0);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// AESENC: MixColumns(SubBytes(ShiftRows(state))) XOR key.  The byte maps are
+// the x86 state layout (byte 4*column + row), matching the native reference
+// stream and FIPS-197.
+template aesenc() {
+    let state = read operand 0 : bits<128>;
+    let key = read operand 1 : bits<128>;
+    let substituted = const 0 : bits<128>;
+    let s0_input = vec_extract(state, 0) : bits<8>;
+    let s0 = lut aes_sbox(s0_input) : bits<8>;
+    let substituted = vec_insert(substituted, s0, 0);
+    let s1_input = vec_extract(state, 5) : bits<8>;
+    let s1 = lut aes_sbox(s1_input) : bits<8>;
+    let substituted = vec_insert(substituted, s1, 1);
+    let s2_input = vec_extract(state, 10) : bits<8>;
+    let s2 = lut aes_sbox(s2_input) : bits<8>;
+    let substituted = vec_insert(substituted, s2, 2);
+    let s3_input = vec_extract(state, 15) : bits<8>;
+    let s3 = lut aes_sbox(s3_input) : bits<8>;
+    let substituted = vec_insert(substituted, s3, 3);
+    let s4_input = vec_extract(state, 4) : bits<8>;
+    let s4 = lut aes_sbox(s4_input) : bits<8>;
+    let substituted = vec_insert(substituted, s4, 4);
+    let s5_input = vec_extract(state, 9) : bits<8>;
+    let s5 = lut aes_sbox(s5_input) : bits<8>;
+    let substituted = vec_insert(substituted, s5, 5);
+    let s6_input = vec_extract(state, 14) : bits<8>;
+    let s6 = lut aes_sbox(s6_input) : bits<8>;
+    let substituted = vec_insert(substituted, s6, 6);
+    let s7_input = vec_extract(state, 3) : bits<8>;
+    let s7 = lut aes_sbox(s7_input) : bits<8>;
+    let substituted = vec_insert(substituted, s7, 7);
+    let s8_input = vec_extract(state, 8) : bits<8>;
+    let s8 = lut aes_sbox(s8_input) : bits<8>;
+    let substituted = vec_insert(substituted, s8, 8);
+    let s9_input = vec_extract(state, 13) : bits<8>;
+    let s9 = lut aes_sbox(s9_input) : bits<8>;
+    let substituted = vec_insert(substituted, s9, 9);
+    let s10_input = vec_extract(state, 2) : bits<8>;
+    let s10 = lut aes_sbox(s10_input) : bits<8>;
+    let substituted = vec_insert(substituted, s10, 10);
+    let s11_input = vec_extract(state, 7) : bits<8>;
+    let s11 = lut aes_sbox(s11_input) : bits<8>;
+    let substituted = vec_insert(substituted, s11, 11);
+    let s12_input = vec_extract(state, 12) : bits<8>;
+    let s12 = lut aes_sbox(s12_input) : bits<8>;
+    let substituted = vec_insert(substituted, s12, 12);
+    let s13_input = vec_extract(state, 1) : bits<8>;
+    let s13 = lut aes_sbox(s13_input) : bits<8>;
+    let substituted = vec_insert(substituted, s13, 13);
+    let s14_input = vec_extract(state, 6) : bits<8>;
+    let s14 = lut aes_sbox(s14_input) : bits<8>;
+    let substituted = vec_insert(substituted, s14, 14);
+    let s15_input = vec_extract(state, 11) : bits<8>;
+    let s15 = lut aes_sbox(s15_input) : bits<8>;
+    let substituted = vec_insert(substituted, s15, 15);
+
+    let one = const 1 : bits<8>;
+    let seven = const 7 : bits<8>;
+    let polynomial = const 27 : bits<8>;
+    let twice = const 0 : bits<128>;
+    static for lane in 0 .. 16 {
+        let byte = vec_extract(substituted, lane) : bits<8>;
+        let high = binop lshr(byte, seven) : bits<8>;
+        let mask = unop neg(high) : bits<8>;
+        let shifted = binop shl(byte, one) : bits<8>;
+        let reduction = binop and(polynomial, mask) : bits<8>;
+        let doubled = binop xor(shifted, reduction) : bits<8>;
+        let twice = vec_insert(twice, doubled, lane);
+    }
+
+    let mixed = const 0 : bits<128>;
+    static for column in 0 .. 4 {
+        let a0 = vec_extract(substituted, add(mul(column, 4), 0)) : bits<8>;
+        let a1 = vec_extract(substituted, add(mul(column, 4), 1)) : bits<8>;
+        let a2 = vec_extract(substituted, add(mul(column, 4), 2)) : bits<8>;
+        let a3 = vec_extract(substituted, add(mul(column, 4), 3)) : bits<8>;
+        let d0 = vec_extract(twice, add(mul(column, 4), 0)) : bits<8>;
+        let d1 = vec_extract(twice, add(mul(column, 4), 1)) : bits<8>;
+        let d2 = vec_extract(twice, add(mul(column, 4), 2)) : bits<8>;
+        let d3 = vec_extract(twice, add(mul(column, 4), 3)) : bits<8>;
+        let out0 = binop xor(d0, d1) : bits<8>;
+        let out0 = binop xor(out0, a1) : bits<8>;
+        let out0 = binop xor(out0, a2) : bits<8>;
+        let out0 = binop xor(out0, a3) : bits<8>;
+        let mixed = vec_insert(mixed, out0, add(mul(column, 4), 0));
+        let out1 = binop xor(a0, d1) : bits<8>;
+        let out1 = binop xor(out1, d2) : bits<8>;
+        let out1 = binop xor(out1, a2) : bits<8>;
+        let out1 = binop xor(out1, a3) : bits<8>;
+        let mixed = vec_insert(mixed, out1, add(mul(column, 4), 1));
+        let out2 = binop xor(a0, a1) : bits<8>;
+        let out2 = binop xor(out2, d2) : bits<8>;
+        let out2 = binop xor(out2, d3) : bits<8>;
+        let out2 = binop xor(out2, a3) : bits<8>;
+        let mixed = vec_insert(mixed, out2, add(mul(column, 4), 2));
+        let out3 = binop xor(d0, a0) : bits<8>;
+        let out3 = binop xor(out3, a1) : bits<8>;
+        let out3 = binop xor(out3, a2) : bits<8>;
+        let out3 = binop xor(out3, d3) : bits<8>;
+        let mixed = vec_insert(mixed, out3, add(mul(column, 4), 3));
+    }
+    let result = binop xor(mixed, key) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// The last round omits MixColumns.
+template aesenclast() {
+    let state = read operand 0 : bits<128>;
+    let key = read operand 1 : bits<128>;
+    let substituted = const 0 : bits<128>;
+    let s0_input = vec_extract(state, 0) : bits<8>;
+    let s0 = lut aes_sbox(s0_input) : bits<8>;
+    let substituted = vec_insert(substituted, s0, 0);
+    let s1_input = vec_extract(state, 5) : bits<8>;
+    let s1 = lut aes_sbox(s1_input) : bits<8>;
+    let substituted = vec_insert(substituted, s1, 1);
+    let s2_input = vec_extract(state, 10) : bits<8>;
+    let s2 = lut aes_sbox(s2_input) : bits<8>;
+    let substituted = vec_insert(substituted, s2, 2);
+    let s3_input = vec_extract(state, 15) : bits<8>;
+    let s3 = lut aes_sbox(s3_input) : bits<8>;
+    let substituted = vec_insert(substituted, s3, 3);
+    let s4_input = vec_extract(state, 4) : bits<8>;
+    let s4 = lut aes_sbox(s4_input) : bits<8>;
+    let substituted = vec_insert(substituted, s4, 4);
+    let s5_input = vec_extract(state, 9) : bits<8>;
+    let s5 = lut aes_sbox(s5_input) : bits<8>;
+    let substituted = vec_insert(substituted, s5, 5);
+    let s6_input = vec_extract(state, 14) : bits<8>;
+    let s6 = lut aes_sbox(s6_input) : bits<8>;
+    let substituted = vec_insert(substituted, s6, 6);
+    let s7_input = vec_extract(state, 3) : bits<8>;
+    let s7 = lut aes_sbox(s7_input) : bits<8>;
+    let substituted = vec_insert(substituted, s7, 7);
+    let s8_input = vec_extract(state, 8) : bits<8>;
+    let s8 = lut aes_sbox(s8_input) : bits<8>;
+    let substituted = vec_insert(substituted, s8, 8);
+    let s9_input = vec_extract(state, 13) : bits<8>;
+    let s9 = lut aes_sbox(s9_input) : bits<8>;
+    let substituted = vec_insert(substituted, s9, 9);
+    let s10_input = vec_extract(state, 2) : bits<8>;
+    let s10 = lut aes_sbox(s10_input) : bits<8>;
+    let substituted = vec_insert(substituted, s10, 10);
+    let s11_input = vec_extract(state, 7) : bits<8>;
+    let s11 = lut aes_sbox(s11_input) : bits<8>;
+    let substituted = vec_insert(substituted, s11, 11);
+    let s12_input = vec_extract(state, 12) : bits<8>;
+    let s12 = lut aes_sbox(s12_input) : bits<8>;
+    let substituted = vec_insert(substituted, s12, 12);
+    let s13_input = vec_extract(state, 1) : bits<8>;
+    let s13 = lut aes_sbox(s13_input) : bits<8>;
+    let substituted = vec_insert(substituted, s13, 13);
+    let s14_input = vec_extract(state, 6) : bits<8>;
+    let s14 = lut aes_sbox(s14_input) : bits<8>;
+    let substituted = vec_insert(substituted, s14, 14);
+    let s15_input = vec_extract(state, 11) : bits<8>;
+    let s15 = lut aes_sbox(s15_input) : bits<8>;
+    let substituted = vec_insert(substituted, s15, 15);
+    let result = binop xor(substituted, key) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// AESDEC: InvMixColumns(InvSubBytes(InvShiftRows(state))) XOR key.
+template aesdec() {
+    let state = read operand 0 : bits<128>;
+    let key = read operand 1 : bits<128>;
+    let substituted = const 0 : bits<128>;
+    let s0_input = vec_extract(state, 0) : bits<8>;
+    let s0 = lut aes_inv_sbox(s0_input) : bits<8>;
+    let substituted = vec_insert(substituted, s0, 0);
+    let s1_input = vec_extract(state, 13) : bits<8>;
+    let s1 = lut aes_inv_sbox(s1_input) : bits<8>;
+    let substituted = vec_insert(substituted, s1, 1);
+    let s2_input = vec_extract(state, 10) : bits<8>;
+    let s2 = lut aes_inv_sbox(s2_input) : bits<8>;
+    let substituted = vec_insert(substituted, s2, 2);
+    let s3_input = vec_extract(state, 7) : bits<8>;
+    let s3 = lut aes_inv_sbox(s3_input) : bits<8>;
+    let substituted = vec_insert(substituted, s3, 3);
+    let s4_input = vec_extract(state, 4) : bits<8>;
+    let s4 = lut aes_inv_sbox(s4_input) : bits<8>;
+    let substituted = vec_insert(substituted, s4, 4);
+    let s5_input = vec_extract(state, 1) : bits<8>;
+    let s5 = lut aes_inv_sbox(s5_input) : bits<8>;
+    let substituted = vec_insert(substituted, s5, 5);
+    let s6_input = vec_extract(state, 14) : bits<8>;
+    let s6 = lut aes_inv_sbox(s6_input) : bits<8>;
+    let substituted = vec_insert(substituted, s6, 6);
+    let s7_input = vec_extract(state, 11) : bits<8>;
+    let s7 = lut aes_inv_sbox(s7_input) : bits<8>;
+    let substituted = vec_insert(substituted, s7, 7);
+    let s8_input = vec_extract(state, 8) : bits<8>;
+    let s8 = lut aes_inv_sbox(s8_input) : bits<8>;
+    let substituted = vec_insert(substituted, s8, 8);
+    let s9_input = vec_extract(state, 5) : bits<8>;
+    let s9 = lut aes_inv_sbox(s9_input) : bits<8>;
+    let substituted = vec_insert(substituted, s9, 9);
+    let s10_input = vec_extract(state, 2) : bits<8>;
+    let s10 = lut aes_inv_sbox(s10_input) : bits<8>;
+    let substituted = vec_insert(substituted, s10, 10);
+    let s11_input = vec_extract(state, 15) : bits<8>;
+    let s11 = lut aes_inv_sbox(s11_input) : bits<8>;
+    let substituted = vec_insert(substituted, s11, 11);
+    let s12_input = vec_extract(state, 12) : bits<8>;
+    let s12 = lut aes_inv_sbox(s12_input) : bits<8>;
+    let substituted = vec_insert(substituted, s12, 12);
+    let s13_input = vec_extract(state, 9) : bits<8>;
+    let s13 = lut aes_inv_sbox(s13_input) : bits<8>;
+    let substituted = vec_insert(substituted, s13, 13);
+    let s14_input = vec_extract(state, 6) : bits<8>;
+    let s14 = lut aes_inv_sbox(s14_input) : bits<8>;
+    let substituted = vec_insert(substituted, s14, 14);
+    let s15_input = vec_extract(state, 3) : bits<8>;
+    let s15 = lut aes_inv_sbox(s15_input) : bits<8>;
+    let substituted = vec_insert(substituted, s15, 15);
+
+    let one = const 1 : bits<8>;
+    let seven = const 7 : bits<8>;
+    let polynomial = const 27 : bits<8>;
+    // Four 128-bit coefficient vectors are packed into one temporary so the
+    // inverse mix columns can remain ordinary typed vector dataflow.
+    let doubled = const 0 : bits<512>;
+    static for lane in 0 .. 16 {
+        let byte = vec_extract(substituted, lane) : bits<8>;
+        let high = binop lshr(byte, seven) : bits<8>;
+        let mask = unop neg(high) : bits<8>;
+        let shifted = binop shl(byte, one) : bits<8>;
+        let reduction = binop and(polynomial, mask) : bits<8>;
+        let x2 = binop xor(shifted, reduction) : bits<8>;
+        let high = binop lshr(x2, seven) : bits<8>;
+        let mask = unop neg(high) : bits<8>;
+        let shifted = binop shl(x2, one) : bits<8>;
+        let reduction = binop and(polynomial, mask) : bits<8>;
+        let x4 = binop xor(shifted, reduction) : bits<8>;
+        let high = binop lshr(x4, seven) : bits<8>;
+        let mask = unop neg(high) : bits<8>;
+        let shifted = binop shl(x4, one) : bits<8>;
+        let reduction = binop and(polynomial, mask) : bits<8>;
+        let x8 = binop xor(shifted, reduction) : bits<8>;
+        let e = binop xor(x8, x4) : bits<8>;
+        let e = binop xor(e, x2) : bits<8>;
+        let b = binop xor(x8, x2) : bits<8>;
+        let b = binop xor(b, byte) : bits<8>;
+        let d = binop xor(x8, x4) : bits<8>;
+        let d = binop xor(d, byte) : bits<8>;
+        let n9 = binop xor(x8, byte) : bits<8>;
+        let doubled = vec_insert(doubled, e, lane);
+        let doubled = vec_insert(doubled, b, add(lane, 16));
+        let doubled = vec_insert(doubled, d, add(lane, 32));
+        let doubled = vec_insert(doubled, n9, add(lane, 48));
+    }
+    let mixed = const 0 : bits<128>;
+    static for column in 0 .. 4 {
+        let e0 = vec_extract(doubled, add(mul(column, 4), 0)) : bits<8>;
+        let b1 = vec_extract(doubled, add(mul(column, 4), 17)) : bits<8>;
+        let d2 = vec_extract(doubled, add(mul(column, 4), 34)) : bits<8>;
+        let n9_3 = vec_extract(doubled, add(mul(column, 4), 51)) : bits<8>;
+        let out0 = binop xor(e0, b1) : bits<8>;
+        let out0 = binop xor(out0, d2) : bits<8>;
+        let out0 = binop xor(out0, n9_3) : bits<8>;
+        let mixed = vec_insert(mixed, out0, add(mul(column, 4), 0));
+        let n9_0 = vec_extract(doubled, add(mul(column, 4), 48)) : bits<8>;
+        let e1 = vec_extract(doubled, add(mul(column, 4), 1)) : bits<8>;
+        let b2 = vec_extract(doubled, add(mul(column, 4), 18)) : bits<8>;
+        let d3 = vec_extract(doubled, add(mul(column, 4), 35)) : bits<8>;
+        let out1 = binop xor(n9_0, e1) : bits<8>;
+        let out1 = binop xor(out1, b2) : bits<8>;
+        let out1 = binop xor(out1, d3) : bits<8>;
+        let mixed = vec_insert(mixed, out1, add(mul(column, 4), 1));
+        let d0 = vec_extract(doubled, add(mul(column, 4), 32)) : bits<8>;
+        let n9_1 = vec_extract(doubled, add(mul(column, 4), 49)) : bits<8>;
+        let e2 = vec_extract(doubled, add(mul(column, 4), 2)) : bits<8>;
+        let b3 = vec_extract(doubled, add(mul(column, 4), 19)) : bits<8>;
+        let out2 = binop xor(d0, n9_1) : bits<8>;
+        let out2 = binop xor(out2, e2) : bits<8>;
+        let out2 = binop xor(out2, b3) : bits<8>;
+        let mixed = vec_insert(mixed, out2, add(mul(column, 4), 2));
+        let b0 = vec_extract(doubled, add(mul(column, 4), 16)) : bits<8>;
+        let d1 = vec_extract(doubled, add(mul(column, 4), 33)) : bits<8>;
+        let n9_2 = vec_extract(doubled, add(mul(column, 4), 50)) : bits<8>;
+        let e3 = vec_extract(doubled, add(mul(column, 4), 3)) : bits<8>;
+        let out3 = binop xor(b0, d1) : bits<8>;
+        let out3 = binop xor(out3, n9_2) : bits<8>;
+        let out3 = binop xor(out3, e3) : bits<8>;
+        let mixed = vec_insert(mixed, out3, add(mul(column, 4), 3));
+    }
+    let result = binop xor(mixed, key) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// The inverse last round omits InvMixColumns.
+template aesdeclast() {
+    let state = read operand 0 : bits<128>;
+    let key = read operand 1 : bits<128>;
+    let substituted = const 0 : bits<128>;
+    let s0_input = vec_extract(state, 0) : bits<8>;
+    let s0 = lut aes_inv_sbox(s0_input) : bits<8>;
+    let substituted = vec_insert(substituted, s0, 0);
+    let s1_input = vec_extract(state, 13) : bits<8>;
+    let s1 = lut aes_inv_sbox(s1_input) : bits<8>;
+    let substituted = vec_insert(substituted, s1, 1);
+    let s2_input = vec_extract(state, 10) : bits<8>;
+    let s2 = lut aes_inv_sbox(s2_input) : bits<8>;
+    let substituted = vec_insert(substituted, s2, 2);
+    let s3_input = vec_extract(state, 7) : bits<8>;
+    let s3 = lut aes_inv_sbox(s3_input) : bits<8>;
+    let substituted = vec_insert(substituted, s3, 3);
+    let s4_input = vec_extract(state, 4) : bits<8>;
+    let s4 = lut aes_inv_sbox(s4_input) : bits<8>;
+    let substituted = vec_insert(substituted, s4, 4);
+    let s5_input = vec_extract(state, 1) : bits<8>;
+    let s5 = lut aes_inv_sbox(s5_input) : bits<8>;
+    let substituted = vec_insert(substituted, s5, 5);
+    let s6_input = vec_extract(state, 14) : bits<8>;
+    let s6 = lut aes_inv_sbox(s6_input) : bits<8>;
+    let substituted = vec_insert(substituted, s6, 6);
+    let s7_input = vec_extract(state, 11) : bits<8>;
+    let s7 = lut aes_inv_sbox(s7_input) : bits<8>;
+    let substituted = vec_insert(substituted, s7, 7);
+    let s8_input = vec_extract(state, 8) : bits<8>;
+    let s8 = lut aes_inv_sbox(s8_input) : bits<8>;
+    let substituted = vec_insert(substituted, s8, 8);
+    let s9_input = vec_extract(state, 5) : bits<8>;
+    let s9 = lut aes_inv_sbox(s9_input) : bits<8>;
+    let substituted = vec_insert(substituted, s9, 9);
+    let s10_input = vec_extract(state, 2) : bits<8>;
+    let s10 = lut aes_inv_sbox(s10_input) : bits<8>;
+    let substituted = vec_insert(substituted, s10, 10);
+    let s11_input = vec_extract(state, 15) : bits<8>;
+    let s11 = lut aes_inv_sbox(s11_input) : bits<8>;
+    let substituted = vec_insert(substituted, s11, 11);
+    let s12_input = vec_extract(state, 12) : bits<8>;
+    let s12 = lut aes_inv_sbox(s12_input) : bits<8>;
+    let substituted = vec_insert(substituted, s12, 12);
+    let s13_input = vec_extract(state, 9) : bits<8>;
+    let s13 = lut aes_inv_sbox(s13_input) : bits<8>;
+    let substituted = vec_insert(substituted, s13, 13);
+    let s14_input = vec_extract(state, 6) : bits<8>;
+    let s14 = lut aes_inv_sbox(s14_input) : bits<8>;
+    let substituted = vec_insert(substituted, s14, 14);
+    let s15_input = vec_extract(state, 3) : bits<8>;
+    let s15 = lut aes_inv_sbox(s15_input) : bits<8>;
+    let substituted = vec_insert(substituted, s15, 15);
+    let result = binop xor(substituted, key) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// VEX/EVEX VAES applies the same AES transform independently to each 128-bit
+// lane.  The masked write preserves merge/zeroing and VEX upper-lane rules.
+template vaesenc() {
+    let state = read operand 1 : bits<operand_width(0)>;
+    let key = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 7) {
+        let base = const mul(lane, 16) : bits<32>;
+        let substituted = const 0 : bits<128>;
+        let s0_input = vec_extract(state, add(mul(lane, 16), 0)) : bits<8>;
+        let s0 = lut aes_sbox(s0_input) : bits<8>;
+        let substituted = vec_insert(substituted, s0, 0);
+        let s1_input = vec_extract(state, add(mul(lane, 16), 5)) : bits<8>;
+        let s1 = lut aes_sbox(s1_input) : bits<8>;
+        let substituted = vec_insert(substituted, s1, 1);
+        let s2_input = vec_extract(state, add(mul(lane, 16), 10)) : bits<8>;
+        let s2 = lut aes_sbox(s2_input) : bits<8>;
+        let substituted = vec_insert(substituted, s2, 2);
+        let s3_input = vec_extract(state, add(mul(lane, 16), 15)) : bits<8>;
+        let s3 = lut aes_sbox(s3_input) : bits<8>;
+        let substituted = vec_insert(substituted, s3, 3);
+        let s4_input = vec_extract(state, add(mul(lane, 16), 4)) : bits<8>;
+        let s4 = lut aes_sbox(s4_input) : bits<8>;
+        let substituted = vec_insert(substituted, s4, 4);
+        let s5_input = vec_extract(state, add(mul(lane, 16), 9)) : bits<8>;
+        let s5 = lut aes_sbox(s5_input) : bits<8>;
+        let substituted = vec_insert(substituted, s5, 5);
+        let s6_input = vec_extract(state, add(mul(lane, 16), 14)) : bits<8>;
+        let s6 = lut aes_sbox(s6_input) : bits<8>;
+        let substituted = vec_insert(substituted, s6, 6);
+        let s7_input = vec_extract(state, add(mul(lane, 16), 3)) : bits<8>;
+        let s7 = lut aes_sbox(s7_input) : bits<8>;
+        let substituted = vec_insert(substituted, s7, 7);
+        let s8_input = vec_extract(state, add(mul(lane, 16), 8)) : bits<8>;
+        let s8 = lut aes_sbox(s8_input) : bits<8>;
+        let substituted = vec_insert(substituted, s8, 8);
+        let s9_input = vec_extract(state, add(mul(lane, 16), 13)) : bits<8>;
+        let s9 = lut aes_sbox(s9_input) : bits<8>;
+        let substituted = vec_insert(substituted, s9, 9);
+        let s10_input = vec_extract(state, add(mul(lane, 16), 2)) : bits<8>;
+        let s10 = lut aes_sbox(s10_input) : bits<8>;
+        let substituted = vec_insert(substituted, s10, 10);
+        let s11_input = vec_extract(state, add(mul(lane, 16), 7)) : bits<8>;
+        let s11 = lut aes_sbox(s11_input) : bits<8>;
+        let substituted = vec_insert(substituted, s11, 11);
+        let s12_input = vec_extract(state, add(mul(lane, 16), 12)) : bits<8>;
+        let s12 = lut aes_sbox(s12_input) : bits<8>;
+        let substituted = vec_insert(substituted, s12, 12);
+        let s13_input = vec_extract(state, add(mul(lane, 16), 1)) : bits<8>;
+        let s13 = lut aes_sbox(s13_input) : bits<8>;
+        let substituted = vec_insert(substituted, s13, 13);
+        let s14_input = vec_extract(state, add(mul(lane, 16), 6)) : bits<8>;
+        let s14 = lut aes_sbox(s14_input) : bits<8>;
+        let substituted = vec_insert(substituted, s14, 14);
+        let s15_input = vec_extract(state, add(mul(lane, 16), 11)) : bits<8>;
+        let s15 = lut aes_sbox(s15_input) : bits<8>;
+        let substituted = vec_insert(substituted, s15, 15);
+        let one = const 1 : bits<8>;
+        let seven = const 7 : bits<8>;
+        let polynomial = const 27 : bits<8>;
+        let twice = const 0 : bits<128>;
+        static for byte_lane in 0 .. 16 {
+            let byte = vec_extract(substituted, byte_lane) : bits<8>;
+            let high = binop lshr(byte, seven) : bits<8>;
+            let mask = unop neg(high) : bits<8>;
+            let shifted = binop shl(byte, one) : bits<8>;
+            let reduction = binop and(polynomial, mask) : bits<8>;
+            let doubled = binop xor(shifted, reduction) : bits<8>;
+            let twice = vec_insert(twice, doubled, byte_lane);
+        }
+        let mixed = const 0 : bits<128>;
+        static for column in 0 .. 4 {
+            let a0 = vec_extract(substituted, add(mul(column, 4), 0)) : bits<8>;
+            let a1 = vec_extract(substituted, add(mul(column, 4), 1)) : bits<8>;
+            let a2 = vec_extract(substituted, add(mul(column, 4), 2)) : bits<8>;
+            let a3 = vec_extract(substituted, add(mul(column, 4), 3)) : bits<8>;
+            let d0 = vec_extract(twice, add(mul(column, 4), 0)) : bits<8>;
+            let d1 = vec_extract(twice, add(mul(column, 4), 1)) : bits<8>;
+            let d2 = vec_extract(twice, add(mul(column, 4), 2)) : bits<8>;
+            let d3 = vec_extract(twice, add(mul(column, 4), 3)) : bits<8>;
+            let out0 = binop xor(d0, d1) : bits<8>;
+            let out0 = binop xor(out0, a1) : bits<8>;
+            let out0 = binop xor(out0, a2) : bits<8>;
+            let out0 = binop xor(out0, a3) : bits<8>;
+            let mixed = vec_insert(mixed, out0, add(mul(column, 4), 0));
+            let out1 = binop xor(a0, d1) : bits<8>;
+            let out1 = binop xor(out1, d2) : bits<8>;
+            let out1 = binop xor(out1, a2) : bits<8>;
+            let out1 = binop xor(out1, a3) : bits<8>;
+            let mixed = vec_insert(mixed, out1, add(mul(column, 4), 1));
+            let out2 = binop xor(a0, a1) : bits<8>;
+            let out2 = binop xor(out2, d2) : bits<8>;
+            let out2 = binop xor(out2, d3) : bits<8>;
+            let out2 = binop xor(out2, a3) : bits<8>;
+            let mixed = vec_insert(mixed, out2, add(mul(column, 4), 2));
+            let out3 = binop xor(d0, a0) : bits<8>;
+            let out3 = binop xor(out3, a1) : bits<8>;
+            let out3 = binop xor(out3, a2) : bits<8>;
+            let out3 = binop xor(out3, d3) : bits<8>;
+            let mixed = vec_insert(mixed, out3, add(mul(column, 4), 3));
+        }
+        let lane_key = vec_extract(key, lane) : bits<128>;
+        let lane_result = binop xor(mixed, lane_key) : bits<128>;
+        let result = vec_insert(result, lane_result, lane);
+    }
+    write masked operand 0 <- result lanes(128, shr(operand_width(0), 7));
+    finish fallthrough;
+}
+
+template vaesenclast() {
+    let state = read operand 1 : bits<operand_width(0)>;
+    let key = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 7) {
+        let base = const mul(lane, 16) : bits<32>;
+        let substituted = const 0 : bits<128>;
+        let s0_input = vec_extract(state, add(mul(lane, 16), 0)) : bits<8>;
+        let s0 = lut aes_sbox(s0_input) : bits<8>;
+        let substituted = vec_insert(substituted, s0, 0);
+        let s1_input = vec_extract(state, add(mul(lane, 16), 5)) : bits<8>;
+        let s1 = lut aes_sbox(s1_input) : bits<8>;
+        let substituted = vec_insert(substituted, s1, 1);
+        let s2_input = vec_extract(state, add(mul(lane, 16), 10)) : bits<8>;
+        let s2 = lut aes_sbox(s2_input) : bits<8>;
+        let substituted = vec_insert(substituted, s2, 2);
+        let s3_input = vec_extract(state, add(mul(lane, 16), 15)) : bits<8>;
+        let s3 = lut aes_sbox(s3_input) : bits<8>;
+        let substituted = vec_insert(substituted, s3, 3);
+        let s4_input = vec_extract(state, add(mul(lane, 16), 4)) : bits<8>;
+        let s4 = lut aes_sbox(s4_input) : bits<8>;
+        let substituted = vec_insert(substituted, s4, 4);
+        let s5_input = vec_extract(state, add(mul(lane, 16), 9)) : bits<8>;
+        let s5 = lut aes_sbox(s5_input) : bits<8>;
+        let substituted = vec_insert(substituted, s5, 5);
+        let s6_input = vec_extract(state, add(mul(lane, 16), 14)) : bits<8>;
+        let s6 = lut aes_sbox(s6_input) : bits<8>;
+        let substituted = vec_insert(substituted, s6, 6);
+        let s7_input = vec_extract(state, add(mul(lane, 16), 3)) : bits<8>;
+        let s7 = lut aes_sbox(s7_input) : bits<8>;
+        let substituted = vec_insert(substituted, s7, 7);
+        let s8_input = vec_extract(state, add(mul(lane, 16), 8)) : bits<8>;
+        let s8 = lut aes_sbox(s8_input) : bits<8>;
+        let substituted = vec_insert(substituted, s8, 8);
+        let s9_input = vec_extract(state, add(mul(lane, 16), 13)) : bits<8>;
+        let s9 = lut aes_sbox(s9_input) : bits<8>;
+        let substituted = vec_insert(substituted, s9, 9);
+        let s10_input = vec_extract(state, add(mul(lane, 16), 2)) : bits<8>;
+        let s10 = lut aes_sbox(s10_input) : bits<8>;
+        let substituted = vec_insert(substituted, s10, 10);
+        let s11_input = vec_extract(state, add(mul(lane, 16), 7)) : bits<8>;
+        let s11 = lut aes_sbox(s11_input) : bits<8>;
+        let substituted = vec_insert(substituted, s11, 11);
+        let s12_input = vec_extract(state, add(mul(lane, 16), 12)) : bits<8>;
+        let s12 = lut aes_sbox(s12_input) : bits<8>;
+        let substituted = vec_insert(substituted, s12, 12);
+        let s13_input = vec_extract(state, add(mul(lane, 16), 1)) : bits<8>;
+        let s13 = lut aes_sbox(s13_input) : bits<8>;
+        let substituted = vec_insert(substituted, s13, 13);
+        let s14_input = vec_extract(state, add(mul(lane, 16), 6)) : bits<8>;
+        let s14 = lut aes_sbox(s14_input) : bits<8>;
+        let substituted = vec_insert(substituted, s14, 14);
+        let s15_input = vec_extract(state, add(mul(lane, 16), 11)) : bits<8>;
+        let s15 = lut aes_sbox(s15_input) : bits<8>;
+        let substituted = vec_insert(substituted, s15, 15);
+        let lane_key = vec_extract(key, lane) : bits<128>;
+        let lane_result = binop xor(substituted, lane_key) : bits<128>;
+        let result = vec_insert(result, lane_result, lane);
+    }
+    write masked operand 0 <- result lanes(128, shr(operand_width(0), 7));
+    finish fallthrough;
+}
+
+template vaesdec() {
+    let state = read operand 1 : bits<operand_width(0)>;
+    let key = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 7) {
+        let base = const mul(lane, 16) : bits<32>;
+        let state_lane = vec_extract(state, lane) : bits<128>;
+        let substituted = const 0 : bits<128>;
+        let s0_input = vec_extract(state_lane, 0) : bits<8>;
+        let s0 = lut aes_inv_sbox(s0_input) : bits<8>;
+        let substituted = vec_insert(substituted, s0, 0);
+        let s1_input = vec_extract(state_lane, 13) : bits<8>;
+        let s1 = lut aes_inv_sbox(s1_input) : bits<8>;
+        let substituted = vec_insert(substituted, s1, 1);
+        let s2_input = vec_extract(state_lane, 10) : bits<8>;
+        let s2 = lut aes_inv_sbox(s2_input) : bits<8>;
+        let substituted = vec_insert(substituted, s2, 2);
+        let s3_input = vec_extract(state_lane, 7) : bits<8>;
+        let s3 = lut aes_inv_sbox(s3_input) : bits<8>;
+        let substituted = vec_insert(substituted, s3, 3);
+        let s4_input = vec_extract(state_lane, 4) : bits<8>;
+        let s4 = lut aes_inv_sbox(s4_input) : bits<8>;
+        let substituted = vec_insert(substituted, s4, 4);
+        let s5_input = vec_extract(state_lane, 1) : bits<8>;
+        let s5 = lut aes_inv_sbox(s5_input) : bits<8>;
+        let substituted = vec_insert(substituted, s5, 5);
+        let s6_input = vec_extract(state_lane, 14) : bits<8>;
+        let s6 = lut aes_inv_sbox(s6_input) : bits<8>;
+        let substituted = vec_insert(substituted, s6, 6);
+        let s7_input = vec_extract(state_lane, 11) : bits<8>;
+        let s7 = lut aes_inv_sbox(s7_input) : bits<8>;
+        let substituted = vec_insert(substituted, s7, 7);
+        let s8_input = vec_extract(state_lane, 8) : bits<8>;
+        let s8 = lut aes_inv_sbox(s8_input) : bits<8>;
+        let substituted = vec_insert(substituted, s8, 8);
+        let s9_input = vec_extract(state_lane, 5) : bits<8>;
+        let s9 = lut aes_inv_sbox(s9_input) : bits<8>;
+        let substituted = vec_insert(substituted, s9, 9);
+        let s10_input = vec_extract(state_lane, 2) : bits<8>;
+        let s10 = lut aes_inv_sbox(s10_input) : bits<8>;
+        let substituted = vec_insert(substituted, s10, 10);
+        let s11_input = vec_extract(state_lane, 15) : bits<8>;
+        let s11 = lut aes_inv_sbox(s11_input) : bits<8>;
+        let substituted = vec_insert(substituted, s11, 11);
+        let s12_input = vec_extract(state_lane, 12) : bits<8>;
+        let s12 = lut aes_inv_sbox(s12_input) : bits<8>;
+        let substituted = vec_insert(substituted, s12, 12);
+        let s13_input = vec_extract(state_lane, 9) : bits<8>;
+        let s13 = lut aes_inv_sbox(s13_input) : bits<8>;
+        let substituted = vec_insert(substituted, s13, 13);
+        let s14_input = vec_extract(state_lane, 6) : bits<8>;
+        let s14 = lut aes_inv_sbox(s14_input) : bits<8>;
+        let substituted = vec_insert(substituted, s14, 14);
+        let s15_input = vec_extract(state_lane, 3) : bits<8>;
+        let s15 = lut aes_inv_sbox(s15_input) : bits<8>;
+        let substituted = vec_insert(substituted, s15, 15);
+        let one = const 1 : bits<8>;
+        let seven = const 7 : bits<8>;
+        let polynomial = const 27 : bits<8>;
+        let parts = const 0 : bits<512>;
+        static for byte_lane in 0 .. 16 {
+            let byte = vec_extract(substituted, byte_lane) : bits<8>;
+            let high = binop lshr(byte, seven) : bits<8>;
+            let mask = unop neg(high) : bits<8>;
+            let shifted = binop shl(byte, one) : bits<8>;
+            let reduction = binop and(polynomial, mask) : bits<8>;
+            let x2 = binop xor(shifted, reduction) : bits<8>;
+            let high = binop lshr(x2, seven) : bits<8>;
+            let mask = unop neg(high) : bits<8>;
+            let shifted = binop shl(x2, one) : bits<8>;
+            let reduction = binop and(polynomial, mask) : bits<8>;
+            let x4 = binop xor(shifted, reduction) : bits<8>;
+            let high = binop lshr(x4, seven) : bits<8>;
+            let mask = unop neg(high) : bits<8>;
+            let shifted = binop shl(x4, one) : bits<8>;
+            let reduction = binop and(polynomial, mask) : bits<8>;
+            let x8 = binop xor(shifted, reduction) : bits<8>;
+            let e = binop xor(x8, x4) : bits<8>;
+            let e = binop xor(e, x2) : bits<8>;
+            let b = binop xor(x8, x2) : bits<8>;
+            let b = binop xor(b, byte) : bits<8>;
+            let d = binop xor(x8, x4) : bits<8>;
+            let d = binop xor(d, byte) : bits<8>;
+            let n9 = binop xor(x8, byte) : bits<8>;
+            let parts = vec_insert(parts, e, byte_lane);
+            let parts = vec_insert(parts, b, add(byte_lane, 16));
+            let parts = vec_insert(parts, d, add(byte_lane, 32));
+            let parts = vec_insert(parts, n9, add(byte_lane, 48));
+        }
+        let mixed = const 0 : bits<128>;
+        static for column in 0 .. 4 {
+            let e0 = vec_extract(parts, add(mul(column, 4), 0)) : bits<8>;
+            let b1 = vec_extract(parts, add(mul(column, 4), 17)) : bits<8>;
+            let d2 = vec_extract(parts, add(mul(column, 4), 34)) : bits<8>;
+            let n9_3 = vec_extract(parts, add(mul(column, 4), 51)) : bits<8>;
+            let out0 = binop xor(e0, b1) : bits<8>;
+            let out0 = binop xor(out0, d2) : bits<8>;
+            let out0 = binop xor(out0, n9_3) : bits<8>;
+            let mixed = vec_insert(mixed, out0, add(mul(column, 4), 0));
+            let n9_0 = vec_extract(parts, add(mul(column, 4), 48)) : bits<8>;
+            let e1 = vec_extract(parts, add(mul(column, 4), 1)) : bits<8>;
+            let b2 = vec_extract(parts, add(mul(column, 4), 18)) : bits<8>;
+            let d3 = vec_extract(parts, add(mul(column, 4), 35)) : bits<8>;
+            let out1 = binop xor(n9_0, e1) : bits<8>;
+            let out1 = binop xor(out1, b2) : bits<8>;
+            let out1 = binop xor(out1, d3) : bits<8>;
+            let mixed = vec_insert(mixed, out1, add(mul(column, 4), 1));
+            let d0 = vec_extract(parts, add(mul(column, 4), 32)) : bits<8>;
+            let n9_1 = vec_extract(parts, add(mul(column, 4), 49)) : bits<8>;
+            let e2 = vec_extract(parts, add(mul(column, 4), 2)) : bits<8>;
+            let b3 = vec_extract(parts, add(mul(column, 4), 19)) : bits<8>;
+            let out2 = binop xor(d0, n9_1) : bits<8>;
+            let out2 = binop xor(out2, e2) : bits<8>;
+            let out2 = binop xor(out2, b3) : bits<8>;
+            let mixed = vec_insert(mixed, out2, add(mul(column, 4), 2));
+            let b0 = vec_extract(parts, add(mul(column, 4), 16)) : bits<8>;
+            let d1 = vec_extract(parts, add(mul(column, 4), 33)) : bits<8>;
+            let n9_2 = vec_extract(parts, add(mul(column, 4), 50)) : bits<8>;
+            let e3 = vec_extract(parts, add(mul(column, 4), 3)) : bits<8>;
+            let out3 = binop xor(b0, d1) : bits<8>;
+            let out3 = binop xor(out3, n9_2) : bits<8>;
+            let out3 = binop xor(out3, e3) : bits<8>;
+            let mixed = vec_insert(mixed, out3, add(mul(column, 4), 3));
+        }
+        let lane_key = vec_extract(key, lane) : bits<128>;
+        let lane_result = binop xor(mixed, lane_key) : bits<128>;
+        let result = vec_insert(result, lane_result, lane);
+    }
+    write masked operand 0 <- result lanes(128, shr(operand_width(0), 7));
+    finish fallthrough;
+}
+
+template vaesdeclast() {
+    let state = read operand 1 : bits<operand_width(0)>;
+    let key = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 7) {
+        let state_lane = vec_extract(state, lane) : bits<128>;
+        let substituted = const 0 : bits<128>;
+        let s0_input = vec_extract(state_lane, 0) : bits<8>;
+        let s0 = lut aes_inv_sbox(s0_input) : bits<8>;
+        let substituted = vec_insert(substituted, s0, 0);
+        let s1_input = vec_extract(state_lane, 13) : bits<8>;
+        let s1 = lut aes_inv_sbox(s1_input) : bits<8>;
+        let substituted = vec_insert(substituted, s1, 1);
+        let s2_input = vec_extract(state_lane, 10) : bits<8>;
+        let s2 = lut aes_inv_sbox(s2_input) : bits<8>;
+        let substituted = vec_insert(substituted, s2, 2);
+        let s3_input = vec_extract(state_lane, 7) : bits<8>;
+        let s3 = lut aes_inv_sbox(s3_input) : bits<8>;
+        let substituted = vec_insert(substituted, s3, 3);
+        let s4_input = vec_extract(state_lane, 4) : bits<8>;
+        let s4 = lut aes_inv_sbox(s4_input) : bits<8>;
+        let substituted = vec_insert(substituted, s4, 4);
+        let s5_input = vec_extract(state_lane, 1) : bits<8>;
+        let s5 = lut aes_inv_sbox(s5_input) : bits<8>;
+        let substituted = vec_insert(substituted, s5, 5);
+        let s6_input = vec_extract(state_lane, 14) : bits<8>;
+        let s6 = lut aes_inv_sbox(s6_input) : bits<8>;
+        let substituted = vec_insert(substituted, s6, 6);
+        let s7_input = vec_extract(state_lane, 11) : bits<8>;
+        let s7 = lut aes_inv_sbox(s7_input) : bits<8>;
+        let substituted = vec_insert(substituted, s7, 7);
+        let s8_input = vec_extract(state_lane, 8) : bits<8>;
+        let s8 = lut aes_inv_sbox(s8_input) : bits<8>;
+        let substituted = vec_insert(substituted, s8, 8);
+        let s9_input = vec_extract(state_lane, 5) : bits<8>;
+        let s9 = lut aes_inv_sbox(s9_input) : bits<8>;
+        let substituted = vec_insert(substituted, s9, 9);
+        let s10_input = vec_extract(state_lane, 2) : bits<8>;
+        let s10 = lut aes_inv_sbox(s10_input) : bits<8>;
+        let substituted = vec_insert(substituted, s10, 10);
+        let s11_input = vec_extract(state_lane, 15) : bits<8>;
+        let s11 = lut aes_inv_sbox(s11_input) : bits<8>;
+        let substituted = vec_insert(substituted, s11, 11);
+        let s12_input = vec_extract(state_lane, 12) : bits<8>;
+        let s12 = lut aes_inv_sbox(s12_input) : bits<8>;
+        let substituted = vec_insert(substituted, s12, 12);
+        let s13_input = vec_extract(state_lane, 9) : bits<8>;
+        let s13 = lut aes_inv_sbox(s13_input) : bits<8>;
+        let substituted = vec_insert(substituted, s13, 13);
+        let s14_input = vec_extract(state_lane, 6) : bits<8>;
+        let s14 = lut aes_inv_sbox(s14_input) : bits<8>;
+        let substituted = vec_insert(substituted, s14, 14);
+        let s15_input = vec_extract(state_lane, 3) : bits<8>;
+        let s15 = lut aes_inv_sbox(s15_input) : bits<8>;
+        let substituted = vec_insert(substituted, s15, 15);
+        let lane_key = vec_extract(key, lane) : bits<128>;
+        let lane_result = binop xor(substituted, lane_key) : bits<128>;
+        let result = vec_insert(result, lane_result, lane);
+    }
+    write masked operand 0 <- result lanes(128, shr(operand_width(0), 7));
+    finish fallthrough;
+}
+
+template aeskeygenassist() {
+    let source = read operand 1 : bits<128>;
+    let round = const imm_of_operand(2) : bits<32>;
+    let result = const 0 : bits<128>;
+    let word0 = const 0 : bits<32>;
+    static for lane in 0 .. 4 {
+        let byte = vec_extract(source, add(4, lane)) : bits<8>;
+        let sub = lut aes_sbox(byte) : bits<8>;
+        let wide = zext(sub) : bits<32>;
+        let shift = const mul(8, lane) : bits<32>;
+        let shifted = binop shl(wide, shift) : bits<32>;
+        let word0 = binop or(word0, shifted) : bits<32>;
+    }
+    let result = vec_insert(result, word0, 0);
+    let eight = const 8 : bits<32>;
+    let rotated = binop ror(word0, eight) : bits<32>;
+    let result1 = binop xor(rotated, round) : bits<32>;
+    let result = vec_insert(result, result1, 1);
+    let word2 = const 0 : bits<32>;
+    static for lane in 0 .. 4 {
+        let byte = vec_extract(source, add(12, lane)) : bits<8>;
+        let sub = lut aes_sbox(byte) : bits<8>;
+        let wide = zext(sub) : bits<32>;
+        let shift = const mul(8, lane) : bits<32>;
+        let shifted = binop shl(wide, shift) : bits<32>;
+        let word2 = binop or(word2, shifted) : bits<32>;
+    }
+    let result = vec_insert(result, word2, 2);
+    let rotated2 = binop ror(word2, eight) : bits<32>;
+    let result3 = binop xor(rotated2, round) : bits<32>;
+    let result = vec_insert(result, result3, 3);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template aesimc() {
+    let source = read operand 1 : bits<128>;
+    let one_byte = const 1 : bits<8>;
+    let seven = const 7 : bits<8>;
+    let modulus = const 27 : bits<8>;
+    let ev = const 0 : bits<128>;
+    let bv = const 0 : bits<128>;
+    let dv = const 0 : bits<128>;
+    let n9v = const 0 : bits<128>;
+
+    static for lane in 0 .. 16 {
+        let byte = vec_extract(source, lane) : bits<8>;
+        let high_shift = binop lshr(byte, seven) : bits<8>;
+        let high_mask = unop neg(high_shift) : bits<8>;
+        let x2 = binop shl(byte, one_byte) : bits<8>;
+        let reduction = binop and(modulus, high_mask) : bits<8>;
+        let x2 = binop xor(x2, reduction) : bits<8>;
+        let high_shift = binop lshr(x2, seven) : bits<8>;
+        let high_mask = unop neg(high_shift) : bits<8>;
+        let x4 = binop shl(x2, one_byte) : bits<8>;
+        let reduction = binop and(modulus, high_mask) : bits<8>;
+        let x4 = binop xor(x4, reduction) : bits<8>;
+        let high_shift = binop lshr(x4, seven) : bits<8>;
+        let high_mask = unop neg(high_shift) : bits<8>;
+        let x8 = binop shl(x4, one_byte) : bits<8>;
+        let reduction = binop and(modulus, high_mask) : bits<8>;
+        let x8 = binop xor(x8, reduction) : bits<8>;
+        let e = binop xor(x8, x4) : bits<8>;
+        let e = binop xor(e, x2) : bits<8>;
+        let b = binop xor(x8, x2) : bits<8>;
+        let b = binop xor(b, byte) : bits<8>;
+        let d = binop xor(x8, x4) : bits<8>;
+        let d = binop xor(d, byte) : bits<8>;
+        let n9 = binop xor(x8, byte) : bits<8>;
+        let ev = vec_insert(ev, e, lane);
+        let bv = vec_insert(bv, b, lane);
+        let dv = vec_insert(dv, d, lane);
+        let n9v = vec_insert(n9v, n9, lane);
+    }
+
+    let result = const 0 : bits<128>;
+    static for column in 0 .. 4 {
+        let out0 = vec_extract(ev, add(mul(column, 4), 0)) : bits<8>;
+        let out1 = vec_extract(bv, add(mul(column, 4), 1)) : bits<8>;
+        let out2 = vec_extract(dv, add(mul(column, 4), 2)) : bits<8>;
+        let out3 = vec_extract(n9v, add(mul(column, 4), 3)) : bits<8>;
+        let value = binop xor(out0, out1) : bits<8>;
+        let value = binop xor(value, out2) : bits<8>;
+        let value = binop xor(value, out3) : bits<8>;
+        let result = vec_insert(result, value, add(mul(column, 4), 0));
+
+        let out0 = vec_extract(n9v, add(mul(column, 4), 0)) : bits<8>;
+        let out1 = vec_extract(ev, add(mul(column, 4), 1)) : bits<8>;
+        let out2 = vec_extract(bv, add(mul(column, 4), 2)) : bits<8>;
+        let out3 = vec_extract(dv, add(mul(column, 4), 3)) : bits<8>;
+        let value = binop xor(out0, out1) : bits<8>;
+        let value = binop xor(value, out2) : bits<8>;
+        let value = binop xor(value, out3) : bits<8>;
+        let result = vec_insert(result, value, add(mul(column, 4), 1));
+
+        let out0 = vec_extract(dv, add(mul(column, 4), 0)) : bits<8>;
+        let out1 = vec_extract(n9v, add(mul(column, 4), 1)) : bits<8>;
+        let out2 = vec_extract(ev, add(mul(column, 4), 2)) : bits<8>;
+        let out3 = vec_extract(bv, add(mul(column, 4), 3)) : bits<8>;
+        let value = binop xor(out0, out1) : bits<8>;
+        let value = binop xor(value, out2) : bits<8>;
+        let value = binop xor(value, out3) : bits<8>;
+        let result = vec_insert(result, value, add(mul(column, 4), 2));
+
+        let out0 = vec_extract(bv, add(mul(column, 4), 0)) : bits<8>;
+        let out1 = vec_extract(dv, add(mul(column, 4), 1)) : bits<8>;
+        let out2 = vec_extract(n9v, add(mul(column, 4), 2)) : bits<8>;
+        let out3 = vec_extract(ev, add(mul(column, 4), 3)) : bits<8>;
+        let value = binop xor(out0, out1) : bits<8>;
+        let value = binop xor(value, out2) : bits<8>;
+        let value = binop xor(value, out3) : bits<8>;
+        let result = vec_insert(result, value, add(mul(column, 4), 3));
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program CRC32 route "CRC32" = crc32();
+program SHA1NEXTE route "SHA1NEXTE" = sha1_nexte();
+program SHA1MSG1 route "SHA1MSG1" = sha1_msg1();
+program SHA1MSG2 route "SHA1MSG2" = sha1_msg2();
+program SHA1RNDS4 route "SHA1RNDS4" = sha1_rounds4();
+program SHA256MSG1 route "SHA256MSG1" = sha256_msg1();
+program SHA256MSG2 route "SHA256MSG2" = sha256_msg2();
+program SHA256RNDS2 route "SHA256RNDS2" = sha256_rounds2();
+program AESENC route "AESENC" = aesenc();
+program AESENCLAST route "AESENCLAST" = aesenclast();
+program AESDEC route "AESDEC" = aesdec();
+program AESDECLAST route "AESDECLAST" = aesdeclast();
+program AESIMC route "AESIMC" = aesimc();
+program AESKEYGENASSIST route "AESKEYGENASSIST" = aeskeygenassist();
+program VAESENC route "VAESENC" = vaesenc();
+program VAESENCLAST route "VAESENCLAST" = vaesenclast();
+program VAESDEC route "VAESDEC" = vaesdec();
+program VAESDECLAST route "VAESDECLAST" = vaesdeclast();
+program VAESIMC route "VAESIMC" = aesimc();
+program VAESKEYGENASSIST route "VAESKEYGENASSIST" = aeskeygenassist();
+form AESENC_XMM_XMMM128 for AESENC {
+    decoder "Aesenc_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(aes);
+    lowering crypto;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form AESENCLAST_XMM_XMMM128 for AESENCLAST {
+    decoder "Aesenclast_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(aes);
+    lowering crypto;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form AESDEC_XMM_XMMM128 for AESDEC {
+    decoder "Aesdec_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(aes);
+    lowering crypto;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form AESDECLAST_XMM_XMMM128 for AESDECLAST {
+    decoder "Aesdeclast_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(aes);
+    lowering crypto;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form AESIMC_XMM_XMMM128 for AESIMC {
+    decoder "Aesimc_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(aes);
+    lowering crypto;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form AESKEYGENASSIST_XMM_XMMM128_IMM8 for AESKEYGENASSIST {
+    decoder "Aeskeygenassist_xmm_xmmm128_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(aes);
+    lowering crypto;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    operand 2 read imm any : bits<8>;
+}
+form SHA1NEXTE_XMM_XMMM128 for SHA1NEXTE {
+    decoder "Sha1nexte_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sha);
+    lowering crypto;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form SHA1MSG1_XMM_XMMM128 for SHA1MSG1 {
+    decoder "Sha1msg1_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sha);
+    lowering crypto;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form SHA1MSG2_XMM_XMMM128 for SHA1MSG2 {
+    decoder "Sha1msg2_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sha);
+    lowering crypto;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form SHA256MSG1_XMM_XMMM128 for SHA256MSG1 {
+    decoder "Sha256msg1_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sha);
+    lowering crypto;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form SHA256MSG2_XMM_XMMM128 for SHA256MSG2 {
+    decoder "Sha256msg2_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sha);
+    lowering crypto;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form SHA1RNDS4_XMM_XMMM128_IMM8 for SHA1RNDS4 {
+    decoder "Sha1rnds4_xmm_xmmm128_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sha);
+    lowering crypto;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    operand 2 read imm any : bits<8>;
+}
+form SHA256RNDS2_XMM_XMMM128 for SHA256RNDS2 {
+    decoder "Sha256rnds2_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sha);
+    lowering crypto;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "VEC0" reg read vector : bits<128>;
+}
+form VAESENC_XMM_XMM_XMMM128 for VAESENC {
+    decoder "VEX_Vaesenc_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(aes, avx);
+    lowering crypto;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<256> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VAESENC_YMM_YMM_YMMM256 for VAESENC {
+    decoder "VEX_Vaesenc_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx, vaes);
+    lowering crypto;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VAESENCLAST_XMM_XMM_XMMM128 for VAESENCLAST {
+    decoder "VEX_Vaesenclast_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(aes, avx);
+    lowering crypto;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<256> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VAESENCLAST_YMM_YMM_YMMM256 for VAESENCLAST {
+    decoder "VEX_Vaesenclast_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx, vaes);
+    lowering crypto;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VAESDEC_XMM_XMM_XMMM128 for VAESDEC {
+    decoder "VEX_Vaesdec_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(aes, avx);
+    lowering crypto;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<256> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VAESDEC_YMM_YMM_YMMM256 for VAESDEC {
+    decoder "VEX_Vaesdec_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx, vaes);
+    lowering crypto;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VAESDECLAST_XMM_XMM_XMMM128 for VAESDECLAST {
+    decoder "VEX_Vaesdeclast_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(aes, avx);
+    lowering crypto;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<256> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VAESDECLAST_YMM_YMM_YMMM256 for VAESDECLAST {
+    decoder "VEX_Vaesdeclast_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx, vaes);
+    lowering crypto;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VAESIMC_XMM_XMMM128 for VAESIMC {
+    decoder "VEX_Vaesimc_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(aes, avx);
+    lowering crypto;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<256> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VAESKEYGENASSIST_XMM_XMMM128_IMM8 for VAESKEYGENASSIST {
+    decoder "VEX_Vaeskeygenassist_xmm_xmmm128_imm8";
+    family vex;
+    modes(32, 64);
+    features(aes, avx);
+    lowering crypto;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<256> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+// EVEX VAES forms use the same per-128-bit AES transform as the VEX forms, with
+// EVEX upper-lane clearing.  They support no masking at all — the SDM requires
+// EVEX.aaa = 0 for VAESENC/VAESENCLAST/VAESDEC/VAESDECLAST, which is why their
+// decoder identities carry no `_k1z` segment — so they declare no `mask` field.
+form VAESENC_EVEX_XMM_XMM_XMMM128 for VAESENC {
+    decoder "EVEX_Vaesenc_xmm_xmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, vaes);
+    lowering crypto;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VAESENC_EVEX_YMM_YMM_YMMM256 for VAESENC {
+    decoder "EVEX_Vaesenc_ymm_ymm_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, vaes);
+    lowering crypto;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VAESENC_EVEX_ZMM_ZMM_ZMMM512 for VAESENC {
+    decoder "EVEX_Vaesenc_zmm_zmm_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512f, vaes);
+    lowering crypto;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VAESENCLAST_EVEX_XMM_XMM_XMMM128 for VAESENCLAST {
+    decoder "EVEX_Vaesenclast_xmm_xmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, vaes);
+    lowering crypto;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VAESENCLAST_EVEX_YMM_YMM_YMMM256 for VAESENCLAST {
+    decoder "EVEX_Vaesenclast_ymm_ymm_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, vaes);
+    lowering crypto;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VAESENCLAST_EVEX_ZMM_ZMM_ZMMM512 for VAESENCLAST {
+    decoder "EVEX_Vaesenclast_zmm_zmm_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512f, vaes);
+    lowering crypto;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VAESDEC_EVEX_XMM_XMM_XMMM128 for VAESDEC {
+    decoder "EVEX_Vaesdec_xmm_xmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, vaes);
+    lowering crypto;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VAESDEC_EVEX_YMM_YMM_YMMM256 for VAESDEC {
+    decoder "EVEX_Vaesdec_ymm_ymm_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, vaes);
+    lowering crypto;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VAESDEC_EVEX_ZMM_ZMM_ZMMM512 for VAESDEC {
+    decoder "EVEX_Vaesdec_zmm_zmm_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512f, vaes);
+    lowering crypto;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VAESDECLAST_EVEX_XMM_XMM_XMMM128 for VAESDECLAST {
+    decoder "EVEX_Vaesdeclast_xmm_xmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, vaes);
+    lowering crypto;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VAESDECLAST_EVEX_YMM_YMM_YMMM256 for VAESDECLAST {
+    decoder "EVEX_Vaesdeclast_ymm_ymm_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, vaes);
+    lowering crypto;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VAESDECLAST_EVEX_ZMM_ZMM_ZMMM512 for VAESDECLAST {
+    decoder "EVEX_Vaesdeclast_zmm_zmm_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512f, vaes);
+    lowering crypto;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form CRC32_R32_RM8 for CRC32 {
+    decoder "Crc32_r32_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_2);
+    lowering crypto;
+    operand 0 read_write reg gpr : bits<32>;
+    operand 1 read rm gpr : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CRC32_R64_RM8 for CRC32 {
+    decoder "Crc32_r64_rm8";
+    family legacy;
+    modes(64);
+    features(sse4_2);
+    lowering crypto;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CRC32_R32_RM16 for CRC32 {
+    decoder "Crc32_r32_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_2);
+    lowering crypto;
+    operand 0 read_write reg gpr : bits<32>;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CRC32_R32_RM32 for CRC32 {
+    decoder "Crc32_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_2);
+    lowering crypto;
+    operand 0 read_write reg gpr : bits<32>;
+    operand 1 read rm gpr : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CRC32_R64_RM64 for CRC32 {
+    decoder "Crc32_r64_rm64";
+    family legacy;
+    modes(64);
+    features(sse4_2);
+    lowering crypto;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}

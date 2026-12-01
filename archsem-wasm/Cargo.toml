@@ -1,0 +1,60 @@
+[package]
+name = "archsem-wasm"
+version = "0.1.0"
+description = "WebAssembly module/function decoding and ASEM-authored lifting for archsem"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/archsem-wasm"
+
+[features]
+default = ["wasm"]
+wasm = ["dep:archsem-core", "dep:archsem-ir", "dep:fwasm"]
+
+[dependencies]
+archsem-core = { workspace = true, optional = true }
+archsem-ir = { workspace = true, optional = true }
+fwasm = { workspace = true, optional = true }
+
+[dev-dependencies]
+archsem-record.workspace = true
+archsem-ref.workspace = true
+# Path-only (no version): archsem-lang is unpublished, so cargo strips this on publish.
+archsem-lang = { path = "../archsem-lang" }
+
+[[test]]
+name = "asem_parity"
+required-features = ["wasm"]
+
+[[test]]
+name = "cfg_support"
+required-features = ["wasm"]
+
+[[test]]
+name = "conditions"
+required-features = ["wasm"]
+
+[[test]]
+name = "module_support"
+required-features = ["wasm"]
+
+[[test]]
+name = "name_section"
+required-features = ["wasm"]
+
+[[test]]
+name = "trapping_arithmetic"
+required-features = ["wasm"]
+
+[[test]]
+name = "large_immediates"
+required-features = ["wasm"]
+
+[package.metadata.docs.rs]
+features = ["wasm"]

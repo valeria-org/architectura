@@ -1,0 +1,45 @@
+language asem 1.0;
+module x86.psadbw;
+
+// PSADBW: two independent sums of eight unsigned byte absolute differences.
+// This reproduces the single 16-slot PSADBW program from
+// archsem-x86/src/programs.rs exactly, including the two accumulator rebinds
+// and the final word inserts at lanes 0 and 4.
+template psadbw() {
+    let lhs = read operand 0 : bits<128>;
+    let rhs = read operand 1 : bits<128>;
+    let result = const 0 : bits<128>;
+    let sum0 = const 0 : bits<16>;
+    let sum1 = const 0 : bits<16>;
+    static for lane in 0 .. 16 {
+        let a = vec_extract(lhs, lane) : bits<8>;
+        let b = vec_extract(rhs, lane) : bits<8>;
+        let a_minus_b = binop sub_sat_u(a, b) : bits<8>;
+        let b_minus_a = binop sub_sat_u(b, a) : bits<8>;
+        let difference = binop add(a_minus_b, b_minus_a) : bits<8>;
+        let widened = zext(difference) : bits<16>;
+        let lane_index = const lane : bits<16>;
+        let group_width = const 8 : bits<16>;
+        let first_group = cmp ult(lane_index, group_width);
+        let sum0_next = binop add(sum0, widened) : bits<16>;
+        let sum1_next = binop add(sum1, widened) : bits<16>;
+        let sum0 = select(first_group, sum0_next, sum0);
+        let sum1 = select(first_group, sum1, sum1_next);
+    }
+    let result = vec_insert(result, sum0, 0);
+    let result = vec_insert(result, sum1, 4);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program PSADBW route "PSADBW" = psadbw();
+
+form PSADBW_XMM_XMMM128 for PSADBW {
+    decoder "Psadbw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_sum_abs_diff;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}

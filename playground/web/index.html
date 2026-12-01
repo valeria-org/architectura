@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Architectura Bytecode Explorer</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand-mark" aria-hidden="true">λ</div>
+      <div>
+        <h1 class="brand-title">Architectura Bytecode Explorer</h1>
+        <p class="brand-subtitle">Interactive WebAssembly lifter, simplifier, and bit-level semantic analyzer</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span id="wasm-status" class="status-badge status-loading">Loading Wasm…</span>
+      <button id="share-btn" class="btn btn-secondary" type="button" title="Copy permalink with current architecture, base address, and bytecode">
+        Share Link
+      </button>
+      <a class="btn btn-ghost" href="./book/index.html" target="_blank" rel="noopener">Documentation Book</a>
+      <a class="btn btn-ghost" href="https://github.com/valeria-org/architectura" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <aside class="input-panel card">
+      <div class="panel-header">
+        <h2>Bytecode Input</h2>
+        <span class="hint">Live-lifts on edit</span>
+      </div>
+
+      <div class="field-grid">
+        <label class="field">
+          <span>Architecture</span>
+          <select id="arch-select">
+            <option value="x86_64">x86-64 (LONG64)</option>
+            <option value="x86_32">x86-32 (PROT32)</option>
+            <option value="x86_16">x86-16 (REAL16)</option>
+            <option value="aarch64">AArch64 (A64)</option>
+            <option value="evm">EVM (Osaka CFG)</option>
+            <option value="wasm">WebAssembly (Module / Body)</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span>Base Address</span>
+          <input id="base-input" type="text" value="0x401000" spellcheck="false" autocomplete="off" />
+        </label>
+      </div>
+
+      <label class="field">
+        <span>Curated Presets</span>
+        <select id="preset-select"></select>
+      </label>
+
+      <label class="field field-grow">
+        <div class="field-label-row">
+          <span>Hex Bytecode</span>
+          <span id="byte-counter" class="mono muted">0 bytes</span>
+        </div>
+        <textarea
+          id="hex-input"
+          spellcheck="false"
+          autocomplete="off"
+          placeholder="Enter hex bytes (supports spaces, newlines, 0x prefixes, # or // comments)…"
+        ></textarea>
+      </label>
+
+      <div class="input-actions">
+        <button id="analyze-btn" class="btn btn-primary" type="button">Lift &amp; Analyze</button>
+        <button id="clear-btn" class="btn btn-ghost" type="button">Clear</button>
+      </div>
+
+      <div id="error-banner" class="banner banner-error hidden" role="alert"></div>
+      <div id="note-banner" class="banner banner-info hidden"></div>
+
+      <div class="stream-list-section">
+        <div class="panel-header">
+          <h3>Decoded Instructions</h3>
+          <span id="insn-count-badge" class="pill">0</span>
+        </div>
+        <div id="instruction-list" class="instruction-list"></div>
+      </div>
+    </aside>
+
+    <section class="inspector-column">
+      <div class="summary-strip" id="summary-strip">
+        <div class="kpi card">
+          <span class="kpi-label">Mode / Target</span>
+          <strong class="kpi-value" id="kpi-mode">—</strong>
+        </div>
+        <div class="kpi card">
+          <span class="kpi-label">Lifted Instructions</span>
+          <strong class="kpi-value" id="kpi-lifted">—</strong>
+        </div>
+        <div class="kpi card">
+          <span class="kpi-label">RTL Nodes (Raw → Simp)</span>
+          <strong class="kpi-value" id="kpi-nodes">—</strong>
+        </div>
+        <div class="kpi card">
+          <span class="kpi-label">Simplifier Rules Fired</span>
+          <strong class="kpi-value" id="kpi-rules">—</strong>
+        </div>
+      </div>
+
+      <div id="cfg-strip" class="card cfg-strip hidden">
+        <div class="panel-header">
+          <h3>Recovered CFG Blocks</h3>
+          <span id="cfg-block-count" class="pill">0</span>
+        </div>
+        <div id="cfg-blocks" class="cfg-blocks"></div>
+      </div>
+
+      <div id="inspector-empty" class="card empty-state">
+        <p>Select or enter bytecode on the left to inspect lifted RTL, simplification rewrites, known bits, demanded bits, register bit effects, semantic fidelity, and underlying <code>SemProgram</code> micro-ops.</p>
+      </div>
+
+      <div id="inspector-panel" class="card inspector-panel hidden">
+        <div class="insn-banner" id="insn-banner"></div>
+
+        <nav class="tabs" role="tablist" aria-label="Inspection views">
+          <button class="tab active" data-tab="ir" role="tab" aria-selected="true" type="button">
+            Lifted IR (Simplified vs Raw)
+          </button>
+          <button class="tab" data-tab="known" role="tab" aria-selected="false" type="button">
+            Known Bits &amp; Ranges
+          </button>
+          <button class="tab" data-tab="demand" role="tab" aria-selected="false" type="button">
+            Demanded Bits &amp; Register Effects
+          </button>
+          <button class="tab" data-tab="fidelity" role="tab" aria-selected="false" type="button">
+            Fidelity, Effects &amp; SemProgram
+          </button>
+        </nav>
+
+        <div id="tab-ir" class="tab-content active" role="tabpanel"></div>
+        <div id="tab-known" class="tab-content" role="tabpanel"></div>
+        <div id="tab-demand" class="tab-content" role="tabpanel"></div>
+        <div id="tab-fidelity" class="tab-content" role="tabpanel"></div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,89 @@
+language asem 1.0;
+module arm64.neon_integer_estimate;
+
+// Integer estimates have a prescribed bucket result and preserve FPSR/QC.
+
+// UnsignedRecipEstimate over `lanes` 32-bit elements of `source` into `result`.
+// The SVE forms (sve_fp_special.asem) expand it per element.
+fragment unsigned_recip_estimate_graph(source: value, result: value, lanes: const, hoisted: const)
+        -> () @retain_slots {
+    let position = const 23 : bits<32>;
+    let threshold = const 256 : bits<32>;
+    let all_ones = const mask(32) : bits<32>;
+    let one = const 1 : bits<32>;
+    let zero = const 0 : bits<32>;
+    // The scalar program hoists this loop-invariant numerator out of its
+    // `lane_count` loop; single-lane callers, which are not hoisted, pass
+    // `hoisted` 1 to place it here instead.
+    static if hoisted { let numerator = const 524288 : bits<32>; }
+    static for lane in 0 .. lanes {
+        let value = vec_extract(source, lane) : bits<32>;
+        let input = binop lshr(value, position) : bits<32>;
+        let below_domain = cmp ult(input, threshold);
+        let doubled = binop shl(input, one) : bits<32>;
+        let denominator = binop add(doubled, one) : bits<32>;
+        let is_zero = cmp eq(denominator, zero);
+        let divisor = select(is_zero, one, denominator);
+        static if eq(hoisted, 0) { let numerator = const 524288 : bits<32>; }
+        let quotient = binop udiv(numerator, divisor) : bits<32>;
+        let rounded = binop add(quotient, one) : bits<32>;
+        let estimate = binop lshr(rounded, one) : bits<32>;
+        let shifted = binop shl(estimate, position) : bits<32>;
+        let out = select(below_domain, all_ones, shifted);
+        let result = vec_insert(result, out, lane);
+    }
+}
+
+// UnsignedRSqrtEstimate over `lanes` 32-bit elements of `source` into `result`.
+fragment unsigned_rsqrt_estimate_graph(source: value, result: value, lanes: const)
+        -> () @retain_slots {
+    let position = const 23 : bits<32>;
+    let threshold = const 128 : bits<32>;
+    let all_ones = const mask(32) : bits<32>;
+    let one = const 1 : bits<32>;
+    let zero = const 0 : bits<32>;
+    static for lane in 0 .. lanes {
+        let value = vec_extract(source, lane) : bits<32>;
+        let input = binop lshr(value, position) : bits<32>;
+        let below_domain = cmp ult(input, threshold);
+        let mask = const 510 : bits<32>;
+        let even_input = binop and(input, mask) : bits<32>;
+        let even_plus_one = binop add(even_input, one) : bits<32>;
+        let high_scale = binop shl(even_plus_one, one) : bits<32>;
+        let doubled = binop shl(input, one) : bits<32>;
+        let low_scale = binop add(doubled, one) : bits<32>;
+        let midpoint = const 256 : bits<32>;
+        let below_midpoint = cmp ult(input, midpoint);
+        let scaled = select(below_midpoint, low_scale, high_scale);
+        let b = const 512 : bits<32>;
+        let limit = const 268435456 : bits<32>;
+        static for bit in 0 .. 9 {
+            let step = const shl(1, sub(8, bit)) : bits<32>;
+            let candidate = binop add(b, step) : bits<32>;
+            let square = binop mul(candidate, candidate) : bits<32>;
+            let product = binop mul(scaled, square) : bits<32>;
+            let within = cmp ult(product, limit);
+            let b = select(within, candidate, b);
+        }
+        let rounded = binop add(b, one) : bits<32>;
+        let estimate = binop lshr(rounded, one) : bits<32>;
+        let shifted = binop shl(estimate, position) : bits<32>;
+        let out = select(below_domain, all_ones, shifted);
+        let result = vec_insert(result, out, lane);
+    }
+}
+
+pattern URECPE {
+    let source = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let result = const 0 : bits<operand_width(0)>;
+    expand unsigned_recip_estimate_graph(source, result, lane_count, 0) -> ();
+    write operand 0 <- result;
+    finish fallthrough;
+}
+pattern URSQRTE {
+    let source = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let result = const 0 : bits<operand_width(0)>;
+    expand unsigned_rsqrt_estimate_graph(source, result, lane_count) -> ();
+    write operand 0 <- result;
+    finish fallthrough;
+}

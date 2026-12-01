@@ -1,0 +1,541 @@
+language asem 1.0;
+module arm64.sve_predicate;
+import "sve_common.asem";
+// Arm 2026-03 pseudocode: PTRUE/PTRUES, PFALSE, SETFFR, RDFFR/RDFFRS,
+// WRFFR, RDVL/RDSVL and ADDVL/ADDPL, plus P/FFR accessors and PredTest:
+// https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+// https://www.scs.stanford.edu/~zyedidia/arm64/shared_pseudocode.html
+// Fixed maximum storage is separate from runtime VL. The guest-state query
+// runs before any architectural writes. P and FFR upper storage may either
+// be zeroed or preserved, explicitly represented by SVEZEROUPPER choices.
+
+pattern PTRUE {
+    let access = const 0 : bits<8>;
+    opaque (vl) = vector_length(access) : bits<16>;
+    let shift3 = const 3 : bits<16>;
+    let pl = binop lshr(vl,shift3) : bits<16>;
+    let active_mask = const 0 : bits<256>;
+    static for lane in 0 .. 256 {
+        let index = const lane : bits<16>;
+        let active = cmp ult(index,pl);
+        let active_mask = vec_insert(active_mask,active,lane);
+    }
+    let esize = const elem_bits : bits<16>;
+    let elements = binop udiv(vl,esize) : bits<16>;
+    // fARM64 elides the default ALL operand.
+    let pattern = const 31 : bits<16>;
+    static if operand_count >= 2 {
+        let pattern = read operand 1 : bits<16>;
+    }
+    let zero = const 0 : bits<16>;
+    let count = const 0 : bits<16>;
+    let code = const 1 : bits<16>;
+    let fixed = const 1 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let code = const 2 : bits<16>;
+    let fixed = const 2 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let code = const 3 : bits<16>;
+    let fixed = const 3 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let code = const 4 : bits<16>;
+    let fixed = const 4 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let code = const 5 : bits<16>;
+    let fixed = const 5 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let code = const 6 : bits<16>;
+    let fixed = const 6 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let code = const 7 : bits<16>;
+    let fixed = const 7 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let code = const 8 : bits<16>;
+    let fixed = const 8 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let code = const 9 : bits<16>;
+    let fixed = const 16 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let code = const 10 : bits<16>;
+    let fixed = const 32 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let code = const 11 : bits<16>;
+    let fixed = const 64 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let code = const 12 : bits<16>;
+    let fixed = const 128 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let code = const 13 : bits<16>;
+    let fixed = const 256 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let pow_code = const 0 : bits<16>;
+    let is_pow = cmp eq(pattern,pow_code);
+    let power = const 1 : bits<16>;
+    let candidate = const 2 : bits<16>;
+    let fits = cmp uge(elements,candidate);
+    let power = select(fits,candidate,power);
+    let candidate = const 4 : bits<16>;
+    let fits = cmp uge(elements,candidate);
+    let power = select(fits,candidate,power);
+    let candidate = const 8 : bits<16>;
+    let fits = cmp uge(elements,candidate);
+    let power = select(fits,candidate,power);
+    let candidate = const 16 : bits<16>;
+    let fits = cmp uge(elements,candidate);
+    let power = select(fits,candidate,power);
+    let candidate = const 32 : bits<16>;
+    let fits = cmp uge(elements,candidate);
+    let power = select(fits,candidate,power);
+    let candidate = const 64 : bits<16>;
+    let fits = cmp uge(elements,candidate);
+    let power = select(fits,candidate,power);
+    let candidate = const 128 : bits<16>;
+    let fits = cmp uge(elements,candidate);
+    let power = select(fits,candidate,power);
+    let candidate = const 256 : bits<16>;
+    let fits = cmp uge(elements,candidate);
+    let power = select(fits,candidate,power);
+    let count = select(is_pow,power,count);
+    let code = const 29 : bits<16>;
+    let divisor = const 4 : bits<16>;
+    let groups = binop udiv(elements,divisor) : bits<16>;
+    let multiple = binop mul(groups,divisor) : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let count = select(matches,multiple,count);
+    let code = const 30 : bits<16>;
+    let divisor = const 3 : bits<16>;
+    let groups = binop udiv(elements,divisor) : bits<16>;
+    let multiple = binop mul(groups,divisor) : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let count = select(matches,multiple,count);
+    let all_code = const 31 : bits<16>;
+    let is_all = cmp eq(pattern,all_code);
+    let count = select(is_all,elements,count);
+    let result = const 0 : bits<256>;
+    static for lane in 0 .. div(2048,elem_bits) {
+        let index = const lane : bits<16>;
+        let bit = cmp ult(index,count);
+        let result = vec_insert(result,bit,mul(lane,div(elem_bits,8)));
+    }
+    let old = read operand 0 : bits<256>;
+    let inactive_mask = unop not(active_mask) : bits<256>;
+    let old_upper = binop and(old,inactive_mask) : bits<256>;
+    let preserved = binop or(result,old_upper) : bits<256>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    let full = select(zero_upper,result,preserved);
+    write operand 0 <- full;
+    finish fallthrough;
+}
+
+pattern PTRUES {
+    let access = const 0 : bits<8>;
+    opaque (vl) = vector_length(access) : bits<16>;
+    let shift3 = const 3 : bits<16>;
+    let pl = binop lshr(vl,shift3) : bits<16>;
+    let active_mask = const 0 : bits<256>;
+    static for lane in 0 .. 256 {
+        let index = const lane : bits<16>;
+        let active = cmp ult(index,pl);
+        let active_mask = vec_insert(active_mask,active,lane);
+    }
+    let esize = const elem_bits : bits<16>;
+    let elements = binop udiv(vl,esize) : bits<16>;
+    let pattern = const 31 : bits<16>;
+    static if operand_count >= 2 {
+        let pattern = read operand 1 : bits<16>;
+    }
+    let zero = const 0 : bits<16>;
+    let count = const 0 : bits<16>;
+    let code = const 1 : bits<16>;
+    let fixed = const 1 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let code = const 2 : bits<16>;
+    let fixed = const 2 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let code = const 3 : bits<16>;
+    let fixed = const 3 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let code = const 4 : bits<16>;
+    let fixed = const 4 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let code = const 5 : bits<16>;
+    let fixed = const 5 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let code = const 6 : bits<16>;
+    let fixed = const 6 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let code = const 7 : bits<16>;
+    let fixed = const 7 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let code = const 8 : bits<16>;
+    let fixed = const 8 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let code = const 9 : bits<16>;
+    let fixed = const 16 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let code = const 10 : bits<16>;
+    let fixed = const 32 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let code = const 11 : bits<16>;
+    let fixed = const 64 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let code = const 12 : bits<16>;
+    let fixed = const 128 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let code = const 13 : bits<16>;
+    let fixed = const 256 : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let fits = cmp uge(elements,fixed);
+    let selected = binop and(matches,fits) : bits<1>;
+    let count = select(selected,fixed,count);
+    let pow_code = const 0 : bits<16>;
+    let is_pow = cmp eq(pattern,pow_code);
+    let power = const 1 : bits<16>;
+    let candidate = const 2 : bits<16>;
+    let fits = cmp uge(elements,candidate);
+    let power = select(fits,candidate,power);
+    let candidate = const 4 : bits<16>;
+    let fits = cmp uge(elements,candidate);
+    let power = select(fits,candidate,power);
+    let candidate = const 8 : bits<16>;
+    let fits = cmp uge(elements,candidate);
+    let power = select(fits,candidate,power);
+    let candidate = const 16 : bits<16>;
+    let fits = cmp uge(elements,candidate);
+    let power = select(fits,candidate,power);
+    let candidate = const 32 : bits<16>;
+    let fits = cmp uge(elements,candidate);
+    let power = select(fits,candidate,power);
+    let candidate = const 64 : bits<16>;
+    let fits = cmp uge(elements,candidate);
+    let power = select(fits,candidate,power);
+    let candidate = const 128 : bits<16>;
+    let fits = cmp uge(elements,candidate);
+    let power = select(fits,candidate,power);
+    let candidate = const 256 : bits<16>;
+    let fits = cmp uge(elements,candidate);
+    let power = select(fits,candidate,power);
+    let count = select(is_pow,power,count);
+    let code = const 29 : bits<16>;
+    let divisor = const 4 : bits<16>;
+    let groups = binop udiv(elements,divisor) : bits<16>;
+    let multiple = binop mul(groups,divisor) : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let count = select(matches,multiple,count);
+    let code = const 30 : bits<16>;
+    let divisor = const 3 : bits<16>;
+    let groups = binop udiv(elements,divisor) : bits<16>;
+    let multiple = binop mul(groups,divisor) : bits<16>;
+    let matches = cmp eq(pattern,code);
+    let count = select(matches,multiple,count);
+    let all_code = const 31 : bits<16>;
+    let is_all = cmp eq(pattern,all_code);
+    let count = select(is_all,elements,count);
+    let result = const 0 : bits<256>;
+    static for lane in 0 .. div(2048,elem_bits) {
+        let index = const lane : bits<16>;
+        let bit = cmp ult(index,count);
+        let result = vec_insert(result,bit,mul(lane,div(elem_bits,8)));
+    }
+    // PredTest(result,result): N is Any, Z/C are None, V is zero.
+    let any = cmp ne(count,zero);
+    let none = cmp eq(count,zero);
+    let false = const 0 : bits<1>;
+    write flag sign <- any;
+    write flag zero <- none;
+    write flag carry <- none;
+    write flag overflow <- false;
+    let old = read operand 0 : bits<256>;
+    let inactive_mask = unop not(active_mask) : bits<256>;
+    let old_upper = binop and(old,inactive_mask) : bits<256>;
+    let preserved = binop or(result,old_upper) : bits<256>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    let full = select(zero_upper,result,preserved);
+    write operand 0 <- full;
+    finish fallthrough;
+}
+
+pattern PFALSE {
+    let access = const 0 : bits<8>;
+    opaque (vl) = vector_length(access) : bits<16>;
+    let shift3 = const 3 : bits<16>;
+    let pl = binop lshr(vl,shift3) : bits<16>;
+    let active_mask = const 0 : bits<256>;
+    static for lane in 0 .. 256 {
+        let index = const lane : bits<16>;
+        let active = cmp ult(index,pl);
+        let active_mask = vec_insert(active_mask,active,lane);
+    }
+    let result = const 0 : bits<256>;
+    let old = read operand 0 : bits<256>;
+    let inactive_mask = unop not(active_mask) : bits<256>;
+    let old_upper = binop and(old,inactive_mask) : bits<256>;
+    let preserved = binop or(result,old_upper) : bits<256>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    let full = select(zero_upper,result,preserved);
+    write operand 0 <- full;
+    finish fallthrough;
+}
+
+pattern SETFFR {
+    let access = const 1 : bits<8>;
+    opaque (vl) = vector_length(access) : bits<16>;
+    let shift3 = const 3 : bits<16>;
+    let pl = binop lshr(vl,shift3) : bits<16>;
+    let active_mask = const 0 : bits<256>;
+    static for lane in 0 .. 256 {
+        let index = const lane : bits<16>;
+        let active = cmp ult(index,pl);
+        let active_mask = vec_insert(active_mask,active,lane);
+    }
+    let result = binop or(active_mask,active_mask) : bits<256>;
+    let old = read reg FFR : bits<256>;
+    let inactive_mask = unop not(active_mask) : bits<256>;
+    let old_upper = binop and(old,inactive_mask) : bits<256>;
+    let preserved = binop or(result,old_upper) : bits<256>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    let full = select(zero_upper,result,preserved);
+    write reg FFR <- full : bits<256>;
+    finish fallthrough;
+}
+
+pattern RDFFR {
+    let access = const 1 : bits<8>;
+    opaque (vl) = vector_length(access) : bits<16>;
+    let shift3 = const 3 : bits<16>;
+    let pl = binop lshr(vl,shift3) : bits<16>;
+    let active_mask = const 0 : bits<256>;
+    static for lane in 0 .. 256 {
+        let index = const lane : bits<16>;
+        let active = cmp ult(index,pl);
+        let active_mask = vec_insert(active_mask,active,lane);
+    }
+    let source = read reg FFR : bits<256>;
+    let result = binop and(source,active_mask) : bits<256>;
+    static if operand_count >= 2 {
+        let governing = read operand 1 : bits<256>;
+        let result = binop and(result,governing) : bits<256>;
+    }
+    let old = read operand 0 : bits<256>;
+    let inactive_mask = unop not(active_mask) : bits<256>;
+    let old_upper = binop and(old,inactive_mask) : bits<256>;
+    let preserved = binop or(result,old_upper) : bits<256>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    let full = select(zero_upper,result,preserved);
+    write operand 0 <- full;
+    finish fallthrough;
+}
+
+pattern RDFFRS {
+    let access = const 1 : bits<8>;
+    opaque (vl) = vector_length(access) : bits<16>;
+    let shift3 = const 3 : bits<16>;
+    let pl = binop lshr(vl,shift3) : bits<16>;
+    let active_mask = const 0 : bits<256>;
+    static for lane in 0 .. 256 {
+        let index = const lane : bits<16>;
+        let active = cmp ult(index,pl);
+        let active_mask = vec_insert(active_mask,active,lane);
+    }
+    let source = read reg FFR : bits<256>;
+    let result = binop and(source,active_mask) : bits<256>;
+    static if operand_count >= 2 {
+        let governing = read operand 1 : bits<256>;
+        let result = binop and(result,governing) : bits<256>;
+    }
+    let governing = read operand 1 : bits<256>;
+    let false = const 0 : bits<1>;
+    let first = const 0 : bits<1>;
+    let last = const 0 : bits<1>;
+    let seen = const 0 : bits<1>;
+    let any = const 0 : bits<1>;
+    static for lane in 0 .. 256 {
+        let active = vec_extract(active_mask,lane) : bits<1>;
+        let pg = vec_extract(governing,lane) : bits<1>;
+        let selected = binop and(active,pg) : bits<1>;
+        let bit = vec_extract(result,lane) : bits<1>;
+        let not_seen = unop not(seen) : bits<1>;
+        let is_first = binop and(selected,not_seen) : bits<1>;
+        let first = select(is_first,bit,first);
+        let last = select(selected,bit,last);
+        let seen = binop or(seen,selected) : bits<1>;
+        let any = binop or(any,bit) : bits<1>;
+    }
+    let none = unop not(any) : bits<1>;
+    let not_last = unop not(last) : bits<1>;
+    write flag sign <- first;
+    write flag zero <- none;
+    write flag carry <- not_last;
+    write flag overflow <- false;
+    let old = read operand 0 : bits<256>;
+    let inactive_mask = unop not(active_mask) : bits<256>;
+    let old_upper = binop and(old,inactive_mask) : bits<256>;
+    let preserved = binop or(result,old_upper) : bits<256>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    let full = select(zero_upper,result,preserved);
+    write operand 0 <- full;
+    finish fallthrough;
+}
+
+pattern WRFFR {
+    let access = const 1 : bits<8>;
+    opaque (vl) = vector_length(access) : bits<16>;
+    let shift3 = const 3 : bits<16>;
+    let pl = binop lshr(vl,shift3) : bits<16>;
+    let active_mask = const 0 : bits<256>;
+    static for lane in 0 .. 256 {
+        let index = const lane : bits<16>;
+        let active = cmp ult(index,pl);
+        let active_mask = vec_insert(active_mask,active,lane);
+    }
+    let source = read operand 0 : bits<256>;
+    let result = binop and(source,active_mask) : bits<256>;
+    // A low prefix of ones satisfies x & (x + 1) == 0, including zero
+    // and the full all-ones predicate. Only the active prefix participates.
+    // Non-monotonic input permits every active FFR value, not a copy of Pn.
+    let one = const 1 : bits<256>;
+    let next = binop add(result,one) : bits<256>;
+    let non_prefix = binop and(result,next) : bits<256>;
+    let zero = const 0 : bits<256>;
+    let monotonic = cmp eq(non_prefix,zero);
+    let arbitrary = choose unspecified : bits<256>;
+    let arbitrary_active = binop and(arbitrary,active_mask) : bits<256>;
+    let result = select(monotonic,result,arbitrary_active);
+    let old = read reg FFR : bits<256>;
+    let inactive_mask = unop not(active_mask) : bits<256>;
+    let old_upper = binop and(old,inactive_mask) : bits<256>;
+    let preserved = binop or(result,old_upper) : bits<256>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    let full = select(zero_upper,result,preserved);
+    write reg FFR <- full : bits<256>;
+    finish fallthrough;
+}
+
+pattern RDVL {
+    let access = const 0 : bits<8>;
+    opaque (vl) = vector_length(access) : bits<16>;
+    let shift = const 3 : bits<16>;
+    let units = binop lshr(vl,shift) : bits<16>;
+    let length = zext(units) : bits<64>;
+    let immediate = read operand 1 : bits<64>;
+    let offset = binop mul(length,immediate) : bits<64>;
+    let result = binop or(offset,offset) : bits<64>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+pattern RDSVL {
+    let access = const 2 : bits<8>;
+    opaque (vl) = vector_length(access) : bits<16>;
+    let shift = const 3 : bits<16>;
+    let units = binop lshr(vl,shift) : bits<16>;
+    let length = zext(units) : bits<64>;
+    let immediate = read operand 1 : bits<64>;
+    let offset = binop mul(length,immediate) : bits<64>;
+    let result = binop or(offset,offset) : bits<64>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+pattern ADDVL {
+    let access = const 0 : bits<8>;
+    opaque (vl) = vector_length(access) : bits<16>;
+    let shift = const 3 : bits<16>;
+    let units = binop lshr(vl,shift) : bits<16>;
+    let length = zext(units) : bits<64>;
+    let immediate = read operand 2 : bits<64>;
+    let offset = binop mul(length,immediate) : bits<64>;
+    let base = read operand 1 : bits<64>;
+    let result = binop add(base,offset) : bits<64>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+pattern ADDPL {
+    let access = const 0 : bits<8>;
+    opaque (vl) = vector_length(access) : bits<16>;
+    let shift = const 6 : bits<16>;
+    let units = binop lshr(vl,shift) : bits<16>;
+    let length = zext(units) : bits<64>;
+    let immediate = read operand 2 : bits<64>;
+    let offset = binop mul(length,immediate) : bits<64>;
+    let base = read operand 1 : bits<64>;
+    let result = binop add(base,offset) : bits<64>;
+    write operand 0 <- result;
+    finish fallthrough;
+}

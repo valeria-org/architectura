@@ -1,0 +1,32 @@
+language asem 1.0;
+module arm64.limited_order_memory;
+import "registers.asem";
+
+// FEAT_LOR preserves the limited-region descriptor, separate from the
+// system-wide single-copy atomicity guarantee. A guest adapter resolves
+// LORegion state and physical addresses. ZR suppresses acquisition only.
+template load_acquire() {
+    let address = effective_address operand 1;
+    static if operand_register_is(0, ZR) {
+        let loaded = load(address) : bits<operand_width(1)> ordered relaxed_limited_region;
+    } else {
+        let loaded = load(address) : bits<operand_width(1)> ordered acquire_limited_region;
+    }
+    let value = zext(loaded) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template store_release() {
+    let address = effective_address operand 1;
+    let value = read operand 0 : bits<operand_width(1)>;
+    store(address, value) ordered release_limited_region;
+    finish fallthrough;
+}
+
+program LDLAR route "LDLAR" = load_acquire();
+program LDLARB route "LDLARB" = load_acquire();
+program LDLARH route "LDLARH" = load_acquire();
+program STLLR route "STLLR" = store_release();
+program STLLRB route "STLLRB" = store_release();
+program STLLRH route "STLLRH" = store_release();

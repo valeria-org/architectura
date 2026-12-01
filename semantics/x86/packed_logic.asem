@@ -1,0 +1,145 @@
+language asem 1.0;
+module x86.packed_logic;
+
+// Whole-register 128-bit packed bitwise logic. These explicit programs
+// reproduce the hand-written wholereg! streams from archsem-x86/src/programs.rs.
+template whole_register_logic<Op: binop>() {
+    let lhs    = read operand 0 : bits<128>;
+    let rhs    = read operand 1 : bits<128>;
+    let result = binop Op(lhs, rhs) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template whole_register_andnot() {
+    let lhs    = read operand 0 : bits<128>;
+    let rhs    = read operand 1 : bits<128>;
+    let result = binop andnot(rhs, lhs) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program PXOR   route "PXOR"   = whole_register_logic<xor>();
+program PAND   route "PAND"   = whole_register_logic<and>();
+program POR    route "POR"    = whole_register_logic<or>();
+program PANDN  route "PANDN"  = whole_register_andnot();
+program ANDPS  route "ANDPS"  = whole_register_logic<and>();
+program ANDPD  route "ANDPD"  = whole_register_logic<and>();
+program ANDNPS route "ANDNPS" = whole_register_andnot();
+program ANDNPD route "ANDNPD" = whole_register_andnot();
+program ORPS   route "ORPS"   = whole_register_logic<or>();
+program ORPD   route "ORPD"   = whole_register_logic<or>();
+program XORPS  route "XORPS"  = whole_register_logic<xor>();
+program XORPD  route "XORPD"  = whole_register_logic<xor>();
+
+form PXOR_XMM_XMMM128 for PXOR {
+    decoder "Pxor_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering alu_xor;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+
+form PAND_XMM_XMMM128 for PAND {
+    decoder "Pand_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering alu_and;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+
+form POR_XMM_XMMM128 for POR {
+    decoder "Por_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering alu_or;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+
+form PANDN_XMM_XMMM128 for PANDN {
+    decoder "Pandn_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering alu_andnot;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form ANDPS_XMM_XMMM128 for ANDPS {
+    decoder "Andps_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering alu_and;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form ANDPD_XMM_XMMM128 for ANDPD {
+    decoder "Andpd_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering alu_and;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form ANDNPS_XMM_XMMM128 for ANDNPS {
+    decoder "Andnps_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering alu_andnot;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form ANDNPD_XMM_XMMM128 for ANDNPD {
+    decoder "Andnpd_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering alu_andnot;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form ORPS_XMM_XMMM128 for ORPS {
+    decoder "Orps_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering alu_or;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form ORPD_XMM_XMMM128 for ORPD {
+    decoder "Orpd_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering alu_or;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form XORPS_XMM_XMMM128 for XORPS {
+    decoder "Xorps_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering alu_xor;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form XORPD_XMM_XMMM128 for XORPD {
+    decoder "Xorpd_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering alu_xor;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}

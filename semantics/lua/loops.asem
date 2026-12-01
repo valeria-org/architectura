@@ -1,0 +1,1071 @@
+language asem 1.0;
+module lua.loops;
+
+register LUA_LIMIT_TEMP = system 2 arch 7;
+
+fault LUA_FOR_STEP_ZERO = "LUA_FOR_STEP_ZERO" trigger software class trap;
+
+opaque intrinsic loop_coerce {
+    identity: "lua.runtime.loop.coerce";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+template loop_coerce_() {
+    let address = effective_address operand 0;
+    opaque (target) = loop_coerce(address) : bits<1>;
+    static if operand_imm_bit(7, 0) {
+        jump direct(imm_of_operand(4));
+    } else {
+        let selector = zext(target) : bits<8>;
+        switch selector : bits<8> {
+            case 1 to direct(imm_of_operand(4));
+            default to direct(imm_of_operand(5));
+        }
+    }
+}
+program LOOP_COERCE_PREP route "LOOP_COERCE_PREP" = loop_coerce_();
+template narrow_coerce_value() {
+    let boxed = read operand 0 : bits<128>;
+    let payload = trunc(boxed) : bits<64>;
+    let narrow = fp_convert(payload) from bits<64> to bits<32>;
+    let wide = fp_convert(narrow) from bits<32> to bits<64>;
+    let widened = zext(wide) : bits<128>;
+    let float_kind = const 3 : bits<128>;
+    let shift = const 64 : bits<128>;
+    let tag = binop shl(float_kind, shift) : bits<128>;
+    let result = binop or(widened, tag) : bits<128>;
+    write operand 0 <- result;
+    jump direct(imm_of_operand(5));
+}
+program LOOP_NARROW_COERCE_VALUE route "LOOP_NARROW_COERCE_VALUE" = narrow_coerce_value();
+template narrow_integer_coerce_value() {
+    let boxed = read operand 0 : bits<128>;
+    let integer = trunc(boxed) : bits<64>;
+    let narrow = int_to_fp signed(integer) : bits<32>;
+    let wide = fp_convert(narrow) from bits<32> to bits<64>;
+    let widened = zext(wide) : bits<128>;
+    let float_kind = const 3 : bits<128>;
+    let shift = const 64 : bits<128>;
+    let tag = binop shl(float_kind, shift) : bits<128>;
+    let result = binop or(widened, tag) : bits<128>;
+    write operand 0 <- result;
+    jump direct(imm_of_operand(5));
+}
+program LOOP_NARROW_INTEGER_COERCE_VALUE route "LOOP_NARROW_INTEGER_COERCE_VALUE" = narrow_integer_coerce_value();
+
+fragment read_loop {
+    let boxed_index = read operand 0 : bits<128>;
+    let boxed_limit = read operand 1 : bits<128>;
+    let boxed_step = read operand 2 : bits<128>;
+}
+fragment read_values {
+    expand read_loop;
+    let idx = trunc(boxed_index) : bits<64>;
+    let limit = trunc(boxed_limit) : bits<64>;
+    let step = trunc(boxed_step) : bits<64>;
+}
+fragment loop_tags {
+    expand read_loop;
+    let tag_shift = const 64 : bits<128>;
+    let it = binop lshr(boxed_index, tag_shift) : bits<128>;
+    let lt = binop lshr(boxed_limit, tag_shift) : bits<128>;
+    let st = binop lshr(boxed_step, tag_shift) : bits<128>;
+    let ik = trunc(it) : bits<64>;
+    let lk = trunc(lt) : bits<64>;
+    let sk = trunc(st) : bits<64>;
+    let integer_kind = const 2 : bits<64>;
+    let float_kind = const 3 : bits<64>;
+    let ii = cmp eq(ik, integer_kind);
+    let li = cmp eq(lk, integer_kind);
+    let si = cmp eq(sk, integer_kind);
+    let iff = cmp eq(ik, float_kind);
+    let lf = cmp eq(lk, float_kind);
+    let sf = cmp eq(sk, float_kind);
+}
+template loop_guard(preparing: width) {
+    expand loop_tags;
+    let int_allowed = read operand 11 : bits<1>;
+    let mix_allowed = read operand 12 : bits<1>;
+    let limit_allowed = read operand 17 : bits<1>;
+    let int_pair = binop and(ii, si) : bits<1>;
+    let integers = binop and(int_pair, li) : bits<1>;
+    let use_int = binop and(integers, int_allowed) : bits<1>;
+    let float_pair = binop and(iff, sf) : bits<1>;
+    let floats = binop and(float_pair, lf) : bits<1>;
+    let inum = binop or(ii, iff) : bits<1>;
+    let lnum = binop or(li, lf) : bits<1>;
+    let snum = binop or(si, sf) : bits<1>;
+    let number_pair = binop and(inum, snum) : bits<1>;
+    let numbers = binop and(number_pair, lnum) : bits<1>;
+    static if preparing {
+        let mixed = binop and(numbers, mix_allowed) : bits<1>;
+        let int_float_limit = binop and(int_pair, lf) : bits<1>;
+        let eligible_limit = binop and(int_float_limit, int_allowed) : bits<1>;
+        let use_limit = binop and(eligible_limit, limit_allowed) : bits<1>;
+    } else {
+        let mixed = const 0 : bits<1>;
+        let use_limit = const 0 : bits<1>;
+    }
+    let zero = const 0 : bits<8>;
+    let one = const 1 : bits<8>;
+    let two = const 2 : bits<8>;
+    let three = const 3 : bits<8>;
+    let four = const 4 : bits<8>;
+    let mixing = select(mixed, three, zero);
+    let floating = select(floats, two, mixing);
+    let limiting = select(use_limit, four, floating);
+    let numeric_selector = select(use_int, one, limiting);
+    static if preparing {
+        let maximum = const 7 : bits<64>;
+        let known_i = cmp ule(ik, maximum);
+        let known_l = cmp ule(lk, maximum);
+        let known_s = cmp ule(sk, maximum);
+        let pair_known = binop and(known_i, known_l) : bits<1>;
+        let known = binop and(pair_known, known_s) : bits<1>;
+        let int_il = binop or(ii, li) : bits<1>;
+        let any_int = binop or(int_il, si) : bits<1>;
+        let no_int = unop not(any_int) : bits<1>;
+        let layout_ok = binop or(no_int, int_allowed) : bits<1>;
+        let can_coerce = binop and(known, layout_ok) : bits<1>;
+        let needs_runtime = cmp eq(numeric_selector, zero);
+        let use_coerce = binop and(needs_runtime, can_coerce) : bits<1>;
+        let five = const 5 : bits<8>;
+        let selector = select(use_coerce, five, numeric_selector);
+    } else {
+        let selector = binop or(numeric_selector, zero) : bits<8>;
+    }
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(8));
+        case 2 to direct(imm_of_operand(9));
+        case 3 to direct(imm_of_operand(15));
+        case 4 to direct(imm_of_operand(14));
+        case 5 to direct(imm_of_operand(16));
+        default to direct(imm_of_operand(10));
+    }
+}
+program LOOP_PREP_GUARD route "LOOP_PREP_GUARD" = loop_guard(1);
+program LOOP_STEP_GUARD route "LOOP_STEP_GUARD" = loop_guard(0);
+
+// The type guard chooses a static conversion mask: index=1, limit=2,
+// step=4. Only the conversions actually required by that path are emitted.
+template mixed_prep_guard() {
+    expand loop_tags;
+    let i = zext(ii) : bits<8>;
+    let l = zext(li) : bits<8>;
+    let s = zext(si) : bits<8>;
+    let one = const 1 : bits<8>;
+    let two = const 2 : bits<8>;
+    let l2 = binop shl(l, one) : bits<8>;
+    let s4 = binop shl(s, two) : bits<8>;
+    let il = binop or(i, l2) : bits<8>;
+    let selector = binop or(il, s4) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(7));
+        case 2 to direct(imm_of_operand(8));
+        case 3 to direct(imm_of_operand(9));
+        case 4 to direct(imm_of_operand(10));
+        case 5 to direct(imm_of_operand(12));
+        case 6 to direct(imm_of_operand(11));
+        default to direct(imm_of_operand(6));
+    }
+}
+program LOOP_MIXED_PREP_GUARD route "LOOP_MIXED_PREP_GUARD" = mixed_prep_guard();
+fragment float_limit {
+    let boxed_limit = read operand 1 : bits<128>;
+    let lp = trunc(boxed_limit) : bits<64>;
+    static if operand_imm_bit(7, 1) { let limit = int_to_fp signed(lp) : bits<64>; }
+    else { let limit = binop or(lp, lp) : bits<64>; }
+}
+fragment float_step_value {
+    let boxed_step = read operand 2 : bits<128>;
+    let sp = trunc(boxed_step) : bits<64>;
+    static if operand_imm_bit(7, 2) { let step = int_to_fp signed(sp) : bits<64>; }
+    else { let step = binop or(sp, sp) : bits<64>; }
+}
+fragment float_index {
+    let boxed_index = read operand 0 : bits<128>;
+    let ip = trunc(boxed_index) : bits<64>;
+    static if operand_imm_bit(7, 0) { let idx = int_to_fp signed(ip) : bits<64>; }
+    else { let idx = binop or(ip, ip) : bits<64>; }
+}
+fragment integer_box_tag {
+    let box_kind = const 2 : bits<128>;
+    let box_shift = const 64 : bits<128>;
+    let box_tag = binop shl(box_kind, box_shift) : bits<128>;
+}
+fragment float_box_tag {
+    let box_kind = const 3 : bits<128>;
+    let box_shift = const 64 : bits<128>;
+    let box_tag = binop shl(box_kind, box_shift) : bits<128>;
+}
+fragment store_index {
+    let wide_index = zext(candidate) : bits<128>;
+    let index_value = binop or(wide_index, box_tag) : bits<128>;
+    write operand 0 <- index_value;
+}
+fragment store_visible {
+    write operand 3 <- index_value;
+}
+fragment limit_box {
+    let wide_limit = zext(limit) : bits<128>;
+    let limit_value = binop or(wide_limit, box_tag) : bits<128>;
+}
+fragment step_box {
+    let wide_step = zext(step) : bits<128>;
+    let step_value = binop or(wide_step, box_tag) : bits<128>;
+}
+fragment index_box {
+    let wide_index = zext(candidate) : bits<128>;
+    let index_value = binop or(wide_index, box_tag) : bits<128>;
+}
+template legacy_prep() {
+    expand read_values;
+    let candidate = fp_binop sub(idx, step) : bits<64>;
+    expand float_box_tag;
+    expand store_index;
+    jump direct(imm_of_operand(4));
+}
+template legacy_prep32() {
+    expand read_values;
+    let narrow_index = fp_convert(idx) from bits<64> to bits<32>;
+    let narrow_step = fp_convert(step) from bits<64> to bits<32>;
+    let narrow_candidate = fp_binop sub(narrow_index, narrow_step) : bits<32>;
+    let candidate = fp_convert(narrow_candidate) from bits<32> to bits<64>;
+    expand float_box_tag;
+    expand store_index;
+    jump direct(imm_of_operand(4));
+}
+template integral_prep(narrow: width) {
+    expand read_values;
+    static if narrow {
+        let narrow_index = trunc(idx) : bits<32>;
+        let narrow_step = trunc(step) : bits<32>;
+        let narrow_candidate = binop sub(narrow_index, narrow_step) : bits<32>;
+        let candidate = sext(narrow_candidate) : bits<64>;
+    } else {
+        let candidate = binop sub(idx, step) : bits<64>;
+    }
+    expand integer_box_tag;
+    expand store_index;
+    jump direct(imm_of_operand(4));
+}
+template float_prep53() {
+    expand float_box_tag;
+    expand float_limit;
+    expand limit_box;
+    write operand 1 <- limit_value;
+    expand float_step_value;
+    expand step_box;
+    write operand 2 <- step_value;
+    expand float_index;
+    let candidate = fp_binop sub(idx, step) : bits<64>;
+    expand store_index;
+    jump direct(imm_of_operand(4));
+}
+
+template float_prep54() {
+    expand float_limit;
+    expand float_step_value;
+    expand float_index;
+    let zero = const 0 : bits<64>;
+    let zero_step = fp_compare oeq(step, zero) : bits<64>;
+    fault LUA_FOR_STEP_ZERO when zero_step;
+    let positive = fp_compare olt(zero, step) : bits<64>;
+    let left = select(positive, limit, idx);
+    let right = select(positive, idx, limit);
+    let skip = fp_compare olt(left, right) : bits<64>;
+    let keep = unop not(skip) : bits<1>;
+    let candidate = binop or(idx, idx) : bits<64>;
+    expand float_box_tag;
+    expand limit_box;
+    expand step_box;
+    expand index_box;
+    let la = effective_address operand 1;
+    let sa = effective_address operand 2;
+    let ia = effective_address operand 0;
+    let va = effective_address operand 3;
+    store_cond(la, limit_value, keep);
+    store_cond(sa, step_value, keep);
+    store_cond(ia, index_value, keep);
+    store_cond(va, index_value, keep);
+    let selector = zext(skip) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(4));
+        default to direct(imm_of_operand(5));
+    }
+}
+fragment float_limit32 {
+    let boxed_limit = read operand 1 : bits<128>;
+    let lp = trunc(boxed_limit) : bits<64>;
+    static if operand_imm_bit(7, 1) { let limit32 = int_to_fp signed(lp) : bits<32>; }
+    else { let limit32 = fp_convert(lp) from bits<64> to bits<32>; }
+}
+fragment float_step_value32 {
+    let boxed_step = read operand 2 : bits<128>;
+    let sp = trunc(boxed_step) : bits<64>;
+    static if operand_imm_bit(7, 2) { let step32 = int_to_fp signed(sp) : bits<32>; }
+    else { let step32 = fp_convert(sp) from bits<64> to bits<32>; }
+}
+fragment float_index32 {
+    let boxed_index = read operand 0 : bits<128>;
+    let ip = trunc(boxed_index) : bits<64>;
+    static if operand_imm_bit(7, 0) { let idx32 = int_to_fp signed(ip) : bits<32>; }
+    else { let idx32 = fp_convert(ip) from bits<64> to bits<32>; }
+}
+template float_prep53_narrow() {
+    expand float_box_tag;
+    expand float_limit32;
+    let limit = fp_convert(limit32) from bits<32> to bits<64>;
+    expand limit_box;
+    write operand 1 <- limit_value;
+    expand float_step_value32;
+    let step = fp_convert(step32) from bits<32> to bits<64>;
+    expand step_box;
+    write operand 2 <- step_value;
+    expand float_index32;
+    let candidate32 = fp_binop sub(idx32, step32) : bits<32>;
+    let candidate = fp_convert(candidate32) from bits<32> to bits<64>;
+    expand store_index;
+    jump direct(imm_of_operand(4));
+}
+template float_prep54_narrow() {
+    expand float_limit32;
+    expand float_step_value32;
+    expand float_index32;
+    let zero = const 0 : bits<32>;
+    let zero_step = fp_compare oeq(step32, zero) : bits<32>;
+    fault LUA_FOR_STEP_ZERO when zero_step;
+    let positive = fp_compare olt(zero, step32) : bits<32>;
+    let left = select(positive, limit32, idx32);
+    let right = select(positive, idx32, limit32);
+    let skip = fp_compare olt(left, right) : bits<32>;
+    let keep = unop not(skip) : bits<1>;
+    let limit = fp_convert(limit32) from bits<32> to bits<64>;
+    let step = fp_convert(step32) from bits<32> to bits<64>;
+    let candidate = fp_convert(idx32) from bits<32> to bits<64>;
+    expand float_box_tag;
+    expand limit_box;
+    expand step_box;
+    expand index_box;
+    let la = effective_address operand 1;
+    let sa = effective_address operand 2;
+    let ia = effective_address operand 0;
+    let va = effective_address operand 3;
+    store_cond(la, limit_value, keep);
+    store_cond(sa, step_value, keep);
+    store_cond(ia, index_value, keep);
+    store_cond(va, index_value, keep);
+    let selector = zext(skip) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(4));
+        default to direct(imm_of_operand(5));
+    }
+}
+fragment float_condition {
+    let zero = const 0 : bits<64>;
+    let positive = fp_compare olt(zero, step) : bits<64>;
+    let left = select(positive, candidate, limit);
+    let right = select(positive, limit, candidate);
+    let keep = fp_compare ole(left, right) : bits<64>;
+}
+template float_step() {
+    expand read_values;
+    let candidate = fp_binop add(idx, step) : bits<64>;
+    expand float_condition;
+    expand float_box_tag;
+    expand index_box;
+    let ia = effective_address operand 0;
+    let va = effective_address operand 3;
+    store_cond(ia, index_value, keep);
+    store_cond(va, index_value, keep);
+    let selector = zext(keep) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(4));
+        default to direct(imm_of_operand(5));
+    }
+}
+template float_step32() {
+    expand read_values;
+    let narrow_index = fp_convert(idx) from bits<64> to bits<32>;
+    let narrow_limit = fp_convert(limit) from bits<64> to bits<32>;
+    let narrow_step = fp_convert(step) from bits<64> to bits<32>;
+    let narrow_candidate = fp_binop add(narrow_index, narrow_step) : bits<32>;
+    let zero = const 0 : bits<32>;
+    let positive = fp_compare olt(zero, narrow_step) : bits<32>;
+    let left = select(positive, narrow_candidate, narrow_limit);
+    let right = select(positive, narrow_limit, narrow_candidate);
+    let keep = fp_compare ole(left, right) : bits<32>;
+    let candidate = fp_convert(narrow_candidate) from bits<32> to bits<64>;
+    expand float_box_tag;
+    expand index_box;
+    let ia = effective_address operand 0;
+    let va = effective_address operand 3;
+    store_cond(ia, index_value, keep);
+    store_cond(va, index_value, keep);
+    let selector = zext(keep) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(4));
+        default to direct(imm_of_operand(5));
+    }
+}
+template integral_step(narrow: width) {
+    expand read_values;
+    static if narrow {
+        let narrow_index = trunc(idx) : bits<32>;
+        let narrow_limit = trunc(limit) : bits<32>;
+        let narrow_step = trunc(step) : bits<32>;
+        let narrow_candidate = binop add(narrow_index, narrow_step) : bits<32>;
+        let zero = const 0 : bits<32>;
+        let positive = cmp sgt(narrow_step, zero);
+        let forward = cmp sle(narrow_candidate, narrow_limit);
+        let backward = cmp sle(narrow_limit, narrow_candidate);
+        let candidate = sext(narrow_candidate) : bits<64>;
+    } else {
+        let candidate = binop add(idx, step) : bits<64>;
+        let zero = const 0 : bits<64>;
+        let positive = cmp sgt(step, zero);
+        let forward = cmp sle(candidate, limit);
+        let backward = cmp sle(limit, candidate);
+    }
+    let keep = select(positive, forward, backward);
+    expand integer_box_tag;
+    expand index_box;
+    let ia = effective_address operand 0;
+    let va = effective_address operand 3;
+    store_cond(ia, index_value, keep);
+    store_cond(va, index_value, keep);
+    let selector = zext(keep) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(4));
+        default to direct(imm_of_operand(5));
+    }
+}
+template jit_loop(preparing: width) {
+    expand read_values;
+    static if preparing {
+        let zero = const 0 : bits<64>;
+        let candidate = binop or(idx, zero) : bits<64>;
+        expand float_box_tag;
+        let wide_index = zext(candidate) : bits<128>;
+        let index_value = binop or(wide_index, box_tag) : bits<128>;
+    } else {
+        let candidate = fp_binop add(idx, step) : bits<64>;
+        expand float_box_tag;
+        expand store_index;
+    }
+    let sign_zero = const 0 : bits<64>;
+    let negative = cmp slt(step, sign_zero);
+    let left = select(negative, limit, candidate);
+    let right = select(negative, candidate, limit);
+    let keep = fp_compare ole(left, right) : bits<64>;
+    expand store_visible;
+    let selector = zext(keep) : bits<8>;
+    static if preparing {
+        switch selector : bits<8> {
+            case 1 to direct(imm_of_operand(5));
+            default to direct(imm_of_operand(4));
+        }
+    } else {
+        switch selector : bits<8> {
+            case 1 to direct(imm_of_operand(4));
+            default to direct(imm_of_operand(5));
+        }
+    }
+}
+template jit_int_prep() {
+    expand read_values;
+    let index32 = trunc(idx) : bits<32>;
+    let limit32 = trunc(limit) : bits<32>;
+    let step32 = trunc(step) : bits<32>;
+    let zero = const 0 : bits<32>;
+    let negative = cmp slt(step32, zero);
+    let forward = cmp sle(index32, limit32);
+    let backward = cmp sle(limit32, index32);
+    let keep = select(negative, backward, forward);
+    write operand 3 <- boxed_index;
+    let selector = zext(keep) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(5));
+        default to direct(imm_of_operand(4));
+    }
+}
+template jit_int_step() {
+    expand read_values;
+    let index32 = trunc(idx) : bits<32>;
+    let limit32 = trunc(limit) : bits<32>;
+    let step32 = trunc(step) : bits<32>;
+    let wide_index = sext(index32) : bits<64>;
+    let wide_step = sext(step32) : bits<64>;
+    let sum = binop add(wide_index, wide_step) : bits<64>;
+    let minimum = const -2147483648 : bits<64>;
+    let maximum = const 2147483647 : bits<64>;
+    let below = cmp slt(sum, minimum);
+    let above = cmp sgt(sum, maximum);
+    let overflow = binop or(below, above) : bits<1>;
+    let valid = unop not(overflow) : bits<1>;
+    let candidate32 = trunc(sum) : bits<32>;
+    let candidate64 = sext(candidate32) : bits<64>;
+    let integer_kind = const 2 : bits<128>;
+    let tag_shift = const 64 : bits<128>;
+    let box_tag = binop shl(integer_kind, tag_shift) : bits<128>;
+    let wide_candidate = zext(candidate64) : bits<128>;
+    let index_value = binop or(wide_candidate, box_tag) : bits<128>;
+    let index_address = effective_address operand 0;
+    store_cond(index_address, index_value, valid);
+    let zero = const 0 : bits<32>;
+    let negative = cmp slt(step32, zero);
+    let forward = cmp sle(candidate32, limit32);
+    let backward = cmp sle(limit32, candidate32);
+    let in_range = select(negative, backward, forward);
+    let visible_address = effective_address operand 3;
+    store_cond(visible_address, index_value, valid);
+    let keep = binop and(valid, in_range) : bits<1>;
+    let selector = zext(keep) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(4));
+        default to direct(imm_of_operand(5));
+    }
+}
+fragment int_fields {
+    expand read_loop;
+    let idx = trunc(boxed_index) : bits<64>;
+    let step = trunc(boxed_step) : bits<64>;
+    let zero = const 0 : bits<64>;
+    let one = const 1 : bits<64>;
+    let negative = cmp slt(step, zero);
+    let positive = cmp sgt(step, zero);
+}
+// Native luaV_tointeger: floor once, optionally add one for a negative
+// step's non-integral limit, then short-circuit the range comparisons.
+template limit_floor(visible: width) {
+    expand int_fields;
+    static if visible { expand int_start54; }
+    let source_limit = trunc(boxed_limit) : bits<64>;
+    let floored = fp_unop_ex round(source_limit) : bits<64> round(static down);
+    write reg LUA_LIMIT_TEMP <- floored : bits<64>;
+    let equal = fp_compare oeq(source_limit, floored) : bits<64>;
+    let fractional = unop not(equal) : bits<1>;
+    let adjust = binop and(fractional, negative) : bits<1>;
+    let selector = zext(adjust) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(7));
+        default to direct(imm_of_operand(8));
+    }
+}
+template limit_floor32(visible: width) {
+    expand int32_fields;
+    static if visible {
+        let zero_step = cmp eq(step, zero);
+        fault LUA_FOR_STEP_ZERO when zero_step;
+        let visible64 = sext(idx) : bits<64>;
+        expand integer_box_tag;
+        let visible_wide = zext(visible64) : bits<128>;
+        let visible_value = binop or(visible_wide, box_tag) : bits<128>;
+        write operand 3 <- visible_value;
+    }
+    let source_limit = trunc(boxed_limit) : bits<64>;
+    let floored = fp_unop_ex round(source_limit) : bits<64> round(static down);
+    write reg LUA_LIMIT_TEMP <- floored : bits<64>;
+    let equal = fp_compare oeq(source_limit, floored) : bits<64>;
+    let fractional = unop not(equal) : bits<1>;
+    let adjust = binop and(fractional, negative) : bits<1>;
+    let selector = zext(adjust) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(7));
+        default to direct(imm_of_operand(8));
+    }
+}
+template limit_adjust() {
+    let floored = read reg LUA_LIMIT_TEMP : bits<64>;
+    let one_float = const 4607182418800017408 : bits<64>;
+    let rounded = fp_binop add(floored, one_float) : bits<64>;
+    write reg LUA_LIMIT_TEMP <- rounded : bits<64>;
+    jump direct(imm_of_operand(8));
+}
+template limit_lower() {
+    let rounded = read reg LUA_LIMIT_TEMP : bits<64>;
+    static if operand_imm_bit(12, 2) { let lower = const -4476578029606273024 : bits<64>; }
+    else { let lower = const -4332462841530417152 : bits<64>; }
+    let above = fp_compare oge(rounded, lower) : bits<64>;
+    let selector = zext(above) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(9));
+        default to direct(imm_of_operand(11));
+    }
+}
+template limit_upper() {
+    let rounded = read reg LUA_LIMIT_TEMP : bits<64>;
+    static if operand_imm_bit(12, 2) { let upper = const 4746794007248502784 : bits<64>; }
+    else { let upper = const 4890909195324358656 : bits<64>; }
+    let below = fp_compare olt(rounded, upper) : bits<64>;
+    let selector = zext(below) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(10));
+        default to direct(imm_of_operand(11));
+    }
+}
+fragment prepare_limit {
+    expand integer_box_tag;
+    static if operand_imm_bit(12, 0) {
+        let skip_up = cmp sgt(idx, limit);
+        let skip_down = cmp slt(idx, limit);
+        let skip_order = select(positive, skip_up, skip_down);
+        let skip = binop or(stopnow, skip_order) : bits<1>;
+        let keep = unop not(skip) : bits<1>;
+        let delta_up = binop sub(limit, idx) : bits<64>;
+        let delta_down = binop sub(idx, limit) : bits<64>;
+        let delta = select(positive, delta_up, delta_down);
+        let negative_step = binop sub(zero, step) : bits<64>;
+        let magnitude = select(negative, negative_step, step);
+        let by_zero = cmp eq(magnitude, zero);
+        let divisor = select(by_zero, one, magnitude);
+        let count = binop udiv(delta, divisor) : bits<64>;
+        let count_wide = zext(count) : bits<128>;
+        let count_value = binop or(count_wide, box_tag) : bits<128>;
+        let address = effective_address operand 1;
+        store_cond(address, count_value, keep);
+        let selector = zext(skip) : bits<8>;
+        switch selector : bits<8> {
+            case 1 to direct(imm_of_operand(4));
+            default to direct(imm_of_operand(5));
+        }
+    } else {
+        let initial = select(stopnow, zero, idx);
+        let candidate = binop sub(initial, step) : bits<64>;
+        let limit_wide = zext(limit) : bits<128>;
+        let limit_value = binop or(limit_wide, box_tag) : bits<128>;
+        write operand 1 <- limit_value;
+        expand store_index;
+        jump direct(imm_of_operand(4));
+    }
+}
+fragment prepare_limit32 {
+    expand integer_box_tag;
+    static if operand_imm_bit(12, 0) {
+        let skip_up = cmp sgt(idx, limit32);
+        let skip_down = cmp slt(idx, limit32);
+        let skip_order = select(positive, skip_up, skip_down);
+        let skip = binop or(stopnow, skip_order) : bits<1>;
+        let keep = unop not(skip) : bits<1>;
+        let delta_up = binop sub(limit32, idx) : bits<32>;
+        let delta_down = binop sub(idx, limit32) : bits<32>;
+        let delta = select(positive, delta_up, delta_down);
+        let negative_step = binop sub(zero, step) : bits<32>;
+        let magnitude = select(negative, negative_step, step);
+        let by_zero = cmp eq(magnitude, zero);
+        let divisor = select(by_zero, one, magnitude);
+        let count32 = binop udiv(delta, divisor) : bits<32>;
+        let count = sext(count32) : bits<64>;
+        let count_wide = zext(count) : bits<128>;
+        let count_value = binop or(count_wide, box_tag) : bits<128>;
+        let address = effective_address operand 1;
+        store_cond(address, count_value, keep);
+        let selector = zext(skip) : bits<8>;
+        switch selector : bits<8> {
+            case 1 to direct(imm_of_operand(4));
+            default to direct(imm_of_operand(5));
+        }
+    } else {
+        let initial = select(stopnow, zero, idx);
+        let candidate32 = binop sub(initial, step) : bits<32>;
+        let candidate = sext(candidate32) : bits<64>;
+        let limit = sext(limit32) : bits<64>;
+        expand limit_box;
+        write operand 1 <- limit_value;
+        expand store_index;
+        jump direct(imm_of_operand(4));
+    }
+}
+template limit_convert() {
+    let rounded = read reg LUA_LIMIT_TEMP : bits<64>;
+    static if operand_imm_bit(12, 2) {
+        let converted32 = fp_to_int_ex signed(rounded) : bits<32> round(static zero);
+        let converted_limit = sext(converted32) : bits<64>;
+    } else {
+        let converted_limit = fp_to_int_ex signed(rounded) : bits<64> round(static zero);
+    }
+    static if operand_imm_bit(12, 1) {
+        expand integer_box_tag;
+        let limit_wide = zext(converted_limit) : bits<128>;
+        let limit_value = binop or(limit_wide, box_tag) : bits<128>;
+        let yes = const 1 : bits<128>;
+        let no = const 0 : bits<128>;
+        write operand 0 <- yes;
+        write operand 1 <- limit_value;
+        write operand 3 <- no;
+        jump direct(imm_of_operand(5));
+    } else {
+        let stopnow = const 0 : bits<1>;
+        static if operand_imm_bit(12, 2) {
+            expand int32_fields;
+            let limit32 = trunc(converted_limit) : bits<32>;
+            expand prepare_limit32;
+        } else {
+            expand int_fields;
+            let limit = trunc(converted_limit) : bits<64>;
+            expand prepare_limit;
+        }
+    }
+}
+template limit_fallback() {
+    static if operand_imm_bit(12, 1) {
+        // The coercion binding must retry the original string before clipping.
+        let no = const 0 : bits<128>;
+        write operand 0 <- no;
+        write operand 3 <- no;
+        jump direct(imm_of_operand(5));
+    } else {
+        static if operand_imm_bit(12, 2) {
+            expand int32_fields;
+            let source_limit = trunc(boxed_limit) : bits<64>;
+            let zero_float = const 0 : bits<64>;
+            let positive_limit = fp_compare olt(zero_float, source_limit) : bits<64>;
+            let max = const 2147483647 : bits<32>;
+            let min = const -2147483648 : bits<32>;
+            let limit32 = select(positive_limit, max, min);
+            let nonnegative = unop not(negative) : bits<1>;
+            let stopnow = select(positive_limit, negative, nonnegative);
+            expand prepare_limit32;
+        } else {
+            expand int_fields;
+            let source_limit = trunc(boxed_limit) : bits<64>;
+            let positive_limit = fp_compare olt(zero, source_limit) : bits<64>;
+            let max = const 9223372036854775807 : bits<64>;
+            let min = const -9223372036854775808 : bits<64>;
+            let limit = select(positive_limit, max, min);
+            let nonnegative = unop not(negative) : bits<1>;
+            let stopnow = select(positive_limit, negative, nonnegative);
+            expand prepare_limit;
+        }
+    }
+}
+program LOOP_LIMIT_RANGE route "LOOP_LIMIT_RANGE" = limit_floor(0);
+program LOOP_LIMIT_RANGE_NARROW route "LOOP_LIMIT_RANGE_NARROW" = limit_floor32(0);
+program LOOP_LIMIT_ADJUST route "LOOP_LIMIT_ADJUST" = limit_adjust();
+program LOOP_LIMIT_LOWER route "LOOP_LIMIT_LOWER" = limit_lower();
+program LOOP_LIMIT_UPPER route "LOOP_LIMIT_UPPER" = limit_upper();
+program LOOP_LIMIT_CONVERT route "LOOP_LIMIT_CONVERT" = limit_convert();
+program LOOP_LIMIT_FALLBACK route "LOOP_LIMIT_FALLBACK" = limit_fallback();
+program LOOP_INT_LIMIT_PREP53 route "LOOP_INT_LIMIT_PREP53" = limit_floor(0);
+program LOOP_INT_LIMIT_PREP54 route "LOOP_INT_LIMIT_PREP54" = limit_floor(1);
+program LOOP_INT_LIMIT_PREP53_NARROW route "LOOP_INT_LIMIT_PREP53_NARROW" = limit_floor32(0);
+program LOOP_INT_LIMIT_PREP54_NARROW route "LOOP_INT_LIMIT_PREP54_NARROW" = limit_floor32(1);
+
+template int_prep53(coerced: width) {
+    expand int_fields;
+    let limit = trunc(boxed_limit) : bits<64>;
+    static if coerced { let stopnow = read operand 7 : bits<1>; }
+    else { let stopnow = const 0 : bits<1>; }
+    let initial = select(stopnow, zero, idx);
+    let candidate = binop sub(initial, step) : bits<64>;
+    expand integer_box_tag;
+    let wide_limit = zext(limit) : bits<128>;
+    let limit_value = binop or(wide_limit, box_tag) : bits<128>;
+    write operand 1 <- limit_value;
+    expand store_index;
+    jump direct(imm_of_operand(4));
+}
+fragment int_start54 {
+    let zero_step = cmp eq(step, zero);
+    fault LUA_FOR_STEP_ZERO when zero_step;
+    expand integer_box_tag;
+    let visible_wide = zext(idx) : bits<128>;
+    let visible_value = binop or(visible_wide, box_tag) : bits<128>;
+    write operand 3 <- visible_value;
+}
+template int_coerce_start54() {
+    expand int_fields;
+    expand int_start54;
+    jump direct(imm_of_operand(5));
+}
+template limit_clip_value() {
+    expand int_fields;
+    let source_limit = trunc(boxed_limit) : bits<64>;
+    let positive_limit = fp_compare olt(zero, source_limit) : bits<64>;
+    static if operand_imm_bit(12, 2) {
+        let max = const 2147483647 : bits<64>;
+        let min = const -2147483648 : bits<64>;
+    } else {
+        let max = const 9223372036854775807 : bits<64>;
+        let min = const -9223372036854775808 : bits<64>;
+    }
+    let limit = select(positive_limit, max, min);
+    let nonnegative = unop not(negative) : bits<1>;
+    let stopnow = select(positive_limit, negative, nonnegative);
+    expand integer_box_tag;
+    let wide_limit = zext(limit) : bits<128>;
+    let limit_value = binop or(wide_limit, box_tag) : bits<128>;
+    let no = const 0 : bits<128>;
+    let stop_flag = zext(stopnow) : bits<128>;
+    write operand 0 <- no;
+    write operand 1 <- limit_value;
+    write operand 3 <- stop_flag;
+    jump direct(imm_of_operand(5));
+}
+program LOOP_LIMIT_CLIP route "LOOP_LIMIT_CLIP" = limit_clip_value();
+program LOOP_INT_COERCE_START54 route "LOOP_INT_COERCE_START54" = int_coerce_start54();
+program LOOP_INT_COERCE_PREP53 route "LOOP_INT_COERCE_PREP53" = int_prep53(1);
+program LOOP_INT_COERCE_PREP54 route "LOOP_INT_COERCE_PREP54" = int_prep54(1);
+
+template int_prep54(coerced: width) {
+    expand int_fields;
+    static if coerced { }
+    else { expand int_start54; }
+    let limit = trunc(boxed_limit) : bits<64>;
+    static if coerced { let stopnow = read operand 7 : bits<1>; }
+    else { let stopnow = const 0 : bits<1>; }
+    let skip_up = cmp sgt(idx, limit);
+    let skip_down = cmp slt(idx, limit);
+    let skip_order = select(positive, skip_up, skip_down);
+    let skip = binop or(stopnow, skip_order) : bits<1>;
+    let selector = zext(skip) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(4));
+        default to direct(imm_of_operand(6));
+    }
+}
+template int_prep54_commit() {
+    expand int_fields;
+    let limit = trunc(boxed_limit) : bits<64>;
+    let delta_up = binop sub(limit, idx) : bits<64>;
+    let delta_down = binop sub(idx, limit) : bits<64>;
+    let delta = select(positive, delta_up, delta_down);
+    let negative_step = binop sub(zero, step) : bits<64>;
+    let magnitude = select(negative, negative_step, step);
+    let by_zero = cmp eq(magnitude, zero);
+    let divisor = select(by_zero, one, magnitude);
+    let count = binop udiv(delta, divisor) : bits<64>;
+    expand integer_box_tag;
+    let count_wide = zext(count) : bits<128>;
+    let count_value = binop or(count_wide, box_tag) : bits<128>;
+    write operand 1 <- count_value;
+    jump direct(imm_of_operand(5));
+}
+template int_step(counter: width) {
+    expand read_values;
+    let zero = const 0 : bits<64>;
+    static if counter {
+        let keep = cmp ne(limit, zero);
+    } else {
+        let candidate = binop add(idx, step) : bits<64>;
+        let positive = cmp sgt(step, zero);
+        let up = cmp sle(candidate, limit);
+        let down = cmp sle(limit, candidate);
+        let keep = select(positive, up, down);
+    }
+    let selector = zext(keep) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(6));
+        default to direct(imm_of_operand(5));
+    }
+}
+template int_step_commit(counter: width) {
+    expand read_values;
+    let candidate = binop add(idx, step) : bits<64>;
+    expand integer_box_tag;
+    static if counter {
+        let one = const 1 : bits<64>;
+        let count = binop sub(limit, one) : bits<64>;
+        let count_wide = zext(count) : bits<128>;
+        let count_value = binop or(count_wide, box_tag) : bits<128>;
+        write operand 1 <- count_value;
+    }
+    expand store_index;
+    expand store_visible;
+    jump direct(imm_of_operand(4));
+}
+
+// A 32-bit lua_Integer wraps the index and stores Lua 5.4's unsigned loop
+// count through the signed integer slot. The neutral box sign-extends it.
+fragment int32_fields {
+    expand read_loop;
+    let idx64 = trunc(boxed_index) : bits<64>;
+    let step64 = trunc(boxed_step) : bits<64>;
+    let idx = trunc(idx64) : bits<32>;
+    let step = trunc(step64) : bits<32>;
+    let zero = const 0 : bits<32>;
+    let one = const 1 : bits<32>;
+    let negative = cmp slt(step, zero);
+    let positive = cmp sgt(step, zero);
+}
+template int_prep53_narrow(coerced: width) {
+    expand int32_fields;
+    let limit64 = trunc(boxed_limit) : bits<64>;
+    let limit32 = trunc(limit64) : bits<32>;
+    static if coerced { let stopnow = read operand 7 : bits<1>; }
+    else { let stopnow = const 0 : bits<1>; }
+    let initial = select(stopnow, zero, idx);
+    let candidate32 = binop sub(initial, step) : bits<32>;
+    let candidate = sext(candidate32) : bits<64>;
+    let limit = sext(limit32) : bits<64>;
+    expand integer_box_tag;
+    expand limit_box;
+    write operand 1 <- limit_value;
+    expand store_index;
+    jump direct(imm_of_operand(4));
+}
+template int_prep54_narrow(coerced: width) {
+    expand int32_fields;
+    static if coerced { } else {
+        let zero_step = cmp eq(step, zero);
+        fault LUA_FOR_STEP_ZERO when zero_step;
+        let visible = sext(idx) : bits<64>;
+        expand integer_box_tag;
+        let visible_wide = zext(visible) : bits<128>;
+        let visible_value = binop or(visible_wide, box_tag) : bits<128>;
+        write operand 3 <- visible_value;
+    }
+    let limit64 = trunc(boxed_limit) : bits<64>;
+    let limit = trunc(limit64) : bits<32>;
+    let skip_up = cmp sgt(idx, limit);
+    let skip_down = cmp slt(idx, limit);
+    let skip_order = select(positive, skip_up, skip_down);
+    static if coerced { let stopnow = read operand 7 : bits<1>; }
+    else { let stopnow = const 0 : bits<1>; }
+    let skip = binop or(stopnow, skip_order) : bits<1>;
+    let selector = zext(skip) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(4));
+        default to direct(imm_of_operand(6));
+    }
+}
+template int_prep54_narrow_commit() {
+    expand int32_fields;
+    let limit64 = trunc(boxed_limit) : bits<64>;
+    let limit = trunc(limit64) : bits<32>;
+    let delta_up = binop sub(limit, idx) : bits<32>;
+    let delta_down = binop sub(idx, limit) : bits<32>;
+    let delta = select(positive, delta_up, delta_down);
+    let negative_step = binop sub(zero, step) : bits<32>;
+    let magnitude = select(negative, negative_step, step);
+    let by_zero = cmp eq(magnitude, zero);
+    let divisor = select(by_zero, one, magnitude);
+    let count32 = binop udiv(delta, divisor) : bits<32>;
+    let count = sext(count32) : bits<64>;
+    expand integer_box_tag;
+    let count_wide = zext(count) : bits<128>;
+    let count_value = binop or(count_wide, box_tag) : bits<128>;
+    write operand 1 <- count_value;
+    jump direct(imm_of_operand(5));
+}
+template int_step53_narrow() {
+    expand int32_fields;
+    let limit64 = trunc(boxed_limit) : bits<64>;
+    let limit = trunc(limit64) : bits<32>;
+    let candidate = binop add(idx, step) : bits<32>;
+    let up = cmp sle(candidate, limit);
+    let down = cmp sle(limit, candidate);
+    let keep = select(positive, up, down);
+    let selector = zext(keep) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(6));
+        default to direct(imm_of_operand(5));
+    }
+}
+template int_step54_narrow() {
+    let boxed_count = read operand 1 : bits<128>;
+    let count64 = trunc(boxed_count) : bits<64>;
+    let count = trunc(count64) : bits<32>;
+    let zero = const 0 : bits<32>;
+    let keep = cmp ne(count, zero);
+    let selector = zext(keep) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(6));
+        default to direct(imm_of_operand(5));
+    }
+}
+template int_step53_narrow_commit() {
+    expand int32_fields;
+    let candidate32 = binop add(idx, step) : bits<32>;
+    let candidate = sext(candidate32) : bits<64>;
+    expand integer_box_tag;
+    expand store_index;
+    expand store_visible;
+    jump direct(imm_of_operand(4));
+}
+template int_step54_narrow_commit() {
+    expand int32_fields;
+    let count64 = trunc(boxed_limit) : bits<64>;
+    let count32 = trunc(count64) : bits<32>;
+    let next_count32 = binop sub(count32, one) : bits<32>;
+    let next_count = sext(next_count32) : bits<64>;
+    expand integer_box_tag;
+    let count_wide = zext(next_count) : bits<128>;
+    let count_value = binop or(count_wide, box_tag) : bits<128>;
+    write operand 1 <- count_value;
+    let candidate32 = binop add(idx, step) : bits<32>;
+    let candidate = sext(candidate32) : bits<64>;
+    expand store_index;
+    expand store_visible;
+    jump direct(imm_of_operand(4));
+}
+template iterator_check() {
+    let value = read operand 1 : bits<128>;
+    let nil = const 0 : bits<128>;
+    let keep = cmp ne(value, nil);
+    let selector = zext(keep) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(6));
+        default to direct(imm_of_operand(5));
+    }
+}
+template iterator_commit() {
+    let value = read operand 1 : bits<128>;
+    write operand 0 <- value;
+    jump direct(imm_of_operand(4));
+}
+program LOOP_LEGACY_PREP route "LOOP_LEGACY_PREP" = legacy_prep();
+program LOOP_LEGACY_PREP32 route "LOOP_LEGACY_PREP32" = legacy_prep32();
+program LOOP_INTEGRAL_PREP32 route "LOOP_INTEGRAL_PREP32" = integral_prep(1);
+program LOOP_INTEGRAL_PREP64 route "LOOP_INTEGRAL_PREP64" = integral_prep(0);
+program LOOP_FLOAT_PREP53 route "LOOP_FLOAT_PREP53" = float_prep53();
+program LOOP_FLOAT_PREP54 route "LOOP_FLOAT_PREP54" = float_prep54();
+program LOOP_FLOAT_PREP53_NARROW route "LOOP_FLOAT_PREP53_NARROW" = float_prep53_narrow();
+program LOOP_FLOAT_PREP54_NARROW route "LOOP_FLOAT_PREP54_NARROW" = float_prep54_narrow();
+program LOOP_MIXED_PREP53 route "LOOP_MIXED_PREP53" = float_prep53();
+program LOOP_MIXED_PREP54 route "LOOP_MIXED_PREP54" = float_prep54();
+program LOOP_MIXED_PREP53_NARROW route "LOOP_MIXED_PREP53_NARROW" = float_prep53_narrow();
+program LOOP_MIXED_PREP54_NARROW route "LOOP_MIXED_PREP54_NARROW" = float_prep54_narrow();
+program LOOP_INT_PREP53 route "LOOP_INT_PREP53" = int_prep53(0);
+program LOOP_INT_PREP54 route "LOOP_INT_PREP54" = int_prep54(0);
+program LOOP_INT_PREP54_COMMIT route "LOOP_INT_PREP54_COMMIT" = int_prep54_commit();
+program LOOP_INT_STEP53 route "LOOP_INT_STEP53" = int_step(0);
+program LOOP_INT_STEP54 route "LOOP_INT_STEP54" = int_step(1);
+program LOOP_INT_STEP53_COMMIT route "LOOP_INT_STEP53_COMMIT" = int_step_commit(0);
+program LOOP_INT_STEP54_COMMIT route "LOOP_INT_STEP54_COMMIT" = int_step_commit(1);
+program LOOP_INT_PREP53_NARROW route "LOOP_INT_PREP53_NARROW" = int_prep53_narrow(0);
+program LOOP_INT_PREP54_NARROW route "LOOP_INT_PREP54_NARROW" = int_prep54_narrow(0);
+program LOOP_INT_COERCE_PREP53_NARROW route "LOOP_INT_COERCE_PREP53_NARROW" = int_prep53_narrow(1);
+program LOOP_INT_COERCE_PREP54_NARROW route "LOOP_INT_COERCE_PREP54_NARROW" = int_prep54_narrow(1);
+program LOOP_INT_PREP54_NARROW_COMMIT route "LOOP_INT_PREP54_NARROW_COMMIT" = int_prep54_narrow_commit();
+program LOOP_INT_STEP53_NARROW route "LOOP_INT_STEP53_NARROW" = int_step53_narrow();
+program LOOP_INT_STEP54_NARROW route "LOOP_INT_STEP54_NARROW" = int_step54_narrow();
+program LOOP_INT_STEP53_NARROW_COMMIT route "LOOP_INT_STEP53_NARROW_COMMIT" = int_step53_narrow_commit();
+program LOOP_INT_STEP54_NARROW_COMMIT route "LOOP_INT_STEP54_NARROW_COMMIT" = int_step54_narrow_commit();
+program LOOP_FLOAT_STEP route "LOOP_FLOAT_STEP" = float_step();
+program LOOP_FLOAT_STEP32 route "LOOP_FLOAT_STEP32" = float_step32();
+program LOOP_INTEGRAL_STEP32 route "LOOP_INTEGRAL_STEP32" = integral_step(1);
+program LOOP_INTEGRAL_STEP64 route "LOOP_INTEGRAL_STEP64" = integral_step(0);
+program LOOP_JIT_PREP route "LOOP_JIT_PREP" = jit_loop(1);
+program LOOP_JIT_STEP route "LOOP_JIT_STEP" = jit_loop(0);
+program LOOP_JIT_INT_PREP route "LOOP_JIT_INT_PREP" = jit_int_prep();
+program LOOP_JIT_INT_STEP route "LOOP_JIT_INT_STEP" = jit_int_step();
+program LOOP_ITERATOR_CHECK route "LOOP_ITERATOR_CHECK" = iterator_check();
+program LOOP_ITERATOR_COMMIT route "LOOP_ITERATOR_COMMIT" = iterator_commit();

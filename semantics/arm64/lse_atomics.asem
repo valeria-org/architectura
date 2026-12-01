@@ -1,0 +1,278 @@
+language asem 1.0;
+module arm64.lse_atomics;
+
+// FEAT_LSE atomics. `sem_index` folds the
+// decoder's ordering (A/L/AL) and byte/half size (B/H) suffixes onto these
+// base mnemonics; the decoder retains byte/half granularity in the memory
+// operand itself, so every program here truncates the W/X input to the
+// memory operand's width (`operand_width`), performs the atomic event at
+// that width, and (for LD-form/CAS) zero-extends the returned old value back
+// to the architectural W/X destination width. Ordering is `instruction`-
+// sourced everywhere: A/L/AL resolve A/L/AL onto the shared
+// `MemoryOrderingSource::Instruction` slot rather than baking one static
+// ordering per mnemonic.
+//
+// Three atomic events share the same access/scope/domain/interleaving/
+// reservation shape and differ only in which operand carries the address:
+// operand 2 for LD-form RMW and CAS ([Xn] is the third operand after
+// Rs/Rt), operand 1 for ST-form (no Rt, so [Xn] moves down to the second
+// operand), and operand 4 for CASP (address follows Rs/Rs2/Rt/Rt2).
+
+atomic event lse_rmw_event {
+    memory_operand: 2;
+    ordering: instruction;
+    unit: access;
+    scope: system;
+    domain: full_system;
+    interleaving: event_indivisible;
+    reservation: none;
+}
+
+atomic event lse_st_event {
+    memory_operand: 1;
+    ordering: instruction;
+    unit: access;
+    scope: system;
+    domain: full_system;
+    interleaving: event_indivisible;
+    reservation: none;
+}
+
+atomic event lse_casp_event {
+    memory_operand: 4;
+    ordering: instruction;
+    unit: access;
+    scope: system;
+    domain: full_system;
+    interleaving: event_indivisible;
+    reservation: none;
+}
+
+// The address is the memory operand's base register (`memory_base`): LSE
+// atomics have no offset, index or writeback. The W/X input is narrowed in
+// place and the returned old value is widened in place.
+
+// ── LD-form atomic RMW: `Rt = old [Xn]; [Xn] = old <op> Rs`. ──
+// op0 = Rs (the value), op1 = Rt (destination), op2 = [Xn] (address).
+// `SWP` is the `xchg` instance: Rt = old [Xn]; [Xn] = Rs.
+template ldadd() {
+    let value = read operand 0 : bits<dst_width>;
+    let value = trunc(value) : bits<operand_width(2)>;
+    let addr  = memory_base operand 2;
+    let old   = atomic_rmw add(addr, value) using lse_rmw_event : bits<operand_width(2)>;
+    let old   = zext(old) : bits<dst_width>;
+    write operand 1 <- old;
+    finish fallthrough;
+}
+
+template ldclr() {
+    let value = read operand 0 : bits<dst_width>;
+    let value = trunc(value) : bits<operand_width(2)>;
+    let addr  = memory_base operand 2;
+    let old   = atomic_rmw clr(addr, value) using lse_rmw_event : bits<operand_width(2)>;
+    let old   = zext(old) : bits<dst_width>;
+    write operand 1 <- old;
+    finish fallthrough;
+}
+
+template ldeor() {
+    let value = read operand 0 : bits<dst_width>;
+    let value = trunc(value) : bits<operand_width(2)>;
+    let addr  = memory_base operand 2;
+    let old   = atomic_rmw xor(addr, value) using lse_rmw_event : bits<operand_width(2)>;
+    let old   = zext(old) : bits<dst_width>;
+    write operand 1 <- old;
+    finish fallthrough;
+}
+
+template ldset() {
+    let value = read operand 0 : bits<dst_width>;
+    let value = trunc(value) : bits<operand_width(2)>;
+    let addr  = memory_base operand 2;
+    let old   = atomic_rmw or(addr, value) using lse_rmw_event : bits<operand_width(2)>;
+    let old   = zext(old) : bits<dst_width>;
+    write operand 1 <- old;
+    finish fallthrough;
+}
+
+template ldsmax() {
+    let value = read operand 0 : bits<dst_width>;
+    let value = trunc(value) : bits<operand_width(2)>;
+    let addr  = memory_base operand 2;
+    let old   = atomic_rmw smax(addr, value) using lse_rmw_event : bits<operand_width(2)>;
+    let old   = zext(old) : bits<dst_width>;
+    write operand 1 <- old;
+    finish fallthrough;
+}
+
+template ldsmin() {
+    let value = read operand 0 : bits<dst_width>;
+    let value = trunc(value) : bits<operand_width(2)>;
+    let addr  = memory_base operand 2;
+    let old   = atomic_rmw smin(addr, value) using lse_rmw_event : bits<operand_width(2)>;
+    let old   = zext(old) : bits<dst_width>;
+    write operand 1 <- old;
+    finish fallthrough;
+}
+
+template ldumax() {
+    let value = read operand 0 : bits<dst_width>;
+    let value = trunc(value) : bits<operand_width(2)>;
+    let addr  = memory_base operand 2;
+    let old   = atomic_rmw umax(addr, value) using lse_rmw_event : bits<operand_width(2)>;
+    let old   = zext(old) : bits<dst_width>;
+    write operand 1 <- old;
+    finish fallthrough;
+}
+
+template ldumin() {
+    let value = read operand 0 : bits<dst_width>;
+    let value = trunc(value) : bits<operand_width(2)>;
+    let addr  = memory_base operand 2;
+    let old   = atomic_rmw umin(addr, value) using lse_rmw_event : bits<operand_width(2)>;
+    let old   = zext(old) : bits<dst_width>;
+    write operand 1 <- old;
+    finish fallthrough;
+}
+
+template swp() {
+    let value = read operand 0 : bits<dst_width>;
+    let value = trunc(value) : bits<operand_width(2)>;
+    let addr  = memory_base operand 2;
+    let old   = atomic_rmw xchg(addr, value) using lse_rmw_event : bits<operand_width(2)>;
+    let old   = zext(old) : bits<dst_width>;
+    write operand 1 <- old;
+    finish fallthrough;
+}
+
+// ── ST-form alias: `[Xn] = [Xn] <op> Rs`, old value discarded (no Rt). ──
+// op0 = Rs (the value), op1 = [Xn] (address).
+template stadd() {
+    let value = read operand 0 : bits<dst_width>;
+    let value = trunc(value) : bits<operand_width(1)>;
+    let addr  = memory_base operand 1;
+    let old   = atomic_rmw add(addr, value) using lse_st_event : bits<operand_width(1)>;
+    finish fallthrough;
+}
+
+template stclr() {
+    let value = read operand 0 : bits<dst_width>;
+    let value = trunc(value) : bits<operand_width(1)>;
+    let addr  = memory_base operand 1;
+    let old   = atomic_rmw clr(addr, value) using lse_st_event : bits<operand_width(1)>;
+    finish fallthrough;
+}
+
+template steor() {
+    let value = read operand 0 : bits<dst_width>;
+    let value = trunc(value) : bits<operand_width(1)>;
+    let addr  = memory_base operand 1;
+    let old   = atomic_rmw xor(addr, value) using lse_st_event : bits<operand_width(1)>;
+    finish fallthrough;
+}
+
+template stset() {
+    let value = read operand 0 : bits<dst_width>;
+    let value = trunc(value) : bits<operand_width(1)>;
+    let addr  = memory_base operand 1;
+    let old   = atomic_rmw or(addr, value) using lse_st_event : bits<operand_width(1)>;
+    finish fallthrough;
+}
+
+template stsmax() {
+    let value = read operand 0 : bits<dst_width>;
+    let value = trunc(value) : bits<operand_width(1)>;
+    let addr  = memory_base operand 1;
+    let old   = atomic_rmw smax(addr, value) using lse_st_event : bits<operand_width(1)>;
+    finish fallthrough;
+}
+
+template stsmin() {
+    let value = read operand 0 : bits<dst_width>;
+    let value = trunc(value) : bits<operand_width(1)>;
+    let addr  = memory_base operand 1;
+    let old   = atomic_rmw smin(addr, value) using lse_st_event : bits<operand_width(1)>;
+    finish fallthrough;
+}
+
+template stumax() {
+    let value = read operand 0 : bits<dst_width>;
+    let value = trunc(value) : bits<operand_width(1)>;
+    let addr  = memory_base operand 1;
+    let old   = atomic_rmw umax(addr, value) using lse_st_event : bits<operand_width(1)>;
+    finish fallthrough;
+}
+
+template stumin() {
+    let value = read operand 0 : bits<dst_width>;
+    let value = trunc(value) : bits<operand_width(1)>;
+    let addr  = memory_base operand 1;
+    let old   = atomic_rmw umin(addr, value) using lse_st_event : bits<operand_width(1)>;
+    finish fallthrough;
+}
+
+// `CAS Rs, Rt, [Xn]` — if `[Xn] == Rs` then `[Xn] = Rt`; `Rs = old [Xn]` (Rs
+// is both the comparand AND receives the old value). op0=Rs, op1=Rt, op2=[Xn].
+template cas() {
+    let expected = read operand 0 : bits<dst_width>;
+    let expected = trunc(expected) : bits<operand_width(2)>;
+    let desired  = read operand 1 : bits<dst_width>;
+    let desired  = trunc(desired) : bits<operand_width(2)>;
+    let addr     = memory_base operand 2;
+    atomic_cmpxchg (old, success) = (addr, expected, desired)
+        using lse_rmw_event failure_ordering instruction : bits<operand_width(2)>;
+    let old = zext(old) : bits<dst_width>;
+    write operand 0 <- old;
+    finish fallthrough;
+}
+
+// `CASP Rs, Rs2, Rt, Rt2, [Xn]` — atomically compares a 64/128-bit memory pair
+// against `Rs2:Rs`, replaces it with `Rt2:Rt` on success, and returns the old
+// pair in `Rs2:Rs` (both comparand registers are architecturally overwritten
+// by the observed pair on either path; the success bit is internal).
+template casp() {
+    let rs           = read operand 0 : bits<operand_width(0)>;
+    let rs_wide      = zext(rs) : bits<shl(operand_width(0), 1)>;
+    let rs2          = read operand 1 : bits<operand_width(1)>;
+    let rs2_wide     = zext(rs2) : bits<shl(operand_width(0), 1)>;
+    let half_width   = const operand_width(0) : bits<shl(operand_width(0), 1)>;
+    let rs2_shifted  = binop shl(rs2_wide, half_width) : bits<shl(operand_width(0), 1)>;
+    let expected     = binop or(rs_wide, rs2_shifted) : bits<shl(operand_width(0), 1)>;
+    let rt           = read operand 2 : bits<operand_width(2)>;
+    let rt_wide      = zext(rt) : bits<shl(operand_width(0), 1)>;
+    let rt2          = read operand 3 : bits<operand_width(3)>;
+    let rt2_wide     = zext(rt2) : bits<shl(operand_width(0), 1)>;
+    let rt2_shifted  = binop shl(rt2_wide, half_width) : bits<shl(operand_width(0), 1)>;
+    let desired      = binop or(rt_wide, rt2_shifted) : bits<shl(operand_width(0), 1)>;
+    let addr         = memory_base operand 4;
+    atomic_cmpxchg (old, success) = (addr, expected, desired)
+        using lse_casp_event failure_ordering instruction : bits<shl(operand_width(0), 1)>;
+    let old_lo       = trunc(old) : bits<operand_width(0)>;
+    let old_hi_wide  = binop lshr(old, half_width) : bits<shl(operand_width(0), 1)>;
+    let old_hi       = trunc(old_hi_wide) : bits<operand_width(1)>;
+    write operand 0 <- old_lo;
+    write operand 1 <- old_hi;
+    finish fallthrough;
+}
+
+program LDADD  @slots(3) route "LDADD"  = ldadd();
+program LDCLR  @slots(3) route "LDCLR"  = ldclr();
+program LDEOR  @slots(3) route "LDEOR"  = ldeor();
+program LDSET  @slots(3) route "LDSET"  = ldset();
+program LDSMAX @slots(3) route "LDSMAX" = ldsmax();
+program LDSMIN @slots(3) route "LDSMIN" = ldsmin();
+program LDUMAX @slots(3) route "LDUMAX" = ldumax();
+program LDUMIN @slots(3) route "LDUMIN" = ldumin();
+program SWP    @slots(3) route "SWP"    = swp();
+
+program STADD  @slots(3) route "STADD"  = stadd();
+program STCLR  @slots(3) route "STCLR"  = stclr();
+program STEOR  @slots(3) route "STEOR"  = steor();
+program STSET  @slots(3) route "STSET"  = stset();
+program STSMAX @slots(3) route "STSMAX" = stsmax();
+program STSMIN @slots(3) route "STSMIN" = stsmin();
+program STUMAX @slots(3) route "STUMAX" = stumax();
+program STUMIN @slots(3) route "STUMIN" = stumin();
+
+program CAS  @slots(5)  route "CAS"  = cas();
+program CASP @slots(19) route "CASP" = casp();

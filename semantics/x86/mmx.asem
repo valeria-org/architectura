@@ -1,0 +1,3678 @@
+language asem 1.0;
+module x86.mmx;
+import "registers.asem";
+import "choices.asem";
+
+// The legacy MMX profile: every encoding with an MMX register operand, plus
+// EMMS/FEMMS.
+//
+// MMn is the low 64 bits of physical x87 register Rn, independent of TOP
+// (SDM Vol. 1 §9.5, APM Vol. 1 §5.4.1). The decoder names MMn by its own
+// identity (physical 160 + n); every MMX register access here goes through
+// the 80-bit Rn it aliases (`ST0[operand N from 160 count 8]`), so MMX and x87 state
+// are one register file. Every MMX instruction other than EMMS/FEMMS sets TOP
+// to 0 and tags all eight registers valid; one that writes MMn also fills
+// Rn[79:64] with ones. Operand reads and faultable memory accesses precede
+// those updates, so a faulting access publishes nothing. EMMS and FEMMS
+// (APM Vol. 5: "the functions of the FEMMS and EMMS instructions are
+// identical") tag every register empty and reset TOP.
+//
+// Rows whose every encoding names an MMX register (3DNow!, Cyrix EMMI, the
+// SSE bridge forms, PSHUFW, ...) route by mnemonic. Rows shared with a 128-bit
+// XMM program route their `mm` forms to `<MNEMONIC>.mmx`; the decoded-form
+// selection is `archsem_x86::programs::mmx_program_for`.
+//
+// 3DNow! arithmetic follows the per-instruction numeric-range tables of the
+// AMD64 APM Vol. 5 (26569 r3.13): biased exponent 00h is zero, FFh is
+// "unsupported" (results undefined except where a table passes the operand
+// through), round to nearest, results whose infinitely precise magnitude is
+// below 2^-126 become a zero of the documented sign, overflow saturates to the
+// largest normal, and no exception is ever raised. Undefined results are fresh
+// `unspecified` choices. 3DNow! has no control or status word, so no rounding
+// source is named: the rounding is fixed by the instruction.
+//
+// Cyrix EMMI follows Cyrix Application Note 108 (Rev 0.93): the implied
+// register is the first source with its low register-number bit flipped.
+
+register MM0 = physical 160;
+
+// ───────────────────────── shared state model ─────────────────────────
+
+// Pending unmasked x87 exception check (#MF): every MMX/3DNow!/EMMI
+// instruction (including EMMS/FEMMS and register-source CVTPI2PS/CVTPI2PD)
+// delivers a pending unmasked x87 exception before modifying state.
+fragment mmx_wait_check() {
+    let cw = read reg FPCW : bits<16>;
+    let sw = read reg FPSW : bits<16>;
+    let low6 = const 63 : bits<16>;
+    let masks = binop and(cw, low6) : bits<16>;
+    let open = binop xor(masks, low6) : bits<16>;
+    let flags = binop and(sw, low6) : bits<16>;
+    let pending_bits = binop and(flags, open) : bits<16>;
+    let zero16 = const 0 : bits<16>;
+    let pending = cmp ne(pending_bits, zero16);
+    fault MF when pending;
+}
+
+// Keep FPSW[13:11] synchronized with X87_TOP.
+fragment mmx_sync_fpsw_top(new_top: bits<3>) {
+    let sw = read reg FPSW : bits<16>;
+    let top_clear = const 0xc7ff : bits<16>;
+    let sw_base = binop and(sw, top_clear) : bits<16>;
+    let top16 = zext(new_top) : bits<16>;
+    let eleven = const 11 : bits<16>;
+    let top_field = binop shl(top16, eleven) : bits<16>;
+    let sw_updated = binop or(sw_base, top_field) : bits<16>;
+    write reg FPSW <- sw_updated : bits<16>;
+}
+
+// Every MMX instruction other than EMMS/FEMMS: all tags valid, TOP := 0
+// (synchronized into both X87_TOP and FPSW[13:11]).
+fragment mmx_enter() {
+    let mmx_valid_tags = const 0 : bits<16>;
+    write reg FPTW <- mmx_valid_tags : bits<16>;
+    let mmx_top = const 0 : bits<3>;
+    write reg X87_TOP <- mmx_top : bits<3>;
+    expand mmx_sync_fpsw_top(mmx_top);
+}
+
+// MMn of the destination, operand 0.
+fragment mmx_read_destination() -> (value) {
+    let image = read reg ST0[operand 0 from 160 count 8] : bits<80>;
+    let value = trunc(image) : bits<64>;
+}
+
+// Operand 1 at 64 bits: an MMX register, m64, or an immediate shift count.
+fragment mmx_read_source() -> (value) {
+    static if operand_is_register(1) {
+        let image = read reg ST0[operand 1 from 160 count 8] : bits<80>;
+        let value = trunc(image) : bits<64>;
+    } else {
+        let value = read operand 1 : bits<64>;
+    }
+}
+
+// The 80-bit alias image of an MMX value: Rn[79:64] all ones.
+fragment mmx_image(value: bits<64>) -> (image) {
+    let image = zext(value) : bits<80>;
+    let exponent = const 65535 : bits<16>;
+    let image = vec_insert(image, exponent, 4);
+}
+
+// MMn of the destination, operand 0, := `value`.
+fragment mmx_write_destination(value: bits<64>) {
+    expand mmx_image(value) -> (image);
+    write reg ST0[operand 0 from 160 count 8] <- image : bits<80>;
+}
+
+// ───────────────────────── EMMS / FEMMS ─────────────────────────
+
+// EMMS/FEMMS: deliver pending #MF, mark all tags empty, and reset TOP to 0 on
+// Intel (key 8911 = 1) or preserve TOP on AMD (key 8911 = 0).
+template mmx_empty() {
+    expand mmx_wait_check();
+    let empty_tags = const 65535 : bits<16>;
+    write reg FPTW <- empty_tags : bits<16>;
+    let resets_top = choose EMMS_RESETS_TOP;
+    let old_top = read reg X87_TOP : bits<3>;
+    let zero_top = const 0 : bits<3>;
+    let new_top = select(resets_top, zero_top, old_top);
+    write reg X87_TOP <- new_top : bits<3>;
+    expand mmx_sync_fpsw_top(new_top);
+    finish fallthrough;
+}
+
+program EMMS route "EMMS" = mmx_empty();
+program FEMMS route "FEMMS" = mmx_empty();
+
+// ───────────────────────── moves ─────────────────────────
+
+// MOVD/MOVQ with an MMX operand: `bits` is the transferred width. A 32-bit
+// source is zero-extended into MMn; an MMX source written to a GPR or memory
+// transfers its low `bits`.
+template mm_move(bits: width) {
+    expand mmx_wait_check();
+    static if operand_register_in_range(0, MM0, 8) {
+        static if operand_register_in_range(1, MM0, 8) {
+            let source_image = read reg ST0[operand 1 from 160 count 8] : bits<80>;
+            let source = trunc(source_image) : bits<bits>;
+        } else {
+            let source = read operand 1 : bits<bits>;
+        }
+        let result = zext(source) : bits<64>;
+        expand mmx_write_destination(result);
+    } else {
+        let source_image = read reg ST0[operand 1 from 160 count 8] : bits<80>;
+        let source = trunc(source_image) : bits<bits>;
+        write operand 0 <- source;
+    }
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program MOVD_MMX route "MOVD.mmx" = mm_move(32);
+program MOVQ_MMX route "MOVQ.mmx" = mm_move(64);
+
+// MOVDQ2Q mm, xmm: the low quadword of the XMM source.
+template movdq2q() {
+    expand mmx_wait_check();
+    let result = read operand 1 : bits<64>;
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+// MOVQ2DQ xmm, mm: MMn zero-extended into the XMM destination.
+template movq2dq() {
+    expand mmx_wait_check();
+    let source_image = read reg ST0[operand 1 from 160 count 8] : bits<80>;
+    let source = trunc(source_image) : bits<64>;
+    let destination = zext(source) : bits<128>;
+    write operand 0 <- destination;
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program MOVDQ2Q route "MOVDQ2Q" = movdq2q();
+program MOVQ2DQ route "MOVQ2DQ" = movq2dq();
+
+// MOVNTQ m64, mm: a non-temporal store of MMn.
+opaque intrinsic movntq_store {
+    identity: "x86.movntq";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(64);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, memory, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_ordering_detail);
+    };
+}
+
+template movntq() {
+    expand mmx_wait_check();
+    let address = effective_address operand 0;
+    let value_image = read reg ST0[operand 1 from 160 count 8] : bits<80>;
+    let value = trunc(value_image) : bits<64>;
+    opaque () = movntq_store(address, value) : bits<1>;
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program MOVNTQ route "MOVNTQ" = movntq();
+
+// MASKMOVQ stores through the implicit DS:rDI operand 0; operand 1 is the data
+// register, operand 2 the mask register. Only a byte whose mask has its most
+// significant bit set is stored; the per-byte addresses are byte offsets from
+// the segmented effective address, added at the mode's `addr_width`.
+template maskmovq() {
+    expand mmx_wait_check();
+    let address = effective_address operand 0;
+    let data_image = read reg ST0[operand 1 from 160 count 8] : bits<80>;
+    let data = trunc(data_image) : bits<64>;
+    let mask_image = read reg ST0[operand 2 from 160 count 8] : bits<80>;
+    let mask = trunc(mask_image) : bits<64>;
+    let zero = const 0 : bits<8>;
+    static for lane in 0 .. 8 {
+        let data_byte = vec_extract(data, lane) : bits<8>;
+        let mask_byte = vec_extract(mask, lane) : bits<8>;
+        let enabled = cmp slt(mask_byte, zero);
+        let offset = const lane : bits<addr_width>;
+        let lane_address = binop add(address, offset) : bits<addr_width>;
+        store_cond(lane_address, data_byte, enabled);
+    }
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program MASKMOVQ route "MASKMOVQ" = maskmovq();
+
+// PMOVMSKB r32/r64, mm: the sign bit of each byte of MMn.
+template pmovmskb() {
+    expand mmx_wait_check();
+    let source_image = read reg ST0[operand 1 from 160 count 8] : bits<80>;
+    let source = trunc(source_image) : bits<64>;
+    let result = const 0 : bits<operand_width(0)>;
+    let sign_bit = const 7 : bits<8>;
+    static for lane in 0 .. 8 {
+        let value = vec_extract(source, lane) : bits<8>;
+        let shifted = binop lshr(value, sign_bit) : bits<8>;
+        let bit = trunc(shifted) : bits<1>;
+        let positioned = zext(bit) : bits<operand_width(0)>;
+        let shift = const lane : bits<operand_width(0)>;
+        let positioned = binop shl(positioned, shift) : bits<operand_width(0)>;
+        let result = binop or(result, positioned) : bits<operand_width(0)>;
+    }
+    write operand 0 <- result;
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program PMOVMSKB_MMX route "PMOVMSKB.mmx" = pmovmskb();
+
+// ───────────────────────── SSE conversions with an MMX operand ─────────────────────────
+
+// Accumulate the IEEE exceptions in `raised` into MXCSR's sticky flags.
+// `FpExceptionFlags` orders the bits INVALID, DIVIDE_BY_ZERO, OVERFLOW,
+// UNDERFLOW, INEXACT, SUBNORMAL_INPUT; MXCSR orders them IE, DE, ZE, OE, UE,
+// PE. INVALID (0) stays at IE (0), DIVIDE_BY_ZERO..INEXACT (1-4) shift up one
+// to ZE..PE (2-5), SUBNORMAL_INPUT (5) shifts down four to DE (1).
+fragment accumulate_mxcsr_status(raised: bits<32>) {
+    let mxcsr_one      = const 1 : bits<32>;
+    let mxcsr_four     = const 4 : bits<32>;
+    let mxcsr_mid_mask = const 30 : bits<32>;
+    let mxcsr_sub_mask = const 32 : bits<32>;
+    let mxcsr_invalid  = binop and(raised, mxcsr_one) : bits<32>;
+    let mxcsr_middle   = binop and(raised, mxcsr_mid_mask) : bits<32>;
+    let mxcsr_middle   = binop shl(mxcsr_middle, mxcsr_one) : bits<32>;
+    let mxcsr_denormal = binop and(raised, mxcsr_sub_mask) : bits<32>;
+    let mxcsr_denormal = binop lshr(mxcsr_denormal, mxcsr_four) : bits<32>;
+    let mxcsr_folded   = binop or(mxcsr_invalid, mxcsr_middle) : bits<32>;
+    let mxcsr_folded   = binop or(mxcsr_folded, mxcsr_denormal) : bits<32>;
+    let mxcsr_status   = read reg MXCSR : bits<32>;
+    let mxcsr_status   = binop or(mxcsr_status, mxcsr_folded) : bits<32>;
+    write reg MXCSR <- mxcsr_status : bits<32>;
+}
+
+// The XMM destination of CVTPI2PS/CVTPI2PD reads an MMX register or m64; only
+// the register form is an MMX instruction (it enters the MMX state).
+//
+// CVTPI2PS narrows a dword to a single, which a 24-bit significand cannot hold
+// exactly, so it rounds under MXCSR.RC and raises precision (cvtpi2ps.pdf, SIMD
+// Floating-Point Exceptions: Precision). CVTPI2PD widens a dword to a double,
+// which a 53-bit significand holds exactly: it rounds and raises nothing, and
+// writes both destination lanes, so it does not read the destination.
+template mmx_int_to_fp(to_bits: width) {
+    static if operand_is_register(1) {
+        expand mmx_wait_check();
+    }
+    let destination = read operand 0 : bits<128>;
+    expand mmx_read_source() -> (b);
+    let raised = const 0 : bits<32>;
+    static for lane in 0 .. 2 {
+        let element = vec_extract(b, lane) : bits<32>;
+        let converted = int_to_fp_ex signed(element) : bits<to_bits> round(control_reg MXCSR) status(step);
+        let raised = binop or(raised, step) : bits<32>;
+        let destination = vec_insert(destination, converted, lane);
+    }
+    write operand 0 <- destination;
+    expand accumulate_mxcsr_status(raised);
+    static if operand_is_register(1) {
+        expand mmx_enter();
+    }
+    finish fallthrough;
+}
+
+template mmx_int_to_fp_overwrite(to_bits: width) {
+    static if operand_is_register(1) {
+        expand mmx_wait_check();
+    }
+    let destination = const 0 : bits<128>;
+    expand mmx_read_source() -> (b);
+    static for lane in 0 .. 2 {
+        let element = vec_extract(b, lane) : bits<32>;
+        let converted = int_to_fp signed(element) : bits<to_bits>;
+        let destination = vec_insert(destination, converted, lane);
+    }
+    write operand 0 <- destination;
+    static if operand_is_register(1) {
+        expand mmx_enter();
+    }
+    finish fallthrough;
+}
+
+// CVTPS2PI/CVTPD2PI mm, xmm/m: rounding under MXCSR.RC.
+template mmx_fp_to_int(from_bits: width) {
+    expand mmx_wait_check();
+    let source = read operand 1 : bits<mul(from_bits, 2)>;
+    let result = vec_fp_to_int_ex signed(source) from(from_bits) lanes(32, 2) round(control_reg MXCSR) status(raised);
+    expand mmx_write_destination(result);
+    expand accumulate_mxcsr_status(raised);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+// The truncating forms name no rounding control, yet MXCSR.DAZ applies to their
+// source (SDM Vol. 1 10.2.3.4: a denormal element becomes a zero of the same
+// sign, raising no DE), so they flush explicitly: an element whose magnitude is
+// below the smallest normal (`shl(1, mant_bits)`) has its magnitude bits
+// cleared when DAZ is set. FTZ has nothing to act on: the result is integer.
+template mmx_fp_to_int_trunc(from_bits: width, mant_bits: width) {
+    expand mmx_wait_check();
+    let source_raw = read operand 1 : bits<mul(from_bits, 2)>;
+    let daz_control = read reg MXCSR : bits<32>;
+    let daz_shift = const 6 : bits<32>;
+    let daz_word = binop lshr(daz_control, daz_shift) : bits<32>;
+    let daz = trunc(daz_word) : bits<1>;
+    let daz_all = sext(daz) : bits<mul(from_bits, 2)>;
+    let daz_magnitude_lane = const mask(sub(from_bits, 1)) : bits<from_bits>;
+    let daz_min_normal_lane = const shl(1, mant_bits) : bits<from_bits>;
+    let daz_magnitude = vec_broadcast(daz_magnitude_lane) lanes(from_bits, 2);
+    let daz_min_normal = vec_broadcast(daz_min_normal_lane) lanes(from_bits, 2);
+    let source_magnitude = binop and(source_raw, daz_magnitude) : bits<mul(from_bits, 2)>;
+    let source_tiny = vec_compare ult(source_magnitude, daz_min_normal) lanes(from_bits, 2);
+    let source_flush = binop and(source_tiny, daz_all) : bits<mul(from_bits, 2)>;
+    let source_cleared = binop and(source_magnitude, source_flush) : bits<mul(from_bits, 2)>;
+    let source = binop xor(source_raw, source_cleared) : bits<mul(from_bits, 2)>;
+    let result = vec_fp_to_int_ex signed(source) from(from_bits) lanes(32, 2) round(static zero) status(raised);
+    expand mmx_write_destination(result);
+    expand accumulate_mxcsr_status(raised);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program CVTPI2PS route "CVTPI2PS" = mmx_int_to_fp(32);
+program CVTPI2PD route "CVTPI2PD" = mmx_int_to_fp_overwrite(64);
+program CVTPS2PI route "CVTPS2PI" = mmx_fp_to_int(32);
+program CVTPD2PI route "CVTPD2PI" = mmx_fp_to_int(64);
+program CVTTPS2PI route "CVTTPS2PI" = mmx_fp_to_int_trunc(32, 23);
+program CVTTPD2PI route "CVTTPD2PI" = mmx_fp_to_int_trunc(64, 52);
+
+// ───────────────────────── integer MMX / SSE / SSSE3 `mm` forms ─────────────────────────
+
+// Two `mm` sources (the first is the destination): a whole-register op.
+template mm_binop<Op: binop>() {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let result = binop Op(a, b) : bits<64>;
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+// PANDN: (NOT destination) AND source.
+template mm_andn() {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let result = binop andnot(b, a) : bits<64>;
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+// Lane-wise binary op over `lanes` lanes of `elem` bits.
+template mm_lanes<Op: binop>(elem: width, lanes: width) {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let result = vec_binop Op(a, b) lanes(elem, lanes);
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+// Lane-wise compare: all ones where `Holds`, else zero.
+template mm_compare<Holds: cmp>(elem: width, lanes: width) {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let result = vec_compare Holds(a, b) lanes(elem, lanes);
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program PADDB_MMX route "PADDB.mmx" = mm_lanes<add>(8, 8);
+program PADDW_MMX route "PADDW.mmx" = mm_lanes<add>(16, 4);
+program PADDD_MMX route "PADDD.mmx" = mm_lanes<add>(32, 2);
+program PADDQ_MMX route "PADDQ.mmx" = mm_binop<add>();
+program PSUBB_MMX route "PSUBB.mmx" = mm_lanes<sub>(8, 8);
+program PSUBW_MMX route "PSUBW.mmx" = mm_lanes<sub>(16, 4);
+program PSUBD_MMX route "PSUBD.mmx" = mm_lanes<sub>(32, 2);
+program PSUBQ_MMX route "PSUBQ.mmx" = mm_binop<sub>();
+program PADDSB_MMX route "PADDSB.mmx" = mm_lanes<add_sat_s>(8, 8);
+program PADDSW_MMX route "PADDSW.mmx" = mm_lanes<add_sat_s>(16, 4);
+program PADDUSB_MMX route "PADDUSB.mmx" = mm_lanes<add_sat_u>(8, 8);
+program PADDUSW_MMX route "PADDUSW.mmx" = mm_lanes<add_sat_u>(16, 4);
+program PSUBSB_MMX route "PSUBSB.mmx" = mm_lanes<sub_sat_s>(8, 8);
+program PSUBSW_MMX route "PSUBSW.mmx" = mm_lanes<sub_sat_s>(16, 4);
+program PSUBUSB_MMX route "PSUBUSB.mmx" = mm_lanes<sub_sat_u>(8, 8);
+program PSUBUSW_MMX route "PSUBUSW.mmx" = mm_lanes<sub_sat_u>(16, 4);
+program PMULLW_MMX route "PMULLW.mmx" = mm_lanes<mul>(16, 4);
+program PAND_MMX route "PAND.mmx" = mm_binop<and>();
+program PANDN_MMX route "PANDN.mmx" = mm_andn();
+program POR_MMX route "POR.mmx" = mm_binop<or>();
+program PXOR_MMX route "PXOR.mmx" = mm_binop<xor>();
+program PCMPEQB_MMX route "PCMPEQB.mmx" = mm_compare<eq>(8, 8);
+program PCMPEQW_MMX route "PCMPEQW.mmx" = mm_compare<eq>(16, 4);
+program PCMPEQD_MMX route "PCMPEQD.mmx" = mm_compare<eq>(32, 2);
+program PCMPGTB_MMX route "PCMPGTB.mmx" = mm_compare<sgt>(8, 8);
+program PCMPGTW_MMX route "PCMPGTW.mmx" = mm_compare<sgt>(16, 4);
+program PCMPGTD_MMX route "PCMPGTD.mmx" = mm_compare<sgt>(32, 2);
+program PMINUB_MMX route "PMINUB.mmx" = mm_lanes<umin>(8, 8);
+program PMAXUB_MMX route "PMAXUB.mmx" = mm_lanes<umax>(8, 8);
+program PMINSW_MMX route "PMINSW.mmx" = mm_lanes<smin>(16, 4);
+program PMAXSW_MMX route "PMAXSW.mmx" = mm_lanes<smax>(16, 4);
+
+// PMULHW/PMULHUW: the high word of each 32-bit word product.
+template mm_mulhi(signed: width) {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let result = const 0 : bits<64>;
+    static for lane in 0 .. 4 {
+        let x = vec_extract(a, lane) : bits<16>;
+        let y = vec_extract(b, lane) : bits<16>;
+        static if signed {
+            let x_wide = sext(x) : bits<32>;
+            let y_wide = sext(y) : bits<32>;
+        } else {
+            let x_wide = zext(x) : bits<32>;
+            let y_wide = zext(y) : bits<32>;
+        }
+        let product = binop mul(x_wide, y_wide) : bits<32>;
+        let sixteen = const 16 : bits<32>;
+        let high = binop lshr(product, sixteen) : bits<32>;
+        let word = trunc(high) : bits<16>;
+        let result = vec_insert(result, word, lane);
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program PMULHW_MMX route "PMULHW.mmx" = mm_mulhi(1);
+program PMULHUW_MMX route "PMULHUW.mmx" = mm_mulhi(0);
+
+// PMULHRSW: round((x * y) >> 14) >> 1, per signed word.
+template mm_pmulhrsw() {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let result = const 0 : bits<64>;
+    static for lane in 0 .. 4 {
+        let x = vec_extract(a, lane) : bits<16>;
+        let y = vec_extract(b, lane) : bits<16>;
+        let x_wide = sext(x) : bits<32>;
+        let y_wide = sext(y) : bits<32>;
+        let product = binop mul(x_wide, y_wide) : bits<32>;
+        let fourteen = const 14 : bits<32>;
+        let scaled = binop ashr(product, fourteen) : bits<32>;
+        let one = const 1 : bits<32>;
+        let rounded = binop add(scaled, one) : bits<32>;
+        let halved = binop ashr(rounded, one) : bits<32>;
+        let word = trunc(halved) : bits<16>;
+        let result = vec_insert(result, word, lane);
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program PMULHRSW_MMX route "PMULHRSW.mmx" = mm_pmulhrsw();
+
+// PMULUDQ: the unsigned product of the low doublewords.
+template mm_pmuludq() {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let x = trunc(a) : bits<32>;
+    let y = trunc(b) : bits<32>;
+    let x_wide = zext(x) : bits<64>;
+    let y_wide = zext(y) : bits<64>;
+    let result = binop mul(x_wide, y_wide) : bits<64>;
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program PMULUDQ_MMX route "PMULUDQ.mmx" = mm_pmuludq();
+
+// PMADDWD: each doubleword is the sum of two signed word products.
+template mm_pmaddwd() {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let result = const 0 : bits<64>;
+    static for lane in 0 .. 2 {
+        let x_low = vec_extract(a, mul(lane, 2)) : bits<16>;
+        let y_low = vec_extract(b, mul(lane, 2)) : bits<16>;
+        let x_low = sext(x_low) : bits<32>;
+        let y_low = sext(y_low) : bits<32>;
+        let sum = binop mul(x_low, y_low) : bits<32>;
+        let x_high = vec_extract(a, add(mul(lane, 2), 1)) : bits<16>;
+        let y_high = vec_extract(b, add(mul(lane, 2), 1)) : bits<16>;
+        let x_high = sext(x_high) : bits<32>;
+        let y_high = sext(y_high) : bits<32>;
+        let product = binop mul(x_high, y_high) : bits<32>;
+        let sum = binop add(sum, product) : bits<32>;
+        let result = vec_insert(result, sum, lane);
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program PMADDWD_MMX route "PMADDWD.mmx" = mm_pmaddwd();
+
+// PMADDUBSW: unsigned bytes of the destination times signed bytes of the
+// source, adjacent products summed with signed word saturation.
+template mm_pmaddubsw() {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let result = const 0 : bits<64>;
+    let low_bound = const sub(0, 32768) : bits<32>;
+    let high_bound = const 32767 : bits<32>;
+    static for lane in 0 .. 4 {
+        let x_low = vec_extract(a, mul(lane, 2)) : bits<8>;
+        let y_low = vec_extract(b, mul(lane, 2)) : bits<8>;
+        let x_low = zext(x_low) : bits<32>;
+        let y_low = sext(y_low) : bits<32>;
+        let sum = binop mul(x_low, y_low) : bits<32>;
+        let x_high = vec_extract(a, add(mul(lane, 2), 1)) : bits<8>;
+        let y_high = vec_extract(b, add(mul(lane, 2), 1)) : bits<8>;
+        let x_high = zext(x_high) : bits<32>;
+        let y_high = sext(y_high) : bits<32>;
+        let product = binop mul(x_high, y_high) : bits<32>;
+        let sum = binop add(sum, product) : bits<32>;
+        let sum = binop smax(sum, low_bound) : bits<32>;
+        let sum = binop smin(sum, high_bound) : bits<32>;
+        let word = trunc(sum) : bits<16>;
+        let result = vec_insert(result, word, lane);
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program PMADDUBSW_MMX route "PMADDUBSW.mmx" = mm_pmaddubsw();
+
+// PAVGB/PAVGW: (x + y + 1) >> 1 per unsigned lane, computed one bit wider.
+template mm_average(elem: width, lanes: width) {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let result = const 0 : bits<64>;
+    static for lane in 0 .. lanes {
+        let x = vec_extract(a, lane) : bits<elem>;
+        let y = vec_extract(b, lane) : bits<elem>;
+        let x_wide = zext(x) : bits<add(elem, 1)>;
+        let y_wide = zext(y) : bits<add(elem, 1)>;
+        let one = const 1 : bits<add(elem, 1)>;
+        let sum = binop add(x_wide, y_wide) : bits<add(elem, 1)>;
+        let sum = binop add(sum, one) : bits<add(elem, 1)>;
+        let average = binop lshr(sum, one) : bits<add(elem, 1)>;
+        let average = trunc(average) : bits<elem>;
+        let result = vec_insert(result, average, lane);
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program PAVGB_MMX route "PAVGB.mmx" = mm_average(8, 8);
+program PAVGW_MMX route "PAVGW.mmx" = mm_average(16, 4);
+
+// PSADBW: the sum of absolute byte differences, zero-extended.
+template mm_psadbw() {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let sum = const 0 : bits<16>;
+    static for lane in 0 .. 8 {
+        let x = vec_extract(a, lane) : bits<8>;
+        let y = vec_extract(b, lane) : bits<8>;
+        let greater = cmp ugt(x, y);
+        let forward = binop sub(x, y) : bits<8>;
+        let backward = binop sub(y, x) : bits<8>;
+        let distance = select(greater, forward, backward);
+        let distance = zext(distance) : bits<16>;
+        let sum = binop add(sum, distance) : bits<16>;
+    }
+    let result = zext(sum) : bits<64>;
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program PSADBW_MMX route "PSADBW.mmx" = mm_psadbw();
+
+// PACKSSWB/PACKSSDW/PACKUSWB: the destination's lanes then the source's,
+// each saturated from `from` to `to` bits (`signed` selects the range).
+template mm_pack(from: width, to: width, signed: width) {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    static if signed {
+        let low_bound = const sub(0, shl(1, sub(to, 1))) : bits<from>;
+        let high_bound = const sub(shl(1, sub(to, 1)), 1) : bits<from>;
+    } else {
+        let low_bound = const 0 : bits<from>;
+        let high_bound = const mask(to) : bits<from>;
+    }
+    let result = const 0 : bits<64>;
+    static for lane in 0 .. div(64, from) {
+        let x = vec_extract(a, lane) : bits<from>;
+        let x = binop smax(x, low_bound) : bits<from>;
+        let x = binop smin(x, high_bound) : bits<from>;
+        let narrow = trunc(x) : bits<to>;
+        let result = vec_insert(result, narrow, lane);
+    }
+    static for lane in 0 .. div(64, from) {
+        let y = vec_extract(b, lane) : bits<from>;
+        let y = binop smax(y, low_bound) : bits<from>;
+        let y = binop smin(y, high_bound) : bits<from>;
+        let narrow = trunc(y) : bits<to>;
+        let result = vec_insert(result, narrow, add(lane, div(64, from)));
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program PACKSSWB_MMX route "PACKSSWB.mmx" = mm_pack(16, 8, 1);
+program PACKSSDW_MMX route "PACKSSDW.mmx" = mm_pack(32, 16, 1);
+program PACKUSWB_MMX route "PACKUSWB.mmx" = mm_pack(16, 8, 0);
+
+// PUNPCKL*: interleave the low halves; the memory source is m32.
+template mm_unpack_low(elem: width) {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    static if operand_is_register(1) {
+        let b_image = read reg ST0[operand 1 from 160 count 8] : bits<80>;
+        let b = trunc(b_image) : bits<64>;
+    } else {
+        let b_low = read operand 1 : bits<32>;
+        let b = zext(b_low) : bits<64>;
+    }
+    let result = const 0 : bits<64>;
+    static for lane in 0 .. div(32, elem) {
+        let x = vec_extract(a, lane) : bits<elem>;
+        let result = vec_insert(result, x, mul(lane, 2));
+        let y = vec_extract(b, lane) : bits<elem>;
+        let result = vec_insert(result, y, add(mul(lane, 2), 1));
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+// PUNPCKH*: interleave the high halves.
+template mm_unpack_high(elem: width) {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let result = const 0 : bits<64>;
+    static for lane in 0 .. div(32, elem) {
+        let x = vec_extract(a, add(lane, div(32, elem))) : bits<elem>;
+        let result = vec_insert(result, x, mul(lane, 2));
+        let y = vec_extract(b, add(lane, div(32, elem))) : bits<elem>;
+        let result = vec_insert(result, y, add(mul(lane, 2), 1));
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program PUNPCKLBW_MMX route "PUNPCKLBW.mmx" = mm_unpack_low(8);
+program PUNPCKLWD_MMX route "PUNPCKLWD.mmx" = mm_unpack_low(16);
+program PUNPCKLDQ_MMX route "PUNPCKLDQ.mmx" = mm_unpack_low(32);
+program PUNPCKHBW_MMX route "PUNPCKHBW.mmx" = mm_unpack_high(8);
+program PUNPCKHWD_MMX route "PUNPCKHWD.mmx" = mm_unpack_high(16);
+program PUNPCKHDQ_MMX route "PUNPCKHDQ.mmx" = mm_unpack_high(32);
+
+// PSHUFB: each source byte selects a destination byte (index bits 2:0), or
+// zero when its bit 7 is set.
+template mm_pshufb() {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let result = const 0 : bits<64>;
+    let top = const 128 : bits<8>;
+    let zero = const 0 : bits<8>;
+    let seven = const 7 : bits<8>;
+    let three = const 3 : bits<64>;
+    static for lane in 0 .. 8 {
+        let index = vec_extract(b, lane) : bits<8>;
+        let zeroed = binop and(index, top) : bits<8>;
+        let zeroed = cmp ne(zeroed, zero);
+        let index = binop and(index, seven) : bits<8>;
+        let amount = zext(index) : bits<64>;
+        let amount = binop shl(amount, three) : bits<64>;
+        let picked = binop lshr(a, amount) : bits<64>;
+        let picked = trunc(picked) : bits<8>;
+        let picked = select(zeroed, zero, picked);
+        let result = vec_insert(result, picked, lane);
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program PSHUFB_MMX route "PSHUFB.mmx" = mm_pshufb();
+
+// SSSE3 horizontal add/subtract: pairs of the destination, then of the source.
+template mm_horizontal<Op: binop>(elem: width) {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let result = const 0 : bits<64>;
+    static for lane in 0 .. div(32, elem) {
+        let x = vec_extract(a, mul(lane, 2)) : bits<elem>;
+        let y = vec_extract(a, add(mul(lane, 2), 1)) : bits<elem>;
+        let combined = binop Op(x, y) : bits<elem>;
+        let result = vec_insert(result, combined, lane);
+    }
+    static for lane in 0 .. div(32, elem) {
+        let x = vec_extract(b, mul(lane, 2)) : bits<elem>;
+        let y = vec_extract(b, add(mul(lane, 2), 1)) : bits<elem>;
+        let combined = binop Op(x, y) : bits<elem>;
+        let result = vec_insert(result, combined, add(lane, div(32, elem)));
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program PHADDW_MMX route "PHADDW.mmx" = mm_horizontal<add>(16);
+program PHADDD_MMX route "PHADDD.mmx" = mm_horizontal<add>(32);
+program PHADDSW_MMX route "PHADDSW.mmx" = mm_horizontal<add_sat_s>(16);
+program PHSUBW_MMX route "PHSUBW.mmx" = mm_horizontal<sub>(16);
+program PHSUBD_MMX route "PHSUBD.mmx" = mm_horizontal<sub>(32);
+program PHSUBSW_MMX route "PHSUBSW.mmx" = mm_horizontal<sub_sat_s>(16);
+
+// PSIGN*: negate, keep, or zero each destination lane by the source lane's sign.
+template mm_psign(elem: width, lanes: width) {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let result = const 0 : bits<64>;
+    let zero = const 0 : bits<elem>;
+    static for lane in 0 .. lanes {
+        let x = vec_extract(a, lane) : bits<elem>;
+        let y = vec_extract(b, lane) : bits<elem>;
+        let negative = cmp slt(y, zero);
+        let is_zero = cmp eq(y, zero);
+        let negated = binop sub(zero, x) : bits<elem>;
+        let value = select(negative, negated, x);
+        let value = select(is_zero, zero, value);
+        let result = vec_insert(result, value, lane);
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program PSIGNB_MMX route "PSIGNB.mmx" = mm_psign(8, 8);
+program PSIGNW_MMX route "PSIGNW.mmx" = mm_psign(16, 4);
+program PSIGND_MMX route "PSIGND.mmx" = mm_psign(32, 2);
+
+// PABS*: the absolute value of each source lane (the destination is not read).
+template mm_pabs(elem: width, lanes: width) {
+    expand mmx_wait_check();
+    expand mmx_read_source() -> (b);
+    let result = const 0 : bits<64>;
+    let zero = const 0 : bits<elem>;
+    static for lane in 0 .. lanes {
+        let y = vec_extract(b, lane) : bits<elem>;
+        let negative = cmp slt(y, zero);
+        let negated = binop sub(zero, y) : bits<elem>;
+        let value = select(negative, negated, y);
+        let result = vec_insert(result, value, lane);
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program PABSB_MMX route "PABSB.mmx" = mm_pabs(8, 8);
+program PABSW_MMX route "PABSW.mmx" = mm_pabs(16, 4);
+program PABSD_MMX route "PABSD.mmx" = mm_pabs(32, 2);
+
+// Shifts by an `mm`, m64 or imm8 count: logical shifts by `count >= elem`
+// produce zero, arithmetic shifts fill with the sign.
+template mm_shift_logical<Op: binop>(elem: width, lanes: width) {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let limit = const elem : bits<64>;
+    let in_range = cmp ult(b, limit);
+    let fallback = const 0 : bits<64>;
+    let amount = select(in_range, b, fallback);
+    let amount = trunc(amount) : bits<elem>;
+    let shifted = const 0 : bits<64>;
+    static for lane in 0 .. lanes {
+        let x = vec_extract(a, lane) : bits<elem>;
+        let x = binop Op(x, amount) : bits<elem>;
+        let shifted = vec_insert(shifted, x, lane);
+    }
+    let zero = const 0 : bits<64>;
+    let result = select(in_range, shifted, zero);
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+template mm_shift_logical_q<Op: binop>() {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let limit = const 64 : bits<64>;
+    let in_range = cmp ult(b, limit);
+    let fallback = const 0 : bits<64>;
+    let amount = select(in_range, b, fallback);
+    let shifted = binop Op(a, amount) : bits<64>;
+    let zero = const 0 : bits<64>;
+    let result = select(in_range, shifted, zero);
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+template mm_shift_arithmetic(elem: width, lanes: width) {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    // min(count, elem - 1): a count of `elem` or more fills with the sign.
+    let largest = const sub(elem, 1) : bits<64>;
+    let amount = binop umin(b, largest) : bits<64>;
+    let amount = trunc(amount) : bits<elem>;
+    let result = const 0 : bits<64>;
+    static for lane in 0 .. lanes {
+        let x = vec_extract(a, lane) : bits<elem>;
+        let x = binop ashr(x, amount) : bits<elem>;
+        let result = vec_insert(result, x, lane);
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program PSLLW_MMX route "PSLLW.mmx" = mm_shift_logical<shl>(16, 4);
+program PSLLD_MMX route "PSLLD.mmx" = mm_shift_logical<shl>(32, 2);
+program PSLLQ_MMX route "PSLLQ.mmx" = mm_shift_logical_q<shl>();
+program PSRLW_MMX route "PSRLW.mmx" = mm_shift_logical<lshr>(16, 4);
+program PSRLD_MMX route "PSRLD.mmx" = mm_shift_logical<lshr>(32, 2);
+program PSRLQ_MMX route "PSRLQ.mmx" = mm_shift_logical_q<lshr>();
+program PSRAW_MMX route "PSRAW.mmx" = mm_shift_arithmetic(16, 4);
+program PSRAD_MMX route "PSRAD.mmx" = mm_shift_arithmetic(32, 2);
+
+// PSHUFW mm, mm/m64, imm8: each destination word selects a source word.
+template mm_pshufw() {
+    expand mmx_wait_check();
+    expand mmx_read_source() -> (b);
+    let result = const 0 : bits<64>;
+    static for lane in 0 .. 4 {
+        let selected = vec_extract(b, and(shr(imm_of_operand(2), mul(2, lane)), 3)) : bits<16>;
+        let result = vec_insert(result, selected, lane);
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program PSHUFW route "PSHUFW" = mm_pshufw();
+
+// PALIGNR mm, mm/m64, imm8: the destination:source concatenation shifted
+// right by imm8 bytes; a count of 16 or more gives zero.
+template mm_palignr() {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let high = zext(a) : bits<128>;
+    let sixty_four = const 64 : bits<128>;
+    let high = binop shl(high, sixty_four) : bits<128>;
+    let low = zext(b) : bits<128>;
+    let both = binop or(high, low) : bits<128>;
+    let amount = const mul(and(imm_of_operand(2), 15), 8) : bits<128>;
+    let shifted = binop lshr(both, amount) : bits<128>;
+    let shifted = trunc(shifted) : bits<64>;
+    let count = const imm_of_operand(2) : bits<16>;
+    let sixteen = const 16 : bits<16>;
+    let in_range = cmp ult(count, sixteen);
+    let zero = const 0 : bits<64>;
+    let result = select(in_range, shifted, zero);
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program PALIGNR_MMX route "PALIGNR.mmx" = mm_palignr();
+
+// PINSRW mm, r32/r64/m16, imm8: insert a word at lane imm8[1:0].
+template mm_pinsrw() {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    let word = read operand 1 : bits<16>;
+    let result = vec_insert(a, word, and(imm_of_operand(2), 3));
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+// PEXTRW r32/r64, mm, imm8: the word at lane imm8[1:0], zero-extended.
+template mm_pextrw() {
+    expand mmx_wait_check();
+    let source_image = read reg ST0[operand 1 from 160 count 8] : bits<80>;
+    let source = trunc(source_image) : bits<64>;
+    let word = vec_extract(source, and(imm_of_operand(2), 3)) : bits<16>;
+    let value = zext(word) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program PINSRW_MMX route "PINSRW.mmx" = mm_pinsrw();
+program PEXTRW_MMX route "PEXTRW.mmx" = mm_pextrw();
+
+// ───────────────────────── Cyrix EMMI ─────────────────────────
+
+// Cyrix PMULHRW/PMULHRIW/PMACHRIW: per signed word, bits 30..15 of
+// `x * y + 0x4000`.
+fragment cyrix_mulhr(a: bits<64>, b: bits<64>) -> (product) {
+    let product = const 0 : bits<64>;
+    static for lane in 0 .. 4 {
+        let x = vec_extract(a, lane) : bits<16>;
+        let y = vec_extract(b, lane) : bits<16>;
+        let x_wide = sext(x) : bits<32>;
+        let y_wide = sext(y) : bits<32>;
+        let wide = binop mul(x_wide, y_wide) : bits<32>;
+        let round = const 16384 : bits<32>;
+        let wide = binop add(wide, round) : bits<32>;
+        let fifteen = const 15 : bits<32>;
+        let wide = binop lshr(wide, fifteen) : bits<32>;
+        let word = trunc(wide) : bits<16>;
+        let product = vec_insert(product, word, lane);
+    }
+}
+
+// The implied register R(n XOR 1) := `value`.
+fragment emmi_write_implied(value: bits<64>) {
+    expand mmx_image(value) -> (image);
+    write reg ST0[operand 0 from 160 count 8 xor 1] <- image : bits<80>;
+}
+
+template emmi_saturating<Op: binop>() {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let result = vec_binop Op(a, b) lanes(16, 4);
+    expand emmi_write_implied(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+template emmi_pmulhriw() {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    expand cyrix_mulhr(a, b) -> (result);
+    expand emmi_write_implied(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+template cyrix_pmulhrw() {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    expand cyrix_mulhr(a, b) -> (result);
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+// PMACHRIW mm, m64: implied += the rounded products.
+template emmi_pmachriw() {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let accumulator_image = read reg ST0[operand 0 from 160 count 8 xor 1] : bits<80>;
+    let accumulator = trunc(accumulator_image) : bits<64>;
+    expand cyrix_mulhr(a, b) -> (product);
+    let result = vec_binop add(accumulator, product) lanes(16, 4);
+    expand emmi_write_implied(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+// PDISTIB mm, m64: implied += |a - b| per unsigned byte, saturating.
+template emmi_pdistib() {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let accumulator_image = read reg ST0[operand 0 from 160 count 8 xor 1] : bits<80>;
+    let accumulator = trunc(accumulator_image) : bits<64>;
+    let result = const 0 : bits<64>;
+    static for lane in 0 .. 8 {
+        let x = vec_extract(a, lane) : bits<8>;
+        let y = vec_extract(b, lane) : bits<8>;
+        let s = vec_extract(accumulator, lane) : bits<8>;
+        let greater = cmp ugt(x, y);
+        let forward = binop sub(x, y) : bits<8>;
+        let backward = binop sub(y, x) : bits<8>;
+        let distance = select(greater, forward, backward);
+        let sum = binop add_sat_u(s, distance) : bits<8>;
+        let result = vec_insert(result, sum, lane);
+    }
+    expand emmi_write_implied(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+// PMV*B mm, m64: move each source byte whose implied-register byte satisfies
+// the condition against zero.
+template emmi_conditional_move<Take: cmp>() {
+    expand mmx_wait_check();
+    let condition_image = read reg ST0[operand 0 from 160 count 8 xor 1] : bits<80>;
+    let condition = trunc(condition_image) : bits<64>;
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let result = const 0 : bits<64>;
+    static for lane in 0 .. 8 {
+        let c = vec_extract(condition, lane) : bits<8>;
+        let zero = const 0 : bits<8>;
+        let take = cmp Take(c, zero);
+        let x = vec_extract(a, lane) : bits<8>;
+        let y = vec_extract(b, lane) : bits<8>;
+        let chosen = select(take, y, x);
+        let result = vec_insert(result, chosen, lane);
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+// PAVEB: the truncating byte average. Cyrix M2 parts before v1.3 average the
+// bytes as signed (Application Note 108, "Caveat"), a machine-profile choice.
+template emmi_paveb() {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let signed = choose EMMI_PAVEB_SIGNED;
+    let result = const 0 : bits<64>;
+    static for lane in 0 .. 8 {
+        let x = vec_extract(a, lane) : bits<8>;
+        let y = vec_extract(b, lane) : bits<8>;
+        let one = const 1 : bits<9>;
+        let xu = zext(x) : bits<9>;
+        let yu = zext(y) : bits<9>;
+        let su = binop add(xu, yu) : bits<9>;
+        let su = binop lshr(su, one) : bits<9>;
+        let xs = sext(x) : bits<9>;
+        let ys = sext(y) : bits<9>;
+        let ss = binop add(xs, ys) : bits<9>;
+        let ss = binop ashr(ss, one) : bits<9>;
+        let average = select(signed, ss, su);
+        let average = trunc(average) : bits<8>;
+        let result = vec_insert(result, average, lane);
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+// PMAGW: the word of larger magnitude (the destination's on a tie).
+template emmi_pmagw() {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let result = const 0 : bits<64>;
+    let zero = const 0 : bits<17>;
+    static for lane in 0 .. 4 {
+        let x = vec_extract(a, lane) : bits<16>;
+        let y = vec_extract(b, lane) : bits<16>;
+        let ax = sext(x) : bits<17>;
+        let x_negative = cmp slt(ax, zero);
+        let x_negated = binop sub(zero, ax) : bits<17>;
+        let ax = select(x_negative, x_negated, ax);
+        let ay = sext(y) : bits<17>;
+        let y_negative = cmp slt(ay, zero);
+        let y_negated = binop sub(zero, ay) : bits<17>;
+        let ay = select(y_negative, y_negated, ay);
+        let larger = cmp ugt(ay, ax);
+        let chosen = select(larger, y, x);
+        let result = vec_insert(result, chosen, lane);
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program PADDSIW route "PADDSIW" = emmi_saturating<add_sat_s>();
+program PSUBSIW route "PSUBSIW" = emmi_saturating<sub_sat_s>();
+program PMULHRIW route "PMULHRIW" = emmi_pmulhriw();
+program PMULHRW_CYRIX route "PMULHRW_CYRIX" = cyrix_pmulhrw();
+program PMACHRIW route "PMACHRIW" = emmi_pmachriw();
+program PDISTIB route "PDISTIB" = emmi_pdistib();
+program PAVEB route "PAVEB" = emmi_paveb();
+program PMAGW route "PMAGW" = emmi_pmagw();
+program PMVZB route "PMVZB" = emmi_conditional_move<eq>();
+program PMVNZB route "PMVNZB" = emmi_conditional_move<ne>();
+program PMVLZB route "PMVLZB" = emmi_conditional_move<slt>();
+program PMVGEZB route "PMVGEZB" = emmi_conditional_move<sge>();
+
+// ───────────────────────── 3DNow! ─────────────────────────
+
+// The 3DNow! class of a single: biased exponent 00h is zero, FFh is
+// "unsupported".
+fragment tdnow_class(v: bits<32>) -> (is_zero, is_unsupported) {
+    let exponent_mask = const 0x7f800000 : bits<32>;
+    let zero = const 0 : bits<32>;
+    let field = binop and(v, exponent_mask) : bits<32>;
+    let is_zero = cmp eq(field, zero);
+    let is_unsupported = cmp eq(field, exponent_mask);
+}
+
+// The 3DNow! sum `x + y` (subtraction negates first), per the PFADD, PFSUB,
+// PFSUBR, PFACC, PFNACC and PFPNACC numeric-range tables: `x` is the operand
+// whose sign an exactly-zero sum and an overflow take.
+//
+// 0 + 0 is a zero whose sign is the AND of the operand signs; zero + v is v.
+// Normal + normal: tiny sums of normals are exact, so a subnormal IEEE result
+// is exactly a sum below 2^-126, the zero with the sign of the larger operand,
+// which is the sum's sign. An exact zero takes x's sign; an IEEE overflow
+// saturates to the largest normal of x's sign.
+fragment tdnow_add(x: bits<32>, y: bits<32>) -> (sum) {
+    expand tdnow_class(x) -> (zx, ux);
+    expand tdnow_class(y) -> (zy, uy);
+    let sign_mask = const 0x80000000 : bits<32>;
+    let sx = binop and(x, sign_mask) : bits<32>;
+    let sy = binop and(y, sign_mask) : bits<32>;
+    let both_zero = binop and(sx, sy) : bits<32>;
+    let rounded = fp_binop_ex add(x, y) : bits<32> round(static nearest);
+    expand tdnow_class(rounded) -> (rz, ru);
+    let magnitude_mask = const 0x7fffffff : bits<32>;
+    let magnitude = binop and(rounded, magnitude_mask) : bits<32>;
+    let zero = const 0 : bits<32>;
+    let exact_zero = cmp eq(magnitude, zero);
+    let rounded_sign = binop and(rounded, sign_mask) : bits<32>;
+    let max_normal = const 0x7f7fffff : bits<32>;
+    let saturated = binop or(sx, max_normal) : bits<32>;
+    let normal = select(ru, saturated, rounded);
+    let normal = select(rz, rounded_sign, normal);
+    let normal = select(exact_zero, sx, normal);
+    let undefined = choose unspecified : bits<32>;
+    let any_unsupported = binop or(ux, uy) : bits<1>;
+    let sum = select(any_unsupported, undefined, normal);
+    let sum = select(zx, y, sum);
+    let sum = select(zy, x, sum);
+    let both = binop and(zx, zy) : bits<1>;
+    let sum = select(both, both_zero, sum);
+}
+
+// PFADD/PFSUB/PFSUBR: lane-wise sums. `negate` negates the second addend;
+// `reverse` swaps the operands first (PFSUBR computes source - destination).
+template tdnow_addsub(negate: width, reverse: width) {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let result = const 0 : bits<64>;
+    let negate_mask = const 0x80000000 : bits<32>;
+    static for lane in 0 .. 2 {
+        let x = vec_extract(a, lane) : bits<32>;
+        let y = vec_extract(b, lane) : bits<32>;
+        static if reverse {
+            let tx = snapshot(y) : bits<32>;
+            let ty = binop xor(x, negate_mask) : bits<32>;
+        } else {
+            static if negate {
+                let tx = snapshot(x) : bits<32>;
+                let ty = binop xor(y, negate_mask) : bits<32>;
+            } else {
+                let tx = snapshot(x) : bits<32>;
+                let ty = snapshot(y) : bits<32>;
+            }
+        }
+        expand tdnow_add(tx, ty) -> (tsum);
+        let result = vec_insert(result, tsum, lane);
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+// PFACC/PFNACC/PFPNACC: lane 0 combines the destination's two singles, lane 1
+// the source's; `negate_low`/`negate_high` subtract the high single in that
+// lane.
+template tdnow_accumulate(negate_low: width, negate_high: width) {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let result = const 0 : bits<64>;
+    let negate_mask = const 0x80000000 : bits<32>;
+    static for lane in 0 .. 2 {
+        static if lane_even {
+            let tx = vec_extract(a, 0) : bits<32>;
+            let high = vec_extract(a, 1) : bits<32>;
+            static if negate_low {
+                let ty = binop xor(high, negate_mask) : bits<32>;
+            } else {
+                let ty = snapshot(high) : bits<32>;
+            }
+        } else {
+            let tx = vec_extract(b, 0) : bits<32>;
+            let high = vec_extract(b, 1) : bits<32>;
+            static if negate_high {
+                let ty = binop xor(high, negate_mask) : bits<32>;
+            } else {
+                let ty = snapshot(high) : bits<32>;
+            }
+        }
+        expand tdnow_add(tx, ty) -> (tsum);
+        let result = vec_insert(result, tsum, lane);
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+// PFMUL per its table: any zero operand gives a zero with the XOR sign (even
+// against an unsupported operand); a product whose infinitely precise
+// magnitude is below 2^-126 is that signed zero; overflow saturates.
+//
+// Tininess of the exact product of two normals: with unbiased exponent
+// e = ex + ey - 254 and significands in [1, 2), the product is below 2^-126
+// iff e <= -128, or e == -127 and the significand product is below 2 (the
+// 48-bit integer product of the 24-bit significands is below 2^47).
+template tdnow_pfmul() {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let result = const 0 : bits<64>;
+    static for lane in 0 .. 2 {
+        let tx = vec_extract(a, lane) : bits<32>;
+        let ty = vec_extract(b, lane) : bits<32>;
+        expand tdnow_class(tx) -> (zx, ux);
+        expand tdnow_class(ty) -> (zy, uy);
+        let sign = binop xor(tx, ty) : bits<32>;
+        let sign_mask = const 0x80000000 : bits<32>;
+        let sign = binop and(sign, sign_mask) : bits<32>;
+        let twenty_three = const 23 : bits<32>;
+        let byte = const 255 : bits<32>;
+        let ex = binop lshr(tx, twenty_three) : bits<32>;
+        let ex = binop and(ex, byte) : bits<32>;
+        let ey = binop lshr(ty, twenty_three) : bits<32>;
+        let ey = binop and(ey, byte) : bits<32>;
+        let exponent_sum = binop add(ex, ey) : bits<32>;
+        let fraction_mask = const 0x7fffff : bits<32>;
+        let hidden = const 0x800000 : bits<32>;
+        let mx = binop and(tx, fraction_mask) : bits<32>;
+        let mx = binop or(mx, hidden) : bits<32>;
+        let mx = zext(mx) : bits<64>;
+        let my = binop and(ty, fraction_mask) : bits<32>;
+        let my = binop or(my, hidden) : bits<32>;
+        let my = zext(my) : bits<64>;
+        let product = binop mul(mx, my) : bits<64>;
+        let two = const 0x800000000000 : bits<64>;
+        let below_two = cmp ult(product, two);
+        let at_boundary = const 127 : bits<32>;
+        let far_below = cmp ult(exponent_sum, at_boundary);
+        let boundary = cmp eq(exponent_sum, at_boundary);
+        let boundary_tiny = binop and(boundary, below_two) : bits<1>;
+        let tiny = binop or(far_below, boundary_tiny) : bits<1>;
+        let rounded = fp_binop_ex mul(tx, ty) : bits<32> round(static nearest);
+        expand tdnow_class(rounded) -> (rounded_zero, overflow);
+        let max_normal = const 0x7f7fffff : bits<32>;
+        let saturated = binop or(sign, max_normal) : bits<32>;
+        let normal = select(overflow, saturated, rounded);
+        let normal = select(tiny, sign, normal);
+        let undefined = choose unspecified : bits<32>;
+        let any_unsupported = binop or(ux, uy) : bits<1>;
+        let lane_result = select(any_unsupported, undefined, normal);
+        let any_zero = binop or(zx, zy) : bits<1>;
+        let lane_result = select(any_zero, sign, lane_result);
+        let result = vec_insert(result, lane_result, lane);
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+// The signed-magnitude ordering key of a single: a zero (exponent 00h)
+// compares as +0, every other value orders by sign and magnitude, exactly as
+// the PFCMPGE/PFCMPGT/PFMAX/PFMIN tables specify.
+fragment tdnow_key(v: bits<32>, is_zero: bits<1>) -> (canonical, key) {
+    let zero = const 0 : bits<32>;
+    let magnitude_mask = const 0x7fffffff : bits<32>;
+    let canonical = select(is_zero, zero, v);
+    let magnitude = binop and(canonical, magnitude_mask) : bits<32>;
+    let negative = cmp slt(canonical, zero);
+    let negated = binop sub(zero, magnitude) : bits<32>;
+    let key = select(negative, negated, magnitude);
+}
+
+// PFMAX/PFMIN: the larger/smaller by the ordering key (the source on a tie);
+// unsupported operands are undefined.
+template tdnow_minmax<Pick: cmp>() {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let result = const 0 : bits<64>;
+    static for lane in 0 .. 2 {
+        let tx = vec_extract(a, lane) : bits<32>;
+        let ty = vec_extract(b, lane) : bits<32>;
+        expand tdnow_class(tx) -> (zx, ux);
+        expand tdnow_class(ty) -> (zy, uy);
+        expand tdnow_key(tx, zx) -> (cx, kx);
+        expand tdnow_key(ty, zy) -> (cy, ky);
+        let pick_x = cmp Pick(kx, ky);
+        let chosen = select(pick_x, cx, cy);
+        let undefined = choose unspecified : bits<32>;
+        let any_unsupported = binop or(ux, uy) : bits<1>;
+        let lane_result = select(any_unsupported, undefined, chosen);
+        let result = vec_insert(result, lane_result, lane);
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+// PFCMPEQ: an unsupported operand against 0 or a normal is unequal; two
+// unsupported operands are undefined.
+template tdnow_compare_eq() {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let result = const 0 : bits<64>;
+    static for lane in 0 .. 2 {
+        let tx = vec_extract(a, lane) : bits<32>;
+        let ty = vec_extract(b, lane) : bits<32>;
+        expand tdnow_class(tx) -> (zx, ux);
+        expand tdnow_class(ty) -> (zy, uy);
+        expand tdnow_key(tx, zx) -> (cx, kx);
+        expand tdnow_key(ty, zy) -> (cy, ky);
+        let holds = cmp eq(cx, cy);
+        let ones = const 0xffffffff : bits<32>;
+        let zeros = const 0 : bits<32>;
+        let mask = select(holds, ones, zeros);
+        let undefined = choose unspecified : bits<32>;
+        let any_unsupported = binop or(ux, uy) : bits<1>;
+        let both_unsupported = binop and(ux, uy) : bits<1>;
+        let mask = select(any_unsupported, zeros, mask);
+        let mask = select(both_unsupported, undefined, mask);
+        let result = vec_insert(result, mask, lane);
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+// PFCMPGE/PFCMPGT: an unsupported operand makes the lane undefined.
+template tdnow_compare_order<Holds: cmp>() {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let result = const 0 : bits<64>;
+    static for lane in 0 .. 2 {
+        let tx = vec_extract(a, lane) : bits<32>;
+        let ty = vec_extract(b, lane) : bits<32>;
+        expand tdnow_class(tx) -> (zx, ux);
+        expand tdnow_class(ty) -> (zy, uy);
+        expand tdnow_key(tx, zx) -> (cx, kx);
+        expand tdnow_key(ty, zy) -> (cy, ky);
+        let holds = cmp Holds(kx, ky);
+        let ones = const 0xffffffff : bits<32>;
+        let zeros = const 0 : bits<32>;
+        let mask = select(holds, ones, zeros);
+        let undefined = choose unspecified : bits<32>;
+        let any_unsupported = binop or(ux, uy) : bits<1>;
+        let mask = select(any_unsupported, undefined, mask);
+        let result = vec_insert(result, mask, lane);
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+// PF2ID/PF2IW per their numeric-range tables: zero (exponent 00h) and
+// |x| < 1 give 0, other normals truncate toward zero and saturate to the
+// signed `bits`-wide range (sign-extended to 32 bits), unsupported is
+// undefined. The destination is not read.
+template tdnow_to_int(bits: width) {
+    expand mmx_wait_check();
+    expand mmx_read_source() -> (b);
+    let result = const 0 : bits<64>;
+    static for lane in 0 .. 2 {
+        let x = vec_extract(b, lane) : bits<32>;
+        expand tdnow_class(x) -> (x_zero, unsupported);
+        let twenty_three = const 23 : bits<32>;
+        let biased = binop lshr(x, twenty_three) : bits<32>;
+        let byte = const 255 : bits<32>;
+        let biased = binop and(biased, byte) : bits<32>;
+        let fraction_mask = const 0x7fffff : bits<32>;
+        let fraction = binop and(x, fraction_mask) : bits<32>;
+        let hidden = const 0x800000 : bits<32>;
+        let significand = binop or(fraction, hidden) : bits<32>;
+        let significand = zext(significand) : bits<64>;
+        // value = significand * 2^(biased - 150).
+        let biased64 = zext(biased) : bits<64>;
+        let bias = const 150 : bits<64>;
+        let left = cmp uge(biased64, bias);
+        let left_amount = binop sub(biased64, bias) : bits<64>;
+        let right_amount = binop sub(bias, biased64) : bits<64>;
+        let sixty_three = const 63 : bits<64>;
+        let right_amount = binop umin(right_amount, sixty_three) : bits<64>;
+        let left_amount = binop umin(left_amount, sixty_three) : bits<64>;
+        let shifted_left = binop shl(significand, left_amount) : bits<64>;
+        let shifted_right = binop lshr(significand, right_amount) : bits<64>;
+        let magnitude = select(left, shifted_left, shifted_right);
+        // |x| >= 2^(bits-1) saturates: biased exponent >= 127 + bits - 1.
+        let limit = const add(126, bits) : bits<32>;
+        let saturates = cmp uge(biased, limit);
+        let magnitude = trunc(magnitude) : bits<32>;
+        let zero = const 0 : bits<32>;
+        let negative = cmp slt(x, zero);
+        let negated = binop sub(zero, magnitude) : bits<32>;
+        let value = select(negative, negated, magnitude);
+        let max = const sub(shl(1, sub(bits, 1)), 1) : bits<32>;
+        let min = const sub(0, shl(1, sub(bits, 1))) : bits<32>;
+        let bound = select(negative, min, max);
+        let value = select(saturates, bound, value);
+        // Biased exponent < 127 is |x| < 1 (including zero): 0.
+        let one = const 127 : bits<32>;
+        let fractional = cmp ult(biased, one);
+        let value = select(fractional, zero, value);
+        let undefined = choose unspecified : bits<32>;
+        let value = select(unsupported, undefined, value);
+        let result = vec_insert(result, value, lane);
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program PFADD route "PFADD" = tdnow_addsub(0, 0);
+program PFSUB route "PFSUB" = tdnow_addsub(1, 0);
+program PFSUBR route "PFSUBR" = tdnow_addsub(1, 1);
+program PFACC route "PFACC" = tdnow_accumulate(0, 0);
+program PFNACC route "PFNACC" = tdnow_accumulate(1, 1);
+program PFPNACC route "PFPNACC" = tdnow_accumulate(1, 0);
+program PFMUL route "PFMUL" = tdnow_pfmul();
+program PFMAX route "PFMAX" = tdnow_minmax<sgt>();
+program PFMIN route "PFMIN" = tdnow_minmax<slt>();
+program PFCMPEQ route "PFCMPEQ" = tdnow_compare_eq();
+program PFCMPGE route "PFCMPGE" = tdnow_compare_order<sge>();
+program PFCMPGT route "PFCMPGT" = tdnow_compare_order<sgt>();
+program PF2ID route "PF2ID" = tdnow_to_int(32);
+program PF2IW route "PF2IW" = tdnow_to_int(16);
+
+// PI2FD: dword to single, truncating (AMD64 APM Vol. 5, PI2FD: "If the
+// result of the conversion is an inexact value, the value is truncated
+// (rounded toward zero)"). PI2FW: the low signed word of each dword, which a
+// single holds exactly.
+template tdnow_pi2fd() {
+    expand mmx_wait_check();
+    expand mmx_read_source() -> (b);
+    let result = vec_int_to_fp_ex signed(b) from(32) lanes(32, 2) round(static zero);
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+template tdnow_pi2fw() {
+    expand mmx_wait_check();
+    expand mmx_read_source() -> (b);
+    let result = const 0 : bits<64>;
+    static for lane in 0 .. 2 {
+        let element = vec_extract(b, lane) : bits<32>;
+        let narrow = trunc(element) : bits<16>;
+        let converted = int_to_fp signed(narrow) : bits<32>;
+        let result = vec_insert(result, converted, lane);
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program PI2FD route "PI2FD" = tdnow_pi2fd();
+program PI2FW route "PI2FW" = tdnow_pi2fw();
+
+// 3DNow! PMULHRW: the high word of each signed word product, rounded by
+// adding 8000h before the shift.
+template tdnow_pmulhrw() {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let result = const 0 : bits<64>;
+    static for lane in 0 .. 4 {
+        let x = vec_extract(a, lane) : bits<16>;
+        let y = vec_extract(b, lane) : bits<16>;
+        let x_wide = sext(x) : bits<32>;
+        let y_wide = sext(y) : bits<32>;
+        let product = binop mul(x_wide, y_wide) : bits<32>;
+        let rounding = const 32768 : bits<32>;
+        let sum = binop add(product, rounding) : bits<32>;
+        let sixteen = const 16 : bits<32>;
+        let shifted = binop ashr(sum, sixteen) : bits<32>;
+        let word = trunc(shifted) : bits<16>;
+        let result = vec_insert(result, word, lane);
+    }
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program PMULHRW route "PMULHRW" = tdnow_pmulhrw();
+program PAVGUSB route "PAVGUSB" = mm_average(8, 8);
+
+// PSWAPD: exchange the two doublewords of the source.
+template tdnow_pswapd() {
+    expand mmx_wait_check();
+    expand mmx_read_source() -> (b);
+    let low = vec_extract(b, 0) : bits<32>;
+    let high = vec_extract(b, 1) : bits<32>;
+    let result = const 0 : bits<64>;
+    let result = vec_insert(result, high, 0);
+    let result = vec_insert(result, low, 1);
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program PSWAPD route "PSWAPD" = tdnow_pswapd();
+
+// The reciprocal and reciprocal-square-root estimates and their
+// Newton-Raphson refinement steps, plus the AMD Geode / Cyrix vector forms.
+//
+// AMD64 APM Vol. 5 (26569) specifies these only to an accuracy: PFRCP is
+// "accurate to 14 bits", PFRSQRT "to 15 bits", and every one of them "contains
+// the correct round-to-nearest value for approximately 99% of all arguments"
+// with the rest one ulp away, deferring to "the data sheet or other
+// software-optimization documentation relating to particular hardware
+// implementations". PFRCPIT1/PFRSQIT1 are "only defined" for operands that are
+// an approximate reciprocal pair, and PFRCPIT2 adds an unspecified "optimal
+// correction factor". No exact bit result is architectural, so each lane is an
+// implementation-defined opaque numeric boundary, like RCPPS/RSQRTPS.
+opaque intrinsic pfrcp {
+    identity: "x86.pfrcp";
+    revision: 0;
+    reason: implementation_defined;
+    inputs: ();
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: implementation_defined;
+        choice_kinds: (implementation_defined);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, implementation_defined_result, approximate_numeric_result);
+    };
+}
+
+opaque intrinsic pfrsqrt {
+    identity: "x86.pfrsqrt";
+    revision: 0;
+    reason: implementation_defined;
+    inputs: ();
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: implementation_defined;
+        choice_kinds: (implementation_defined);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, implementation_defined_result, approximate_numeric_result);
+    };
+}
+
+opaque intrinsic pfrcpit1 {
+    identity: "x86.pfrcpit1";
+    revision: 0;
+    reason: implementation_defined;
+    inputs: ();
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: implementation_defined;
+        choice_kinds: (implementation_defined);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, implementation_defined_result, approximate_numeric_result);
+    };
+}
+
+opaque intrinsic pfrsqit1 {
+    identity: "x86.pfrsqit1";
+    revision: 0;
+    reason: implementation_defined;
+    inputs: ();
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: implementation_defined;
+        choice_kinds: (implementation_defined);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, implementation_defined_result, approximate_numeric_result);
+    };
+}
+
+opaque intrinsic pfrcpit2 {
+    identity: "x86.pfrcpit2";
+    revision: 0;
+    reason: implementation_defined;
+    inputs: ();
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: implementation_defined;
+        choice_kinds: (implementation_defined);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, implementation_defined_result, approximate_numeric_result);
+    };
+}
+
+
+// PFRCP/PFRSQRT: the estimate of the low single of the source, written to
+// both doublewords of the destination (the destination is not read).
+template tdnow_estimate_scalar<Estimate: opaque>() {
+    expand mmx_wait_check();
+    expand mmx_read_source() -> (b);
+    let source = vec_extract(b, 0) : bits<32>;
+    opaque (estimate) = Estimate(source) : bits<32>;
+    let result = const 0 : bits<64>;
+    let result = vec_insert(result, estimate, 0);
+    let result = vec_insert(result, estimate, 1);
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+// PFRCPV/PFRSQRTV: the estimate of each single of the source.
+template tdnow_estimate_vector<Estimate: opaque>() {
+    expand mmx_wait_check();
+    expand mmx_read_source() -> (b);
+    let low = vec_extract(b, 0) : bits<32>;
+    let high = vec_extract(b, 1) : bits<32>;
+    opaque (low_estimate) = Estimate(low) : bits<32>;
+    opaque (high_estimate) = Estimate(high) : bits<32>;
+    let result = const 0 : bits<64>;
+    let result = vec_insert(result, low_estimate, 0);
+    let result = vec_insert(result, high_estimate, 1);
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+// The iteration steps combine each doubleword of the destination with the
+// corresponding doubleword of the source.
+template tdnow_estimate_step<Step: opaque>() {
+    expand mmx_wait_check();
+    expand mmx_read_destination() -> (a);
+    expand mmx_read_source() -> (b);
+    let lhs_low = vec_extract(a, 0) : bits<32>;
+    let rhs_low = vec_extract(b, 0) : bits<32>;
+    let lhs_high = vec_extract(a, 1) : bits<32>;
+    let rhs_high = vec_extract(b, 1) : bits<32>;
+    opaque (low_step) = Step(lhs_low, rhs_low) : bits<32>;
+    opaque (high_step) = Step(lhs_high, rhs_high) : bits<32>;
+    let result = const 0 : bits<64>;
+    let result = vec_insert(result, low_step, 0);
+    let result = vec_insert(result, high_step, 1);
+    expand mmx_write_destination(result);
+    expand mmx_enter();
+    finish fallthrough;
+}
+
+program PFRCP route "PFRCP" = tdnow_estimate_scalar<pfrcp>();
+program PFRSQRT route "PFRSQRT" = tdnow_estimate_scalar<pfrsqrt>();
+program PFRCPV route "PFRCPV" = tdnow_estimate_vector<pfrcp>();
+program PFRSQRTV route "PFRSQRTV" = tdnow_estimate_vector<pfrsqrt>();
+program PFRCPIT1 route "PFRCPIT1" = tdnow_estimate_step<pfrcpit1>();
+program PFRSQIT1 route "PFRSQIT1" = tdnow_estimate_step<pfrsqit1>();
+program PFRCPIT2 route "PFRCPIT2" = tdnow_estimate_step<pfrcpit2>();
+
+// ───────────────────────── forms ─────────────────────────
+//
+// Every encoding with an MMX register operand, plus EMMS/FEMMS. The x87 tag
+// word and TOP are implicit state of each; the EMMI implied register is the
+// first operand's pair (`MM_IMPLIED`).
+
+form PSWAPD_MM_MMM64 for PSWAPD {
+    decoder "D3NOW_Pswapd_mm_mmm64";
+    family d3now;
+    modes(16, 32, 64);
+    // Extended 3DNow! (CPUID 0x80000001 EDX[30]), not base 3DNow!.
+    features(d3nowext);
+    lowering shuffle;
+    operand 0 write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PMULHRW_MM_MMM64 for PMULHRW {
+    decoder "D3NOW_Pmulhrw_mm_mmm64";
+    family d3now;
+    modes(16, 32, 64);
+    features(d3now);
+    lowering packed_mul;
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PAVGUSB_MM_MMM64 for PAVGUSB {
+    decoder "D3NOW_Pavgusb_mm_mmm64";
+    family d3now;
+    modes(16, 32, 64);
+    features(d3now);
+    lowering packed_avg;
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PI2FD_MM_MMM64 for PI2FD {
+    decoder "D3NOW_Pi2fd_mm_mmm64";
+    family d3now;
+    modes(16, 32, 64);
+    features(d3now);
+    lowering conversion;
+    operand 0 write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PI2FW_MM_MMM64 for PI2FW {
+    decoder "D3NOW_Pi2fw_mm_mmm64";
+    family d3now;
+    modes(16, 32, 64);
+    // Extended 3DNow! (CPUID 0x80000001 EDX[30]), not base 3DNow!.
+    features(d3nowext);
+    lowering conversion;
+    operand 0 write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PFRCP_MM_MMM64 for PFRCP {
+    decoder "D3NOW_Pfrcp_mm_mmm64";
+    family d3now;
+    modes(16, 32, 64);
+    features(d3now);
+    lowering fp_alu;
+    operand 0 write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PFRSQRT_MM_MMM64 for PFRSQRT {
+    decoder "D3NOW_Pfrsqrt_mm_mmm64";
+    family d3now;
+    modes(16, 32, 64);
+    features(d3now);
+    lowering fp_alu;
+    operand 0 write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PFRCPV_MM_MMM64 for PFRCPV {
+    decoder "D3NOW_Pfrcpv_mm_mmm64";
+    family d3now;
+    modes(16, 32);
+    // AMD Geode GX/LX (Cyrix-derived) 3DNow! extension.
+    features(cyrix_d3now);
+    lowering fp_alu;
+    operand 0 write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PFRSQRTV_MM_MMM64 for PFRSQRTV {
+    decoder "D3NOW_Pfrsqrtv_mm_mmm64";
+    family d3now;
+    modes(16, 32);
+    features(cyrix_d3now);
+    lowering fp_alu;
+    operand 0 write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PFRCPIT1_MM_MMM64 for PFRCPIT1 {
+    decoder "D3NOW_Pfrcpit1_mm_mmm64";
+    family d3now;
+    modes(16, 32, 64);
+    features(d3now);
+    lowering fp_alu;
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PFRSQIT1_MM_MMM64 for PFRSQIT1 {
+    decoder "D3NOW_Pfrsqit1_mm_mmm64";
+    family d3now;
+    modes(16, 32, 64);
+    features(d3now);
+    lowering fp_alu;
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PFRCPIT2_MM_MMM64 for PFRCPIT2 {
+    decoder "D3NOW_Pfrcpit2_mm_mmm64";
+    family d3now;
+    modes(16, 32, 64);
+    features(d3now);
+    lowering fp_alu;
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form CVTPI2PS_XMM_MMM64 for CVTPI2PS {
+    decoder "Cvtpi2ps_xmm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering conversion;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR: RC selects the rounding direction and the sticky exception flags
+    // accumulate this conversion's IEEE status.
+    implicit "MXCSR" reg read_write system : bits<32>;
+    // The MMX-register source form enters the MMX state (tags valid, TOP 0).
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form CVTPI2PD_XMM_MMM64 for CVTPI2PD {
+    decoder "Cvtpi2pd_xmm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering conversion;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // The widening is exact, so MXCSR is neither read nor written; the
+    // MMX-register source form enters the MMX state (tags valid, TOP 0).
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form CVTPS2PI_MM_XMMM64 for CVTPS2PI {
+    decoder "Cvtps2pi_mm_xmmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering conversion;
+    operand 0 write reg mmx : bits<64>;
+    operand 1 read rm vector : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form CVTPD2PI_MM_XMMM128 for CVTPD2PI {
+    decoder "Cvtpd2pi_mm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering conversion;
+    operand 0 write reg mmx : bits<64>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR.RC is this program's rounding source; a form catalog that omits it
+    // describes an instruction with no architectural-state dependency.
+    implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form CVTTPS2PI_MM_XMMM64 for CVTTPS2PI {
+    decoder "Cvttps2pi_mm_xmmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering conversion;
+    operand 0 write reg mmx : bits<64>;
+    operand 1 read rm vector : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR: the rounding direction is fixed at truncation, but the sticky
+    // exception flags still accumulate this conversion's IEEE status.
+    implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form CVTTPD2PI_MM_XMMM128 for CVTTPD2PI {
+    decoder "Cvttpd2pi_mm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering conversion;
+    operand 0 write reg mmx : bits<64>;
+    operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR: the rounding direction is fixed at truncation, but the sticky
+    // exception flags still accumulate this conversion's IEEE status.
+    implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form MOVQ2DQ_XMM_MM for MOVQ2DQ {
+    decoder "Movq2dq_xmm_mm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg mmx : bits<64>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form MOVDQ2Q_MM_XMM for MOVDQ2Q {
+    decoder "Movdq2q_mm_xmm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering register_move;
+    operand 0 write reg mmx : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form MOVNTQ_M64 for MOVNTQ {
+    decoder "Movntq_m64_mm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering non_temporal_store;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg mmx : bits<64>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form MASKMOVQ_RDI_MM_MM for MASKMOVQ {
+    decoder "Maskmovq_rDI_mm_mm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering masked_memory;
+    operand 0 address address any : bits<64>;
+    operand 1 read reg mmx : bits<64>;
+    operand 2 read reg mmx : bits<64>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PMOVMSKB_R32_MM for PMOVMSKB_MMX {
+    decoder "Pmovmskb_r32_mm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering move_mask;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg mmx : bits<64>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PMOVMSKB_R64_MM for PMOVMSKB_MMX {
+    decoder "Pmovmskb_r64_mm";
+    family legacy;
+    modes(64);
+    features(sse);
+    lowering move_mask;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read reg mmx : bits<64>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PF2ID_MM_MMM64 for PF2ID {
+    decoder "D3NOW_Pf2id_mm_mmm64";
+    family d3now;
+    modes(16, 32, 64);
+    features(d3now);
+    operand 0 write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PF2IW_MM_MMM64 for PF2IW {
+    decoder "D3NOW_Pf2iw_mm_mmm64";
+    family d3now;
+    modes(16, 32, 64);
+    features(d3nowext);
+    operand 0 write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PFACC_MM_MMM64 for PFACC {
+    decoder "D3NOW_Pfacc_mm_mmm64";
+    family d3now;
+    modes(16, 32, 64);
+    features(d3now);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PFADD_MM_MMM64 for PFADD {
+    decoder "D3NOW_Pfadd_mm_mmm64";
+    family d3now;
+    modes(16, 32, 64);
+    features(d3now);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PFCMPEQ_MM_MMM64 for PFCMPEQ {
+    decoder "D3NOW_Pfcmpeq_mm_mmm64";
+    family d3now;
+    modes(16, 32, 64);
+    features(d3now);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PFCMPGE_MM_MMM64 for PFCMPGE {
+    decoder "D3NOW_Pfcmpge_mm_mmm64";
+    family d3now;
+    modes(16, 32, 64);
+    features(d3now);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PFCMPGT_MM_MMM64 for PFCMPGT {
+    decoder "D3NOW_Pfcmpgt_mm_mmm64";
+    family d3now;
+    modes(16, 32, 64);
+    features(d3now);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PFMAX_MM_MMM64 for PFMAX {
+    decoder "D3NOW_Pfmax_mm_mmm64";
+    family d3now;
+    modes(16, 32, 64);
+    features(d3now);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PFMIN_MM_MMM64 for PFMIN {
+    decoder "D3NOW_Pfmin_mm_mmm64";
+    family d3now;
+    modes(16, 32, 64);
+    features(d3now);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PFMUL_MM_MMM64 for PFMUL {
+    decoder "D3NOW_Pfmul_mm_mmm64";
+    family d3now;
+    modes(16, 32, 64);
+    features(d3now);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PFNACC_MM_MMM64 for PFNACC {
+    decoder "D3NOW_Pfnacc_mm_mmm64";
+    family d3now;
+    modes(16, 32, 64);
+    features(d3nowext);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PFPNACC_MM_MMM64 for PFPNACC {
+    decoder "D3NOW_Pfpnacc_mm_mmm64";
+    family d3now;
+    modes(16, 32, 64);
+    features(d3nowext);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PFSUB_MM_MMM64 for PFSUB {
+    decoder "D3NOW_Pfsub_mm_mmm64";
+    family d3now;
+    modes(16, 32, 64);
+    features(d3now);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PFSUBR_MM_MMM64 for PFSUBR {
+    decoder "D3NOW_Pfsubr_mm_mmm64";
+    family d3now;
+    modes(16, 32, 64);
+    features(d3now);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form EMMS for EMMS {
+    decoder "Emms";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg read_write x87 : bits<3>;
+}
+form FEMMS for FEMMS {
+    decoder "Femms";
+    family legacy;
+    modes(16, 32, 64);
+    features(d3now);
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg read_write x87 : bits<3>;
+}
+form MOVD_MM_RM32 for MOVD_MMX {
+    decoder "Movd_mm_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 write reg mmx : bits<64>;
+    operand 1 read rm gpr : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form MOVD_RM32_MM for MOVD_MMX {
+    decoder "Movd_rm32_mm";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg mmx : bits<64>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form MOVQ_MM_MMM64 for MOVQ_MMX {
+    decoder "Movq_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form MOVQ_MM_RM64 for MOVQ_MMX {
+    decoder "Movq_mm_rm64";
+    family legacy;
+    modes(64);
+    features(mmx);
+    operand 0 write reg mmx : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form MOVQ_MMM64_MM for MOVQ_MMX {
+    decoder "Movq_mmm64_mm";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 write rm mmx : bits<64>;
+    operand 1 read reg mmx : bits<64>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form MOVQ_RM64_MM for MOVQ_MMX {
+    decoder "Movq_rm64_mm";
+    family legacy;
+    modes(64);
+    features(mmx);
+    operand 0 write rm gpr : bits<64>;
+    operand 1 read reg mmx : bits<64>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PABSB_MM_MMM64 for PABSB_MMX {
+    decoder "Pabsb_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    operand 0 write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PABSD_MM_MMM64 for PABSD_MMX {
+    decoder "Pabsd_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    operand 0 write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PABSW_MM_MMM64 for PABSW_MMX {
+    decoder "Pabsw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    operand 0 write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PACKSSDW_MM_MMM64 for PACKSSDW_MMX {
+    decoder "Packssdw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PACKSSWB_MM_MMM64 for PACKSSWB_MMX {
+    decoder "Packsswb_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PACKUSWB_MM_MMM64 for PACKUSWB_MMX {
+    decoder "Packuswb_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PADDB_MM_MMM64 for PADDB_MMX {
+    decoder "Paddb_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PADDD_MM_MMM64 for PADDD_MMX {
+    decoder "Paddd_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PADDQ_MM_MMM64 for PADDQ_MMX {
+    decoder "Paddq_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PADDSB_MM_MMM64 for PADDSB_MMX {
+    decoder "Paddsb_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PADDSIW_MM_MMM64 for PADDSIW {
+    decoder "Paddsiw_mm_mmm64";
+    family legacy;
+    modes(16, 32);
+    features(cyrix_emmi);
+    operand 0 read reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MM_IMPLIED" reg write mmx : bits<64>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PADDSW_MM_MMM64 for PADDSW_MMX {
+    decoder "Paddsw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PADDUSB_MM_MMM64 for PADDUSB_MMX {
+    decoder "Paddusb_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PADDUSW_MM_MMM64 for PADDUSW_MMX {
+    decoder "Paddusw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PADDW_MM_MMM64 for PADDW_MMX {
+    decoder "Paddw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PALIGNR_MM_MMM64_IMM8 for PALIGNR_MMX {
+    decoder "Palignr_mm_mmm64_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PAND_MM_MMM64 for PAND_MMX {
+    decoder "Pand_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PANDN_MM_MMM64 for PANDN_MMX {
+    decoder "Pandn_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PAVEB_MM_MMM64 for PAVEB {
+    decoder "Paveb_mm_mmm64";
+    family legacy;
+    modes(16, 32);
+    features(cyrix_emmi);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PAVGB_MM_MMM64 for PAVGB_MMX {
+    decoder "Pavgb_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PAVGW_MM_MMM64 for PAVGW_MMX {
+    decoder "Pavgw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PCMPEQB_MM_MMM64 for PCMPEQB_MMX {
+    decoder "Pcmpeqb_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PCMPEQD_MM_MMM64 for PCMPEQD_MMX {
+    decoder "Pcmpeqd_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PCMPEQW_MM_MMM64 for PCMPEQW_MMX {
+    decoder "Pcmpeqw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PCMPGTB_MM_MMM64 for PCMPGTB_MMX {
+    decoder "Pcmpgtb_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PCMPGTD_MM_MMM64 for PCMPGTD_MMX {
+    decoder "Pcmpgtd_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PCMPGTW_MM_MMM64 for PCMPGTW_MMX {
+    decoder "Pcmpgtw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PDISTIB_MM_M64 for PDISTIB {
+    decoder "Pdistib_mm_m64";
+    family legacy;
+    modes(16, 32);
+    features(cyrix_emmi);
+    operand 0 read reg mmx : bits<64>;
+    operand 1 read mem any : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MM_IMPLIED" reg read_write mmx : bits<64>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PEXTRW_R32_MM_IMM8 for PEXTRW_MMX {
+    decoder "Pextrw_r32_mm_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg mmx : bits<64>;
+    operand 2 read imm any : bits<8>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PEXTRW_R64_MM_IMM8 for PEXTRW_MMX {
+    decoder "Pextrw_r64_mm_imm8";
+    family legacy;
+    modes(64);
+    features(sse);
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read reg mmx : bits<64>;
+    operand 2 read imm any : bits<8>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PHADDD_MM_MMM64 for PHADDD_MMX {
+    decoder "Phaddd_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PHADDSW_MM_MMM64 for PHADDSW_MMX {
+    decoder "Phaddsw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PHADDW_MM_MMM64 for PHADDW_MMX {
+    decoder "Phaddw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PHSUBD_MM_MMM64 for PHSUBD_MMX {
+    decoder "Phsubd_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PHSUBSW_MM_MMM64 for PHSUBSW_MMX {
+    decoder "Phsubsw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PHSUBW_MM_MMM64 for PHSUBW_MMX {
+    decoder "Phsubw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PINSRW_MM_R32M16_IMM8 for PINSRW_MMX {
+    decoder "Pinsrw_mm_r32m16_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm gpr : bits<32>;
+    alternative operand 1 mem any : bits<16>;
+    operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PINSRW_MM_R64M16_IMM8 for PINSRW_MMX {
+    decoder "Pinsrw_mm_r64m16_imm8";
+    family legacy;
+    modes(64);
+    features(sse);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    alternative operand 1 mem any : bits<16>;
+    operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PMACHRIW_MM_M64 for PMACHRIW {
+    decoder "Pmachriw_mm_m64";
+    family legacy;
+    modes(16, 32);
+    features(cyrix_emmi);
+    operand 0 read reg mmx : bits<64>;
+    operand 1 read mem any : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MM_IMPLIED" reg read_write mmx : bits<64>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PMADDUBSW_MM_MMM64 for PMADDUBSW_MMX {
+    decoder "Pmaddubsw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PMADDWD_MM_MMM64 for PMADDWD_MMX {
+    decoder "Pmaddwd_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PMAGW_MM_MMM64 for PMAGW {
+    decoder "Pmagw_mm_mmm64";
+    family legacy;
+    modes(16, 32);
+    features(cyrix_emmi);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PMAXSW_MM_MMM64 for PMAXSW_MMX {
+    decoder "Pmaxsw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PMAXUB_MM_MMM64 for PMAXUB_MMX {
+    decoder "Pmaxub_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PMINSW_MM_MMM64 for PMINSW_MMX {
+    decoder "Pminsw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PMINUB_MM_MMM64 for PMINUB_MMX {
+    decoder "Pminub_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PMULHRIW_MM_MMM64 for PMULHRIW {
+    decoder "Pmulhriw_mm_mmm64";
+    family legacy;
+    modes(16, 32);
+    features(cyrix_emmi);
+    operand 0 read reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MM_IMPLIED" reg write mmx : bits<64>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PMULHRSW_MM_MMM64 for PMULHRSW_MMX {
+    decoder "Pmulhrsw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PMULHRW_CYRIX_MM_MMM64 for PMULHRW_CYRIX {
+    decoder "Pmulhrw_mm_mmm64";
+    family legacy;
+    modes(16, 32);
+    features(cyrix_emmi);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PMULHUW_MM_MMM64 for PMULHUW_MMX {
+    decoder "Pmulhuw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PMULHW_MM_MMM64 for PMULHW_MMX {
+    decoder "Pmulhw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PMULLW_MM_MMM64 for PMULLW_MMX {
+    decoder "Pmullw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PMULUDQ_MM_MMM64 for PMULUDQ_MMX {
+    decoder "Pmuludq_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PMVGEZB_MM_M64 for PMVGEZB {
+    decoder "Pmvgezb_mm_m64";
+    family legacy;
+    modes(16, 32);
+    features(cyrix_emmi);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read mem any : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MM_IMPLIED" reg read mmx : bits<64>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PMVLZB_MM_M64 for PMVLZB {
+    decoder "Pmvlzb_mm_m64";
+    family legacy;
+    modes(16, 32);
+    features(cyrix_emmi);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read mem any : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MM_IMPLIED" reg read mmx : bits<64>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PMVNZB_MM_M64 for PMVNZB {
+    decoder "Pmvnzb_mm_m64";
+    family legacy;
+    modes(16, 32);
+    features(cyrix_emmi);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read mem any : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MM_IMPLIED" reg read mmx : bits<64>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PMVZB_MM_M64 for PMVZB {
+    decoder "Pmvzb_mm_m64";
+    family legacy;
+    modes(16, 32);
+    features(cyrix_emmi);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read mem any : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MM_IMPLIED" reg read mmx : bits<64>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form POR_MM_MMM64 for POR_MMX {
+    decoder "Por_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSADBW_MM_MMM64 for PSADBW_MMX {
+    decoder "Psadbw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSHUFB_MM_MMM64 for PSHUFB_MMX {
+    decoder "Pshufb_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSHUFW_MM_MMM64_IMM8 for PSHUFW {
+    decoder "Pshufw_mm_mmm64_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    operand 0 write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSIGNB_MM_MMM64 for PSIGNB_MMX {
+    decoder "Psignb_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSIGND_MM_MMM64 for PSIGND_MMX {
+    decoder "Psignd_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSIGNW_MM_MMM64 for PSIGNW_MMX {
+    decoder "Psignw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSLLD_MM_IMM8 for PSLLD_MMX {
+    decoder "Pslld_mm_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read imm any : bits<8>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSLLD_MM_MMM64 for PSLLD_MMX {
+    decoder "Pslld_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSLLQ_MM_IMM8 for PSLLQ_MMX {
+    decoder "Psllq_mm_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read imm any : bits<8>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSLLQ_MM_MMM64 for PSLLQ_MMX {
+    decoder "Psllq_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSLLW_MM_IMM8 for PSLLW_MMX {
+    decoder "Psllw_mm_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read imm any : bits<8>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSLLW_MM_MMM64 for PSLLW_MMX {
+    decoder "Psllw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSRAD_MM_IMM8 for PSRAD_MMX {
+    decoder "Psrad_mm_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read imm any : bits<8>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSRAD_MM_MMM64 for PSRAD_MMX {
+    decoder "Psrad_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSRAW_MM_IMM8 for PSRAW_MMX {
+    decoder "Psraw_mm_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read imm any : bits<8>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSRAW_MM_MMM64 for PSRAW_MMX {
+    decoder "Psraw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSRLD_MM_IMM8 for PSRLD_MMX {
+    decoder "Psrld_mm_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read imm any : bits<8>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSRLD_MM_MMM64 for PSRLD_MMX {
+    decoder "Psrld_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSRLQ_MM_IMM8 for PSRLQ_MMX {
+    decoder "Psrlq_mm_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read imm any : bits<8>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSRLQ_MM_MMM64 for PSRLQ_MMX {
+    decoder "Psrlq_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSRLW_MM_IMM8 for PSRLW_MMX {
+    decoder "Psrlw_mm_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read imm any : bits<8>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSRLW_MM_MMM64 for PSRLW_MMX {
+    decoder "Psrlw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSUBB_MM_MMM64 for PSUBB_MMX {
+    decoder "Psubb_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSUBD_MM_MMM64 for PSUBD_MMX {
+    decoder "Psubd_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSUBQ_MM_MMM64 for PSUBQ_MMX {
+    decoder "Psubq_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSUBSB_MM_MMM64 for PSUBSB_MMX {
+    decoder "Psubsb_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSUBSIW_MM_MMM64 for PSUBSIW {
+    decoder "Psubsiw_mm_mmm64";
+    family legacy;
+    modes(16, 32);
+    features(cyrix_emmi);
+    operand 0 read reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MM_IMPLIED" reg write mmx : bits<64>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSUBSW_MM_MMM64 for PSUBSW_MMX {
+    decoder "Psubsw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSUBUSB_MM_MMM64 for PSUBUSB_MMX {
+    decoder "Psubusb_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSUBUSW_MM_MMM64 for PSUBUSW_MMX {
+    decoder "Psubusw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PSUBW_MM_MMM64 for PSUBW_MMX {
+    decoder "Psubw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PUNPCKHBW_MM_MMM64 for PUNPCKHBW_MMX {
+    decoder "Punpckhbw_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PUNPCKHDQ_MM_MMM64 for PUNPCKHDQ_MMX {
+    decoder "Punpckhdq_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PUNPCKHWD_MM_MMM64 for PUNPCKHWD_MMX {
+    decoder "Punpckhwd_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PUNPCKLBW_MM_MMM32 for PUNPCKLBW_MMX {
+    decoder "Punpcklbw_mm_mmm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    alternative operand 1 mem any : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PUNPCKLDQ_MM_MMM32 for PUNPCKLDQ_MMX {
+    decoder "Punpckldq_mm_mmm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    alternative operand 1 mem any : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PUNPCKLWD_MM_MMM32 for PUNPCKLWD_MMX {
+    decoder "Punpcklwd_mm_mmm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    alternative operand 1 mem any : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}
+form PXOR_MM_MMM64 for PXOR_MMX {
+    decoder "Pxor_mm_mmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(mmx);
+    operand 0 read_write reg mmx : bits<64>;
+    operand 1 read rm mmx : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+}

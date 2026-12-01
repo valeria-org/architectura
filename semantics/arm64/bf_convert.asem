@@ -1,0 +1,285 @@
+language asem 1.0;
+module arm64.bf_convert;
+import "sve_common.asem";
+import "fp_common.asem";
+
+// FP32 -> BF16 conversion: scalar BFCVT, AdvSIMD BFCVTN/BFCVTN2 and SVE
+// BFCVT/BFCVTNT (merging and zeroing). The conversion itself is exact integer
+// dataflow (classification, rounding, NaN payloads and ARM cumulative status);
+// effective AFP controls, FP access and enabled-exception delivery are guest
+// bindings.
+
+// Inputs: form, VL, Pg, raw FP32 source, old destination, ordered ARM status
+// trace, raw FPCR, effective FPCR. Returns the FPSR mask, or delivers the guest
+// access/FP exception before the destination commit. AFP.AH suppresses status.
+opaque intrinsic bfloat_convert_effects {
+    identity: "aarch64.fp.bfloat.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, registers, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// FPConvertBF(FP32 -> BF16). Reads `input` and the decoded controls `ah`, `fiz`,
+// `fz`, `dn`, `ufe` (in `fpcr`) and `rmode`; produces `converted` (BF16) and
+// the ARM cumulative `status`. Every source classification precedes rounding
+// or flushing.
+fragment fp32_to_bf16 {
+    let zero = const 0 : bits<32>;
+    let k = const 2147483647 : bits<32>;
+    let magnitude = binop and(input, k) : bits<32>;
+    let k = const 8388607 : bits<32>;
+    let fraction = binop and(magnitude, k) : bits<32>;
+    let k = const 2139095040 : bits<32>;
+    let exponent = binop and(magnitude, k) : bits<32>;
+    let sign = vec_extract(input, 31) : bits<1>;
+    let is_zero = cmp eq(magnitude, zero);
+    let is_nan = cmp ugt(magnitude, k);
+    // A NaN whose quiet bit is clear is signalling and raises Invalid Operation.
+    let signalling = vec_extract(input, 22) : bits<1>;
+    let k = const 1 : bits<1>;
+    let signalling = binop xor(signalling, k) : bits<1>;
+    let signalling = binop and(signalling, is_nan) : bits<1>;
+    let k = const 8388608 : bits<32>;
+    let denormal = cmp ult(magnitude, k);
+    let nonzero_magnitude = cmp ne(magnitude, zero);
+    let denormal = binop and(denormal, nonzero_magnitude) : bits<1>;
+    // AH, FIZ and FZ each flush a denormal input to a signed zero.
+    let flush = binop or(ah, fiz) : bits<1>;
+    let flush = binop or(flush, fz) : bits<1>;
+    let flush = binop and(flush, denormal) : bits<1>;
+    let k = const 2147483648 : bits<32>;
+    let operand = binop and(input, k) : bits<32>;
+    let operand = select(flush, operand, input);
+    let k = const 2147483647 : bits<32>;
+    let operand_magnitude = binop and(operand, k) : bits<32>;
+    let k = const 16 : bits<32>;
+    let truncated = binop lshr(operand, k) : bits<32>;
+    let k = const 65535 : bits<32>;
+    let dropped = binop and(operand_magnitude, k) : bits<32>;
+    let inexact = cmp ne(dropped, zero);
+    let lsb = vec_extract(truncated, 0) : bits<1>;
+    let k = const 32768 : bits<32>;
+    let tie = cmp eq(dropped, k);
+    let above_half = cmp ugt(dropped, k);
+    let nearest_up = binop and(tie, lsb) : bits<1>;
+    let nearest_up = binop or(nearest_up, above_half) : bits<1>;
+    let k = const 0 : bits<32>;
+    let mode_nearest = cmp eq(rmode, k);
+    // Round towards +Inf increments positive inexact values and towards -Inf
+    // increments negative ones; towards zero never increments.
+    let k = const 1 : bits<1>;
+    let increment = binop xor(sign, k) : bits<1>;
+    let increment = binop and(increment, inexact) : bits<1>;
+    let k = const 1 : bits<32>;
+    let mode_directed = cmp eq(rmode, k);
+    let increment = binop and(increment, mode_directed) : bits<1>;
+    let mode_down = binop and(sign, inexact) : bits<1>;
+    let k = const 2 : bits<32>;
+    let mode_minus = cmp eq(rmode, k);
+    let mode_down = binop and(mode_down, mode_minus) : bits<1>;
+    let increment = binop or(increment, mode_down) : bits<1>;
+    let increment = select(mode_nearest, nearest_up, increment);
+    let increment = zext(increment) : bits<32>;
+    let rounded = binop add(truncated, increment) : bits<32>;
+    let k = const 2139095040 : bits<32>;
+    let finite = cmp ult(magnitude, k);
+    let inexact = binop and(inexact, finite) : bits<1>;
+    let k = const 32767 : bits<32>;
+    let overflow = binop and(rounded, k) : bits<32>;
+    let k = const 32640 : bits<32>;
+    let overflow = cmp eq(overflow, k);
+    let overflow = binop and(overflow, finite) : bits<1>;
+    // Underflow is signalled for a tiny result that is inexact, or always
+    // when the exception is trapped (UFE).
+    let k = const 8388608 : bits<32>;
+    let underflow = cmp ult(operand_magnitude, k);
+    let nonzero = cmp ne(operand_magnitude, zero);
+    let underflow = binop and(underflow, nonzero) : bits<1>;
+    let ufe = vec_extract(fpcr, 11) : bits<1>;
+    let ufe = binop or(ufe, inexact) : bits<1>;
+    let underflow = binop and(underflow, ufe) : bits<1>;
+    // NaN: the default NaN under DN (negative under AH), otherwise the quieted
+    // input truncated to BF16.
+    let k = const 16 : bits<32>;
+    let quieted = binop lshr(input, k) : bits<32>;
+    let k = const 64 : bits<32>;
+    let quieted = binop or(quieted, k) : bits<32>;
+    let default_nan = zext(ah) : bits<32>;
+    let k = const 15 : bits<32>;
+    let default_nan = binop shl(default_nan, k) : bits<32>;
+    let k = const 32704 : bits<32>;
+    let default_nan = binop or(default_nan, k) : bits<32>;
+    let quieted = select(dn, default_nan, quieted);
+    let rounded = select(is_nan, quieted, rounded);
+    let converted = trunc(rounded) : bits<16>;
+    // Cumulative status: IOC, IXC, OFC|IXC, UFC, then IDC; AH suppresses all.
+    let status = const 0 : bits<32>;
+    let k = const 1 : bits<32>;
+    let flag = select(signalling, k, zero);
+    let status = binop or(status, flag) : bits<32>;
+    let k = const 16 : bits<32>;
+    let flag = select(inexact, k, zero);
+    let status = binop or(status, flag) : bits<32>;
+    let k = const 20 : bits<32>;
+    let flag = select(overflow, k, zero);
+    let status = binop or(status, flag) : bits<32>;
+    let k = const 8 : bits<32>;
+    let flag = select(underflow, k, zero);
+    let status = binop or(status, flag) : bits<32>;
+    let denormal = binop and(denormal, fz) : bits<1>;
+    let k = const 128 : bits<32>;
+    let flag = select(denormal, k, zero);
+    let status = binop or(status, flag) : bits<32>;
+    let status = select(ah, zero, status);
+}
+
+// kind: 0 BFCVT, 1 BFCVTN, 2 BFCVTN2, 3 SVE BFCVT, 4 SVE BFCVTNT.
+// scalable: the SVE forms (kind >= 3), whose destination parent is the
+// 2048-bit maximum Z register rather than a 128-bit V register; source_bits: operand read width (32 for scalar BFCVT); fixed_bits: the
+// active vector bits of a fixed form; lanes: FP32 source elements.
+template bfcvt(kind: width, scalable: width, scalar: width, upper: width, top: width,
+               zeroing: width, source_bits: width, fixed_bits: width, lanes: width) @identity("aarch64.fp.bfloat.convert") @no_hoist {
+    static if scalable {
+        let access = const 0 : bits<8>;
+        expand sve_vl_query(access) -> (vl);
+    } else {
+        let vl = const fixed_bits : bits<16>;
+    }
+    // BFCVT writes an H register and zeroes the rest of the V register; the
+    // vector forms merge into their destination.
+    static if scalar {
+        let parent = read decoded operand 0 parent bits<128> zero_extend;
+    } else {
+        static if scalable {
+            let parent = read decoded operand 0 parent bits<2048>;
+        } else {
+            let parent = read decoded operand 0 parent bits<128>;
+        }
+    }
+    static if scalable {
+        let source = read operand 2 : bits<source_bits>;
+    } else {
+        let source = read operand 1 : bits<source_bits>;
+    }
+    let elements = const 32 : bits<16>;
+    let elements = binop udiv(vl, elements) : bits<16>;
+    let trace = const 0 : bits<4096>;
+    let zero32 = const 0 : bits<32>;
+    let raw_fpcr = read reg FPCR : bits<32>;
+    opaque (fpcr) = bfloat_controls(raw_fpcr) : bits<32>;
+    let ah = vec_extract(fpcr, 1) : bits<1>;
+    let fiz = vec_extract(fpcr, 0) : bits<1>;
+    let fz = vec_extract(fpcr, 24) : bits<1>;
+    let dn = vec_extract(fpcr, 25) : bits<1>;
+    let nep = vec_extract(fpcr, 2) : bits<1>;
+    // AH forces round-to-nearest.
+    let rmode = const 22 : bits<32>;
+    let rmode = binop lshr(fpcr, rmode) : bits<32>;
+    let mask = const 3 : bits<32>;
+    let rmode = binop and(rmode, mask) : bits<32>;
+    let mask = const 0 : bits<32>;
+    let rmode = select(ah, mask, rmode);
+    static if scalable {
+        let governing = read operand 1 : bits<256>;
+        let result = snapshot(parent) : bits<2048>;
+        let zero_upper = choose constrained_unpredictable scope instruction_execution key 0x5356_455a_4552_4f55 : bits<1>;
+    } else {
+        let governing = const -1 : bits<256>;
+        static if upper {
+            let result = snapshot(parent) : bits<128>;
+        } else {
+            let result = const 0 : bits<128>;
+        }
+        // FPCR.NEP keeps the upper bits of a scalar destination.
+        static if scalar {
+            let result = select(nep, parent, result);
+        }
+    }
+    static for lane in 0 .. lanes {
+        let index = const lane : bits<16>;
+        let in_vl = cmp ult(index, elements);
+        let active = vec_extract(governing, mul(lane, 4)) : bits<1>;
+        let active = binop and(in_vl, active) : bits<1>;
+        static if scalar {
+            let input = snapshot(source) : bits<32>;
+        } else {
+            let input = vec_extract(source, lane) : bits<32>;
+        }
+        expand fp32_to_bf16;
+        let inactive = const 0 : bits<32>;
+        let status = select(active, status, inactive);
+        let trace = vec_insert(trace, status, lane);
+        static if scalable {
+            // Each BF16 result occupies the even (BFCVT) or odd (BFCVTNT)
+            // half of its 32-bit container; inactive elements merge or zero.
+            let old = vec_extract(parent, lane) : bits<32>;
+            let converted = zext(converted) : bits<32>;
+            static if top {
+                let low = const 16 : bits<32>;
+                let converted = binop shl(converted, low) : bits<32>;
+                let low = const 65535 : bits<32>;
+                let low = binop and(old, low) : bits<32>;
+                let converted = binop or(converted, low) : bits<32>;
+            }
+            static if zeroing {
+                static if top {
+                    let inactive_value = snapshot(low) : bits<32>;
+                } else {
+                    let inactive_value = const 0 : bits<32>;
+                }
+            } else {
+                let inactive_value = snapshot(old) : bits<32>;
+            }
+            let converted = select(active, converted, inactive_value);
+            let beyond = select(zero_upper, zero32, old);
+            let converted = select(in_vl, converted, beyond);
+            let result = vec_insert(result, converted, lane);
+        } else {
+            static if upper {
+                let result = vec_insert(result, converted, add(lane, 4));
+            } else {
+                let result = vec_insert(result, converted, lane);
+            }
+        }
+    }
+    let form = const kind : bits<8>;
+    opaque (exceptions) = bfloat_convert_effects(form, vl, governing, source, parent, trace, raw_fpcr, fpcr) : bits<32>;
+    let fpsr = read reg FPSR : bits<32>;
+    let fpsr = binop or(fpsr, exceptions) : bits<32>;
+    write reg FPSR <- fpsr : bits<32>;
+    static if scalar {
+        write decoded operand 0 <- result : bits<128> parent bits<128> zero_extend;
+    } else {
+        static if scalable {
+            write decoded operand 0 <- result : bits<2048> parent bits<2048> preserve;
+        } else {
+            write decoded operand 0 <- result : bits<128> parent bits<128> preserve;
+        }
+    }
+    finish fallthrough;
+}
+
+program BFCVT route "BFCVT" = bfcvt(0, 0, 1, 0, 0, 0, 32, 32, 1);
+program BFCVTN route "BFCVTN" = bfcvt(1, 0, 0, 0, 0, 0, 128, 128, 4);
+program BFCVTN2 route "BFCVTN2" = bfcvt(2, 0, 0, 1, 0, 0, 128, 128, 4);
+program BFCVT_SVE route "BFCVT.sve" = bfcvt(3, 1, 0, 0, 0, 0, 2048, 0, 64);
+program BFCVT_SVE_Z route "BFCVT.sve.z" = bfcvt(3, 1, 0, 0, 0, 1, 2048, 0, 64);
+program BFCVTNT route "BFCVTNT" = bfcvt(4, 1, 0, 0, 1, 0, 2048, 0, 64);
+program BFCVTNT_Z route "BFCVTNT.z" = bfcvt(4, 1, 0, 0, 1, 1, 2048, 0, 64);

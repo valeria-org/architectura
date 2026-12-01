@@ -1,0 +1,289 @@
+language asem 1.0;
+module x86.sse4a;
+
+// AMD SSE4a: EXTRQ, INSERTQ, MOVNTSS, MOVNTSD.
+//
+// EXTRQ/INSERTQ operate entirely within the low 64 bits of an XMM register and
+// are controlled by a 6-bit field length and a 6-bit field index. Both control
+// values are masked to 6 bits, and a length of zero selects the full 64-bit
+// field rather than an empty one -- the AMD APM specifies the field width as
+// `length MOD 64` with zero meaning 64, which is why the mask below is built
+// from `64 - effective_length` rather than from the raw length.
+//
+// Each has two encodings that differ only in where the control values come
+// from: an immediate pair, or the low bytes of the second XMM operand (bits
+// 5:0 for the length and bits 13:8 for the index).
+
+// dst[63:0] <- (dst[63:0] >> index) & mask(length)
+template extrq() {
+    let source = read operand 0 : bits<128>;
+    let source = trunc(source) : bits<64>;
+    let six = const 63 : bits<64>;
+
+    static if operand_count >= 3 {
+        let raw_length = read operand 1 : bits<64>;
+        let raw_index = read operand 2 : bits<64>;
+    } else {
+        let control = read operand 1 : bits<128>;
+        let control = trunc(control) : bits<64>;
+        let eight = const 8 : bits<64>;
+        let raw_length = snapshot(control) : bits<64>;
+        let raw_index = binop lshr(control, eight) : bits<64>;
+    }
+
+    let length = binop and(raw_length, six) : bits<64>;
+    let index = binop and(raw_index, six) : bits<64>;
+
+    // A zero length means the whole 64-bit field, so the mask is built from
+    // `64 - effective_length`; a raw `(1 << length) - 1` would give zero here.
+    let zero = const 0 : bits<64>;
+    let is_zero = cmp eq(length, zero);
+    let sixty_four = const 64 : bits<64>;
+    let effective = select(is_zero, sixty_four, length);
+    let shift = binop sub(sixty_four, effective) : bits<64>;
+    let all_ones = const -1 : bits<64>;
+    let mask = binop lshr(all_ones, shift) : bits<64>;
+
+    let shifted = binop lshr(source, index) : bits<64>;
+    let field = binop and(shifted, mask) : bits<64>;
+
+    let result = zext(field) : bits<128>;
+    let upper = choose unspecified : bits<64>;
+    let upper = zext(upper) : bits<128>;
+    let place = const 64 : bits<128>;
+    let upper = binop shl(upper, place) : bits<128>;
+    let result = binop or(result, upper) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// dst[63:0] <- dst[63:0] with the field at `index` replaced by src[length-1:0]
+template insertq() {
+    let data = read operand 0 : bits<128>;
+    let data = trunc(data) : bits<64>;
+    let source = read operand 1 : bits<128>;
+    let source_low = trunc(source) : bits<64>;
+    let six = const 63 : bits<64>;
+
+    static if operand_count >= 4 {
+        let raw_length = read operand 2 : bits<64>;
+        let raw_index = read operand 3 : bits<64>;
+    } else {
+        // The register form takes both controls from the *high* half of the
+        // second operand: length in bits 69:64 and index in bits 77:72 of the
+        // 128-bit source, which is bits 5:0 and 13:8 of its upper qword.
+        let high = read operand 1 : bits<128>;
+        let sixty_four = const 64 : bits<128>;
+        let high = binop lshr(high, sixty_four) : bits<128>;
+        let high = trunc(high) : bits<64>;
+        let eight = const 8 : bits<64>;
+        let raw_length = snapshot(high) : bits<64>;
+        let raw_index = binop lshr(high, eight) : bits<64>;
+    }
+
+    let length = binop and(raw_length, six) : bits<64>;
+    let index = binop and(raw_index, six) : bits<64>;
+
+    let zero = const 0 : bits<64>;
+    let is_zero = cmp eq(length, zero);
+    let sixty_four_w = const 64 : bits<64>;
+    let effective = select(is_zero, sixty_four_w, length);
+    let shift = binop sub(sixty_four_w, effective) : bits<64>;
+    let all_ones = const -1 : bits<64>;
+    let mask = binop lshr(all_ones, shift) : bits<64>;
+
+    let field_mask = binop shl(mask, index) : bits<64>;
+    let keep_mask = unop not(field_mask) : bits<64>;
+    let kept = binop and(data, keep_mask) : bits<64>;
+    let source_bits = binop and(source_low, mask) : bits<64>;
+    let inserted = binop shl(source_bits, index) : bits<64>;
+    let merged = binop or(kept, inserted) : bits<64>;
+
+    let result = zext(merged) : bits<128>;
+    let upper = choose unspecified : bits<64>;
+    let upper = zext(upper) : bits<128>;
+    let place = const 64 : bits<128>;
+    let upper = binop shl(upper, place) : bits<128>;
+    let result = binop or(result, upper) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// MOVNTSS/MOVNTSD store the low scalar of an XMM to memory with a non-temporal
+// hint: the write bypasses the caches and is *weakly ordered* with respect to
+// other stores, so unlike an ordinary store it needs an explicit SFENCE before
+// another agent may rely on having seen it.
+//
+// A typed `write operand 0 <- low` would have been a plain store micro-op, and
+// a plain store carries the normal x86 store-ordering guarantee. Emitting one
+// here would let a consumer conclude the fence is redundant and delete it. The
+// neutral memory-request vocabulary has no way to say "this store, but with a
+// weaker ordering and no cache allocation", so the honest model is a structured
+// opaque boundary: the memory event states the exact address, the exact stored
+// data, and the exact width, and marks the ordering `unordered` -- everything
+// about the access is declared except the cache policy that has no vocabulary.
+//
+// That is a different claim from `partial`. Partial means "there is an
+// approximation here that would be wrong to emit", and checked lifting refuses
+// it. This is instead an exact boundary with a named opaque facet, which is
+// admitted, so these two become liftable rather than rejected.
+opaque intrinsic movntss_store {
+    identity: "x86.movntss";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(32);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, memory, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic movntsd_store {
+    identity: "x86.movntsd";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(64);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, memory, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_ordering_detail);
+    };
+}
+
+template movntss() {
+    let address = effective_address operand 0;
+    let source = read operand 1 : bits<128>;
+    let low = trunc(source) : bits<32>;
+    opaque () = movntss_store(address, low) : bits<1>;
+    finish fallthrough;
+}
+
+template movntsd() {
+    let address = effective_address operand 0;
+    let source = read operand 1 : bits<128>;
+    let low = trunc(source) : bits<64>;
+    opaque () = movntsd_store(address, low) : bits<1>;
+    finish fallthrough;
+}
+
+program EXTRQ   route "EXTRQ"   = extrq();
+program INSERTQ route "INSERTQ" = insertq();
+program MOVNTSS route "MOVNTSS" = movntss();
+program MOVNTSD route "MOVNTSD" = movntsd();
+
+form EXTRQ_XMM_IMM8_IMM8 for EXTRQ {
+    decoder "Extrq_xmm_imm8_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4a);
+    lowering bit_extract;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read imm any : bits<8>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 1 unsigned priority 0;
+    immediate operand 2 unsigned priority 0;
+}
+form EXTRQ_XMM_XMM for EXTRQ {
+    decoder "Extrq_xmm_xmm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4a);
+    lowering bit_extract;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+}
+form INSERTQ_XMM_XMM_IMM8_IMM8 for INSERTQ {
+    decoder "Insertq_xmm_xmm_imm8_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4a);
+    lowering bit_insert;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    immediate operand 3 unsigned priority 0;
+}
+form INSERTQ_XMM_XMM for INSERTQ {
+    decoder "Insertq_xmm_xmm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4a);
+    lowering bit_insert;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+}
+form MOVNTSS_M32_XMM for MOVNTSS {
+    decoder "Movntss_m32_xmm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4a);
+    lowering store_nontemporal;
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg vector : bits<128>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form MOVNTSD_M64_XMM for MOVNTSD {
+    decoder "Movntsd_m64_xmm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4a);
+    lowering store_nontemporal;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}

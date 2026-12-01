@@ -1,0 +1,460 @@
+language asem 1.0;
+module x86.far_control;
+import "registers.asem";
+import "choices.asem";
+
+// Far control transfers: far CALL, far JMP, and far RET (RETF).
+//
+// Each one loads CS through a selector. What that does depends on the
+// descriptor the selector names, and the descriptor tables -- GDT, LDT, the
+// CPL/DPL/RPL checks, and (in real mode) the absence of any of them -- are not
+// neutral machine state here, exactly as for LFS/LSS in `segmentation.asem`.
+// Three outcomes are architecturally possible:
+//
+//   * a code segment (always, in real mode and virtual-8086 mode): CS:IP comes
+//     from the instruction's own far pointer, CALL pushes CS then the return
+//     offset into operand-size slots on the current stack, and RET pops them
+//     the same way;
+//   * a call gate (protected and IA-32e mode): CS:IP comes from the gate, the
+//     instruction's offset is ignored, the push width is the gate's, and an
+//     inter-privilege gate switches to a stack taken from the TSS and copies
+//     parameters onto it;
+//   * a TSS or task gate (legacy protected mode only): a task switch, which
+//     pushes nothing on the current stack and reloads every register.
+//
+// The code-segment outcome is modelled exactly. Which outcome happens is one
+// opaque bit from the descriptor load, and every other outcome lives entirely
+// inside that opaque boundary: the explicit stack pushes are committed only
+// when the bit is set (`store_cond`), and the stack pointer and transfer target
+// select between the modelled value and the opaque one. The new CS value is an
+// opaque output in every case: even for a code segment, CS.RPL becomes the
+// current privilege level, which is not neutral state.
+//
+// The target's CPU mode follows the code-segment descriptor's L/D bits (WOW64
+// selector 0x23 lands in compatibility mode, 0x33 in 64-bit mode; the real-mode
+// `mov cr0` + `jmp far` idiom lands in protected mode), so every transfer here
+// is `mode dynamic`. The target offset is zero-extended to 64 bits for the same
+// reason: its width belongs to the mode it lands in, which is only known after
+// the descriptor load. A 16-bit operand size truncates the offset to 16 bits
+// before that (`EIP <- DEST AND 0000FFFFH`), which the 16-bit operand already is.
+//
+// Operand size (`dst_width`, reported by the decoder adapter from the
+// encoding's operand-size attribute) sizes the CS and offset slots; the stack
+// pointer arithmetic is at `addr_width`. An `m16:16`/`m16:32`/`m16:64` operand is
+// the whole far pointer, offset then selector, read as the one access the
+// instruction makes; a direct `ptr16:16`/`ptr16:32` reaches the program as the
+// offset immediate (operand 0) and the selector immediate (operand 1).
+
+// ── Descriptor-load boundaries ──────────────────────────────────────────────
+//
+// Outputs, in order: the code-segment bit (the low bit of output 0 is set when
+// the selector names a code segment and the modelled path is the one taken),
+// the new CS selector, and the gate or task outcome's target offset (and, for
+// CALL, its stack pointer). Outside 64-bit mode a task switch is possible, so
+// the legacy boundaries clobber all registers and flags; 64-bit mode has no
+// task switch, and only an inter-privilege call gate's SS reload remains.
+
+opaque intrinsic far_call_legacy_transition {
+    identity: "x86.far_call";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value, address, value, value);
+    outputs: (value unknown, value unknown, value unknown, value unknown);
+    registers: (all_registers conservative_clobber, all_flags conservative_clobber, register(RFLAGS_CONTROL) : bits<64> conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, memory, faults, control, registers);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_flag_detail, missing_fault_detail);
+    };
+}
+
+opaque intrinsic far_call_long_transition {
+    identity: "x86.far_call.long_mode";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value, address, value, value);
+    outputs: (value unknown, value unknown, value unknown, value unknown);
+    registers: (all_registers read, register(SS) : bits<16> conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults, control, registers);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic far_jump_legacy_transition {
+    identity: "x86.far_jump";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value);
+    outputs: (value unknown, value unknown, value unknown);
+    registers: (all_registers conservative_clobber, all_flags conservative_clobber, register(RFLAGS_CONTROL) : bits<64> conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, memory, faults, control, registers);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_flag_detail, missing_fault_detail);
+    };
+}
+
+// A 64-bit-mode far JMP through a call gate cannot change privilege, so the
+// gate outcome changes only CS and RIP -- both declared by the program.
+opaque intrinsic far_jump_long_transition {
+    identity: "x86.far_jump.long_mode";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value);
+    outputs: (value unknown, value unknown, value unknown);
+    registers: (all_registers read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults, control, registers);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// RETF has no gate or task outcome. The opaque bit instead says whether the
+// return stays at the current privilege level. A return to an outer level
+// additionally pops ESP and SS from the released stack (and releases the
+// immediate again on the new one), and nulls any of DS, ES, FS and GS that the
+// new level may not use; the outer stack pointer is the third output.
+opaque intrinsic far_return_transition {
+    identity: "x86.far_return";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, address, value);
+    outputs: (value unknown, value unknown, value unknown);
+    registers: (all_registers read, register(SS) : bits<16> conservative_clobber, register(DS) : bits<16> conservative_clobber, register(ES) : bits<16> conservative_clobber, register(FS) : bits<16> conservative_clobber, register(GS) : bits<16> conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults, control, registers);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// ── Far pointer operand ─────────────────────────────────────────────────────
+
+fragment far_pointer_operand() -> (offset, selector) {
+    static if operand_is_memory(0) {
+        let pointer = read operand 0 : bits<operand_width(0)>;
+        let offset = trunc(pointer) : bits<dst_width>;
+        let selector_shift = const dst_width : bits<operand_width(0)>;
+        let selector_image = binop lshr(pointer, selector_shift) : bits<operand_width(0)>;
+        let selector = trunc(selector_image) : bits<16>;
+    } else {
+        let offset = read operand 0 : bits<dst_width>;
+        let selector = read operand 1 : bits<16>;
+    }
+}
+
+// ── Far CALL ────────────────────────────────────────────────────────────────
+//
+// CS is pushed first, then the return offset, each in an operand-size slot.
+// A selector is 16 bits; when the slot is wider, the SDM pads it ("Push(CS);
+// Padded with 16/48 high-order bits") without fixing whether the padding is
+// written: as for PUSH of a segment register, processors either zero-fill the
+// upper bytes or perform a 16-bit write that leaves them unmodified. That is
+// one implementation-defined property per machine, declared as a
+// `machine_profile` choice of its own (key 8602) -- not assumed to coincide
+// with PUSH sreg's (key 8601), because the SDM states the two separately.
+template call_far() {
+    let (offset, selector) = far_pointer_operand();
+    let return_address = const next_addr : bits<dst_width>;
+    let old_cs = read reg CS : bits<16>;
+    let stack_pointer = read reg stack_pointer : bits<addr_width>;
+    static if long_mode {
+        opaque (outcome, new_cs_image, gate_target, gate_stack_pointer) = far_call_long_transition(selector, offset, stack_pointer, old_cs, return_address) : bits<64>;
+    } else {
+        opaque (outcome, new_cs_image, gate_target, gate_stack_pointer) = far_call_legacy_transition(selector, offset, stack_pointer, old_cs, return_address) : bits<64>;
+    }
+    let code_segment = trunc(outcome) : bits<1>;
+    let new_cs = trunc(new_cs_image) : bits<16>;
+    let gate_stack = trunc(gate_stack_pointer) : bits<addr_width>;
+    let slot_bytes = const shr(dst_width, 3) : bits<addr_width>;
+    let cs_slot = binop sub(stack_pointer, slot_bytes) : bits<addr_width>;
+    store_cond(cs_slot, old_cs, code_segment);
+    static if dst_width_eq(16) {
+    } else {
+        let zero_fills_upper = choose FAR_PUSH_SELECTOR_ZERO_FILL;
+        let fill_upper = binop and(code_segment, zero_fills_upper) : bits<1>;
+        let selector_bytes = const 2 : bits<addr_width>;
+        let upper_slot = binop add(cs_slot, selector_bytes) : bits<addr_width>;
+        let upper_zero = const 0 : bits<sub(dst_width, 16)>;
+        store_cond(upper_slot, upper_zero, fill_upper);
+    }
+    let return_slot = binop sub(cs_slot, slot_bytes) : bits<addr_width>;
+    store_cond(return_slot, return_address, code_segment);
+    let new_stack_pointer = select(code_segment, return_slot, gate_stack);
+    write reg stack_pointer <- new_stack_pointer : bits<addr_width>;
+    write reg CS <- new_cs : bits<16>;
+    let segment_target = zext(offset) : bits<64>;
+    let target = select(code_segment, segment_target, gate_target);
+    call indirect(target) mode dynamic link return_address timing before_transfer;
+}
+
+// ── Far JMP ─────────────────────────────────────────────────────────────────
+template jump_far() {
+    let (offset, selector) = far_pointer_operand();
+    static if long_mode {
+        opaque (outcome, new_cs_image, gate_target) = far_jump_long_transition(selector, offset) : bits<64>;
+    } else {
+        opaque (outcome, new_cs_image, gate_target) = far_jump_legacy_transition(selector, offset) : bits<64>;
+    }
+    let code_segment = trunc(outcome) : bits<1>;
+    let new_cs = trunc(new_cs_image) : bits<16>;
+    write reg CS <- new_cs : bits<16>;
+    let segment_target = zext(offset) : bits<64>;
+    let target = select(code_segment, segment_target, gate_target);
+    jump indirect(target) mode dynamic;
+}
+
+// ── Far RET ─────────────────────────────────────────────────────────────────
+//
+// The offset is popped first, then the CS slot (an operand-size slot whose low
+// 16 bits are the selector; the rest is read and discarded), then `RETF imm16`
+// releases the immediate. Those reads happen on every path. Only a return to
+// an outer privilege level differs, and only after them.
+template ret_far() {
+    let stack_pointer = read reg stack_pointer : bits<addr_width>;
+    let offset = load(stack_pointer) : bits<dst_width>;
+    let slot_bytes = const shr(dst_width, 3) : bits<addr_width>;
+    let cs_slot = binop add(stack_pointer, slot_bytes) : bits<addr_width>;
+    let cs_image = load(cs_slot) : bits<dst_width>;
+    let selector = trunc(cs_image) : bits<16>;
+    let released = binop add(cs_slot, slot_bytes) : bits<addr_width>;
+    static if operand_count >= 1 {
+        let release = read operand 0 : bits<addr_width>;
+        let released = binop add(released, release) : bits<addr_width>;
+    } else {
+        let release = const 0 : bits<addr_width>;
+    }
+    opaque (outcome, new_cs_image, outer_stack_pointer) = far_return_transition(selector, released, release) : bits<addr_width>;
+    let same_privilege = trunc(outcome) : bits<1>;
+    let new_cs = trunc(new_cs_image) : bits<16>;
+    let new_stack_pointer = select(same_privilege, released, outer_stack_pointer);
+    write reg stack_pointer <- new_stack_pointer : bits<addr_width>;
+    write reg CS <- new_cs : bits<16>;
+    let target = zext(offset) : bits<64>;
+    return target mode dynamic;
+}
+
+program CALLF route "CALLF" = call_far();
+program JMPF route "JMPF" = jump_far();
+program RETF route "RETF" = ret_far();
+
+// ── Forms ───────────────────────────────────────────────────────────────────
+//
+// The direct forms do not exist in 64-bit mode. `m16:64` is the REX.W form and
+// exists only there; the 16- and 32-bit offset forms exist in every mode.
+form CALLF_PTR1616 for CALLF {
+    decoder "Call_ptr1616";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read imm any : bits<16>;
+    operand 1 read imm any : bits<16>;
+    implicit "CS" reg read_write segment : bits<16>;
+    implicit "RSP" reg read_write gpr;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form CALLF_PTR1632 for CALLF {
+    decoder "Call_ptr1632";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read imm any : bits<32>;
+    operand 1 read imm any : bits<16>;
+    implicit "CS" reg read_write segment : bits<16>;
+    implicit "RSP" reg read_write gpr;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form CALLF_M1616 for CALLF {
+    decoder "Call_m1616";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read mem any : bits<32>;
+    implicit "CS" reg read_write segment : bits<16>;
+    implicit "RSP" reg read_write gpr;
+    implicit "STACK" memory write;
+    memory operand 0 read may_fault may_alias nonatomic;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form CALLF_M1632 for CALLF {
+    decoder "Call_m1632";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read mem any : bits<48>;
+    implicit "CS" reg read_write segment : bits<16>;
+    implicit "RSP" reg read_write gpr;
+    implicit "STACK" memory write;
+    memory operand 0 read may_fault may_alias nonatomic;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form CALLF_M1664 for CALLF {
+    decoder "Call_m1664";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read mem any : bits<80>;
+    implicit "CS" reg read_write segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory operand 0 read may_fault may_alias nonatomic;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form JMPF_PTR1616 for JMPF {
+    decoder "Jmp_ptr1616";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read imm any : bits<16>;
+    operand 1 read imm any : bits<16>;
+    implicit "CS" reg write segment : bits<16>;
+}
+form JMPF_PTR1632 for JMPF {
+    decoder "Jmp_ptr1632";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read imm any : bits<32>;
+    operand 1 read imm any : bits<16>;
+    implicit "CS" reg write segment : bits<16>;
+}
+form JMPF_M1616 for JMPF {
+    decoder "Jmp_m1616";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read mem any : bits<32>;
+    implicit "CS" reg write segment : bits<16>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form JMPF_M1632 for JMPF {
+    decoder "Jmp_m1632";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read mem any : bits<48>;
+    implicit "CS" reg write segment : bits<16>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form JMPF_M1664 for JMPF {
+    decoder "Jmp_m1664";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read mem any : bits<80>;
+    implicit "CS" reg write segment : bits<16>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form RETF16 for RETF {
+    decoder "Retfw";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    implicit "CS" reg write segment : bits<16>;
+    implicit "RSP" reg read_write gpr;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+form RETF32 for RETF {
+    decoder "Retfd";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    implicit "CS" reg write segment : bits<16>;
+    implicit "RSP" reg read_write gpr;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+form RETF64 for RETF {
+    decoder "Retfq";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    implicit "CS" reg write segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+form RETF16_IMM16 for RETF {
+    decoder "Retfw_imm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read imm any : bits<16>;
+    implicit "CS" reg write segment : bits<16>;
+    implicit "RSP" reg read_write gpr;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+form RETF32_IMM16 for RETF {
+    decoder "Retfd_imm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read imm any : bits<16>;
+    implicit "CS" reg write segment : bits<16>;
+    implicit "RSP" reg read_write gpr;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+form RETF64_IMM16 for RETF {
+    decoder "Retfq_imm16";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read imm any : bits<16>;
+    implicit "CS" reg write segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}

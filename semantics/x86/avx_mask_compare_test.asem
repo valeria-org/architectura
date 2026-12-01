@@ -1,0 +1,792 @@
+language asem 1.0;
+module x86.avx_mask_compare_test;
+
+// AVX-512 compare-to-mask and test-to-mask forms.  The bodies below preserve
+// the explicit vpcmp!/vptestm! streams in archsem-x86/src/programs.rs: source
+// reads use the source operand width, each lane contributes one bit to a
+// zeroed 64-bit accumulator, the destination write mask is read explicitly,
+// and the final value is written to the opmask destination.
+
+template vpcmp_signed(elem_bits: width, log2_lanes: width) {
+    let lhs = read operand 1 : bits<operand_width(1)>;
+    // EVEX embedded broadcast: when EVEX.b selects it, the memory source is a
+    // single element replicated across every lane.
+    static if has_broadcast {
+        let broadcast_scalar = read operand 2 : bits<elem_bits>;
+        let rhs = vec_broadcast(broadcast_scalar) lanes(elem_bits, shr(operand_width(1), log2_lanes));
+    } else {
+        let rhs = read operand 2 : bits<operand_width(1)>;
+    }
+    let accumulator = const 0 : bits<64>;
+    static for lane in 0 .. shr(operand_width(1), log2_lanes) {
+        let lhs_lane = vec_extract(lhs, lane) : bits<elem_bits>;
+        let rhs_lane = vec_extract(rhs, lane) : bits<elem_bits>;
+        static if operand_imm_bit(3, 2) {
+            static if operand_imm_bit(3, 1) {
+                static if operand_imm_bit(3, 0) {
+                    let predicate = const 1 : bits<1>;
+                } else {
+                    let predicate = cmp sgt(lhs_lane, rhs_lane);
+                }
+            } else {
+                static if operand_imm_bit(3, 0) {
+                    let predicate = cmp sge(lhs_lane, rhs_lane);
+                } else {
+                    let predicate = cmp ne(lhs_lane, rhs_lane);
+                }
+            }
+        } else {
+            static if operand_imm_bit(3, 1) {
+                static if operand_imm_bit(3, 0) {
+                    let predicate = const 0 : bits<1>;
+                } else {
+                    let predicate = cmp sle(lhs_lane, rhs_lane);
+                }
+            } else {
+                static if operand_imm_bit(3, 0) {
+                    let predicate = cmp slt(lhs_lane, rhs_lane);
+                } else {
+                    let predicate = cmp eq(lhs_lane, rhs_lane);
+                }
+            }
+        }
+        let widened = zext(predicate) : bits<64>;
+        let lane_bit = const lane : bits<64>;
+        let positioned = binop shl(widened, lane_bit) : bits<64>;
+        let accumulator = binop or(accumulator, positioned) : bits<64>;
+    }
+    let write_mask = read write_mask : bits<64>;
+    let accumulator = binop and(accumulator, write_mask) : bits<64>;
+    write operand 0 <- accumulator;
+    finish fallthrough;
+}
+
+template vpcmp_unsigned(elem_bits: width, log2_lanes: width) {
+    let lhs = read operand 1 : bits<operand_width(1)>;
+    // EVEX embedded broadcast: when EVEX.b selects it, the memory source is a
+    // single element replicated across every lane.
+    static if has_broadcast {
+        let broadcast_scalar = read operand 2 : bits<elem_bits>;
+        let rhs = vec_broadcast(broadcast_scalar) lanes(elem_bits, shr(operand_width(1), log2_lanes));
+    } else {
+        let rhs = read operand 2 : bits<operand_width(1)>;
+    }
+    let accumulator = const 0 : bits<64>;
+    static for lane in 0 .. shr(operand_width(1), log2_lanes) {
+        let lhs_lane = vec_extract(lhs, lane) : bits<elem_bits>;
+        let rhs_lane = vec_extract(rhs, lane) : bits<elem_bits>;
+        static if operand_imm_bit(3, 2) {
+            static if operand_imm_bit(3, 1) {
+                static if operand_imm_bit(3, 0) {
+                    let predicate = const 1 : bits<1>;
+                } else {
+                    let predicate = cmp ugt(lhs_lane, rhs_lane);
+                }
+            } else {
+                static if operand_imm_bit(3, 0) {
+                    let predicate = cmp uge(lhs_lane, rhs_lane);
+                } else {
+                    let predicate = cmp ne(lhs_lane, rhs_lane);
+                }
+            }
+        } else {
+            static if operand_imm_bit(3, 1) {
+                static if operand_imm_bit(3, 0) {
+                    let predicate = const 0 : bits<1>;
+                } else {
+                    let predicate = cmp ule(lhs_lane, rhs_lane);
+                }
+            } else {
+                static if operand_imm_bit(3, 0) {
+                    let predicate = cmp ult(lhs_lane, rhs_lane);
+                } else {
+                    let predicate = cmp eq(lhs_lane, rhs_lane);
+                }
+            }
+        }
+        let widened = zext(predicate) : bits<64>;
+        let lane_bit = const lane : bits<64>;
+        let positioned = binop shl(widened, lane_bit) : bits<64>;
+        let accumulator = binop or(accumulator, positioned) : bits<64>;
+    }
+    let write_mask = read write_mask : bits<64>;
+    let accumulator = binop and(accumulator, write_mask) : bits<64>;
+    write operand 0 <- accumulator;
+    finish fallthrough;
+}
+
+template vptestm_ne(elem_bits: width, log2_lanes: width) {
+    let lhs = read operand 1 : bits<operand_width(1)>;
+    // EVEX embedded broadcast: when EVEX.b selects it, the memory source is a
+    // single element replicated across every lane.
+    static if has_broadcast {
+        let broadcast_scalar = read operand 2 : bits<elem_bits>;
+        let rhs = vec_broadcast(broadcast_scalar) lanes(elem_bits, shr(operand_width(1), log2_lanes));
+    } else {
+        let rhs = read operand 2 : bits<operand_width(1)>;
+    }
+    let accumulator = const 0 : bits<64>;
+    let zero = const 0 : bits<elem_bits>;
+    static for lane in 0 .. shr(operand_width(1), log2_lanes) {
+        let lhs_lane = vec_extract(lhs, lane) : bits<elem_bits>;
+        let rhs_lane = vec_extract(rhs, lane) : bits<elem_bits>;
+        let both = binop and(lhs_lane, rhs_lane) : bits<elem_bits>;
+        let predicate = cmp ne(both, zero);
+        let widened = zext(predicate) : bits<64>;
+        let lane_bit = const lane : bits<64>;
+        let positioned = binop shl(widened, lane_bit) : bits<64>;
+        let accumulator = binop or(accumulator, positioned) : bits<64>;
+    }
+    let write_mask = read write_mask : bits<64>;
+    let accumulator = binop and(accumulator, write_mask) : bits<64>;
+    write operand 0 <- accumulator;
+    finish fallthrough;
+}
+
+template vptestm_eq(elem_bits: width, log2_lanes: width) {
+    let lhs = read operand 1 : bits<operand_width(1)>;
+    // EVEX embedded broadcast: when EVEX.b selects it, the memory source is a
+    // single element replicated across every lane.
+    static if has_broadcast {
+        let broadcast_scalar = read operand 2 : bits<elem_bits>;
+        let rhs = vec_broadcast(broadcast_scalar) lanes(elem_bits, shr(operand_width(1), log2_lanes));
+    } else {
+        let rhs = read operand 2 : bits<operand_width(1)>;
+    }
+    let accumulator = const 0 : bits<64>;
+    let zero = const 0 : bits<elem_bits>;
+    static for lane in 0 .. shr(operand_width(1), log2_lanes) {
+        let lhs_lane = vec_extract(lhs, lane) : bits<elem_bits>;
+        let rhs_lane = vec_extract(rhs, lane) : bits<elem_bits>;
+        let both = binop and(lhs_lane, rhs_lane) : bits<elem_bits>;
+        let predicate = cmp eq(both, zero);
+        let widened = zext(predicate) : bits<64>;
+        let lane_bit = const lane : bits<64>;
+        let positioned = binop shl(widened, lane_bit) : bits<64>;
+        let accumulator = binop or(accumulator, positioned) : bits<64>;
+    }
+    let write_mask = read write_mask : bits<64>;
+    let accumulator = binop and(accumulator, write_mask) : bits<64>;
+    write operand 0 <- accumulator;
+    finish fallthrough;
+}
+
+program VPCMPB route "VPCMPB"  = vpcmp_signed(8, 3);
+program VPCMPW route "VPCMPW"  = vpcmp_signed(16, 4);
+program VPCMPD route "VPCMPD"  = vpcmp_signed(32, 5);
+program VPCMPQ route "VPCMPQ"  = vpcmp_signed(64, 6);
+program VPCMPUB route "VPCMPUB" = vpcmp_unsigned(8, 3);
+program VPCMPUW route "VPCMPUW" = vpcmp_unsigned(16, 4);
+program VPCMPUD route "VPCMPUD" = vpcmp_unsigned(32, 5);
+program VPCMPUQ route "VPCMPUQ" = vpcmp_unsigned(64, 6);
+
+program VPTESTMB route "VPTESTMB"  = vptestm_ne(8, 3);
+program VPTESTMW route "VPTESTMW"  = vptestm_ne(16, 4);
+program VPTESTMD route "VPTESTMD"  = vptestm_ne(32, 5);
+program VPTESTMQ route "VPTESTMQ"  = vptestm_ne(64, 6);
+program VPTESTNMB route "VPTESTNMB" = vptestm_eq(8, 3);
+program VPTESTNMW route "VPTESTNMW" = vptestm_eq(16, 4);
+program VPTESTNMD route "VPTESTNMD" = vptestm_eq(32, 5);
+program VPTESTNMQ route "VPTESTNMQ" = vptestm_eq(64, 6);
+
+form VPTESTMB_KR_K1_XMM_XMMM128 for VPTESTMB {
+    decoder "EVEX_Vptestmb_kr_k1_xmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_mask_test;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form VPTESTMB_KR_K1_YMM_YMMM256 for VPTESTMB {
+    decoder "EVEX_Vptestmb_kr_k1_ymm_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_mask_test;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form VPTESTMB_KR_K1_ZMM_ZMMM512 for VPTESTMB {
+    decoder "EVEX_Vptestmb_kr_k1_zmm_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering vector_mask_test;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form VPTESTMW_KR_K1_XMM_XMMM128 for VPTESTMW {
+    decoder "EVEX_Vptestmw_kr_k1_xmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_mask_test;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form VPTESTMW_KR_K1_YMM_YMMM256 for VPTESTMW {
+    decoder "EVEX_Vptestmw_kr_k1_ymm_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_mask_test;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form VPTESTMW_KR_K1_ZMM_ZMMM512 for VPTESTMW {
+    decoder "EVEX_Vptestmw_kr_k1_zmm_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering vector_mask_test;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form VPTESTMD_KR_K1_XMM_XMMM128 for VPTESTMD {
+    decoder "EVEX_Vptestmd_kr_k1_xmm_xmmm128b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_mask_test;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form VPTESTMD_KR_K1_YMM_YMMM256 for VPTESTMD {
+    decoder "EVEX_Vptestmd_kr_k1_ymm_ymmm256b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_mask_test;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form VPTESTMD_KR_K1_ZMM_ZMMM512 for VPTESTMD {
+    decoder "EVEX_Vptestmd_kr_k1_zmm_zmmm512b32";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_mask_test;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form VPTESTMQ_KR_K1_XMM_XMMM128 for VPTESTMQ {
+    decoder "EVEX_Vptestmq_kr_k1_xmm_xmmm128b64";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_mask_test;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<64>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form VPTESTMQ_KR_K1_YMM_YMMM256 for VPTESTMQ {
+    decoder "EVEX_Vptestmq_kr_k1_ymm_ymmm256b64";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_mask_test;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    alternative operand 2 mem any : bits<64>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form VPTESTMQ_KR_K1_ZMM_ZMMM512 for VPTESTMQ {
+    decoder "EVEX_Vptestmq_kr_k1_zmm_zmmm512b64";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_mask_test;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    alternative operand 2 mem any : bits<64>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+
+form VPTESTNMB_KR_K1_XMM_XMMM128 for VPTESTNMB {
+    decoder "EVEX_Vptestnmb_kr_k1_xmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_mask_test;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form VPTESTNMB_KR_K1_YMM_YMMM256 for VPTESTNMB {
+    decoder "EVEX_Vptestnmb_kr_k1_ymm_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_mask_test;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form VPTESTNMB_KR_K1_ZMM_ZMMM512 for VPTESTNMB {
+    decoder "EVEX_Vptestnmb_kr_k1_zmm_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering vector_mask_test;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form VPTESTNMW_KR_K1_XMM_XMMM128 for VPTESTNMW {
+    decoder "EVEX_Vptestnmw_kr_k1_xmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_mask_test;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form VPTESTNMW_KR_K1_YMM_YMMM256 for VPTESTNMW {
+    decoder "EVEX_Vptestnmw_kr_k1_ymm_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_mask_test;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form VPTESTNMW_KR_K1_ZMM_ZMMM512 for VPTESTNMW {
+    decoder "EVEX_Vptestnmw_kr_k1_zmm_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering vector_mask_test;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form VPTESTNMD_KR_K1_XMM_XMMM128 for VPTESTNMD {
+    decoder "EVEX_Vptestnmd_kr_k1_xmm_xmmm128b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_mask_test;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form VPTESTNMD_KR_K1_YMM_YMMM256 for VPTESTNMD {
+    decoder "EVEX_Vptestnmd_kr_k1_ymm_ymmm256b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_mask_test;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form VPTESTNMD_KR_K1_ZMM_ZMMM512 for VPTESTNMD {
+    decoder "EVEX_Vptestnmd_kr_k1_zmm_zmmm512b32";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_mask_test;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form VPTESTNMQ_KR_K1_XMM_XMMM128 for VPTESTNMQ {
+    decoder "EVEX_Vptestnmq_kr_k1_xmm_xmmm128b64";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_mask_test;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<64>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form VPTESTNMQ_KR_K1_YMM_YMMM256 for VPTESTNMQ {
+    decoder "EVEX_Vptestnmq_kr_k1_ymm_ymmm256b64";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_mask_test;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    alternative operand 2 mem any : bits<64>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form VPTESTNMQ_KR_K1_ZMM_ZMMM512 for VPTESTNMQ {
+    decoder "EVEX_Vptestnmq_kr_k1_zmm_zmmm512b64";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_mask_test;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    alternative operand 2 mem any : bits<64>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VPCMPUD_KR_K1_XMM_XMMM128B32_IMM8 for VPCMPUD {
+    decoder "EVEX_Vpcmpud_kr_k1_xmm_xmmm128b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering packed_compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<32>;
+    operand 3 read imm any : bits<8>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VPCMPUD_KR_K1_YMM_YMMM256B32_IMM8 for VPCMPUD {
+    decoder "EVEX_Vpcmpud_kr_k1_ymm_ymmm256b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering packed_compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    alternative operand 2 mem any : bits<32>;
+    operand 3 read imm any : bits<8>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VPCMPUD_KR_K1_ZMM_ZMMM512B32_IMM8 for VPCMPUD {
+    decoder "EVEX_Vpcmpud_kr_k1_zmm_zmmm512b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering packed_compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    alternative operand 2 mem any : bits<32>;
+    operand 3 read imm any : bits<8>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VPCMPUQ_KR_K1_XMM_XMMM128B64_IMM8 for VPCMPUQ {
+    decoder "EVEX_Vpcmpuq_kr_k1_xmm_xmmm128b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering packed_compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<64>;
+    operand 3 read imm any : bits<8>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VPCMPUQ_KR_K1_YMM_YMMM256B64_IMM8 for VPCMPUQ {
+    decoder "EVEX_Vpcmpuq_kr_k1_ymm_ymmm256b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering packed_compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    alternative operand 2 mem any : bits<64>;
+    operand 3 read imm any : bits<8>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VPCMPUQ_KR_K1_ZMM_ZMMM512B64_IMM8 for VPCMPUQ {
+    decoder "EVEX_Vpcmpuq_kr_k1_zmm_zmmm512b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering packed_compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    alternative operand 2 mem any : bits<64>;
+    operand 3 read imm any : bits<8>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VPCMPD_KR_K1_XMM_XMMM128B32_IMM8 for VPCMPD {
+    decoder "EVEX_Vpcmpd_kr_k1_xmm_xmmm128b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering packed_compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<32>;
+    operand 3 read imm any : bits<8>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VPCMPD_KR_K1_YMM_YMMM256B32_IMM8 for VPCMPD {
+    decoder "EVEX_Vpcmpd_kr_k1_ymm_ymmm256b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering packed_compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    alternative operand 2 mem any : bits<32>;
+    operand 3 read imm any : bits<8>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VPCMPD_KR_K1_ZMM_ZMMM512B32_IMM8 for VPCMPD {
+    decoder "EVEX_Vpcmpd_kr_k1_zmm_zmmm512b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering packed_compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    alternative operand 2 mem any : bits<32>;
+    operand 3 read imm any : bits<8>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VPCMPQ_KR_K1_XMM_XMMM128B64_IMM8 for VPCMPQ {
+    decoder "EVEX_Vpcmpq_kr_k1_xmm_xmmm128b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering packed_compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<64>;
+    operand 3 read imm any : bits<8>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VPCMPQ_KR_K1_YMM_YMMM256B64_IMM8 for VPCMPQ {
+    decoder "EVEX_Vpcmpq_kr_k1_ymm_ymmm256b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering packed_compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    alternative operand 2 mem any : bits<64>;
+    operand 3 read imm any : bits<8>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VPCMPQ_KR_K1_ZMM_ZMMM512B64_IMM8 for VPCMPQ {
+    decoder "EVEX_Vpcmpq_kr_k1_zmm_zmmm512b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering packed_compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    alternative operand 2 mem any : bits<64>;
+    operand 3 read imm any : bits<8>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VPCMPUB_KR_K1_XMM_XMMM128_IMM8 for VPCMPUB {
+    decoder "EVEX_Vpcmpub_kr_k1_xmm_xmmm128_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering packed_compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VPCMPUB_KR_K1_YMM_YMMM256_IMM8 for VPCMPUB {
+    decoder "EVEX_Vpcmpub_kr_k1_ymm_ymmm256_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering packed_compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VPCMPUB_KR_K1_ZMM_ZMMM512_IMM8 for VPCMPUB {
+    decoder "EVEX_Vpcmpub_kr_k1_zmm_zmmm512_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering packed_compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VPCMPUW_KR_K1_XMM_XMMM128_IMM8 for VPCMPUW {
+    decoder "EVEX_Vpcmpuw_kr_k1_xmm_xmmm128_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering packed_compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VPCMPUW_KR_K1_YMM_YMMM256_IMM8 for VPCMPUW {
+    decoder "EVEX_Vpcmpuw_kr_k1_ymm_ymmm256_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering packed_compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VPCMPUW_KR_K1_ZMM_ZMMM512_IMM8 for VPCMPUW {
+    decoder "EVEX_Vpcmpuw_kr_k1_zmm_zmmm512_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering packed_compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VPCMPB_KR_K1_XMM_XMMM128_IMM8 for VPCMPB {
+    decoder "EVEX_Vpcmpb_kr_k1_xmm_xmmm128_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering packed_compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VPCMPB_KR_K1_YMM_YMMM256_IMM8 for VPCMPB {
+    decoder "EVEX_Vpcmpb_kr_k1_ymm_ymmm256_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering packed_compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VPCMPB_KR_K1_ZMM_ZMMM512_IMM8 for VPCMPB {
+    decoder "EVEX_Vpcmpb_kr_k1_zmm_zmmm512_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering packed_compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VPCMPW_KR_K1_XMM_XMMM128_IMM8 for VPCMPW {
+    decoder "EVEX_Vpcmpw_kr_k1_xmm_xmmm128_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering packed_compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VPCMPW_KR_K1_YMM_YMMM256_IMM8 for VPCMPW {
+    decoder "EVEX_Vpcmpw_kr_k1_ymm_ymmm256_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering packed_compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}
+form EVEX_VPCMPW_KR_K1_ZMM_ZMMM512_IMM8 for VPCMPW {
+    decoder "EVEX_Vpcmpw_kr_k1_zmm_zmmm512_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering packed_compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing forbidden;
+}

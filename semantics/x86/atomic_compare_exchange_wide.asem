@@ -1,0 +1,102 @@
+language asem 1.0;
+module x86.atomic_compare_exchange_wide;
+import "registers.asem";
+import "atomic_alu.asem";
+
+// LOCK CMPXCHG8B/CMPXCHG16B each use one explicit, sequentially-consistent
+// full-system event.  The event is indivisible over the complete access-wide
+// memory cell.
+// CMPXCHG16B is the one member of this family with an architectural alignment
+// requirement: its memory operand must be 16-byte aligned or the instruction
+// raises #GP(0), independently of the paging/AC alignment-check machinery.
+
+template cmpxchg8b() {
+    let rax = read reg RAX : bits<64>;
+    let rdx = read reg RDX : bits<64>;
+    let rbx = read reg RBX : bits<32>;
+    let rcx = read reg RCX : bits<32>;
+
+    let expected_low = trunc(rax) : bits<32>;
+    let expected_high = trunc(rdx) : bits<32>;
+    let zero = const 0 : bits<64>;
+    let expected_low_vec = vec_insert(zero, expected_low, 0);
+    let expected = vec_insert(expected_low_vec, expected_high, 1);
+    let desired_low_vec = vec_insert(zero, rbx, 0);
+    let desired = vec_insert(desired_low_vec, rcx, 1);
+
+    let addr = effective_address operand 0;
+    atomic_cmpxchg (old, success) = (addr, expected, desired)
+        using x86_atomic_event failure_ordering same_as_event : bits<64>;
+
+    let old_low = vec_extract(old, 0) : bits<32>;
+    let old_high = vec_extract(old, 1) : bits<32>;
+    let old_rax = zext(old_low) : bits<64>;
+    let old_rdx = zext(old_high) : bits<64>;
+    let result_rax = select(success, rax, old_rax);
+    let result_rdx = select(success, rdx, old_rdx);
+    write reg RAX <- result_rax : bits<64>;
+    write reg RDX <- result_rdx : bits<64>;
+    write flag zero <- success;
+    finish fallthrough;
+}
+
+template cmpxchg16b() {
+    let rax = read reg RAX : bits<64>;
+    let rdx = read reg RDX : bits<64>;
+    let rbx = read reg RBX : bits<64>;
+    let rcx = read reg RCX : bits<64>;
+
+    let zero = const 0 : bits<128>;
+    let expected_low_vec = vec_insert(zero, rax, 0);
+    let expected = vec_insert(expected_low_vec, rdx, 1);
+    let desired_low_vec = vec_insert(zero, rbx, 0);
+    let desired = vec_insert(desired_low_vec, rcx, 1);
+
+    let addr = effective_address operand 0;
+    let align_mask = const 15 : bits<addr_width>;
+    let offset_in_line = binop and(addr, align_mask) : bits<addr_width>;
+    let aligned_zero = const 0 : bits<addr_width>;
+    let misaligned = cmp ne(offset_in_line, aligned_zero);
+    fault GP_UNALIGNED when misaligned;
+    atomic_cmpxchg (old, success) = (addr, expected, desired)
+        using x86_atomic_event failure_ordering same_as_event : bits<128>;
+    let old_rax = vec_extract(old, 0) : bits<64>;
+    let old_rdx = vec_extract(old, 1) : bits<64>;
+    write reg RAX <- old_rax : bits<64>;
+    write reg RDX <- old_rdx : bits<64>;
+    write flag zero <- success;
+    finish fallthrough;
+}
+
+program CMPXCHG8B atomic route "CMPXCHG8B" = cmpxchg8b();
+program CMPXCHG16B atomic route "CMPXCHG16B" = cmpxchg16b();
+
+form CMPXCHG8B_M64 for CMPXCHG8B {
+    decoder "Cmpxchg8b_m64";
+    family legacy;
+    // 0F C7 /1 is gated by CPUID.CX8, not by execution mode.
+    modes(16, 32, 64);
+    features(cx8);
+    lowering atomic_compare_exchange;
+    operand 0 read_write mem any : bits<64>;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "RBX" reg read gpr : bits<32>;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "ZF" flag write : bits<1>;
+    prefix lock required;
+}
+form CMPXCHG16B_M128 for CMPXCHG16B {
+    decoder "Cmpxchg16b_m128";
+    family legacy;
+    modes(64);
+    features(cx16);
+    lowering atomic_compare_exchange;
+    operand 0 read_write mem any : bits<128>;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<64>;
+    implicit "ZF" flag write : bits<1>;
+    prefix lock required;
+}

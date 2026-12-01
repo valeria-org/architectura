@@ -1,0 +1,90 @@
+language asem 1.0;
+module x86.avx_bit_permute;
+
+// AVX-512 VBMI/BITALG bit-permute streams.  These bodies preserve the
+// handwritten VPMULTISHIFTQB and VPSHUFBITQMB programs in
+// archsem-x86/src/programs.rs, including operand order, scratch slots, vector
+// width selection, opmask behavior, and final write shape.
+
+template vpmultishiftqb() {
+    let controls = read operand 1 : bits<operand_width(0)>;
+    let source = read vector operand 2 : lanes(64, shr(operand_width(0), 6));
+    let result = const 0 : bits<operand_width(0)>;
+    let count_mask = const 63 : bits<64>;
+    static for lane in 0 .. shr(operand_width(0), 3) {
+        let control_byte = vec_extract(controls, lane) : bits<8>;
+        let widened_control = zext(control_byte) : bits<64>;
+        let count = binop and(widened_control, count_mask) : bits<64>;
+        let source_lane = vec_extract(source, shr(lane, 3)) : bits<64>;
+        let rotated = binop ror(source_lane, count) : bits<64>;
+        let selected = trunc(rotated) : bits<8>;
+        let result = vec_insert(result, selected, lane);
+    }
+    write masked operand 0 <- result lanes(8, shr(operand_width(0), 3));
+    finish fallthrough;
+}
+
+template vpshufbitqmb() {
+    let source = read operand 1 : bits<operand_width(1)>;
+    let controls = read operand 2 : bits<operand_width(1)>;
+    let result = const 0 : bits<64>;
+    let bit_mask = const 63 : bits<8>;
+    static for lane in 0 .. shr(operand_width(1), 3) {
+        let source_lane = vec_extract(source, shr(lane, 3)) : bits<64>;
+        let control_byte = vec_extract(controls, lane) : bits<8>;
+        let bit_index = binop and(control_byte, bit_mask) : bits<8>;
+        let widened_index = zext(bit_index) : bits<64>;
+        let shifted = binop lshr(source_lane, widened_index) : bits<64>;
+        let bit = trunc(shifted) : bits<1>;
+        let widened_bit = zext(bit) : bits<64>;
+        let lane_bit = const lane : bits<64>;
+        let positioned = binop shl(widened_bit, lane_bit) : bits<64>;
+        let result = binop or(result, positioned) : bits<64>;
+    }
+    let write_mask = read write_mask : bits<64>;
+    let result = binop and(result, write_mask) : bits<64>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program VPMULTISHIFTQB route "VPMULTISHIFTQB" = vpmultishiftqb();
+program VPSHUFBITQMB route "VPSHUFBITQMB"   = vpshufbitqmb();
+
+static for (reg_up, reg_lo, vl) in [(XMM, xmm, 128), (YMM, ymm, 256), (ZMM, zmm, 512)] {
+    form VPSHUFBITQMB_KR_K1_${reg_up}_${reg_up}M${vl} for VPSHUFBITQMB {
+        decoder "EVEX_Vpshufbitqmb_kr_k1_${reg_lo}_${reg_lo}m${vl}";
+        family evex;
+        modes(32, 64);
+        static if lt(vl, 512) {
+            features(avx512bitalg, avx512vl);
+        } else {
+            features(avx512bitalg);
+        }
+        lowering vector_bit_permute;
+        operand 0 write reg mask : bits<64>;
+        operand 1 read reg vector : bits<vl>;
+        operand 2 read rm vector : bits<vl>;
+        mask operand 0 : bits<64> zeroing forbidden;
+    }
+}
+
+static for (reg_up, reg_lo, vl) in [(XMM, xmm, 128), (YMM, ymm, 256), (ZMM, zmm, 512)] {
+    form EVEX_VPMULTISHIFTQB_${reg_up}_K1Z_${reg_up}_${reg_up}M${vl}B64 for VPMULTISHIFTQB {
+        decoder "EVEX_Vpmultishiftqb_${reg_lo}_k1z_${reg_lo}_${reg_lo}m${vl}b64";
+        family evex;
+        modes(32, 64);
+        static if lt(vl, 512) {
+            features(avx512vl, avx512vbmi);
+        } else {
+            features(avx512vbmi);
+        }
+        lowering vector_bit_permute;
+        operand 0 write reg vector : bits<vl>;
+        operand 1 read reg vector : bits<vl>;
+        operand 2 read rm vector : bits<vl>;
+        mask operand 0 : bits<64> zeroing optional;
+        evex_b broadcast operand 2 bits<64> optional;
+        upper_lanes operand 0 parent bits<512> zero;
+        memory operand 2 read may_fault may_alias nonatomic;
+    }
+}

@@ -1,0 +1,407 @@
+language asem 1.0;
+module x86.cet_supervisor;
+import "registers.asem";
+
+// CET shadow-stack management outside the RDSSP/INCSSP/RSTORSSP core.
+//
+// The shadow-stack page type, the supervisor-token format (busy bit 0,
+// address check), IA32_PL0_SSP, and the CPL/enable checks are not neutral
+// machine state, so each instruction keeps one structured boundary; the decoded
+// addresses, the stored values, the access widths, the SSP update, and the
+// status flags are explicit.
+//
+// WRSS/WRUSS are ordinary-width little-endian writes whose only difference
+// from MOV is the access type: the target must be a shadow-stack page
+// (supervisor for WRSS at CPL 0, user for WRUSS), otherwise #PF. The write
+// event keeps address, data, and width exact; the page-type requirement is the
+// #PF the descriptor names.
+
+// SETSSBSY (CPL 0): the supervisor shadow-stack token at IA32_PL0_SSP is
+// checked and marked busy with a locked 8-byte exchange (#CP on an invalid
+// token), then SSP <- IA32_PL0_SSP. The output is that new SSP, which is also
+// the token address.
+opaque intrinsic setssbsy_state {
+    identity: "x86.setssbsy";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (value unknown);
+    registers: ();
+    memory: events {
+        event compare_exchange {
+            address: output(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(64);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: sequentially_consistent;
+            atomicity: unknown;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// CLRSSBSY m64 (CPL 0): a locked 8-byte exchange on the supervisor token at
+// the operand that clears its busy bit when the token is valid. The output is
+// the invalid-token indicator CF reports.
+opaque intrinsic clrssbsy_state {
+    identity: "x86.clrssbsy";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: (predicate unknown);
+    registers: ();
+    memory: events {
+        event compare_exchange {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(64);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: sequentially_consistent;
+            atomicity: unknown;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic wrssd_state {
+    identity: "x86.wrssd";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(32);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic wrssq_state {
+    identity: "x86.wrssq";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(64);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic wrussd_state {
+    identity: "x86.wrussd";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(32);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic wrussq_state {
+    identity: "x86.wrussq";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(64);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+template setssbsy() {
+    opaque (new_ssp) = setssbsy_state() : bits<64>;
+    write reg SSP <- new_ssp : bits<64>;
+    finish fallthrough;
+}
+
+// SSP <- 0 whether or not the token was valid; CF reports an invalid token and
+// ZF, SF, PF, OF, AF are cleared.
+template clrssbsy() {
+    let address = effective_address operand 0;
+    opaque (invalid) = clrssbsy_state(address) : bits<1>;
+    let zero_ssp = const 0 : bits<64>;
+    write reg SSP <- zero_ssp : bits<64>;
+    flags {
+        carry     <- invalid;
+        zero      <- 0;
+        sign      <- 0;
+        parity    <- 0;
+        overflow  <- 0;
+        aux_carry <- 0;
+    }
+    finish fallthrough;
+}
+
+template wrssd() {
+    let address = effective_address operand 0;
+    let value = read operand 1 : bits<32>;
+    opaque () = wrssd_state(address, value) : bits<1>;
+    finish fallthrough;
+}
+
+template wrssq() {
+    let address = effective_address operand 0;
+    let value = read operand 1 : bits<64>;
+    opaque () = wrssq_state(address, value) : bits<1>;
+    finish fallthrough;
+}
+
+template wrussd() {
+    let address = effective_address operand 0;
+    let value = read operand 1 : bits<32>;
+    opaque () = wrussd_state(address, value) : bits<1>;
+    finish fallthrough;
+}
+
+template wrussq() {
+    let address = effective_address operand 0;
+    let value = read operand 1 : bits<64>;
+    opaque () = wrussq_state(address, value) : bits<1>;
+    finish fallthrough;
+}
+
+program SETSSBSY route "SETSSBSY" = setssbsy();
+program CLRSSBSY route "CLRSSBSY" = clrssbsy();
+program WRSSD route "WRSSD" = wrssd();
+program WRSSQ route "WRSSQ" = wrssq();
+program WRUSSD route "WRUSSD" = wrussd();
+program WRUSSQ route "WRUSSQ" = wrussq();
+
+// SETSSBSY marks the supervisor token at IA32_PL0_SSP busy with a locked 8-byte
+// exchange and loads SSP from IA32_PL0_SSP.
+form SETSSBSY for SETSSBSY {
+    decoder "Setssbsy";
+    family cet;
+    modes(32, 64);
+    features(cet);
+    lowering native;
+    implicit "SSP" reg write system : bits<64>;
+    implicit "SHADOW_STACK" memory read_write : bits<64>;
+    memory implicit "SHADOW_STACK" read_write may_fault may_alias locked;
+}
+
+form CLRSSBSY_M64 for CLRSSBSY {
+    decoder "Clrssbsy_m64";
+    family cet;
+    modes(32, 64);
+    features(cet);
+    lowering native;
+    operand 0 read_write mem any : bits<64>;
+    // The supervisor token is exchanged in place under a lock, not just read.
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(16, 32, 64) override optional;
+    implicit "SSP" reg write system : bits<64>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+}
+
+form WRUSSD_M32_R32 for WRUSSD {
+    decoder "Wrussd_m32_r32";
+    family cet;
+    modes(32, 64);
+    features(cet);
+    lowering native;
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    address operand 0 memory sizes(16, 32, 64) override optional;
+}
+
+form WRUSSQ_M64_R64 for WRUSSQ {
+    decoder "Wrussq_m64_r64";
+    family cet;
+    modes(64);
+    features(cet);
+    lowering native;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    address operand 0 memory sizes(16, 32, 64) override optional;
+}
+
+form WRSSD_M32_R32 for WRSSD {
+    decoder "Wrssd_m32_r32";
+    family cet;
+    modes(32, 64);
+    features(cet);
+    lowering native;
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    address operand 0 memory sizes(16, 32, 64) override optional;
+}
+
+form WRSSQ_M64_R64 for WRSSQ {
+    decoder "Wrssq_m64_r64";
+    family cet;
+    modes(64);
+    features(cet);
+    lowering native;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    address operand 0 memory sizes(16, 32, 64) override optional;
+}

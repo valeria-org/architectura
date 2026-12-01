@@ -1,0 +1,193 @@
+language asem 1.0;
+module x86.opmask_transfer;
+
+// KMOVB/KMOVW/KMOVD/KMOVQ — opmask transfers between K registers, GPRs, and
+// memory, migrated from the shared Pattern::Move route.
+//
+// The shared template read the source at `dst_width`, which is wrong in one
+// direction that matters.  iced reports every K register as 64 bits, so
+// `KMOVB eax, k1` after a `KMOVQ k1, rax` that set every bit would have read 32
+// live bits out of `k1` and delivered `0xFFFFFFFF` instead of the architectural
+// `0x000000FF`.  The suffix names the transfer width, so the source is read at
+// exactly that width and then zero-extended to whatever the destination is.
+//
+// One program serves both directions of each mnemonic: reading `w` bits is
+// right whether the source is a mask, a GPR, or memory, and extending to
+// operand 0's own width is right whether the destination is a mask (where the
+// write also clears the upper mask bits) or a GPR.
+template kmov(w: width) {
+    let value   = read operand 1 : bits<w>;
+    let widened = zext(value) : bits<operand_width(0)>;
+    write operand 0 <- widened;
+    finish fallthrough;
+}
+
+program KMOVB route "KMOVB" = kmov(8);
+program KMOVW route "KMOVW" = kmov(16);
+program KMOVD route "KMOVD" = kmov(32);
+program KMOVQ route "KMOVQ" = kmov(64);
+
+// Each mnemonic has four encodings: mask <- mask/memory, mask <- GPR,
+// memory <- mask, and GPR <- mask.  The `km` identity covers both a mask
+// register and a memory source, so the memory realization is recorded as an
+// operand alternative rather than a separate form.
+
+form KMOVB_KR_KM for KMOVB {
+    decoder "VEX_Kmovb_kr_km8";
+    family vex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<8>;
+    operand 1 read rm mask : bits<8>;
+    alternative operand 1 mem any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form KMOVB_M_KR for KMOVB {
+    decoder "VEX_Kmovb_m8_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering mask_vector;
+    operand 0 write mem any : bits<8>;
+    operand 1 read reg mask : bits<8>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form KMOVB_KR_R for KMOVB {
+    decoder "VEX_Kmovb_kr_r32";
+    family vex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<8>;
+    operand 1 read reg gpr : bits<32> value truncate to bits<8>;
+}
+form KMOVB_R_KR for KMOVB {
+    decoder "VEX_Kmovb_r32_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering mask_vector;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg mask : bits<8>;
+}
+
+form KMOVW_KR_KM for KMOVW {
+    decoder "VEX_Kmovw_kr_km16";
+    family vex;
+    modes(32, 64);
+    features(avx512f);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<16>;
+    operand 1 read rm mask : bits<16>;
+    alternative operand 1 mem any : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form KMOVW_M_KR for KMOVW {
+    decoder "VEX_Kmovw_m16_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512f);
+    lowering mask_vector;
+    operand 0 write mem any : bits<16>;
+    operand 1 read reg mask : bits<16>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form KMOVW_KR_R for KMOVW {
+    decoder "VEX_Kmovw_kr_r32";
+    family vex;
+    modes(32, 64);
+    features(avx512f);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<16>;
+    operand 1 read reg gpr : bits<32> value truncate to bits<16>;
+}
+form KMOVW_R_KR for KMOVW {
+    decoder "VEX_Kmovw_r32_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512f);
+    lowering mask_vector;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg mask : bits<16>;
+}
+
+form KMOVD_KR_KM for KMOVD {
+    decoder "VEX_Kmovd_kr_km32";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<32>;
+    operand 1 read rm mask : bits<32>;
+    alternative operand 1 mem any : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form KMOVD_M_KR for KMOVD {
+    decoder "VEX_Kmovd_m32_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_vector;
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg mask : bits<32>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form KMOVD_KR_R for KMOVD {
+    decoder "VEX_Kmovd_kr_r32";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+}
+form KMOVD_R_KR for KMOVD {
+    decoder "VEX_Kmovd_r32_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_vector;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg mask : bits<32>;
+}
+
+form KMOVQ_KR_KM for KMOVQ {
+    decoder "VEX_Kmovq_kr_km64";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read rm mask : bits<64>;
+    alternative operand 1 mem any : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form KMOVQ_M_KR for KMOVQ {
+    decoder "VEX_Kmovq_m64_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_vector;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg mask : bits<64>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form KMOVQ_KR_R for KMOVQ {
+    decoder "VEX_Kmovq_kr_r64";
+    family vex;
+    modes(64);
+    features(avx512bw);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+}
+form KMOVQ_R_KR for KMOVQ {
+    decoder "VEX_Kmovq_r64_kr";
+    family vex;
+    modes(64);
+    features(avx512bw);
+    lowering mask_vector;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read reg mask : bits<64>;
+}

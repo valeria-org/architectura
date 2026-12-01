@@ -1,0 +1,103 @@
+{
+  "normal": {
+    "events": [
+      "close:B:nil:true:true:true",
+      "close:A:nil:true:false:false"
+    ],
+    "warnings": []
+  },
+  "callable": {
+    "events": [
+      "close:B:nil:true:true:true",
+      "close:A:nil:true:false:false"
+    ],
+    "warnings": []
+  },
+  "replace": {
+    "events": [
+      "close:B:nil:true:true:true",
+      "other:A:nil"
+    ],
+    "warnings": []
+  },
+  "nested": {
+    "events": [
+      "close:B:nil:true:true:true",
+      "nested:N:nil",
+      "close:A:nested_error:true:false:false"
+    ],
+    "warnings": []
+  },
+  "nil_B": {
+    "events": [
+      "close:B:nil:true:true:true",
+      "close:A:nil:true:false:false"
+    ],
+    "warnings": []
+  },
+  "false_B": {
+    "events": [
+      "close:B:nil:true:true:true",
+      "close:A:false:true:false:false"
+    ],
+    "warnings": []
+  },
+  "error_B": {
+    "events": [
+      "close:B:nil:true:true:true",
+      "close:A:error_B:true:false:false"
+    ],
+    "warnings": []
+  },
+  "both": {
+    "events": [
+      "close:B:nil:true:true:true",
+      "close:A:table:error_B:true:false:false"
+    ],
+    "warnings": []
+  },
+  "new": {
+    "events": [
+      "close:B:nil:true:true:true",
+      "fin:C",
+      "close:A:nil:true:false:false"
+    ],
+    "warnings": []
+  },
+  "new_collect": {
+    "events": [
+      "close:B:nil:true:true:true",
+      "fin:C",
+      "close:A:nil:true:false:false"
+    ],
+    "warnings": []
+  },
+  "new_on_A": {
+    "events": [
+      "close:B:nil:true:true:true",
+      "close:A:nil:true:false:false",
+      "fin:C"
+    ],
+    "warnings": []
+  },
+  "gc": {
+    "events": [
+      "close:B:nil:true:true:true",
+      "fin:B",
+      "close:A:nil:true:false:false",
+      "fin:A"
+    ],
+    "warnings": []
+  },
+  "gc_error": {
+    "events": [
+      "close:B:nil:true:true:true",
+      "fin:B",
+      "close:A:nil:true:false:false",
+      "fin:A"
+    ],
+    "warnings": [
+      "error in __gc (gc_B)"
+    ]
+  }
+}

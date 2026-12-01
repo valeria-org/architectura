@@ -1,0 +1,414 @@
+language asem 1.0;
+module x86.control_flow;
+import "registers.asem";
+
+// Near CALL preserves the native ordering: an indirect target is read from
+// the decoded operand before the stack pointer is decremented and the return
+// address is stored.  The link value is the architectural next address.
+//
+// Two widths are in play, exactly as for PUSH/POP (`stack_push_pop.asem`).
+// The stack *slot* — the pushed return address, and how far the pointer moves —
+// is the instruction's operand size, `dst_width`: `66 E8 rel16` in 32-bit mode
+// pushes the 2-byte IP, `66 E8 rel32` in 16-bit mode the 4-byte EIP. The stack
+// pointer arithmetic is at `addr_width`, the mode's stack width (a `67` prefix
+// does not change it: near CALL pins no address size). The pushed value is
+// `next_addr` truncated to the slot. The target is the operand's full width when
+// that is 32 bits or more (`66 FF /2` in 16-bit code calls the 32-bit EIP, as
+// `66 E8 rel32` does), else the 16-bit target zero-extended to `addr_width` (the
+// decoder masks a rel16 target, and the operand read zero-extends an r/m16 one).
+//
+// Only target resolution and transfer differ between the forms; keep the
+// shared stack store in its own ordered phase.
+template call_near() {
+    phase operation 0 {
+        let return_address = const next_addr : bits<dst_width>;
+        // An indirect memory target uses the original stack pointer.
+        static if operand_is_immediate(0) {
+            let target = const imm_of_operand(0) : bits<addr_width>;
+        } else {
+            // r/m32 keeps all 32 target bits even in 16-bit code.
+            static if operand_width(0) >= 32 {
+                let target = read operand 0 : bits<operand_width(0)>;
+            } else {
+                let target = read operand 0 : bits<addr_width>;
+            }
+        }
+        let stack_pointer = read reg stack_pointer : bits<addr_width>;
+        let slot_bytes = const shr(dst_width, 3) : bits<addr_width>;
+        let new_stack_pointer = binop sub(stack_pointer, slot_bytes) : bits<addr_width>;
+    }
+    phase memory 0 {
+        store(new_stack_pointer, return_address);
+    }
+    phase completion {
+        write reg stack_pointer <- new_stack_pointer : bits<addr_width>;
+        static if operand_is_immediate(0) {
+            call direct(imm_of_operand(0)) link return_address timing before_transfer;
+        } else {
+            call indirect(target) link return_address timing before_transfer;
+        }
+    }
+}
+
+// Near RET loads the return address before advancing the stack.  RET imm16
+// releases the encoded immediate after the return-address slot, in the same
+// action order as the handwritten stream.  The popped slot is the operand size
+// (`66 C3` in 32-bit mode pops a 2-byte IP and moves ESP by 2). A 16-bit slot
+// is zero-extended to the PC width; a 32- or 64-bit slot is the new
+// instruction pointer in full: `66 C3` in 16-bit code loads the 32-bit EIP, as
+// `66 E8 rel32` reaches it. The architectural segmentation model checks that
+// target against the CS limit (#GP past it).
+template ret_near() {
+    let stack_pointer = read reg stack_pointer : bits<addr_width>;
+    let return_address = load(stack_pointer) : bits<dst_width>;
+    let slot_bytes = const shr(dst_width, 3) : bits<addr_width>;
+    let new_stack_pointer = binop add(stack_pointer, slot_bytes) : bits<addr_width>;
+    static if operand_count >= 1 {
+        let immediate = read operand 0 : bits<addr_width>;
+        let new_stack_pointer = binop add(new_stack_pointer, immediate) : bits<addr_width>;
+    }
+    write reg stack_pointer <- new_stack_pointer : bits<addr_width>;
+    static if dst_width_eq(16) {
+        let return_address = vec_resize unsigned(return_address) from(dst_width) lanes(addr_width, 1);
+    }
+    return return_address;
+}
+
+// Near RET for an emitter that re-emits the hardware RET itself
+// (`materialize_implicit_control_transfer_stack_effect(Return)` is false):
+// the native instruction performs the return-address load and the stack
+// release, so materializing either here would execute it twice. Only the
+// unresolved return edge remains. The return target is never materialized, so
+// its code-segment limit check is the re-emitted RET's own. `RET imm16` keeps
+// the faithful route: a plain native RET cannot express its extra release.
+template ret_near_unmaterialized() {
+    return;
+}
+
+// Near CALL for an emitter that re-emits the hardware CALL itself
+// (`materialize_implicit_control_transfer_stack_effect(Call)` is false): the
+// native instruction pushes the return address, so only the target read and
+// the call edge remain; the link is the next instruction. An indirect target
+// is still read before the transfer (`call [rsp + disp]` sees the old RSP).
+template call_near_unmaterialized() {
+    static if operand_is_immediate(0) {
+        call direct(imm_of_operand(0)) link next_instruction timing before_transfer;
+    } else {
+        static if operand_width(0) >= 32 {
+            let target = read operand 0 : bits<operand_width(0)>;
+            call indirect(target) link next_instruction timing before_transfer;
+        } else {
+            let target = read operand 0 : bits<addr_width>;
+            call indirect(target) link next_instruction timing before_transfer;
+        }
+    }
+}
+
+template loop() {
+    let count = read reg RCX : bits<addr_width>;
+    let one = const 1 : bits<addr_width>;
+    let next_count = binop sub(count, one) : bits<addr_width>;
+    write reg RCX <- next_count : bits<addr_width>;
+    let zero = const 0 : bits<addr_width>;
+    let nonzero = cmp ne(next_count, zero);
+    branch nonzero to direct(imm_of_operand(0));
+}
+
+template loope() {
+    let count = read reg RCX : bits<addr_width>;
+    let one = const 1 : bits<addr_width>;
+    let next_count = binop sub(count, one) : bits<addr_width>;
+    write reg RCX <- next_count : bits<addr_width>;
+    let zero = const 0 : bits<addr_width>;
+    let nonzero = cmp ne(next_count, zero);
+    // The handwritten route spells this as EvalCond(Cond::Eq).  Asem exposes
+    // the architectural flag directly instead; reading ZF is the same exact
+    // predicate and keeps it after the RCX write and before the branch.
+    let zf = read reg ZF : bits<1>;
+    let condition = binop and(nonzero, zf) : bits<1>;
+    branch condition to direct(imm_of_operand(0));
+}
+
+template loopne() {
+    let count = read reg RCX : bits<addr_width>;
+    let one = const 1 : bits<addr_width>;
+    let next_count = binop sub(count, one) : bits<addr_width>;
+    write reg RCX <- next_count : bits<addr_width>;
+    let zero = const 0 : bits<addr_width>;
+    let nonzero = cmp ne(next_count, zero);
+    // See LOOPE above.  XOR with one is the exact one-bit complement of ZF;
+    // unlike the handwritten EvalCond(Cond::Ne) this is explicit in Asem.
+    let zf = read reg ZF : bits<1>;
+    let one_bit = const 1 : bits<1>;
+    let not_zf = binop xor(zf, one_bit) : bits<1>;
+    let condition = binop and(nonzero, not_zf) : bits<1>;
+    branch condition to direct(imm_of_operand(0));
+}
+
+program CALL route "CALL" = call_near();
+program RET route "RET" = ret_near();
+program RET_UNMATERIALIZED route "RET.unmaterialized" = ret_near_unmaterialized();
+program CALL_UNMATERIALIZED route "CALL.unmaterialized" = call_near_unmaterialized();
+program LOOP route "LOOP" = loop();
+program LOOPE route "LOOPE" = loope();
+program LOOPNE route "LOOPNE" = loopne();
+
+// `call_near`/`ret_near` size the pushed/popped slot from the operand size
+// (`dst_width`, which the decoder adapter reports from the encoding's
+// operand-size attribute), so every operand size is admitted in every mode
+// that encodes it: `66 E8`/`66 FF /2`/`66 C3` in 32-bit mode push and pop a
+// 2-byte IP, and the same prefixes in 16-bit mode a 4-byte EIP. The 16-bit
+// forms are listed for 64-bit mode too, where the decoder produces them only
+// under AMD's operand-size-honouring decode.
+form CALL_REL16 for CALL {
+    decoder "Call_rel16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<16>;
+}
+form CALL_REL32_32 for CALL {
+    decoder "Call_rel32_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+form CALL_REL32_64 for CALL {
+    decoder "Call_rel32_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+form CALL_RM16 for CALL {
+    decoder "Call_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rm gpr : bits<16>;
+}
+form CALL_RM32 for CALL {
+    decoder "Call_rm32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rm gpr : bits<32>;
+}
+form CALL_RM64 for CALL {
+    decoder "Call_rm64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rm gpr : bits<64>;
+}
+form RET_NEAR16 for RET {
+    decoder "Retnw";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+}
+form RET_NEAR32 for RET {
+    decoder "Retnd";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+}
+form RET_NEAR64 for RET {
+    decoder "Retnq";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+}
+form RET_NEAR16_IMM16 for RET {
+    decoder "Retnw_imm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read imm any : bits<16>;
+}
+form RET_NEAR32_IMM16 for RET {
+    decoder "Retnd_imm16";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read imm any : bits<16>;
+}
+form RET_NEAR64_IMM16 for RET {
+    decoder "Retnq_imm16";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read imm any : bits<16>;
+}
+form LOOP_REL8_16_CX for LOOP {
+    decoder "Loop_rel8_16_CX";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read_write gpr : bits<16>;
+}
+form LOOP_REL8_32_ECX for LOOP {
+    decoder "Loop_rel8_32_ECX";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read_write gpr : bits<32>;
+}
+form LOOP_REL8_64_RCX for LOOP {
+    decoder "Loop_rel8_64_RCX";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+}
+form LOOPE_REL8_16_CX for LOOPE {
+    decoder "Loope_rel8_16_CX";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read_write gpr : bits<16>;
+}
+form LOOPE_REL8_32_ECX for LOOPE {
+    decoder "Loope_rel8_32_ECX";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read_write gpr : bits<32>;
+}
+form LOOPE_REL8_64_RCX for LOOPE {
+    decoder "Loope_rel8_64_RCX";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+}
+form LOOPNE_REL8_16_CX for LOOPNE {
+    decoder "Loopne_rel8_16_CX";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read_write gpr : bits<16>;
+}
+form LOOPNE_REL8_32_ECX for LOOPNE {
+    decoder "Loopne_rel8_32_ECX";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read_write gpr : bits<32>;
+}
+form LOOPNE_REL8_64_RCX for LOOPNE {
+    decoder "Loopne_rel8_64_RCX";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+}
+// The remaining LOOP/LOOPE/LOOPNE identities pair the other operand size (which
+// truncates the decoded target) with a count register selected by the address
+// size, which the encoding pins: `_rel8_<operand>_<count>`.
+form LOOP_REL8_32_CX for LOOP {
+    decoder "Loop_rel8_32_CX";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read_write gpr : bits<16>;
+}
+form LOOP_REL8_16_ECX for LOOP {
+    decoder "Loop_rel8_16_ECX";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read_write gpr : bits<32>;
+}
+form LOOP_REL8_64_ECX for LOOP {
+    decoder "Loop_rel8_64_ECX";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read_write gpr : bits<32>;
+}
+form LOOP_REL8_16_RCX for LOOP {
+    decoder "Loop_rel8_16_RCX";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+}
+form LOOPE_REL8_32_CX for LOOPE {
+    decoder "Loope_rel8_32_CX";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read_write gpr : bits<16>;
+}
+form LOOPE_REL8_16_ECX for LOOPE {
+    decoder "Loope_rel8_16_ECX";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read_write gpr : bits<32>;
+}
+form LOOPE_REL8_64_ECX for LOOPE {
+    decoder "Loope_rel8_64_ECX";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read_write gpr : bits<32>;
+}
+form LOOPE_REL8_16_RCX for LOOPE {
+    decoder "Loope_rel8_16_RCX";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+}
+form LOOPNE_REL8_32_CX for LOOPNE {
+    decoder "Loopne_rel8_32_CX";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read_write gpr : bits<16>;
+}
+form LOOPNE_REL8_16_ECX for LOOPNE {
+    decoder "Loopne_rel8_16_ECX";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read_write gpr : bits<32>;
+}
+form LOOPNE_REL8_64_ECX for LOOPNE {
+    decoder "Loopne_rel8_64_ECX";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read_write gpr : bits<32>;
+}
+form LOOPNE_REL8_16_RCX for LOOPNE {
+    decoder "Loopne_rel8_16_RCX";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+}

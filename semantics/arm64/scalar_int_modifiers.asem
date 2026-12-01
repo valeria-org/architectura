@@ -1,0 +1,174 @@
+language asem 1.0;
+module arm64.scalar_int_modifiers;
+
+// AArch64 shifted-register and extended-register forms of the base integer
+// rows. The modifier belongs to Rm (operand 2) and is applied before the
+// instruction's own operation, including before the implicit inversion of
+// ORN/EON/BIC/BICS. The flag-setting forms derive NZCV from the modified Rm.
+// Dispatch selects the `<MNEMONIC>.shifted` / `<MNEMONIC>.extended` route
+// when the decoder reports the modifier on operand 2 of a scalar form.
+
+// Rm modified by its decoded shift (`LSL|LSR|ASR|ROR #amount`).
+fragment shift_rm(rm: bits<dst_width>) -> (modified) {
+    let amount = const operand_register_shift_amount(2) : bits<dst_width>;
+    static if operand_register_shift(2, lsl) {
+        let modified = binop shl(rm, amount) : bits<dst_width>;
+    } else {
+        static if operand_register_shift(2, lsr) {
+            let modified = binop lshr(rm, amount) : bits<dst_width>;
+        } else {
+            static if operand_register_shift(2, asr) {
+                let modified = binop ashr(rm, amount) : bits<dst_width>;
+            } else {
+                let modified = binop ror(rm, amount) : bits<dst_width>;
+            }
+        }
+    }
+}
+
+// Both sources, captured before the destination write so the flag formulas
+// see the pre-state when Rd aliases Rn or Rm.
+fragment shifted_sources() -> (lhs, rhs) {
+    let rn = read operand 1 : bits<dst_width>;
+    let rm = read operand 2 : bits<dst_width>;
+    let lhs = snapshot(rn) : bits<dst_width>;
+    let rm_value = snapshot(rm) : bits<dst_width>;
+    expand shift_rm(rm_value) -> (rhs);
+}
+
+template shifted<Op: binop>() {
+    expand shifted_sources() -> (lhs, rhs);
+    let result = binop Op(lhs, rhs) : bits<dst_width>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template shifted_logic_flags<Op: binop>() {
+    expand shifted_sources() -> (lhs, rhs);
+    let result = binop Op(lhs, rhs) : bits<dst_width>;
+    write operand 0 <- result;
+    emit_flags logic(result: result, a: lhs, b: rhs) : bits<dst_width>;
+    finish fallthrough;
+}
+
+template shifted_adds() {
+    expand shifted_sources() -> (lhs, rhs);
+    let result = binop add(lhs, rhs) : bits<dst_width>;
+    write operand 0 <- result;
+    emit_flags add(result: result, a: lhs, b: rhs) : bits<dst_width>;
+    finish fallthrough;
+}
+
+template shifted_subs() {
+    expand shifted_sources() -> (lhs, rhs);
+    let result = binop sub(lhs, rhs) : bits<dst_width>;
+    write operand 0 <- result;
+    emit_flags sub(result: result, a: lhs, b: rhs) : bits<dst_width>;
+    finish fallthrough;
+}
+
+program ADD_SHIFTED route "ADD.shifted" = shifted<add>();
+program ADDS_SHIFTED route "ADDS.shifted" = shifted_adds();
+program SUB_SHIFTED route "SUB.shifted" = shifted<sub>();
+program SUBS_SHIFTED route "SUBS.shifted" = shifted_subs();
+program AND_SHIFTED route "AND.shifted" = shifted<and>();
+program ANDS_SHIFTED route "ANDS.shifted" = shifted_logic_flags<and>();
+program ORR_SHIFTED route "ORR.shifted" = shifted<or>();
+program ORN_SHIFTED route "ORN.shifted" = shifted<ornot>();
+program EOR_SHIFTED route "EOR.shifted" = shifted<xor>();
+program EON_SHIFTED route "EON.shifted" = shifted<xnor>();
+program BIC_SHIFTED route "BIC.shifted" = shifted<andnot>();
+program BICS_SHIFTED route "BICS.shifted" = shifted_logic_flags<andnot>();
+
+// ExtendReg(Rm, type, shift, N): the low `narrow` bits of Rm, sign- or
+// zero-extended to the operation width, then shifted left by 0..4. Rm is read
+// at its own width (W for B/H/W kinds, X for X kinds of a 64-bit operation).
+fragment extend_narrow(rm: value, narrow: const, signed: const) -> (extended) {
+    let low = trunc(rm) : bits<narrow>;
+    static if signed {
+        let extended = sext(low) : bits<dst_width>;
+    } else {
+        let extended = zext(low) : bits<dst_width>;
+    }
+}
+
+// A 32-bit word source: it already is the operation width of a 32-bit
+// operation, and is extended for a 64-bit one.
+fragment extend_word(rm: value, signed: const) -> (extended) {
+    static if dst_width_eq(64) {
+        static if signed {
+            let extended = sext(rm) : bits<64>;
+        } else {
+            let extended = zext(rm) : bits<64>;
+        }
+    } else {
+        let extended = snapshot(rm) : bits<dst_width>;
+    }
+}
+
+// UXTX/SXTX read at most N bits of Rm, so the extension is the identity at
+// either operation width and only the shift applies.
+fragment extend_rm(rm: value) -> (extended) {
+    static if operand_register_extend(2, uxtb) {
+        expand extend_narrow(rm, 8, 0) -> (extended);
+    } else {
+        static if operand_register_extend(2, uxth) {
+            expand extend_narrow(rm, 16, 0) -> (extended);
+        } else {
+            static if operand_register_extend(2, sxtb) {
+                expand extend_narrow(rm, 8, 1) -> (extended);
+            } else {
+                static if operand_register_extend(2, sxth) {
+                    expand extend_narrow(rm, 16, 1) -> (extended);
+                } else {
+                    static if operand_register_extend(2, uxtw) {
+                        expand extend_word(rm, 0) -> (extended);
+                    } else {
+                        static if operand_register_extend(2, sxtw) {
+                            expand extend_word(rm, 1) -> (extended);
+                        } else {
+                            let extended = snapshot(rm) : bits<dst_width>;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fragment extended_sources() -> (lhs, rhs) {
+    let rn = read operand 1 : bits<dst_width>;
+    let rm = read operand 2 : bits<operand_width(2)>;
+    let lhs = snapshot(rn) : bits<dst_width>;
+    expand extend_rm(rm) -> (extended);
+    let amount = const operand_register_extend_amount(2) : bits<dst_width>;
+    let rhs = binop shl(extended, amount) : bits<dst_width>;
+}
+
+template extended<Op: binop>() {
+    expand extended_sources() -> (lhs, rhs);
+    let result = binop Op(lhs, rhs) : bits<dst_width>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template extended_adds() {
+    expand extended_sources() -> (lhs, rhs);
+    let result = binop add(lhs, rhs) : bits<dst_width>;
+    write operand 0 <- result;
+    emit_flags add(result: result, a: lhs, b: rhs) : bits<dst_width>;
+    finish fallthrough;
+}
+
+template extended_subs() {
+    expand extended_sources() -> (lhs, rhs);
+    let result = binop sub(lhs, rhs) : bits<dst_width>;
+    write operand 0 <- result;
+    emit_flags sub(result: result, a: lhs, b: rhs) : bits<dst_width>;
+    finish fallthrough;
+}
+
+program ADD_EXTENDED route "ADD.extended" = extended<add>();
+program ADDS_EXTENDED route "ADDS.extended" = extended_adds();
+program SUB_EXTENDED route "SUB.extended" = extended<sub>();
+program SUBS_EXTENDED route "SUBS.extended" = extended_subs();

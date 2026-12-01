@@ -1,0 +1,129 @@
+language asem 1.0;
+module arm64.sme_integer_outer;
+// SME/SME2 integer sum-of-outer-products into a ZA tile (SMOPA/SMOPS,
+// UMOPA/UMOPS, SUMOPA/SUMOPS, USMOPA/USMOPS, the SME2 2-way 16-bit forms and
+// BMOPA/BMOPS) and the ADDHA/ADDVA tile accumulations.
+// Arm 2026-03 pseudocode (SMOPA, BMOPA, ADDHA, ZAtile, ZAvector):
+// https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+//
+// Every tile row is read, accumulated and committed in row order. The
+// predicates gate each product: an inactive pair contributes zero. Elements
+// at or above the effective SVL keep their old value, and storage above SVL
+// follows the ZAvector upper-storage rule (zeroed or preserved, one
+// CONSTRAINED UNPREDICTABLE choice per instruction).
+import "sme_common.asem";
+
+// `bits`/`source_bits`: tile and source element widths (a row element sums
+// bits/source_bits products). `add_axis` selects ADDHA (0 = horizontal: the
+// column source broadcasts down rows) or ADDVA (`vertical`); `bitwise` is
+// BMOPA/BMOPS: popcount(NOT(a XOR b)). `requirements` is the access mask.
+template integer_outer_product(bits: width, source_bits: width, signed_a: width, signed_b: width, subtract: width, add_axis: width, vertical: width, bitwise: width, requirements: width) @identity("aarch64.sme.integer_outer_product") @no_hoist {
+    expand sme_access(requirements, 8) -> (svl);
+    let tile = read operand 0 : bits<8>;
+    let zn = read operand 3 : bits<2048>;
+    static if add_axis {
+        // One vector source supplies both the row and the column operand.
+        let zm = snapshot(zn) : bits<2048>;
+    } else {
+        let zm = read operand 4 : bits<2048>;
+    }
+    let pn = read operand 1 : bits<256>;
+    let pm = read operand 2 : bits<256>;
+    let dim = const bits : bits<16>;
+    let dim = binop udiv(svl, dim) : bits<16>;
+    let inactive = const 0 : bits<bits>;
+    let svl_bytes = const 3 : bits<16>;
+    let svl_bytes = binop lshr(svl, svl_bytes) : bits<16>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 0x534d455a45524f55 : bits<1>;
+    static for row in 0 .. div(2048, bits) {
+        // Tile row `row` is ZA array vector tile + row * (bits / 8).
+        let index = const mul(row, div(bits, 8)) : bits<8>;
+        let index = binop add(index, tile) : bits<8>;
+        let acc_row = read reg ZA[index] : bits<2048>;
+        let row_number = const row : bits<16>;
+        let row_active = cmp ult(row_number, dim);
+        static for col in 0 .. div(2048, bits) {
+            let acc = vec_extract(acc_row, col) : bits<bits>;
+            static for part in {0 .. div(bits, source_bits)} {
+                let a = vec_extract(zn, add(mul(row, div(bits, source_bits)), part)) : bits<source_bits>;
+                let b = vec_extract(zm, add(mul(col, div(bits, source_bits)), part)) : bits<source_bits>;
+                static if signed_a {
+                    let a = sext(a) : bits<bits>;
+                } else {
+                    let a = zext(a) : bits<bits>;
+                }
+                static if signed_b {
+                    let b = sext(b) : bits<bits>;
+                } else {
+                    let b = zext(b) : bits<bits>;
+                }
+                let a_active = vec_extract(pn, mul(add(mul(row, div(bits, source_bits)), part), div(source_bits, 8))) : bits<1>;
+                let b_active = vec_extract(pm, mul(add(mul(col, div(bits, source_bits)), part), div(source_bits, 8))) : bits<1>;
+                let active = binop and(a_active, b_active) : bits<1>;
+                static if add_axis {
+                    static if vertical {
+                        let product = snapshot(a) : bits<bits>;
+                    } else {
+                        let product = snapshot(b) : bits<bits>;
+                    }
+                } else {
+                    static if bitwise {
+                        let product = binop xor(a, b) : bits<bits>;
+                        let product = unop not(product) : bits<bits>;
+                        let product = unop popcnt(product) : bits<bits>;
+                    } else {
+                        let product = binop mul(a, b) : bits<bits>;
+                    }
+                }
+                let product = select(active, product, inactive);
+                static if subtract {
+                    let acc = binop sub(acc, product) : bits<bits>;
+                } else {
+                    let acc = binop add(acc, product) : bits<bits>;
+                }
+            }
+            let col_number = const col : bits<16>;
+            let col_active = cmp ult(col_number, dim);
+            let old = vec_extract(acc_row, col) : bits<bits>;
+            let acc = select(col_active, acc, old);
+            let acc_row = vec_insert(acc_row, acc, col);
+        }
+        expand zero_upper_row(inout acc_row, svl_bytes, zero_upper);
+        when row_active {
+            write reg ZA[index] <- acc_row : bits<2048>;
+        }
+    }
+    finish fallthrough;
+}
+
+// Requirement masks: 3 = streaming|ZA, 67 = +SME2, 131 = +I16I64.
+// 4-way 8-bit into 32-bit and 4-way 16-bit into 64-bit (I16I64).
+program SMOPA_S route "SMOPA.s" = integer_outer_product(32, 8, 1, 1, 0, 0, 0, 0, 3);
+program SMOPS_S route "SMOPS.s" = integer_outer_product(32, 8, 1, 1, 1, 0, 0, 0, 3);
+program UMOPA_S route "UMOPA.s" = integer_outer_product(32, 8, 0, 0, 0, 0, 0, 0, 3);
+program UMOPS_S route "UMOPS.s" = integer_outer_product(32, 8, 0, 0, 1, 0, 0, 0, 3);
+program SUMOPA_S route "SUMOPA.s" = integer_outer_product(32, 8, 1, 0, 0, 0, 0, 0, 3);
+program SUMOPS_S route "SUMOPS.s" = integer_outer_product(32, 8, 1, 0, 1, 0, 0, 0, 3);
+program USMOPA_S route "USMOPA.s" = integer_outer_product(32, 8, 0, 1, 0, 0, 0, 0, 3);
+program USMOPS_S route "USMOPS.s" = integer_outer_product(32, 8, 0, 1, 1, 0, 0, 0, 3);
+program SMOPA_D route "SMOPA.d" = integer_outer_product(64, 16, 1, 1, 0, 0, 0, 0, 131);
+program SMOPS_D route "SMOPS.d" = integer_outer_product(64, 16, 1, 1, 1, 0, 0, 0, 131);
+program UMOPA_D route "UMOPA.d" = integer_outer_product(64, 16, 0, 0, 0, 0, 0, 0, 131);
+program UMOPS_D route "UMOPS.d" = integer_outer_product(64, 16, 0, 0, 1, 0, 0, 0, 131);
+program SUMOPA_D route "SUMOPA.d" = integer_outer_product(64, 16, 1, 0, 0, 0, 0, 0, 131);
+program SUMOPS_D route "SUMOPS.d" = integer_outer_product(64, 16, 1, 0, 1, 0, 0, 0, 131);
+program USMOPA_D route "USMOPA.d" = integer_outer_product(64, 16, 0, 1, 0, 0, 0, 0, 131);
+program USMOPS_D route "USMOPS.d" = integer_outer_product(64, 16, 0, 1, 1, 0, 0, 0, 131);
+// SME2 2-way 16-bit into 32-bit.
+program SMOPA_HS route "SMOPA.hs" = integer_outer_product(32, 16, 1, 1, 0, 0, 0, 0, 67);
+program SMOPS_HS route "SMOPS.hs" = integer_outer_product(32, 16, 1, 1, 1, 0, 0, 0, 67);
+program UMOPA_HS route "UMOPA.hs" = integer_outer_product(32, 16, 0, 0, 0, 0, 0, 0, 67);
+program UMOPS_HS route "UMOPS.hs" = integer_outer_product(32, 16, 0, 0, 1, 0, 0, 0, 67);
+// SME2 1-bit binary outer products.
+program BMOPA route "BMOPA" = integer_outer_product(32, 32, 0, 1, 0, 0, 0, 1, 67);
+program BMOPS route "BMOPS" = integer_outer_product(32, 32, 0, 1, 1, 0, 0, 1, 67);
+// ADDHA/ADDVA into 32-bit tiles, and into 64-bit tiles (I16I64).
+program ADDHA_S route "ADDHA.s" = integer_outer_product(32, 32, 0, 1, 0, 1, 0, 0, 3);
+program ADDVA_S route "ADDVA.s" = integer_outer_product(32, 32, 0, 1, 0, 1, 1, 0, 3);
+program ADDHA_D route "ADDHA.d" = integer_outer_product(64, 64, 0, 1, 0, 1, 0, 0, 131);
+program ADDVA_D route "ADDVA.d" = integer_outer_product(64, 64, 0, 1, 0, 1, 1, 0, 131);

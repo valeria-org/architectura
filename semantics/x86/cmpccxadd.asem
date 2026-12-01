@@ -1,0 +1,491 @@
+language asem 1.0;
+module x86.cmpccxadd;
+import "registers.asem";
+import "atomic_alu.asem";
+
+// CMPccXADD: compare the memory destination against the first register
+// operand, and add the second register operand to memory only when the
+// condition holds. The first register operand always receives the pre-update
+// memory value, so the instruction reports what it saw whether or not it acted.
+//
+// Intel ISE (319433), CMPccXADD "Operation":
+//
+//   tmp1 := load lock srcdest1
+//   tmp2 := tmp1 + src3
+//   EFLAGS.CS,OF,SF,ZF,AF,PF := CMP tmp1, srcdest2
+//   IF <condition>: srcdest1 := store unlock tmp2
+//   ELSE            srcdest1 := store unlock tmp1
+//   srcdest2 := tmp1
+//
+// The load-lock/store-unlock pair is one indivisible read-modify-write in both
+// outcomes, so it is modeled as exactly one first-class `AtomicRmw` event: the
+// neutral `compare_add_COND` operation evaluates COND over `old - comparand`
+// inside the event and stores `old + addend` or `old` back. The event carries
+// the same explicit sequentially-consistent, full-system, access-indivisible
+// contract as every other locked x86 RMW. Its value operand is the two-lane
+// pair (comparand, addend) at twice the access width.
+//
+// The condition is static per encoding (opcodes E0..EF), so one program selects
+// the event's condition from the decoded instruction predicate with
+// `predicate_is`. The decoder supplies exactly one of the sixteen conditions for
+// every CMPccXADD encoding; the innermost arm is the sixteenth (`parity_odd`,
+// CMPNPXADD).
+//
+// The instruction raises #GP(0) when the memory operand is not naturally
+// aligned (4 or 8 bytes), before any access.
+
+template cmpccxadd() {
+    let addr = effective_address operand 0;
+    let compare = read operand 1 : bits<dst_width>;
+    let addend = read operand 2 : bits<dst_width>;
+
+    let align_mask = const sub(div(dst_width, 8), 1) : bits<addr_width>;
+    let offset = binop and(addr, align_mask) : bits<addr_width>;
+    let aligned_zero = const 0 : bits<addr_width>;
+    let misaligned = cmp ne(offset, aligned_zero);
+    fault GP_UNALIGNED when misaligned;
+
+    let zero = const 0 : bits<dst_width_x2>;
+    let pair_low = vec_insert(zero, compare, 0);
+    let pair = vec_insert(pair_low, addend, 1);
+
+    static if predicate_is(ovf) {
+        let old = atomic_rmw compare_add_ovf(addr, pair) using x86_atomic_event : bits<dst_width>;
+    } else { static if predicate_is(no_ovf) {
+        let old = atomic_rmw compare_add_no_ovf(addr, pair) using x86_atomic_event : bits<dst_width>;
+    } else { static if predicate_is(ult) {
+        let old = atomic_rmw compare_add_ult(addr, pair) using x86_atomic_event : bits<dst_width>;
+    } else { static if predicate_is(uge) {
+        let old = atomic_rmw compare_add_uge(addr, pair) using x86_atomic_event : bits<dst_width>;
+    } else { static if predicate_is(eq) {
+        let old = atomic_rmw compare_add_eq(addr, pair) using x86_atomic_event : bits<dst_width>;
+    } else { static if predicate_is(ne) {
+        let old = atomic_rmw compare_add_ne(addr, pair) using x86_atomic_event : bits<dst_width>;
+    } else { static if predicate_is(ule) {
+        let old = atomic_rmw compare_add_ule(addr, pair) using x86_atomic_event : bits<dst_width>;
+    } else { static if predicate_is(ugt) {
+        let old = atomic_rmw compare_add_ugt(addr, pair) using x86_atomic_event : bits<dst_width>;
+    } else { static if predicate_is(neg) {
+        let old = atomic_rmw compare_add_neg(addr, pair) using x86_atomic_event : bits<dst_width>;
+    } else { static if predicate_is(pos) {
+        let old = atomic_rmw compare_add_pos(addr, pair) using x86_atomic_event : bits<dst_width>;
+    } else { static if predicate_is(parity_even) {
+        let old = atomic_rmw compare_add_parity_even(addr, pair) using x86_atomic_event : bits<dst_width>;
+    } else { static if predicate_is(slt) {
+        let old = atomic_rmw compare_add_slt(addr, pair) using x86_atomic_event : bits<dst_width>;
+    } else { static if predicate_is(sge) {
+        let old = atomic_rmw compare_add_sge(addr, pair) using x86_atomic_event : bits<dst_width>;
+    } else { static if predicate_is(sle) {
+        let old = atomic_rmw compare_add_sle(addr, pair) using x86_atomic_event : bits<dst_width>;
+    } else { static if predicate_is(sgt) {
+        let old = atomic_rmw compare_add_sgt(addr, pair) using x86_atomic_event : bits<dst_width>;
+    } else {
+        let old = atomic_rmw compare_add_parity_odd(addr, pair) using x86_atomic_event : bits<dst_width>;
+    } } } } } } } } } } } } } } }
+
+    // EFLAGS from CMP(old, op1), computed from the value the event returned.
+    let difference = binop sub(old, compare) : bits<dst_width>;
+    flags over(result: difference, a: old, b: compare) : bits<dst_width> {
+        carry     <- carry_sub;
+        overflow  <- overflow_sub;
+        zero      <- zf;
+        sign      <- sf;
+        parity    <- pf;
+        aux_carry <- aux_sub;
+    }
+
+    // op1 always receives the pre-update memory value.
+    write operand 1 <- old;
+    finish fallthrough;
+}
+
+program CMPCCXADD route "CMPccXADD" = cmpccxadd();
+
+// All sixteen conditions at both widths share the one program above; the
+// forms differ only in their encoding and in which predicate the decoder
+// reports. The memory operand is contracted `locked`: CMPccXADD is
+// implicitly locked, with no LOCK prefix to carry the claim.
+form CMPBXADD_M32 for CMPCCXADD {
+    decoder "VEX_Cmpbxadd_m32_r32_r32";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // CF=1
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPBXADD_M64 for CMPCCXADD {
+    decoder "VEX_Cmpbxadd_m64_r64_r64";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // CF=1
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPNBXADD_M32 for CMPCCXADD {
+    decoder "VEX_Cmpnbxadd_m32_r32_r32";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // CF=0
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPNBXADD_M64 for CMPCCXADD {
+    decoder "VEX_Cmpnbxadd_m64_r64_r64";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // CF=0
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPBEXADD_M32 for CMPCCXADD {
+    decoder "VEX_Cmpbexadd_m32_r32_r32";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // CF=1 or ZF=1
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPBEXADD_M64 for CMPCCXADD {
+    decoder "VEX_Cmpbexadd_m64_r64_r64";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // CF=1 or ZF=1
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPNBEXADD_M32 for CMPCCXADD {
+    decoder "VEX_Cmpnbexadd_m32_r32_r32";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // CF=0 and ZF=0
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPNBEXADD_M64 for CMPCCXADD {
+    decoder "VEX_Cmpnbexadd_m64_r64_r64";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // CF=0 and ZF=0
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPLXADD_M32 for CMPCCXADD {
+    decoder "VEX_Cmplxadd_m32_r32_r32";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // SF!=OF
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPLXADD_M64 for CMPCCXADD {
+    decoder "VEX_Cmplxadd_m64_r64_r64";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // SF!=OF
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPNLXADD_M32 for CMPCCXADD {
+    decoder "VEX_Cmpnlxadd_m32_r32_r32";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // SF=OF
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPNLXADD_M64 for CMPCCXADD {
+    decoder "VEX_Cmpnlxadd_m64_r64_r64";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // SF=OF
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPLEXADD_M32 for CMPCCXADD {
+    decoder "VEX_Cmplexadd_m32_r32_r32";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // ZF=1 or SF!=OF
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPLEXADD_M64 for CMPCCXADD {
+    decoder "VEX_Cmplexadd_m64_r64_r64";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // ZF=1 or SF!=OF
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPNLEXADD_M32 for CMPCCXADD {
+    decoder "VEX_Cmpnlexadd_m32_r32_r32";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // ZF=0 and SF=OF
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPNLEXADD_M64 for CMPCCXADD {
+    decoder "VEX_Cmpnlexadd_m64_r64_r64";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // ZF=0 and SF=OF
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPOXADD_M32 for CMPCCXADD {
+    decoder "VEX_Cmpoxadd_m32_r32_r32";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // OF=1
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPOXADD_M64 for CMPCCXADD {
+    decoder "VEX_Cmpoxadd_m64_r64_r64";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // OF=1
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPNOXADD_M32 for CMPCCXADD {
+    decoder "VEX_Cmpnoxadd_m32_r32_r32";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // OF=0
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPNOXADD_M64 for CMPCCXADD {
+    decoder "VEX_Cmpnoxadd_m64_r64_r64";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // OF=0
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPPXADD_M32 for CMPCCXADD {
+    decoder "VEX_Cmppxadd_m32_r32_r32";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // PF=1
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPPXADD_M64 for CMPCCXADD {
+    decoder "VEX_Cmppxadd_m64_r64_r64";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // PF=1
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPNPXADD_M32 for CMPCCXADD {
+    decoder "VEX_Cmpnpxadd_m32_r32_r32";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // PF=0
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPNPXADD_M64 for CMPCCXADD {
+    decoder "VEX_Cmpnpxadd_m64_r64_r64";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // PF=0
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPSXADD_M32 for CMPCCXADD {
+    decoder "VEX_Cmpsxadd_m32_r32_r32";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // SF=1
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPSXADD_M64 for CMPCCXADD {
+    decoder "VEX_Cmpsxadd_m64_r64_r64";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // SF=1
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPNSXADD_M32 for CMPCCXADD {
+    decoder "VEX_Cmpnsxadd_m32_r32_r32";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // SF=0
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPNSXADD_M64 for CMPCCXADD {
+    decoder "VEX_Cmpnsxadd_m64_r64_r64";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // SF=0
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPZXADD_M32 for CMPCCXADD {
+    decoder "VEX_Cmpzxadd_m32_r32_r32";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // ZF=1
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPZXADD_M64 for CMPCCXADD {
+    decoder "VEX_Cmpzxadd_m64_r64_r64";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // ZF=1
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPNZXADD_M32 for CMPCCXADD {
+    decoder "VEX_Cmpnzxadd_m32_r32_r32";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // ZF=0
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form CMPNZXADD_M64 for CMPCCXADD {
+    decoder "VEX_Cmpnzxadd_m64_r64_r64";
+    family vex;
+    modes(64);
+    features(cmpccxadd);
+    lowering atomic_rmw;
+    // ZF=0
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+}

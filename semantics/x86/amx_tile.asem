@@ -1,0 +1,686 @@
+language asem 1.0;
+module x86.amx_tile;
+import "registers.asem";
+
+// The decoder represents tmm0..tmm7 as 8192-bit physical registers.  Tile
+// configuration and the active tile shape are not yet first-class Asem state,
+// so the opaque contracts below retain that dependency while the decoded tile
+// operands and their writes remain explicit in each template.
+
+// The resolver maps TILELOADDT1 to the canonical TILELOADD stream.  It is a
+// cache-hint alias, not a distinct architectural tile-data transformation.
+
+opaque intrinsic tdpbssd_state {
+    identity: "amx.tdpbssd";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value, value);
+    outputs: (value unknown);
+    registers: (all_registers read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (faults, external, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic tdpbsud_state {
+    identity: "amx.tdpbsud";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value, value);
+    outputs: (value unknown);
+    registers: (all_registers read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (faults, external, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic tdpbusd_state {
+    identity: "amx.tdpbusd";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value, value);
+    outputs: (value unknown);
+    registers: (all_registers read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (faults, external, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic tdpbuud_state {
+    identity: "amx.tdpbuud";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value, value);
+    outputs: (value unknown);
+    registers: (all_registers read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (faults, external, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic tdpbf16ps_state {
+    identity: "amx.tdpbf16ps";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value, value);
+    outputs: (value unknown);
+    registers: (all_registers read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (faults, external, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic tdpfp16ps_state {
+    identity: "amx.tdpfp16ps";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value, value);
+    outputs: (value unknown);
+    registers: (all_registers read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (faults, external, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// AMX-COMPLEX (tcmmimfp16ps.pdf / tcmmrlfp16ps.pdf).  Each FP16 pair of a
+// source tile is one complex number (real in the even element, imaginary in
+// the odd one); TCMMIMFP16PS accumulates the imaginary part
+// `a.re*b.im + a.im*b.re` and TCMMRLFP16PS the real part
+// `a.re*b.re - a.im*b.im` of every row-by-column complex dot product into the
+// FP32 accumulator tile.  Rows, columns and the depth come from the palette
+// configuration loaded by LDTILECFG, which, like every other AMX dot product
+// in this unit, is not yet first-class Asem state; the opaque contract keeps
+// that dependency (and the #UD on an invalid configuration) while the three
+// decoded tile operands and the accumulator write stay explicit.  The products
+// are exact and accumulate with round-to-nearest-even and DAZ/FTZ behaviour
+// fixed by the instruction rather than MXCSR, and no exception is signalled.
+opaque intrinsic tcmmimfp16ps_state {
+    identity: "amx.tcmmimfp16ps";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value, value);
+    outputs: (value unknown);
+    registers: (all_registers read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (faults, external, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic tcmmrlfp16ps_state {
+    identity: "amx.tcmmrlfp16ps";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value, value);
+    outputs: (value unknown);
+    registers: (all_registers read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (faults, external, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// TILELOADD's SIB index*scale is the per-row *stride*, not a component of one
+// address: row i of the tile is read from `base + disp + i * stride`. The two
+// are therefore separate inputs — the region start, then the stride — rather
+// than one folded effective address, which described a single row.
+opaque intrinsic tileload_memory {
+    identity: "amx.tileload";
+    revision: 1;
+    reason: external_environment;
+    inputs: (address, value);
+    outputs: (value unknown);
+    registers: (all_registers read);
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: output(0);
+            address_space: data;
+            address_width: exact(64);
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// As for TILELOADD above: the region start and the per-row stride are separate.
+opaque intrinsic tilestore_memory {
+    identity: "amx.tilestore";
+    revision: 1;
+    reason: external_environment;
+    inputs: (address, value, memory_data);
+    outputs: ();
+    registers: (all_registers read);
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(2));
+            result: none;
+            address_space: data;
+            address_width: exact(64);
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic ldtilecfg_memory {
+    identity: "amx.ldtilecfg";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: ();
+    registers: (all_registers conservative_clobber);
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: exact(64);
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic sttilecfg_memory {
+    identity: "amx.sttilecfg";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: ();
+    registers: (all_registers read);
+    memory: events {
+        event write {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: exact(64);
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// The neutral IR has no dedicated tile-bank clobber target.  Keep the eight
+// tile outputs explicit instead of widening the effect to every register.
+opaque intrinsic tilerelease_state {
+    identity: "amx.tilerelease";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (value unknown, value unknown, value unknown, value unknown,
+        value unknown, value unknown, value unknown, value unknown);
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (faults, external, ordering, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+template tdpbssd() {
+    let accumulator = read operand 0 : bits<operand_width(0)>;
+    let source_a = read operand 1 : bits<operand_width(1)>;
+    let source_b = read operand 2 : bits<operand_width(2)>;
+    opaque (result) = tdpbssd_state(accumulator, source_a, source_b) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template tdpbsud() {
+    let accumulator = read operand 0 : bits<operand_width(0)>;
+    let source_a = read operand 1 : bits<operand_width(1)>;
+    let source_b = read operand 2 : bits<operand_width(2)>;
+    opaque (result) = tdpbsud_state(accumulator, source_a, source_b) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template tdpbusd() {
+    let accumulator = read operand 0 : bits<operand_width(0)>;
+    let source_a = read operand 1 : bits<operand_width(1)>;
+    let source_b = read operand 2 : bits<operand_width(2)>;
+    opaque (result) = tdpbusd_state(accumulator, source_a, source_b) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template tdpbuud() {
+    let accumulator = read operand 0 : bits<operand_width(0)>;
+    let source_a = read operand 1 : bits<operand_width(1)>;
+    let source_b = read operand 2 : bits<operand_width(2)>;
+    opaque (result) = tdpbuud_state(accumulator, source_a, source_b) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template tdpbf16ps() {
+    let accumulator = read operand 0 : bits<operand_width(0)>;
+    let source_a = read operand 1 : bits<operand_width(1)>;
+    let source_b = read operand 2 : bits<operand_width(2)>;
+    opaque (result) = tdpbf16ps_state(accumulator, source_a, source_b) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template tdpfp16ps() {
+    let accumulator = read operand 0 : bits<operand_width(0)>;
+    let source_a = read operand 1 : bits<operand_width(1)>;
+    let source_b = read operand 2 : bits<operand_width(2)>;
+    opaque (result) = tdpfp16ps_state(accumulator, source_a, source_b) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template tcmmimfp16ps() {
+    let accumulator = read operand 0 : bits<operand_width(0)>;
+    let source_a = read operand 1 : bits<operand_width(1)>;
+    let source_b = read operand 2 : bits<operand_width(2)>;
+    opaque (result) = tcmmimfp16ps_state(accumulator, source_a, source_b) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template tcmmrlfp16ps() {
+    let accumulator = read operand 0 : bits<operand_width(0)>;
+    let source_a = read operand 1 : bits<operand_width(1)>;
+    let source_b = read operand 2 : bits<operand_width(2)>;
+    opaque (result) = tcmmrlfp16ps_state(accumulator, source_a, source_b) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template tileload() {
+    let base = memory_base operand 1;
+    let displacement = const mem_disp(1) : bits<addr_width>;
+    let start = binop add(base, displacement) : bits<addr_width>;
+    let index = memory_index operand 1;
+    let scale = const mem_scale(1) : bits<addr_width>;
+    let stride = binop mul(index, scale) : bits<addr_width>;
+    opaque (tile) = tileload_memory(start, stride) : bits<operand_width(0)>;
+    write operand 0 <- tile;
+    finish fallthrough;
+}
+
+template tilestore() {
+    let base = memory_base operand 0;
+    let displacement = const mem_disp(0) : bits<addr_width>;
+    let start = binop add(base, displacement) : bits<addr_width>;
+    let index = memory_index operand 0;
+    let scale = const mem_scale(0) : bits<addr_width>;
+    let stride = binop mul(index, scale) : bits<addr_width>;
+    let tile = read operand 1 : bits<operand_width(1)>;
+    opaque () = tilestore_memory(start, stride, tile) : bits<1>;
+    finish fallthrough;
+}
+
+template tilezero() {
+    let zero = const 0 : bits<operand_width(0)>;
+    write operand 0 <- zero;
+    finish fallthrough;
+}
+
+template ldtilecfg() {
+    let address = effective_address operand 0;
+    opaque () = ldtilecfg_memory(address) : bits<1>;
+    finish fallthrough;
+}
+
+template sttilecfg() {
+    let address = effective_address operand 0;
+    opaque () = sttilecfg_memory(address) : bits<1>;
+    finish fallthrough;
+}
+
+template tilerelease() {
+    opaque (tile0, tile1, tile2, tile3, tile4, tile5, tile6, tile7) = tilerelease_state() : bits<8192>;
+    write reg TMM0 <- tile0 : bits<8192>;
+    write reg TMM1 <- tile1 : bits<8192>;
+    write reg TMM2 <- tile2 : bits<8192>;
+    write reg TMM3 <- tile3 : bits<8192>;
+    write reg TMM4 <- tile4 : bits<8192>;
+    write reg TMM5 <- tile5 : bits<8192>;
+    write reg TMM6 <- tile6 : bits<8192>;
+    write reg TMM7 <- tile7 : bits<8192>;
+    finish fallthrough;
+}
+
+program TDPBSSD route "TDPBSSD" = tdpbssd();
+program TDPBSUD route "TDPBSUD" = tdpbsud();
+program TDPBUSD route "TDPBUSD" = tdpbusd();
+program TDPBUUD route "TDPBUUD" = tdpbuud();
+program TDPBF16PS route "TDPBF16PS" = tdpbf16ps();
+program TDPFP16PS route "TDPFP16PS" = tdpfp16ps();
+program TCMMIMFP16PS route "TCMMIMFP16PS" = tcmmimfp16ps();
+program TCMMRLFP16PS route "TCMMRLFP16PS" = tcmmrlfp16ps();
+program TILELOADD route "TILELOADD" = tileload();
+program TILELOADDT1 route "TILELOADDT1" = tileload();
+program TILESTORED route "TILESTORED" = tilestore();
+program TILEZERO route "TILEZERO" = tilezero();
+program LDTILECFG route "LDTILECFG" = ldtilecfg();
+program STTILECFG route "STTILECFG" = sttilecfg();
+program TILERELEASE route "TILERELEASE" = tilerelease();
+form TDPBSSD_TMM_TMM_TMM for TDPBSSD {
+    decoder "VEX_Tdpbssd_tmm_tmm_tmm";
+    family vex;
+    modes(64);
+    features(amx_int8);
+    lowering tile_compute;
+    operand 0 read_write reg tile : bits<8192>;
+    operand 1 read reg tile : bits<8192>;
+    operand 2 read reg tile : bits<8192>;
+}
+form TDPBSUD_TMM_TMM_TMM for TDPBSUD {
+    decoder "VEX_Tdpbsud_tmm_tmm_tmm";
+    family vex;
+    modes(64);
+    features(amx_int8);
+    lowering tile_compute;
+    operand 0 read_write reg tile : bits<8192>;
+    operand 1 read reg tile : bits<8192>;
+    operand 2 read reg tile : bits<8192>;
+}
+form TDPBUSD_TMM_TMM_TMM for TDPBUSD {
+    decoder "VEX_Tdpbusd_tmm_tmm_tmm";
+    family vex;
+    modes(64);
+    features(amx_int8);
+    lowering tile_compute;
+    operand 0 read_write reg tile : bits<8192>;
+    operand 1 read reg tile : bits<8192>;
+    operand 2 read reg tile : bits<8192>;
+}
+form TDPBUUD_TMM_TMM_TMM for TDPBUUD {
+    decoder "VEX_Tdpbuud_tmm_tmm_tmm";
+    family vex;
+    modes(64);
+    features(amx_int8);
+    lowering tile_compute;
+    operand 0 read_write reg tile : bits<8192>;
+    operand 1 read reg tile : bits<8192>;
+    operand 2 read reg tile : bits<8192>;
+}
+form TDPBF16PS_TMM_TMM_TMM for TDPBF16PS {
+    decoder "VEX_Tdpbf16ps_tmm_tmm_tmm";
+    family vex;
+    modes(64);
+    features(amx_bf16);
+    lowering tile_compute;
+    operand 0 read_write reg tile : bits<8192>;
+    operand 1 read reg tile : bits<8192>;
+    operand 2 read reg tile : bits<8192>;
+}
+form TDPFP16PS_TMM_TMM_TMM for TDPFP16PS {
+    decoder "VEX_Tdpfp16ps_tmm_tmm_tmm";
+    family vex;
+    modes(64);
+    features(amx_fp16);
+    lowering tile_compute;
+    operand 0 read_write reg tile : bits<8192>;
+    operand 1 read reg tile : bits<8192>;
+    operand 2 read reg tile : bits<8192>;
+}
+form TCMMIMFP16PS_TMM_TMM_TMM for TCMMIMFP16PS {
+    decoder "VEX_Tcmmimfp16ps_tmm_tmm_tmm";
+    family vex;
+    modes(64);
+    features(amx_complex);
+    lowering tile_compute;
+    operand 0 read_write reg tile : bits<8192>;
+    operand 1 read reg tile : bits<8192>;
+    operand 2 read reg tile : bits<8192>;
+}
+form TCMMRLFP16PS_TMM_TMM_TMM for TCMMRLFP16PS {
+    decoder "VEX_Tcmmrlfp16ps_tmm_tmm_tmm";
+    family vex;
+    modes(64);
+    features(amx_complex);
+    lowering tile_compute;
+    operand 0 read_write reg tile : bits<8192>;
+    operand 1 read reg tile : bits<8192>;
+    operand 2 read reg tile : bits<8192>;
+}
+form TILEZERO_TMM for TILEZERO {
+    decoder "VEX_Tilezero_tmm";
+    family vex;
+    modes(64);
+    features(amx_tile);
+    lowering tile_state;
+    operand 0 write reg tile : bits<8192>;
+}
+form TILERELEASE for TILERELEASE {
+    decoder "VEX_Tilerelease";
+    family vex;
+    modes(64);
+    features(amx_tile);
+    lowering tile_state;
+    implicit "TMM0" reg write tile : bits<8192>;
+    implicit "TMM1" reg write tile : bits<8192>;
+    implicit "TMM2" reg write tile : bits<8192>;
+    implicit "TMM3" reg write tile : bits<8192>;
+    implicit "TMM4" reg write tile : bits<8192>;
+    implicit "TMM5" reg write tile : bits<8192>;
+    implicit "TMM6" reg write tile : bits<8192>;
+    implicit "TMM7" reg write tile : bits<8192>;
+}
+form LDTILECFG_M512 for LDTILECFG {
+    decoder "VEX_Ldtilecfg_m512";
+    family vex;
+    modes(64);
+    features(amx_tile);
+    lowering tile_state;
+    operand 0 address mem any : bits<512>;
+}
+form STTILECFG_M512 for STTILECFG {
+    decoder "VEX_Sttilecfg_m512";
+    family vex;
+    modes(64);
+    features(amx_tile);
+    lowering tile_state;
+    operand 0 address mem any : bits<512>;
+}
+
+form TILELOADDT1_TMM_SIBMEM for TILELOADDT1 {
+    decoder "VEX_Tileloaddt1_tmm_sibmem";
+    family vex;
+    modes(64);
+    features(amx_tile);
+    lowering tile_state;
+    operand 0 write reg tile : bits<8192>;
+    // SIB memory: base+displacement is the first row, index*scale the row
+    // stride; the opaque strided load performs the (config-shaped) access.
+    operand 1 address mem any : bits<8192>;
+}
+form TILESTORED_SIBMEM_TMM for TILESTORED {
+    decoder "VEX_Tilestored_sibmem_tmm";
+    family vex;
+    modes(64);
+    features(amx_tile);
+    lowering tile_state;
+    // SIB memory: base+displacement is the first row, index*scale the row
+    // stride; the opaque strided store performs the (config-shaped) access.
+    operand 0 address mem any : bits<8192>;
+    operand 1 read reg tile : bits<8192>;
+}
+form TILELOADD_TMM_SIBMEM for TILELOADD {
+    decoder "VEX_Tileloadd_tmm_sibmem";
+    family vex;
+    modes(64);
+    features(amx_tile);
+    lowering tile_state;
+    operand 0 write reg tile : bits<8192>;
+    // SIB memory: base+displacement is the first row, index*scale the row
+    // stride; the opaque strided load performs the (config-shaped) access.
+    operand 1 address mem any : bits<8192>;
+}

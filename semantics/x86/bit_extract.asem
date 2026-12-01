@@ -1,0 +1,145 @@
+language asem 1.0;
+module x86.bit_extract;
+
+// BMI1 bit extraction and zero-high-bit operations.
+//
+// Each flag tail is one `flags` block, so every status flag's expression is
+// stated in one place and the coverage check rejects an omission.
+template bextr() {
+    let source = read operand 1 : bits<dst_width>;
+    let control = read operand 2 : bits<dst_width>;
+    let byte_mask = const 255 : bits<dst_width>;
+    let start = binop and(control, byte_mask) : bits<dst_width>;
+    let eight = const 8 : bits<dst_width>;
+    let shifted_control = binop lshr(control, eight) : bits<dst_width>;
+    let length = binop and(shifted_control, byte_mask) : bits<dst_width>;
+    let zero = const 0 : bits<dst_width>;
+    let width = const dst_width : bits<dst_width>;
+    let start_in_range = cmp ult(start, width);
+    let safe_start = select(start_in_range, start, zero);
+    let shifted_source = binop lshr(source, safe_start) : bits<dst_width>;
+    let remaining = binop sub(width, safe_start) : bits<dst_width>;
+    let length_fits = cmp ule(length, remaining);
+    let bounded_length = select(length_fits, length, remaining);
+    let safe_length = select(start_in_range, bounded_length, zero);
+    let length_in_range = cmp ult(safe_length, width);
+    let extract_length = select(length_in_range, safe_length, zero);
+    let one = const 1 : bits<dst_width>;
+    let high_bit = binop shl(one, extract_length) : bits<dst_width>;
+    let length_mask = binop sub(high_bit, one) : bits<dst_width>;
+    let all_ones = const mask(dst_width) : bits<dst_width>;
+    let bit_mask = select(length_in_range, length_mask, all_ones);
+    let result = binop and(shifted_source, bit_mask) : bits<dst_width>;
+    write operand 0 <- result;
+    // BEXTR always clears CF/OF and leaves AF/SF/PF architecturally undefined;
+    // only ZF is derived from the result.
+    flags over(result: result, a: source, b: control) : bits<dst_width> {
+        zero      <- zf;
+        carry     <- 0;
+        overflow  <- 0;
+        aux_carry <- undefined;
+        sign      <- undefined;
+        parity    <- undefined;
+    }
+    finish fallthrough;
+}
+
+program BEXTR route "BEXTR" = bextr();
+
+template bzhi() {
+    let source = read operand 1 : bits<dst_width>;
+    let index = read operand 2 : bits<dst_width>;
+    let byte_mask = const 255 : bits<dst_width>;
+    let masked_index = binop and(index, byte_mask) : bits<dst_width>;
+    let width = const dst_width : bits<dst_width>;
+    let index_in_range = cmp ult(masked_index, width);
+    let safe_index = const 0 : bits<dst_width>;
+    let safe_index = select(index_in_range, masked_index, safe_index);
+    let one = const 1 : bits<dst_width>;
+    let shifted_one = binop shl(one, safe_index) : bits<dst_width>;
+    let low_mask = binop sub(shifted_one, one) : bits<dst_width>;
+    let all_ones = const mask(dst_width) : bits<dst_width>;
+    let low_mask = select(index_in_range, low_mask, all_ones);
+    let result = binop and(source, low_mask) : bits<dst_width>;
+    write operand 0 <- result;
+    // ZF/SF come from the result and OF is cleared; CF reports whether the index
+    // exceeded the operand width. AF *and PF* are architecturally undefined (SDM
+    // Vol. 2A, BZHI), so the `logic` recipe cannot be used here: it would pin PF
+    // to the result's parity. This is the same explicit shape BEXTR above and the
+    // ANDN/BLS* siblings use.
+    let carry_out = cmp uge(masked_index, width);
+    flags over(result: result, a: source, b: index) : bits<dst_width> {
+        carry     <- carry_out;
+        zero      <- zf;
+        sign      <- sf;
+        overflow  <- 0;
+        aux_carry <- undefined;
+        parity    <- undefined;
+    }
+    finish fallthrough;
+}
+
+program BZHI route "BZHI" = bzhi();
+
+form BEXTR_R32_RM32_R32 for BEXTR {
+    decoder "VEX_Bextr_r32_rm32_r32";
+    family vex;
+    modes(32, 64);
+    features(bmi1);
+    lowering bit_extract;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    operand 2 read reg gpr : bits<32>;
+}
+form BEXTR_R64_RM64_R64 for BEXTR {
+    decoder "VEX_Bextr_r64_rm64_r64";
+    family vex;
+    modes(64);
+    features(bmi1);
+    lowering bit_extract;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+}
+form BEXTR_R32_RM32_IMM32 for BEXTR {
+    decoder "XOP_Bextr_r32_rm32_imm32";
+    family xop;
+    modes(32, 64);
+    features(tbm);
+    lowering bit_extract;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    operand 2 read imm any : bits<32>;
+    immediate operand 2 bits priority 0;
+}
+form BEXTR_R64_RM64_IMM32 for BEXTR {
+    decoder "XOP_Bextr_r64_rm64_imm32";
+    family xop;
+    modes(64);
+    features(tbm);
+    lowering bit_extract;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    operand 2 read imm any : bits<32> value zero_extend to bits<64>;
+    immediate operand 2 bits priority 0;
+}
+form BZHI_R32_RM32_R32 for BZHI {
+    decoder "VEX_Bzhi_r32_rm32_r32";
+    family vex;
+    modes(32, 64);
+    features(bmi2);
+    lowering bit_extract;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    operand 2 read reg gpr : bits<32>;
+}
+form BZHI_R64_RM64_R64 for BZHI {
+    decoder "VEX_Bzhi_r64_rm64_r64";
+    family vex;
+    modes(64);
+    features(bmi2);
+    lowering bit_extract;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+}

@@ -1,0 +1,15 @@
+language asem 1.0;
+module x86.undefined_flags;
+
+// DIV/IDIV leave every arithmetic flag architecturally unspecified. Each flag is
+// written a fresh `unspecified` choice at `produced_value` scope — Architectura's
+// explicit implementation-defined-value model — rather than a target-IR poison.
+// This is the flag-clobber tail that a full DIV program appends.
+//
+// One `flags` block states the whole clobber. `status` names all six x86 status
+// flags, so the coverage check cannot be satisfied by accident: a flag left out
+// of the group arm would be a compile error rather than a silent preserve.
+pattern div_undefined_flags {
+    flags { status <- undefined; }
+    finish fallthrough;
+}

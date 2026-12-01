@@ -1,0 +1,82 @@
+language asem 1.0;
+module x86.timestamp;
+import "registers.asem";
+
+// RDTSC observes one architectural 64-bit timestamp and splits it into EDX:EAX.
+template rdtsc() {
+    let tsc     = choose environment : bits<64>;
+    let low     = trunc(tsc) : bits<32>;
+    let shift   = const 32 : bits<64>;
+    let shifted = binop lshr(tsc, shift) : bits<64>;
+    let high    = trunc(shifted) : bits<32>;
+    write reg RAX <- low : bits<32>;
+    write reg RDX <- high : bits<32>;
+    finish fallthrough;
+}
+
+// RDTSCP orders earlier reads before sampling TSC and TSC_AUX. The explicit
+// slot preserves the handwritten gap so the later timestamp values retain
+// destinations 1 through 4.
+template rdtscp() {
+    fence memory acquire reads;
+    let tsc     = choose environment : bits<64>;
+    let aux = choose environment : bits<32>;
+    let low     = trunc(tsc) : bits<32>;
+    let shift   = const 32 : bits<64>;
+    let shifted = binop lshr(tsc, shift) : bits<64>;
+    let high    = trunc(shifted) : bits<32>;
+    write reg RAX <- low : bits<32>;
+    write reg RDX <- high : bits<32>;
+    write reg RCX <- aux : bits<32>;
+    finish fallthrough;
+}
+
+// RDPID reads IA32_TSC_AUX and writes the operand-selected GPR.
+template rdpid() {
+    let aux   = choose environment : bits<32>;
+    let value = zext(aux) : bits<dst_width>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+program RDTSC route "RDTSC" = rdtsc();
+program RDTSCP route "RDTSCP" = rdtscp();
+program RDPID route "RDPID" = rdpid();
+
+form RDTSC_LEGACY for RDTSC {
+    decoder "Rdtsc";
+    family legacy;
+    modes(16, 32, 64);
+    lowering timestamp_read;
+    implicit "RAX" reg write gpr : bits<32>;
+    implicit "RDX" reg write gpr : bits<32>;
+}
+
+form RDTSCP_LEGACY for RDTSCP {
+    decoder "Rdtscp";
+    family legacy;
+    modes(16, 32, 64);
+    features(rdtscp);
+    lowering timestamp_read_ordered;
+    implicit "RAX" reg write gpr : bits<32>;
+    implicit "RCX" reg write gpr : bits<32>;
+    implicit "RDX" reg write gpr : bits<32>;
+}
+
+form RDPID_R32 for RDPID {
+    decoder "Rdpid_r32";
+    family legacy;
+    modes(16, 32);
+    features(rdpid);
+    lowering timestamp_read;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+}
+
+form RDPID_R64 for RDPID {
+    decoder "Rdpid_r64";
+    family legacy;
+    modes(64);
+    features(rdpid);
+    lowering timestamp_read;
+    operand 0 write reg gpr : bits<64>;
+}

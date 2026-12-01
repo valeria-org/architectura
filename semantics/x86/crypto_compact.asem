@@ -1,0 +1,469 @@
+language asem 1.0;
+module x86.crypto_compact;
+import "registers.asem";
+
+// Compact opaque wrappers for AES-NI and SHA. The FIPS-197 / FIPS-180
+// micro-op streams live in `crypto.asem` and are selected only when a backend
+// sets `OpaqueExpansion::crypto`.
+
+opaque intrinsic aesenc {
+    identity: "x86.aesenc";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+opaque intrinsic aesenclast {
+    identity: "x86.aesenclast";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+opaque intrinsic aesdec {
+    identity: "x86.aesdec";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+opaque intrinsic aesdeclast {
+    identity: "x86.aesdeclast";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+opaque intrinsic aesimc {
+    identity: "x86.aesimc";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+opaque intrinsic aeskeygenassist {
+    identity: "x86.aeskeygenassist";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+// One identity per SHA instruction: SHA1NEXTE, SHA1MSG1 and SHA1MSG2 take the
+// same operands but compute different functions, and the rounds forms take a
+// third input (SHA1RNDS4's function selector, SHA256RNDS2's implicit XMM0), so
+// a shared identity would name different operations, at different arities,
+// one opaque function.
+
+opaque intrinsic sha1nexte {
+    identity: "x86.sha1nexte";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+opaque intrinsic sha1msg1 {
+    identity: "x86.sha1msg1";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+opaque intrinsic sha1msg2 {
+    identity: "x86.sha1msg2";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+opaque intrinsic sha1rnds4 {
+    identity: "x86.sha1rnds4";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+opaque intrinsic sha256msg1 {
+    identity: "x86.sha256msg1";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+opaque intrinsic sha256msg2 {
+    identity: "x86.sha256msg2";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+opaque intrinsic sha256rnds2 {
+    identity: "x86.sha256rnds2";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+template aes_binary() {
+    let state = read operand 0 : bits<128>;
+    let key = read operand 1 : bits<128>;
+    opaque (result) = aesenc(state, key) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template aes_binary_last() {
+    let state = read operand 0 : bits<128>;
+    let key = read operand 1 : bits<128>;
+    opaque (result) = aesenclast(state, key) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template aes_binary_dec() {
+    let state = read operand 0 : bits<128>;
+    let key = read operand 1 : bits<128>;
+    opaque (result) = aesdec(state, key) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template aes_binary_declast() {
+    let state = read operand 0 : bits<128>;
+    let key = read operand 1 : bits<128>;
+    opaque (result) = aesdeclast(state, key) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template aes_unary_imc() {
+    let source = read operand 1 : bits<128>;
+    opaque (result) = aesimc(source) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template aes_keygen() {
+    let source = read operand 1 : bits<128>;
+    let imm = const imm_of_operand(2) : bits<8>;
+    opaque (result) = aeskeygenassist(source, imm) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template vaes_binary() {
+    let state = read operand 1 : bits<operand_width(0)>;
+    let key = read operand 2 : bits<operand_width(0)>;
+    opaque (result) = aesenc(state, key) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template vaes_binary_last() {
+    let state = read operand 1 : bits<operand_width(0)>;
+    let key = read operand 2 : bits<operand_width(0)>;
+    opaque (result) = aesenclast(state, key) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template vaes_binary_dec() {
+    let state = read operand 1 : bits<operand_width(0)>;
+    let key = read operand 2 : bits<operand_width(0)>;
+    opaque (result) = aesdec(state, key) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template vaes_binary_declast() {
+    let state = read operand 1 : bits<operand_width(0)>;
+    let key = read operand 2 : bits<operand_width(0)>;
+    opaque (result) = aesdeclast(state, key) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template sha1_nexte() {
+    let dest = read operand 0 : bits<128>;
+    let src = read operand 1 : bits<128>;
+    opaque (result) = sha1nexte(dest, src) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template sha1_msg1() {
+    let dest = read operand 0 : bits<128>;
+    let src = read operand 1 : bits<128>;
+    opaque (result) = sha1msg1(dest, src) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template sha1_msg2() {
+    let dest = read operand 0 : bits<128>;
+    let src = read operand 1 : bits<128>;
+    opaque (result) = sha1msg2(dest, src) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template sha1_rounds() {
+    let dest = read operand 0 : bits<128>;
+    let src = read operand 1 : bits<128>;
+    let mode = const and(imm_of_operand(2), 3) : bits<8>;
+    opaque (result) = sha1rnds4(dest, src, mode) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template sha256_msg1() {
+    let dest = read operand 0 : bits<128>;
+    let src = read operand 1 : bits<128>;
+    opaque (result) = sha256msg1(dest, src) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template sha256_msg2() {
+    let dest = read operand 0 : bits<128>;
+    let src = read operand 1 : bits<128>;
+    opaque (result) = sha256msg2(dest, src) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template sha256_rounds() {
+    let dest = read operand 0 : bits<128>;
+    let src = read operand 1 : bits<128>;
+    let round_keys = read reg VEC0 : bits<128>;
+    opaque (result) = sha256rnds2(dest, src, round_keys) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program AESENC route "AESENC" = aes_binary();
+program AESENCLAST route "AESENCLAST" = aes_binary_last();
+program AESDEC route "AESDEC" = aes_binary_dec();
+program AESDECLAST route "AESDECLAST" = aes_binary_declast();
+program AESIMC route "AESIMC" = aes_unary_imc();
+program AESKEYGENASSIST route "AESKEYGENASSIST" = aes_keygen();
+program VAESENC route "VAESENC" = vaes_binary();
+program VAESENCLAST route "VAESENCLAST" = vaes_binary_last();
+program VAESDEC route "VAESDEC" = vaes_binary_dec();
+program VAESDECLAST route "VAESDECLAST" = vaes_binary_declast();
+program VAESIMC route "VAESIMC" = aes_unary_imc();
+program VAESKEYGENASSIST route "VAESKEYGENASSIST" = aes_keygen();
+program SHA1NEXTE route "SHA1NEXTE" = sha1_nexte();
+program SHA1MSG1 route "SHA1MSG1" = sha1_msg1();
+program SHA1MSG2 route "SHA1MSG2" = sha1_msg2();
+program SHA1RNDS4 route "SHA1RNDS4" = sha1_rounds();
+program SHA256MSG1 route "SHA256MSG1" = sha256_msg1();
+program SHA256MSG2 route "SHA256MSG2" = sha256_msg2();
+program SHA256RNDS2 route "SHA256RNDS2" = sha256_rounds();

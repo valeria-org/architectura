@@ -1,0 +1,1538 @@
+language asem 1.0;
+module x86.x87_state_image;
+import "registers.asem";
+import "choices.asem";
+
+// The x87 and x87/SSE state images: the default lift of FNSTENV/FSTENV,
+// FNSAVE/FSAVE, FLDENV/FRSTOR, FXSAVE/FXSAVE64 and FXRSTOR/FXRSTOR64.
+//
+// Environment layouts (SDM Vol. 1 §8.1.10, Figures 8-9 to 8-12):
+// - The 66-prefixed (16-bit) environment is 14 bytes of words, the 32-bit one
+//   28 bytes of dwords: FCW, FSW, FTW, FIP, FCS[:FOP], FDP, FDS. FNSAVE and
+//   FRSTOR append ST(0)..ST(7) as eight 80-bit values.
+// - The protected-mode layout is used in protected and 64-bit mode. The
+//   real-address-mode layout (real-address and virtual-8086 mode) holds the
+//   linear pointers FCS * 16 + FIP and FDS * 16 + FDP: bits 15:0 in one field,
+//   the upper bits in bits 15:12 (16-bit image) or 27:12 (32-bit image) of the
+//   next, FOP in bits 10:0 of the FIP one. A real-mode load sets FCS = FDS = 0
+//   with the linear pointers in FIP/FDP, which stores the same image back.
+// - Under the flat segmentation model the decode mode picks the layout (the
+//   `.real` routes in real-address decode mode, `.prot` elsewhere). Under the
+//   architectural model the `.seg` routes emit both, guarded by the processor
+//   state: the real-address layout when CR0.PE is clear or EFLAGS.VM is set,
+//   so 16-bit code with PE set uses the 16-bit protected-mode image and
+//   32-bit code with PE clear the 32-bit real-address-mode image.
+//
+// Each image operand faults as a whole. `operand_guest_base` checks the whole
+// image against its segment once (architectural model) before the first
+// access, and every byte an instruction neither reads nor writes (the 32-bit
+// environment's reserved halves, FXSAVE's policy-dependent and software
+// bytes) is probed — a discarded load for a restore, `probe_write` for a save
+// — before the first architectural write. Every image read precedes the first
+// architectural write and every store follows every probe. FXSAVE/FXRSTOR
+// check the image's first dword against its segment, then the 16-byte
+// alignment of its linear address (#GP), then the whole 512-byte image, the
+// order observed on the host.
+//
+// Implementation choices (keys shared with the x87 routes):
+// - 8902: FCS/FDS are saved as zero (CPUID.(EAX=07H,ECX=0):EBX[13]).
+// - 8908: the reserved high halves of the 32-bit environment: bit 16 says
+//   whether they are written, bits 15:0 the value written.
+// - 8909: FXSAVE's reserved bytes; bit k zeroes item k: 0 the header bytes 5,
+//   14 and 22; 1 FOP bits 15:11 (else the image's old bits are kept); 2 the
+//   ST(i) padding; 3 bytes 416..463; 4 the XMM8-15 rows outside 64-bit mode;
+//   5 a zero MXCSR_MASK report. Bytes 464..511 are never written.
+// - 8910: whether FXRSTOR64 sign-extends FDP from the implemented pointer
+//   width (`FPU_POINTER_BITS`) as it does FIP.
+// FIP/FDP bits above the captured precision (`FPU_POINTER_KNOWN_BITS`) were
+// recorded outside the model and are stored as unspecified choices. The
+// 16-bit protected-mode environment has no FOP field: FLDENV/FRSTOR of it
+// leave FOP an unspecified choice.
+//
+// CPU/OS policy inputs: `FPU_RESTORE_SSE` (CR4.OSFXSR) says whether FXSAVE
+// stores and FXRSTOR loads MXCSR and the XMM registers; `MXCSR_MASK` is the
+// CPU's mask capability, reported by FXSAVE (bits 15:0 and AMD's MXCSR.MM,
+// bit 17) and validating the restored MXCSR (#GP). FSTENV/FSAVE and
+// FLDENV/FRSTOR are waiting instructions and first deliver a pending unmasked
+// x87 exception as #MF. CPU/OS activation (#NM, #UD), segment limits under
+// the flat model and memory-fault priority remain the external fault facet.
+// Route selection (`archsem_x86::x87_projection::state_image_route`) picks the
+// layout route and refuses the forms whose address shape is not modelled (a
+// `67` override or 32-bit base/index in 64-bit mode, LOCK).
+
+register FPU_RESTORE_SSE = system 591;
+
+// ───────────────────────────── shared pieces ─────────────────────────────
+
+// A waiting instruction first delivers a pending unmasked x87 exception (an
+// FSW exception flag whose FCW mask bit is clear) as #MF.
+fragment pending_mf() {
+    let cw = read reg FPCW : bits<16>;
+    let sw = read reg FPSW : bits<16>;
+    let ones = const 65535 : bits<16>;
+    let unmasked = binop xor(cw, ones) : bits<16>;
+    let pending = binop and(sw, unmasked) : bits<16>;
+    let flags = const 63 : bits<16>;
+    let pending = binop and(pending, flags) : bits<16>;
+    let zero = const 0 : bits<16>;
+    let raise = cmp ne(pending, zero);
+    fault MF when raise;
+}
+
+// The run-time image format of the `.seg` routes: the real-address-mode
+// layout when CR0.PE is clear or EFLAGS.VM is set, else the protected-mode
+// one. The two guards are exhaustive and mutually exclusive. Under the flat
+// model the decode mode fixes the format and the guards are never consulted.
+fragment layout_guard() -> (is_real, is_prot) {
+    static if seg {
+        let cr0 = read reg CR0 : bits<64>;
+        let one = const 1 : bits<64>;
+        let pe = binop and(cr0, one) : bits<64>;
+        let zero = const 0 : bits<64>;
+        let pe_clear = cmp eq(pe, zero);
+        let flags = read reg RFLAGS_CONTROL : bits<64>;
+        let vm_bit = const 131072 : bits<64>;
+        let vm = binop and(flags, vm_bit) : bits<64>;
+        let vm_set = cmp ne(vm, zero);
+        let is_real = binop or(pe_clear, vm_set) : bits<1>;
+        let flip = const 1 : bits<1>;
+        let is_prot = binop xor(is_real, flip) : bits<1>;
+    } else {
+        let is_real = const 1 : bits<1>;
+        let is_prot = const 1 : bits<1>;
+    }
+}
+
+// Image byte `at`, formed at the guest address width: under the flat model a
+// `67` effective address has already wrapped and the image follows it
+// contiguously; under the architectural model `base` is the checked linear
+// base of the whole image.
+fragment image_byte(base: value, at: const) -> (addr) {
+    let offset = const at : bits<guest_addr_width>;
+    let addr = binop add(base, offset) : bits<guest_addr_width>;
+}
+
+// A `w`-bit image field. In a `.seg` route the field belongs to one of the two
+// run-time layouts and is accessed only under its `guard`.
+fragment image_load(base: value, at: const, w: width, guard: value) -> (field) {
+    expand image_byte(base, at) -> (addr);
+    static if seg {
+        let field = load_cond(addr, guard) : bits<w>;
+    } else {
+        let field = load(addr) : bits<w>;
+    }
+}
+
+fragment image_store(base: value, at: const, field: value, guard: value) {
+    expand image_byte(base, at) -> (addr);
+    static if seg {
+        store_cond(addr, field, guard);
+    } else {
+        store(addr, field);
+    }
+}
+
+// Fault coverage of an image byte run no field accesses.
+fragment image_probe_read(base: value, at: const, w: width, guard: value) {
+    expand image_load(base, at, w, guard) -> (discarded);
+}
+
+fragment image_probe_write(base: value, at: const, w: width, guard: value) {
+    expand image_byte(base, at) -> (addr);
+    static if seg {
+        probe_write(addr, guard) : bits<w>;
+    } else {
+        probe_write(addr) : bits<w>;
+    }
+}
+
+// FSW with TOP merged into bits 13:11.
+fragment status_with_top(top: bits<3>) -> (sw) {
+    let raw = read reg FPSW : bits<16>;
+    let keep = const 51199 : bits<16>;
+    let sw = binop and(raw, keep) : bits<16>;
+    let top16 = zext(top) : bits<16>;
+    let eleven = const 11 : bits<16>;
+    let top16 = binop shl(top16, eleven) : bits<16>;
+    let sw = binop or(sw, top16) : bits<16>;
+}
+
+// Whether the 2-bit tag of physical register `p` in `tw` is non-empty (≠ 11).
+fragment tag_nonempty(tw: bits<16>, p: const) -> (nonempty) {
+    let shift = const mul(p, 2) : bits<16>;
+    let tag = binop lshr(tw, shift) : bits<16>;
+    let two_bits = const 3 : bits<16>;
+    let tag = binop and(tag, two_bits) : bits<16>;
+    let nonempty = cmp ne(tag, two_bits);
+}
+
+// OR the full tag of physical register `p` into `tags`: empty (11) unless
+// `nonempty`, else zero (01), special (10: NaN, infinity, denormal, unnormal
+// and the other unsupported encodings) or valid (00), classified from
+// `value` (SDM Vol. 1 §8.1.7).
+fragment full_tag(tags: inout bits<16>, value: bits<80>, nonempty: bits<1>, p: const) {
+    let sixty_four = const 64 : bits<80>;
+    let shifted = binop lshr(value, sixty_four) : bits<80>;
+    let high = trunc(shifted) : bits<16>;
+    let exponent_mask = const 32767 : bits<16>;
+    let exponent = binop and(high, exponent_mask) : bits<16>;
+    let significand = trunc(value) : bits<64>;
+    let zero16 = const 0 : bits<16>;
+    let exponent_zero = cmp eq(exponent, zero16);
+    let exponent_max = cmp eq(exponent, exponent_mask);
+    let zero64 = const 0 : bits<64>;
+    let significand_zero = cmp eq(significand, zero64);
+    let is_zero = binop and(exponent_zero, significand_zero) : bits<1>;
+    let sixty_three = const 63 : bits<64>;
+    let integer_word = binop lshr(significand, sixty_three) : bits<64>;
+    let integer = trunc(integer_word) : bits<1>;
+    let exceptional = binop or(exponent_zero, exponent_max) : bits<1>;
+    let flip = const 1 : bits<1>;
+    let ordinary = binop xor(exceptional, flip) : bits<1>;
+    let normal = binop and(ordinary, integer) : bits<1>;
+    let valid = const 0 : bits<16>;
+    let zero_tag = const 1 : bits<16>;
+    let special = const 2 : bits<16>;
+    let empty = const 3 : bits<16>;
+    let tag = select(normal, valid, special);
+    let tag = select(is_zero, zero_tag, tag);
+    let tag = select(nonempty, tag, empty);
+    let shift = const mul(p, 2) : bits<16>;
+    let tag = binop shl(tag, shift) : bits<16>;
+    let tags = binop or(tags, tag) : bits<16>;
+}
+
+// The full tag word of the eight physical registers `r0..r7`, whose
+// non-empty bits are `n0..n7`.
+fragment tag_word(r0: bits<80>, r1: bits<80>, r2: bits<80>, r3: bits<80>,
+                  r4: bits<80>, r5: bits<80>, r6: bits<80>, r7: bits<80>,
+                  n0: bits<1>, n1: bits<1>, n2: bits<1>, n3: bits<1>,
+                  n4: bits<1>, n5: bits<1>, n6: bits<1>, n7: bits<1>) -> (tags) {
+    let tags = const 0 : bits<16>;
+    expand full_tag(inout tags, r0, n0, 0);
+    expand full_tag(inout tags, r1, n1, 1);
+    expand full_tag(inout tags, r2, n2, 2);
+    expand full_tag(inout tags, r3, n3, 3);
+    expand full_tag(inout tags, r4, n4, 4);
+    expand full_tag(inout tags, r5, n5, 5);
+    expand full_tag(inout tags, r6, n6, 6);
+    expand full_tag(inout tags, r7, n7, 7);
+}
+
+// Logical ST(n) = physical register (TOP + n) mod 8, chosen from `r0..r7`.
+fragment logical_register(top: bits<3>, n: const,
+                          r0: bits<80>, r1: bits<80>, r2: bits<80>, r3: bits<80>,
+                          r4: bits<80>, r5: bits<80>, r6: bits<80>, r7: bits<80>) -> (st) {
+    let st = snapshot(r0) : bits<80>;
+    let delta = const and(sub(8, n), 7) : bits<3>;
+    let hit = cmp eq(top, delta);
+    let st = select(hit, r0, st);
+    let delta = const and(sub(9, n), 7) : bits<3>;
+    let hit = cmp eq(top, delta);
+    let st = select(hit, r1, st);
+    let delta = const and(sub(10, n), 7) : bits<3>;
+    let hit = cmp eq(top, delta);
+    let st = select(hit, r2, st);
+    let delta = const and(sub(11, n), 7) : bits<3>;
+    let hit = cmp eq(top, delta);
+    let st = select(hit, r3, st);
+    let delta = const and(sub(12, n), 7) : bits<3>;
+    let hit = cmp eq(top, delta);
+    let st = select(hit, r4, st);
+    let delta = const and(sub(13, n), 7) : bits<3>;
+    let hit = cmp eq(top, delta);
+    let st = select(hit, r5, st);
+    let delta = const and(sub(14, n), 7) : bits<3>;
+    let hit = cmp eq(top, delta);
+    let st = select(hit, r6, st);
+    let delta = const and(sub(15, n), 7) : bits<3>;
+    let hit = cmp eq(top, delta);
+    let st = select(hit, r7, st);
+}
+
+// Physical register `p` = logical ST((p - TOP) mod 8), chosen from the
+// image's `s0..s7`.
+fragment physical_register(top: bits<3>, p: const,
+                           s0: bits<80>, s1: bits<80>, s2: bits<80>, s3: bits<80>,
+                           s4: bits<80>, s5: bits<80>, s6: bits<80>, s7: bits<80>) -> (r) {
+    let r = snapshot(s0) : bits<80>;
+    let delta = const and(add(p, 8), 7) : bits<3>;
+    let hit = cmp eq(top, delta);
+    let r = select(hit, s0, r);
+    let delta = const and(add(p, 7), 7) : bits<3>;
+    let hit = cmp eq(top, delta);
+    let r = select(hit, s1, r);
+    let delta = const and(add(p, 6), 7) : bits<3>;
+    let hit = cmp eq(top, delta);
+    let r = select(hit, s2, r);
+    let delta = const and(add(p, 5), 7) : bits<3>;
+    let hit = cmp eq(top, delta);
+    let r = select(hit, s3, r);
+    let delta = const and(add(p, 4), 7) : bits<3>;
+    let hit = cmp eq(top, delta);
+    let r = select(hit, s4, r);
+    let delta = const and(add(p, 3), 7) : bits<3>;
+    let hit = cmp eq(top, delta);
+    let r = select(hit, s5, r);
+    let delta = const and(add(p, 2), 7) : bits<3>;
+    let hit = cmp eq(top, delta);
+    let r = select(hit, s6, r);
+    let delta = const and(add(p, 1), 7) : bits<3>;
+    let hit = cmp eq(top, delta);
+    let r = select(hit, s7, r);
+}
+
+// The eight physical registers.
+fragment physical_stack() -> (st0, st1, st2, st3, st4, st5, st6, st7) {
+    let st0 = read reg ST0 : bits<80>;
+    let st1 = read reg ST1 : bits<80>;
+    let st2 = read reg ST2 : bits<80>;
+    let st3 = read reg ST3 : bits<80>;
+    let st4 = read reg ST4 : bits<80>;
+    let st5 = read reg ST5 : bits<80>;
+    let st6 = read reg ST6 : bits<80>;
+    let st7 = read reg ST7 : bits<80>;
+}
+
+// A stored `bits`-bit FIP/FDP field: the bits below the captured precision
+// (`FPU_POINTER_KNOWN_BITS`) are the modelled pointer; any above it were
+// recorded by state outside the model and are unspecified.
+fragment captured_pointer(pointer: value, bits: width) -> (stored) {
+    let known_bits = read reg FPU_POINTER_KNOWN_BITS : bits<8>;
+    let known = zext(known_bits) : bits<128>;
+    // The model input is 32 or 64; any precision of at least the field's
+    // width keeps the whole field.
+    let widest = const 127 : bits<128>;
+    let known = binop umin(known, widest) : bits<128>;
+    let one = const 1 : bits<128>;
+    let wide_mask = binop shl(one, known) : bits<128>;
+    let wide_mask = binop sub(wide_mask, one) : bits<128>;
+    let mask = trunc(wide_mask) : bits<bits>;
+    let fresh = choose unspecified : bits<bits>;
+    let all = const mask(bits) : bits<bits>;
+    let unknown = binop xor(mask, all) : bits<bits>;
+    let kept = binop and(pointer, mask) : bits<bits>;
+    let filled = binop and(fresh, unknown) : bits<bits>;
+    let stored = binop or(kept, filled) : bits<bits>;
+}
+
+// A restored FIP/FDP: the image field zero-extended to 64 bits, then
+// sign-extended from the implemented pointer width (`FPU_POINTER_BITS`).
+// The caller can canonicalize its pointer in place.
+fragment canonical_pointer(pointer: value) -> (canonical) {
+    let implemented_bits = read reg FPU_POINTER_BITS : bits<8>;
+    let implemented = zext(implemented_bits) : bits<64>;
+    let sixty_four = const 64 : bits<64>;
+    let shift = binop sub(sixty_four, implemented) : bits<64>;
+    let sixty_three = const 63 : bits<64>;
+    let shift = binop and(shift, sixty_three) : bits<64>;
+    let raised = binop shl(pointer, shift) : bits<64>;
+    let canonical = binop ashr(raised, shift) : bits<64>;
+}
+
+// A restored FCW (reserved bit 6 reads as one, bits 15:13 as zero) and FSW,
+// whose ES and B summarize the unmasked exception flags; TOP is FSW 13:11.
+fragment restored_control_status(cw_image: bits<16>, sw_image: bits<16>) -> (cw, sw, top) {
+    let defined = const 7999 : bits<16>;
+    let cw = binop and(cw_image, defined) : bits<16>;
+    let bit_six = const 64 : bits<16>;
+    let cw = binop or(cw, bit_six) : bits<16>;
+    let status_bits = const 32639 : bits<16>;
+    let sw = binop and(sw_image, status_bits) : bits<16>;
+    let ones = const 65535 : bits<16>;
+    let unmasked = binop xor(cw, ones) : bits<16>;
+    let pending = binop and(sw, unmasked) : bits<16>;
+    let flags = const 63 : bits<16>;
+    let pending = binop and(pending, flags) : bits<16>;
+    let zero = const 0 : bits<16>;
+    let any = cmp ne(pending, zero);
+    let es_busy = const 32896 : bits<16>;
+    let summary = select(any, es_busy, zero);
+    let sw = binop or(sw, summary) : bits<16>;
+    let eleven = const 11 : bits<16>;
+    let top16 = binop lshr(sw, eleven) : bits<16>;
+    let seven = const 7 : bits<16>;
+    let top16 = binop and(top16, seven) : bits<16>;
+    let top = trunc(top16) : bits<3>;
+}
+
+// ───────────────────────── environment layouts ─────────────────────────
+// Field `n` of the environment is at byte `n * 2` (16-bit image) or `n * 4`
+// (32-bit image); the template parameter `wide` selects the 32-bit image.
+
+// FIP, FCS, FDP and FDS of the protected-mode layout as stored, with FOP in
+// bits 26:16 of the 32-bit image's FCS dword (bits 31:27 zero). FCS/FDS are
+// zero when `deprecated` (choice 8902).
+fragment saved_protected_pointers(deprecated: bits<1>) -> (ip, cs, dp, ds) {
+    let full_ip = read reg FPU_IP : bits<64>;
+    let ip = trunc(full_ip) : bits<mul(16, add(wide, 1))>;
+    expand captured_pointer(ip, mul(16, add(wide, 1))) -> (ip);
+    let full_dp = read reg FPU_DP : bits<64>;
+    let dp = trunc(full_dp) : bits<mul(16, add(wide, 1))>;
+    expand captured_pointer(dp, mul(16, add(wide, 1))) -> (dp);
+    let zero = const 0 : bits<16>;
+    let selector_cs = read reg FPU_CS : bits<16>;
+    let ds = read reg FPU_DS : bits<16>;
+    let selector_cs = select(deprecated, zero, selector_cs);
+    let ds = select(deprecated, zero, ds);
+    static if wide {
+        let opcode = read reg FPU_OP : bits<16>;
+        let opcode_bits = const 2047 : bits<16>;
+        let opcode = binop and(opcode, opcode_bits) : bits<16>;
+        let opcode_field = zext(opcode) : bits<32>;
+        let sixteen = const 16 : bits<32>;
+        let opcode_field = binop shl(opcode_field, sixteen) : bits<32>;
+        let cs = zext(selector_cs) : bits<32>;
+        let cs = binop or(cs, opcode_field) : bits<32>;
+    } else {
+        let cs = snapshot(selector_cs) : bits<16>;
+    }
+}
+
+// One linear pointer of the real-address-mode layout, split into its low
+// word and the `high` field (bits 19:16 or 31:16 of the pointer in bits 15:12
+// or 27:12).
+fragment split_linear(selector: bits<16>, offset: bits<32>) -> (low, high) {
+    let selector_wide = zext(selector) : bits<32>;
+    let four = const 4 : bits<32>;
+    let segment_base = binop shl(selector_wide, four) : bits<32>;
+    let linear = binop add(segment_base, offset) : bits<32>;
+    let low = trunc(linear) : bits<16>;
+    let sixteen = const 16 : bits<32>;
+    let upper = binop lshr(linear, sixteen) : bits<32>;
+    let upper_bits = const mask(add(4, mul(12, wide))) : bits<32>;
+    let upper = binop and(upper, upper_bits) : bits<32>;
+    let twelve = const 12 : bits<32>;
+    let upper = binop shl(upper, twelve) : bits<32>;
+    static if wide {
+        let high = snapshot(upper) : bits<32>;
+    } else {
+        let high = trunc(upper) : bits<16>;
+    }
+}
+
+// The four pointer fields of the real-address-mode layout as stored: linear
+// FCS * 16 + FIP and FDS * 16 + FDP from the full captured offsets, FOP in
+// bits 10:0 beside the instruction pointer's upper bits.
+fragment saved_real_pointers() -> (ip_low, ip_high, dp_low, dp_high) {
+    let full_ip = read reg FPU_IP : bits<64>;
+    let ip = trunc(full_ip) : bits<32>;
+    expand captured_pointer(ip, 32) -> (ip);
+    let full_dp = read reg FPU_DP : bits<64>;
+    let dp = trunc(full_dp) : bits<32>;
+    expand captured_pointer(dp, 32) -> (dp);
+    let cs = read reg FPU_CS : bits<16>;
+    expand split_linear(cs, ip) -> (ip_low, ip_high);
+    let ds = read reg FPU_DS : bits<16>;
+    expand split_linear(ds, dp) -> (dp_low, dp_high);
+    let opcode = read reg FPU_OP : bits<16>;
+    let opcode_bits = const 2047 : bits<16>;
+    let opcode = binop and(opcode, opcode_bits) : bits<16>;
+    static if wide {
+        let opcode_field = zext(opcode) : bits<32>;
+        let ip_high = binop or(ip_high, opcode_field) : bits<32>;
+    } else {
+        let ip_high = binop or(ip_high, opcode) : bits<16>;
+    }
+}
+
+// Store the pointer fields 3..6 of one layout.
+fragment store_pointer_fields(base: value, f3: value, f4: value, f5: value, f6: value, guard: value) {
+    expand image_store(base, mul(3, mul(2, add(wide, 1))), f3, guard);
+    expand image_store(base, mul(4, mul(2, add(wide, 1))), f4, guard);
+    expand image_store(base, mul(5, mul(2, add(wide, 1))), f5, guard);
+    expand image_store(base, mul(6, mul(2, add(wide, 1))), f6, guard);
+}
+
+// The reserved high halves of the 32-bit protected-mode environment (bytes 2,
+// 6, 10 and 26) and of the real-address-mode one (2, 6, 10, 14 and 22): the
+// probes that make the whole operand fault, and the choice-8908 fill.
+fragment probe_protected_reserved(base: value, guard: value) {
+    static for at in { 2, 6, 10, 26 } {
+        expand image_probe_write(base, at, 16, guard);
+    }
+}
+
+fragment probe_real_reserved(base: value, guard: value) {
+    static for at in { 2, 6, 10, 14, 22 } {
+        expand image_probe_write(base, at, 16, guard);
+    }
+}
+
+fragment read_protected_reserved(base: value, guard: value) {
+    static for at in { 2, 6, 10, 26 } {
+        expand image_probe_read(base, at, 16, guard);
+    }
+}
+
+fragment read_real_reserved(base: value, guard: value) {
+    static for at in { 2, 6, 10, 14, 22 } {
+        expand image_probe_read(base, at, 16, guard);
+    }
+}
+
+fragment fill_protected_reserved(base: value, fill: bits<16>, written: bits<1>) {
+    static for at in { 2, 6, 10, 26 } {
+        expand image_byte(base, at) -> (addr);
+        store_cond(addr, fill, written);
+    }
+}
+
+fragment fill_real_reserved(base: value, fill: bits<16>, written: bits<1>) {
+    static for at in { 2, 6, 10, 14, 22 } {
+        expand image_byte(base, at) -> (addr);
+        store_cond(addr, fill, written);
+    }
+}
+
+// FIP, FCS, FOP, FDP and FDS loaded from the protected-mode layout. The
+// 16-bit image has no FOP field: FOP becomes an unspecified choice. In a
+// `.seg` route the 16-bit image's pointers are widened to 32 bits so the two
+// layouts' values select.
+fragment restored_protected_pointers(base: value, guard: value) -> (ip, cs, opcode, dp, ds) {
+    let opcode_bits = const 2047 : bits<16>;
+    expand image_load(base, mul(3, mul(2, add(wide, 1))), mul(16, add(wide, 1)), guard) -> (ip_field);
+    static if wide {
+        expand image_load(base, 16, 32, guard) -> (packed);
+        let cs = trunc(packed) : bits<16>;
+        let sixteen = const 16 : bits<32>;
+        let opcode_field = binop lshr(packed, sixteen) : bits<32>;
+        let opcode = trunc(opcode_field) : bits<16>;
+        let opcode = binop and(opcode, opcode_bits) : bits<16>;
+    } else {
+        expand image_load(base, 8, 16, guard) -> (cs);
+        let opcode = choose unspecified : bits<16>;
+        let opcode = binop and(opcode, opcode_bits) : bits<16>;
+    }
+    expand image_load(base, mul(5, mul(2, add(wide, 1))), mul(16, add(wide, 1)), guard) -> (dp_field);
+    expand image_load(base, mul(6, mul(2, add(wide, 1))), 16, guard) -> (ds);
+    static if seg {
+        static if wide {
+            let ip = snapshot(ip_field) : bits<32>;
+            let dp = snapshot(dp_field) : bits<32>;
+        } else {
+            let ip = zext(ip_field) : bits<32>;
+            let dp = zext(dp_field) : bits<32>;
+        }
+    } else {
+        let ip = snapshot(ip_field) : bits<mul(16, add(wide, 1))>;
+        let dp = snapshot(dp_field) : bits<mul(16, add(wide, 1))>;
+    }
+}
+
+// One linear pointer of the real-address-mode layout: its low word and bits
+// 15:12 (16-bit image) or 27:12 (32-bit image) of the next field.
+fragment joined_linear(low: bits<16>, high: value) -> (pointer) {
+    static if wide {
+        let upper = snapshot(high) : bits<32>;
+    } else {
+        let upper = zext(high) : bits<32>;
+    }
+    let twelve = const 12 : bits<32>;
+    let upper = binop lshr(upper, twelve) : bits<32>;
+    let word = const 65535 : bits<32>;
+    let upper = binop and(upper, word) : bits<32>;
+    let sixteen = const 16 : bits<32>;
+    let upper = binop shl(upper, sixteen) : bits<32>;
+    let low_wide = zext(low) : bits<32>;
+    let pointer = binop or(upper, low_wide) : bits<32>;
+}
+
+// FIP, FCS, FOP, FDP and FDS loaded from the real-address-mode layout: the
+// linear pointers into FIP/FDP with FCS = FDS = 0, FOP from bits 10:0 of the
+// instruction pointer's upper field.
+fragment restored_real_pointers(base: value, guard: value) -> (ip, cs, opcode, dp, ds) {
+    expand image_load(base, mul(3, mul(2, add(wide, 1))), 16, guard) -> (ip_low);
+    expand image_load(base, mul(4, mul(2, add(wide, 1))), mul(16, add(wide, 1)), guard) -> (ip_high);
+    expand image_load(base, mul(5, mul(2, add(wide, 1))), 16, guard) -> (dp_low);
+    expand image_load(base, mul(6, mul(2, add(wide, 1))), mul(16, add(wide, 1)), guard) -> (dp_high);
+    static if wide {
+        let opcode = trunc(ip_high) : bits<16>;
+    } else {
+        let opcode = snapshot(ip_high) : bits<16>;
+    }
+    let opcode_bits = const 2047 : bits<16>;
+    let opcode = binop and(opcode, opcode_bits) : bits<16>;
+    expand joined_linear(ip_low, ip_high) -> (ip);
+    expand joined_linear(dp_low, dp_high) -> (dp);
+    let cs = const 0 : bits<16>;
+    let ds = const 0 : bits<16>;
+}
+
+// ─────────────────────── FNSTENV/FSTENV, FNSAVE/FSAVE ───────────────────────
+// FNSTENV stores the environment and then masks every x87 exception
+// (FCW |= 3Fh); FNSAVE stores the environment and ST(0)..ST(7) and then
+// reinitializes like FNINIT (FCW 037Fh, FSW 0, every tag empty, FIP/FDP, FOP
+// and their selectors 0). FSTENV/FSAVE first deliver a pending unmasked
+// exception as #MF. The stored tag word is the full form: non-empty registers
+// are classified from their contents. Every store follows the probes of the
+// bytes the image may leave unwritten (the reserved halves, written only as
+// choice 8908 says).
+//
+// `wide`: 32-bit image; `registers`: FNSAVE; `real`: real-address-mode layout
+// (flat model); `seg`: both layouts at run time (architectural model);
+// `waits`: FSTENV/FSAVE.
+template store_environment(wide: width, registers: width, real: width, seg: width, waits: width)
+        @fidelity(exact, reasons(missing_fault_detail)) {
+    static if waits {
+        expand pending_mf();
+    }
+    let fill = choose ENVIRONMENT_RESERVED_FILL;
+    let deprecated = choose FCS_FDS_DEPRECATED;
+    expand layout_guard() -> (is_real, is_prot);
+    let base = operand_guest_base operand 0 bytes(add(mul(14, add(wide, 1)), mul(80, registers))) write : bits<guest_addr_width>;
+
+    let cw = read reg FPCW : bits<16>;
+    let top = read reg X87_TOP : bits<3>;
+    expand status_with_top(top) -> (sw);
+    let tw = read reg FPTW : bits<16>;
+    expand physical_stack() -> (st0, st1, st2, st3, st4, st5, st6, st7);
+    expand tag_nonempty(tw, 0) -> (n0);
+    expand tag_nonempty(tw, 1) -> (n1);
+    expand tag_nonempty(tw, 2) -> (n2);
+    expand tag_nonempty(tw, 3) -> (n3);
+    expand tag_nonempty(tw, 4) -> (n4);
+    expand tag_nonempty(tw, 5) -> (n5);
+    expand tag_nonempty(tw, 6) -> (n6);
+    expand tag_nonempty(tw, 7) -> (n7);
+    expand tag_word(st0, st1, st2, st3, st4, st5, st6, st7, n0, n1, n2, n3, n4, n5, n6, n7) -> (tags);
+    static if seg {
+        expand saved_real_pointers() -> (real_ip_low, real_ip_high, real_dp_low, real_dp_high);
+        expand saved_protected_pointers(deprecated) -> (ip, cs, dp, ds);
+    } else {
+        static if real {
+            expand saved_real_pointers() -> (real_ip_low, real_ip_high, real_dp_low, real_dp_high);
+        } else {
+            expand saved_protected_pointers(deprecated) -> (ip, cs, dp, ds);
+        }
+    }
+    static if registers {
+        expand logical_register(top, 0, st0, st1, st2, st3, st4, st5, st6, st7) -> (logical0);
+        expand logical_register(top, 1, st0, st1, st2, st3, st4, st5, st6, st7) -> (logical1);
+        expand logical_register(top, 2, st0, st1, st2, st3, st4, st5, st6, st7) -> (logical2);
+        expand logical_register(top, 3, st0, st1, st2, st3, st4, st5, st6, st7) -> (logical3);
+        expand logical_register(top, 4, st0, st1, st2, st3, st4, st5, st6, st7) -> (logical4);
+        expand logical_register(top, 5, st0, st1, st2, st3, st4, st5, st6, st7) -> (logical5);
+        expand logical_register(top, 6, st0, st1, st2, st3, st4, st5, st6, st7) -> (logical6);
+        expand logical_register(top, 7, st0, st1, st2, st3, st4, st5, st6, st7) -> (logical7);
+    }
+
+    static if wide {
+        static if seg {
+            expand probe_real_reserved(base, is_real);
+            expand probe_protected_reserved(base, is_prot);
+        } else {
+            static if real {
+                expand probe_real_reserved(base, is_real);
+            } else {
+                expand probe_protected_reserved(base, is_prot);
+            }
+        }
+    }
+    expand image_byte(base, 0) -> (cw_at);
+    store(cw_at, cw);
+    expand image_byte(base, mul(2, add(wide, 1))) -> (sw_at);
+    store(sw_at, sw);
+    expand image_byte(base, mul(4, add(wide, 1))) -> (tw_at);
+    store(tw_at, tags);
+    static if seg {
+        expand store_pointer_fields(base, real_ip_low, real_ip_high, real_dp_low, real_dp_high, is_real);
+        expand store_pointer_fields(base, ip, cs, dp, ds, is_prot);
+    } else {
+        static if real {
+            expand store_pointer_fields(base, real_ip_low, real_ip_high, real_dp_low, real_dp_high, is_real);
+        } else {
+            expand store_pointer_fields(base, ip, cs, dp, ds, is_prot);
+        }
+    }
+    static if wide {
+        let sixteen = const 16 : bits<17>;
+        let written_field = binop lshr(fill, sixteen) : bits<17>;
+        let written = trunc(written_field) : bits<1>;
+        let fill_value = trunc(fill) : bits<16>;
+        static if seg {
+            let real_written = binop and(written, is_real) : bits<1>;
+            expand fill_real_reserved(base, fill_value, real_written);
+            let protected_written = binop and(written, is_prot) : bits<1>;
+            expand fill_protected_reserved(base, fill_value, protected_written);
+        } else {
+            static if real {
+                expand fill_real_reserved(base, fill_value, written);
+            } else {
+                expand fill_protected_reserved(base, fill_value, written);
+            }
+        }
+    }
+    static if registers {
+        expand image_byte(base, mul(14, add(wide, 1))) -> (st_at);
+        store(st_at, logical0);
+        expand image_byte(base, add(mul(14, add(wide, 1)), 10)) -> (st_at);
+        store(st_at, logical1);
+        expand image_byte(base, add(mul(14, add(wide, 1)), 20)) -> (st_at);
+        store(st_at, logical2);
+        expand image_byte(base, add(mul(14, add(wide, 1)), 30)) -> (st_at);
+        store(st_at, logical3);
+        expand image_byte(base, add(mul(14, add(wide, 1)), 40)) -> (st_at);
+        store(st_at, logical4);
+        expand image_byte(base, add(mul(14, add(wide, 1)), 50)) -> (st_at);
+        store(st_at, logical5);
+        expand image_byte(base, add(mul(14, add(wide, 1)), 60)) -> (st_at);
+        store(st_at, logical6);
+        expand image_byte(base, add(mul(14, add(wide, 1)), 70)) -> (st_at);
+        store(st_at, logical7);
+
+        let initial_cw = const 895 : bits<16>;
+        write reg FPCW <- initial_cw : bits<16>;
+        let zero16 = const 0 : bits<16>;
+        write reg FPSW <- zero16 : bits<16>;
+        let all_empty = const 65535 : bits<16>;
+        write reg FPTW <- all_empty : bits<16>;
+        let zero3 = const 0 : bits<3>;
+        write reg X87_TOP <- zero3 : bits<3>;
+        let zero64 = const 0 : bits<64>;
+        write reg FPU_IP <- zero64 : bits<64>;
+        write reg FPU_DP <- zero64 : bits<64>;
+        write reg FPU_OP <- zero16 : bits<16>;
+        write reg FPU_CS <- zero16 : bits<16>;
+        write reg FPU_DS <- zero16 : bits<16>;
+        let all_known = const 64 : bits<8>;
+        write reg FPU_POINTER_KNOWN_BITS <- all_known : bits<8>;
+    } else {
+        let exception_masks = const 63 : bits<16>;
+        let masked = binop or(cw, exception_masks) : bits<16>;
+        write reg FPCW <- masked : bits<16>;
+    }
+    finish fallthrough;
+}
+
+// ───────────────────────────── FLDENV/FRSTOR ─────────────────────────────
+// Every field is defined by the image and the modelled state. Only empty
+// (11) versus non-empty is taken from the image's tag word; a non-empty
+// register's tag is recomputed from its contents. FRSTOR's ST(i) goes into
+// physical register (TOP + i) mod 8 under the restored TOP. All image reads,
+// including the probes of the 32-bit image's reserved halves, precede the
+// first architectural write.
+template load_environment(wide: width, registers: width, real: width, seg: width)
+        @fidelity(exact, reasons(missing_fault_detail)) {
+    expand pending_mf();
+    expand layout_guard() -> (is_real, is_prot);
+    let base = operand_guest_base operand 0 bytes(add(mul(14, add(wide, 1)), mul(80, registers))) read : bits<guest_addr_width>;
+
+    expand image_byte(base, 0) -> (cw_at);
+    let cw_image = load(cw_at) : bits<16>;
+    expand image_byte(base, mul(2, add(wide, 1))) -> (sw_at);
+    let sw_image = load(sw_at) : bits<16>;
+    expand restored_control_status(cw_image, sw_image) -> (cw, sw, top);
+    expand image_byte(base, mul(4, add(wide, 1))) -> (tw_at);
+    let image_tags = load(tw_at) : bits<16>;
+    static if seg {
+        expand restored_real_pointers(base, is_real) -> (real_ip, real_cs, real_opcode, real_dp, real_ds);
+        expand restored_protected_pointers(base, is_prot) -> (prot_ip, prot_cs, prot_opcode, prot_dp, prot_ds);
+        let ip = select(is_real, real_ip, prot_ip);
+        let cs = select(is_real, real_cs, prot_cs);
+        let opcode = select(is_real, real_opcode, prot_opcode);
+        let dp = select(is_real, real_dp, prot_dp);
+        let ds = select(is_real, real_ds, prot_ds);
+    } else {
+        static if real {
+            expand restored_real_pointers(base, is_real) -> (ip, cs, opcode, dp, ds);
+        } else {
+            expand restored_protected_pointers(base, is_prot) -> (ip, cs, opcode, dp, ds);
+        }
+    }
+    let ip_field = zext(ip) : bits<64>;
+    expand canonical_pointer(ip_field) -> (ip_restored);
+    let dp_field = zext(dp) : bits<64>;
+    expand canonical_pointer(dp_field) -> (dp_restored);
+    static if registers {
+        expand image_byte(base, mul(14, add(wide, 1))) -> (st_at);
+        let image0 = load(st_at) : bits<80>;
+        expand image_byte(base, add(mul(14, add(wide, 1)), 10)) -> (st_at);
+        let image1 = load(st_at) : bits<80>;
+        expand image_byte(base, add(mul(14, add(wide, 1)), 20)) -> (st_at);
+        let image2 = load(st_at) : bits<80>;
+        expand image_byte(base, add(mul(14, add(wide, 1)), 30)) -> (st_at);
+        let image3 = load(st_at) : bits<80>;
+        expand image_byte(base, add(mul(14, add(wide, 1)), 40)) -> (st_at);
+        let image4 = load(st_at) : bits<80>;
+        expand image_byte(base, add(mul(14, add(wide, 1)), 50)) -> (st_at);
+        let image5 = load(st_at) : bits<80>;
+        expand image_byte(base, add(mul(14, add(wide, 1)), 60)) -> (st_at);
+        let image6 = load(st_at) : bits<80>;
+        expand image_byte(base, add(mul(14, add(wide, 1)), 70)) -> (st_at);
+        let image7 = load(st_at) : bits<80>;
+        expand physical_register(top, 0, image0, image1, image2, image3, image4, image5, image6, image7) -> (st0);
+        expand physical_register(top, 1, image0, image1, image2, image3, image4, image5, image6, image7) -> (st1);
+        expand physical_register(top, 2, image0, image1, image2, image3, image4, image5, image6, image7) -> (st2);
+        expand physical_register(top, 3, image0, image1, image2, image3, image4, image5, image6, image7) -> (st3);
+        expand physical_register(top, 4, image0, image1, image2, image3, image4, image5, image6, image7) -> (st4);
+        expand physical_register(top, 5, image0, image1, image2, image3, image4, image5, image6, image7) -> (st5);
+        expand physical_register(top, 6, image0, image1, image2, image3, image4, image5, image6, image7) -> (st6);
+        expand physical_register(top, 7, image0, image1, image2, image3, image4, image5, image6, image7) -> (st7);
+    } else {
+        expand physical_stack() -> (st0, st1, st2, st3, st4, st5, st6, st7);
+    }
+    expand tag_nonempty(image_tags, 0) -> (n0);
+    expand tag_nonempty(image_tags, 1) -> (n1);
+    expand tag_nonempty(image_tags, 2) -> (n2);
+    expand tag_nonempty(image_tags, 3) -> (n3);
+    expand tag_nonempty(image_tags, 4) -> (n4);
+    expand tag_nonempty(image_tags, 5) -> (n5);
+    expand tag_nonempty(image_tags, 6) -> (n6);
+    expand tag_nonempty(image_tags, 7) -> (n7);
+    expand tag_word(st0, st1, st2, st3, st4, st5, st6, st7, n0, n1, n2, n3, n4, n5, n6, n7) -> (tags);
+    static if wide {
+        static if seg {
+            expand read_real_reserved(base, is_real);
+            expand read_protected_reserved(base, is_prot);
+        } else {
+            static if real {
+                expand read_real_reserved(base, is_real);
+            } else {
+                expand read_protected_reserved(base, is_prot);
+            }
+        }
+    }
+
+    write reg FPCW <- cw : bits<16>;
+    write reg FPSW <- sw : bits<16>;
+    write reg FPTW <- tags : bits<16>;
+    write reg X87_TOP <- top : bits<3>;
+    static if registers {
+        write reg ST0 <- st0 : bits<80>;
+        write reg ST1 <- st1 : bits<80>;
+        write reg ST2 <- st2 : bits<80>;
+        write reg ST3 <- st3 : bits<80>;
+        write reg ST4 <- st4 : bits<80>;
+        write reg ST5 <- st5 : bits<80>;
+        write reg ST6 <- st6 : bits<80>;
+        write reg ST7 <- st7 : bits<80>;
+    }
+    write reg FPU_IP <- ip_restored : bits<64>;
+    write reg FPU_DP <- dp_restored : bits<64>;
+    write reg FPU_OP <- opcode : bits<16>;
+    write reg FPU_CS <- cs : bits<16>;
+    write reg FPU_DS <- ds : bits<16>;
+    let all_known = const 64 : bits<8>;
+    write reg FPU_POINTER_KNOWN_BITS <- all_known : bits<8>;
+    finish fallthrough;
+}
+
+// ─────────────────────────── FXSAVE/FXRSTOR ───────────────────────────
+// The 512-byte image (SDM Vol. 1 §10.5.1, Table 10-2). `rex` selects the
+// REX.W format: 64-bit FIP/FDP and no FCS/FDS. XMM8-15 exist only in 64-bit
+// mode; outside it their rows (bytes 288..415) are reserved.
+
+// The abridged tag word: bit p set when physical register p is non-empty.
+fragment abridged_tags(tw: bits<16>) -> (abridged) {
+    let abridged = const 0 : bits<8>;
+    static for p in { 0, 1, 2, 3, 4, 5, 6, 7 } {
+        expand tag_nonempty(tw, p) -> (nonempty);
+        let bit = zext(nonempty) : bits<8>;
+        let position = const p : bits<8>;
+        let bit = binop shl(bit, position) : bits<8>;
+        let abridged = binop or(abridged, bit) : bits<8>;
+    }
+}
+
+// A zeroed reserved FXSAVE field, written when `zeroed` (a choice-8909 bit).
+fragment zero_field(base: value, at: const, w: width, zeroed: bits<1>) {
+    expand image_byte(base, at) -> (addr);
+    let zero = const 0 : bits<w>;
+    store_cond(addr, zero, zeroed);
+}
+
+template fx_save(rex: width) @fidelity(exact, reasons(missing_fault_detail)) {
+    let deprecated = choose FCS_FDS_DEPRECATED;
+    let reserved = choose FXSAVE_RESERVED;
+    let header = trunc(reserved) : bits<1>;
+    let one = const 1 : bits<6>;
+    let opcode_zeroed_field = binop lshr(reserved, one) : bits<6>;
+    let opcode_zeroed = trunc(opcode_zeroed_field) : bits<1>;
+    let two = const 2 : bits<6>;
+    let x87_padding_field = binop lshr(reserved, two) : bits<6>;
+    let x87_padding = trunc(x87_padding_field) : bits<1>;
+    let three = const 3 : bits<6>;
+    let tail_field = binop lshr(reserved, three) : bits<6>;
+    let tail = trunc(tail_field) : bits<1>;
+    let four = const 4 : bits<6>;
+    let legacy_rows_field = binop lshr(reserved, four) : bits<6>;
+    let legacy_rows = trunc(legacy_rows_field) : bits<1>;
+    let five = const 5 : bits<6>;
+    let zero_report_field = binop lshr(reserved, five) : bits<6>;
+    let zero_report = trunc(zero_report_field) : bits<1>;
+    // The reported MXCSR_MASK: the CPU's maskable bits 15:0 and MXCSR.MM, or
+    // the permitted zero report.
+    let cpu_mask = read reg MXCSR_MASK : bits<32>;
+    let maskable = const 196607 : bits<32>;
+    let cpu_mask = binop and(cpu_mask, maskable) : bits<32>;
+    let zero32 = const 0 : bits<32>;
+    let reported = select(zero_report, zero32, cpu_mask);
+    let save_sse = read reg FPU_RESTORE_SSE : bits<1>;
+
+    let first = operand_guest_base operand 0 bytes(4) write : bits<guest_addr_width>;
+    let alignment = const 15 : bits<guest_addr_width>;
+    let misalignment = binop and(first, alignment) : bits<guest_addr_width>;
+    let aligned_offset = const 0 : bits<guest_addr_width>;
+    let misaligned = cmp ne(misalignment, aligned_offset);
+    fault GP_UNALIGNED when misaligned;
+    let base = operand_guest_base operand 0 bytes(512) write : bits<guest_addr_width>;
+
+    let cw = read reg FPCW : bits<16>;
+    let top = read reg X87_TOP : bits<3>;
+    expand status_with_top(top) -> (sw);
+    let tw = read reg FPTW : bits<16>;
+    expand abridged_tags(tw) -> (abridged);
+    // FOP bits 10:0; bits 15:11 are zeroed or keep the image's old bits.
+    let opcode = read reg FPU_OP : bits<16>;
+    let opcode_bits = const 2047 : bits<16>;
+    let opcode = binop and(opcode, opcode_bits) : bits<16>;
+    expand image_byte(base, 6) -> (opcode_at);
+    let old_opcode = load(opcode_at) : bits<16>;
+    let padding_bits = const 63488 : bits<16>;
+    let old_padding = binop and(old_opcode, padding_bits) : bits<16>;
+    let merged = binop or(opcode, old_padding) : bits<16>;
+    let opcode = select(opcode_zeroed, opcode, merged);
+    let full_ip = read reg FPU_IP : bits<64>;
+    let full_dp = read reg FPU_DP : bits<64>;
+    static if rex {
+        expand captured_pointer(full_ip, 64) -> (ip);
+        expand captured_pointer(full_dp, 64) -> (dp);
+    } else {
+        let ip = trunc(full_ip) : bits<32>;
+        expand captured_pointer(ip, 32) -> (ip);
+        let dp = trunc(full_dp) : bits<32>;
+        expand captured_pointer(dp, 32) -> (dp);
+    }
+    expand physical_stack() -> (st0, st1, st2, st3, st4, st5, st6, st7);
+    expand logical_register(top, 0, st0, st1, st2, st3, st4, st5, st6, st7) -> (logical0);
+    expand logical_register(top, 1, st0, st1, st2, st3, st4, st5, st6, st7) -> (logical1);
+    expand logical_register(top, 2, st0, st1, st2, st3, st4, st5, st6, st7) -> (logical2);
+    expand logical_register(top, 3, st0, st1, st2, st3, st4, st5, st6, st7) -> (logical3);
+    expand logical_register(top, 4, st0, st1, st2, st3, st4, st5, st6, st7) -> (logical4);
+    expand logical_register(top, 5, st0, st1, st2, st3, st4, st5, st6, st7) -> (logical5);
+    expand logical_register(top, 6, st0, st1, st2, st3, st4, st5, st6, st7) -> (logical6);
+    expand logical_register(top, 7, st0, st1, st2, st3, st4, st5, st6, st7) -> (logical7);
+    static if rex {
+    } else {
+        let zero16 = const 0 : bits<16>;
+        let cs = read reg FPU_CS : bits<16>;
+        let cs = select(deprecated, zero16, cs);
+        let ds = read reg FPU_DS : bits<16>;
+        let ds = select(deprecated, zero16, ds);
+    }
+    let mxcsr = read reg MXCSR : bits<32>;
+
+    // Every byte the image may leave unwritten is write-probed before the
+    // first store: the policy-dependent fields and bytes 464..511.
+    expand fx_save_probes(base);
+
+    expand image_byte(base, 0) -> (at);
+    store(at, cw);
+    expand image_byte(base, 2) -> (at);
+    store(at, sw);
+    expand image_byte(base, 4) -> (at);
+    store(at, abridged);
+    expand image_byte(base, 6) -> (at);
+    store(at, opcode);
+    expand image_byte(base, 8) -> (at);
+    store(at, ip);
+    expand image_byte(base, 16) -> (at);
+    store(at, dp);
+    static if rex {
+    } else {
+        expand image_byte(base, 12) -> (at);
+        store(at, cs);
+        expand image_byte(base, 20) -> (at);
+        store(at, ds);
+    }
+    expand zero_field(base, 5, 8, header);
+    static if rex {
+    } else {
+        expand zero_field(base, 14, 16, header);
+        expand zero_field(base, 22, 16, header);
+    }
+    expand image_byte(base, 24) -> (at);
+    store_cond(at, mxcsr, save_sse);
+    expand image_byte(base, 28) -> (at);
+    store_cond(at, reported, save_sse);
+    expand fx_save_register(base, 0, logical0, x87_padding);
+    expand fx_save_register(base, 1, logical1, x87_padding);
+    expand fx_save_register(base, 2, logical2, x87_padding);
+    expand fx_save_register(base, 3, logical3, x87_padding);
+    expand fx_save_register(base, 4, logical4, x87_padding);
+    expand fx_save_register(base, 5, logical5, x87_padding);
+    expand fx_save_register(base, 6, logical6, x87_padding);
+    expand fx_save_register(base, 7, logical7, x87_padding);
+    expand fx_save_xmm(base, 0, VEC0, save_sse);
+    expand fx_save_xmm(base, 1, VEC1, save_sse);
+    expand fx_save_xmm(base, 2, VEC2, save_sse);
+    expand fx_save_xmm(base, 3, VEC3, save_sse);
+    expand fx_save_xmm(base, 4, VEC4, save_sse);
+    expand fx_save_xmm(base, 5, VEC5, save_sse);
+    expand fx_save_xmm(base, 6, VEC6, save_sse);
+    expand fx_save_xmm(base, 7, VEC7, save_sse);
+    static if long_mode {
+        expand fx_save_xmm(base, 8, VEC8, save_sse);
+        expand fx_save_xmm(base, 9, VEC9, save_sse);
+        expand fx_save_xmm(base, 10, VEC10, save_sse);
+        expand fx_save_xmm(base, 11, VEC11, save_sse);
+        expand fx_save_xmm(base, 12, VEC12, save_sse);
+        expand fx_save_xmm(base, 13, VEC13, save_sse);
+        expand fx_save_xmm(base, 14, VEC14, save_sse);
+        expand fx_save_xmm(base, 15, VEC15, save_sse);
+    } else {
+        static for row in { 8, 9, 10, 11, 12, 13, 14, 15 } {
+            expand zero_field(base, add(160, mul(16, row)), 128, legacy_rows);
+        }
+    }
+    static for at in { 416, 432, 448 } {
+        expand zero_field(base, at, 128, tail);
+    }
+    finish fallthrough;
+}
+
+// ST(n) at 32 + 16n, its padding (bytes 10..15 of the row) zeroed when
+// choice 8909 bit 2 says so.
+fragment fx_save_register(base: value, n: const, value: bits<80>, padding: bits<1>) {
+    expand image_byte(base, add(32, mul(16, n))) -> (at);
+    store(at, value);
+    expand zero_field(base, add(42, mul(16, n)), 32, padding);
+    expand zero_field(base, add(46, mul(16, n)), 16, padding);
+}
+
+// XMMn at 160 + 16n, stored when the CPU/OS policy saves SSE state.
+fragment fx_save_xmm(base: value, n: const, xmm: reg, save_sse: bits<1>) {
+    let value = read reg xmm : bits<128>;
+    expand image_byte(base, add(160, mul(16, n))) -> (at);
+    store_cond(at, value, save_sse);
+}
+
+// An unconditional write probe of FXSAVE image byte `at`.
+fragment fx_probe_write(base: value, at: const, w: width) {
+    expand image_byte(base, at) -> (addr);
+    probe_write(addr) : bits<w>;
+}
+
+// The write probes, in address order, of every FXSAVE byte not stored
+// unconditionally: the header bytes, MXCSR and MXCSR_MASK, the ST(i)
+// padding, the XMM rows, the reserved tail and the software bytes 464..511.
+fragment fx_save_probes(base: value) {
+    expand fx_probe_write(base, 5, 8);
+    static if rex {
+    } else {
+        expand fx_probe_write(base, 14, 16);
+        expand fx_probe_write(base, 22, 16);
+    }
+    expand fx_probe_write(base, 24, 64);
+    static for n in { 0, 1, 2, 3, 4, 5, 6, 7 } {
+        expand fx_probe_write(base, add(42, mul(16, n)), 16);
+        expand fx_probe_write(base, add(44, mul(16, n)), 32);
+    }
+    static for row in { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 } {
+        expand fx_probe_write(base, add(160, mul(16, row)), 128);
+    }
+}
+
+template fx_restore(rex: width) @fidelity(exact, reasons(missing_fault_detail)) {
+    let first = operand_guest_base operand 0 bytes(4) read : bits<guest_addr_width>;
+    let alignment = const 15 : bits<guest_addr_width>;
+    let misalignment = binop and(first, alignment) : bits<guest_addr_width>;
+    let aligned_offset = const 0 : bits<guest_addr_width>;
+    let misaligned = cmp ne(misalignment, aligned_offset);
+    fault GP_UNALIGNED when misaligned;
+    let base = operand_guest_base operand 0 bytes(512) read : bits<guest_addr_width>;
+
+    // MXCSR is validated against the CPU's mask before anything else is read:
+    // bits 15:0 plus AMD's MXCSR.MM (bit 17), each only where the mask admits
+    // it, as LDMXCSR in `mxcsr.asem`.
+    let restore_sse = read reg FPU_RESTORE_SSE : bits<1>;
+    expand image_byte(base, 24) -> (mxcsr_at);
+    let mxcsr = load_cond(mxcsr_at, restore_sse) : bits<32>;
+    let cpu_mask = read reg MXCSR_MASK : bits<32>;
+    let maskable = const 196607 : bits<32>;
+    let cpu_mask = binop and(cpu_mask, maskable) : bits<32>;
+    let ones = const 4294967295 : bits<32>;
+    let reserved_mask = binop xor(cpu_mask, ones) : bits<32>;
+    let reserved_bits = binop and(mxcsr, reserved_mask) : bits<32>;
+    let zero32 = const 0 : bits<32>;
+    let invalid = cmp ne(reserved_bits, zero32);
+    let invalid = binop and(invalid, restore_sse) : bits<1>;
+    fault GP_RESERVED_MXCSR when invalid;
+
+    expand image_byte(base, 0) -> (at);
+    let cw_image = load(at) : bits<16>;
+    expand image_byte(base, 2) -> (at);
+    let sw_image = load(at) : bits<16>;
+    expand restored_control_status(cw_image, sw_image) -> (cw, sw, top);
+    expand image_byte(base, 4) -> (at);
+    let abridged = load(at) : bits<8>;
+    expand image_byte(base, 6) -> (at);
+    let opcode = load(at) : bits<16>;
+    let opcode_bits = const 2047 : bits<16>;
+    let opcode = binop and(opcode, opcode_bits) : bits<16>;
+    static if rex {
+        expand image_byte(base, 8) -> (at);
+        let ip = load(at) : bits<64>;
+        expand image_byte(base, 16) -> (at);
+        let dp_image = load(at) : bits<64>;
+        expand canonical_pointer(ip) -> (ip);
+        expand canonical_pointer(dp_image) -> (dp_canonical);
+        let canonicalized = choose FDP_RESTORE_CANONICAL;
+        let dp = select(canonicalized, dp_canonical, dp_image);
+        let cs = const 0 : bits<16>;
+        let ds = const 0 : bits<16>;
+    } else {
+        expand image_byte(base, 8) -> (at);
+        let ip_image = load(at) : bits<32>;
+        expand image_byte(base, 16) -> (at);
+        let dp_image = load(at) : bits<32>;
+        let ip_field = zext(ip_image) : bits<64>;
+        expand canonical_pointer(ip_field) -> (ip);
+        let dp_field = zext(dp_image) : bits<64>;
+        expand canonical_pointer(dp_field) -> (dp);
+        expand image_byte(base, 12) -> (at);
+        let cs = load(at) : bits<16>;
+        expand image_byte(base, 20) -> (at);
+        let ds = load(at) : bits<16>;
+    }
+    expand image_byte(base, 32) -> (at);
+    let image0 = load(at) : bits<80>;
+    expand image_byte(base, 48) -> (at);
+    let image1 = load(at) : bits<80>;
+    expand image_byte(base, 64) -> (at);
+    let image2 = load(at) : bits<80>;
+    expand image_byte(base, 80) -> (at);
+    let image3 = load(at) : bits<80>;
+    expand image_byte(base, 96) -> (at);
+    let image4 = load(at) : bits<80>;
+    expand image_byte(base, 112) -> (at);
+    let image5 = load(at) : bits<80>;
+    expand image_byte(base, 128) -> (at);
+    let image6 = load(at) : bits<80>;
+    expand image_byte(base, 144) -> (at);
+    let image7 = load(at) : bits<80>;
+    expand fx_restore_xmm_load(base, 0, restore_sse) -> (xmm0);
+    expand fx_restore_xmm_load(base, 1, restore_sse) -> (xmm1);
+    expand fx_restore_xmm_load(base, 2, restore_sse) -> (xmm2);
+    expand fx_restore_xmm_load(base, 3, restore_sse) -> (xmm3);
+    expand fx_restore_xmm_load(base, 4, restore_sse) -> (xmm4);
+    expand fx_restore_xmm_load(base, 5, restore_sse) -> (xmm5);
+    expand fx_restore_xmm_load(base, 6, restore_sse) -> (xmm6);
+    expand fx_restore_xmm_load(base, 7, restore_sse) -> (xmm7);
+    // XMM8-15 exist only in 64-bit mode; their values cross the run-time
+    // `long_mode` branches through these shared bindings.
+    let xmm8 = const 0 : bits<128>;
+    let xmm9 = const 0 : bits<128>;
+    let xmm10 = const 0 : bits<128>;
+    let xmm11 = const 0 : bits<128>;
+    let xmm12 = const 0 : bits<128>;
+    let xmm13 = const 0 : bits<128>;
+    let xmm14 = const 0 : bits<128>;
+    let xmm15 = const 0 : bits<128>;
+    static if long_mode {
+        expand fx_restore_xmm_load(base, 8, restore_sse) -> (xmm8);
+        expand fx_restore_xmm_load(base, 9, restore_sse) -> (xmm9);
+        expand fx_restore_xmm_load(base, 10, restore_sse) -> (xmm10);
+        expand fx_restore_xmm_load(base, 11, restore_sse) -> (xmm11);
+        expand fx_restore_xmm_load(base, 12, restore_sse) -> (xmm12);
+        expand fx_restore_xmm_load(base, 13, restore_sse) -> (xmm13);
+        expand fx_restore_xmm_load(base, 14, restore_sse) -> (xmm14);
+        expand fx_restore_xmm_load(base, 15, restore_sse) -> (xmm15);
+    }
+    // The whole image is accessed even when SSE state is not restored: the
+    // MXCSR and XMM bytes under the inverse guard, every byte no field reads
+    // unconditionally, all before the first architectural write.
+    let flip = const 1 : bits<1>;
+    let keep_sse = binop xor(restore_sse, flip) : bits<1>;
+    let discarded = load_cond(mxcsr_at, keep_sse) : bits<32>;
+    static for n in { 0, 1, 2, 3, 4, 5, 6, 7 } {
+        expand fx_restore_xmm_load(base, n, keep_sse) -> (discarded);
+    }
+    static if long_mode {
+        static for n in { 8, 9, 10, 11, 12, 13, 14, 15 } {
+            expand fx_restore_xmm_load(base, n, keep_sse) -> (discarded);
+        }
+    }
+    expand fx_restore_probes(base);
+
+    expand physical_register(top, 0, image0, image1, image2, image3, image4, image5, image6, image7) -> (st0);
+    expand physical_register(top, 1, image0, image1, image2, image3, image4, image5, image6, image7) -> (st1);
+    expand physical_register(top, 2, image0, image1, image2, image3, image4, image5, image6, image7) -> (st2);
+    expand physical_register(top, 3, image0, image1, image2, image3, image4, image5, image6, image7) -> (st3);
+    expand physical_register(top, 4, image0, image1, image2, image3, image4, image5, image6, image7) -> (st4);
+    expand physical_register(top, 5, image0, image1, image2, image3, image4, image5, image6, image7) -> (st5);
+    expand physical_register(top, 6, image0, image1, image2, image3, image4, image5, image6, image7) -> (st6);
+    expand physical_register(top, 7, image0, image1, image2, image3, image4, image5, image6, image7) -> (st7);
+    expand abridged_nonempty(abridged, 0) -> (n0);
+    expand abridged_nonempty(abridged, 1) -> (n1);
+    expand abridged_nonempty(abridged, 2) -> (n2);
+    expand abridged_nonempty(abridged, 3) -> (n3);
+    expand abridged_nonempty(abridged, 4) -> (n4);
+    expand abridged_nonempty(abridged, 5) -> (n5);
+    expand abridged_nonempty(abridged, 6) -> (n6);
+    expand abridged_nonempty(abridged, 7) -> (n7);
+    expand tag_word(st0, st1, st2, st3, st4, st5, st6, st7, n0, n1, n2, n3, n4, n5, n6, n7) -> (tags);
+
+    write reg FPCW <- cw : bits<16>;
+    write reg FPSW <- sw : bits<16>;
+    write reg FPTW <- tags : bits<16>;
+    write reg X87_TOP <- top : bits<3>;
+    write reg ST0 <- st0 : bits<80>;
+    write reg ST1 <- st1 : bits<80>;
+    write reg ST2 <- st2 : bits<80>;
+    write reg ST3 <- st3 : bits<80>;
+    write reg ST4 <- st4 : bits<80>;
+    write reg ST5 <- st5 : bits<80>;
+    write reg ST6 <- st6 : bits<80>;
+    write reg ST7 <- st7 : bits<80>;
+    // Legacy XMM writes keep the upper YMM/ZMM state.
+    expand fx_restore_xmm_write(VEC0, inout xmm0, restore_sse);
+    expand fx_restore_xmm_write(VEC1, inout xmm1, restore_sse);
+    expand fx_restore_xmm_write(VEC2, inout xmm2, restore_sse);
+    expand fx_restore_xmm_write(VEC3, inout xmm3, restore_sse);
+    expand fx_restore_xmm_write(VEC4, inout xmm4, restore_sse);
+    expand fx_restore_xmm_write(VEC5, inout xmm5, restore_sse);
+    expand fx_restore_xmm_write(VEC6, inout xmm6, restore_sse);
+    expand fx_restore_xmm_write(VEC7, inout xmm7, restore_sse);
+    static if long_mode {
+        expand fx_restore_xmm_write(VEC8, inout xmm8, restore_sse);
+        expand fx_restore_xmm_write(VEC9, inout xmm9, restore_sse);
+        expand fx_restore_xmm_write(VEC10, inout xmm10, restore_sse);
+        expand fx_restore_xmm_write(VEC11, inout xmm11, restore_sse);
+        expand fx_restore_xmm_write(VEC12, inout xmm12, restore_sse);
+        expand fx_restore_xmm_write(VEC13, inout xmm13, restore_sse);
+        expand fx_restore_xmm_write(VEC14, inout xmm14, restore_sse);
+        expand fx_restore_xmm_write(VEC15, inout xmm15, restore_sse);
+    }
+    let old_mxcsr = read reg MXCSR : bits<32>;
+    let mxcsr = select(restore_sse, mxcsr, old_mxcsr);
+    write reg MXCSR <- mxcsr : bits<32>;
+    write reg FPU_IP <- ip : bits<64>;
+    write reg FPU_DP <- dp : bits<64>;
+    write reg FPU_OP <- opcode : bits<16>;
+    write reg FPU_CS <- cs : bits<16>;
+    write reg FPU_DS <- ds : bits<16>;
+    let all_known = const 64 : bits<8>;
+    write reg FPU_POINTER_KNOWN_BITS <- all_known : bits<8>;
+    finish fallthrough;
+}
+
+fragment fx_restore_xmm_load(base: value, n: const, guard: bits<1>) -> (xmm) {
+    expand image_byte(base, add(160, mul(16, n))) -> (at);
+    let xmm = load_cond(at, guard) : bits<128>;
+}
+
+fragment fx_restore_xmm_write(xmm: reg, value: inout bits<128>, restore_sse: bits<1>) {
+    let old = read reg xmm : bits<128>;
+    let value = select(restore_sse, value, old);
+    write reg xmm <- value : bits<128>;
+}
+
+// Bit p of the abridged tag word: physical register p is non-empty.
+fragment abridged_nonempty(abridged: bits<8>, p: const) -> (nonempty) {
+    let position = const p : bits<8>;
+    let bit = binop lshr(abridged, position) : bits<8>;
+    let nonempty = trunc(bit) : bits<1>;
+}
+
+// A discarded FXRSTOR image read of byte `at`.
+fragment fx_probe_read(base: value, at: const, w: width) {
+    expand image_byte(base, at) -> (addr);
+    let discarded = load(addr) : bits<w>;
+}
+
+// The read probes, in address order, of every FXRSTOR byte no field reads:
+// the header bytes, MXCSR_MASK, the ST(i) padding, the reserved XMM rows
+// (XMM8-15 outside 64-bit mode), the tail and the software bytes 464..511.
+fragment fx_restore_probes(base: value) {
+    expand fx_probe_read(base, 5, 8);
+    static if rex {
+    } else {
+        expand fx_probe_read(base, 14, 16);
+        expand fx_probe_read(base, 22, 16);
+    }
+    expand fx_probe_read(base, 28, 32);
+    static for n in { 0, 1, 2, 3, 4, 5, 6, 7 } {
+        expand fx_probe_read(base, add(42, mul(16, n)), 16);
+        expand fx_probe_read(base, add(44, mul(16, n)), 32);
+    }
+    static if long_mode {
+    } else {
+        static for row in { 8, 9, 10, 11, 12, 13, 14, 15 } {
+            expand fx_probe_read(base, add(160, mul(16, row)), 128);
+        }
+    }
+    static for row in { 16, 17, 18, 19, 20, 21 } {
+        expand fx_probe_read(base, add(160, mul(16, row)), 128);
+    }
+}
+
+// ───────────────────────────── routes ─────────────────────────────
+
+program FNSTENV_M14_PROT route "FNSTENV.m14.prot" = store_environment(0, 0, 0, 0, 0);
+program FNSTENV_M14_REAL route "FNSTENV.m14.real" = store_environment(0, 0, 1, 0, 0);
+program FNSTENV_M14_SEG route "FNSTENV.m14.seg" = store_environment(0, 0, 0, 1, 0);
+program FNSTENV_M28_PROT route "FNSTENV.m28.prot" = store_environment(1, 0, 0, 0, 0);
+program FNSTENV_M28_REAL route "FNSTENV.m28.real" = store_environment(1, 0, 1, 0, 0);
+program FNSTENV_M28_SEG route "FNSTENV.m28.seg" = store_environment(1, 0, 0, 1, 0);
+program FSTENV_M14_PROT route "FSTENV.m14.prot" = store_environment(0, 0, 0, 0, 1);
+program FSTENV_M14_REAL route "FSTENV.m14.real" = store_environment(0, 0, 1, 0, 1);
+program FSTENV_M14_SEG route "FSTENV.m14.seg" = store_environment(0, 0, 0, 1, 1);
+program FSTENV_M28_PROT route "FSTENV.m28.prot" = store_environment(1, 0, 0, 0, 1);
+program FSTENV_M28_REAL route "FSTENV.m28.real" = store_environment(1, 0, 1, 0, 1);
+program FSTENV_M28_SEG route "FSTENV.m28.seg" = store_environment(1, 0, 0, 1, 1);
+program FNSAVE_M94_PROT route "FNSAVE.m94.prot" = store_environment(0, 1, 0, 0, 0);
+program FNSAVE_M94_REAL route "FNSAVE.m94.real" = store_environment(0, 1, 1, 0, 0);
+program FNSAVE_M94_SEG route "FNSAVE.m94.seg" = store_environment(0, 1, 0, 1, 0);
+program FNSAVE_M108_PROT route "FNSAVE.m108.prot" = store_environment(1, 1, 0, 0, 0);
+program FNSAVE_M108_REAL route "FNSAVE.m108.real" = store_environment(1, 1, 1, 0, 0);
+program FNSAVE_M108_SEG route "FNSAVE.m108.seg" = store_environment(1, 1, 0, 1, 0);
+program FSAVE_M94_PROT route "FSAVE.m94.prot" = store_environment(0, 1, 0, 0, 1);
+program FSAVE_M94_REAL route "FSAVE.m94.real" = store_environment(0, 1, 1, 0, 1);
+program FSAVE_M94_SEG route "FSAVE.m94.seg" = store_environment(0, 1, 0, 1, 1);
+program FSAVE_M108_PROT route "FSAVE.m108.prot" = store_environment(1, 1, 0, 0, 1);
+program FSAVE_M108_REAL route "FSAVE.m108.real" = store_environment(1, 1, 1, 0, 1);
+program FSAVE_M108_SEG route "FSAVE.m108.seg" = store_environment(1, 1, 0, 1, 1);
+program FLDENV_M14_PROT route "FLDENV.m14.prot" = load_environment(0, 0, 0, 0);
+program FLDENV_M14_REAL route "FLDENV.m14.real" = load_environment(0, 0, 1, 0);
+program FLDENV_M14_SEG route "FLDENV.m14.seg" = load_environment(0, 0, 0, 1);
+program FLDENV_M28_PROT route "FLDENV.m28.prot" = load_environment(1, 0, 0, 0);
+program FLDENV_M28_REAL route "FLDENV.m28.real" = load_environment(1, 0, 1, 0);
+program FLDENV_M28_SEG route "FLDENV.m28.seg" = load_environment(1, 0, 0, 1);
+program FRSTOR_M94_PROT route "FRSTOR.m94.prot" = load_environment(0, 1, 0, 0);
+program FRSTOR_M94_REAL route "FRSTOR.m94.real" = load_environment(0, 1, 1, 0);
+program FRSTOR_M94_SEG route "FRSTOR.m94.seg" = load_environment(0, 1, 0, 1);
+program FRSTOR_M108_PROT route "FRSTOR.m108.prot" = load_environment(1, 1, 0, 0);
+program FRSTOR_M108_REAL route "FRSTOR.m108.real" = load_environment(1, 1, 1, 0);
+program FRSTOR_M108_SEG route "FRSTOR.m108.seg" = load_environment(1, 1, 0, 1);
+program FXSAVE route "FXSAVE" = fx_save(0);
+program FXSAVE64 route "FXSAVE64" = fx_save(1);
+program FXRSTOR route "FXRSTOR" = fx_restore(0);
+program FXRSTOR64 route "FXRSTOR64" = fx_restore(1);
+
+// ---------------------------------------------------------------------------
+// Decoder forms
+//
+// One form per iced Code of every state-image row. The image is the one
+// explicit memory operand, addressed through `operand_guest_base` and accessed
+// field by field. Each environment form names the 32-bit-flat protected-mode
+// route of its image size; `x87_projection::state_image_route` selects the
+// `.real`/`.seg` layout per decode mode and segmentation model.
+
+form FNSTENV_M14BYTE for FNSTENV_M14_PROT {
+    decoder "Fnstenv_m14byte";
+    family legacy;
+    modes(16, 32, 64);
+    lowering x87_state_image;
+    operand 0 address mem any : bits<112>;
+    implicit "FPCW" reg read_write x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg read_write x87 : bits<16>;
+    implicit "X87_TOP" reg read_write x87 : bits<3>;
+    implicit "FPU_POINTERS" state read_write;
+}
+form FNSTENV_M28BYTE for FNSTENV_M28_PROT {
+    decoder "Fnstenv_m28byte";
+    family legacy;
+    modes(16, 32, 64);
+    lowering x87_state_image;
+    operand 0 address mem any : bits<224>;
+    implicit "FPCW" reg read_write x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg read_write x87 : bits<16>;
+    implicit "X87_TOP" reg read_write x87 : bits<3>;
+    implicit "FPU_POINTERS" state read_write;
+}
+form FSTENV_M14BYTE for FSTENV_M14_PROT {
+    decoder "Fstenv_m14byte";
+    family legacy;
+    modes(16, 32, 64);
+    lowering x87_state_image;
+    operand 0 address mem any : bits<112>;
+    implicit "FPCW" reg read_write x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg read_write x87 : bits<16>;
+    implicit "X87_TOP" reg read_write x87 : bits<3>;
+    implicit "FPU_POINTERS" state read_write;
+}
+form FSTENV_M28BYTE for FSTENV_M28_PROT {
+    decoder "Fstenv_m28byte";
+    family legacy;
+    modes(16, 32, 64);
+    lowering x87_state_image;
+    operand 0 address mem any : bits<224>;
+    implicit "FPCW" reg read_write x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg read_write x87 : bits<16>;
+    implicit "X87_TOP" reg read_write x87 : bits<3>;
+    implicit "FPU_POINTERS" state read_write;
+}
+form FLDENV_M14BYTE for FLDENV_M14_PROT {
+    decoder "Fldenv_m14byte";
+    family legacy;
+    modes(16, 32, 64);
+    lowering x87_state_image;
+    operand 0 address mem any : bits<112>;
+    implicit "FPCW" reg read_write x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg read_write x87 : bits<16>;
+    implicit "X87_TOP" reg read_write x87 : bits<3>;
+    implicit "FPU_POINTERS" state read_write;
+}
+form FLDENV_M28BYTE for FLDENV_M28_PROT {
+    decoder "Fldenv_m28byte";
+    family legacy;
+    modes(16, 32, 64);
+    lowering x87_state_image;
+    operand 0 address mem any : bits<224>;
+    implicit "FPCW" reg read_write x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg read_write x87 : bits<16>;
+    implicit "X87_TOP" reg read_write x87 : bits<3>;
+    implicit "FPU_POINTERS" state read_write;
+}
+form FNSAVE_M94BYTE for FNSAVE_M94_PROT {
+    decoder "Fnsave_m94byte";
+    family legacy;
+    modes(16, 32, 64);
+    lowering x87_state_image;
+    operand 0 address mem any : bits<752>;
+    implicit "FPCW" reg read_write x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg read_write x87 : bits<16>;
+    implicit "X87_TOP" reg read_write x87 : bits<3>;
+    implicit "X87_STACK" state read_write;
+    implicit "FPU_POINTERS" state read_write;
+}
+form FNSAVE_M108BYTE for FNSAVE_M108_PROT {
+    decoder "Fnsave_m108byte";
+    family legacy;
+    modes(16, 32, 64);
+    lowering x87_state_image;
+    operand 0 address mem any : bits<864>;
+    implicit "FPCW" reg read_write x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg read_write x87 : bits<16>;
+    implicit "X87_TOP" reg read_write x87 : bits<3>;
+    implicit "X87_STACK" state read_write;
+    implicit "FPU_POINTERS" state read_write;
+}
+form FSAVE_M94BYTE for FSAVE_M94_PROT {
+    decoder "Fsave_m94byte";
+    family legacy;
+    modes(16, 32, 64);
+    lowering x87_state_image;
+    operand 0 address mem any : bits<752>;
+    implicit "FPCW" reg read_write x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg read_write x87 : bits<16>;
+    implicit "X87_TOP" reg read_write x87 : bits<3>;
+    implicit "X87_STACK" state read_write;
+    implicit "FPU_POINTERS" state read_write;
+}
+form FSAVE_M108BYTE for FSAVE_M108_PROT {
+    decoder "Fsave_m108byte";
+    family legacy;
+    modes(16, 32, 64);
+    lowering x87_state_image;
+    operand 0 address mem any : bits<864>;
+    implicit "FPCW" reg read_write x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg read_write x87 : bits<16>;
+    implicit "X87_TOP" reg read_write x87 : bits<3>;
+    implicit "X87_STACK" state read_write;
+    implicit "FPU_POINTERS" state read_write;
+}
+form FRSTOR_M94BYTE for FRSTOR_M94_PROT {
+    decoder "Frstor_m94byte";
+    family legacy;
+    modes(16, 32, 64);
+    lowering x87_state_image;
+    operand 0 address mem any : bits<752>;
+    implicit "FPCW" reg read_write x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg read_write x87 : bits<16>;
+    implicit "X87_TOP" reg read_write x87 : bits<3>;
+    implicit "X87_STACK" state read_write;
+    implicit "FPU_POINTERS" state read_write;
+}
+form FRSTOR_M108BYTE for FRSTOR_M108_PROT {
+    decoder "Frstor_m108byte";
+    family legacy;
+    modes(16, 32, 64);
+    lowering x87_state_image;
+    operand 0 address mem any : bits<864>;
+    implicit "FPCW" reg read_write x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
+    implicit "FPTW" reg read_write x87 : bits<16>;
+    implicit "X87_TOP" reg read_write x87 : bits<3>;
+    implicit "X87_STACK" state read_write;
+    implicit "FPU_POINTERS" state read_write;
+}
+form FXSAVE_M512BYTE for FXSAVE {
+    decoder "Fxsave_m512byte";
+    family legacy;
+    modes(16, 32, 64);
+    features(fxsr);
+    lowering x87_state_image;
+    operand 0 address mem any : bits<4096>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read x87 : bits<16>;
+    implicit "FPTW" reg read x87 : bits<16>;
+    implicit "X87_TOP" reg read x87 : bits<3>;
+    implicit "X87_STACK" state read;
+    implicit "FPU_POINTERS" state read;
+    implicit "MXCSR" reg read system : bits<32>;
+    implicit "XMM_REGISTERS" state read;
+}
+form FXSAVE64_M512BYTE for FXSAVE64 {
+    decoder "Fxsave64_m512byte";
+    family legacy;
+    modes(64);
+    features(fxsr);
+    lowering x87_state_image;
+    operand 0 address mem any : bits<4096>;
+    implicit "FPCW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read x87 : bits<16>;
+    implicit "FPTW" reg read x87 : bits<16>;
+    implicit "X87_TOP" reg read x87 : bits<3>;
+    implicit "X87_STACK" state read;
+    implicit "FPU_POINTERS" state read;
+    implicit "MXCSR" reg read system : bits<32>;
+    implicit "XMM_REGISTERS" state read;
+}
+form FXRSTOR_M512BYTE for FXRSTOR {
+    decoder "Fxrstor_m512byte";
+    family legacy;
+    modes(16, 32, 64);
+    features(fxsr);
+    lowering x87_state_image;
+    operand 0 address mem any : bits<4096>;
+    implicit "FPCW" reg write x87 : bits<16>;
+    implicit "FPSW" reg write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+    implicit "X87_STACK" state write;
+    implicit "FPU_POINTERS" state write;
+    // Read too: with FPU_RESTORE_SSE clear the old MXCSR is kept.
+    implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "XMM_REGISTERS" state write;
+}
+form FXRSTOR64_M512BYTE for FXRSTOR64 {
+    decoder "Fxrstor64_m512byte";
+    family legacy;
+    modes(64);
+    features(fxsr);
+    lowering x87_state_image;
+    operand 0 address mem any : bits<4096>;
+    implicit "FPCW" reg write x87 : bits<16>;
+    implicit "FPSW" reg write x87 : bits<16>;
+    implicit "FPTW" reg write x87 : bits<16>;
+    implicit "X87_TOP" reg write x87 : bits<3>;
+    implicit "X87_STACK" state write;
+    implicit "FPU_POINTERS" state write;
+    // Read too: with FPU_RESTORE_SSE clear the old MXCSR is kept.
+    implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "XMM_REGISTERS" state write;
+}

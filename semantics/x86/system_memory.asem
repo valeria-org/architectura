@@ -1,0 +1,754 @@
+language asem 1.0;
+module x86.system_memory;
+import "registers.asem";
+
+// The resolver keeps the 64-suffixed spellings as aliases of the canonical
+// programs below: XSAVE64→XSAVE, XSAVEC64→XSAVEC, XSAVEOPT64→XSAVEOPT,
+// XSAVES64→XSAVES, XRSTOR64→XRSTOR, and XRSTORS64→XRSTORS. They are
+// deliberately not separate Asem routes; each alias must retain its
+// canonical resolver identity.
+
+opaque intrinsic clflush_memory {
+    identity: "x86.clflush";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: cache_maintenance;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic clflushopt_memory {
+    identity: "x86.clflushopt";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: cache_maintenance;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic clwb_memory {
+    identity: "x86.clwb";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: cache_maintenance;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic xsave_memory {
+    identity: "x86.xsave";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, state_selector, state_selector);
+    outputs: ();
+    // Reads the x87/MMX/XMM banks and MXCSR to build the save image (MXCSR at
+    // bytes 24-27 of the FXSAVE area).  Declared as an aggregate read: an empty
+    // list means *absent*, not unknown, and would let a liveness pass delete an
+    // LDMXCSR that determines the stored image.
+    registers: (all_registers read);
+    memory: events {
+        event write {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic xsavec_memory {
+    identity: "x86.xsavec";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, state_selector, state_selector);
+    outputs: ();
+    // Reads the x87/MMX/XMM banks and MXCSR to build the save image (MXCSR at
+    // bytes 24-27 of the FXSAVE area).  Declared as an aggregate read: an empty
+    // list means *absent*, not unknown, and would let a liveness pass delete an
+    // LDMXCSR that determines the stored image.
+    registers: (all_registers read);
+    memory: events {
+        event write {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic xsaveopt_memory {
+    identity: "x86.xsaveopt";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, state_selector, state_selector);
+    outputs: ();
+    // Reads the x87/MMX/XMM banks and MXCSR to build the save image (MXCSR at
+    // bytes 24-27 of the FXSAVE area).  Declared as an aggregate read: an empty
+    // list means *absent*, not unknown, and would let a liveness pass delete an
+    // LDMXCSR that determines the stored image.
+    registers: (all_registers read);
+    memory: events {
+        event write {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic xsaves_memory {
+    identity: "x86.xsaves";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, state_selector, state_selector);
+    outputs: ();
+    // Reads the x87/MMX/XMM banks and MXCSR to build the save image (MXCSR at
+    // bytes 24-27 of the FXSAVE area).  Declared as an aggregate read: an empty
+    // list means *absent*, not unknown, and would let a liveness pass delete an
+    // LDMXCSR that determines the stored image.
+    registers: (all_registers read);
+    memory: events {
+        event write {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic xrstor_memory {
+    identity: "x86.xrstor";
+    revision: 1;
+    reason: external_environment;
+    inputs: (address, state_selector, state_selector);
+    outputs: ();
+    // Conservatively clobber every XRSTOR-managed cell represented by this
+    // register model. The selector and XCR0 decide the actual subset. Other
+    // xstate components (PKRU, MPX, AMX and implementation state) remain
+    // inside this structured boundary rather than falsely clobbering GPRs,
+    // segment state, control registers, or flags.
+    registers: (
+        register(ST0) : bits<80> conservative_clobber,
+        register(ST1) : bits<80> conservative_clobber,
+        register(ST2) : bits<80> conservative_clobber,
+        register(ST3) : bits<80> conservative_clobber,
+        register(ST4) : bits<80> conservative_clobber,
+        register(ST5) : bits<80> conservative_clobber,
+        register(ST6) : bits<80> conservative_clobber,
+        register(ST7) : bits<80> conservative_clobber,
+        register(FPCW) : bits<16> conservative_clobber,
+        register(FPSW) : bits<16> conservative_clobber,
+        register(X87_TOP) : bits<3> conservative_clobber,
+        register(FPTW) : bits<16> conservative_clobber,
+        register(FPU_IP) : bits<64> conservative_clobber,
+        register(FPU_DP) : bits<64> conservative_clobber,
+        register(FPU_OP) : bits<16> conservative_clobber,
+        register(FPU_CS) : bits<16> conservative_clobber,
+        register(FPU_DS) : bits<16> conservative_clobber,
+        register(FPU_POINTER_BITS) : bits<8> conservative_clobber,
+        register(FPU_POINTER_KNOWN_BITS) : bits<8> conservative_clobber,
+        register(MXCSR) : bits<32> conservative_clobber,
+        register(VEC0) : bits<512> conservative_clobber,
+        register(VEC1) : bits<512> conservative_clobber,
+        register(VEC2) : bits<512> conservative_clobber,
+        register(VEC3) : bits<512> conservative_clobber,
+        register(VEC4) : bits<512> conservative_clobber,
+        register(VEC5) : bits<512> conservative_clobber,
+        register(VEC6) : bits<512> conservative_clobber,
+        register(VEC7) : bits<512> conservative_clobber,
+        register(K0) : bits<64> conservative_clobber,
+        register(K1) : bits<64> conservative_clobber,
+        register(K2) : bits<64> conservative_clobber,
+        register(K3) : bits<64> conservative_clobber,
+        register(K4) : bits<64> conservative_clobber,
+        register(K5) : bits<64> conservative_clobber,
+        register(K6) : bits<64> conservative_clobber,
+        register(K7) : bits<64> conservative_clobber,
+        register(SSP) : bits<64> conservative_clobber,
+        register(SHSTK_ENABLED) : bits<1> conservative_clobber
+    );
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    // SDM XRSTOR exceptions: malformed or misaligned xstate is #GP; the
+    // source can fault through paging/segment checks; unavailable xstate is
+    // #NM; unsupported OSXSAVE/encoding state is #UD.
+    faults: may {
+        fault "#GP" trigger alignment class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+        fault "#SS" trigger page class fault condition none;
+        fault "#NM" trigger undefined class fault condition none;
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// The additional vector state exists only in 64-bit mode. Keeping it in a
+// second boundary lets legacy XRSTOR restore its architectural VEC0-7 state
+// without claiming that inaccessible VEC8-31 registers are live.
+opaque intrinsic xrstor_long_state {
+    identity: "x86.xrstor.long_state";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, state_selector);
+    outputs: ();
+    registers: (
+        register(VEC8) : bits<512> conservative_clobber,
+        register(VEC9) : bits<512> conservative_clobber,
+        register(VEC10) : bits<512> conservative_clobber,
+        register(VEC11) : bits<512> conservative_clobber,
+        register(VEC12) : bits<512> conservative_clobber,
+        register(VEC13) : bits<512> conservative_clobber,
+        register(VEC14) : bits<512> conservative_clobber,
+        register(VEC15) : bits<512> conservative_clobber,
+        register(VEC16) : bits<512> conservative_clobber,
+        register(VEC17) : bits<512> conservative_clobber,
+        register(VEC18) : bits<512> conservative_clobber,
+        register(VEC19) : bits<512> conservative_clobber,
+        register(VEC20) : bits<512> conservative_clobber,
+        register(VEC21) : bits<512> conservative_clobber,
+        register(VEC22) : bits<512> conservative_clobber,
+        register(VEC23) : bits<512> conservative_clobber,
+        register(VEC24) : bits<512> conservative_clobber,
+        register(VEC25) : bits<512> conservative_clobber,
+        register(VEC26) : bits<512> conservative_clobber,
+        register(VEC27) : bits<512> conservative_clobber,
+        register(VEC28) : bits<512> conservative_clobber,
+        register(VEC29) : bits<512> conservative_clobber,
+        register(VEC30) : bits<512> conservative_clobber,
+        register(VEC31) : bits<512> conservative_clobber,
+        register(TMM0) : bits<8192> conservative_clobber,
+        register(TMM1) : bits<8192> conservative_clobber,
+        register(TMM2) : bits<8192> conservative_clobber,
+        register(TMM3) : bits<8192> conservative_clobber,
+        register(TMM4) : bits<8192> conservative_clobber,
+        register(TMM5) : bits<8192> conservative_clobber,
+        register(TMM6) : bits<8192> conservative_clobber,
+        register(TMM7) : bits<8192> conservative_clobber
+    );
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic xrstors_memory {
+    identity: "x86.xrstors";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, state_selector, state_selector);
+    outputs: ();
+    // The reserved-MXCSR `#GP(0)` is *not* a named fault here, unlike the one
+    // `mxcsr.asem` declares for LDMXCSR. fxrstor.pdf raises it on the same
+    // condition -- a reserved bit set in the image's MXCSR field -- but LDMXCSR
+    // loads a 32-bit value the program can inspect, whereas the save-area layout
+    // is not modeled at all here, so there is no value to test and a named fault
+    // would be a claim the program cannot back. `faults: unknown` covers it
+    // honestly; a named `#GP` would be more precise and more wrong.
+    // Loads the x87/MMX/XMM banks and MXCSR from the save image.  `all_registers
+    // conservative_clobber` is the only spelling that says "unknown" here: with an
+    // empty list `derive_preserved` reports MXCSR and XMM0-15 preserved across the
+    // restore, which is the `Pattern::Opaque` fallback's own behaviour inverted --
+    // `pattern_opaque` pushes AllArchitecturalState/ConservativeClobber, and
+    // authoring a program supersedes it.
+    registers: (all_registers conservative_clobber);
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+template cache_flush() {
+    let address = effective_address operand 0;
+    opaque () = clflush_memory(address) : bits<1>;
+    finish fallthrough;
+}
+
+template cache_flushopt() {
+    let address = effective_address operand 0;
+    opaque () = clflushopt_memory(address) : bits<1>;
+    finish fallthrough;
+}
+
+template cache_writeback() {
+    let address = effective_address operand 0;
+    opaque () = clwb_memory(address) : bits<1>;
+    finish fallthrough;
+}
+
+template xsave() {
+    let address = effective_address operand 0;
+    let low = read reg RAX : bits<32>;
+    let high = read reg RDX : bits<32>;
+    opaque () = xsave_memory(address, low, high) : bits<1>;
+    finish fallthrough;
+}
+
+template xsavec() {
+    let address = effective_address operand 0;
+    let low = read reg RAX : bits<32>;
+    let high = read reg RDX : bits<32>;
+    opaque () = xsavec_memory(address, low, high) : bits<1>;
+    finish fallthrough;
+}
+
+template xsaveopt() {
+    let address = effective_address operand 0;
+    let low = read reg RAX : bits<32>;
+    let high = read reg RDX : bits<32>;
+    opaque () = xsaveopt_memory(address, low, high) : bits<1>;
+    finish fallthrough;
+}
+
+template xsaves() {
+    let address = effective_address operand 0;
+    let low = read reg RAX : bits<32>;
+    let high = read reg RDX : bits<32>;
+    opaque () = xsaves_memory(address, low, high) : bits<1>;
+    finish fallthrough;
+}
+
+template xrstor() {
+    let address = effective_address operand 0;
+    let low = read reg RAX : bits<32>;
+    let high = read reg RDX : bits<32>;
+    opaque () = xrstor_memory(address, low, high) : bits<1>;
+    static if long_mode {
+        opaque () = xrstor_long_state(low, high) : bits<1>;
+    }
+    finish fallthrough;
+}
+
+template xrstors() {
+    let address = effective_address operand 0;
+    let low = read reg RAX : bits<32>;
+    let high = read reg RDX : bits<32>;
+    opaque () = xrstors_memory(address, low, high) : bits<1>;
+    finish fallthrough;
+}
+
+program CLFLUSH route "CLFLUSH" = cache_flush();
+program CLFLUSHOPT route "CLFLUSHOPT" = cache_flushopt();
+program CLWB route "CLWB" = cache_writeback();
+program XSAVE route "XSAVE" = xsave();
+program XSAVEC route "XSAVEC" = xsavec();
+program XSAVEOPT route "XSAVEOPT" = xsaveopt();
+program XSAVES route "XSAVES" = xsaves();
+program XRSTOR route "XRSTOR" = xrstor();
+program XRSTORS route "XRSTORS" = xrstors();
+
+form CLFLUSH_M8 for CLFLUSH {
+    decoder "Clflush_m8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering cache_flush;
+    operand 0 read mem any : bits<8>;
+}
+form CLFLUSHOPT_M8 for CLFLUSHOPT {
+    decoder "Clflushopt_m8";
+    family legacy;
+    modes(16, 32, 64);
+    features(clflushopt);
+    lowering cache_flush;
+    operand 0 read mem any : bits<8>;
+}
+form CLWB_M8 for CLWB {
+    decoder "Clwb_m8";
+    family legacy;
+    modes(16, 32, 64);
+    features(clwb);
+    lowering cache_flush;
+    operand 0 read mem any : bits<8>;
+}
+
+// XSAVE family; the 64-suffixed (REX.W) decoder identities alias the same programs.
+form XSAVE_MEM for XSAVE {
+    decoder "Xsave_mem";
+    family legacy;
+    modes(16, 32, 64);
+    features(xsave);
+    lowering system_state;
+    // The save area's extent is XCR0/CPUID-dependent; bits<4608> is its fixed
+    // legacy region plus XSAVE header, and the opaque access owns the rest.
+    operand 0 address mem any : bits<4608>;
+    // EDX:EAX is the requested-feature bitmap.
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+form XRSTOR_MEM for XRSTOR {
+    decoder "Xrstor_mem";
+    family legacy;
+    modes(16, 32, 64);
+    features(xsave);
+    lowering system_state;
+    // The save area's extent is XCR0/CPUID-dependent; bits<4608> is its fixed
+    // legacy region plus XSAVE header, and the opaque access owns the rest.
+    operand 0 address mem any : bits<4608>;
+    // EDX:EAX is the requested-feature bitmap.
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+form XSAVEOPT_MEM for XSAVEOPT {
+    decoder "Xsaveopt_mem";
+    family legacy;
+    modes(16, 32, 64);
+    features(xsaveopt);
+    lowering system_state;
+    // The save area's extent is XCR0/CPUID-dependent; bits<4608> is its fixed
+    // legacy region plus XSAVE header, and the opaque access owns the rest.
+    operand 0 address mem any : bits<4608>;
+    // EDX:EAX is the requested-feature bitmap.
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+form XRSTORS_MEM for XRSTORS {
+    decoder "Xrstors_mem";
+    family legacy;
+    modes(16, 32, 64);
+    features(xsaves);
+    lowering system_state;
+    // The save area's extent is XCR0/CPUID-dependent; bits<4608> is its fixed
+    // legacy region plus XSAVE header, and the opaque access owns the rest.
+    operand 0 address mem any : bits<4608>;
+    // EDX:EAX is the requested-feature bitmap.
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+form XSAVEC_MEM for XSAVEC {
+    decoder "Xsavec_mem";
+    family legacy;
+    modes(16, 32, 64);
+    features(xsavec);
+    lowering system_state;
+    // The save area's extent is XCR0/CPUID-dependent; bits<4608> is its fixed
+    // legacy region plus XSAVE header, and the opaque access owns the rest.
+    operand 0 address mem any : bits<4608>;
+    // EDX:EAX is the requested-feature bitmap.
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+form XSAVES_MEM for XSAVES {
+    decoder "Xsaves_mem";
+    family legacy;
+    modes(16, 32, 64);
+    features(xsaves);
+    lowering system_state;
+    // The save area's extent is XCR0/CPUID-dependent; bits<4608> is its fixed
+    // legacy region plus XSAVE header, and the opaque access owns the rest.
+    operand 0 address mem any : bits<4608>;
+    // EDX:EAX is the requested-feature bitmap.
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+form XSAVE64_MEM for XSAVE {
+    decoder "Xsave64_mem";
+    family legacy;
+    modes(64);
+    features(xsave);
+    lowering system_state;
+    // The save area's extent is XCR0/CPUID-dependent; bits<4608> is its fixed
+    // legacy region plus XSAVE header, and the opaque access owns the rest.
+    operand 0 address mem any : bits<4608>;
+    // EDX:EAX is the requested-feature bitmap.
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+form XRSTOR64_MEM for XRSTOR {
+    decoder "Xrstor64_mem";
+    family legacy;
+    modes(64);
+    features(xsave);
+    lowering system_state;
+    // The save area's extent is XCR0/CPUID-dependent; bits<4608> is its fixed
+    // legacy region plus XSAVE header, and the opaque access owns the rest.
+    operand 0 address mem any : bits<4608>;
+    // EDX:EAX is the requested-feature bitmap.
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+form XSAVEOPT64_MEM for XSAVEOPT {
+    decoder "Xsaveopt64_mem";
+    family legacy;
+    modes(64);
+    features(xsaveopt);
+    lowering system_state;
+    // The save area's extent is XCR0/CPUID-dependent; bits<4608> is its fixed
+    // legacy region plus XSAVE header, and the opaque access owns the rest.
+    operand 0 address mem any : bits<4608>;
+    // EDX:EAX is the requested-feature bitmap.
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+form XRSTORS64_MEM for XRSTORS {
+    decoder "Xrstors64_mem";
+    family legacy;
+    modes(64);
+    features(xsaves);
+    lowering system_state;
+    // The save area's extent is XCR0/CPUID-dependent; bits<4608> is its fixed
+    // legacy region plus XSAVE header, and the opaque access owns the rest.
+    operand 0 address mem any : bits<4608>;
+    // EDX:EAX is the requested-feature bitmap.
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+form XSAVEC64_MEM for XSAVEC {
+    decoder "Xsavec64_mem";
+    family legacy;
+    modes(64);
+    features(xsavec);
+    lowering system_state;
+    // The save area's extent is XCR0/CPUID-dependent; bits<4608> is its fixed
+    // legacy region plus XSAVE header, and the opaque access owns the rest.
+    operand 0 address mem any : bits<4608>;
+    // EDX:EAX is the requested-feature bitmap.
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+form XSAVES64_MEM for XSAVES {
+    decoder "Xsaves64_mem";
+    family legacy;
+    modes(64);
+    features(xsaves);
+    lowering system_state;
+    // The save area's extent is XCR0/CPUID-dependent; bits<4608> is its fixed
+    // legacy region plus XSAVE header, and the opaque access owns the rest.
+    operand 0 address mem any : bits<4608>;
+    // EDX:EAX is the requested-feature bitmap.
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}

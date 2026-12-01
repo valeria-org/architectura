@@ -1,0 +1,237 @@
+language asem 1.0;
+module x86.plain_moves;
+
+// Plain whole-register moves: the source is read from operand 1 at the
+// instruction's operand width and written unchanged to operand 0.
+//
+// The MOVNT*/VMOVNT* routes used to share this template. They are not plain
+// moves: a non-temporal access is weakly ordered, and a typed load/store
+// micro-op asserts the ordering guarantee they lack. They now live in
+// `non_temporal.asem` as structured opaque boundaries.
+template plain_move() {
+    let src = read operand 1 : bits<operand_width(0)>;
+    write operand 0 <- src;
+    finish fallthrough;
+}
+
+program MOVAPS route "MOVAPS" = plain_move();
+program VMOVDQA route "VMOVDQA" = plain_move();
+program MOVUPS route "MOVUPS" = plain_move();
+program MOVUPD route "MOVUPD" = plain_move();
+program MOVAPD route "MOVAPD" = plain_move();
+program MOVDQA route "MOVDQA" = plain_move();
+program MOVDQU route "MOVDQU" = plain_move();
+program LDDQU route "LDDQU" = plain_move();
+program VMOVDQU route "VMOVDQU" = plain_move();
+program VLDDQU route "VLDDQU" = plain_move();
+
+// Legacy 128-bit MOVAPS forms.  The load and store encodings are distinct
+// machine forms and retain their decoded operand orientation here.
+form MOVAPS_XMM_XMMM128 for MOVAPS {
+    decoder "Movaps_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    lowering copy;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+
+form MOVAPS_XMMM128_XMM for MOVAPS {
+    decoder "Movaps_xmmm128_xmm";
+    family legacy;
+    modes(16, 32, 64);
+    lowering copy;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+}
+
+// EVEX/legacy/VEX realizations completing decoder-identity coverage.
+form MOVUPS_XMM_XMMM128 for MOVUPS {
+    decoder "Movups_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering copy;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form MOVUPD_XMM_XMMM128 for MOVUPD {
+    decoder "Movupd_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering copy;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form MOVUPS_XMMM128_XMM for MOVUPS {
+    decoder "Movups_xmmm128_xmm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering copy;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+}
+form MOVUPD_XMMM128_XMM for MOVUPD {
+    decoder "Movupd_xmmm128_xmm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering copy;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+}
+form MOVAPD_XMM_XMMM128 for MOVAPD {
+    decoder "Movapd_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering copy;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form MOVAPD_XMMM128_XMM for MOVAPD {
+    decoder "Movapd_xmmm128_xmm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering copy;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+}
+form MOVDQA_XMM_XMMM128 for MOVDQA {
+    decoder "Movdqa_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering copy;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form VMOVDQA_XMM_XMMM128 for VMOVDQA {
+    decoder "VEX_Vmovdqa_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering copy;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form VMOVDQA_YMM_YMMM256 for VMOVDQA {
+    decoder "VEX_Vmovdqa_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering copy;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+}
+form MOVDQU_XMM_XMMM128 for MOVDQU {
+    decoder "Movdqu_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering copy;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form VMOVDQU_XMM_XMMM128 for VMOVDQU {
+    decoder "VEX_Vmovdqu_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering copy;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form VMOVDQU_YMM_YMMM256 for VMOVDQU {
+    decoder "VEX_Vmovdqu_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering copy;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+}
+form MOVDQA_XMMM128_XMM for MOVDQA {
+    decoder "Movdqa_xmmm128_xmm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering copy;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+}
+form VMOVDQA_XMMM128_XMM for VMOVDQA {
+    decoder "VEX_Vmovdqa_xmmm128_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering copy;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+}
+form VMOVDQA_YMMM256_YMM for VMOVDQA {
+    decoder "VEX_Vmovdqa_ymmm256_ymm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering copy;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+}
+form MOVDQU_XMMM128_XMM for MOVDQU {
+    decoder "Movdqu_xmmm128_xmm";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering copy;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+}
+form VMOVDQU_XMMM128_XMM for VMOVDQU {
+    decoder "VEX_Vmovdqu_xmmm128_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering copy;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+}
+form VMOVDQU_YMMM256_YMM for VMOVDQU {
+    decoder "VEX_Vmovdqu_ymmm256_ymm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering copy;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+}
+form LDDQU_XMM_M128 for LDDQU {
+    decoder "Lddqu_xmm_m128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse3);
+    lowering copy;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read mem any : bits<128>;
+}
+form VLDDQU_XMM_M128 for VLDDQU {
+    decoder "VEX_Vlddqu_xmm_m128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering copy;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read mem any : bits<128>;
+}
+form VLDDQU_YMM_M256 for VLDDQU {
+    decoder "VEX_Vlddqu_ymm_m256";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering copy;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read mem any : bits<256>;
+}

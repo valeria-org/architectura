@@ -1,0 +1,796 @@
+language asem 1.0;
+module arm64.sysptr_system_binding;
+
+// Guest-bound system state, transactional memory, timed-wait, hint and GCS
+// operations. The binding receives the exact encoding word, source low/high,
+// PC and next PC. `MRRS` returns a 128-bit system value (written to the
+// destination pair); `MSRR`/`SYSP`/`TLBIP` pass a packed 128-bit pair. GCS
+// callbacks retain stack permission, pointer, token and synchronization
+// effects and fault before explicit results commit. `WFET`/`WFIT` receive the
+// captured absolute timeout and return only when execution may resume. Hints
+// retain their named architectural event (never an unrecognized no-op).
+// TME needs a checkpoint/rollback-capable guest: `TSTART` returns status and
+// the aborted PC (zero on ordinary success) and resumes there; `TCANCEL`
+// returns the outer continuation PC; `TCOMMIT` keeps nesting depth; `TTEST`
+// returns the depth. Each mnemonic has its own binding identity.
+// `archsem_arm64::system_extra` selects the route by mnemonic.
+
+fragment binding_inputs {
+    let word = read operand 0 : bits<32>;
+    let low = read operand 1 : bits<64>;
+    let high = read operand 2 : bits<64>;
+    let pc = const insn_addr : bits<64>;
+    let next_pc = const next_addr : bits<64>;
+}
+
+// GCS state changes, TCOMMIT, timed waits and hints: the binding performs the
+// effect; execution falls through.
+template binding<B: opaque>() {
+    expand binding_inputs;
+    opaque () = B(word, low, high, pc, next_pc) : bits<64>;
+    finish fallthrough;
+}
+
+// TTEST, GCSPOPM, GCSSS2, CHKFEAT: the binding's value goes to the
+// destination GPR.
+template binding_read<B: opaque>() {
+    expand binding_inputs;
+    opaque (value) = B(word, low, high, pc, next_pc) : bits<64>;
+    write operand 3 <- value;
+    finish fallthrough;
+}
+
+// MRRS: a 128-bit system value written to the destination pair.
+template binding_read_pair<B: opaque>() {
+    expand binding_inputs;
+    opaque (value) = B(word, low, high, pc, next_pc) : bits<128>;
+    let half = vec_extract(value, 0) : bits<64>;
+    write operand 3 <- half;
+    let half = vec_extract(value, 1) : bits<64>;
+    write operand 4 <- half;
+    finish fallthrough;
+}
+
+// MSRR, SYSP, TLBIP: the source pair travels as one packed 128-bit value
+// (low register in lane 0).
+template binding_write_pair<B: opaque>() {
+    expand binding_inputs;
+    let low = const 0 : bits<128>;
+    let pair_low @slot(6) = read operand 1 : bits<64>;
+    let low = vec_insert(low, pair_low, 0);
+    let low = vec_insert(low, high, 1);
+    opaque () = B(word, low, high, pc, next_pc) : bits<64>;
+    finish fallthrough;
+}
+
+// TSTART: the status is written only on the ordinary-success path (aborted
+// PC zero); an abort resumes at the returned PC, whose handler observes the
+// outer checkpoint.
+template transaction_start<B: opaque>() {
+    expand binding_inputs;
+    opaque (status, aborted_pc) = B(word, low, high, pc, next_pc) : bits<64>;
+    let zero = const 0 : bits<64>;
+    let pc_test = cmp eq(aborted_pc, zero);
+    when pc_test { write decoded operand 3 <- status : bits<64> parent bits<64> zero_extend; }
+    let pc_test = cmp ne(aborted_pc, zero);
+    branch pc_test to indirect(aborted_pc);
+}
+
+// TCANCEL: continue at the outer continuation PC.
+template transaction_cancel<B: opaque>() {
+    expand binding_inputs;
+    opaque (target) = B(word, low, high, pc, next_pc) : bits<64>;
+    jump indirect(target);
+}
+
+// RPRFM: range metadata in the second source register: [59:38] signed
+// stride, [37:22] count - 1, [21:0] signed length, [63:60] reuse distance.
+// `work`/`aux` are the field-extraction scratch values.
+template range_prefetch<B: opaque>() {
+    expand binding_inputs;
+    let work @slot(10) = const 38 : bits<64>;
+    let stride @slot(6) = binop lshr(low, work) : bits<64>;
+    let stride = trunc(stride) : bits<22>;
+    let stride = sext(stride) : bits<64>;
+    let work = const 22 : bits<64>;
+    let count @slot(7) = binop lshr(low, work) : bits<64>;
+    let count = trunc(count) : bits<16>;
+    let count = zext(count) : bits<64>;
+    let work = const 0 : bits<64>;
+    let length @slot(8) = binop lshr(low, work) : bits<64>;
+    let length = trunc(length) : bits<22>;
+    let length = sext(length) : bits<64>;
+    let work = const 60 : bits<64>;
+    let reuse @slot(9) = binop lshr(low, work) : bits<64>;
+    let reuse = trunc(reuse) : bits<4>;
+    let reuse = zext(reuse) : bits<64>;
+    let work = const 1 : bits<64>;
+    let count = binop add(count, work) : bits<64>;
+    // Reuse distance d = 0 is unlimited (all ones); otherwise it is
+    // 32 KiB << ((15 - d) & 15) bytes.
+    let work = const 15 : bits<64>;
+    let work = binop sub(work, reuse) : bits<64>;
+    let aux @slot(11) = const 15 : bits<64>;
+    let work = binop and(work, aux) : bits<64>;
+    let aux = const 32768 : bits<64>;
+    let work = binop shl(aux, work) : bits<64>;
+    let aux = const 0 : bits<64>;
+    let aux = cmp eq(reuse, aux);
+    let reuse = const -1 : bits<64>;
+    let reuse = select(aux, reuse, work);
+    opaque () = B(word, high, length, stride, count, reuse) : bits<64>;
+    finish fallthrough;
+}
+
+opaque intrinsic mrrs_binding {
+    identity: "aarch64.system.mrrs.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic msrr_binding {
+    identity: "aarch64.system.msrr.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic sysp_binding {
+    identity: "aarch64.system.sysp.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic tlbip_binding {
+    identity: "aarch64.system.tlbip.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic tstart_binding {
+    identity: "aarch64.system.tstart.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic tcancel_binding {
+    identity: "aarch64.system.tcancel.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic ttest_binding {
+    identity: "aarch64.system.ttest.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic gcspopm_binding {
+    identity: "aarch64.system.gcspopm.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic gcsss2_binding {
+    identity: "aarch64.system.gcsss2.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic chkfeat_binding {
+    identity: "aarch64.system.chkfeat.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic tcommit_binding {
+    identity: "aarch64.system.tcommit.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic gcspushm_binding {
+    identity: "aarch64.system.gcspushm.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic gcsss1_binding {
+    identity: "aarch64.system.gcsss1.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic gcspushx_binding {
+    identity: "aarch64.system.gcspushx.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic gcspopx_binding {
+    identity: "aarch64.system.gcspopx.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic gcspopcx_binding {
+    identity: "aarch64.system.gcspopcx.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic gcsb_binding {
+    identity: "aarch64.system.gcsb.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic gcsstr_binding {
+    identity: "aarch64.system.gcsstr.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic gcssttr_binding {
+    identity: "aarch64.system.gcssttr.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic wfet_binding {
+    identity: "aarch64.system.wfet.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic wfit_binding {
+    identity: "aarch64.system.wfit.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic tsb_binding {
+    identity: "aarch64.system.tsb.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic stshh_binding {
+    identity: "aarch64.system.stshh.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic shuh_binding {
+    identity: "aarch64.system.shuh.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic stcph_binding {
+    identity: "aarch64.system.stcph.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic dgh_binding {
+    identity: "aarch64.system.dgh.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic clrbhb_binding {
+    identity: "aarch64.system.clrbhb.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic rprfm_binding {
+    identity: "aarch64.system.rprfm.binding";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+program MRRS @slots(12) @identity("aarch64.system.mrrs.binding") route "MRRS" = binding_read_pair<mrrs_binding>();
+program MSRR @slots(12) @identity("aarch64.system.msrr.binding") route "MSRR" = binding_write_pair<msrr_binding>();
+program SYSP @slots(12) @identity("aarch64.system.sysp.binding") route "SYSP" = binding_write_pair<sysp_binding>();
+program TLBIP @slots(12) @identity("aarch64.system.tlbip.binding") route "TLBIP" = binding_write_pair<tlbip_binding>();
+program TSTART @slots(12) @identity("aarch64.system.tstart.binding") route "TSTART" = transaction_start<tstart_binding>();
+program TCANCEL @slots(12) @identity("aarch64.system.tcancel.binding") route "TCANCEL" = transaction_cancel<tcancel_binding>();
+program TTEST @slots(12) @identity("aarch64.system.ttest.binding") route "TTEST" = binding_read<ttest_binding>();
+program GCSPOPM @slots(12) @identity("aarch64.system.gcspopm.binding") route "GCSPOPM" = binding_read<gcspopm_binding>();
+program GCSSS2 @slots(12) @identity("aarch64.system.gcsss2.binding") route "GCSSS2" = binding_read<gcsss2_binding>();
+program CHKFEAT @slots(12) @identity("aarch64.system.chkfeat.binding") route "CHKFEAT" = binding_read<chkfeat_binding>();
+program TCOMMIT @slots(12) @identity("aarch64.system.tcommit.binding") route "TCOMMIT" = binding<tcommit_binding>();
+program GCSPUSHM @slots(12) @identity("aarch64.system.gcspushm.binding") route "GCSPUSHM" = binding<gcspushm_binding>();
+program GCSSS1 @slots(12) @identity("aarch64.system.gcsss1.binding") route "GCSSS1" = binding<gcsss1_binding>();
+program GCSPUSHX @slots(12) @identity("aarch64.system.gcspushx.binding") route "GCSPUSHX" = binding<gcspushx_binding>();
+program GCSPOPX @slots(12) @identity("aarch64.system.gcspopx.binding") route "GCSPOPX" = binding<gcspopx_binding>();
+program GCSPOPCX @slots(12) @identity("aarch64.system.gcspopcx.binding") route "GCSPOPCX" = binding<gcspopcx_binding>();
+program GCSB @slots(12) @identity("aarch64.system.gcsb.binding") route "GCSB" = binding<gcsb_binding>();
+program GCSSTR @slots(12) @identity("aarch64.system.gcsstr.binding") route "GCSSTR" = binding<gcsstr_binding>();
+program GCSSTTR @slots(12) @identity("aarch64.system.gcssttr.binding") route "GCSSTTR" = binding<gcssttr_binding>();
+program WFET @slots(12) @identity("aarch64.system.wfet.binding") route "WFET" = binding<wfet_binding>();
+program WFIT @slots(12) @identity("aarch64.system.wfit.binding") route "WFIT" = binding<wfit_binding>();
+program TSB @slots(12) @identity("aarch64.system.tsb.binding") route "TSB" = binding<tsb_binding>();
+program STSHH @slots(12) @identity("aarch64.system.stshh.binding") route "STSHH" = binding<stshh_binding>();
+program SHUH @slots(12) @identity("aarch64.system.shuh.binding") route "SHUH" = binding<shuh_binding>();
+program STCPH @slots(12) @identity("aarch64.system.stcph.binding") route "STCPH" = binding<stcph_binding>();
+program DGH @slots(12) @identity("aarch64.system.dgh.binding") route "DGH" = binding<dgh_binding>();
+program CLRBHB @slots(12) @identity("aarch64.system.clrbhb.binding") route "CLRBHB" = binding<clrbhb_binding>();
+program RPRFM @slots(12) @identity("aarch64.system.rprfm.binding") route "RPRFM" = range_prefetch<rprfm_binding>();

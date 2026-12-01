@@ -1,0 +1,1720 @@
+language asem 1.0;
+module x86.scalar_shifts_bitops;
+
+// Exact scalar x86 shift, rotate, double-shift, and bit-test programs.
+//
+// These are deliberately written as straight-line typed Asem.  The safe-count
+// selects keep every candidate shift total for eager backends while preserving
+// the old VM action stream: the architectural result/flag choice is selected
+// only after the candidate operation has been materialized.
+//
+// Every flag tail below is one `flags` block: the read-flag/select/write-flag
+// quartet the hand-written form repeated per flag collapses into one arm per
+// flag, and the block's coverage check rejects an accidentally-omitted flag.
+// `zf`/`sf`/`pf` come from the role-derived primitives over the family's
+// deterministic pre-select result value (never over a value that may itself be
+// an independent `unspecified` choice, so an undefined flag stays its own
+// fresh choice rather than being entangled with the result's). Families that
+// only ever touch a subset of the six status flags (`rotate`, `rotate_carry`,
+// `bt_*`) give the untouched flags to `rest <- preserve;`, left unguarded so it
+// emits no effect at all — matching the hand-written form, which never wrote
+// them either.
+
+template scalar_shift<Op: binop>(is_left: width, is_sar: width, is_shr: width) {
+    let source = read operand 0 : bits<dst_width>;
+    let count_source = read operand 1 : bits<dst_width>;
+    let source_with_zero = snapshot(source) : bits<dst_width>;
+    static if dst_width_eq(64) {
+        let count_mask = const 63 : bits<dst_width>;
+    } else {
+        let count_mask = const 31 : bits<dst_width>;
+    }
+    let masked_count = binop and(count_source, count_mask) : bits<dst_width>;
+    let zero = const 0 : bits<dst_width>;
+    let count_nonzero = cmp ne(masked_count, zero);
+    let width = const dst_width : bits<dst_width>;
+    let count_in_range = cmp ult(masked_count, width);
+    // Keep the carry predicate's own value slot. The action recorder uses
+    // the same value counter to assign the observable flag-choice IDs below.
+    let carry_in_range = cmp ult(masked_count, width);
+    let safe_count = select(count_in_range, masked_count, zero);
+    let shifted = binop Op(source_with_zero, safe_count) : bits<dst_width>;
+    let last_index = const sub(dst_width, 1) : bits<dst_width>;
+    let sign_fill_candidate = binop ashr(source_with_zero, last_index) : bits<dst_width>;
+    static if is_sar {
+        let sign_fill = snapshot(sign_fill_candidate) : bits<dst_width>;
+    } else {
+        let sign_fill = snapshot(zero) : bits<dst_width>;
+    }
+    let result = select(count_in_range, shifted, sign_fill);
+    write operand 0 <- result;
+    let one = const 1 : bits<dst_width>;
+    let safe_last_count = select(count_in_range, masked_count, width);
+    let safe_last_index = select(count_nonzero, safe_last_count, one);
+    let right_index = binop sub(safe_last_index, one) : bits<dst_width>;
+    let left_index = binop sub(width, safe_last_index) : bits<dst_width>;
+    static if is_left {
+        let carry_index = snapshot(left_index) : bits<dst_width>;
+    } else {
+        let carry_index = snapshot(right_index) : bits<dst_width>;
+    }
+    // The computed bit index can walk out of range for a degenerate count; clamp
+    // it to a known-in-range index before it ever reaches a shift amount.
+    let carry_index_in_range = cmp ult(carry_index, width);
+    let carry_index = select(carry_index_in_range, carry_index, zero);
+    let carry_value = binop lshr(source_with_zero, carry_index) : bits<dst_width>;
+    let carry_bit_value = binop and(carry_value, one) : bits<dst_width>;
+    let shifted_carry = trunc(carry_bit_value) : bits<1>;
+    // Intel SDM Vol. 2, SAL/SAR/SHL/SHR, Flags Affected: logical shifts
+    // leave CF unspecified when the masked count reaches or exceeds the width.
+    // AMD APM Vol. 3 describes the last shifted-out bit there, which is one
+    // permitted choice for this shared x86 model. SAR keeps shifting the sign.
+    let carry_defined = binop and(count_nonzero, carry_in_range) : bits<1>;
+    static if is_sar {
+        let carry_defined_for_sar = snapshot(count_nonzero) : bits<1>;
+    } else {
+        let carry_defined_for_sar = snapshot(carry_defined) : bits<1>;
+    }
+    let carry_unspecified = choose unspecified : bits<1>;
+    let carry_candidate = select(carry_defined_for_sar, shifted_carry, carry_unspecified);
+    let count_is_one = cmp eq(masked_count, one);
+    let source_negative = cmp slt(source_with_zero, zero);
+    // `sf` is the sign of `result`, which is exactly the value the hand-written
+    // shl-overflow recipe (`xor(sign_result, shifted_carry)`) read; sharing it
+    // here means one MSB extraction instead of two.
+    // The overflow rule differs per direction, and the direction is a template
+    // parameter, so pick the whole block here rather than emitting a `select`
+    // on a constant.
+    //
+    // OF is defined only for a masked count of one; above one it is
+    // undefined (SDM) and its own `unspecified` choice. Intel hybrid parts
+    // disagree there: a Lion Cove P-core gives SHL `msb(src) ^ src[w-2]` and
+    // SHR `msb(src)`, a Skymont E-core gives SHL `msb(result) ^ CF` and SHR 0
+    // (both clear it after SAR), so no fixed formula is right on every core.
+    static if is_left {
+        flags over(result: result, a: source_with_zero, b: masked_count) : bits<dst_width>
+        when count_nonzero
+        {
+            zero      <- zf;
+            sign      <- sf;
+            parity    <- pf;
+            carry     <- carry_candidate;
+            overflow  <- select(count_is_one, xor(sf, shifted_carry), undefined);
+            aux_carry <- undefined;
+        }
+    } else {
+        static if is_shr {
+            flags over(result: result, a: source_with_zero, b: masked_count) : bits<dst_width>
+            when count_nonzero
+            {
+                zero      <- zf;
+                sign      <- sf;
+                parity    <- pf;
+                carry     <- carry_candidate;
+                overflow  <- select(count_is_one, source_negative, undefined);
+                aux_carry <- undefined;
+            }
+        } else {
+            let overflow_clear = const 0 : bits<1>;
+            flags over(result: result, a: source_with_zero, b: masked_count) : bits<dst_width>
+            when count_nonzero
+            {
+                zero      <- zf;
+                sign      <- sf;
+                parity    <- pf;
+                carry     <- carry_candidate;
+                overflow  <- select(count_is_one, overflow_clear, undefined);
+                aux_carry <- undefined;
+            }
+        }
+    }
+    finish fallthrough;
+}
+
+program SHL route "SHL" = scalar_shift<shl>(1, 0, 0);
+program SAL route "SAL" = scalar_shift<shl>(1, 0, 0);
+program SHR route "SHR" = scalar_shift<lshr>(0, 0, 1);
+program SAR route "SAR" = scalar_shift<ashr>(0, 1, 0);
+
+template double_shift(is_left: width) {
+    let dst = read operand 0 : bits<dst_width>;
+    let source = read operand 1 : bits<dst_width>;
+    let count_source = read operand 2 : bits<dst_width>;
+    let dst_with_zero = snapshot(dst) : bits<dst_width>;
+    static if dst_width_eq(64) {
+        let count_mask = const 63 : bits<dst_width>;
+    } else {
+        let count_mask = const 31 : bits<dst_width>;
+    }
+    let masked_count = binop and(count_source, count_mask) : bits<dst_width>;
+    let zero = const 0 : bits<dst_width>;
+    let count_nonzero = cmp ne(masked_count, zero);
+    let width = const dst_width : bits<dst_width>;
+    let count_inclusive = cmp ule(masked_count, width);
+    let count_active = binop and(count_nonzero, count_inclusive) : bits<1>;
+    // SHLD keeps the high half of `dst:source`, SHRD the low half of
+    // `source:dst` — a funnel shift either way. This used to zero-extend both
+    // operands to double width, build both concatenations, shift both ways and
+    // truncate back.
+    static if is_left {
+        let funnel = funnel_shift left(dst_with_zero, source, masked_count) : bits<dst_width>;
+    } else {
+        let funnel = funnel_shift right(source, dst_with_zero, masked_count) : bits<dst_width>;
+    }
+    // A count equal to the operand size is architecturally defined (only the
+    // 16-bit form can reach it, since the count is masked to five bits) and
+    // yields `source` in both directions. `funnel_shift` reduces its count
+    // modulo the width, so that case is selected explicitly.
+    let count_is_width = cmp eq(masked_count, width);
+    let shifted_result = select(count_is_width, source, funnel);
+    let unspecified_result = choose unspecified : bits<dst_width>;
+    let result = select(count_inclusive, shifted_result, unspecified_result);
+    write operand 0 <- result;
+    let one = const 1 : bits<dst_width>;
+    let flag_count = select(count_active, masked_count, one);
+    static if is_left {
+        let flag_index = binop sub(width, flag_count) : bits<dst_width>;
+    } else {
+        let flag_index = binop sub(flag_count, one) : bits<dst_width>;
+    }
+    let flag_index_in_range = cmp ult(flag_index, width);
+    let flag_index = select(flag_index_in_range, flag_index, zero);
+    let carry_value = binop lshr(dst_with_zero, flag_index) : bits<dst_width>;
+    let carry_value_masked = binop and(carry_value, one) : bits<dst_width>;
+    let shifted_carry = trunc(carry_value_masked) : bits<1>;
+    let count_is_one = cmp eq(masked_count, one);
+    let source_negative = cmp slt(dst_with_zero, zero);
+    // Every ZF/SF/PF/OF arm below is derived from `shifted_result` — the
+    // deterministic pre-select value — rather than `result`, which the
+    // overshift branch makes an independent `unspecified` choice. Deriving a
+    // flag from that choice would entangle two unrelated undefined picks
+    // instead of giving the flag its own, matching the hand-written form's
+    // separate `choose unspecified` per flag.
+    flags over(result: shifted_result, a: dst_with_zero, b: masked_count) : bits<dst_width>
+    when count_nonzero
+    {
+        carry     <- select(count_active, shifted_carry, undefined);
+        sign      <- select(count_inclusive, sf, undefined);
+        zero      <- select(count_inclusive, zf, undefined);
+        parity    <- select(count_inclusive, pf, undefined);
+        aux_carry <- undefined;
+        overflow  <- select(count_is_one, xor(source_negative, sf), undefined);
+    }
+    finish fallthrough;
+}
+
+program SHLD route "SHLD" = double_shift(1);
+program SHRD route "SHRD" = double_shift(0);
+
+template rotate<Rot: binop>(is_left: width) {
+    let source = read operand 0 : bits<dst_width>;
+    let count_source = read operand 1 : bits<dst_width>;
+    static if dst_width_eq(64) {
+        let count_mask = const 63 : bits<dst_width>;
+    } else {
+        let count_mask = const 31 : bits<dst_width>;
+    }
+    let masked_count = binop and(count_source, count_mask) : bits<dst_width>;
+    let width = const dst_width : bits<dst_width>;
+    let effective_count = binop urem(masked_count, width) : bits<dst_width>;
+    let zero = const 0 : bits<dst_width>;
+    let one = const 1 : bits<dst_width>;
+    let result = binop Rot(source, effective_count) : bits<dst_width>;
+    write operand 0 <- result;
+    let masked_nonzero = cmp ne(masked_count, zero);
+    let result_low = binop and(result, one) : bits<dst_width>;
+    let result_cf_left = trunc(result_low) : bits<1>;
+    let top_bit_index = const sub(dst_width, 1) : bits<dst_width>;
+    let result_top = binop lshr(result, top_bit_index) : bits<dst_width>;
+    let result_cf_right = trunc(result_top) : bits<1>;
+    let count_is_one = cmp eq(masked_count, one);
+    let second_top_index = const sub(dst_width, 2) : bits<dst_width>;
+    let result_second_top = binop lshr(result, second_top_index) : bits<dst_width>;
+    let result_second_top_bit = trunc(result_second_top) : bits<1>;
+    // ROL/ROR never touch ZF/SF/PF/AF architecturally, so only CF and OF get an
+    // arm; `rest <- preserve;` is left unguarded and therefore emits no effect
+    // at all, matching the hand-written form which never wrote them either.
+    static if is_left {
+        flags {
+            carry     <- result_cf_left when masked_nonzero;
+            overflow  <- select(count_is_one,
+                            xor(result_cf_right, result_cf_left),
+                            undefined) when masked_nonzero;
+            rest      <- preserve;
+        }
+    } else {
+        flags {
+            carry     <- result_cf_right when masked_nonzero;
+            overflow  <- select(count_is_one,
+                            xor(result_cf_right, result_second_top_bit),
+                            undefined) when masked_nonzero;
+            rest      <- preserve;
+        }
+    }
+    finish fallthrough;
+}
+
+program ROL route "ROL" = rotate<rol>(1);
+program ROR route "ROR" = rotate<ror>(0);
+
+template rotate_carry(is_left: width) {
+    let source = read operand 0 : bits<dst_width>;
+    let count_source = read operand 1 : bits<dst_width>;
+    let old_carry = read flag carry;
+    let source_with_zero = snapshot(source) : bits<dst_width>;
+    let carry_with_zero = snapshot(old_carry) : bits<1>;
+    static if dst_width_eq(64) {
+        let count_mask = const 63 : bits<dst_width>;
+    } else {
+        let count_mask = const 31 : bits<dst_width>;
+    }
+    let masked_count = binop and(count_source, count_mask) : bits<dst_width>;
+    let field_width = const add(dst_width, 1) : bits<dst_width>;
+    let effective_count = binop urem(masked_count, field_width) : bits<dst_width>;
+    let zero = const 0 : bits<dst_width>;
+    let effective_nonzero = cmp ne(effective_count, zero);
+    let one = const 1 : bits<dst_width>;
+    let safe_count = select(effective_nonzero, effective_count, one);
+    let wide_count = zext(safe_count) : bits<dst_width_x2>;
+    let wide_source = zext(source_with_zero) : bits<dst_width_x2>;
+    let wide_carry = zext(carry_with_zero) : bits<dst_width_x2>;
+    let width_wide = const dst_width : bits<dst_width_x2>;
+    let carry_shifted = binop shl(wide_carry, width_wide) : bits<dst_width_x2>;
+    let field = binop or(carry_shifted, wide_source) : bits<dst_width_x2>;
+    let field_width_wide = const add(dst_width, 1) : bits<dst_width_x2>;
+    let left_count = binop sub(field_width_wide, wide_count) : bits<dst_width_x2>;
+    static if is_left {
+        let shifted = binop shl(field, wide_count) : bits<dst_width_x2>;
+        let unshifted = binop lshr(field, left_count) : bits<dst_width_x2>;
+    } else {
+        let shifted = binop lshr(field, wide_count) : bits<dst_width_x2>;
+        let unshifted = binop shl(field, left_count) : bits<dst_width_x2>;
+    }
+    let rotated = binop or(shifted, unshifted) : bits<dst_width_x2>;
+    let one_wide = const 1 : bits<dst_width_x2>;
+    let field_mask_shift = binop shl(one_wide, field_width_wide) : bits<dst_width_x2>;
+    let field_mask = binop sub(field_mask_shift, one_wide) : bits<dst_width_x2>;
+    let masked_rotated = binop and(rotated, field_mask) : bits<dst_width_x2>;
+    let field_result = select(effective_nonzero, masked_rotated, field);
+    let result = trunc(field_result) : bits<dst_width>;
+    write operand 0 <- result;
+    let shifted_carry = binop lshr(field_result, width_wide) : bits<dst_width_x2>;
+    let shifted_carry_bit = trunc(shifted_carry) : bits<1>;
+    let masked_is_one = cmp eq(masked_count, one);
+    let result_top_index = const sub(dst_width, 1) : bits<dst_width>;
+    let result_top = binop lshr(result, result_top_index) : bits<dst_width>;
+    let result_top_bit = trunc(result_top) : bits<1>;
+    let source_top = binop lshr(source_with_zero, result_top_index) : bits<dst_width>;
+    let source_top_bit = trunc(source_top) : bits<1>;
+    // RCL/RCR, like ROL/ROR, only ever set CF and OF. CF's "prior value" arm is
+    // exactly `carry_with_zero` (the flag read at entry) — the block's own
+    // guarded-preserve read produces the same value, one read instead of two.
+    //
+    // OF is affected whenever the *masked* count is nonzero: defined for a
+    // masked count of one, undefined above it — including a masked count such
+    // as 9 or 18 (8-bit) or 17 (16-bit) whose rotation modulo the field width is
+    // zero, so OF is an unspecified choice there rather than left unchanged.
+    let masked_nonzero = cmp ne(masked_count, zero);
+    static if is_left {
+        flags {
+            carry     <- shifted_carry_bit when effective_nonzero;
+            overflow  <- select(masked_is_one,
+                            xor(result_top_bit, shifted_carry_bit),
+                            undefined) when masked_nonzero;
+            rest      <- preserve;
+        }
+    } else {
+        flags {
+            carry     <- shifted_carry_bit when effective_nonzero;
+            overflow  <- select(masked_is_one,
+                            xor(source_top_bit, carry_with_zero),
+                            undefined) when masked_nonzero;
+            rest      <- preserve;
+        }
+    }
+    finish fallthrough;
+}
+
+program RCL route "RCL" = rotate_carry(1);
+program RCR route "RCR" = rotate_carry(0);
+
+// BT/BTS/BTR/BTC. A register or immediate bit offset applied to a register
+// destination, and an immediate offset applied to memory, select a bit of the
+// decoded operand: the offset is masked to the operand width.
+//
+// A register bit offset applied to memory is a *signed* index into a bit
+// string (SDM BT, Table 3-2): the word holding the bit is at
+// `EA + (opsize/8) * (offset SAR log2(opsize))`. The word displacement is
+// computed at the operand width, where the signed offset lives, and only then
+// sign-extended (or truncated) to the instruction's address size for the add,
+// so the sum wraps at the address size. Resizing the offset to the address width first
+// would lose its high bits whenever the operand is wider than the address —
+// `BT r/m32, r32` in real mode reached EA instead of EA + 0x2000 for an offset
+// of 0x10000.
+fragment bit_string_word_address(index_source: value) -> (word_address) {
+    static if dst_width_eq(16) {
+        let word_shift = const 4 : bits<dst_width>;
+        let byte_shift = const 1 : bits<dst_width>;
+    } else {
+        static if dst_width_eq(32) {
+            let word_shift = const 5 : bits<dst_width>;
+            let byte_shift = const 2 : bits<dst_width>;
+        } else {
+            let word_shift = const 6 : bits<dst_width>;
+            let byte_shift = const 3 : bits<dst_width>;
+        }
+    }
+    let word_index = binop ashr(index_source, word_shift) : bits<dst_width>;
+    let byte_offset = binop shl(word_index, byte_shift) : bits<dst_width>;
+    let word_address = bit_string_add_at_address_size(byte_offset);
+}
+
+// `word_address = EA + byte_offset`, wrapped at the instruction's address size
+// (16/32/64, including a 67h override), not at the mode width. The add runs on
+// the segment offset; a flat-model FS/GS base is added back afterwards.
+fragment bit_string_add_at_address_size(byte_offset: value) -> (word_address) {
+    let address_offset = vec_resize signed(byte_offset) from(dst_width) lanes(address_size, 1);
+    let offset = effective_offset operand 0;
+    let address = effective_address operand 0;
+    let segment_base = binop sub(address, offset) : bits<addr_width>;
+    let offset_narrow = vec_resize unsigned(offset) from(addr_width) lanes(address_size, 1);
+    let moved = binop add(offset_narrow, address_offset) : bits<address_size>;
+    let moved_wide = vec_resize unsigned(moved) from(address_size) lanes(addr_width, 1);
+    let word_address = binop add(moved_wide, segment_base) : bits<addr_width>;
+}
+
+// The tested bit becomes CF; ZF is unaffected; OF, SF, AF and PF are undefined
+// for every form (SDM BT/BTS/BTR/BTC), including the memory bit-string forms,
+// whose OF used to be hard-coded clear.
+fragment bit_test_flags(value: value, bit_index: value) {
+    let shifted = binop lshr(value, bit_index) : bits<dst_width>;
+    let one = const 1 : bits<dst_width>;
+    let selected = binop and(shifted, one) : bits<dst_width>;
+    let zero = const 0 : bits<dst_width>;
+    let carry = cmp ne(selected, zero);
+    flags {
+        carry     <- carry;
+        overflow  <- undefined;
+        sign      <- undefined;
+        aux_carry <- undefined;
+        parity    <- undefined;
+        rest      <- preserve;
+    }
+}
+
+// `Op` combines the old word with the selected bit's mask: `or` sets it (BTS),
+// `andnot` clears it (BTR), `xor` complements it (BTC). BT (`modifies` 0)
+// writes nothing.
+template bit_test<Op: binop>(modifies: width) {
+    let index_source = read operand 1 : bits<dst_width>;
+    let width_mask = const sub(dst_width, 1) : bits<dst_width>;
+    let bit_index = binop and(index_source, width_mask) : bits<dst_width>;
+    let mask_one = const 1 : bits<dst_width>;
+    let bit_mask = binop shl(mask_one, bit_index) : bits<dst_width>;
+    static if operand_is_memory(0) {
+        static if operand_is_register(1) {
+            let word_address = bit_string_word_address(index_source);
+            let value = load(word_address) : bits<dst_width>;
+            static if modifies {
+                let updated = binop Op(value, bit_mask) : bits<dst_width>;
+                store(word_address, updated);
+            }
+            expand bit_test_flags(value, bit_index);
+            finish fallthrough;
+        } else {
+            let value = read operand 0 : bits<dst_width>;
+            static if modifies {
+                let updated = binop Op(value, bit_mask) : bits<dst_width>;
+                write operand 0 <- updated;
+            }
+            expand bit_test_flags(value, bit_index);
+            finish fallthrough;
+        }
+    } else {
+        let value = read operand 0 : bits<dst_width>;
+        static if modifies {
+            let updated = binop Op(value, bit_mask) : bits<dst_width>;
+            write operand 0 <- updated;
+        }
+        expand bit_test_flags(value, bit_index);
+        finish fallthrough;
+    }
+}
+
+program BT route "BT" = bit_test<or>(0);
+program BTS route "BTS" = bit_test<or>(1);
+program BTR route "BTR" = bit_test<andnot>(1);
+program BTC route "BTC" = bit_test<xor>(1);
+
+ // Scalar shift/rotate immediate and CL forms.  The opcode-specific count=1
+ // encodings are listed separately below and constrain their encoded immediate
+ // to the architectural constant one.
+ form SHL_RM8_IMM8 for SHL {
+     decoder "Shl_rm8_imm8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SHL_RM8_CL for SHL {
+     decoder "Shl_rm8_CL";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SHL_RM16_IMM8 for SHL {
+     decoder "Shl_rm16_imm8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SHL_RM16_CL for SHL {
+     decoder "Shl_rm16_CL";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SHL_RM32_IMM8 for SHL {
+     decoder "Shl_rm32_imm8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SHL_RM32_CL for SHL {
+     decoder "Shl_rm32_CL";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SHL_RM64_IMM8 for SHL {
+     decoder "Shl_rm64_imm8";
+     family legacy;
+     modes(64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<64>;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SHL_RM64_CL for SHL {
+     decoder "Shl_rm64_CL";
+     family legacy;
+     modes(64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<64>;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SHR_RM8_IMM8 for SHR {
+     decoder "Shr_rm8_imm8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SHR_RM8_CL for SHR {
+     decoder "Shr_rm8_CL";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SHR_RM16_IMM8 for SHR {
+     decoder "Shr_rm16_imm8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SHR_RM16_CL for SHR {
+     decoder "Shr_rm16_CL";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SHR_RM32_IMM8 for SHR {
+     decoder "Shr_rm32_imm8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SHR_RM32_CL for SHR {
+     decoder "Shr_rm32_CL";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SHR_RM64_IMM8 for SHR {
+     decoder "Shr_rm64_imm8";
+     family legacy;
+     modes(64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<64>;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SHR_RM64_CL for SHR {
+     decoder "Shr_rm64_CL";
+     family legacy;
+     modes(64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<64>;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SAR_RM8_IMM8 for SAR {
+     decoder "Sar_rm8_imm8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SAR_RM8_CL for SAR {
+     decoder "Sar_rm8_CL";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SAR_RM16_IMM8 for SAR {
+     decoder "Sar_rm16_imm8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SAR_RM16_CL for SAR {
+     decoder "Sar_rm16_CL";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SAR_RM32_IMM8 for SAR {
+     decoder "Sar_rm32_imm8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SAR_RM32_CL for SAR {
+     decoder "Sar_rm32_CL";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SAR_RM64_IMM8 for SAR {
+     decoder "Sar_rm64_imm8";
+     family legacy;
+     modes(64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<64>;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SAR_RM64_CL for SAR {
+     decoder "Sar_rm64_CL";
+     family legacy;
+     modes(64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<64>;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form ROL_RM8_IMM8 for ROL {
+     decoder "Rol_rm8_imm8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form ROL_RM8_CL for ROL {
+     decoder "Rol_rm8_CL";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form ROL_RM16_IMM8 for ROL {
+     decoder "Rol_rm16_imm8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form ROL_RM16_CL for ROL {
+     decoder "Rol_rm16_CL";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form ROL_RM32_IMM8 for ROL {
+     decoder "Rol_rm32_imm8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form ROL_RM32_CL for ROL {
+     decoder "Rol_rm32_CL";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form ROL_RM64_IMM8 for ROL {
+     decoder "Rol_rm64_imm8";
+     family legacy;
+     modes(64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<64>;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form ROL_RM64_CL for ROL {
+     decoder "Rol_rm64_CL";
+     family legacy;
+     modes(64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<64>;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form ROR_RM8_IMM8 for ROR {
+     decoder "Ror_rm8_imm8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form ROR_RM8_CL for ROR {
+     decoder "Ror_rm8_CL";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form ROR_RM16_IMM8 for ROR {
+     decoder "Ror_rm16_imm8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form ROR_RM16_CL for ROR {
+     decoder "Ror_rm16_CL";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form ROR_RM32_IMM8 for ROR {
+     decoder "Ror_rm32_imm8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form ROR_RM32_CL for ROR {
+     decoder "Ror_rm32_CL";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form ROR_RM64_IMM8 for ROR {
+     decoder "Ror_rm64_imm8";
+     family legacy;
+     modes(64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<64>;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form ROR_RM64_CL for ROR {
+     decoder "Ror_rm64_CL";
+     family legacy;
+     modes(64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<64>;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form RCL_RM8_IMM8 for RCL {
+     decoder "Rcl_rm8_imm8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form RCL_RM8_CL for RCL {
+     decoder "Rcl_rm8_CL";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form RCL_RM16_IMM8 for RCL {
+     decoder "Rcl_rm16_imm8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form RCL_RM16_CL for RCL {
+     decoder "Rcl_rm16_CL";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form RCL_RM32_IMM8 for RCL {
+     decoder "Rcl_rm32_imm8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form RCL_RM32_CL for RCL {
+     decoder "Rcl_rm32_CL";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form RCL_RM64_IMM8 for RCL {
+     decoder "Rcl_rm64_imm8";
+     family legacy;
+     modes(64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<64>;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form RCL_RM64_CL for RCL {
+     decoder "Rcl_rm64_CL";
+     family legacy;
+     modes(64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<64>;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form RCR_RM8_IMM8 for RCR {
+     decoder "Rcr_rm8_imm8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form RCR_RM8_CL for RCR {
+     decoder "Rcr_rm8_CL";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form RCR_RM16_IMM8 for RCR {
+     decoder "Rcr_rm16_imm8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form RCR_RM16_CL for RCR {
+     decoder "Rcr_rm16_CL";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form RCR_RM32_IMM8 for RCR {
+     decoder "Rcr_rm32_imm8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form RCR_RM32_CL for RCR {
+     decoder "Rcr_rm32_CL";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form RCR_RM64_IMM8 for RCR {
+     decoder "Rcr_rm64_imm8";
+     family legacy;
+     modes(64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<64>;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form RCR_RM64_CL for RCR {
+     decoder "Rcr_rm64_CL";
+     family legacy;
+     modes(64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<64>;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+
+ form SHL_RM8_1 for SHL {
+     decoder "Shl_rm8_1";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SHL_RM16_1 for SHL {
+     decoder "Shl_rm16_1";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SHL_RM32_1 for SHL {
+     decoder "Shl_rm32_1";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SHL_RM64_1 for SHL {
+     decoder "Shl_rm64_1";
+     family legacy;
+     modes(64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<64>;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SAL_RM8_1 for SAL {
+     decoder "Sal_rm8_1";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SAL_RM16_1 for SAL {
+     decoder "Sal_rm16_1";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SAL_RM32_1 for SAL {
+     decoder "Sal_rm32_1";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SAL_RM64_1 for SAL {
+     decoder "Sal_rm64_1";
+     family legacy;
+     modes(64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<64>;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SAL_RM8_IMM8 for SAL {
+     decoder "Sal_rm8_imm8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SAL_RM8_CL for SAL {
+     decoder "Sal_rm8_CL";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SAL_RM16_IMM8 for SAL {
+     decoder "Sal_rm16_imm8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SAL_RM16_CL for SAL {
+     decoder "Sal_rm16_CL";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SAL_RM32_IMM8 for SAL {
+     decoder "Sal_rm32_imm8";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SAL_RM32_CL for SAL {
+     decoder "Sal_rm32_CL";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SAL_RM64_IMM8 for SAL {
+     decoder "Sal_rm64_imm8";
+     family legacy;
+     modes(64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<64>;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 unsigned priority 0;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SAL_RM64_CL for SAL {
+     decoder "Sal_rm64_CL";
+     family legacy;
+     modes(64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<64>;
+     operand 1 read reg gpr : bits<8>;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SHR_RM8_1 for SHR {
+     decoder "Shr_rm8_1";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SHR_RM16_1 for SHR {
+     decoder "Shr_rm16_1";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SHR_RM32_1 for SHR {
+     decoder "Shr_rm32_1";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SHR_RM64_1 for SHR {
+     decoder "Shr_rm64_1";
+     family legacy;
+     modes(64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<64>;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SAR_RM8_1 for SAR {
+     decoder "Sar_rm8_1";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SAR_RM16_1 for SAR {
+     decoder "Sar_rm16_1";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SAR_RM32_1 for SAR {
+     decoder "Sar_rm32_1";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form SAR_RM64_1 for SAR {
+     decoder "Sar_rm64_1";
+     family legacy;
+     modes(64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<64>;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form ROL_RM8_1 for ROL {
+     decoder "Rol_rm8_1";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form ROL_RM16_1 for ROL {
+     decoder "Rol_rm16_1";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form ROL_RM32_1 for ROL {
+     decoder "Rol_rm32_1";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form ROL_RM64_1 for ROL {
+     decoder "Rol_rm64_1";
+     family legacy;
+     modes(64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<64>;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form ROR_RM8_1 for ROR {
+     decoder "Ror_rm8_1";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form ROR_RM16_1 for ROR {
+     decoder "Ror_rm16_1";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form ROR_RM32_1 for ROR {
+     decoder "Ror_rm32_1";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form ROR_RM64_1 for ROR {
+     decoder "Ror_rm64_1";
+     family legacy;
+     modes(64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<64>;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form RCL_RM8_1 for RCL {
+     decoder "Rcl_rm8_1";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form RCL_RM16_1 for RCL {
+     decoder "Rcl_rm16_1";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form RCL_RM32_1 for RCL {
+     decoder "Rcl_rm32_1";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form RCL_RM64_1 for RCL {
+     decoder "Rcl_rm64_1";
+     family legacy;
+     modes(64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<64>;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form RCR_RM8_1 for RCR {
+     decoder "Rcr_rm8_1";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form RCR_RM16_1 for RCR {
+     decoder "Rcr_rm16_1";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form RCR_RM32_1 for RCR {
+     decoder "Rcr_rm32_1";
+     family legacy;
+     modes(16, 32, 64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+ form RCR_RM64_1 for RCR {
+     decoder "Rcr_rm64_1";
+     family legacy;
+     modes(64);
+     lowering scalar_shift;
+     operand 0 read_write rm gpr : bits<64>;
+     operand 1 read imm any : bits<8>;
+     immediate operand 1 bits priority 0 constant 1;
+     memory operand 0 read_write may_fault may_alias nonatomic;
+ }
+
+
+form BT_RM16_R16 for BT {
+    decoder "Bt_rm16_r16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering bit_test;
+    operand 0 read rm gpr : bits<16>;
+    operand 1 read reg gpr : bits<16>;
+}
+form BT_RM32_R32 for BT {
+    decoder "Bt_rm32_r32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering bit_test;
+    operand 0 read rm gpr : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+}
+form BT_RM64_R64 for BT {
+    decoder "Bt_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering bit_test;
+    operand 0 read rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+}
+form BT_RM16_IMM8 for BT {
+    decoder "Bt_rm16_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering bit_test;
+    operand 0 read rm gpr : bits<16>;
+    operand 1 read imm any : bits<8>;
+}
+form BT_RM32_IMM8 for BT {
+    decoder "Bt_rm32_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering bit_test;
+    operand 0 read rm gpr : bits<32>;
+    operand 1 read imm any : bits<8>;
+}
+form BT_RM64_IMM8 for BT {
+    decoder "Bt_rm64_imm8";
+    family legacy;
+    modes(64);
+    lowering bit_test;
+    operand 0 read rm gpr : bits<64>;
+    operand 1 read imm any : bits<8>;
+}
+// The plain (non-LOCK) BTS/BTR/BTC realizations; the LOCK memory forms are
+// `atomic_bitops.asem`.
+form BTS_RM16_R16 for BTS {
+    decoder "Bts_rm16_r16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering bit_test;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<16>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form BTS_RM16_IMM8 for BTS {
+    decoder "Bts_rm16_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering bit_test;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read imm any : bits<8>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form BTS_RM32_R32 for BTS {
+    decoder "Bts_rm32_r32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering bit_test;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg gpr : bits<32>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form BTS_RM32_IMM8 for BTS {
+    decoder "Bts_rm32_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering bit_test;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read imm any : bits<8>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form BTS_RM64_R64 for BTS {
+    decoder "Bts_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering bit_test;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form BTS_RM64_IMM8 for BTS {
+    decoder "Bts_rm64_imm8";
+    family legacy;
+    modes(64);
+    lowering bit_test;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read imm any : bits<8>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form BTR_RM16_R16 for BTR {
+    decoder "Btr_rm16_r16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering bit_test;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<16>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form BTR_RM16_IMM8 for BTR {
+    decoder "Btr_rm16_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering bit_test;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read imm any : bits<8>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form BTR_RM32_R32 for BTR {
+    decoder "Btr_rm32_r32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering bit_test;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg gpr : bits<32>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form BTR_RM32_IMM8 for BTR {
+    decoder "Btr_rm32_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering bit_test;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read imm any : bits<8>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form BTR_RM64_R64 for BTR {
+    decoder "Btr_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering bit_test;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form BTR_RM64_IMM8 for BTR {
+    decoder "Btr_rm64_imm8";
+    family legacy;
+    modes(64);
+    lowering bit_test;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read imm any : bits<8>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form BTC_RM16_R16 for BTC {
+    decoder "Btc_rm16_r16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering bit_test;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<16>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form BTC_RM16_IMM8 for BTC {
+    decoder "Btc_rm16_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering bit_test;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read imm any : bits<8>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form BTC_RM32_R32 for BTC {
+    decoder "Btc_rm32_r32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering bit_test;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg gpr : bits<32>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form BTC_RM32_IMM8 for BTC {
+    decoder "Btc_rm32_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering bit_test;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read imm any : bits<8>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form BTC_RM64_R64 for BTC {
+    decoder "Btc_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering bit_test;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form BTC_RM64_IMM8 for BTC {
+    decoder "Btc_rm64_imm8";
+    family legacy;
+    modes(64);
+    lowering bit_test;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read imm any : bits<8>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form SHLD_RM16_R16_IMM8 for SHLD {
+    decoder "Shld_rm16_r16_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering double_shift;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<16>;
+    operand 2 read imm any : bits<8>;
+}
+form SHLD_RM32_R32_IMM8 for SHLD {
+    decoder "Shld_rm32_r32_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering double_shift;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg gpr : bits<32>;
+    operand 2 read imm any : bits<8>;
+}
+form SHLD_RM64_R64_IMM8 for SHLD {
+    decoder "Shld_rm64_r64_imm8";
+    family legacy;
+    modes(64);
+    lowering double_shift;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    operand 2 read imm any : bits<8>;
+}
+form SHLD_RM16_R16_CL for SHLD {
+    decoder "Shld_rm16_r16_CL";
+    family legacy;
+    modes(16, 32, 64);
+    lowering double_shift;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<16>;
+    operand 2 read reg gpr : bits<8>;
+}
+form SHLD_RM32_R32_CL for SHLD {
+    decoder "Shld_rm32_r32_CL";
+    family legacy;
+    modes(16, 32, 64);
+    lowering double_shift;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg gpr : bits<32>;
+    operand 2 read reg gpr : bits<8>;
+}
+form SHLD_RM64_R64_CL for SHLD {
+    decoder "Shld_rm64_r64_CL";
+    family legacy;
+    modes(64);
+    lowering double_shift;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<8>;
+}
+form SHRD_RM16_R16_IMM8 for SHRD {
+    decoder "Shrd_rm16_r16_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering double_shift;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<16>;
+    operand 2 read imm any : bits<8>;
+}
+form SHRD_RM32_R32_IMM8 for SHRD {
+    decoder "Shrd_rm32_r32_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering double_shift;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg gpr : bits<32>;
+    operand 2 read imm any : bits<8>;
+}
+form SHRD_RM64_R64_IMM8 for SHRD {
+    decoder "Shrd_rm64_r64_imm8";
+    family legacy;
+    modes(64);
+    lowering double_shift;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    operand 2 read imm any : bits<8>;
+}
+form SHRD_RM16_R16_CL for SHRD {
+    decoder "Shrd_rm16_r16_CL";
+    family legacy;
+    modes(16, 32, 64);
+    lowering double_shift;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<16>;
+    operand 2 read reg gpr : bits<8>;
+}
+form SHRD_RM32_R32_CL for SHRD {
+    decoder "Shrd_rm32_r32_CL";
+    family legacy;
+    modes(16, 32, 64);
+    lowering double_shift;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg gpr : bits<32>;
+    operand 2 read reg gpr : bits<8>;
+}
+form SHRD_RM64_R64_CL for SHRD {
+    decoder "Shrd_rm64_r64_CL";
+    family legacy;
+    modes(64);
+    lowering double_shift;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<8>;
+}

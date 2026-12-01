@@ -1,0 +1,1204 @@
+language asem 1.0;
+module x86.vector_memory;
+import "avx_compress_expand.asem";
+
+// VSIB gathers and scatters.  The frontend exposes the decoder's existing
+// memory decomposition directly: memory_base/memory_index lower to the core
+// MemBase/MemIndex micro-ops, while mem_scale/mem_disp retain the encoded
+// address components.  This is important because effective_address alone
+// cannot represent a vector-indexed address.
+//
+// The per-lane index is a signed value scaled into an address, and its element
+// width and the address width are chosen independently: a qword-index gather in
+// 32-bit mode pairs a 64-bit index with a 32-bit address, so the cast narrows
+// there and widens in long mode.  `vec_resize signed` takes its direction from
+// the widths; a `sext` fixed one and rejected every 32-bit-mode `*GATHERQ*`.
+// Narrowing the index before scaling gives the same address, because the scale
+// is a power of two and the sum is taken modulo the address width.
+
+template gather(index_bits: width, elem_bits: width, log2_lanes: width) {
+    static if operand_count >= 3 {
+        transaction progressive;
+        progress canonical_prefix;
+        let base = memory_base operand 1;
+        let index = memory_index operand 1;
+        let old_destination = read operand 0 : bits<operand_width(0)>;
+        let mask = read operand 2 : bits<operand_width(0)>;
+        // SDM: elements not gathered retain their previous values.  The per-lane
+        // `commit` publishes `result`, so seeding it with zero would write zeros
+        // into every lane a fault stopped the gather short of.  The EVEX arms
+        // below already seed from the destination.
+        let result = read operand 0 : bits<operand_width(0)>;
+
+        static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+            let index_element = vec_extract(index, lane) : bits<index_bits>;
+            let signed_index = vec_resize signed(index_element) from(index_bits) lanes(addr_width, 1);
+            let scale = const mem_scale(1) : bits<addr_width>;
+            let scaled_index = binop mul(signed_index, scale) : bits<addr_width>;
+            let base_address = binop add(base, scaled_index) : bits<addr_width>;
+            let displacement = const mem_disp(1) : bits<addr_width>;
+            let lane_address = binop add(base_address, displacement) : bits<addr_width>;
+            let mask_element = vec_extract(mask, lane) : bits<elem_bits>;
+            let zero = const 0 : bits<elem_bits>;
+            let active = cmp slt(mask_element, zero);
+            let loaded = load_cond(lane_address, active) : bits<elem_bits>;
+            let old_element = vec_extract(old_destination, lane) : bits<elem_bits>;
+            let selected = select(active, loaded, old_element);
+            let result = vec_insert(result, selected, lane);
+            write operand 0 <- result;
+            let mask = vec_insert(mask, zero, lane);
+            write operand 2 <- mask;
+            commit;
+        }
+        finish fallthrough;
+    } else {
+        transaction progressive;
+        progress canonical_prefix;
+        let base = memory_base operand 1;
+        let index = memory_index operand 1;
+        let old_destination = read operand 0 : bits<operand_width(0)>;
+        let mask = read write_mask : bits<64>;
+        let result = read operand 0 : bits<operand_width(0)>;
+
+        static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+            let index_element = vec_extract(index, lane) : bits<index_bits>;
+            let signed_index = vec_resize signed(index_element) from(index_bits) lanes(addr_width, 1);
+            let scale = const mem_scale(1) : bits<addr_width>;
+            let scaled_index = binop mul(signed_index, scale) : bits<addr_width>;
+            let base_address = binop add(base, scaled_index) : bits<addr_width>;
+            let displacement = const mem_disp(1) : bits<addr_width>;
+            let lane_address = binop add(base_address, displacement) : bits<addr_width>;
+            let lane_bit = const lane : bits<64>;
+            let shifted_mask = binop lshr(mask, lane_bit) : bits<64>;
+            let active = trunc(shifted_mask) : bits<1>;
+            let loaded = load_cond(lane_address, active) : bits<elem_bits>;
+            static if mask_zeroing {
+                let old_element = const 0 : bits<elem_bits>;
+            } else {
+                let old_element = vec_extract(old_destination, lane) : bits<elem_bits>;
+            }
+            let selected = select(active, loaded, old_element);
+            let result = vec_insert(result, selected, lane);
+            write operand 0 <- result;
+            let one = const 1 : bits<64>;
+            let one = binop shl(one, lane_bit) : bits<64>;
+            let mask = binop andnot(mask, one) : bits<64>;
+            write write_mask <- mask : bits<64>;
+            commit;
+        }
+        // On completion the SDM clears `k1[MAX_KL-1:KL]` — the mask bits above
+        // the lane count, which the loop above never visits.  This is the same
+        // completion clear the scatter templates below already perform.
+        let completion_zero = const 0 : bits<64>;
+        write write_mask <- completion_zero : bits<64>;
+        finish fallthrough;
+    }
+}
+
+template gather_asym(index_bits: width, elem_bits: width) {
+    static if operand_count >= 3 {
+        transaction progressive;
+        progress canonical_prefix;
+        let base = memory_base operand 1;
+        let index = memory_index operand 1;
+        let old_destination = read operand 0 : bits<operand_width(0)>;
+        let mask = read operand 2 : bits<operand_width(0)>;
+        // SDM: elements not gathered retain their previous values.  The per-lane
+        // `commit` publishes `result`, so seeding it with zero would write zeros
+        // into every lane a fault stopped the gather short of.  The EVEX arms
+        // below already seed from the destination.
+        let result = read operand 0 : bits<operand_width(0)>;
+
+        static for lane in 0 .. shr(mem_index_width(1), 6) {
+            let index_element = vec_extract(index, lane) : bits<index_bits>;
+            let signed_index = vec_resize signed(index_element) from(index_bits) lanes(addr_width, 1);
+            let scale = const mem_scale(1) : bits<addr_width>;
+            let scaled_index = binop mul(signed_index, scale) : bits<addr_width>;
+            let base_address = binop add(base, scaled_index) : bits<addr_width>;
+            let displacement = const mem_disp(1) : bits<addr_width>;
+            let lane_address = binop add(base_address, displacement) : bits<addr_width>;
+            let mask_element = vec_extract(mask, lane) : bits<elem_bits>;
+            let zero = const 0 : bits<elem_bits>;
+            let active = cmp slt(mask_element, zero);
+            let loaded = load_cond(lane_address, active) : bits<elem_bits>;
+            let old_element = vec_extract(old_destination, lane) : bits<elem_bits>;
+            let selected = select(active, loaded, old_element);
+            let result = vec_insert(result, selected, lane);
+            write operand 0 <- result;
+            let mask = vec_insert(mask, zero, lane);
+            write operand 2 <- mask;
+            commit;
+        }
+        // An asymmetric gather has fewer index lanes than the destination/mask
+        // register has elements on 128-bit vm64x forms (VPGATHERQD/VGATHERQPS),
+        // so on completion zero both the upper destination lanes
+        // (`DEST[127:64] := 0`) and the mask register (`MASK[127:64] := 0`).
+        let elem_zero = const 0 : bits<elem_bits>;
+        static for zlane in shr(mem_index_width(1), 6) .. shr(operand_width(0), 5) {
+            let result = vec_insert(result, elem_zero, zlane);
+        }
+        write operand 0 <- result;
+        let completion_zero = const 0 : bits<operand_width(0)>;
+        write operand 2 <- completion_zero;
+        finish fallthrough;
+    } else {
+        transaction progressive;
+        progress canonical_prefix;
+        let base = memory_base operand 1;
+        let index = memory_index operand 1;
+        let old_destination = read operand 0 : bits<operand_width(0)>;
+        let mask = read write_mask : bits<64>;
+        let result = read operand 0 : bits<operand_width(0)>;
+
+        static for lane in 0 .. shr(mem_index_width(1), 6) {
+            let index_element = vec_extract(index, lane) : bits<index_bits>;
+            let signed_index = vec_resize signed(index_element) from(index_bits) lanes(addr_width, 1);
+            let scale = const mem_scale(1) : bits<addr_width>;
+            let scaled_index = binop mul(signed_index, scale) : bits<addr_width>;
+            let base_address = binop add(base, scaled_index) : bits<addr_width>;
+            let displacement = const mem_disp(1) : bits<addr_width>;
+            let lane_address = binop add(base_address, displacement) : bits<addr_width>;
+            let lane_bit = const lane : bits<64>;
+            let shifted_mask = binop lshr(mask, lane_bit) : bits<64>;
+            let active = trunc(shifted_mask) : bits<1>;
+            let loaded = load_cond(lane_address, active) : bits<elem_bits>;
+            static if mask_zeroing {
+                let old_element = const 0 : bits<elem_bits>;
+            } else {
+                let old_element = vec_extract(old_destination, lane) : bits<elem_bits>;
+            }
+            let selected = select(active, loaded, old_element);
+            let result = vec_insert(result, selected, lane);
+            write operand 0 <- result;
+            let one = const 1 : bits<64>;
+            let one = binop shl(one, lane_bit) : bits<64>;
+            let mask = binop andnot(mask, one) : bits<64>;
+            write write_mask <- mask : bits<64>;
+            commit;
+        }
+        // Same completion clear of upper destination lanes (vm64x: DEST[127:64] := 0)
+        // and `k1[MAX_KL-1:KL]` as the VEX asymmetric / symmetric gathers.
+        let elem_zero = const 0 : bits<elem_bits>;
+        static for zlane in shr(mem_index_width(1), 6) .. shr(operand_width(0), 5) {
+            let result = vec_insert(result, elem_zero, zlane);
+        }
+        write operand 0 <- result;
+        let completion_zero = const 0 : bits<64>;
+        write write_mask <- completion_zero : bits<64>;
+        finish fallthrough;
+    }
+}
+
+template scatter_normal(index_bits: width, elem_bits: width, log2_lanes: width) {
+    transaction progressive;
+    progress canonical_prefix;
+    let base = memory_base operand 0;
+    let index = memory_index operand 0;
+    let source = read operand 1 : bits<operand_width(1)>;
+    let mask = read write_mask : bits<64>;
+
+    static for lane in 0 .. shr(operand_width(1), log2_lanes) {
+        let index_element = vec_extract(index, lane) : bits<index_bits>;
+        let signed_index = vec_resize signed(index_element) from(index_bits) lanes(addr_width, 1);
+        let scale = const mem_scale(0) : bits<addr_width>;
+        let scaled_index = binop mul(signed_index, scale) : bits<addr_width>;
+        let base_address = binop add(base, scaled_index) : bits<addr_width>;
+        let displacement = const mem_disp(0) : bits<addr_width>;
+        let lane_address = binop add(base_address, displacement) : bits<addr_width>;
+        let source_element = vec_extract(source, lane) : bits<elem_bits>;
+        let lane_bit = const lane : bits<64>;
+        let shifted_mask = binop lshr(mask, lane_bit) : bits<64>;
+        let one = const 1 : bits<64>;
+        let selected = binop and(shifted_mask, one) : bits<64>;
+        let zero = const 0 : bits<64>;
+        let active = cmp ne(selected, zero);
+        store_cond(lane_address, source_element, active);
+        let shifted_mask = binop shl(one, lane_bit) : bits<64>;
+        let mask = binop andnot(mask, shifted_mask) : bits<64>;
+        write write_mask <- mask : bits<64>;
+        commit;
+    }
+    let zero_mask = const 0 : bits<64>;
+    write write_mask <- zero_mask : bits<64>;
+    finish fallthrough;
+}
+
+template scatter_asym(index_bits: width, elem_bits: width) {
+    transaction progressive;
+    progress canonical_prefix;
+    let base = memory_base operand 0;
+    let index = memory_index operand 0;
+    let source = read operand 1 : bits<operand_width(1)>;
+    let mask = read write_mask : bits<64>;
+
+    static for lane in 0 .. shr(mem_index_width(0), 6) {
+        let index_element = vec_extract(index, lane) : bits<index_bits>;
+        let signed_index = vec_resize signed(index_element) from(index_bits) lanes(addr_width, 1);
+        let scale = const mem_scale(0) : bits<addr_width>;
+        let scaled_index = binop mul(signed_index, scale) : bits<addr_width>;
+        let base_address = binop add(base, scaled_index) : bits<addr_width>;
+        let displacement = const mem_disp(0) : bits<addr_width>;
+        let lane_address = binop add(base_address, displacement) : bits<addr_width>;
+        let source_element = vec_extract(source, lane) : bits<elem_bits>;
+        let lane_bit = const lane : bits<64>;
+        let shifted_mask = binop lshr(mask, lane_bit) : bits<64>;
+        let one = const 1 : bits<64>;
+        let selected = binop and(shifted_mask, one) : bits<64>;
+        let zero = const 0 : bits<64>;
+        let active = cmp ne(selected, zero);
+        store_cond(lane_address, source_element, active);
+        let shifted_mask = binop shl(one, lane_bit) : bits<64>;
+        let mask = binop andnot(mask, shifted_mask) : bits<64>;
+        write write_mask <- mask : bits<64>;
+        commit;
+    }
+    let zero_mask = const 0 : bits<64>;
+    write write_mask <- zero_mask : bits<64>;
+    finish fallthrough;
+}
+
+program VGATHERDPS route "VGATHERDPS" = gather(32, 32, 5);
+program VGATHERDPD route "VGATHERDPD" = gather(32, 64, 6);
+program VGATHERQPD route "VGATHERQPD" = gather(64, 64, 6);
+program VGATHERQPS route "VGATHERQPS" = gather_asym(64, 32);
+program VPGATHERDD route "VPGATHERDD" = gather(32, 32, 5);
+program VPGATHERDQ route "VPGATHERDQ" = gather(32, 64, 6);
+program VPGATHERQD route "VPGATHERQD" = gather_asym(64, 32);
+program VPGATHERQQ route "VPGATHERQQ" = gather(64, 64, 6);
+program VPSCATTERDD route "VPSCATTERDD" = scatter_normal(32, 32, 5);
+program VPSCATTERDQ route "VPSCATTERDQ" = scatter_normal(32, 64, 6);
+program VPSCATTERQD route "VPSCATTERQD" = scatter_asym(64, 32);
+program VPSCATTERQQ route "VPSCATTERQQ" = scatter_normal(64, 64, 6);
+// The FP-element scatters store raw element bits, so they are the integer
+// scatters' exact twins: VSCATTERQPS is asymmetric like VPSCATTERQD.
+program VSCATTERDPS route "VSCATTERDPS" = scatter_normal(32, 32, 5);
+program VSCATTERDPD route "VSCATTERDPD" = scatter_normal(32, 64, 6);
+program VSCATTERQPS route "VSCATTERQPS" = scatter_asym(64, 32);
+program VSCATTERQPD route "VSCATTERQPD" = scatter_normal(64, 64, 6);
+program VCOMPRESSPS route "VCOMPRESSPS" = compress(32, 5, 4);
+program VCOMPRESSPD route "VCOMPRESSPD" = compress(64, 6, 8);
+program VEXPANDPS route "VEXPANDPS" = expand(32, 5, 4);
+program VEXPANDPD route "VEXPANDPD" = expand(64, 6, 8);
+
+form VGATHERDPS_XMM_VM32X_XMM for VGATHERDPS {
+    decoder "VEX_Vgatherdps_xmm_vm32x_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<32>;
+    operand 2 read_write reg vector : bits<128>;
+    vsib operand 1 index bits<32> vector bits<128>;
+}
+form VGATHERDPS_YMM_VM32Y_YMM for VGATHERDPS {
+    decoder "VEX_Vgatherdps_ymm_vm32y_ymm";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read mem any : bits<32>;
+    operand 2 read_write reg vector : bits<256>;
+    vsib operand 1 index bits<32> vector bits<256>;
+}
+form VGATHERDPD_XMM_VM32X_XMM for VGATHERDPD {
+    decoder "VEX_Vgatherdpd_xmm_vm32x_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<64>;
+    operand 2 read_write reg vector : bits<128>;
+    vsib operand 1 index bits<32> vector bits<128>;
+}
+form VGATHERDPD_YMM_VM32X_YMM for VGATHERDPD {
+    decoder "VEX_Vgatherdpd_ymm_vm32x_ymm";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read mem any : bits<64>;
+    operand 2 read_write reg vector : bits<256>;
+    vsib operand 1 index bits<32> vector bits<256>;
+}
+form VGATHERQPD_XMM_VM64X_XMM for VGATHERQPD {
+    decoder "VEX_Vgatherqpd_xmm_vm64x_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<64>;
+    operand 2 read_write reg vector : bits<128>;
+    vsib operand 1 index bits<64> vector bits<128>;
+}
+form VGATHERQPD_YMM_VM64Y_YMM for VGATHERQPD {
+    decoder "VEX_Vgatherqpd_ymm_vm64y_ymm";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read mem any : bits<64>;
+    operand 2 read_write reg vector : bits<256>;
+    vsib operand 1 index bits<64> vector bits<256>;
+}
+form VGATHERQPS_XMM_VM64X_XMM for VGATHERQPS {
+    decoder "VEX_Vgatherqps_xmm_vm64x_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<32>;
+    operand 2 read_write reg vector : bits<128>;
+    vsib operand 1 index bits<64> vector bits<128>;
+}
+form VGATHERQPS_XMM_VM64Y_XMM for VGATHERQPS {
+    decoder "VEX_Vgatherqps_xmm_vm64y_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<32>;
+    operand 2 read_write reg vector : bits<128>;
+    vsib operand 1 index bits<64> vector bits<256>;
+}
+form VPGATHERDD_XMM_VM32X_XMM for VPGATHERDD {
+    decoder "VEX_Vpgatherdd_xmm_vm32x_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<32>;
+    operand 2 read_write reg vector : bits<128>;
+    vsib operand 1 index bits<32> vector bits<128>;
+}
+form VPGATHERDD_YMM_VM32Y_YMM for VPGATHERDD {
+    decoder "VEX_Vpgatherdd_ymm_vm32y_ymm";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read mem any : bits<32>;
+    operand 2 read_write reg vector : bits<256>;
+    vsib operand 1 index bits<32> vector bits<256>;
+}
+form VPGATHERDQ_XMM_VM32X_XMM for VPGATHERDQ {
+    decoder "VEX_Vpgatherdq_xmm_vm32x_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<64>;
+    operand 2 read_write reg vector : bits<128>;
+    vsib operand 1 index bits<32> vector bits<128>;
+}
+form VPGATHERDQ_YMM_VM32X_YMM for VPGATHERDQ {
+    decoder "VEX_Vpgatherdq_ymm_vm32x_ymm";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read mem any : bits<64>;
+    operand 2 read_write reg vector : bits<256>;
+    vsib operand 1 index bits<32> vector bits<256>;
+}
+form VPGATHERQD_XMM_VM64X_XMM for VPGATHERQD {
+    decoder "VEX_Vpgatherqd_xmm_vm64x_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<32>;
+    operand 2 read_write reg vector : bits<128>;
+    vsib operand 1 index bits<64> vector bits<128>;
+}
+form VPGATHERQD_XMM_VM64Y_XMM for VPGATHERQD {
+    decoder "VEX_Vpgatherqd_xmm_vm64y_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<32>;
+    operand 2 read_write reg vector : bits<128>;
+    vsib operand 1 index bits<64> vector bits<256>;
+}
+form VPGATHERQQ_XMM_VM64X_XMM for VPGATHERQQ {
+    decoder "VEX_Vpgatherqq_xmm_vm64x_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<64>;
+    operand 2 read_write reg vector : bits<128>;
+    vsib operand 1 index bits<64> vector bits<128>;
+}
+form VPGATHERQQ_YMM_VM64Y_YMM for VPGATHERQQ {
+    decoder "VEX_Vpgatherqq_ymm_vm64y_ymm";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read mem any : bits<64>;
+    operand 2 read_write reg vector : bits<256>;
+    vsib operand 1 index bits<64> vector bits<256>;
+}
+
+// ── EVEX gathers/scatters (mandatory non-zero {k1}, no {z}) and compress/expand ──
+form VEXPANDPS_XMM_K1Z_XMMM128 for VEXPANDPS {
+    decoder "EVEX_Vexpandps_xmm_k1z_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_expand;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VEXPANDPS_YMM_K1Z_YMMM256 for VEXPANDPS {
+    decoder "EVEX_Vexpandps_ymm_k1z_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_expand;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VEXPANDPS_ZMM_K1Z_ZMMM512 for VEXPANDPS {
+    decoder "EVEX_Vexpandps_zmm_k1z_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_expand;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VEXPANDPD_XMM_K1Z_XMMM128 for VEXPANDPD {
+    decoder "EVEX_Vexpandpd_xmm_k1z_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_expand;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VEXPANDPD_YMM_K1Z_YMMM256 for VEXPANDPD {
+    decoder "EVEX_Vexpandpd_ymm_k1z_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_expand;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VEXPANDPD_ZMM_K1Z_ZMMM512 for VEXPANDPD {
+    decoder "EVEX_Vexpandpd_zmm_k1z_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_expand;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VCOMPRESSPS_XMMM128_K1Z_XMM for VCOMPRESSPS {
+    decoder "EVEX_Vcompressps_xmmm128_k1z_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_compress;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VCOMPRESSPS_YMMM256_K1Z_YMM for VCOMPRESSPS {
+    decoder "EVEX_Vcompressps_ymmm256_k1z_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_compress;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VCOMPRESSPS_ZMMM512_K1Z_ZMM for VCOMPRESSPS {
+    decoder "EVEX_Vcompressps_zmmm512_k1z_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_compress;
+    operand 0 write rm vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VCOMPRESSPD_XMMM128_K1Z_XMM for VCOMPRESSPD {
+    decoder "EVEX_Vcompresspd_xmmm128_k1z_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_compress;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VCOMPRESSPD_YMMM256_K1Z_YMM for VCOMPRESSPD {
+    decoder "EVEX_Vcompresspd_ymmm256_k1z_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_compress;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VCOMPRESSPD_ZMMM512_K1Z_ZMM for VCOMPRESSPD {
+    decoder "EVEX_Vcompresspd_zmmm512_k1z_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_compress;
+    operand 0 write rm vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VPGATHERDD_XMM_K1_VM32X for VPGATHERDD {
+    decoder "EVEX_Vpgatherdd_xmm_k1_vm32x";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<32>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 1 index bits<32> vector bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VPGATHERDD_YMM_K1_VM32Y for VPGATHERDD {
+    decoder "EVEX_Vpgatherdd_ymm_k1_vm32y";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read mem any : bits<32>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 1 index bits<32> vector bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VPGATHERDD_ZMM_K1_VM32Z for VPGATHERDD {
+    decoder "EVEX_Vpgatherdd_zmm_k1_vm32z";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read mem any : bits<32>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 1 index bits<32> vector bits<512>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VPGATHERDQ_XMM_K1_VM32X for VPGATHERDQ {
+    decoder "EVEX_Vpgatherdq_xmm_k1_vm32x";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<64>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 1 index bits<32> vector bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VPGATHERDQ_YMM_K1_VM32X for VPGATHERDQ {
+    decoder "EVEX_Vpgatherdq_ymm_k1_vm32x";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read mem any : bits<64>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 1 index bits<32> vector bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VPGATHERDQ_ZMM_K1_VM32Y for VPGATHERDQ {
+    decoder "EVEX_Vpgatherdq_zmm_k1_vm32y";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read mem any : bits<64>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 1 index bits<32> vector bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VPGATHERQD_XMM_K1_VM64X for VPGATHERQD {
+    decoder "EVEX_Vpgatherqd_xmm_k1_vm64x";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<32>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 1 index bits<64> vector bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VPGATHERQD_XMM_K1_VM64Y for VPGATHERQD {
+    decoder "EVEX_Vpgatherqd_xmm_k1_vm64y";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<32>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 1 index bits<64> vector bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VPGATHERQD_YMM_K1_VM64Z for VPGATHERQD {
+    decoder "EVEX_Vpgatherqd_ymm_k1_vm64z";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read mem any : bits<32>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 1 index bits<64> vector bits<512>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VPGATHERQQ_XMM_K1_VM64X for VPGATHERQQ {
+    decoder "EVEX_Vpgatherqq_xmm_k1_vm64x";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<64>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 1 index bits<64> vector bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VPGATHERQQ_YMM_K1_VM64Y for VPGATHERQQ {
+    decoder "EVEX_Vpgatherqq_ymm_k1_vm64y";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read mem any : bits<64>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 1 index bits<64> vector bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VPGATHERQQ_ZMM_K1_VM64Z for VPGATHERQQ {
+    decoder "EVEX_Vpgatherqq_zmm_k1_vm64z";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read mem any : bits<64>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 1 index bits<64> vector bits<512>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VGATHERDPS_XMM_K1_VM32X for VGATHERDPS {
+    decoder "EVEX_Vgatherdps_xmm_k1_vm32x";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<32>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 1 index bits<32> vector bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VGATHERDPS_YMM_K1_VM32Y for VGATHERDPS {
+    decoder "EVEX_Vgatherdps_ymm_k1_vm32y";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read mem any : bits<32>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 1 index bits<32> vector bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VGATHERDPS_ZMM_K1_VM32Z for VGATHERDPS {
+    decoder "EVEX_Vgatherdps_zmm_k1_vm32z";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read mem any : bits<32>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 1 index bits<32> vector bits<512>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VGATHERDPD_XMM_K1_VM32X for VGATHERDPD {
+    decoder "EVEX_Vgatherdpd_xmm_k1_vm32x";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<64>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 1 index bits<32> vector bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VGATHERDPD_YMM_K1_VM32X for VGATHERDPD {
+    decoder "EVEX_Vgatherdpd_ymm_k1_vm32x";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read mem any : bits<64>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 1 index bits<32> vector bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VGATHERDPD_ZMM_K1_VM32Y for VGATHERDPD {
+    decoder "EVEX_Vgatherdpd_zmm_k1_vm32y";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read mem any : bits<64>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 1 index bits<32> vector bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VGATHERQPS_XMM_K1_VM64X for VGATHERQPS {
+    decoder "EVEX_Vgatherqps_xmm_k1_vm64x";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<32>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 1 index bits<64> vector bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VGATHERQPS_XMM_K1_VM64Y for VGATHERQPS {
+    decoder "EVEX_Vgatherqps_xmm_k1_vm64y";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<32>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 1 index bits<64> vector bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VGATHERQPS_YMM_K1_VM64Z for VGATHERQPS {
+    decoder "EVEX_Vgatherqps_ymm_k1_vm64z";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read mem any : bits<32>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 1 index bits<64> vector bits<512>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VGATHERQPD_XMM_K1_VM64X for VGATHERQPD {
+    decoder "EVEX_Vgatherqpd_xmm_k1_vm64x";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read mem any : bits<64>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 1 index bits<64> vector bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VGATHERQPD_YMM_K1_VM64Y for VGATHERQPD {
+    decoder "EVEX_Vgatherqpd_ymm_k1_vm64y";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read mem any : bits<64>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 1 index bits<64> vector bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VGATHERQPD_ZMM_K1_VM64Z for VGATHERQPD {
+    decoder "EVEX_Vgatherqpd_zmm_k1_vm64z";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering memory_gather;
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read mem any : bits<64>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 1 index bits<64> vector bits<512>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VPSCATTERDD_VM32X_K1_XMM for VPSCATTERDD {
+    decoder "EVEX_Vpscatterdd_vm32x_k1_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_scatter;
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 0 index bits<32> vector bits<128>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VPSCATTERDD_VM32Y_K1_YMM for VPSCATTERDD {
+    decoder "EVEX_Vpscatterdd_vm32y_k1_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_scatter;
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg vector : bits<256>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 0 index bits<32> vector bits<256>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VPSCATTERDD_VM32Z_K1_ZMM for VPSCATTERDD {
+    decoder "EVEX_Vpscatterdd_vm32z_k1_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering memory_scatter;
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 0 index bits<32> vector bits<512>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VPSCATTERDQ_VM32X_K1_XMM for VPSCATTERDQ {
+    decoder "EVEX_Vpscatterdq_vm32x_k1_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_scatter;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 0 index bits<32> vector bits<128>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VPSCATTERDQ_VM32X_K1_YMM for VPSCATTERDQ {
+    decoder "EVEX_Vpscatterdq_vm32x_k1_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_scatter;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<256>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 0 index bits<32> vector bits<128>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VPSCATTERDQ_VM32Y_K1_ZMM for VPSCATTERDQ {
+    decoder "EVEX_Vpscatterdq_vm32y_k1_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering memory_scatter;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 0 index bits<32> vector bits<256>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VPSCATTERQD_VM64X_K1_XMM for VPSCATTERQD {
+    decoder "EVEX_Vpscatterqd_vm64x_k1_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_scatter;
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 0 index bits<64> vector bits<128>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VPSCATTERQD_VM64Y_K1_XMM for VPSCATTERQD {
+    decoder "EVEX_Vpscatterqd_vm64y_k1_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_scatter;
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 0 index bits<64> vector bits<256>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VPSCATTERQD_VM64Z_K1_YMM for VPSCATTERQD {
+    decoder "EVEX_Vpscatterqd_vm64z_k1_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering memory_scatter;
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg vector : bits<256>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 0 index bits<64> vector bits<512>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VPSCATTERQQ_VM64X_K1_XMM for VPSCATTERQQ {
+    decoder "EVEX_Vpscatterqq_vm64x_k1_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_scatter;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 0 index bits<64> vector bits<128>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VPSCATTERQQ_VM64Y_K1_YMM for VPSCATTERQQ {
+    decoder "EVEX_Vpscatterqq_vm64y_k1_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_scatter;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<256>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 0 index bits<64> vector bits<256>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VPSCATTERQQ_VM64Z_K1_ZMM for VPSCATTERQQ {
+    decoder "EVEX_Vpscatterqq_vm64z_k1_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering memory_scatter;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 0 index bits<64> vector bits<512>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VSCATTERDPS_VM32X_K1_XMM for VSCATTERDPS {
+    decoder "EVEX_Vscatterdps_vm32x_k1_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_scatter;
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 0 index bits<32> vector bits<128>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VSCATTERDPS_VM32Y_K1_YMM for VSCATTERDPS {
+    decoder "EVEX_Vscatterdps_vm32y_k1_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_scatter;
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg vector : bits<256>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 0 index bits<32> vector bits<256>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VSCATTERDPS_VM32Z_K1_ZMM for VSCATTERDPS {
+    decoder "EVEX_Vscatterdps_vm32z_k1_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering memory_scatter;
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 0 index bits<32> vector bits<512>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VSCATTERDPD_VM32X_K1_XMM for VSCATTERDPD {
+    decoder "EVEX_Vscatterdpd_vm32x_k1_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_scatter;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 0 index bits<32> vector bits<128>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VSCATTERDPD_VM32X_K1_YMM for VSCATTERDPD {
+    decoder "EVEX_Vscatterdpd_vm32x_k1_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_scatter;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<256>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 0 index bits<32> vector bits<128>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VSCATTERDPD_VM32Y_K1_ZMM for VSCATTERDPD {
+    decoder "EVEX_Vscatterdpd_vm32y_k1_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering memory_scatter;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 0 index bits<32> vector bits<256>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VSCATTERQPS_VM64X_K1_XMM for VSCATTERQPS {
+    decoder "EVEX_Vscatterqps_vm64x_k1_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_scatter;
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 0 index bits<64> vector bits<128>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VSCATTERQPS_VM64Y_K1_XMM for VSCATTERQPS {
+    decoder "EVEX_Vscatterqps_vm64y_k1_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_scatter;
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 0 index bits<64> vector bits<256>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VSCATTERQPS_VM64Z_K1_YMM for VSCATTERQPS {
+    decoder "EVEX_Vscatterqps_vm64z_k1_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering memory_scatter;
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg vector : bits<256>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 0 index bits<64> vector bits<512>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VSCATTERQPD_VM64X_K1_XMM for VSCATTERQPD {
+    decoder "EVEX_Vscatterqpd_vm64x_k1_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_scatter;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 0 index bits<64> vector bits<128>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VSCATTERQPD_VM64Y_K1_YMM for VSCATTERQPD {
+    decoder "EVEX_Vscatterqpd_vm64y_k1_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering memory_scatter;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<256>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 0 index bits<64> vector bits<256>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VSCATTERQPD_VM64Z_K1_ZMM for VSCATTERQPD {
+    decoder "EVEX_Vscatterqpd_vm64z_k1_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering memory_scatter;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<64> required zeroing forbidden;
+    vsib operand 0 index bits<64> vector bits<512>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}

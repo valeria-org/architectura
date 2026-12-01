@@ -1,0 +1,1433 @@
+language asem 1.0;
+module x86.zhaoxin_ccs;
+import "registers.asem";
+import "choices.asem";
+
+// Zhaoxin GMI "CCS" (Chinese Cryptography Standard) instructions:
+//   CCS_HASH     F3 0F A6 E8   SM3 hash (GB/T 32905 / GM/T 0004-2012)
+//   CCS_ENCRYPT  F3 0F A7 F0   SM4 block cipher (GB/T 32907 / GM/T 0002-2012)
+// Source: Zhaoxin "GMI 使用手册" rev 1.0 (2016-05-23) §1.1/§1.2 register tables and
+// §2 sample code. The iced codes `Ccs_*_16/_32/_64` differ only in address size.
+//
+// Default routes ("CCS_HASH", "CCS_ENCRYPT") are structured opaque boundaries; the
+// register updates the manual fixes from register inputs alone stay outside the
+// opaque. `OpaqueExpansion::crypto` selects the exact routes ("*.ir"): a REP loop
+// whose body performs exactly one SM3 compression or one SM4 block.
+//
+// What the manual does not document, and how it is modeled:
+//   * CCS_HASH with EBX != 0x20, or with EAX neither -1 nor a resumable byte count
+//     (EAX <=u ECX), and CCS_ENCRYPT with a control word that does not select SM4
+//     (bits 5:1 != 10000b), selects zero or several modes (bits 10:6 not one-hot;
+//     the Wikipedia summary calls several modes undefined), or requests MAC
+//     (bit 11: "MAC only for CBC and CFB", with no MAC output location given):
+//     a predicated opaque residual (memory/faults unknown, all registers clobbered),
+//     committed only when its predicate holds.
+//   * Choice keys (Vendor sub-range 9385-9392, all `implementation_defined scope
+//     machine_profile`):
+//       9385  SM3 digest at [rDI] is stored as big-endian words (GB/T 32905 byte
+//             string) = 1, or as little-endian 32-bit integers (VIA PHE §4.3
+//             convention that CCS_HASH's XSHA-shaped interface mirrors) = 0.
+//       9386  SM4 CTR counter step: 1 = VIA ACE convention (bytes 14..15 are a 16-bit
+//             big-endian counter, padlock guide §3.1), 0 = whole 128-bit big-endian
+//             counter + 1 (GB/T 17964 / SP 800-38A).
+//       9387  CCS_HASH requires a 16-byte aligned rDI (#GP otherwise) as REP XSHA does
+//             (padlock guide §4.1); the GMI sample deliberately copies the digest into
+//             a 16-byte aligned buffer, but the table states no requirement.
+//       9388  CCS_HASH treats [rDI, rDI+128) as its PHE-style work buffer (the GMI
+//             sample allocates exactly 128 aligned bytes for a 32-byte digest):
+//             bytes 32..127 receive unspecified values.
+//   * IV / chaining state: the GMI table lists no EDX output. Each REP iteration
+//     re-reads [rDX] and writes the next sequential IV back to it, the contract
+//     Zhaoxin documents for its PadLock REP XCRYPT CBC/CFB/OFB/CTR ("EAX unchanged.
+//     The memory will contain the updated initialization vector"). The SM4 key is
+//     the 128-bit raw key at [rBX] ("EBX 指向 key"); the round keys are expanded in
+//     every iteration from that memory, as a restarted (interrupted) REP instruction
+//     must do anyway.
+//   * Data, key and IV words are big-endian byte strings as GB/T 32905/32907 define;
+//     SM3 message words are converted exactly as REP XSHA converts (padlock §4.1).
+//   * CCS_HASH padding mode (EAX = 0) follows REP XSHA: EAX counts bytes already
+//     hashed (VIA §4.1 resume protocol), ECX is the total byte count and is
+//     unchanged, the final iteration hashes the FIPS/GB-style padded tail (one or
+//     two compressions) and leaves EAX = ECX. Block mode (EAX = -1): ECX counts
+//     64-byte blocks and reaches 0; EAX unchanged.
+//   * Widths: SM3 EAX/EBX/ECX are 32-bit as in REP XSHA; rSI/rDI and every SM4
+//     pointer/count register follow the address size (REP XCRYPT, padlock §3.1).
+//     A register the manual leaves unchanged is never rewritten, so in long mode
+//     its upper half survives; written 32-bit values zero-extend as GPR writes do.
+//     CCS_ENCRYPT reads only EAX[11:0] as its control word: the 64-bit sample loads
+//     it with `movq 16(%rdx),%rax`, so wider bits are not interpreted.
+//   * Memory is addressed through the flat rSI/rDI/rBX/rDX offsets, as the string
+//     operations do for ES:rDI.
+
+// CCS_HASH with a documented selection: SM3 over [rSI] chained through the
+// 32-byte digest at [rDI]. Register effects are modeled outside the boundary.
+opaque intrinsic ccs_hash_sm3 {
+    identity: "x86.zhaoxin.ccs_hash.sm3";
+    revision: 0;
+    reason: architecture_intrinsic;
+    // rSI, rDI, EAX, ECX, documented-selection predicate (no-op when 0).
+    inputs: (address, address, value, value, predicate);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: range(16, 64);
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(1);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: range(16, 64);
+            data_width: exact(256);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(1);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: range(16, 64);
+            data_width: range(256, 1024);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger alignment class fault condition none;
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: implementation_defined;
+        choice_kinds: (implementation_defined, unspecified);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, implementation_defined_result);
+    };
+}
+
+// CCS_HASH outside the documented selections (EBX != 0x20, or EAX >u ECX with
+// EAX != -1). The manual defines no behaviour; every edge is unknown. Committed
+// only when the predicate (last input) is 1, a no-op otherwise.
+opaque intrinsic ccs_hash_undocumented {
+    identity: "x86.zhaoxin.ccs_hash.undocumented";
+    revision: 0;
+    reason: missing_semantic_model;
+    // EAX, EBX, ECX, rSI, rDI, predicate.
+    inputs: (value, value, value, address, address, predicate);
+    outputs: ();
+    registers: (all_registers conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, registers, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// CCS_ENCRYPT with a documented SM4 control word: ECX blocks from [rSI] to
+// [rDI] under the key at [rBX], chaining through the IV at [rDX].
+opaque intrinsic ccs_encrypt_sm4 {
+    identity: "x86.zhaoxin.ccs_encrypt.sm4";
+    revision: 0;
+    reason: architecture_intrinsic;
+    // control word, rBX, rDX, rSI, rDI, rCX, documented-control predicate.
+    inputs: (value, address, address, address, address, value, predicate);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event read {
+            address: input(1);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: range(16, 64);
+            data_width: exact(128);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(2);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: range(16, 64);
+            data_width: exact(128);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(2);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: range(16, 64);
+            data_width: exact(128);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read {
+            address: input(3);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: range(16, 64);
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(4);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: range(16, 64);
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger alignment class fault condition none;
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: implementation_defined;
+        choice_kinds: (implementation_defined);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, implementation_defined_result);
+    };
+}
+
+// CCS_ENCRYPT with an undocumented control word: not SM4 (bits 5:1 != 10000b),
+// zero or several mode bits (10:6), or MAC (bit 11), whose output location and
+// pointer behaviour the manual does not give. Committed only when the
+// predicate (last input) is 1.
+opaque intrinsic ccs_encrypt_undocumented {
+    identity: "x86.zhaoxin.ccs_encrypt.undocumented";
+    revision: 0;
+    reason: missing_semantic_model;
+    // control word, rBX, rCX, rDX, rSI, rDI, predicate.
+    inputs: (value, address, value, address, address, address, predicate);
+    outputs: ();
+    registers: (all_registers conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, registers, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Reads CCS_HASH's inputs and classifies them. Binds eax/ebx/ecx (32-bit),
+// rsi/rdi (address size), block_mode, documented, undocumented.
+fragment CCS_HASH_SELECT() -> (eax, ebx, ecx, rsi, rdi, block_mode, documented, undocumented) {
+    let eax = read reg RAX : bits<32>;
+    let ebx = read reg RBX : bits<32>;
+    let ecx = read reg RCX : bits<32>;
+    let rsi = read reg RSI : bits<addr_width>;
+    let rdi = read reg RDI : bits<addr_width>;
+    let sm3_function = const 32 : bits<32>;
+    let selected = cmp eq(ebx, sm3_function);
+    let all_ones = const 4294967295 : bits<32>;
+    let block_mode = cmp eq(eax, all_ones);
+    let resumable = cmp ule(eax, ecx);
+    let mode_ok = binop or(block_mode, resumable) : bits<1>;
+    let documented = binop and(selected, mode_ok) : bits<1>;
+    let undocumented = unop not(documented) : bits<1>;
+}
+
+// Classifies CCS_ENCRYPT's control word EAX[11:0]. Binds cw, rbx, rcx, rdx,
+// rsi, rdi, documented, undocumented.
+fragment CCS_ENCRYPT_SELECT() -> (cw, rbx, rcx, rdx, rsi, rdi, documented, undocumented) {
+    let cw = read reg RAX : bits<32>;
+    let rbx = read reg RBX : bits<addr_width>;
+    let rcx = read reg RCX : bits<addr_width>;
+    let rdx = read reg RDX : bits<addr_width>;
+    let rsi = read reg RSI : bits<addr_width>;
+    let rdi = read reg RDI : bits<addr_width>;
+    // Bits 5:1 = 10000b enable SM4.
+    let algorithm_mask = const 62 : bits<32>;
+    let algorithm = binop and(cw, algorithm_mask) : bits<32>;
+    let sm4_algorithm = const 32 : bits<32>;
+    let is_sm4 = cmp eq(algorithm, sm4_algorithm);
+    // Bits 10:6: exactly one of ECB/CBC/CFB/OFB/CTR.
+    let six = const 6 : bits<32>;
+    let modes = binop lshr(cw, six) : bits<32>;
+    let five_bits = const 31 : bits<32>;
+    let modes = binop and(modes, five_bits) : bits<32>;
+    let zero_word = const 0 : bits<32>;
+    let one_word = const 1 : bits<32>;
+    let any_mode = cmp ne(modes, zero_word);
+    let lower = binop sub(modes, one_word) : bits<32>;
+    let overlap = binop and(modes, lower) : bits<32>;
+    let single_mode = cmp eq(overlap, zero_word);
+    let one_mode = binop and(any_mode, single_mode) : bits<1>;
+    // Bit 11: MAC.
+    let mac_bit = const 2048 : bits<32>;
+    let mac = binop and(cw, mac_bit) : bits<32>;
+    let no_mac = cmp eq(mac, zero_word);
+    let documented = binop and(is_sm4, one_mode) : bits<1>;
+    let documented = binop and(documented, no_mac) : bits<1>;
+    let undocumented = unop not(documented) : bits<1>;
+}
+template ccs_hash() {
+    expand CCS_HASH_SELECT() -> (eax, ebx, ecx, rsi, rdi, block_mode, documented, undocumented);
+    opaque () = ccs_hash_undocumented(eax, ebx, ecx, rsi, rdi, undocumented) : bits<1>;
+    opaque () = ccs_hash_sm3(rsi, rdi, eax, ecx, documented) : bits<1>;
+    // Padding mode: EAX := ECX, ECX unchanged, rSI += ECX - EAX.
+    // Block mode: EAX unchanged, ECX := 0, rSI += 64 * ECX (nothing when ECX = 0).
+    let zero_word = const 0 : bits<32>;
+    let any_blocks = cmp ne(ecx, zero_word);
+    let padding_mode = unop not(block_mode) : bits<1>;
+    let eax_changed = binop and(documented, padding_mode) : bits<1>;
+    let ecx_changed = binop and(documented, block_mode) : bits<1>;
+    let ecx_changed = binop and(ecx_changed, any_blocks) : bits<1>;
+    let advances = select(block_mode, any_blocks, documented);
+    let advances = binop and(advances, documented) : bits<1>;
+    let count64 = zext(ecx) : bits<64>;
+    let six64 = const 6 : bits<64>;
+    let block_bytes = binop shl(count64, six64) : bits<64>;
+    let pending = binop sub(ecx, eax) : bits<32>;
+    let pending64 = zext(pending) : bits<64>;
+    let step64 = select(block_mode, block_bytes, pending64);
+    let step = vec_resize unsigned(step64) from(64) lanes(addr_width, 1);
+    let next_rsi = binop add(rsi, step) : bits<addr_width>;
+    static if long_mode {
+        let rax_parent = read reg RAX : bits<64>;
+        let rax_wide = zext(ecx) : bits<64>;
+        let rax_parent = select(eax_changed, rax_wide, rax_parent);
+        write reg RAX <- rax_parent : bits<64>;
+    } else {
+        let rax_kept = select(eax_changed, ecx, eax);
+        write reg RAX <- rax_kept : bits<32>;
+    }
+    static if long_mode {
+        let rcx_parent = read reg RCX : bits<64>;
+        let rcx_wide = zext(zero_word) : bits<64>;
+        let rcx_parent = select(ecx_changed, rcx_wide, rcx_parent);
+        write reg RCX <- rcx_parent : bits<64>;
+    } else {
+        let rcx_kept = select(ecx_changed, zero_word, ecx);
+        write reg RCX <- rcx_kept : bits<32>;
+    }
+    static if long_mode {
+        let rsi_parent = read reg RSI : bits<64>;
+        let rsi_wide = vec_resize unsigned(next_rsi) from(addr_width) lanes(64, 1);
+        let rsi_parent = select(advances, rsi_wide, rsi_parent);
+        write reg RSI <- rsi_parent : bits<64>;
+    } else {
+        let rsi_kept = select(advances, next_rsi, rsi);
+        write reg RSI <- rsi_kept : bits<addr_width>;
+    }
+    finish fallthrough;
+}
+
+template ccs_encrypt() {
+    expand CCS_ENCRYPT_SELECT() -> (cw, rbx, rcx, rdx, rsi, rdi, documented, undocumented);
+    opaque () = ccs_encrypt_undocumented(cw, rbx, rcx, rdx, rsi, rdi, undocumented) : bits<1>;
+    opaque () = ccs_encrypt_sm4(cw, rbx, rdx, rsi, rdi, rcx, documented) : bits<1>;
+    // ECX := 0; rSI and rDI advance by 16 * ECX (nothing when ECX = 0).
+    let zero_count = const 0 : bits<addr_width>;
+    let any_blocks = cmp ne(rcx, zero_count);
+    let advances = binop and(documented, any_blocks) : bits<1>;
+    let four = const 4 : bits<addr_width>;
+    let bytes = binop shl(rcx, four) : bits<addr_width>;
+    let next_rsi = binop add(rsi, bytes) : bits<addr_width>;
+    let next_rdi = binop add(rdi, bytes) : bits<addr_width>;
+    static if long_mode {
+        let rcx_parent = read reg RCX : bits<64>;
+        let rcx_wide = vec_resize unsigned(zero_count) from(addr_width) lanes(64, 1);
+        let rcx_parent = select(advances, rcx_wide, rcx_parent);
+        write reg RCX <- rcx_parent : bits<64>;
+    } else {
+        let rcx_kept = select(advances, zero_count, rcx);
+        write reg RCX <- rcx_kept : bits<addr_width>;
+    }
+    static if long_mode {
+        let rsi_parent = read reg RSI : bits<64>;
+        let rsi_wide = vec_resize unsigned(next_rsi) from(addr_width) lanes(64, 1);
+        let rsi_parent = select(advances, rsi_wide, rsi_parent);
+        write reg RSI <- rsi_parent : bits<64>;
+    } else {
+        let rsi_kept = select(advances, next_rsi, rsi);
+        write reg RSI <- rsi_kept : bits<addr_width>;
+    }
+    static if long_mode {
+        let rdi_parent = read reg RDI : bits<64>;
+        let rdi_wide = vec_resize unsigned(next_rdi) from(addr_width) lanes(64, 1);
+        let rdi_parent = select(advances, rdi_wide, rdi_parent);
+        write reg RDI <- rdi_parent : bits<64>;
+    } else {
+        let rdi_kept = select(advances, next_rdi, rdi);
+        write reg RDI <- rdi_kept : bits<addr_width>;
+    }
+    finish fallthrough;
+}
+
+// ---------------------------------------------------------------------------
+// Exact CCS_HASH: one REP iteration = one 64-byte message block, or the final
+// padded tail (one compression, or two when fewer than 9 bytes of the last
+// block remain free; the second is computed always and committed only then).
+// ---------------------------------------------------------------------------
+
+subprogram CCS_HASH_LATCH {
+    let eax = read reg RAX : bits<32>;
+    let ecx = read reg RCX : bits<32>;
+    let all_ones = const 4294967295 : bits<32>;
+    let block_mode = cmp eq(eax, all_ones);
+    let zero_word = const 0 : bits<32>;
+    let blocks_left = cmp ne(ecx, zero_word);
+    let bytes_left = cmp ne(eax, ecx);
+    let keep_going = select(block_mode, blocks_left, bytes_left);
+    finish loop_latch keep_going;
+}
+subprogram CCS_HASH_BODY {
+    let eax = read reg RAX : bits<32>;
+    let ecx = read reg RCX : bits<32>;
+    let rsi = read reg RSI : bits<addr_width>;
+    let rdi = read reg RDI : bits<addr_width>;
+    let all_ones = const 4294967295 : bits<32>;
+    let block_mode = cmp eq(eax, all_ones);
+    // Padding mode: bytes of the message not yet hashed.
+    let remaining = binop sub(ecx, eax) : bits<32>;
+    let sixty_four = const 64 : bits<32>;
+    let more = cmp ugt(remaining, sixty_four);
+    let full = binop or(block_mode, more) : bits<1>;
+    let tail = unop not(full) : bits<1>;
+    let fifty_six = const 56 : bits<32>;
+    let fits = cmp ult(remaining, fifty_six);
+    let length_in_first = binop and(tail, fits) : bits<1>;
+    let no_fit = unop not(fits) : bits<1>;
+    let second_block = binop and(tail, no_fit) : bits<1>;
+    // Message length in bits, big-endian in the last 8 bytes of the padded message.
+    let count64 = zext(ecx) : bits<64>;
+    let three64 = const 3 : bits<64>;
+    let bit_length = binop shl(count64, three64) : bits<64>;
+    let thirty_two64 = const 32 : bits<64>;
+    let length_high64 = binop lshr(bit_length, thirty_two64) : bits<64>;
+    let length_high = trunc(length_high64) : bits<32>;
+    let length_low = trunc(bit_length) : bits<32>;
+
+    // Block 1: a full message block, or the tail's bytes then 0x80 then zeros
+    // (message bytes past the end are never read).
+    let block = const 0 : bits<512>;
+    let marker_byte = const 128 : bits<8>;
+    let zero_byte = const 0 : bits<8>;
+    static for i in 0 .. 64 {
+        let index = const i : bits<32>;
+        let offset = const i : bits<addr_width>;
+        let address = binop add(rsi, offset) : bits<addr_width>;
+        let in_message = cmp ult(index, remaining);
+        let take = binop or(full, in_message) : bits<1>;
+        let byte = load_cond(address, take) : bits<8>;
+        let at_end = cmp eq(index, remaining);
+        let marker = binop and(tail, at_end) : bits<1>;
+        let pad = select(marker, marker_byte, zero_byte);
+        let byte = binop or(byte, pad) : bits<8>;
+        let block = vec_insert(block, byte, i);
+    }
+    let w0 = vec_extract(block, 0) : bits<32>;
+    let w0 = unop bswap(w0) : bits<32>;
+    let w1 = vec_extract(block, 1) : bits<32>;
+    let w1 = unop bswap(w1) : bits<32>;
+    let w2 = vec_extract(block, 2) : bits<32>;
+    let w2 = unop bswap(w2) : bits<32>;
+    let w3 = vec_extract(block, 3) : bits<32>;
+    let w3 = unop bswap(w3) : bits<32>;
+    let w4 = vec_extract(block, 4) : bits<32>;
+    let w4 = unop bswap(w4) : bits<32>;
+    let w5 = vec_extract(block, 5) : bits<32>;
+    let w5 = unop bswap(w5) : bits<32>;
+    let w6 = vec_extract(block, 6) : bits<32>;
+    let w6 = unop bswap(w6) : bits<32>;
+    let w7 = vec_extract(block, 7) : bits<32>;
+    let w7 = unop bswap(w7) : bits<32>;
+    let w8 = vec_extract(block, 8) : bits<32>;
+    let w8 = unop bswap(w8) : bits<32>;
+    let w9 = vec_extract(block, 9) : bits<32>;
+    let w9 = unop bswap(w9) : bits<32>;
+    let w10 = vec_extract(block, 10) : bits<32>;
+    let w10 = unop bswap(w10) : bits<32>;
+    let w11 = vec_extract(block, 11) : bits<32>;
+    let w11 = unop bswap(w11) : bits<32>;
+    let w12 = vec_extract(block, 12) : bits<32>;
+    let w12 = unop bswap(w12) : bits<32>;
+    let w13 = vec_extract(block, 13) : bits<32>;
+    let w13 = unop bswap(w13) : bits<32>;
+    let w14 = vec_extract(block, 14) : bits<32>;
+    let w14 = unop bswap(w14) : bits<32>;
+    let w15 = vec_extract(block, 15) : bits<32>;
+    let w15 = unop bswap(w15) : bits<32>;
+    let w14 = select(length_in_first, length_high, w14);
+    let w15 = select(length_in_first, length_low, w15);
+    // Chaining value V at [rDI] (byte order: choice 9385).
+    let big_endian_digest = choose ZHAOXIN_CCS_BIG_ENDIAN_DIGEST;
+    let digest = load(rdi) : bits<256>;
+    let v0 = vec_extract(digest, 0) : bits<32>;
+    let swapped = unop bswap(v0) : bits<32>;
+    let v0 = select(big_endian_digest, swapped, v0);
+    let v1 = vec_extract(digest, 1) : bits<32>;
+    let swapped = unop bswap(v1) : bits<32>;
+    let v1 = select(big_endian_digest, swapped, v1);
+    let v2 = vec_extract(digest, 2) : bits<32>;
+    let swapped = unop bswap(v2) : bits<32>;
+    let v2 = select(big_endian_digest, swapped, v2);
+    let v3 = vec_extract(digest, 3) : bits<32>;
+    let swapped = unop bswap(v3) : bits<32>;
+    let v3 = select(big_endian_digest, swapped, v3);
+    let v4 = vec_extract(digest, 4) : bits<32>;
+    let swapped = unop bswap(v4) : bits<32>;
+    let v4 = select(big_endian_digest, swapped, v4);
+    let v5 = vec_extract(digest, 5) : bits<32>;
+    let swapped = unop bswap(v5) : bits<32>;
+    let v5 = select(big_endian_digest, swapped, v5);
+    let v6 = vec_extract(digest, 6) : bits<32>;
+    let swapped = unop bswap(v6) : bits<32>;
+    let v6 = select(big_endian_digest, swapped, v6);
+    let v7 = vec_extract(digest, 7) : bits<32>;
+    let swapped = unop bswap(v7) : bits<32>;
+    let v7 = select(big_endian_digest, swapped, v7);
+    let t_early = const 2043430169 : bits<32>;
+    let t_late = const 2055708042 : bits<32>;
+    let r7 = const 7 : bits<32>;
+    let r9 = const 9 : bits<32>;
+    let r12 = const 12 : bits<32>;
+    let r15 = const 15 : bits<32>;
+    let r17 = const 17 : bits<32>;
+    let r19 = const 19 : bits<32>;
+    let r23 = const 23 : bits<32>;
+    // Block 1: one SM3 compression CF(V, B) over the window w0..w15 (GB/T 32905 5.3.3).
+    let a = binop or(v0, v0) : bits<32>;
+    let b = binop or(v1, v1) : bits<32>;
+    let c = binop or(v2, v2) : bits<32>;
+    let d = binop or(v3, v3) : bits<32>;
+    let e = binop or(v4, v4) : bits<32>;
+    let f = binop or(v5, v5) : bits<32>;
+    let g = binop or(v6, v6) : bits<32>;
+    let h = binop or(v7, v7) : bits<32>;
+    static for j in 0 .. 16 {
+        let rot = const and(j, 31) : bits<32>;
+        let tj = binop rol(t_early, rot) : bits<32>;
+        let a12 = binop rol(a, r12) : bits<32>;
+        let ss1 = binop add(a12, e) : bits<32>;
+        let ss1 = binop add(ss1, tj) : bits<32>;
+        let ss1 = binop rol(ss1, r7) : bits<32>;
+        let ss2 = binop xor(ss1, a12) : bits<32>;
+        let ff = binop xor(a, b) : bits<32>;
+        let ff = binop xor(ff, c) : bits<32>;
+        let gg = binop xor(e, f) : bits<32>;
+        let gg = binop xor(gg, g) : bits<32>;
+        let wp = binop xor(w0, w4) : bits<32>;
+        let tt1 = binop add(ff, d) : bits<32>;
+        let tt1 = binop add(tt1, ss2) : bits<32>;
+        let tt1 = binop add(tt1, wp) : bits<32>;
+        let tt2 = binop add(gg, h) : bits<32>;
+        let tt2 = binop add(tt2, ss1) : bits<32>;
+        let tt2 = binop add(tt2, w0) : bits<32>;
+        let d = binop or(c, c) : bits<32>;
+        let c = binop rol(b, r9) : bits<32>;
+        let b = binop or(a, a) : bits<32>;
+        let a = binop or(tt1, tt1) : bits<32>;
+        let h = binop or(g, g) : bits<32>;
+        let g = binop rol(f, r19) : bits<32>;
+        let f = binop or(e, e) : bits<32>;
+        let t = binop rol(tt2, r9) : bits<32>;
+        let e = binop xor(tt2, t) : bits<32>;
+        let t = binop rol(tt2, r17) : bits<32>;
+        let e = binop xor(e, t) : bits<32>;
+        // W[j+16] = P1(W[j] ^ W[j+7] ^ (W[j+13] <<< 15)) ^ (W[j+3] <<< 7) ^ W[j+10]
+        let x = binop xor(w0, w7) : bits<32>;
+        let t = binop rol(w13, r15) : bits<32>;
+        let x = binop xor(x, t) : bits<32>;
+        let t = binop rol(x, r15) : bits<32>;
+        let wn = binop xor(x, t) : bits<32>;
+        let t = binop rol(x, r23) : bits<32>;
+        let wn = binop xor(wn, t) : bits<32>;
+        let t = binop rol(w3, r7) : bits<32>;
+        let wn = binop xor(wn, t) : bits<32>;
+        let wn = binop xor(wn, w10) : bits<32>;
+        let w0 = binop or(w1, w1) : bits<32>;
+        let w1 = binop or(w2, w2) : bits<32>;
+        let w2 = binop or(w3, w3) : bits<32>;
+        let w3 = binop or(w4, w4) : bits<32>;
+        let w4 = binop or(w5, w5) : bits<32>;
+        let w5 = binop or(w6, w6) : bits<32>;
+        let w6 = binop or(w7, w7) : bits<32>;
+        let w7 = binop or(w8, w8) : bits<32>;
+        let w8 = binop or(w9, w9) : bits<32>;
+        let w9 = binop or(w10, w10) : bits<32>;
+        let w10 = binop or(w11, w11) : bits<32>;
+        let w11 = binop or(w12, w12) : bits<32>;
+        let w12 = binop or(w13, w13) : bits<32>;
+        let w13 = binop or(w14, w14) : bits<32>;
+        let w14 = binop or(w15, w15) : bits<32>;
+        let w15 = binop or(wn, wn) : bits<32>;
+    }
+    static for j in 0 .. 48 {
+        let rot = const and(add(j, 16), 31) : bits<32>;
+        let tj = binop rol(t_late, rot) : bits<32>;
+        let a12 = binop rol(a, r12) : bits<32>;
+        let ss1 = binop add(a12, e) : bits<32>;
+        let ss1 = binop add(ss1, tj) : bits<32>;
+        let ss1 = binop rol(ss1, r7) : bits<32>;
+        let ss2 = binop xor(ss1, a12) : bits<32>;
+        let ff = binop and(a, b) : bits<32>;
+        let t = binop and(a, c) : bits<32>;
+        let ff = binop or(ff, t) : bits<32>;
+        let t = binop and(b, c) : bits<32>;
+        let ff = binop or(ff, t) : bits<32>;
+        let gg = binop and(e, f) : bits<32>;
+        let t = binop andnot(g, e) : bits<32>;
+        let gg = binop or(gg, t) : bits<32>;
+        let wp = binop xor(w0, w4) : bits<32>;
+        let tt1 = binop add(ff, d) : bits<32>;
+        let tt1 = binop add(tt1, ss2) : bits<32>;
+        let tt1 = binop add(tt1, wp) : bits<32>;
+        let tt2 = binop add(gg, h) : bits<32>;
+        let tt2 = binop add(tt2, ss1) : bits<32>;
+        let tt2 = binop add(tt2, w0) : bits<32>;
+        let d = binop or(c, c) : bits<32>;
+        let c = binop rol(b, r9) : bits<32>;
+        let b = binop or(a, a) : bits<32>;
+        let a = binop or(tt1, tt1) : bits<32>;
+        let h = binop or(g, g) : bits<32>;
+        let g = binop rol(f, r19) : bits<32>;
+        let f = binop or(e, e) : bits<32>;
+        let t = binop rol(tt2, r9) : bits<32>;
+        let e = binop xor(tt2, t) : bits<32>;
+        let t = binop rol(tt2, r17) : bits<32>;
+        let e = binop xor(e, t) : bits<32>;
+        // W[j+16] = P1(W[j] ^ W[j+7] ^ (W[j+13] <<< 15)) ^ (W[j+3] <<< 7) ^ W[j+10]
+        let x = binop xor(w0, w7) : bits<32>;
+        let t = binop rol(w13, r15) : bits<32>;
+        let x = binop xor(x, t) : bits<32>;
+        let t = binop rol(x, r15) : bits<32>;
+        let wn = binop xor(x, t) : bits<32>;
+        let t = binop rol(x, r23) : bits<32>;
+        let wn = binop xor(wn, t) : bits<32>;
+        let t = binop rol(w3, r7) : bits<32>;
+        let wn = binop xor(wn, t) : bits<32>;
+        let wn = binop xor(wn, w10) : bits<32>;
+        let w0 = binop or(w1, w1) : bits<32>;
+        let w1 = binop or(w2, w2) : bits<32>;
+        let w2 = binop or(w3, w3) : bits<32>;
+        let w3 = binop or(w4, w4) : bits<32>;
+        let w4 = binop or(w5, w5) : bits<32>;
+        let w5 = binop or(w6, w6) : bits<32>;
+        let w6 = binop or(w7, w7) : bits<32>;
+        let w7 = binop or(w8, w8) : bits<32>;
+        let w8 = binop or(w9, w9) : bits<32>;
+        let w9 = binop or(w10, w10) : bits<32>;
+        let w10 = binop or(w11, w11) : bits<32>;
+        let w11 = binop or(w12, w12) : bits<32>;
+        let w12 = binop or(w13, w13) : bits<32>;
+        let w13 = binop or(w14, w14) : bits<32>;
+        let w14 = binop or(w15, w15) : bits<32>;
+        let w15 = binop or(wn, wn) : bits<32>;
+    }
+    let v0 = binop xor(v0, a) : bits<32>;
+    let v1 = binop xor(v1, b) : bits<32>;
+    let v2 = binop xor(v2, c) : bits<32>;
+    let v3 = binop xor(v3, d) : bits<32>;
+    let v4 = binop xor(v4, e) : bits<32>;
+    let v5 = binop xor(v5, f) : bits<32>;
+    let v6 = binop xor(v6, g) : bits<32>;
+    let v7 = binop xor(v7, h) : bits<32>;
+    // Block 2 (tail with 56..64 bytes left): 0x80 first only when the whole
+    // last block was message (remaining = 64), then zeros, then the length.
+    let marker_word = const 2147483648 : bits<32>;
+    let zero_word = const 0 : bits<32>;
+    let whole_block = cmp eq(remaining, sixty_four);
+    let w0 = select(whole_block, marker_word, zero_word);
+    let w1 = binop or(zero_word, zero_word) : bits<32>;
+    let w2 = binop or(zero_word, zero_word) : bits<32>;
+    let w3 = binop or(zero_word, zero_word) : bits<32>;
+    let w4 = binop or(zero_word, zero_word) : bits<32>;
+    let w5 = binop or(zero_word, zero_word) : bits<32>;
+    let w6 = binop or(zero_word, zero_word) : bits<32>;
+    let w7 = binop or(zero_word, zero_word) : bits<32>;
+    let w8 = binop or(zero_word, zero_word) : bits<32>;
+    let w9 = binop or(zero_word, zero_word) : bits<32>;
+    let w10 = binop or(zero_word, zero_word) : bits<32>;
+    let w11 = binop or(zero_word, zero_word) : bits<32>;
+    let w12 = binop or(zero_word, zero_word) : bits<32>;
+    let w13 = binop or(zero_word, zero_word) : bits<32>;
+    let w14 = binop or(length_high, length_high) : bits<32>;
+    let w15 = binop or(length_low, length_low) : bits<32>;
+    let u0 = binop or(v0, v0) : bits<32>;
+    let u1 = binop or(v1, v1) : bits<32>;
+    let u2 = binop or(v2, v2) : bits<32>;
+    let u3 = binop or(v3, v3) : bits<32>;
+    let u4 = binop or(v4, v4) : bits<32>;
+    let u5 = binop or(v5, v5) : bits<32>;
+    let u6 = binop or(v6, v6) : bits<32>;
+    let u7 = binop or(v7, v7) : bits<32>;
+    // Block 2: one SM3 compression CF(V, B) over the window w0..w15 (GB/T 32905 5.3.3).
+    let a = binop or(v0, v0) : bits<32>;
+    let b = binop or(v1, v1) : bits<32>;
+    let c = binop or(v2, v2) : bits<32>;
+    let d = binop or(v3, v3) : bits<32>;
+    let e = binop or(v4, v4) : bits<32>;
+    let f = binop or(v5, v5) : bits<32>;
+    let g = binop or(v6, v6) : bits<32>;
+    let h = binop or(v7, v7) : bits<32>;
+    static for j in 0 .. 16 {
+        let rot = const and(j, 31) : bits<32>;
+        let tj = binop rol(t_early, rot) : bits<32>;
+        let a12 = binop rol(a, r12) : bits<32>;
+        let ss1 = binop add(a12, e) : bits<32>;
+        let ss1 = binop add(ss1, tj) : bits<32>;
+        let ss1 = binop rol(ss1, r7) : bits<32>;
+        let ss2 = binop xor(ss1, a12) : bits<32>;
+        let ff = binop xor(a, b) : bits<32>;
+        let ff = binop xor(ff, c) : bits<32>;
+        let gg = binop xor(e, f) : bits<32>;
+        let gg = binop xor(gg, g) : bits<32>;
+        let wp = binop xor(w0, w4) : bits<32>;
+        let tt1 = binop add(ff, d) : bits<32>;
+        let tt1 = binop add(tt1, ss2) : bits<32>;
+        let tt1 = binop add(tt1, wp) : bits<32>;
+        let tt2 = binop add(gg, h) : bits<32>;
+        let tt2 = binop add(tt2, ss1) : bits<32>;
+        let tt2 = binop add(tt2, w0) : bits<32>;
+        let d = binop or(c, c) : bits<32>;
+        let c = binop rol(b, r9) : bits<32>;
+        let b = binop or(a, a) : bits<32>;
+        let a = binop or(tt1, tt1) : bits<32>;
+        let h = binop or(g, g) : bits<32>;
+        let g = binop rol(f, r19) : bits<32>;
+        let f = binop or(e, e) : bits<32>;
+        let t = binop rol(tt2, r9) : bits<32>;
+        let e = binop xor(tt2, t) : bits<32>;
+        let t = binop rol(tt2, r17) : bits<32>;
+        let e = binop xor(e, t) : bits<32>;
+        // W[j+16] = P1(W[j] ^ W[j+7] ^ (W[j+13] <<< 15)) ^ (W[j+3] <<< 7) ^ W[j+10]
+        let x = binop xor(w0, w7) : bits<32>;
+        let t = binop rol(w13, r15) : bits<32>;
+        let x = binop xor(x, t) : bits<32>;
+        let t = binop rol(x, r15) : bits<32>;
+        let wn = binop xor(x, t) : bits<32>;
+        let t = binop rol(x, r23) : bits<32>;
+        let wn = binop xor(wn, t) : bits<32>;
+        let t = binop rol(w3, r7) : bits<32>;
+        let wn = binop xor(wn, t) : bits<32>;
+        let wn = binop xor(wn, w10) : bits<32>;
+        let w0 = binop or(w1, w1) : bits<32>;
+        let w1 = binop or(w2, w2) : bits<32>;
+        let w2 = binop or(w3, w3) : bits<32>;
+        let w3 = binop or(w4, w4) : bits<32>;
+        let w4 = binop or(w5, w5) : bits<32>;
+        let w5 = binop or(w6, w6) : bits<32>;
+        let w6 = binop or(w7, w7) : bits<32>;
+        let w7 = binop or(w8, w8) : bits<32>;
+        let w8 = binop or(w9, w9) : bits<32>;
+        let w9 = binop or(w10, w10) : bits<32>;
+        let w10 = binop or(w11, w11) : bits<32>;
+        let w11 = binop or(w12, w12) : bits<32>;
+        let w12 = binop or(w13, w13) : bits<32>;
+        let w13 = binop or(w14, w14) : bits<32>;
+        let w14 = binop or(w15, w15) : bits<32>;
+        let w15 = binop or(wn, wn) : bits<32>;
+    }
+    static for j in 0 .. 48 {
+        let rot = const and(add(j, 16), 31) : bits<32>;
+        let tj = binop rol(t_late, rot) : bits<32>;
+        let a12 = binop rol(a, r12) : bits<32>;
+        let ss1 = binop add(a12, e) : bits<32>;
+        let ss1 = binop add(ss1, tj) : bits<32>;
+        let ss1 = binop rol(ss1, r7) : bits<32>;
+        let ss2 = binop xor(ss1, a12) : bits<32>;
+        let ff = binop and(a, b) : bits<32>;
+        let t = binop and(a, c) : bits<32>;
+        let ff = binop or(ff, t) : bits<32>;
+        let t = binop and(b, c) : bits<32>;
+        let ff = binop or(ff, t) : bits<32>;
+        let gg = binop and(e, f) : bits<32>;
+        let t = binop andnot(g, e) : bits<32>;
+        let gg = binop or(gg, t) : bits<32>;
+        let wp = binop xor(w0, w4) : bits<32>;
+        let tt1 = binop add(ff, d) : bits<32>;
+        let tt1 = binop add(tt1, ss2) : bits<32>;
+        let tt1 = binop add(tt1, wp) : bits<32>;
+        let tt2 = binop add(gg, h) : bits<32>;
+        let tt2 = binop add(tt2, ss1) : bits<32>;
+        let tt2 = binop add(tt2, w0) : bits<32>;
+        let d = binop or(c, c) : bits<32>;
+        let c = binop rol(b, r9) : bits<32>;
+        let b = binop or(a, a) : bits<32>;
+        let a = binop or(tt1, tt1) : bits<32>;
+        let h = binop or(g, g) : bits<32>;
+        let g = binop rol(f, r19) : bits<32>;
+        let f = binop or(e, e) : bits<32>;
+        let t = binop rol(tt2, r9) : bits<32>;
+        let e = binop xor(tt2, t) : bits<32>;
+        let t = binop rol(tt2, r17) : bits<32>;
+        let e = binop xor(e, t) : bits<32>;
+        // W[j+16] = P1(W[j] ^ W[j+7] ^ (W[j+13] <<< 15)) ^ (W[j+3] <<< 7) ^ W[j+10]
+        let x = binop xor(w0, w7) : bits<32>;
+        let t = binop rol(w13, r15) : bits<32>;
+        let x = binop xor(x, t) : bits<32>;
+        let t = binop rol(x, r15) : bits<32>;
+        let wn = binop xor(x, t) : bits<32>;
+        let t = binop rol(x, r23) : bits<32>;
+        let wn = binop xor(wn, t) : bits<32>;
+        let t = binop rol(w3, r7) : bits<32>;
+        let wn = binop xor(wn, t) : bits<32>;
+        let wn = binop xor(wn, w10) : bits<32>;
+        let w0 = binop or(w1, w1) : bits<32>;
+        let w1 = binop or(w2, w2) : bits<32>;
+        let w2 = binop or(w3, w3) : bits<32>;
+        let w3 = binop or(w4, w4) : bits<32>;
+        let w4 = binop or(w5, w5) : bits<32>;
+        let w5 = binop or(w6, w6) : bits<32>;
+        let w6 = binop or(w7, w7) : bits<32>;
+        let w7 = binop or(w8, w8) : bits<32>;
+        let w8 = binop or(w9, w9) : bits<32>;
+        let w9 = binop or(w10, w10) : bits<32>;
+        let w10 = binop or(w11, w11) : bits<32>;
+        let w11 = binop or(w12, w12) : bits<32>;
+        let w12 = binop or(w13, w13) : bits<32>;
+        let w13 = binop or(w14, w14) : bits<32>;
+        let w14 = binop or(w15, w15) : bits<32>;
+        let w15 = binop or(wn, wn) : bits<32>;
+    }
+    let n0 = binop xor(u0, a) : bits<32>;
+    let v0 = select(second_block, n0, u0);
+    let n1 = binop xor(u1, b) : bits<32>;
+    let v1 = select(second_block, n1, u1);
+    let n2 = binop xor(u2, c) : bits<32>;
+    let v2 = select(second_block, n2, u2);
+    let n3 = binop xor(u3, d) : bits<32>;
+    let v3 = select(second_block, n3, u3);
+    let n4 = binop xor(u4, e) : bits<32>;
+    let v4 = select(second_block, n4, u4);
+    let n5 = binop xor(u5, f) : bits<32>;
+    let v5 = select(second_block, n5, u5);
+    let n6 = binop xor(u6, g) : bits<32>;
+    let v6 = select(second_block, n6, u6);
+    let n7 = binop xor(u7, h) : bits<32>;
+    let v7 = select(second_block, n7, u7);
+
+    let digest = const 0 : bits<256>;
+    let swapped = unop bswap(v0) : bits<32>;
+    let word = select(big_endian_digest, swapped, v0);
+    let digest = vec_insert(digest, word, 0);
+    let swapped = unop bswap(v1) : bits<32>;
+    let word = select(big_endian_digest, swapped, v1);
+    let digest = vec_insert(digest, word, 1);
+    let swapped = unop bswap(v2) : bits<32>;
+    let word = select(big_endian_digest, swapped, v2);
+    let digest = vec_insert(digest, word, 2);
+    let swapped = unop bswap(v3) : bits<32>;
+    let word = select(big_endian_digest, swapped, v3);
+    let digest = vec_insert(digest, word, 3);
+    let swapped = unop bswap(v4) : bits<32>;
+    let word = select(big_endian_digest, swapped, v4);
+    let digest = vec_insert(digest, word, 4);
+    let swapped = unop bswap(v5) : bits<32>;
+    let word = select(big_endian_digest, swapped, v5);
+    let digest = vec_insert(digest, word, 5);
+    let swapped = unop bswap(v6) : bits<32>;
+    let word = select(big_endian_digest, swapped, v6);
+    let digest = vec_insert(digest, word, 6);
+    let swapped = unop bswap(v7) : bits<32>;
+    let word = select(big_endian_digest, swapped, v7);
+    let digest = vec_insert(digest, word, 7);
+    store(rdi, digest);
+
+    // Registers. Block mode: ECX -= 1, EAX untouched. Padding mode: EAX += 64,
+    // or EAX := ECX after the tail; ECX untouched. rSI += bytes consumed.
+    let padding_mode = unop not(block_mode) : bits<1>;
+    let advanced = binop add(eax, sixty_four) : bits<32>;
+    let next_eax = select(tail, ecx, advanced);
+    let one_word = const 1 : bits<32>;
+    let next_ecx = binop sub(ecx, one_word) : bits<32>;
+    let consumed = select(tail, remaining, sixty_four);
+    let consumed64 = zext(consumed) : bits<64>;
+    let step = vec_resize unsigned(consumed64) from(64) lanes(addr_width, 1);
+    let next_rsi = binop add(rsi, step) : bits<addr_width>;
+    write reg RSI <- next_rsi : bits<addr_width>;
+    static if long_mode {
+        let rax_parent = read reg RAX : bits<64>;
+        let rax_wide = zext(next_eax) : bits<64>;
+        let rax_parent = select(padding_mode, rax_wide, rax_parent);
+        write reg RAX <- rax_parent : bits<64>;
+    } else {
+        let rax_kept = select(padding_mode, next_eax, eax);
+        write reg RAX <- rax_kept : bits<32>;
+    }
+    static if long_mode {
+        let rcx_parent = read reg RCX : bits<64>;
+        let rcx_wide = zext(next_ecx) : bits<64>;
+        let rcx_parent = select(block_mode, rcx_wide, rcx_parent);
+        write reg RCX <- rcx_parent : bits<64>;
+    } else {
+        let rcx_kept = select(block_mode, next_ecx, ecx);
+        write reg RCX <- rcx_kept : bits<32>;
+    }
+    finish fallthrough;
+}
+
+template ccs_hash_ir() {
+    expand CCS_HASH_SELECT() -> (eax, ebx, ecx, rsi, rdi, block_mode, documented, undocumented);
+    // PHE-style 16-byte alignment of rDI (choice 9387).
+    let aligned_buffer = choose ZHAOXIN_CCS_HASH_ALIGNED;
+    let fifteen = const 15 : bits<addr_width>;
+    let low_bits = binop and(rdi, fifteen) : bits<addr_width>;
+    let zero_address = const 0 : bits<addr_width>;
+    let misaligned = cmp ne(low_bits, zero_address);
+    let alignment_fault = binop and(documented, aligned_buffer) : bits<1>;
+    let alignment_fault = binop and(alignment_fault, misaligned) : bits<1>;
+    fault GP_UNALIGNED when alignment_fault;
+    opaque () = ccs_hash_undocumented(eax, ebx, ecx, rsi, rdi, undocumented) : bits<1>;
+    // Block mode with ECX = 0 does nothing; padding mode always hashes the tail.
+    let zero_word = const 0 : bits<32>;
+    let any_blocks = cmp ne(ecx, zero_word);
+    let run = select(block_mode, any_blocks, documented);
+    let run = binop and(run, documented) : bits<1>;
+    // PHE-style 128-byte work buffer (choice 9388): bytes 32..127 unspecified.
+    let work_buffer = choose ZHAOXIN_CCS_WORK_BUFFER;
+    let clobber = binop and(run, work_buffer) : bits<1>;
+    static for q in 0 .. 6 {
+        let offset = const add(32, mul(q, 16)) : bits<addr_width>;
+        let address = binop add(rdi, offset) : bits<addr_width>;
+        let scratch = choose unspecified : bits<128>;
+        store_cond(address, scratch, clobber);
+    }
+    finish rep run body CCS_HASH_BODY latch CCS_HASH_LATCH;
+}
+// ---------------------------------------------------------------------------
+// Exact CCS_ENCRYPT: one REP iteration = one 16-byte SM4 block.
+// ---------------------------------------------------------------------------
+
+subprogram CCS_ENCRYPT_LATCH {
+    let rcx = read reg RCX : bits<addr_width>;
+    let zero_count = const 0 : bits<addr_width>;
+    let keep_going = cmp ne(rcx, zero_count);
+    finish loop_latch keep_going;
+}
+subprogram CCS_ENCRYPT_BODY {
+    let cw = read reg RAX : bits<32>;
+    let rbx = read reg RBX : bits<addr_width>;
+    let rcx = read reg RCX : bits<addr_width>;
+    let rdx = read reg RDX : bits<addr_width>;
+    let rsi = read reg RSI : bits<addr_width>;
+    let rdi = read reg RDI : bits<addr_width>;
+    let zero_word = const 0 : bits<32>;
+    let decrypt_mask = const 1 : bits<32>;
+    let decrypt_bit = binop and(cw, decrypt_mask) : bits<32>;
+    let decrypting = cmp ne(decrypt_bit, zero_word);
+    let ecb_mask = const 64 : bits<32>;
+    let ecb_bit = binop and(cw, ecb_mask) : bits<32>;
+    let ecb = cmp ne(ecb_bit, zero_word);
+    let cbc_mask = const 128 : bits<32>;
+    let cbc_bit = binop and(cw, cbc_mask) : bits<32>;
+    let cbc = cmp ne(cbc_bit, zero_word);
+    let cfb_mask = const 256 : bits<32>;
+    let cfb_bit = binop and(cw, cfb_mask) : bits<32>;
+    let cfb = cmp ne(cfb_bit, zero_word);
+    let ofb_mask = const 512 : bits<32>;
+    let ofb_bit = binop and(cw, ofb_mask) : bits<32>;
+    let ofb = cmp ne(ofb_bit, zero_word);
+    let ctr_mask = const 1024 : bits<32>;
+    let ctr_bit = binop and(cw, ctr_mask) : bits<32>;
+    let ctr = cmp ne(ctr_bit, zero_word);
+    let chaining = unop not(ecb) : bits<1>;
+    let key = load(rbx) : bits<128>;
+    let iv = load_cond(rdx, chaining) : bits<128>;
+    let input = load(rsi) : bits<128>;
+
+    let sh8 = const 8 : bits<32>;
+    let sh16 = const 16 : bits<32>;
+    let sh24 = const 24 : bits<32>;
+    let r2 = const 2 : bits<32>;
+    let r10 = const 10 : bits<32>;
+    let r13 = const 13 : bits<32>;
+    let r18 = const 18 : bits<32>;
+    let r23 = const 23 : bits<32>;
+
+    // Key expansion (GB/T 32907 7.3): K[i] = MK[i] ^ FK[i];
+    // rk[i] = K[i+4] = K[i] ^ T'(K[i+1] ^ K[i+2] ^ K[i+3] ^ CK[i]).
+    let k0 = vec_extract(key, 0) : bits<32>;
+    let k0 = unop bswap(k0) : bits<32>;
+    let fk = const 2746333894 : bits<32>;
+    let k0 = binop xor(k0, fk) : bits<32>;
+    let k1 = vec_extract(key, 1) : bits<32>;
+    let k1 = unop bswap(k1) : bits<32>;
+    let fk = const 1453994832 : bits<32>;
+    let k1 = binop xor(k1, fk) : bits<32>;
+    let k2 = vec_extract(key, 2) : bits<32>;
+    let k2 = unop bswap(k2) : bits<32>;
+    let fk = const 1736282519 : bits<32>;
+    let k2 = binop xor(k2, fk) : bits<32>;
+    let k3 = vec_extract(key, 3) : bits<32>;
+    let k3 = unop bswap(k3) : bits<32>;
+    let fk = const 2993693404 : bits<32>;
+    let k3 = binop xor(k3, fk) : bits<32>;
+    let rk_low = const 0 : bits<512>;
+    static for i in 0 .. 16 {
+        let ck = const add(add(add(shl(and(mul(i, 28), 255), 24), shl(and(add(mul(i, 28), 7), 255), 16)), shl(and(add(mul(i, 28), 14), 255), 8)), and(add(mul(i, 28), 21), 255)) : bits<32>;
+        let x = binop xor(k1, k2) : bits<32>;
+        let x = binop xor(x, k3) : bits<32>;
+        let x = binop xor(x, ck) : bits<32>;
+        let b0 = trunc(x) : bits<8>;
+        let b1w = binop lshr(x, sh8) : bits<32>;
+        let b1 = trunc(b1w) : bits<8>;
+        let b2w = binop lshr(x, sh16) : bits<32>;
+        let b2 = trunc(b2w) : bits<8>;
+        let b3w = binop lshr(x, sh24) : bits<32>;
+        let b3 = trunc(b3w) : bits<8>;
+        let s0 = lut sm4_sbox(b0) : bits<8>;
+        let s1 = lut sm4_sbox(b1) : bits<8>;
+        let s2 = lut sm4_sbox(b2) : bits<8>;
+        let s3 = lut sm4_sbox(b3) : bits<8>;
+        let sub = zext(s0) : bits<32>;
+        let t = zext(s1) : bits<32>;
+        let t = binop shl(t, sh8) : bits<32>;
+        let sub = binop or(sub, t) : bits<32>;
+        let t = zext(s2) : bits<32>;
+        let t = binop shl(t, sh16) : bits<32>;
+        let sub = binop or(sub, t) : bits<32>;
+        let t = zext(s3) : bits<32>;
+        let t = binop shl(t, sh24) : bits<32>;
+        let sub = binop or(sub, t) : bits<32>;
+        let y = binop or(sub, sub) : bits<32>;
+        let t = binop rol(sub, r13) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let t = binop rol(sub, r23) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let next = binop xor(k0, y) : bits<32>;
+        let k0 = binop or(k1, k1) : bits<32>;
+        let k1 = binop or(k2, k2) : bits<32>;
+        let k2 = binop or(k3, k3) : bits<32>;
+        let k3 = binop or(next, next) : bits<32>;
+        let rk_low = vec_insert(rk_low, k3, i);
+    }
+    let rk_high = const 0 : bits<512>;
+    static for i in 0 .. 16 {
+        let ck = const add(add(add(shl(and(mul(add(i, 16), 28), 255), 24), shl(and(add(mul(add(i, 16), 28), 7), 255), 16)), shl(and(add(mul(add(i, 16), 28), 14), 255), 8)), and(add(mul(add(i, 16), 28), 21), 255)) : bits<32>;
+        let x = binop xor(k1, k2) : bits<32>;
+        let x = binop xor(x, k3) : bits<32>;
+        let x = binop xor(x, ck) : bits<32>;
+        let b0 = trunc(x) : bits<8>;
+        let b1w = binop lshr(x, sh8) : bits<32>;
+        let b1 = trunc(b1w) : bits<8>;
+        let b2w = binop lshr(x, sh16) : bits<32>;
+        let b2 = trunc(b2w) : bits<8>;
+        let b3w = binop lshr(x, sh24) : bits<32>;
+        let b3 = trunc(b3w) : bits<8>;
+        let s0 = lut sm4_sbox(b0) : bits<8>;
+        let s1 = lut sm4_sbox(b1) : bits<8>;
+        let s2 = lut sm4_sbox(b2) : bits<8>;
+        let s3 = lut sm4_sbox(b3) : bits<8>;
+        let sub = zext(s0) : bits<32>;
+        let t = zext(s1) : bits<32>;
+        let t = binop shl(t, sh8) : bits<32>;
+        let sub = binop or(sub, t) : bits<32>;
+        let t = zext(s2) : bits<32>;
+        let t = binop shl(t, sh16) : bits<32>;
+        let sub = binop or(sub, t) : bits<32>;
+        let t = zext(s3) : bits<32>;
+        let t = binop shl(t, sh24) : bits<32>;
+        let sub = binop or(sub, t) : bits<32>;
+        let y = binop or(sub, sub) : bits<32>;
+        let t = binop rol(sub, r13) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let t = binop rol(sub, r23) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let next = binop xor(k0, y) : bits<32>;
+        let k0 = binop or(k1, k1) : bits<32>;
+        let k1 = binop or(k2, k2) : bits<32>;
+        let k2 = binop or(k3, k3) : bits<32>;
+        let k3 = binop or(next, next) : bits<32>;
+        let rk_high = vec_insert(rk_high, k3, i);
+    }
+    // Cipher input and direction. ECB/CBC run the cipher in the selected
+    // direction; CFB/OFB/CTR always encrypt the IV/counter.
+    let not_decrypting = unop not(decrypting) : bits<1>;
+    let cbc_encrypt = binop and(cbc, not_decrypting) : bits<1>;
+    let cbc_decrypt = binop and(cbc, decrypting) : bits<1>;
+    let block_modes = binop or(ecb, cbc) : bits<1>;
+    let inverse = binop and(decrypting, block_modes) : bits<1>;
+    let whitened = binop xor(input, iv) : bits<128>;
+    let block_in = select(block_modes, input, iv);
+    let block_in = select(cbc_encrypt, whitened, block_in);
+    let x0 = vec_extract(block_in, 0) : bits<32>;
+    let x0 = unop bswap(x0) : bits<32>;
+    let x1 = vec_extract(block_in, 1) : bits<32>;
+    let x1 = unop bswap(x1) : bits<32>;
+    let x2 = vec_extract(block_in, 2) : bits<32>;
+    let x2 = unop bswap(x2) : bits<32>;
+    let x3 = vec_extract(block_in, 3) : bits<32>;
+    let x3 = unop bswap(x3) : bits<32>;
+    // 32 rounds X[i+4] = X[i] ^ T(X[i+1] ^ X[i+2] ^ X[i+3] ^ rk[i]); decryption
+    // uses rk[31 - i].
+    static for i in 0 .. 16 {
+        let rk_forward = vec_extract(rk_low, i) : bits<32>;
+        let rk_reverse = vec_extract(rk_high, sub(15, i)) : bits<32>;
+        let rk = select(inverse, rk_reverse, rk_forward);
+        let x = binop xor(x1, x2) : bits<32>;
+        let x = binop xor(x, x3) : bits<32>;
+        let x = binop xor(x, rk) : bits<32>;
+        let b0 = trunc(x) : bits<8>;
+        let b1w = binop lshr(x, sh8) : bits<32>;
+        let b1 = trunc(b1w) : bits<8>;
+        let b2w = binop lshr(x, sh16) : bits<32>;
+        let b2 = trunc(b2w) : bits<8>;
+        let b3w = binop lshr(x, sh24) : bits<32>;
+        let b3 = trunc(b3w) : bits<8>;
+        let s0 = lut sm4_sbox(b0) : bits<8>;
+        let s1 = lut sm4_sbox(b1) : bits<8>;
+        let s2 = lut sm4_sbox(b2) : bits<8>;
+        let s3 = lut sm4_sbox(b3) : bits<8>;
+        let sub = zext(s0) : bits<32>;
+        let t = zext(s1) : bits<32>;
+        let t = binop shl(t, sh8) : bits<32>;
+        let sub = binop or(sub, t) : bits<32>;
+        let t = zext(s2) : bits<32>;
+        let t = binop shl(t, sh16) : bits<32>;
+        let sub = binop or(sub, t) : bits<32>;
+        let t = zext(s3) : bits<32>;
+        let t = binop shl(t, sh24) : bits<32>;
+        let sub = binop or(sub, t) : bits<32>;
+        let y = binop or(sub, sub) : bits<32>;
+        let t = binop rol(sub, r2) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let t = binop rol(sub, r10) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let t = binop rol(sub, r18) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let t = binop rol(sub, sh24) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let next = binop xor(x0, y) : bits<32>;
+        let x0 = binop or(x1, x1) : bits<32>;
+        let x1 = binop or(x2, x2) : bits<32>;
+        let x2 = binop or(x3, x3) : bits<32>;
+        let x3 = binop or(next, next) : bits<32>;
+    }
+    static for i in 0 .. 16 {
+        let rk_forward = vec_extract(rk_high, i) : bits<32>;
+        let rk_reverse = vec_extract(rk_low, sub(15, i)) : bits<32>;
+        let rk = select(inverse, rk_reverse, rk_forward);
+        let x = binop xor(x1, x2) : bits<32>;
+        let x = binop xor(x, x3) : bits<32>;
+        let x = binop xor(x, rk) : bits<32>;
+        let b0 = trunc(x) : bits<8>;
+        let b1w = binop lshr(x, sh8) : bits<32>;
+        let b1 = trunc(b1w) : bits<8>;
+        let b2w = binop lshr(x, sh16) : bits<32>;
+        let b2 = trunc(b2w) : bits<8>;
+        let b3w = binop lshr(x, sh24) : bits<32>;
+        let b3 = trunc(b3w) : bits<8>;
+        let s0 = lut sm4_sbox(b0) : bits<8>;
+        let s1 = lut sm4_sbox(b1) : bits<8>;
+        let s2 = lut sm4_sbox(b2) : bits<8>;
+        let s3 = lut sm4_sbox(b3) : bits<8>;
+        let sub = zext(s0) : bits<32>;
+        let t = zext(s1) : bits<32>;
+        let t = binop shl(t, sh8) : bits<32>;
+        let sub = binop or(sub, t) : bits<32>;
+        let t = zext(s2) : bits<32>;
+        let t = binop shl(t, sh16) : bits<32>;
+        let sub = binop or(sub, t) : bits<32>;
+        let t = zext(s3) : bits<32>;
+        let t = binop shl(t, sh24) : bits<32>;
+        let sub = binop or(sub, t) : bits<32>;
+        let y = binop or(sub, sub) : bits<32>;
+        let t = binop rol(sub, r2) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let t = binop rol(sub, r10) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let t = binop rol(sub, r18) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let t = binop rol(sub, sh24) : bits<32>;
+        let y = binop xor(y, t) : bits<32>;
+        let next = binop xor(x0, y) : bits<32>;
+        let x0 = binop or(x1, x1) : bits<32>;
+        let x1 = binop or(x2, x2) : bits<32>;
+        let x2 = binop or(x3, x3) : bits<32>;
+        let x3 = binop or(next, next) : bits<32>;
+    }
+    // R(X32..X35) = (X35, X34, X33, X32).
+    let cipher = const 0 : bits<128>;
+    let word = unop bswap(x3) : bits<32>;
+    let cipher = vec_insert(cipher, word, 0);
+    let word = unop bswap(x2) : bits<32>;
+    let cipher = vec_insert(cipher, word, 1);
+    let word = unop bswap(x1) : bits<32>;
+    let cipher = vec_insert(cipher, word, 2);
+    let word = unop bswap(x0) : bits<32>;
+    let cipher = vec_insert(cipher, word, 3);
+    // Output block.
+    let stream = binop or(cfb, ofb) : bits<1>;
+    let stream = binop or(stream, ctr) : bits<1>;
+    let streamed = binop xor(input, cipher) : bits<128>;
+    let dechained = binop xor(cipher, iv) : bits<128>;
+    let output = select(stream, streamed, cipher);
+    let output = select(cbc_decrypt, dechained, output);
+    store(rdi, output);
+
+    // Next IV: CBC/CFB the ciphertext block, OFB the cipher output, CTR the
+    // incremented counter (step: choice 9386).
+    let ciphertext = select(decrypting, input, output);
+    let short_counter = choose ZHAOXIN_CCS_SHORT_COUNTER;
+    let c0 = vec_extract(iv, 0) : bits<32>;
+    let c0 = unop bswap(c0) : bits<32>;
+    let c1 = vec_extract(iv, 1) : bits<32>;
+    let c1 = unop bswap(c1) : bits<32>;
+    let c2 = vec_extract(iv, 2) : bits<32>;
+    let c2 = unop bswap(c2) : bits<32>;
+    let c3 = vec_extract(iv, 3) : bits<32>;
+    let c3 = unop bswap(c3) : bits<32>;
+    let one_word = const 1 : bits<32>;
+    let n3 = binop add(c3, one_word) : bits<32>;
+    let carry = cmp eq(n3, zero_word);
+    let carry_word = zext(carry) : bits<32>;
+    let n2 = binop add(c2, carry_word) : bits<32>;
+    let wrapped = cmp eq(n2, zero_word);
+    let carry = binop and(carry, wrapped) : bits<1>;
+    let carry_word = zext(carry) : bits<32>;
+    let n1 = binop add(c1, carry_word) : bits<32>;
+    let wrapped = cmp eq(n1, zero_word);
+    let carry = binop and(carry, wrapped) : bits<1>;
+    let carry_word = zext(carry) : bits<32>;
+    let n0 = binop add(c0, carry_word) : bits<32>;
+    let high_half_mask = const 4294901760 : bits<32>;
+    let low_half_mask = const 65535 : bits<32>;
+    let kept = binop and(c3, high_half_mask) : bits<32>;
+    let stepped = binop and(n3, low_half_mask) : bits<32>;
+    let short_n3 = binop or(kept, stepped) : bits<32>;
+    let n3 = select(short_counter, short_n3, n3);
+    let n2 = select(short_counter, c2, n2);
+    let n1 = select(short_counter, c1, n1);
+    let n0 = select(short_counter, c0, n0);
+    let counter = const 0 : bits<128>;
+    let word = unop bswap(n0) : bits<32>;
+    let counter = vec_insert(counter, word, 0);
+    let word = unop bswap(n1) : bits<32>;
+    let counter = vec_insert(counter, word, 1);
+    let word = unop bswap(n2) : bits<32>;
+    let counter = vec_insert(counter, word, 2);
+    let word = unop bswap(n3) : bits<32>;
+    let counter = vec_insert(counter, word, 3);
+    let next_iv = select(ofb, cipher, ciphertext);
+    let next_iv = select(ctr, counter, next_iv);
+    store_cond(rdx, next_iv, chaining);
+
+    let sixteen = const 16 : bits<addr_width>;
+    let next_rsi = binop add(rsi, sixteen) : bits<addr_width>;
+    write reg RSI <- next_rsi : bits<addr_width>;
+    let next_rdi = binop add(rdi, sixteen) : bits<addr_width>;
+    write reg RDI <- next_rdi : bits<addr_width>;
+    let one_count = const 1 : bits<addr_width>;
+    let next_rcx = binop sub(rcx, one_count) : bits<addr_width>;
+    write reg RCX <- next_rcx : bits<addr_width>;
+    finish fallthrough;
+}
+
+template ccs_encrypt_ir() {
+    expand CCS_ENCRYPT_SELECT() -> (cw, rbx, rcx, rdx, rsi, rdi, documented, undocumented);
+    opaque () = ccs_encrypt_undocumented(cw, rbx, rcx, rdx, rsi, rdi, undocumented) : bits<1>;
+    let zero_count = const 0 : bits<addr_width>;
+    let any_blocks = cmp ne(rcx, zero_count);
+    let run = binop and(documented, any_blocks) : bits<1>;
+    finish rep run body CCS_ENCRYPT_BODY latch CCS_ENCRYPT_LATCH;
+}
+
+program CCS_HASH route "CCS_HASH" = ccs_hash();
+program CCS_ENCRYPT route "CCS_ENCRYPT" = ccs_encrypt();
+program CCS_HASH_IR route "CCS_HASH.ir" = ccs_hash_ir();
+program CCS_ENCRYPT_IR route "CCS_ENCRYPT.ir" = ccs_encrypt_ir();
+form CCS_HASH_A16 for CCS_HASH {
+    decoder "Ccs_hash_16";
+    family legacy;
+    modes(16, 32);
+    features(padlock_gmi);
+    lowering crypto;
+    implicit "RAX" reg read_write gpr : bits<32>;
+    implicit "RBX" reg read gpr : bits<32>;
+    implicit "RCX" reg read_write gpr : bits<32>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read gpr : bits<64>;
+    implicit "SRC" memory read;
+    implicit "DIGEST" memory read_write;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DIGEST" read_write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form CCS_HASH_A32 for CCS_HASH {
+    decoder "Ccs_hash_32";
+    family legacy;
+    modes(16, 32, 64);
+    features(padlock_gmi);
+    lowering crypto;
+    implicit "RAX" reg read_write gpr : bits<32>;
+    implicit "RBX" reg read gpr : bits<32>;
+    implicit "RCX" reg read_write gpr : bits<32>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read gpr : bits<64>;
+    implicit "SRC" memory read;
+    implicit "DIGEST" memory read_write;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DIGEST" read_write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form CCS_HASH_A64 for CCS_HASH {
+    decoder "Ccs_hash_64";
+    family legacy;
+    modes(64);
+    features(padlock_gmi);
+    lowering crypto;
+    implicit "RAX" reg read_write gpr : bits<32>;
+    implicit "RBX" reg read gpr : bits<32>;
+    implicit "RCX" reg read_write gpr : bits<32>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read gpr : bits<64>;
+    implicit "SRC" memory read;
+    implicit "DIGEST" memory read_write;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DIGEST" read_write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form CCS_ENCRYPT_A16 for CCS_ENCRYPT {
+    decoder "Ccs_encrypt_16";
+    family legacy;
+    modes(16, 32);
+    features(padlock_gmi);
+    lowering crypto;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "KEY" memory read;
+    implicit "IV" memory read_write;
+    implicit "SRC" memory read;
+    implicit "DEST" memory write;
+    memory implicit "KEY" read may_fault may_alias nonatomic;
+    memory implicit "IV" read_write may_fault may_alias nonatomic;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form CCS_ENCRYPT_A32 for CCS_ENCRYPT {
+    decoder "Ccs_encrypt_32";
+    family legacy;
+    modes(16, 32, 64);
+    features(padlock_gmi);
+    lowering crypto;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "KEY" memory read;
+    implicit "IV" memory read_write;
+    implicit "SRC" memory read;
+    implicit "DEST" memory write;
+    memory implicit "KEY" read may_fault may_alias nonatomic;
+    memory implicit "IV" read_write may_fault may_alias nonatomic;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form CCS_ENCRYPT_A64 for CCS_ENCRYPT {
+    decoder "Ccs_encrypt_64";
+    family legacy;
+    modes(64);
+    features(padlock_gmi);
+    lowering crypto;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "KEY" memory read;
+    implicit "IV" memory read_write;
+    implicit "SRC" memory read;
+    implicit "DEST" memory write;
+    memory implicit "KEY" read may_fault may_alias nonatomic;
+    memory implicit "IV" read_write may_fault may_alias nonatomic;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}

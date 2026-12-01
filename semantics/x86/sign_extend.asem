@@ -1,0 +1,97 @@
+language asem 1.0;
+module x86.sign_extend;
+import "registers.asem";
+
+// Fixed-width sign-extension programs for CWD/CDQ/CQO and CBW/CWDE/CDQE.
+// These are explicit programs replacing the hand-written fixed-width
+// `sign_extend_rdx_fixed!` and `sign_extend_acc_fixed!` programs in programs.rs.
+
+// RDX = RAX >>s (w - 1), preserving the architectural write width. The
+// precomputed amount parameter keeps the constant a literal, matching the
+// fixed-width Rust programs exactly.
+template sign_extend_rdx_fixed(w: width, amount: width) {
+    let value  = read reg RAX : bits<w>;
+    let shift  = const amount : bits<w>;
+    let result = binop ashr(value, shift) : bits<w>;
+    write reg RDX <- result : bits<w>;
+    finish fallthrough;
+}
+
+// RAX = sext(RAX@src) at the fixed destination width.
+template sign_extend_acc_fixed(src: width, dst: width) {
+    let value    = read reg RAX : bits<src>;
+    let extended = sext(value) : bits<dst>;
+    write reg RAX <- extended : bits<dst>;
+    finish fallthrough;
+}
+
+program CWD_SEXT  route "CWD"  = sign_extend_rdx_fixed(16, 15);
+program CDQ_SEXT  route "CDQ"  = sign_extend_rdx_fixed(32, 31);
+program CQO_SEXT  route "CQO"  = sign_extend_rdx_fixed(64, 63);
+program CBW_SEXT  route "CBW"  = sign_extend_acc_fixed(8, 16);
+program CWDE_SEXT route "CWDE" = sign_extend_acc_fixed(16, 32);
+program CDQE_SEXT route "CDQE" = sign_extend_acc_fixed(32, 64);
+
+// These instructions have no explicit decoder operands; their architectural
+// accumulator/extension-register inputs and outputs are modeled by the routed
+// semantic programs above.
+form CWD for CWD_SEXT {
+    decoder "Cwd";
+    family legacy;
+    // Opcode 99h is legal in every mode; the operand-size prefix selects
+    // between CWD/CDQ/CQO, so admission is not mode-restricted.
+    modes(16, 32, 64);
+    lowering copy;
+    implicit "RAX" reg read gpr : bits<16>;
+    implicit "RDX" reg write gpr : bits<16>;
+}
+
+form CDQ for CDQ_SEXT {
+    decoder "Cdq";
+    family legacy;
+    modes(16, 32, 64);
+    lowering copy;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RDX" reg write gpr : bits<32>;
+}
+
+form CQO for CQO_SEXT {
+    decoder "Cqo";
+    family legacy;
+    modes(64);
+    lowering copy;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RDX" reg write gpr : bits<64>;
+}
+
+form CBW for CBW_SEXT {
+    decoder "Cbw";
+    family legacy;
+    // Opcode 98h is legal in every mode; the operand-size prefix selects
+    // between CBW/CWDE/CDQE.
+    modes(16, 32, 64);
+    lowering copy;
+    // Reads the low half of what it writes, so no single width states both
+    // extents; the access is declared without one.
+    implicit "RAX" reg read_write gpr;
+}
+
+form CWDE for CWDE_SEXT {
+    decoder "Cwde";
+    family legacy;
+    modes(16, 32, 64);
+    lowering copy;
+    // Reads the low half of what it writes, so no single width states both
+    // extents; the access is declared without one.
+    implicit "RAX" reg read_write gpr;
+}
+
+form CDQE for CDQE_SEXT {
+    decoder "Cdqe";
+    family legacy;
+    modes(64);
+    lowering copy;
+    // Reads the low half of what it writes, so no single width states both
+    // extents; the access is declared without one.
+    implicit "RAX" reg read_write gpr;
+}

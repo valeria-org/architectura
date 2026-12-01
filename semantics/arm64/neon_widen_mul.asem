@@ -1,0 +1,283 @@
+language asem 1.0;
+module arm64.neon_widen_mul;
+import "neon_unary_mixed_saturating.asem";
+
+// AArch64 NEON widening multiply and signed saturating doubling multiply:
+//   SMLAL/UMLAL/SMLSL/UMLSL{2}, SMULL/UMULL{2} (SMULL/UMULL also carry the
+//   scalar `Xd, Wn, Wm` alias), SQDMULH/SQRDMULH, SQRDMLAH/SQRDMLSH,
+//   SQDMULL{2}, SQDMLAL{2}, SQDMLSL{2}.
+//
+// The destination arrangement supplies `elem_bits`/`lane_count`. Long forms
+// read narrow `shr(elem_bits, 1)` source lanes; their `...2` variants read the
+// high half of each source (`lane + lane_count`). A by-element second source
+// (`Vm.<Ts>[i]`, `operand_has_lane(2)`) uses that one indexed lane for every
+// destination lane.
+//
+// Saturating forms keep one bit of headroom above the exact doubled product
+// so `INT_MIN * INT_MIN` is representable, clamp to the signed destination
+// element, and OR any clamp into the sticky FPSR.QC bit (bit 27).
+
+// Narrow source lane `lane` (or `lane + lane_count` for the high half).
+fragment narrow_lane(src: value, high: const) -> (narrow) {
+    static if high {
+        let narrow = vec_extract(src, add(lane, lane_count)) : bits<shr(elem_bits, 1)>;
+    } else {
+        let narrow = vec_extract(src, lane) : bits<shr(elem_bits, 1)>;
+    }
+}
+
+// Second narrow source lane: the indexed element for by-element forms,
+// otherwise the lane matching the first source.
+fragment narrow_lane_m(src: value, high: const) -> (narrow) {
+    static if operand_has_lane(2) {
+        let narrow = vec_extract(src, operand_lane(2)) : bits<operand_lane_bits(2)>;
+    } else {
+        expand narrow_lane(src, high) -> (narrow);
+    }
+}
+
+// Sign- or zero-extend a narrow lane to the destination element width.
+fragment widen(narrow: value, signed: const) -> (wide) {
+    static if signed {
+        let wide = sext(narrow) : bits<elem_bits>;
+    } else {
+        let wide = zext(narrow) : bits<elem_bits>;
+    }
+}
+
+// Signed clamp bounds of the destination element, in a `width`-bit domain.
+fragment signed_bounds(width: const) -> (smin, smax) {
+    let smin_narrow = const shl(1, sub(elem_bits, 1)) : bits<elem_bits>;
+    let smin = sext(smin_narrow) : bits<width>;
+    let smax_narrow = const mask(sub(elem_bits, 1)) : bits<elem_bits>;
+    let smax = zext(smax_narrow) : bits<width>;
+}
+
+// Clamp `value` to [smin, smax]; `saturated` reports whether it moved.
+fragment clamp(value: value, smin: value, smax: value) -> (clamped, saturated) {
+    let below_min = cmp slt(value, smin);
+    let above_max = cmp sgt(value, smax);
+    let clamped_lo = select(below_min, smin, value);
+    let clamped = select(above_max, smax, clamped_lo);
+    let saturated = binop or(below_min, above_max) : bits<1>;
+}
+
+// {S,U}ML{A,S}L{2}: Vd.lane = Vd.lane Op widen(Vn.lane) * widen(Vm.lane).
+template widen_mac<Op: binop>(signed: width, high: width) {
+    let vn = read operand 1 : bits<operand_width(1)>;
+    let vm = read operand 2 : bits<operand_width(2)>;
+    let acc = read operand 0 : bits<operand_width(0)>;
+    static for lane in 0 .. lane_count {
+        expand narrow_lane(vn, high) -> (n_narrow);
+        expand widen(n_narrow, signed) -> (n_wide);
+        expand narrow_lane_m(vm, high) -> (m_narrow);
+        expand widen(m_narrow, signed) -> (m_wide);
+        let product = binop mul(n_wide, m_wide) : bits<elem_bits>;
+        let old = vec_extract(acc, lane) : bits<elem_bits>;
+        let result = binop Op(old, product) : bits<elem_bits>;
+        let acc = vec_insert(acc, result, lane);
+    }
+    write operand 0 <- acc;
+    finish fallthrough;
+}
+
+// Vector {S,U}MULL{2}: Vd.lane = widen(Vn.lane) * widen(Vm.lane).
+fragment multiply_long_vector(signed: const, high: const) {
+    let vn = read operand 1 : bits<operand_width(1)>;
+    let vm = read operand 2 : bits<operand_width(2)>;
+    let acc = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. lane_count {
+        expand narrow_lane(vn, high) -> (n_narrow);
+        expand widen(n_narrow, signed) -> (n_wide);
+        expand narrow_lane_m(vm, high) -> (m_narrow);
+        expand widen(m_narrow, signed) -> (m_wide);
+        let product = binop mul(n_wide, m_wide) : bits<elem_bits>;
+        let acc = vec_insert(acc, product, lane);
+    }
+    write operand 0 <- acc;
+}
+
+// SMULL/UMULL: the vector long multiply, or the scalar `Xd = Wn * Wm` alias
+// of SMADDL/UMADDL with XZR.
+template multiply_long(signed: width) {
+    static if is_vector {
+        expand multiply_long_vector(signed, 0);
+        finish fallthrough;
+    } else {
+        let n = read operand 1 : bits<operand_width(1)>;
+        let m = read operand 2 : bits<operand_width(2)>;
+        static if signed {
+            let n_wide = sext(n) : bits<operand_width(0)>;
+            let m_wide = sext(m) : bits<operand_width(0)>;
+        } else {
+            let n_wide = zext(n) : bits<operand_width(0)>;
+            let m_wide = zext(m) : bits<operand_width(0)>;
+        }
+        let result = binop mul(n_wide, m_wide) : bits<operand_width(0)>;
+        write operand 0 <- result;
+        finish fallthrough;
+    }
+}
+
+// SMULL2/UMULL2: vector only.
+template multiply_long_high(signed: width) {
+    expand multiply_long_vector(signed, 1);
+    finish fallthrough;
+}
+
+// SQDMULH/SQRDMULH: high half of 2*Vn*Vm (plus 1 << (esize-1) when
+// `rounding`), saturated to the element.
+template sat_doubling_high(rounding: width) {
+    let vn = read operand 1 : bits<operand_width(1)>;
+    let vm = read operand 2 : bits<operand_width(2)>;
+    let acc = const 0 : bits<operand_width(0)>;
+    let qc = const 0 : bits<1>;
+    let one = const 1 : bits<add(shl(elem_bits, 1), 1)>;
+    let esize = const elem_bits : bits<add(shl(elem_bits, 1), 1)>;
+    static if rounding {
+        let round_k = const shl(1, sub(elem_bits, 1)) : bits<add(shl(elem_bits, 1), 1)>;
+    } else {
+        let round_k = const 0 : bits<add(shl(elem_bits, 1), 1)>;
+    }
+    expand signed_bounds(add(shl(elem_bits, 1), 1)) -> (smin, smax);
+    static for lane in 0 .. lane_count {
+        let n = vec_extract(vn, lane) : bits<elem_bits>;
+        static if operand_has_lane(2) {
+            let m = vec_extract(vm, operand_lane(2)) : bits<operand_lane_bits(2)>;
+        } else {
+            let m = vec_extract(vm, lane) : bits<elem_bits>;
+        }
+        let product = binop mul_wide_s(n, m) : bits<elem_bits>;
+        let product_w = sext(product) : bits<add(shl(elem_bits, 1), 1)>;
+        let doubled = binop shl(product_w, one) : bits<add(shl(elem_bits, 1), 1)>;
+        let rounded = binop add(doubled, round_k) : bits<add(shl(elem_bits, 1), 1)>;
+        let high = binop ashr(rounded, esize) : bits<add(shl(elem_bits, 1), 1)>;
+        expand clamp(high, smin, smax) -> (clamped, lane_sat);
+        let qc = binop or(qc, lane_sat) : bits<1>;
+        let narrow = trunc(clamped) : bits<elem_bits>;
+        let acc = vec_insert(acc, narrow, lane);
+    }
+    expand set_qc(qc);
+    write operand 0 <- acc;
+    finish fallthrough;
+}
+
+// SQRDMLAH/SQRDMLSH: form the unbounded `(Vd << esize) Op 2*Vn*Vm`, round,
+// take the high half and only then saturate (saturating the product first
+// would be observably wrong at accumulator edges).
+template sat_rounding_doubling_mac<Op: binop>() {
+    let vn = read operand 1 : bits<operand_width(1)>;
+    let vm = read operand 2 : bits<operand_width(2)>;
+    let acc = read operand 0 : bits<mul(elem_bits, lane_count)>;
+    let qc = const 0 : bits<1>;
+    let one = const 1 : bits<add(shl(elem_bits, 1), 1)>;
+    let esize = const elem_bits : bits<add(shl(elem_bits, 1), 1)>;
+    let round_k = const shl(1, sub(elem_bits, 1)) : bits<add(shl(elem_bits, 1), 1)>;
+    expand signed_bounds(add(shl(elem_bits, 1), 1)) -> (smin, smax);
+    static for lane in 0 .. lane_count {
+        let n = vec_extract(vn, lane) : bits<elem_bits>;
+        static if operand_has_lane(2) {
+            let m = vec_extract(vm, operand_lane(2)) : bits<operand_lane_bits(2)>;
+        } else {
+            let m = vec_extract(vm, lane) : bits<elem_bits>;
+        }
+        let product = binop mul_wide_s(n, m) : bits<elem_bits>;
+        let product_w = sext(product) : bits<add(shl(elem_bits, 1), 1)>;
+        let doubled = binop shl(product_w, one) : bits<add(shl(elem_bits, 1), 1)>;
+        let old = vec_extract(acc, lane) : bits<elem_bits>;
+        let old_wide = sext(old) : bits<add(shl(elem_bits, 1), 1)>;
+        let old_shifted = binop shl(old_wide, esize) : bits<add(shl(elem_bits, 1), 1)>;
+        let combined = binop Op(old_shifted, doubled) : bits<add(shl(elem_bits, 1), 1)>;
+        let rounded = binop add(combined, round_k) : bits<add(shl(elem_bits, 1), 1)>;
+        let high = binop ashr(rounded, esize) : bits<add(shl(elem_bits, 1), 1)>;
+        expand clamp(high, smin, smax) -> (clamped, lane_sat);
+        let qc = binop or(qc, lane_sat) : bits<1>;
+        let narrow = trunc(clamped) : bits<elem_bits>;
+        let acc = vec_insert(acc, narrow, lane);
+    }
+    expand set_qc(qc);
+    // Vd may be narrower than the physical register (Q=0 forms).
+    let acc_final = zext(acc) : bits<operand_width(0)>;
+    write operand 0 <- acc_final;
+    finish fallthrough;
+}
+
+// Saturated 2*Vn*Vm of narrow lanes, in the destination element width.
+fragment sat_doubled_long(vn: value, vm: value, one: value, smin: value, smax: value, high: const) -> (narrow, saturated) {
+    expand narrow_lane(vn, high) -> (n_narrow);
+    expand narrow_lane_m(vm, high) -> (m_narrow);
+    let product = binop mul_wide_s(n_narrow, m_narrow) : bits<shr(elem_bits, 1)>;
+    let product_w = sext(product) : bits<add(elem_bits, 1)>;
+    let doubled = binop shl(product_w, one) : bits<add(elem_bits, 1)>;
+    expand clamp(doubled, smin, smax) -> (clamped, saturated);
+    let narrow = trunc(clamped) : bits<elem_bits>;
+}
+
+// SQDMULL{2}: Vd.lane = sat(2 * Vn.lane * Vm.lane).
+template sat_doubling_long(high: width) {
+    let vn = read operand 1 : bits<operand_width(1)>;
+    let vm = read operand 2 : bits<operand_width(2)>;
+    let acc = const 0 : bits<operand_width(0)>;
+    let qc = const 0 : bits<1>;
+    let one = const 1 : bits<add(elem_bits, 1)>;
+    expand signed_bounds(add(elem_bits, 1)) -> (smin, smax);
+    static for lane in 0 .. lane_count {
+        expand sat_doubled_long(vn, vm, one, smin, smax, high) -> (narrow, lane_sat);
+        let qc = binop or(qc, lane_sat) : bits<1>;
+        let acc = vec_insert(acc, narrow, lane);
+    }
+    expand set_qc(qc);
+    write operand 0 <- acc;
+    finish fallthrough;
+}
+
+// SQDML{A,S}L{2}: Vd.lane = sat(Vd.lane Op sat(2 * Vn.lane * Vm.lane)). QC is
+// set by either saturation; the accumulate saturates iff `SatOp` and the
+// wrapping `Op` disagree.
+template sat_doubling_long_mac<SatOp: binop, Op: binop>(high: width) {
+    let vn = read operand 1 : bits<operand_width(1)>;
+    let vm = read operand 2 : bits<operand_width(2)>;
+    let acc = read operand 0 : bits<operand_width(0)>;
+    let qc = const 0 : bits<1>;
+    let one = const 1 : bits<add(elem_bits, 1)>;
+    expand signed_bounds(add(elem_bits, 1)) -> (smin, smax);
+    static for lane in 0 .. lane_count {
+        expand sat_doubled_long(vn, vm, one, smin, smax, high) -> (narrow, doubling_sat);
+        let old = vec_extract(acc, lane) : bits<elem_bits>;
+        let sat_result = binop SatOp(old, narrow) : bits<elem_bits>;
+        let raw_result = binop Op(old, narrow) : bits<elem_bits>;
+        let acc_mismatch = cmp ne(sat_result, raw_result);
+        let lane_sat = binop or(doubling_sat, acc_mismatch) : bits<1>;
+        let qc = binop or(qc, lane_sat) : bits<1>;
+        let acc = vec_insert(acc, sat_result, lane);
+    }
+    expand set_qc(qc);
+    write operand 0 <- acc;
+    finish fallthrough;
+}
+
+program SMLAL  route "SMLAL"  = widen_mac<add>(1, 0);
+program UMLAL  route "UMLAL"  = widen_mac<add>(0, 0);
+program SMLSL  route "SMLSL"  = widen_mac<sub>(1, 0);
+program UMLSL  route "UMLSL"  = widen_mac<sub>(0, 0);
+program SMLAL2 route "SMLAL2" = widen_mac<add>(1, 1);
+program UMLAL2 route "UMLAL2" = widen_mac<add>(0, 1);
+program SMLSL2 route "SMLSL2" = widen_mac<sub>(1, 1);
+program UMLSL2 route "UMLSL2" = widen_mac<sub>(0, 1);
+
+program SMULL  route "SMULL"  = multiply_long(1);
+program UMULL  route "UMULL"  = multiply_long(0);
+program SMULL2 route "SMULL2" = multiply_long_high(1);
+program UMULL2 route "UMULL2" = multiply_long_high(0);
+
+program SQDMULH  route "SQDMULH"  = sat_doubling_high(0);
+program SQRDMULH route "SQRDMULH" = sat_doubling_high(1);
+program SQRDMLAH route "SQRDMLAH" = sat_rounding_doubling_mac<add>();
+program SQRDMLSH route "SQRDMLSH" = sat_rounding_doubling_mac<sub>();
+
+program SQDMULL  route "SQDMULL"  = sat_doubling_long(0);
+program SQDMULL2 route "SQDMULL2" = sat_doubling_long(1);
+program SQDMLAL  route "SQDMLAL"  = sat_doubling_long_mac<add_sat_s, add>(0);
+program SQDMLAL2 route "SQDMLAL2" = sat_doubling_long_mac<add_sat_s, add>(1);
+program SQDMLSL  route "SQDMLSL"  = sat_doubling_long_mac<sub_sat_s, sub>(0);
+program SQDMLSL2 route "SQDMLSL2" = sat_doubling_long_mac<sub_sat_s, sub>(1);

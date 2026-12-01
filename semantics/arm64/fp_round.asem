@@ -1,0 +1,506 @@
+language asem 1.0;
+module arm64.fp_round;
+import "fp_common.asem";
+
+opaque intrinsic frintn_effects {
+    identity: "aarch64.frintn.effects";
+    revision: 1;
+    reason: architecture_intrinsic;
+    inputs: (value, value);
+    outputs: ();
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+opaque intrinsic frinta_effects {
+    identity: "aarch64.frinta.effects";
+    revision: 1;
+    reason: architecture_intrinsic;
+    inputs: (value, value);
+    outputs: ();
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+opaque intrinsic frintp_effects {
+    identity: "aarch64.frintp.effects";
+    revision: 1;
+    reason: architecture_intrinsic;
+    inputs: (value, value);
+    outputs: ();
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+opaque intrinsic frintm_effects {
+    identity: "aarch64.frintm.effects";
+    revision: 1;
+    reason: architecture_intrinsic;
+    inputs: (value, value);
+    outputs: ();
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+opaque intrinsic frintz_effects {
+    identity: "aarch64.frintz.effects";
+    revision: 1;
+    reason: architecture_intrinsic;
+    inputs: (value, value);
+    outputs: ();
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+opaque intrinsic frinti_effects {
+    identity: "aarch64.frinti.effects";
+    revision: 1;
+    reason: architecture_intrinsic;
+    inputs: (value, value);
+    outputs: ();
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+opaque intrinsic frintx_effects {
+    identity: "aarch64.frintx.exact.effects";
+    revision: 1;
+    reason: architecture_intrinsic;
+    inputs: (value, value);
+    outputs: ();
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// FPRoundInt ignores AHP. AH suppresses IDC only; IOC and exact IXC remain.
+// Integer encoding arithmetic preserves signed zero and needs no host FP evaluator.
+
+// FPRoundInt's value/status graph for `lanes` elements of `bits` bits. Each
+// lane records a 16-bit (input, final) stage pair in `trace`; `raised` is the
+// cumulative mask. The SVE forms (sve_fp_special.asem) expand it per element.
+fragment round_int_graph(source: value, control: value, bits: const, lanes: const, vector: pred,
+                         dynamic_mode: const, mode_value: const, exact: const)
+        -> (merging, full, trace, raised, status_zero, result) @retain_slots {
+    static if vector {
+        let relevant_mask = const 4294967291 : bits<32>;
+        let relevant = binop and(control,relevant_mask) : bits<32>;
+    } else { let relevant = binop or(control,control) : bits<32>; }
+    static if eq(bits, 16) {
+        let no_fiz = const 4294967294 : bits<32>;
+        let relevant = binop and(relevant,no_fiz) : bits<32>;
+    }
+    opaque (effective) = round_controls(relevant) : bits<3>;
+    let ah = trunc(effective) : bits<1>;
+    let one3 = const 1 : bits<3>;
+    let two3 = const 2 : bits<3>;
+    let merging_wide = binop lshr(effective,one3) : bits<3>;
+    let merging = trunc(merging_wide) : bits<1>;
+    let fiz_wide = binop lshr(effective,two3) : bits<3>;
+    let fiz = trunc(fiz_wide) : bits<1>;
+    let dn_shift = const 25 : bits<32>;
+    let dn_wide = binop lshr(control,dn_shift) : bits<32>;
+    let dn = trunc(dn_wide) : bits<1>;
+    let fz_shift = const 24 : bits<32>;
+    let fz_wide = binop lshr(control,fz_shift) : bits<32>;
+    let fz = trunc(fz_wide) : bits<1>;
+    let no_ah = unop not(ah) : bits<1>;
+    let fz = binop and(fz,no_ah) : bits<1>;
+    static if eq(bits, 16) {
+        let fz16_shift = const 19 : bits<32>;
+        let fz16_wide = binop lshr(control,fz16_shift) : bits<32>;
+        let flush = trunc(fz16_wide) : bits<1>;
+    } else { let flush = binop or(fiz,fz) : bits<1>; }
+    // FRINTI/FRINTX round with FPCR.RMode; the others use a fixed mode.
+    static if dynamic_mode {
+        let mode_shift = const 22 : bits<32>;
+        let mode_wide = binop lshr(control,mode_shift) : bits<32>;
+        let mode_mask = const 3 : bits<32>;
+        let mode_wide = binop and(mode_wide,mode_mask) : bits<32>;
+        let mode = trunc(mode_wide) : bits<3>;
+    } else {
+        let mode = const mode_value : bits<3>;
+    }
+    let mode_n = const 0 : bits<3>;
+    let mode_p = const 1 : bits<3>;
+    let mode_m = const 2 : bits<3>;
+    let mode_a = const 4 : bits<3>;
+    let nearest = cmp eq(mode,mode_n);
+    let away = cmp eq(mode,mode_a);
+    let positive = cmp eq(mode,mode_p);
+    let negative = cmp eq(mode,mode_m);
+    let nearest_kind = binop or(nearest,away) : bits<1>;
+    let zero = const 0 : bits<bits>;
+    let unit_one = const 1 : bits<bits>;
+    let sign_mask = const shl(1,sub(bits,1)) : bits<bits>;
+    let magnitude_mask = const mask(sub(bits,1)) : bits<bits>;
+    let fraction_bits = const sub(bits,add(6,mul(3,div(bits,32)))) : bits<bits>;
+    let infinity = const shl(mask(add(5,mul(3,div(bits,32)))),sub(bits,add(6,mul(3,div(bits,32))))) : bits<bits>;
+    let quiet = const shl(1,sub(sub(bits,add(6,mul(3,div(bits,32)))),1)) : bits<bits>;
+    let one = const shl(sub(shl(1,add(4,mul(3,div(bits,32)))),1),sub(bits,add(6,mul(3,div(bits,32))))) : bits<bits>;
+    let half = const shl(sub(shl(1,add(4,mul(3,div(bits,32)))),2),sub(bits,add(6,mul(3,div(bits,32))))) : bits<bits>;
+    let integral_exp = const add(sub(shl(1,add(4,mul(3,div(bits,32)))),1),sub(bits,add(6,mul(3,div(bits,32))))) : bits<bits>;
+    let integral_threshold = binop shl(integral_exp,fraction_bits) : bits<bits>;
+    let default_nan = binop or(infinity,quiet) : bits<bits>;
+    let default_sign = select(ah,sign_mask,zero);
+    let default_nan = binop or(default_nan,default_sign) : bits<bits>;
+    let full = const 0 : bits<128>;
+    let trace = const 0 : bits<128>;
+    let raised = const 0 : bits<32>;
+    let status_zero = const 0 : bits<32>;
+    let status_idc = const 128 : bits<32>;
+    let status_ioc = const 1 : bits<32>;
+    let status_ixc = const 16 : bits<32>;
+    static for lane in 0 .. lanes {
+        let raw = vec_extract(source,lane) : bits<bits>;
+        let sign = binop and(raw,sign_mask) : bits<bits>;
+        let sign_set = cmp ne(sign,zero);
+        let sign_clear = unop not(sign_set) : bits<1>;
+        let original_mag = binop and(raw,magnitude_mask) : bits<bits>;
+        let exp = binop and(raw,infinity) : bits<bits>;
+        let exp_zero = cmp eq(exp,zero);
+        let mag_nonzero = cmp ne(original_mag,zero);
+        let subnormal = binop and(exp_zero,mag_nonzero) : bits<1>;
+        let flushed = binop and(subnormal,flush) : bits<1>;
+        let mag = select(flushed,zero,original_mag);
+        let is_nan = cmp ugt(original_mag,infinity);
+        let quiet_bits = binop and(raw,quiet) : bits<bits>;
+        let signaling = cmp eq(quiet_bits,zero);
+        let snan = binop and(is_nan,signaling) : bits<1>;
+        let at_least_one = cmp uge(mag,one);
+        let fractional_range = cmp ult(mag,integral_threshold);
+        let mid = binop and(at_least_one,fractional_range) : bits<1>;
+        let exp = binop lshr(exp,fraction_bits) : bits<bits>;
+        let shift_raw = binop sub(integral_exp,exp) : bits<bits>;
+        let shift = select(mid,shift_raw,zero);
+        let shift_mask = const sub(bits,1) : bits<bits>;
+        let shift = binop and(shift,shift_mask) : bits<bits>;
+        let unit = binop shl(unit_one,shift) : bits<bits>;
+        let lost_mask = binop sub(unit,unit_one) : bits<bits>;
+        let lost = binop and(mag,lost_mask) : bits<bits>;
+        let lost_nonzero = cmp ne(lost,zero);
+        let small_nonzero = cmp ne(mag,zero);
+        let has_fraction = select(at_least_one,lost_nonzero,small_nonzero);
+        let has_fraction = binop and(has_fraction,fractional_range) : bits<1>;
+        let half_unit = binop lshr(unit,unit_one) : bits<bits>;
+        let tie = cmp eq(lost,half_unit);
+        let above_tie = cmp ugt(lost,half_unit);
+        let parity_bits = binop and(mag,unit) : bits<bits>;
+        let odd = cmp ne(parity_bits,zero);
+        let tie_up = binop or(odd,away) : bits<1>;
+        let tie_up = binop and(tie,tie_up) : bits<1>;
+        let mid_nearest = binop or(above_tie,tie_up) : bits<1>;
+        let small_above = cmp ugt(mag,half);
+        let small_tie = cmp eq(mag,half);
+        let small_tie = binop and(small_tie,away) : bits<1>;
+        let small_nearest = binop or(small_above,small_tie) : bits<1>;
+        let nearest_inc = select(at_least_one,mid_nearest,small_nearest);
+        let nearest_inc = binop and(nearest_inc,nearest_kind) : bits<1>;
+        let pos_inc = binop and(positive,sign_clear) : bits<1>;
+        let neg_inc = binop and(negative,sign_set) : bits<1>;
+        let directed_inc = binop or(pos_inc,neg_inc) : bits<1>;
+        let inc = binop or(nearest_inc,directed_inc) : bits<1>;
+        let inc = binop and(inc,has_fraction) : bits<1>;
+        let keep_mask = unop not(lost_mask) : bits<bits>;
+        let truncated = binop and(mag,keep_mask) : bits<bits>;
+        let addend = select(inc,unit,zero);
+        let mid_result = binop add(truncated,addend) : bits<bits>;
+        let small_result = select(inc,one,zero);
+        let numeric = select(at_least_one,mid_result,small_result);
+        let numeric = select(fractional_range,numeric,mag);
+        let numeric = binop or(numeric,sign) : bits<bits>;
+        let propagated = binop or(raw,quiet) : bits<bits>;
+        let nan = select(dn,default_nan,propagated);
+        let result = select(is_nan,nan,numeric);
+        let full = vec_insert(full,result,lane);
+        static if eq(bits, 16) { let input_stage = const 0 : bits<32>; }
+        else {
+            let input_denormal = binop and(subnormal,fz) : bits<1>;
+            let input_stage = select(input_denormal,status_idc,status_zero);
+        }
+        // Only FRINTX reports the exact-result IXC.
+        static if exact { let inexact_stage = select(has_fraction,status_ixc,status_zero); }
+        else { let inexact_stage = const 0 : bits<32>; }
+        let final_stage = select(snan,status_ioc,inexact_stage);
+        let raised_lane = binop or(input_stage,final_stage) : bits<32>;
+        let raised = binop or(raised,raised_lane) : bits<32>;
+        let input_half = trunc(input_stage) : bits<16>;
+        let final_half = trunc(final_stage) : bits<16>;
+        let byte_shift = const 8 : bits<16>;
+        let final_half = binop shl(final_half,byte_shift) : bits<16>;
+        let lane_trace = binop or(input_half,final_half) : bits<16>;
+        let trace = vec_insert(trace,lane_trace,lane);
+    }
+}
+
+pattern FRINTN {
+    let source = read operand 1 : bits<mul(elem_bits,lane_count)>;
+    let control = read reg FPCR : bits<32>;
+    expand round_int_graph(source, control, elem_bits, lane_count, is_vector, 0, 0, 0)
+        -> (merging, full, trace, raised, status_zero, result);
+    opaque () = frintn_effects(source,trace) : bits<mul(elem_bits,lane_count)>;
+    let enable_shift = const 8 : bits<32>;
+    let enables = binop lshr(control,enable_shift) : bits<32>;
+    let enabled_raised = binop and(raised,enables) : bits<32>;
+    let untrapped = cmp eq(enabled_raised,status_zero);
+    let old_fpsr = read reg FPSR : bits<32>;
+    let new_fpsr = binop or(old_fpsr,raised) : bits<32>;
+    let changed = cmp ne(old_fpsr,new_fpsr);
+    let write_status = binop and(untrapped,changed) : bits<1>;
+    when write_status { write reg FPSR <- new_fpsr : bits<32>; }
+    static if is_vector { write operand 0 <- full; }
+    else {
+        let parent = read decoded operand 0 parent bits<128>;
+        let result = vec_extract(full,0) : bits<elem_bits>;
+        let merged = vec_insert(parent,result,0);
+        let full = select(merging,merged,full);
+        write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+    }
+    finish fallthrough;
+}
+
+pattern FRINTA {
+    let source = read operand 1 : bits<mul(elem_bits,lane_count)>;
+    let control = read reg FPCR : bits<32>;
+    expand round_int_graph(source, control, elem_bits, lane_count, is_vector, 0, 4, 0)
+        -> (merging, full, trace, raised, status_zero, result);
+    opaque () = frinta_effects(source,trace) : bits<mul(elem_bits,lane_count)>;
+    let enable_shift = const 8 : bits<32>;
+    let enables = binop lshr(control,enable_shift) : bits<32>;
+    let enabled_raised = binop and(raised,enables) : bits<32>;
+    let untrapped = cmp eq(enabled_raised,status_zero);
+    let old_fpsr = read reg FPSR : bits<32>;
+    let new_fpsr = binop or(old_fpsr,raised) : bits<32>;
+    let changed = cmp ne(old_fpsr,new_fpsr);
+    let write_status = binop and(untrapped,changed) : bits<1>;
+    when write_status { write reg FPSR <- new_fpsr : bits<32>; }
+    static if is_vector { write operand 0 <- full; }
+    else {
+        let parent = read decoded operand 0 parent bits<128>;
+        let result = vec_extract(full,0) : bits<elem_bits>;
+        let merged = vec_insert(parent,result,0);
+        let full = select(merging,merged,full);
+        write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+    }
+    finish fallthrough;
+}
+
+pattern FRINTP {
+    let source = read operand 1 : bits<mul(elem_bits,lane_count)>;
+    let control = read reg FPCR : bits<32>;
+    expand round_int_graph(source, control, elem_bits, lane_count, is_vector, 0, 1, 0)
+        -> (merging, full, trace, raised, status_zero, result);
+    opaque () = frintp_effects(source,trace) : bits<mul(elem_bits,lane_count)>;
+    let enable_shift = const 8 : bits<32>;
+    let enables = binop lshr(control,enable_shift) : bits<32>;
+    let enabled_raised = binop and(raised,enables) : bits<32>;
+    let untrapped = cmp eq(enabled_raised,status_zero);
+    let old_fpsr = read reg FPSR : bits<32>;
+    let new_fpsr = binop or(old_fpsr,raised) : bits<32>;
+    let changed = cmp ne(old_fpsr,new_fpsr);
+    let write_status = binop and(untrapped,changed) : bits<1>;
+    when write_status { write reg FPSR <- new_fpsr : bits<32>; }
+    static if is_vector { write operand 0 <- full; }
+    else {
+        let parent = read decoded operand 0 parent bits<128>;
+        let result = vec_extract(full,0) : bits<elem_bits>;
+        let merged = vec_insert(parent,result,0);
+        let full = select(merging,merged,full);
+        write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+    }
+    finish fallthrough;
+}
+
+pattern FRINTM {
+    let source = read operand 1 : bits<mul(elem_bits,lane_count)>;
+    let control = read reg FPCR : bits<32>;
+    expand round_int_graph(source, control, elem_bits, lane_count, is_vector, 0, 2, 0)
+        -> (merging, full, trace, raised, status_zero, result);
+    opaque () = frintm_effects(source,trace) : bits<mul(elem_bits,lane_count)>;
+    let enable_shift = const 8 : bits<32>;
+    let enables = binop lshr(control,enable_shift) : bits<32>;
+    let enabled_raised = binop and(raised,enables) : bits<32>;
+    let untrapped = cmp eq(enabled_raised,status_zero);
+    let old_fpsr = read reg FPSR : bits<32>;
+    let new_fpsr = binop or(old_fpsr,raised) : bits<32>;
+    let changed = cmp ne(old_fpsr,new_fpsr);
+    let write_status = binop and(untrapped,changed) : bits<1>;
+    when write_status { write reg FPSR <- new_fpsr : bits<32>; }
+    static if is_vector { write operand 0 <- full; }
+    else {
+        let parent = read decoded operand 0 parent bits<128>;
+        let result = vec_extract(full,0) : bits<elem_bits>;
+        let merged = vec_insert(parent,result,0);
+        let full = select(merging,merged,full);
+        write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+    }
+    finish fallthrough;
+}
+
+pattern FRINTZ {
+    let source = read operand 1 : bits<mul(elem_bits,lane_count)>;
+    let control = read reg FPCR : bits<32>;
+    expand round_int_graph(source, control, elem_bits, lane_count, is_vector, 0, 3, 0)
+        -> (merging, full, trace, raised, status_zero, result);
+    opaque () = frintz_effects(source,trace) : bits<mul(elem_bits,lane_count)>;
+    let enable_shift = const 8 : bits<32>;
+    let enables = binop lshr(control,enable_shift) : bits<32>;
+    let enabled_raised = binop and(raised,enables) : bits<32>;
+    let untrapped = cmp eq(enabled_raised,status_zero);
+    let old_fpsr = read reg FPSR : bits<32>;
+    let new_fpsr = binop or(old_fpsr,raised) : bits<32>;
+    let changed = cmp ne(old_fpsr,new_fpsr);
+    let write_status = binop and(untrapped,changed) : bits<1>;
+    when write_status { write reg FPSR <- new_fpsr : bits<32>; }
+    static if is_vector { write operand 0 <- full; }
+    else {
+        let parent = read decoded operand 0 parent bits<128>;
+        let result = vec_extract(full,0) : bits<elem_bits>;
+        let merged = vec_insert(parent,result,0);
+        let full = select(merging,merged,full);
+        write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+    }
+    finish fallthrough;
+}
+
+pattern FRINTI {
+    let source = read operand 1 : bits<mul(elem_bits,lane_count)>;
+    let control = read reg FPCR : bits<32>;
+    expand round_int_graph(source, control, elem_bits, lane_count, is_vector, 1, 0, 0)
+        -> (merging, full, trace, raised, status_zero, result);
+    opaque () = frinti_effects(source,trace) : bits<mul(elem_bits,lane_count)>;
+    let enable_shift = const 8 : bits<32>;
+    let enables = binop lshr(control,enable_shift) : bits<32>;
+    let enabled_raised = binop and(raised,enables) : bits<32>;
+    let untrapped = cmp eq(enabled_raised,status_zero);
+    let old_fpsr = read reg FPSR : bits<32>;
+    let new_fpsr = binop or(old_fpsr,raised) : bits<32>;
+    let changed = cmp ne(old_fpsr,new_fpsr);
+    let write_status = binop and(untrapped,changed) : bits<1>;
+    when write_status { write reg FPSR <- new_fpsr : bits<32>; }
+    static if is_vector { write operand 0 <- full; }
+    else {
+        let parent = read decoded operand 0 parent bits<128>;
+        let result = vec_extract(full,0) : bits<elem_bits>;
+        let merged = vec_insert(parent,result,0);
+        let full = select(merging,merged,full);
+        write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+    }
+    finish fallthrough;
+}
+
+pattern FRINTX {
+    let source = read operand 1 : bits<mul(elem_bits,lane_count)>;
+    let control = read reg FPCR : bits<32>;
+    expand round_int_graph(source, control, elem_bits, lane_count, is_vector, 1, 0, 1)
+        -> (merging, full, trace, raised, status_zero, result);
+    opaque () = frintx_effects(source,trace) : bits<mul(elem_bits,lane_count)>;
+    let enable_shift = const 8 : bits<32>;
+    let enables = binop lshr(control,enable_shift) : bits<32>;
+    let enabled_raised = binop and(raised,enables) : bits<32>;
+    let untrapped = cmp eq(enabled_raised,status_zero);
+    let old_fpsr = read reg FPSR : bits<32>;
+    let new_fpsr = binop or(old_fpsr,raised) : bits<32>;
+    let changed = cmp ne(old_fpsr,new_fpsr);
+    let write_status = binop and(untrapped,changed) : bits<1>;
+    when write_status { write reg FPSR <- new_fpsr : bits<32>; }
+    static if is_vector { write operand 0 <- full; }
+    else {
+        let parent = read decoded operand 0 parent bits<128>;
+        let result = vec_extract(full,0) : bits<elem_bits>;
+        let merged = vec_insert(parent,result,0);
+        let full = select(merging,merged,full);
+        write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+    }
+    finish fallthrough;
+}

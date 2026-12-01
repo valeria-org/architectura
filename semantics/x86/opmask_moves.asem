@@ -1,0 +1,264 @@
+language asem 1.0;
+module x86.opmask_moves;
+
+// AVX-512 opmask/vector conversion family. These templates preserve the
+// handwritten vpmov2m!/vpmovm2! streams in archsem-x86/src/programs.rs:
+// vector-to-mask extracts each source lane's sign bit and constructs the
+// destination mask one bit at a time; mask-to-vector extracts one mask bit,
+// sign-extends it to the destination element width, and inserts the element.
+
+template vpmov2m(elem_bits: width, log2_lanes: width, sign_bit: width) {
+    let source = read operand 1 : bits<operand_width(1)>;
+    let result = const 0 : bits<64>;
+    let sign_bit = const sign_bit : bits<elem_bits>;
+    static for lane in 0 .. shr(operand_width(1), log2_lanes) {
+        let element = vec_extract(source, lane) : bits<elem_bits>;
+        let shifted = binop lshr(element, sign_bit) : bits<elem_bits>;
+        let bit = zext(shifted) : bits<64>;
+        let lane_bit = const lane : bits<64>;
+        let positioned = binop shl(bit, lane_bit) : bits<64>;
+        let result = binop or(result, positioned) : bits<64>;
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template vpmovm2(elem_bits: width, log2_lanes: width) {
+    let mask = read operand 1 : bits<64>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+        let lane_bit = const lane : bits<64>;
+        let shifted = binop lshr(mask, lane_bit) : bits<64>;
+        let bit = trunc(shifted) : bits<1>;
+        let element = sext(bit) : bits<elem_bits>;
+        let result = vec_insert(result, element, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program VPMOVB2M route "VPMOVB2M" = vpmov2m(8, 3, 7);
+program VPMOVW2M route "VPMOVW2M" = vpmov2m(16, 4, 15);
+program VPMOVD2M route "VPMOVD2M" = vpmov2m(32, 5, 31);
+program VPMOVQ2M route "VPMOVQ2M" = vpmov2m(64, 6, 63);
+
+program VPMOVM2B route "VPMOVM2B" = vpmovm2(8, 3);
+program VPMOVM2W route "VPMOVM2W" = vpmovm2(16, 4);
+program VPMOVM2D route "VPMOVM2D" = vpmovm2(32, 5);
+program VPMOVM2Q route "VPMOVM2Q" = vpmovm2(64, 6);
+form VPMOVB2M_XMM for VPMOVB2M {
+    decoder "EVEX_Vpmovb2m_kr_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512bw, avx512vl);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<16>;
+    operand 1 read reg vector : bits<128>;
+}
+form VPMOVB2M_YMM for VPMOVB2M {
+    decoder "EVEX_Vpmovb2m_kr_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512bw, avx512vl);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<32>;
+    operand 1 read reg vector : bits<256>;
+}
+form VPMOVB2M_ZMM for VPMOVB2M {
+    decoder "EVEX_Vpmovb2m_kr_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<512>;
+}
+form VPMOVW2M_XMM for VPMOVW2M {
+    decoder "EVEX_Vpmovw2m_kr_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512bw, avx512vl);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<8>;
+    operand 1 read reg vector : bits<128>;
+}
+form VPMOVW2M_YMM for VPMOVW2M {
+    decoder "EVEX_Vpmovw2m_kr_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512bw, avx512vl);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<16>;
+    operand 1 read reg vector : bits<256>;
+}
+form VPMOVW2M_ZMM for VPMOVW2M {
+    decoder "EVEX_Vpmovw2m_kr_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<32>;
+    operand 1 read reg vector : bits<512>;
+}
+form VPMOVD2M_XMM for VPMOVD2M {
+    decoder "EVEX_Vpmovd2m_kr_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512dq, avx512vl);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<4>;
+    operand 1 read reg vector : bits<128>;
+}
+form VPMOVD2M_YMM for VPMOVD2M {
+    decoder "EVEX_Vpmovd2m_kr_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512dq, avx512vl);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<8>;
+    operand 1 read reg vector : bits<256>;
+}
+form VPMOVD2M_ZMM for VPMOVD2M {
+    decoder "EVEX_Vpmovd2m_kr_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<16>;
+    operand 1 read reg vector : bits<512>;
+}
+form VPMOVQ2M_XMM for VPMOVQ2M {
+    decoder "EVEX_Vpmovq2m_kr_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512dq, avx512vl);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<2>;
+    operand 1 read reg vector : bits<128>;
+}
+form VPMOVQ2M_YMM for VPMOVQ2M {
+    decoder "EVEX_Vpmovq2m_kr_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512dq, avx512vl);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<4>;
+    operand 1 read reg vector : bits<256>;
+}
+form VPMOVQ2M_ZMM for VPMOVQ2M {
+    decoder "EVEX_Vpmovq2m_kr_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<8>;
+    operand 1 read reg vector : bits<512>;
+}
+form VPMOVM2B_XMM for VPMOVM2B {
+    decoder "EVEX_Vpmovm2b_xmm_kr";
+    family evex;
+    modes(32, 64);
+    features(avx512bw, avx512vl);
+    lowering mask_vector;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg mask : bits<16>;
+}
+form VPMOVM2B_YMM for VPMOVM2B {
+    decoder "EVEX_Vpmovm2b_ymm_kr";
+    family evex;
+    modes(32, 64);
+    features(avx512bw, avx512vl);
+    lowering mask_vector;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg mask : bits<32>;
+}
+form VPMOVM2B_ZMM for VPMOVM2B {
+    decoder "EVEX_Vpmovm2b_zmm_kr";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_vector;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg mask : bits<64>;
+}
+form VPMOVM2W_XMM for VPMOVM2W {
+    decoder "EVEX_Vpmovm2w_xmm_kr";
+    family evex;
+    modes(32, 64);
+    features(avx512bw, avx512vl);
+    lowering mask_vector;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg mask : bits<8>;
+}
+form VPMOVM2W_YMM for VPMOVM2W {
+    decoder "EVEX_Vpmovm2w_ymm_kr";
+    family evex;
+    modes(32, 64);
+    features(avx512bw, avx512vl);
+    lowering mask_vector;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg mask : bits<16>;
+}
+form VPMOVM2W_ZMM for VPMOVM2W {
+    decoder "EVEX_Vpmovm2w_zmm_kr";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_vector;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg mask : bits<32>;
+}
+form VPMOVM2D_XMM for VPMOVM2D {
+    decoder "EVEX_Vpmovm2d_xmm_kr";
+    family evex;
+    modes(32, 64);
+    features(avx512dq, avx512vl);
+    lowering mask_vector;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg mask : bits<4>;
+}
+form VPMOVM2D_YMM for VPMOVM2D {
+    decoder "EVEX_Vpmovm2d_ymm_kr";
+    family evex;
+    modes(32, 64);
+    features(avx512dq, avx512vl);
+    lowering mask_vector;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg mask : bits<8>;
+}
+form VPMOVM2D_ZMM for VPMOVM2D {
+    decoder "EVEX_Vpmovm2d_zmm_kr";
+    family evex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering mask_vector;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg mask : bits<16>;
+}
+form VPMOVM2Q_XMM for VPMOVM2Q {
+    decoder "EVEX_Vpmovm2q_xmm_kr";
+    family evex;
+    modes(32, 64);
+    features(avx512dq, avx512vl);
+    lowering mask_vector;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg mask : bits<2>;
+}
+form VPMOVM2Q_YMM for VPMOVM2Q {
+    decoder "EVEX_Vpmovm2q_ymm_kr";
+    family evex;
+    modes(32, 64);
+    features(avx512dq, avx512vl);
+    lowering mask_vector;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg mask : bits<4>;
+}
+form VPMOVM2Q_ZMM for VPMOVM2Q {
+    decoder "EVEX_Vpmovm2q_zmm_kr";
+    family evex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering mask_vector;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg mask : bits<8>;
+}

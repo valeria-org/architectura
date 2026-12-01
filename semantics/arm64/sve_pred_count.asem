@@ -1,0 +1,281 @@
+language asem 1.0;
+module arm64.sve_pred_count;
+import "sve_common.asem";
+// Arm 2026-03 pseudocode: CNTB/H/W/D, INC/DEC (scalar and vector),
+// SQINC/SQDEC/UQINC/UQDEC (scalar, 32-bit sign-extending and vector),
+// CNTP, INCP/DECP and SQINCP/SQDECP/UQINCP/UQDECP:
+// https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+// DecodePredCount(pattern, esize) counts elements of the current VL; the
+// count is scaled by the immediate multiplier. The P forms count the active
+// elements of a predicate instead.
+
+// Current VL in bits, clamped to the architectural 128..2048 range, and the
+// number of `esize`-bit elements it holds.
+fragment elements_of_vl {
+    let access = const 0 : bits<8>;
+    expand sve_vl_query(access) -> (vl);
+    let element_size = const esize : bits<16>;
+    let elements = binop udiv(vl, element_size) : bits<16>;
+}
+
+// DecodePredCount: POW2 (0), VL1-VL8 (1-8), VL16-VL256 (9-13), MUL4 (29),
+// MUL3 (30), ALL (31); a fixed count larger than VL and the reserved codes
+// give 0. fARM64 elides `ALL` and `MUL #1`, so the pattern and multiplier
+// operands start at operand `first`.
+fragment pattern_count {
+    let pattern = const 31 : bits<16>;
+    let multiplier = const 1 : bits<16>;
+    static if sx {
+        static if operand_count >= 3 {
+            let pattern = read operand 2 : bits<16>;
+        }
+        static if operand_count >= 4 {
+            let multiplier = read operand 3 : bits<16>;
+        }
+    } else {
+        static if operand_count >= 2 {
+            let pattern = read operand 1 : bits<16>;
+        }
+        static if operand_count >= 3 {
+            let multiplier = read operand 2 : bits<16>;
+        }
+    }
+    let count = const 0 : bits<16>;
+    static for fixed in { 1, 2, 3, 4, 5, 6, 7, 8 } {
+        let code = const fixed : bits<16>;
+        let fixed_count = const fixed : bits<16>;
+        let is_code = cmp eq(pattern, code);
+        let fits = cmp uge(elements, fixed_count);
+        let chosen = binop and(is_code, fits) : bits<1>;
+        let count = select(chosen, fixed_count, count);
+    }
+    static for code_index in { 9, 10, 11, 12, 13 } {
+        let code = const code_index : bits<16>;
+        let fixed_count = const shl(16, sub(code_index, 9)) : bits<16>;
+        let is_code = cmp eq(pattern, code);
+        let fits = cmp uge(elements, fixed_count);
+        let chosen = binop and(is_code, fits) : bits<1>;
+        let count = select(chosen, fixed_count, count);
+    }
+    // POW2: the largest power of two not above the element count.
+    let power = const 1 : bits<16>;
+    static for candidate_count in { 2, 4, 8, 16, 32, 64, 128, 256 } {
+        let candidate = const candidate_count : bits<16>;
+        let fits = cmp uge(elements, candidate);
+        let power = select(fits, candidate, power);
+    }
+    let code = const 0 : bits<16>;
+    let is_code = cmp eq(pattern, code);
+    let count = select(is_code, power, count);
+    // MUL4/MUL3: the largest multiple of 4/3 not above the element count.
+    static for factor in { 4, 3 } {
+        let divisor = const factor : bits<16>;
+        let groups = binop udiv(elements, divisor) : bits<16>;
+        let multiple = binop mul(groups, divisor) : bits<16>;
+        let code = const sub(33, factor) : bits<16>;
+        let is_code = cmp eq(pattern, code);
+        let count = select(is_code, multiple, count);
+    }
+    let code = const 31 : bits<16>;
+    let is_code = cmp eq(pattern, code);
+    let count = select(is_code, elements, count);
+    let count = binop mul(count, multiplier) : bits<16>;
+}
+
+// Number of active `esize` elements of Pn (operand 1), governed by Pg
+// (operand 2) for CNTP.
+fragment predicate_count {
+    let count = const 0 : bits<16>;
+    let counted = read operand 1 : bits<256>;
+    static if governing {
+        let governing_predicate = read operand 2 : bits<256>;
+    }
+    static for element in 0 .. div(2048, esize) {
+        let index = const element : bits<16>;
+        let in_vl = cmp ult(index, elements);
+        let bit = vec_extract(counted, mul(element, div(esize, 8))) : bits<1>;
+        let bit = binop and(bit, in_vl) : bits<1>;
+        static if governing {
+            let governed = vec_extract(governing_predicate, mul(element, div(esize, 8))) : bits<1>;
+            let bit = binop and(bit, governed) : bits<1>;
+        }
+        let bit = zext(bit) : bits<16>;
+        let count = binop add(count, bit) : bits<16>;
+    }
+}
+
+// CNT<T>/CNTP: write the count to Xd.
+template count_only(esize: width, predicated: width, governing: width, sx: width) @identity("aarch64.sve.count") @no_hoist {
+    expand elements_of_vl;
+    static if predicated {
+        expand predicate_count;
+    } else {
+        expand pattern_count;
+    }
+    let result = zext(count) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// Scalar INC/DEC and the saturating forms: Rdn = Rdn Op count at the
+// operand width; `sx` forms read Wn and sign-extend the 32-bit result.
+template scalar<Op: binop>(esize: width, predicated: width, governing: width, sx: width) @identity("aarch64.sve.count") @no_hoist {
+    expand elements_of_vl;
+    static if predicated {
+        expand predicate_count;
+    } else {
+        expand pattern_count;
+    }
+    static if sx {
+        let increment = zext(count) : bits<32>;
+        static if predicated {
+            let value = read operand 2 : bits<32>;
+        } else {
+            let value = read operand 1 : bits<32>;
+        }
+        let result = binop Op(value, increment) : bits<32>;
+        let result = sext(result) : bits<64>;
+    } else {
+        let increment = zext(count) : bits<operand_width(0)>;
+        let value = read operand 0 : bits<operand_width(0)>;
+        let result = binop Op(value, increment) : bits<operand_width(0)>;
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// Vector INC/DEC and the saturating forms on every active `esize` element
+// of Zdn; elements beyond VL are preserved or zeroed (constrained
+// unpredictable).
+template vector<Op: binop>(esize: width, predicated: width, governing: width, sx: width) @identity("aarch64.sve.count") @no_hoist {
+    expand elements_of_vl;
+    static if predicated {
+        expand predicate_count;
+    } else {
+        expand pattern_count;
+    }
+    let vector = read operand 0 : bits<2048>;
+    let increment = zext(count) : bits<esize>;
+    let zero = const 0 : bits<esize>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    static for element in 0 .. div(2048, esize) {
+        let value = vec_extract(vector, element) : bits<esize>;
+        let updated = binop Op(value, increment) : bits<esize>;
+        let index = const element : bits<16>;
+        let in_vl = cmp ult(index, elements);
+        let upper = select(zero_upper, zero, value);
+        let written = select(in_vl, updated, upper);
+        let vector = vec_insert(vector, written, element);
+    }
+    write operand 0 <- vector;
+    finish fallthrough;
+}
+
+program CNTB route "CNTB" = count_only(8, 0, 0, 0);
+program CNTH route "CNTH" = count_only(16, 0, 0, 0);
+program CNTW route "CNTW" = count_only(32, 0, 0, 0);
+program CNTD route "CNTD" = count_only(64, 0, 0, 0);
+program CNTP_b route "CNTP.b" = count_only(8, 1, 1, 0);
+program CNTP_h route "CNTP.h" = count_only(16, 1, 1, 0);
+program CNTP_s route "CNTP.s" = count_only(32, 1, 1, 0);
+program CNTP_d route "CNTP.d" = count_only(64, 1, 1, 0);
+program INCB route "INCB" = scalar<add>(8, 0, 0, 0);
+program INCH route "INCH" = scalar<add>(16, 0, 0, 0);
+program INCH_vec route "INCH.vec" = vector<add>(16, 0, 0, 0);
+program INCW route "INCW" = scalar<add>(32, 0, 0, 0);
+program INCW_vec route "INCW.vec" = vector<add>(32, 0, 0, 0);
+program INCD route "INCD" = scalar<add>(64, 0, 0, 0);
+program INCD_vec route "INCD.vec" = vector<add>(64, 0, 0, 0);
+program INCP_b route "INCP.b" = scalar<add>(8, 1, 0, 0);
+program INCP_h route "INCP.h" = scalar<add>(16, 1, 0, 0);
+program INCP_vec_h route "INCP.vec.h" = vector<add>(16, 1, 0, 0);
+program INCP_s route "INCP.s" = scalar<add>(32, 1, 0, 0);
+program INCP_vec_s route "INCP.vec.s" = vector<add>(32, 1, 0, 0);
+program INCP_d route "INCP.d" = scalar<add>(64, 1, 0, 0);
+program INCP_vec_d route "INCP.vec.d" = vector<add>(64, 1, 0, 0);
+program DECB route "DECB" = scalar<sub>(8, 0, 0, 0);
+program DECH route "DECH" = scalar<sub>(16, 0, 0, 0);
+program DECH_vec route "DECH.vec" = vector<sub>(16, 0, 0, 0);
+program DECW route "DECW" = scalar<sub>(32, 0, 0, 0);
+program DECW_vec route "DECW.vec" = vector<sub>(32, 0, 0, 0);
+program DECD route "DECD" = scalar<sub>(64, 0, 0, 0);
+program DECD_vec route "DECD.vec" = vector<sub>(64, 0, 0, 0);
+program DECP_b route "DECP.b" = scalar<sub>(8, 1, 0, 0);
+program DECP_h route "DECP.h" = scalar<sub>(16, 1, 0, 0);
+program DECP_vec_h route "DECP.vec.h" = vector<sub>(16, 1, 0, 0);
+program DECP_s route "DECP.s" = scalar<sub>(32, 1, 0, 0);
+program DECP_vec_s route "DECP.vec.s" = vector<sub>(32, 1, 0, 0);
+program DECP_d route "DECP.d" = scalar<sub>(64, 1, 0, 0);
+program DECP_vec_d route "DECP.vec.d" = vector<sub>(64, 1, 0, 0);
+program SQINCB route "SQINCB" = scalar<add_sat_s>(8, 0, 0, 0);
+program SQINCB_sx route "SQINCB.sx" = scalar<add_sat_s>(8, 0, 0, 1);
+program SQINCH route "SQINCH" = scalar<add_sat_s>(16, 0, 0, 0);
+program SQINCH_sx route "SQINCH.sx" = scalar<add_sat_s>(16, 0, 0, 1);
+program SQINCH_vec route "SQINCH.vec" = vector<add_sat_s>(16, 0, 0, 0);
+program SQINCW route "SQINCW" = scalar<add_sat_s>(32, 0, 0, 0);
+program SQINCW_sx route "SQINCW.sx" = scalar<add_sat_s>(32, 0, 0, 1);
+program SQINCW_vec route "SQINCW.vec" = vector<add_sat_s>(32, 0, 0, 0);
+program SQINCD route "SQINCD" = scalar<add_sat_s>(64, 0, 0, 0);
+program SQINCD_sx route "SQINCD.sx" = scalar<add_sat_s>(64, 0, 0, 1);
+program SQINCD_vec route "SQINCD.vec" = vector<add_sat_s>(64, 0, 0, 0);
+program SQINCP_b route "SQINCP.b" = scalar<add_sat_s>(8, 1, 0, 0);
+program SQINCP_sx_b route "SQINCP.sx.b" = scalar<add_sat_s>(8, 1, 0, 1);
+program SQINCP_h route "SQINCP.h" = scalar<add_sat_s>(16, 1, 0, 0);
+program SQINCP_sx_h route "SQINCP.sx.h" = scalar<add_sat_s>(16, 1, 0, 1);
+program SQINCP_vec_h route "SQINCP.vec.h" = vector<add_sat_s>(16, 1, 0, 0);
+program SQINCP_s route "SQINCP.s" = scalar<add_sat_s>(32, 1, 0, 0);
+program SQINCP_sx_s route "SQINCP.sx.s" = scalar<add_sat_s>(32, 1, 0, 1);
+program SQINCP_vec_s route "SQINCP.vec.s" = vector<add_sat_s>(32, 1, 0, 0);
+program SQINCP_d route "SQINCP.d" = scalar<add_sat_s>(64, 1, 0, 0);
+program SQINCP_sx_d route "SQINCP.sx.d" = scalar<add_sat_s>(64, 1, 0, 1);
+program SQINCP_vec_d route "SQINCP.vec.d" = vector<add_sat_s>(64, 1, 0, 0);
+program SQDECB route "SQDECB" = scalar<sub_sat_s>(8, 0, 0, 0);
+program SQDECB_sx route "SQDECB.sx" = scalar<sub_sat_s>(8, 0, 0, 1);
+program SQDECH route "SQDECH" = scalar<sub_sat_s>(16, 0, 0, 0);
+program SQDECH_sx route "SQDECH.sx" = scalar<sub_sat_s>(16, 0, 0, 1);
+program SQDECH_vec route "SQDECH.vec" = vector<sub_sat_s>(16, 0, 0, 0);
+program SQDECW route "SQDECW" = scalar<sub_sat_s>(32, 0, 0, 0);
+program SQDECW_sx route "SQDECW.sx" = scalar<sub_sat_s>(32, 0, 0, 1);
+program SQDECW_vec route "SQDECW.vec" = vector<sub_sat_s>(32, 0, 0, 0);
+program SQDECD route "SQDECD" = scalar<sub_sat_s>(64, 0, 0, 0);
+program SQDECD_sx route "SQDECD.sx" = scalar<sub_sat_s>(64, 0, 0, 1);
+program SQDECD_vec route "SQDECD.vec" = vector<sub_sat_s>(64, 0, 0, 0);
+program SQDECP_b route "SQDECP.b" = scalar<sub_sat_s>(8, 1, 0, 0);
+program SQDECP_sx_b route "SQDECP.sx.b" = scalar<sub_sat_s>(8, 1, 0, 1);
+program SQDECP_h route "SQDECP.h" = scalar<sub_sat_s>(16, 1, 0, 0);
+program SQDECP_sx_h route "SQDECP.sx.h" = scalar<sub_sat_s>(16, 1, 0, 1);
+program SQDECP_vec_h route "SQDECP.vec.h" = vector<sub_sat_s>(16, 1, 0, 0);
+program SQDECP_s route "SQDECP.s" = scalar<sub_sat_s>(32, 1, 0, 0);
+program SQDECP_sx_s route "SQDECP.sx.s" = scalar<sub_sat_s>(32, 1, 0, 1);
+program SQDECP_vec_s route "SQDECP.vec.s" = vector<sub_sat_s>(32, 1, 0, 0);
+program SQDECP_d route "SQDECP.d" = scalar<sub_sat_s>(64, 1, 0, 0);
+program SQDECP_sx_d route "SQDECP.sx.d" = scalar<sub_sat_s>(64, 1, 0, 1);
+program SQDECP_vec_d route "SQDECP.vec.d" = vector<sub_sat_s>(64, 1, 0, 0);
+program UQINCB route "UQINCB" = scalar<add_sat_u>(8, 0, 0, 0);
+program UQINCH route "UQINCH" = scalar<add_sat_u>(16, 0, 0, 0);
+program UQINCH_vec route "UQINCH.vec" = vector<add_sat_u>(16, 0, 0, 0);
+program UQINCW route "UQINCW" = scalar<add_sat_u>(32, 0, 0, 0);
+program UQINCW_vec route "UQINCW.vec" = vector<add_sat_u>(32, 0, 0, 0);
+program UQINCD route "UQINCD" = scalar<add_sat_u>(64, 0, 0, 0);
+program UQINCD_vec route "UQINCD.vec" = vector<add_sat_u>(64, 0, 0, 0);
+program UQINCP_b route "UQINCP.b" = scalar<add_sat_u>(8, 1, 0, 0);
+program UQINCP_h route "UQINCP.h" = scalar<add_sat_u>(16, 1, 0, 0);
+program UQINCP_vec_h route "UQINCP.vec.h" = vector<add_sat_u>(16, 1, 0, 0);
+program UQINCP_s route "UQINCP.s" = scalar<add_sat_u>(32, 1, 0, 0);
+program UQINCP_vec_s route "UQINCP.vec.s" = vector<add_sat_u>(32, 1, 0, 0);
+program UQINCP_d route "UQINCP.d" = scalar<add_sat_u>(64, 1, 0, 0);
+program UQINCP_vec_d route "UQINCP.vec.d" = vector<add_sat_u>(64, 1, 0, 0);
+program UQDECB route "UQDECB" = scalar<sub_sat_u>(8, 0, 0, 0);
+program UQDECH route "UQDECH" = scalar<sub_sat_u>(16, 0, 0, 0);
+program UQDECH_vec route "UQDECH.vec" = vector<sub_sat_u>(16, 0, 0, 0);
+program UQDECW route "UQDECW" = scalar<sub_sat_u>(32, 0, 0, 0);
+program UQDECW_vec route "UQDECW.vec" = vector<sub_sat_u>(32, 0, 0, 0);
+program UQDECD route "UQDECD" = scalar<sub_sat_u>(64, 0, 0, 0);
+program UQDECD_vec route "UQDECD.vec" = vector<sub_sat_u>(64, 0, 0, 0);
+program UQDECP_b route "UQDECP.b" = scalar<sub_sat_u>(8, 1, 0, 0);
+program UQDECP_h route "UQDECP.h" = scalar<sub_sat_u>(16, 1, 0, 0);
+program UQDECP_vec_h route "UQDECP.vec.h" = vector<sub_sat_u>(16, 1, 0, 0);
+program UQDECP_s route "UQDECP.s" = scalar<sub_sat_u>(32, 1, 0, 0);
+program UQDECP_vec_s route "UQDECP.vec.s" = vector<sub_sat_u>(32, 1, 0, 0);
+program UQDECP_d route "UQDECP.d" = scalar<sub_sat_u>(64, 1, 0, 0);
+program UQDECP_vec_d route "UQDECP.vec.d" = vector<sub_sat_u>(64, 1, 0, 0);

@@ -1,0 +1,90 @@
+language asem 1.0;
+module x86.avx_align;
+
+// Exact AVX-512 VALIGND/VALIGNQ streams from the `valign!` macro in
+// archsem-x86/src/programs.rs.  The r/m source is read into slot 0, the vvvv
+// source into slot 1, and the immediate selects from the concatenated vectors
+// with the same wrapped extraction candidates as the handwritten stream.
+
+// The SDM takes the element shift count modulo KL — `imm8[1:0]` at VL=128 for
+// VALIGND, `imm8[2:0]` at VL=256, `imm8[3:0]` at VL=512 (and one bit narrower
+// throughout for VALIGNQ).  That is exactly `imm8 & (KL - 1)`, so the count is
+// masked once here and the masked value drives every index below; using the raw
+// imm8 would make e.g. VALIGND zmm, imm8=16 return src1 instead of src2.
+template valign(elem_bits: width, log2_lanes: width) {
+    let src2 = read vector operand 2 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    let src1 = read operand 1 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    let lanes = const shr(operand_width(0), log2_lanes) : bits<32>;
+    static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+        let index = const add(
+            lane,
+            and(
+                imm_of_operand(3),
+                sub(shr(operand_width(0), log2_lanes), 1)
+            )
+        ) : bits<32>;
+        let from_src2 = vec_extract(
+            src2,
+            and(
+                add(
+                    lane,
+                    and(
+                        imm_of_operand(3),
+                        sub(shr(operand_width(0), log2_lanes), 1)
+                    )
+                ),
+                sub(shr(operand_width(0), log2_lanes), 1)
+            )
+        ) : bits<elem_bits>;
+        let from_src1 = vec_extract(
+            src1,
+            and(
+                sub(
+                    add(
+                        lane,
+                        and(
+                            imm_of_operand(3),
+                            sub(shr(operand_width(0), log2_lanes), 1)
+                        )
+                    ),
+                    shr(operand_width(0), log2_lanes)
+                ),
+                sub(shr(operand_width(0), log2_lanes), 1)
+            )
+        ) : bits<elem_bits>;
+        let in_src2 = cmp ult(index, lanes);
+        let selected = select(in_src2, from_src2, from_src1);
+        let result = vec_insert(result, selected, lane);
+    }
+    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    finish fallthrough;
+}
+
+program VALIGND route "VALIGND" = valign(32, 5);
+program VALIGNQ route "VALIGNQ" = valign(64, 6);
+
+static for (prog, dec, bcst) in [
+    (VALIGND, Valignd, 32),
+    (VALIGNQ, Valignq, 64),
+] {
+    static for (reg_up, reg_lo, vl) in [(XMM, xmm, 128), (YMM, ymm, 256), (ZMM, zmm, 512)] {
+        form ${prog}_${reg_up}_K1Z_${reg_up}_${reg_up}M${vl}_IMM8 for ${prog} {
+            decoder "EVEX_${dec}_${reg_lo}_k1z_${reg_lo}_${reg_lo}m${vl}b${bcst}_imm8";
+            family evex;
+            modes(32, 64);
+            static if lt(vl, 512) {
+                features(avx512f, avx512vl);
+            } else {
+                features(avx512f);
+            }
+            lowering vector_align;
+            operand 0 write reg vector : bits<vl>;
+            operand 1 read reg vector : bits<vl>;
+            operand 2 read rm vector : bits<vl>;
+            operand 3 read imm any : bits<8>;
+            mask operand 0 : bits<64> zeroing optional;
+            evex_b broadcast operand 2 bits<bcst> optional;
+        }
+    }
+}

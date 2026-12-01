@@ -1,0 +1,23 @@
+language asem 1.0;
+module x86.divide;
+import "registers.asem";
+
+// An unsigned 64-bit divide that sanitizes its divisor so the canonical verifier
+// can discharge the NonZeroDivisor partial-operation obligation instruction-
+// independently: `select(divisor == 0, 1, divisor)` is provably non-zero (the
+// false arm holds only when `divisor != 0`). This is the verifier-proven
+// discharge pattern; the raw `udiv(dividend, divisor)` would instead leave a
+// deferred NonZeroDivisor obligation for per-instruction verification.
+pattern divide_guarded {
+    let dividend  = read reg RAX : bits<64>;
+    let divisor   = read reg RCX : bits<64>;
+    let zero      = const 0 : bits<64>;
+    let is_zero   = cmp eq(divisor, zero);
+    let one       = const 1 : bits<64>;
+    let safe      = select(is_zero, one, divisor);
+    let quotient  = binop udiv(dividend, safe) : bits<64>;
+    let remainder = binop urem(dividend, safe) : bits<64>;
+    write reg RAX <- quotient : bits<64>;
+    write reg RDX <- remainder : bits<64>;
+    finish fallthrough;
+}

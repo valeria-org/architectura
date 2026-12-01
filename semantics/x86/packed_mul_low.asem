@@ -1,0 +1,36 @@
+language asem 1.0;
+module x86.packed_mul_low;
+
+// SSE packed integer multiply-low family. Each route is the exact explicit
+// VecBinOp lowering of the former `packed_int!(Bin::Mul, ...)` SemProgram in
+// programs.rs: dst = operand0 * operand1 over a 128-bit XMM register.
+template packed_mul_low(elem_bits: width, lane_count: width) {
+    let lhs    = read operand 0 : bits<128>;
+    let rhs    = read operand 1 : bits<128>;
+    let result = vec_binop mul(lhs, rhs) lanes(elem_bits, lane_count);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program PMULLW route "PMULLW" = packed_mul_low(16, 8);
+program PMULLD route "PMULLD" = packed_mul_low(32, 4);
+
+form PMULLW_XMM_XMMM128 for PMULLW {
+    decoder "Pmullw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_multiply;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+
+form PMULLD_XMM_XMMM128 for PMULLD {
+    decoder "Pmulld_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering packed_multiply;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}

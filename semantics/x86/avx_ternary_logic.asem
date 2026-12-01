@@ -1,0 +1,270 @@
+language asem 1.0;
+module x86.avx_ternary_logic;
+
+// AVX-512 ternary bitwise lookup.  The imm8 selects the eight minterms of
+// (operand 0, operand 1, operand 2).  Each immediate bit is widened to a
+// full-width all-zero/all-one gate, preserving the handwritten program's
+// branchless static truth-table stream exactly.
+//
+// VPTERNLOGD/Q use operand 0 as both the first input and the destination.  The
+// third source may be EVEX.b broadcast, and the final masked write preserves
+// merging versus zeroing and the D/Q element width.
+template avx_ternary_logic(elem_bits: width, log2_lanes: width) {
+    let a = read operand 0 : bits<operand_width(0)>;
+    let b = read operand 1 : bits<operand_width(0)>;
+    static if has_broadcast {
+        let scratch = read operand 2 : bits<elem_bits>;
+        let c = vec_broadcast(scratch) lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    } else {
+        let c = read operand 2 : bits<operand_width(0)>;
+    }
+
+    let not_a = unop not(a) : bits<operand_width(0)>;
+    let not_b = unop not(b) : bits<operand_width(0)>;
+    let not_c = unop not(c) : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+
+    // Bit i is the minterm whose inputs are the binary digits of i: bit 0 is
+    // the complemented input and bit 1 is the uncomplemented input.
+    let scratch = binop and(not_a, not_b) : bits<operand_width(0)>;
+    let term = binop and(scratch, not_c) : bits<operand_width(0)>;
+    let bit = const and(shr(imm_of_operand(3), 0), 1) : bits<operand_width(0)>;
+    let gate = unop neg(bit) : bits<operand_width(0)>;
+    let selected = binop and(term, gate) : bits<operand_width(0)>;
+    let result = binop or(result, selected) : bits<operand_width(0)>;
+
+    let scratch = binop and(not_a, not_b) : bits<operand_width(0)>;
+    let term = binop and(scratch, c) : bits<operand_width(0)>;
+    let bit = const and(shr(imm_of_operand(3), 1), 1) : bits<operand_width(0)>;
+    let gate = unop neg(bit) : bits<operand_width(0)>;
+    let selected = binop and(term, gate) : bits<operand_width(0)>;
+    let result = binop or(result, selected) : bits<operand_width(0)>;
+
+    let scratch = binop and(not_a, b) : bits<operand_width(0)>;
+    let term = binop and(scratch, not_c) : bits<operand_width(0)>;
+    let bit = const and(shr(imm_of_operand(3), 2), 1) : bits<operand_width(0)>;
+    let gate = unop neg(bit) : bits<operand_width(0)>;
+    let selected = binop and(term, gate) : bits<operand_width(0)>;
+    let result = binop or(result, selected) : bits<operand_width(0)>;
+
+    let scratch = binop and(not_a, b) : bits<operand_width(0)>;
+    let term = binop and(scratch, c) : bits<operand_width(0)>;
+    let bit = const and(shr(imm_of_operand(3), 3), 1) : bits<operand_width(0)>;
+    let gate = unop neg(bit) : bits<operand_width(0)>;
+    let selected = binop and(term, gate) : bits<operand_width(0)>;
+    let result = binop or(result, selected) : bits<operand_width(0)>;
+
+    let scratch = binop and(a, not_b) : bits<operand_width(0)>;
+    let term = binop and(scratch, not_c) : bits<operand_width(0)>;
+    let bit = const and(shr(imm_of_operand(3), 4), 1) : bits<operand_width(0)>;
+    let gate = unop neg(bit) : bits<operand_width(0)>;
+    let selected = binop and(term, gate) : bits<operand_width(0)>;
+    let result = binop or(result, selected) : bits<operand_width(0)>;
+
+    let scratch = binop and(a, not_b) : bits<operand_width(0)>;
+    let term = binop and(scratch, c) : bits<operand_width(0)>;
+    let bit = const and(shr(imm_of_operand(3), 5), 1) : bits<operand_width(0)>;
+    let gate = unop neg(bit) : bits<operand_width(0)>;
+    let selected = binop and(term, gate) : bits<operand_width(0)>;
+    let result = binop or(result, selected) : bits<operand_width(0)>;
+
+    let scratch = binop and(a, b) : bits<operand_width(0)>;
+    let term = binop and(scratch, not_c) : bits<operand_width(0)>;
+    let bit = const and(shr(imm_of_operand(3), 6), 1) : bits<operand_width(0)>;
+    let gate = unop neg(bit) : bits<operand_width(0)>;
+    let selected = binop and(term, gate) : bits<operand_width(0)>;
+    let result = binop or(result, selected) : bits<operand_width(0)>;
+
+    let scratch = binop and(a, b) : bits<operand_width(0)>;
+    let term = binop and(scratch, c) : bits<operand_width(0)>;
+    let bit = const and(shr(imm_of_operand(3), 7), 1) : bits<operand_width(0)>;
+    let gate = unop neg(bit) : bits<operand_width(0)>;
+    let selected = binop and(term, gate) : bits<operand_width(0)>;
+    let result = binop or(result, selected) : bits<operand_width(0)>;
+
+    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    finish fallthrough;
+}
+
+program VPTERNLOGD route "VPTERNLOGD" = avx_ternary_logic(32, 5);
+program VPTERNLOGQ route "VPTERNLOGQ" = avx_ternary_logic(64, 6);
+form VPTERNLOGD_XMM_PLAIN for VPTERNLOGD {
+    decoder "EVEX_Vpternlogd_xmm_k1z_xmm_xmmm128b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering vector_ternary_logic;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPTERNLOGD_XMM_BROADCAST for VPTERNLOGD {
+    decoder "EVEX_Vpternlogd_xmm_k1z_xmm_xmmm128b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering vector_ternary_logic;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPTERNLOGD_YMM_PLAIN for VPTERNLOGD {
+    decoder "EVEX_Vpternlogd_ymm_k1z_ymm_ymmm256b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering vector_ternary_logic;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPTERNLOGD_YMM_BROADCAST for VPTERNLOGD {
+    decoder "EVEX_Vpternlogd_ymm_k1z_ymm_ymmm256b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering vector_ternary_logic;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPTERNLOGD_ZMM_PLAIN for VPTERNLOGD {
+    decoder "EVEX_Vpternlogd_zmm_k1z_zmm_zmmm512b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_ternary_logic;
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPTERNLOGD_ZMM_BROADCAST for VPTERNLOGD {
+    decoder "EVEX_Vpternlogd_zmm_k1z_zmm_zmmm512b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_ternary_logic;
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    alternative operand 2 mem any : bits<32>;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPTERNLOGQ_XMM_PLAIN for VPTERNLOGQ {
+    decoder "EVEX_Vpternlogq_xmm_k1z_xmm_xmmm128b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering vector_ternary_logic;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPTERNLOGQ_XMM_BROADCAST for VPTERNLOGQ {
+    decoder "EVEX_Vpternlogq_xmm_k1z_xmm_xmmm128b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering vector_ternary_logic;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    alternative operand 2 mem any : bits<64>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPTERNLOGQ_YMM_PLAIN for VPTERNLOGQ {
+    decoder "EVEX_Vpternlogq_ymm_k1z_ymm_ymmm256b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering vector_ternary_logic;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPTERNLOGQ_YMM_BROADCAST for VPTERNLOGQ {
+    decoder "EVEX_Vpternlogq_ymm_k1z_ymm_ymmm256b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering vector_ternary_logic;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    alternative operand 2 mem any : bits<64>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPTERNLOGQ_ZMM_PLAIN for VPTERNLOGQ {
+    decoder "EVEX_Vpternlogq_zmm_k1z_zmm_zmmm512b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_ternary_logic;
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPTERNLOGQ_ZMM_BROADCAST for VPTERNLOGQ {
+    decoder "EVEX_Vpternlogq_zmm_k1z_zmm_zmmm512b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_ternary_logic;
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    alternative operand 2 mem any : bits<64>;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}

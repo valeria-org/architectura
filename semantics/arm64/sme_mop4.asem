@@ -1,0 +1,440 @@
+language asem 1.0;
+module arm64.sme_mop4;
+// SME2 quarter-tile outer products (FMOP4A/FMOP4S, BFMOP4A/BFMOP4S,
+// SMOP4A/SMOP4S, UMOP4A/UMOP4S, SUMOP4A/SUMOP4S, USMOP4A/USMOP4S) and the
+// structured-sparsity outer products (FTMOPA, BFTMOPA, STMOPA, UTMOPA,
+// SUTMOPA, USTMOPA).
+// Arm 2026-03 pseudocode (FMOP4A, SMOP4A, FTMOPA, STMOPA, ZAtile):
+// https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+//
+// A tile of D = SVL/bits elements per side is split into quadrants: column
+// halves take the first source's register 0 or 1 and row halves the second
+// source's (one register serves both halves when the source is single).
+// The sparse forms select, per column, up to two (four for 4-way) of the
+// first source's elements through the Zk metadata at the immediate index.
+// Each tile row is read, accumulated and committed in turn; rows are
+// distinct ZA vectors and every source is read first. Elements at or above
+// D keep their value; storage above SVL follows the ZAvector upper-storage
+// rule (one CONSTRAINED UNPREDICTABLE choice).
+import "sme_arith_common.asem";
+
+// Per-column sparse selectors: `metadata` holds two `parts`-bit masks (one
+// per first-source register half); each set bit picks the next free slot,
+// up to `parts` slots (two per register for 4-way). A slot's 4-bit selector
+// is bit 2 valid, bits 1:0 the element (bit 0 of a 2-way pair picks the
+// register). Unfilled slots stay zero (inactive).
+fragment sparse_selectors(metadata: value, parts: const) -> (selector) {
+    static for j in {0 .. parts} {
+        let chosen[j] = const 0 : bits<4>;
+    }
+    static if lt(parts, 4) {
+        let count = const 0 : bits<16>;
+    }
+    static for half in {0 .. 2} {
+        static if eq(parts, 4) {
+            let count = const 0 : bits<16>;
+        }
+        static for e in {0 .. parts} {
+            static if eq(parts, 4) {
+                let encoded = const add(4, e) : bits<4>;
+            } else {
+                let encoded = const add(4, add(mul(half, parts), e)) : bits<4>;
+            }
+            let present = vec_extract(metadata, add(mul(half, parts), e)) : bits<1>;
+            let limit = const sub(parts, mul(2, eq(parts, 4))) : bits<16>;
+            let room = cmp ult(count, limit);
+            let present = binop and(present, room) : bits<1>;
+            static for slot in {0 .. sub(parts, mul(2, eq(parts, 4)))} {
+                let slot_number = const slot : bits<16>;
+                let here = cmp eq(count, slot_number);
+                let here = binop and(here, present) : bits<1>;
+                let chosen[add(mul(2, mul(half, eq(parts, 4))), slot)] = select(here, encoded, chosen[add(mul(2, mul(half, eq(parts, 4))), slot)]);
+            }
+            let step = zext(present) : bits<16>;
+            let count = binop add(count, step) : bits<16>;
+        }
+    }
+    let selector = const 0 : bits<mul(parts, 4)>;
+    static for j in {0 .. parts} {
+        let selector = vec_insert(selector, chosen[j], j);
+    }
+}
+
+// `bits`/`source_bits`: tile and source element widths; an element sums
+// `bits / source_bits` products. `first`/`second`: register counts (1 or 2)
+// of the two sources. `sparse` is the *TMOPA form. `floating`, `bfloat`
+// and `fp8` select the arithmetic (integer otherwise, with `signed_a`/
+// `signed_b` extension); `subtract` negates the products. `requirements` is
+// the `request_bits`-wide access mask.
+template quarter_outer_product(bits: width, source_bits: width, sparse: width, first: width, second: width, floating: width, bfloat: width, fp8: width, signed_a: width, signed_b: width, subtract: width, requirements: width, request_bits: width) @identity("aarch64.sme.quarter_outer_product") @no_hoist {
+    static if fp8 {
+        // FP8 access: family 1 (FP16 dot) or 2 (FP32 dot), mode 2 (SME ZA),
+        // bit 11 for a 32-bit destination.
+        let request = const lit(add(add(div(bits, 16), 512), shl(div(bits, 32), 11))) : bits<16>;
+        let streaming = read reg SM : bits<1>;
+        opaque (fp8_svl) = fp8_access(request, streaming) : bits<16>;
+        let bound = const 128 : bits<16>;
+        let fp8_svl = binop umax(fp8_svl, bound) : bits<16>;
+        let bound = const 2048 : bits<16>;
+        let fp8_svl = binop umin(fp8_svl, bound) : bits<16>;
+    }
+    expand sme_access(requirements, request_bits) -> (svl);
+    let tile = read operand 0 : bits<8>;
+    let dim = const bits : bits<16>;
+    let dim = binop udiv(svl, dim) : bits<16>;
+    let two = const 2 : bits<16>;
+    let half = binop udiv(dim, two) : bits<16>;
+    let three = const 3 : bits<16>;
+    let svl_bytes = binop lshr(svl, three) : bits<16>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 0x534d455a45524f55 : bits<1>;
+    static for r in {0 .. 2} {
+        let zn[r] = read operand add(1, mul(r, div(first, 2))) : bits<2048>;
+        let zm[r] = read operand add(add(1, first), mul(r, div(second, 2))) : bits<2048>;
+    }
+    static if fp8 {
+        let fp8_fpcr = read reg FPCR : bits<32>;
+        opaque (fp8_fpcr) = compare_controls(fp8_fpcr) : bits<32>;
+        let fpmr = read reg FPMR : bits<64>;
+        let products = const div(bits, source_bits) : bits<8>;
+    }
+    static if add(floating, bfloat) {
+        let fpcr = read reg FPCR : bits<32>;
+        opaque (fpcr) = compare_controls(fpcr) : bits<32>;
+    }
+    static if floating {
+        static if fp8 {
+        } else {
+            // The default NaN's sign follows the effective FPCR.AH.
+            let nan = vec_extract(fpcr, 1) : bits<1>;
+            let nan = zext(nan) : bits<bits>;
+            let k = const lit(sub(bits, 1)) : bits<bits>;
+            let nan = binop shl(nan, k) : bits<bits>;
+            let k = const lit(add(shl(mask(exponent_bits[div(bits, 16)]), fraction_bits[div(bits, 16)]), shl(1, sub(fraction_bits[div(bits, 16)], 1)))) : bits<bits>;
+            let nan = binop or(nan, k) : bits<bits>;
+        }
+    }
+    static if bfloat {
+        // BFMulAdd for single products, BFDotAdd for BF16 pairs; the sparse
+        // BF16 pair form passes no flags.
+        let bf_fpcr = read reg FPCR : bits<32>;
+        opaque (bf_fpcr) = bfloat_arithmetic_controls(bf_fpcr) : bits<32>;
+        let operation = const lit(add(3, mul(5, div(sub(bits, source_bits), 16)))) : bits<8>;
+        static if mul(sparse, eq(div(bits, source_bits), 2)) {
+            let flags = const 0 : bits<16>;
+        } else {
+            let flags = const lit(add(1, shl(subtract, 1))) : bits<16>;
+        }
+    }
+    static if sparse {
+        // Column selectors from Zk metadata segment `index` (insn<5:4>).
+        let zk = read operand 4 : bits<2048>;
+        let column_base = const and(shr(insn_word, 4), 3) : bits<16>;
+        let column_base = binop mul(column_base, dim) : bits<16>;
+        let selectors = const 0 : bits<1024>;
+        static for col in 0 .. div(2048, bits) {
+            let position = const col : bits<16>;
+            let position = binop add(position, column_base) : bits<16>;
+            expand storage_element(zk, position, mul(div(bits, source_bits), 2), 4) -> (metadata);
+            expand sparse_selectors(metadata, div(bits, source_bits)) -> (column_selector);
+            let selectors = vec_insert(selectors, column_selector, col);
+        }
+    }
+    static for row in 0 .. div(2048, bits) {
+        // Tile row `row` is ZA array vector tile + row * (bits / 8).
+        let index = const mul(row, div(bits, 8)) : bits<8>;
+        let index = binop add(index, tile) : bits<8>;
+        let acc_row = read reg ZA[index] : bits<2048>;
+        let row_number = const row : bits<16>;
+        static if sparse {
+        } else {
+            let lower = cmp uge(row_number, half);
+            let zm_row = select(lower, zm[1], zm[0]);
+        }
+        static for col in 0 .. div(2048, bits) {
+            let acc = vec_extract(acc_row, col) : bits<bits>;
+            let col_number = const col : bits<16>;
+            static if sparse {
+                let column_selector = vec_extract(selectors, col) : bits<mul(div(bits, source_bits), 4)>;
+            } else {
+                let right = cmp uge(col_number, half);
+                let zn_col = select(right, zn[1], zn[0]);
+            }
+            let sum = snapshot(acc) : bits<bits>;
+            static if gt(div(bits, source_bits), 1) {
+                static if add(bfloat, fp8) {
+                    let packed_a = const 0 : bits<bits>;
+                    let packed_b = const 0 : bits<bits>;
+                }
+            }
+            static for part in {0 .. div(bits, source_bits)} {
+                static if sparse {
+                    let pick = vec_extract(column_selector, part) : bits<4>;
+                    let valid = vec_extract(pick, 2) : bits<1>;
+                    let position = zext(pick) : bits<16>;
+                    let k = const 3 : bits<16>;
+                    let position = binop and(position, k) : bits<16>;
+                    static if eq(div(bits, source_bits), 4) {
+                        let k = const mul(row, 4) : bits<16>;
+                        let position = binop add(position, k) : bits<16>;
+                        expand storage_element(zn[div(part, 2)], position, source_bits, 4) -> (a);
+                    } else {
+                        let which = vec_extract(pick, div(div(bits, source_bits), 2)) : bits<1>;
+                        let zn_col = select(which, zn[1], zn[0]);
+                        let k = const sub(div(bits, source_bits), 1) : bits<16>;
+                        let position = binop and(position, k) : bits<16>;
+                        static if eq(div(bits, source_bits), 1) {
+                            let a = vec_extract(zn_col, row) : bits<source_bits>;
+                        } else {
+                            let k = const mul(row, div(bits, source_bits)) : bits<16>;
+                            let position = binop add(position, k) : bits<16>;
+                            expand storage_element(zn_col, position, source_bits, 4) -> (a);
+                        }
+                    }
+                    let k = const 0 : bits<source_bits>;
+                    let a = select(valid, a, k);
+                    let b = vec_extract(zm[0], add(mul(col, div(bits, source_bits)), part)) : bits<source_bits>;
+                } else {
+                    let a = vec_extract(zn_col, add(mul(row, div(bits, source_bits)), part)) : bits<source_bits>;
+                    let b = vec_extract(zm_row, add(mul(col, div(bits, source_bits)), part)) : bits<source_bits>;
+                }
+                static if fp8 {
+                    let packed_a = vec_insert(packed_a, a, part);
+                    let packed_b = vec_insert(packed_b, b, part);
+                } else {
+                    static if bfloat {
+                        static if eq(div(bits, source_bits), 1) {
+                            opaque (packed) = bfloat_operation(operation, flags, bf_fpcr, acc, a, b) : bits<64>;
+                            let sum = trunc(packed) : bits<bits>;
+                        } else {
+                            let packed_a = vec_insert(packed_a, a, part);
+                            let packed_b = vec_insert(packed_b, b, part);
+                        }
+                    } else {
+                        static if floating {
+                            static if ne(bits, source_bits) {
+                                let a = fp_convert_ex(a) from bits<source_bits> to bits<bits> round(control_reg FPCR);
+                                let b = fp_convert_ex(b) from bits<source_bits> to bits<bits> round(control_reg FPCR);
+                            }
+                            static if subtract {
+                                let sign = const lit(shl(1, sub(bits, 1))) : bits<bits>;
+                                let a = binop xor(a, sign) : bits<bits>;
+                            }
+                            static if eq(div(bits, source_bits), 1) {
+                                let sum = fp_fma_ex(a, b, acc) : bits<bits> round(control_reg FPCR);
+                            } else {
+                                static if part {
+                                    let second_product = fp_binop_ex mul(a, b) : bits<bits> round(control_reg FPCR);
+                                } else {
+                                    let first_product = fp_binop_ex mul(a, b) : bits<bits> round(control_reg FPCR);
+                                }
+                            }
+                        } else {
+                            static if signed_a {
+                                let a = sext(a) : bits<bits>;
+                            } else {
+                                let a = zext(a) : bits<bits>;
+                            }
+                            static if signed_b {
+                                let b = sext(b) : bits<bits>;
+                            } else {
+                                let b = zext(b) : bits<bits>;
+                            }
+                            let product = binop mul(a, b) : bits<bits>;
+                            static if subtract {
+                                let sum = binop sub(sum, product) : bits<bits>;
+                            } else {
+                                let sum = binop add(sum, product) : bits<bits>;
+                            }
+                        }
+                    }
+                }
+            }
+            static if gt(div(bits, source_bits), 1) {
+                static if fp8 {
+                    opaque (sum) = fp8_dot_add(products, fp8_fpcr, fpmr, acc, packed_a, packed_b) : bits<bits>;
+                } else {
+                    static if bfloat {
+                        opaque (packed) = bfloat_operation(operation, flags, bf_fpcr, acc, packed_a, packed_b) : bits<64>;
+                        let sum = trunc(packed) : bits<bits>;
+                    } else {
+                        static if floating {
+                            let sum = fp_binop_ex add(first_product, second_product) : bits<bits> round(control_reg FPCR);
+                            expand default_nan(sum, nan, bits);
+                            let sum = fp_binop_ex add(acc, sum) : bits<bits> round(control_reg FPCR);
+                        }
+                    }
+                }
+            }
+            static if floating {
+                static if fp8 {
+                } else {
+                    expand default_nan(sum, nan, bits);
+                }
+            }
+            let active = cmp ult(col_number, dim);
+            let sum = select(active, sum, acc);
+            let acc_row = vec_insert(acc_row, sum, col);
+        }
+        expand zero_upper_row(inout acc_row, svl_bytes, zero_upper);
+        let row_active = cmp ult(row_number, dim);
+        when row_active {
+            write reg ZA[index] <- acc_row : bits<2048>;
+        }
+    }
+    finish fallthrough;
+}
+
+// Requirement masks: 3 = streaming|ZA, +16384 MOP4 or +32768 TMOP, plus
+// +128 I16I64, +256 F16F16, +512 F64F64, +1024 B16B16, +4096 F8F16, +8192
+// BF16, +65536 I16I32, +131072 F8F32. Routes name the tile and source
+// sizes and the register counts of the two sources. FTMOPA into a 16-bit
+// tile from FP8 has no route: its program would expand past the verifier's
+// 1,000,000-op limit, and the decoder admits no encoding of it.
+program BFMOP4A_HH_1X1 route "BFMOP4A.hh.1x1" = quarter_outer_product(16, 16, 0, 1, 1, 0, 1, 0, 0, 1, 0, 17411, 16);
+program BFMOP4A_HH_1X2 route "BFMOP4A.hh.1x2" = quarter_outer_product(16, 16, 0, 1, 2, 0, 1, 0, 0, 1, 0, 17411, 16);
+program BFMOP4A_HH_2X1 route "BFMOP4A.hh.2x1" = quarter_outer_product(16, 16, 0, 2, 1, 0, 1, 0, 0, 1, 0, 17411, 16);
+program BFMOP4A_HH_2X2 route "BFMOP4A.hh.2x2" = quarter_outer_product(16, 16, 0, 2, 2, 0, 1, 0, 0, 1, 0, 17411, 16);
+program BFMOP4A_SH_1X1 route "BFMOP4A.sh.1x1" = quarter_outer_product(32, 16, 0, 1, 1, 0, 1, 0, 0, 1, 0, 24579, 16);
+program BFMOP4A_SH_1X2 route "BFMOP4A.sh.1x2" = quarter_outer_product(32, 16, 0, 1, 2, 0, 1, 0, 0, 1, 0, 24579, 16);
+program BFMOP4A_SH_2X1 route "BFMOP4A.sh.2x1" = quarter_outer_product(32, 16, 0, 2, 1, 0, 1, 0, 0, 1, 0, 24579, 16);
+program BFMOP4A_SH_2X2 route "BFMOP4A.sh.2x2" = quarter_outer_product(32, 16, 0, 2, 2, 0, 1, 0, 0, 1, 0, 24579, 16);
+program BFMOP4S_HH_1X1 route "BFMOP4S.hh.1x1" = quarter_outer_product(16, 16, 0, 1, 1, 0, 1, 0, 0, 1, 1, 17411, 16);
+program BFMOP4S_HH_1X2 route "BFMOP4S.hh.1x2" = quarter_outer_product(16, 16, 0, 1, 2, 0, 1, 0, 0, 1, 1, 17411, 16);
+program BFMOP4S_HH_2X1 route "BFMOP4S.hh.2x1" = quarter_outer_product(16, 16, 0, 2, 1, 0, 1, 0, 0, 1, 1, 17411, 16);
+program BFMOP4S_HH_2X2 route "BFMOP4S.hh.2x2" = quarter_outer_product(16, 16, 0, 2, 2, 0, 1, 0, 0, 1, 1, 17411, 16);
+program BFMOP4S_SH_1X1 route "BFMOP4S.sh.1x1" = quarter_outer_product(32, 16, 0, 1, 1, 0, 1, 0, 0, 1, 1, 24579, 16);
+program BFMOP4S_SH_1X2 route "BFMOP4S.sh.1x2" = quarter_outer_product(32, 16, 0, 1, 2, 0, 1, 0, 0, 1, 1, 24579, 16);
+program BFMOP4S_SH_2X1 route "BFMOP4S.sh.2x1" = quarter_outer_product(32, 16, 0, 2, 1, 0, 1, 0, 0, 1, 1, 24579, 16);
+program BFMOP4S_SH_2X2 route "BFMOP4S.sh.2x2" = quarter_outer_product(32, 16, 0, 2, 2, 0, 1, 0, 0, 1, 1, 24579, 16);
+program BFTMOPA_HH route "BFTMOPA.hh" = quarter_outer_product(16, 16, 1, 2, 1, 0, 1, 0, 0, 0, 0, 33795, 16);
+program BFTMOPA_SH route "BFTMOPA.sh" = quarter_outer_product(32, 16, 1, 2, 1, 0, 1, 0, 0, 0, 0, 40963, 16);
+program FMOP4A_DD_1X1 route "FMOP4A.dd.1x1" = quarter_outer_product(64, 64, 0, 1, 1, 1, 0, 0, 0, 1, 0, 16899, 16);
+program FMOP4A_DD_1X2 route "FMOP4A.dd.1x2" = quarter_outer_product(64, 64, 0, 1, 2, 1, 0, 0, 0, 1, 0, 16899, 16);
+program FMOP4A_DD_2X1 route "FMOP4A.dd.2x1" = quarter_outer_product(64, 64, 0, 2, 1, 1, 0, 0, 0, 1, 0, 16899, 16);
+program FMOP4A_DD_2X2 route "FMOP4A.dd.2x2" = quarter_outer_product(64, 64, 0, 2, 2, 1, 0, 0, 0, 1, 0, 16899, 16);
+program FMOP4A_HB_1X1 route "FMOP4A.hb.1x1" = quarter_outer_product(16, 8, 0, 1, 1, 1, 0, 1, 0, 1, 0, 20483, 16);
+program FMOP4A_HB_1X2 route "FMOP4A.hb.1x2" = quarter_outer_product(16, 8, 0, 1, 2, 1, 0, 1, 0, 1, 0, 20483, 16);
+program FMOP4A_HB_2X1 route "FMOP4A.hb.2x1" = quarter_outer_product(16, 8, 0, 2, 1, 1, 0, 1, 0, 1, 0, 20483, 16);
+program FMOP4A_HB_2X2 route "FMOP4A.hb.2x2" = quarter_outer_product(16, 8, 0, 2, 2, 1, 0, 1, 0, 1, 0, 20483, 16);
+program FMOP4A_HH_1X1 route "FMOP4A.hh.1x1" = quarter_outer_product(16, 16, 0, 1, 1, 1, 0, 0, 0, 1, 0, 16643, 16);
+program FMOP4A_HH_1X2 route "FMOP4A.hh.1x2" = quarter_outer_product(16, 16, 0, 1, 2, 1, 0, 0, 0, 1, 0, 16643, 16);
+program FMOP4A_HH_2X1 route "FMOP4A.hh.2x1" = quarter_outer_product(16, 16, 0, 2, 1, 1, 0, 0, 0, 1, 0, 16643, 16);
+program FMOP4A_HH_2X2 route "FMOP4A.hh.2x2" = quarter_outer_product(16, 16, 0, 2, 2, 1, 0, 0, 0, 1, 0, 16643, 16);
+program FMOP4A_SB_1X1 route "FMOP4A.sb.1x1" = quarter_outer_product(32, 8, 0, 1, 1, 1, 0, 1, 0, 1, 0, 147459, 32);
+program FMOP4A_SB_1X2 route "FMOP4A.sb.1x2" = quarter_outer_product(32, 8, 0, 1, 2, 1, 0, 1, 0, 1, 0, 147459, 32);
+program FMOP4A_SB_2X1 route "FMOP4A.sb.2x1" = quarter_outer_product(32, 8, 0, 2, 1, 1, 0, 1, 0, 1, 0, 147459, 32);
+program FMOP4A_SB_2X2 route "FMOP4A.sb.2x2" = quarter_outer_product(32, 8, 0, 2, 2, 1, 0, 1, 0, 1, 0, 147459, 32);
+program FMOP4A_SH_1X1 route "FMOP4A.sh.1x1" = quarter_outer_product(32, 16, 0, 1, 1, 1, 0, 0, 0, 1, 0, 16387, 16);
+program FMOP4A_SH_1X2 route "FMOP4A.sh.1x2" = quarter_outer_product(32, 16, 0, 1, 2, 1, 0, 0, 0, 1, 0, 16387, 16);
+program FMOP4A_SH_2X1 route "FMOP4A.sh.2x1" = quarter_outer_product(32, 16, 0, 2, 1, 1, 0, 0, 0, 1, 0, 16387, 16);
+program FMOP4A_SH_2X2 route "FMOP4A.sh.2x2" = quarter_outer_product(32, 16, 0, 2, 2, 1, 0, 0, 0, 1, 0, 16387, 16);
+program FMOP4A_SS_1X1 route "FMOP4A.ss.1x1" = quarter_outer_product(32, 32, 0, 1, 1, 1, 0, 0, 0, 1, 0, 16387, 16);
+program FMOP4A_SS_1X2 route "FMOP4A.ss.1x2" = quarter_outer_product(32, 32, 0, 1, 2, 1, 0, 0, 0, 1, 0, 16387, 16);
+program FMOP4A_SS_2X1 route "FMOP4A.ss.2x1" = quarter_outer_product(32, 32, 0, 2, 1, 1, 0, 0, 0, 1, 0, 16387, 16);
+program FMOP4A_SS_2X2 route "FMOP4A.ss.2x2" = quarter_outer_product(32, 32, 0, 2, 2, 1, 0, 0, 0, 1, 0, 16387, 16);
+program FMOP4S_DD_1X1 route "FMOP4S.dd.1x1" = quarter_outer_product(64, 64, 0, 1, 1, 1, 0, 0, 0, 1, 1, 16899, 16);
+program FMOP4S_DD_1X2 route "FMOP4S.dd.1x2" = quarter_outer_product(64, 64, 0, 1, 2, 1, 0, 0, 0, 1, 1, 16899, 16);
+program FMOP4S_DD_2X1 route "FMOP4S.dd.2x1" = quarter_outer_product(64, 64, 0, 2, 1, 1, 0, 0, 0, 1, 1, 16899, 16);
+program FMOP4S_DD_2X2 route "FMOP4S.dd.2x2" = quarter_outer_product(64, 64, 0, 2, 2, 1, 0, 0, 0, 1, 1, 16899, 16);
+program FMOP4S_HH_1X1 route "FMOP4S.hh.1x1" = quarter_outer_product(16, 16, 0, 1, 1, 1, 0, 0, 0, 1, 1, 16643, 16);
+program FMOP4S_HH_1X2 route "FMOP4S.hh.1x2" = quarter_outer_product(16, 16, 0, 1, 2, 1, 0, 0, 0, 1, 1, 16643, 16);
+program FMOP4S_HH_2X1 route "FMOP4S.hh.2x1" = quarter_outer_product(16, 16, 0, 2, 1, 1, 0, 0, 0, 1, 1, 16643, 16);
+program FMOP4S_HH_2X2 route "FMOP4S.hh.2x2" = quarter_outer_product(16, 16, 0, 2, 2, 1, 0, 0, 0, 1, 1, 16643, 16);
+program FMOP4S_SH_1X1 route "FMOP4S.sh.1x1" = quarter_outer_product(32, 16, 0, 1, 1, 1, 0, 0, 0, 1, 1, 16387, 16);
+program FMOP4S_SH_1X2 route "FMOP4S.sh.1x2" = quarter_outer_product(32, 16, 0, 1, 2, 1, 0, 0, 0, 1, 1, 16387, 16);
+program FMOP4S_SH_2X1 route "FMOP4S.sh.2x1" = quarter_outer_product(32, 16, 0, 2, 1, 1, 0, 0, 0, 1, 1, 16387, 16);
+program FMOP4S_SH_2X2 route "FMOP4S.sh.2x2" = quarter_outer_product(32, 16, 0, 2, 2, 1, 0, 0, 0, 1, 1, 16387, 16);
+program FMOP4S_SS_1X1 route "FMOP4S.ss.1x1" = quarter_outer_product(32, 32, 0, 1, 1, 1, 0, 0, 0, 1, 1, 16387, 16);
+program FMOP4S_SS_1X2 route "FMOP4S.ss.1x2" = quarter_outer_product(32, 32, 0, 1, 2, 1, 0, 0, 0, 1, 1, 16387, 16);
+program FMOP4S_SS_2X1 route "FMOP4S.ss.2x1" = quarter_outer_product(32, 32, 0, 2, 1, 1, 0, 0, 0, 1, 1, 16387, 16);
+program FMOP4S_SS_2X2 route "FMOP4S.ss.2x2" = quarter_outer_product(32, 32, 0, 2, 2, 1, 0, 0, 0, 1, 1, 16387, 16);
+program FTMOPA_HH route "FTMOPA.hh" = quarter_outer_product(16, 16, 1, 2, 1, 1, 0, 0, 0, 0, 0, 33027, 16);
+program FTMOPA_SB route "FTMOPA.sb" = quarter_outer_product(32, 8, 1, 2, 1, 1, 0, 1, 0, 0, 0, 163843, 32);
+program FTMOPA_SH route "FTMOPA.sh" = quarter_outer_product(32, 16, 1, 2, 1, 1, 0, 0, 0, 0, 0, 32771, 16);
+program FTMOPA_SS route "FTMOPA.ss" = quarter_outer_product(32, 32, 1, 2, 1, 1, 0, 0, 0, 0, 0, 32771, 16);
+program SMOP4A_DH_1X1 route "SMOP4A.dh.1x1" = quarter_outer_product(64, 16, 0, 1, 1, 0, 0, 0, 1, 1, 0, 16515, 16);
+program SMOP4A_DH_1X2 route "SMOP4A.dh.1x2" = quarter_outer_product(64, 16, 0, 1, 2, 0, 0, 0, 1, 1, 0, 16515, 16);
+program SMOP4A_DH_2X1 route "SMOP4A.dh.2x1" = quarter_outer_product(64, 16, 0, 2, 1, 0, 0, 0, 1, 1, 0, 16515, 16);
+program SMOP4A_DH_2X2 route "SMOP4A.dh.2x2" = quarter_outer_product(64, 16, 0, 2, 2, 0, 0, 0, 1, 1, 0, 16515, 16);
+program SMOP4A_SB_1X1 route "SMOP4A.sb.1x1" = quarter_outer_product(32, 8, 0, 1, 1, 0, 0, 0, 1, 1, 0, 16387, 16);
+program SMOP4A_SB_1X2 route "SMOP4A.sb.1x2" = quarter_outer_product(32, 8, 0, 1, 2, 0, 0, 0, 1, 1, 0, 16387, 16);
+program SMOP4A_SB_2X1 route "SMOP4A.sb.2x1" = quarter_outer_product(32, 8, 0, 2, 1, 0, 0, 0, 1, 1, 0, 16387, 16);
+program SMOP4A_SB_2X2 route "SMOP4A.sb.2x2" = quarter_outer_product(32, 8, 0, 2, 2, 0, 0, 0, 1, 1, 0, 16387, 16);
+program SMOP4A_SH_1X1 route "SMOP4A.sh.1x1" = quarter_outer_product(32, 16, 0, 1, 1, 0, 0, 0, 1, 1, 0, 81923, 32);
+program SMOP4A_SH_1X2 route "SMOP4A.sh.1x2" = quarter_outer_product(32, 16, 0, 1, 2, 0, 0, 0, 1, 1, 0, 81923, 32);
+program SMOP4A_SH_2X1 route "SMOP4A.sh.2x1" = quarter_outer_product(32, 16, 0, 2, 1, 0, 0, 0, 1, 1, 0, 81923, 32);
+program SMOP4A_SH_2X2 route "SMOP4A.sh.2x2" = quarter_outer_product(32, 16, 0, 2, 2, 0, 0, 0, 1, 1, 0, 81923, 32);
+program SMOP4S_DH_1X1 route "SMOP4S.dh.1x1" = quarter_outer_product(64, 16, 0, 1, 1, 0, 0, 0, 1, 1, 1, 16515, 16);
+program SMOP4S_DH_1X2 route "SMOP4S.dh.1x2" = quarter_outer_product(64, 16, 0, 1, 2, 0, 0, 0, 1, 1, 1, 16515, 16);
+program SMOP4S_DH_2X1 route "SMOP4S.dh.2x1" = quarter_outer_product(64, 16, 0, 2, 1, 0, 0, 0, 1, 1, 1, 16515, 16);
+program SMOP4S_DH_2X2 route "SMOP4S.dh.2x2" = quarter_outer_product(64, 16, 0, 2, 2, 0, 0, 0, 1, 1, 1, 16515, 16);
+program SMOP4S_SB_1X1 route "SMOP4S.sb.1x1" = quarter_outer_product(32, 8, 0, 1, 1, 0, 0, 0, 1, 1, 1, 16387, 16);
+program SMOP4S_SB_1X2 route "SMOP4S.sb.1x2" = quarter_outer_product(32, 8, 0, 1, 2, 0, 0, 0, 1, 1, 1, 16387, 16);
+program SMOP4S_SB_2X1 route "SMOP4S.sb.2x1" = quarter_outer_product(32, 8, 0, 2, 1, 0, 0, 0, 1, 1, 1, 16387, 16);
+program SMOP4S_SB_2X2 route "SMOP4S.sb.2x2" = quarter_outer_product(32, 8, 0, 2, 2, 0, 0, 0, 1, 1, 1, 16387, 16);
+program SMOP4S_SH_1X1 route "SMOP4S.sh.1x1" = quarter_outer_product(32, 16, 0, 1, 1, 0, 0, 0, 1, 1, 1, 81923, 32);
+program SMOP4S_SH_1X2 route "SMOP4S.sh.1x2" = quarter_outer_product(32, 16, 0, 1, 2, 0, 0, 0, 1, 1, 1, 81923, 32);
+program SMOP4S_SH_2X1 route "SMOP4S.sh.2x1" = quarter_outer_product(32, 16, 0, 2, 1, 0, 0, 0, 1, 1, 1, 81923, 32);
+program SMOP4S_SH_2X2 route "SMOP4S.sh.2x2" = quarter_outer_product(32, 16, 0, 2, 2, 0, 0, 0, 1, 1, 1, 81923, 32);
+program STMOPA_SB route "STMOPA.sb" = quarter_outer_product(32, 8, 1, 2, 1, 0, 0, 0, 1, 1, 0, 32771, 16);
+program STMOPA_SH route "STMOPA.sh" = quarter_outer_product(32, 16, 1, 2, 1, 0, 0, 0, 1, 1, 0, 32771, 16);
+program SUMOP4A_DH_1X1 route "SUMOP4A.dh.1x1" = quarter_outer_product(64, 16, 0, 1, 1, 0, 0, 0, 1, 0, 0, 16515, 16);
+program SUMOP4A_DH_1X2 route "SUMOP4A.dh.1x2" = quarter_outer_product(64, 16, 0, 1, 2, 0, 0, 0, 1, 0, 0, 16515, 16);
+program SUMOP4A_DH_2X1 route "SUMOP4A.dh.2x1" = quarter_outer_product(64, 16, 0, 2, 1, 0, 0, 0, 1, 0, 0, 16515, 16);
+program SUMOP4A_DH_2X2 route "SUMOP4A.dh.2x2" = quarter_outer_product(64, 16, 0, 2, 2, 0, 0, 0, 1, 0, 0, 16515, 16);
+program SUMOP4A_SB_1X1 route "SUMOP4A.sb.1x1" = quarter_outer_product(32, 8, 0, 1, 1, 0, 0, 0, 1, 0, 0, 16387, 16);
+program SUMOP4A_SB_1X2 route "SUMOP4A.sb.1x2" = quarter_outer_product(32, 8, 0, 1, 2, 0, 0, 0, 1, 0, 0, 16387, 16);
+program SUMOP4A_SB_2X1 route "SUMOP4A.sb.2x1" = quarter_outer_product(32, 8, 0, 2, 1, 0, 0, 0, 1, 0, 0, 16387, 16);
+program SUMOP4A_SB_2X2 route "SUMOP4A.sb.2x2" = quarter_outer_product(32, 8, 0, 2, 2, 0, 0, 0, 1, 0, 0, 16387, 16);
+program SUMOP4S_DH_1X1 route "SUMOP4S.dh.1x1" = quarter_outer_product(64, 16, 0, 1, 1, 0, 0, 0, 1, 0, 1, 16515, 16);
+program SUMOP4S_DH_1X2 route "SUMOP4S.dh.1x2" = quarter_outer_product(64, 16, 0, 1, 2, 0, 0, 0, 1, 0, 1, 16515, 16);
+program SUMOP4S_DH_2X1 route "SUMOP4S.dh.2x1" = quarter_outer_product(64, 16, 0, 2, 1, 0, 0, 0, 1, 0, 1, 16515, 16);
+program SUMOP4S_DH_2X2 route "SUMOP4S.dh.2x2" = quarter_outer_product(64, 16, 0, 2, 2, 0, 0, 0, 1, 0, 1, 16515, 16);
+program SUMOP4S_SB_1X1 route "SUMOP4S.sb.1x1" = quarter_outer_product(32, 8, 0, 1, 1, 0, 0, 0, 1, 0, 1, 16387, 16);
+program SUMOP4S_SB_1X2 route "SUMOP4S.sb.1x2" = quarter_outer_product(32, 8, 0, 1, 2, 0, 0, 0, 1, 0, 1, 16387, 16);
+program SUMOP4S_SB_2X1 route "SUMOP4S.sb.2x1" = quarter_outer_product(32, 8, 0, 2, 1, 0, 0, 0, 1, 0, 1, 16387, 16);
+program SUMOP4S_SB_2X2 route "SUMOP4S.sb.2x2" = quarter_outer_product(32, 8, 0, 2, 2, 0, 0, 0, 1, 0, 1, 16387, 16);
+program SUTMOPA_SB route "SUTMOPA.sb" = quarter_outer_product(32, 8, 1, 2, 1, 0, 0, 0, 1, 0, 0, 32771, 16);
+program UMOP4A_DH_1X1 route "UMOP4A.dh.1x1" = quarter_outer_product(64, 16, 0, 1, 1, 0, 0, 0, 0, 0, 0, 16515, 16);
+program UMOP4A_DH_1X2 route "UMOP4A.dh.1x2" = quarter_outer_product(64, 16, 0, 1, 2, 0, 0, 0, 0, 0, 0, 16515, 16);
+program UMOP4A_DH_2X1 route "UMOP4A.dh.2x1" = quarter_outer_product(64, 16, 0, 2, 1, 0, 0, 0, 0, 0, 0, 16515, 16);
+program UMOP4A_DH_2X2 route "UMOP4A.dh.2x2" = quarter_outer_product(64, 16, 0, 2, 2, 0, 0, 0, 0, 0, 0, 16515, 16);
+program UMOP4A_SB_1X1 route "UMOP4A.sb.1x1" = quarter_outer_product(32, 8, 0, 1, 1, 0, 0, 0, 0, 0, 0, 16387, 16);
+program UMOP4A_SB_1X2 route "UMOP4A.sb.1x2" = quarter_outer_product(32, 8, 0, 1, 2, 0, 0, 0, 0, 0, 0, 16387, 16);
+program UMOP4A_SB_2X1 route "UMOP4A.sb.2x1" = quarter_outer_product(32, 8, 0, 2, 1, 0, 0, 0, 0, 0, 0, 16387, 16);
+program UMOP4A_SB_2X2 route "UMOP4A.sb.2x2" = quarter_outer_product(32, 8, 0, 2, 2, 0, 0, 0, 0, 0, 0, 16387, 16);
+program UMOP4A_SH_1X1 route "UMOP4A.sh.1x1" = quarter_outer_product(32, 16, 0, 1, 1, 0, 0, 0, 0, 0, 0, 81923, 32);
+program UMOP4A_SH_1X2 route "UMOP4A.sh.1x2" = quarter_outer_product(32, 16, 0, 1, 2, 0, 0, 0, 0, 0, 0, 81923, 32);
+program UMOP4A_SH_2X1 route "UMOP4A.sh.2x1" = quarter_outer_product(32, 16, 0, 2, 1, 0, 0, 0, 0, 0, 0, 81923, 32);
+program UMOP4A_SH_2X2 route "UMOP4A.sh.2x2" = quarter_outer_product(32, 16, 0, 2, 2, 0, 0, 0, 0, 0, 0, 81923, 32);
+program UMOP4S_DH_1X1 route "UMOP4S.dh.1x1" = quarter_outer_product(64, 16, 0, 1, 1, 0, 0, 0, 0, 0, 1, 16515, 16);
+program UMOP4S_DH_1X2 route "UMOP4S.dh.1x2" = quarter_outer_product(64, 16, 0, 1, 2, 0, 0, 0, 0, 0, 1, 16515, 16);
+program UMOP4S_DH_2X1 route "UMOP4S.dh.2x1" = quarter_outer_product(64, 16, 0, 2, 1, 0, 0, 0, 0, 0, 1, 16515, 16);
+program UMOP4S_DH_2X2 route "UMOP4S.dh.2x2" = quarter_outer_product(64, 16, 0, 2, 2, 0, 0, 0, 0, 0, 1, 16515, 16);
+program UMOP4S_SB_1X1 route "UMOP4S.sb.1x1" = quarter_outer_product(32, 8, 0, 1, 1, 0, 0, 0, 0, 0, 1, 16387, 16);
+program UMOP4S_SB_1X2 route "UMOP4S.sb.1x2" = quarter_outer_product(32, 8, 0, 1, 2, 0, 0, 0, 0, 0, 1, 16387, 16);
+program UMOP4S_SB_2X1 route "UMOP4S.sb.2x1" = quarter_outer_product(32, 8, 0, 2, 1, 0, 0, 0, 0, 0, 1, 16387, 16);
+program UMOP4S_SB_2X2 route "UMOP4S.sb.2x2" = quarter_outer_product(32, 8, 0, 2, 2, 0, 0, 0, 0, 0, 1, 16387, 16);
+program UMOP4S_SH_1X1 route "UMOP4S.sh.1x1" = quarter_outer_product(32, 16, 0, 1, 1, 0, 0, 0, 0, 0, 1, 81923, 32);
+program UMOP4S_SH_1X2 route "UMOP4S.sh.1x2" = quarter_outer_product(32, 16, 0, 1, 2, 0, 0, 0, 0, 0, 1, 81923, 32);
+program UMOP4S_SH_2X1 route "UMOP4S.sh.2x1" = quarter_outer_product(32, 16, 0, 2, 1, 0, 0, 0, 0, 0, 1, 81923, 32);
+program UMOP4S_SH_2X2 route "UMOP4S.sh.2x2" = quarter_outer_product(32, 16, 0, 2, 2, 0, 0, 0, 0, 0, 1, 81923, 32);
+program USMOP4A_DH_1X1 route "USMOP4A.dh.1x1" = quarter_outer_product(64, 16, 0, 1, 1, 0, 0, 0, 0, 1, 0, 16515, 16);
+program USMOP4A_DH_1X2 route "USMOP4A.dh.1x2" = quarter_outer_product(64, 16, 0, 1, 2, 0, 0, 0, 0, 1, 0, 16515, 16);
+program USMOP4A_DH_2X1 route "USMOP4A.dh.2x1" = quarter_outer_product(64, 16, 0, 2, 1, 0, 0, 0, 0, 1, 0, 16515, 16);
+program USMOP4A_DH_2X2 route "USMOP4A.dh.2x2" = quarter_outer_product(64, 16, 0, 2, 2, 0, 0, 0, 0, 1, 0, 16515, 16);
+program USMOP4A_SB_1X1 route "USMOP4A.sb.1x1" = quarter_outer_product(32, 8, 0, 1, 1, 0, 0, 0, 0, 1, 0, 16387, 16);
+program USMOP4A_SB_1X2 route "USMOP4A.sb.1x2" = quarter_outer_product(32, 8, 0, 1, 2, 0, 0, 0, 0, 1, 0, 16387, 16);
+program USMOP4A_SB_2X1 route "USMOP4A.sb.2x1" = quarter_outer_product(32, 8, 0, 2, 1, 0, 0, 0, 0, 1, 0, 16387, 16);
+program USMOP4A_SB_2X2 route "USMOP4A.sb.2x2" = quarter_outer_product(32, 8, 0, 2, 2, 0, 0, 0, 0, 1, 0, 16387, 16);
+program USMOP4S_DH_1X1 route "USMOP4S.dh.1x1" = quarter_outer_product(64, 16, 0, 1, 1, 0, 0, 0, 0, 1, 1, 16515, 16);
+program USMOP4S_DH_1X2 route "USMOP4S.dh.1x2" = quarter_outer_product(64, 16, 0, 1, 2, 0, 0, 0, 0, 1, 1, 16515, 16);
+program USMOP4S_DH_2X1 route "USMOP4S.dh.2x1" = quarter_outer_product(64, 16, 0, 2, 1, 0, 0, 0, 0, 1, 1, 16515, 16);
+program USMOP4S_DH_2X2 route "USMOP4S.dh.2x2" = quarter_outer_product(64, 16, 0, 2, 2, 0, 0, 0, 0, 1, 1, 16515, 16);
+program USMOP4S_SB_1X1 route "USMOP4S.sb.1x1" = quarter_outer_product(32, 8, 0, 1, 1, 0, 0, 0, 0, 1, 1, 16387, 16);
+program USMOP4S_SB_1X2 route "USMOP4S.sb.1x2" = quarter_outer_product(32, 8, 0, 1, 2, 0, 0, 0, 0, 1, 1, 16387, 16);
+program USMOP4S_SB_2X1 route "USMOP4S.sb.2x1" = quarter_outer_product(32, 8, 0, 2, 1, 0, 0, 0, 0, 1, 1, 16387, 16);
+program USMOP4S_SB_2X2 route "USMOP4S.sb.2x2" = quarter_outer_product(32, 8, 0, 2, 2, 0, 0, 0, 0, 1, 1, 16387, 16);
+program USTMOPA_SB route "USTMOPA.sb" = quarter_outer_product(32, 8, 1, 2, 1, 0, 0, 0, 0, 1, 0, 32771, 16);
+program UTMOPA_SB route "UTMOPA.sb" = quarter_outer_product(32, 8, 1, 2, 1, 0, 0, 0, 0, 0, 0, 32771, 16);
+program UTMOPA_SH route "UTMOPA.sh" = quarter_outer_product(32, 16, 1, 2, 1, 0, 0, 0, 0, 0, 0, 32771, 16);

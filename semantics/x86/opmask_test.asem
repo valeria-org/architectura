@@ -1,0 +1,142 @@
+language asem 1.0;
+module x86.opmask_test;
+
+// AVX-512 opmask test family: KORTEST and KTEST at their encoded B/W/D/Q
+// widths. Both instructions read two mask operands and fall through without a
+// destination writeback. Each flag tail is one `flags` block over bare let-bound
+// bits — no `over(..)` header needed, since no arm uses a width-dependent
+// primitive.
+//
+// All six status flags are written. ZF and CF carry the test results; the SDM
+// states for both instructions that "the OF, SF, AF, and PF flags are set to 0",
+// which is the same rule `PTEST` follows in `ptest.asem`.
+//
+// This is a deliberate correction, not a faithful port. The hand-written stream
+// these programs replaced never wrote SF/OF/AF/PF at all, and the first `flags`
+// migration preserved that with `rest <- preserve` in order to reproduce the old
+// stream exactly. That reproduced a bug: a preserved flag keeps a stale value
+// where the architecture zeroes it. The differential baseline was advanced
+// deliberately to take the fix.
+//
+// Every form below is `modes(32, 64)`: the "64/32 bit Mode Support" column of
+// kortestw.pdf and ktestw.pdf reads V/V on all eight rows, and all eight are
+// `k, k` register-only, so none has a GPR64 operand that would restrict it to
+// 64-bit mode the way `KMOVQ k, r64` legitimately is.
+
+template kortest(w: width) {
+    let lhs      = read operand 0 : bits<w>;
+    let rhs      = read operand 1 : bits<w>;
+    let joined   = binop or(lhs, rhs) : bits<w>;
+    let zeroes   = const 0 : bits<w>;
+    let zf_bit   = cmp eq(joined, zeroes);
+    let all_ones = const mask(w) : bits<w>;
+    let cf_bit   = cmp eq(joined, all_ones);
+    flags {
+        zero  <- zf_bit;
+        carry <- cf_bit;
+        rest  <- 0;
+    }
+    finish fallthrough;
+}
+
+template ktest(w: width) {
+    let lhs     = read operand 0 : bits<w>;
+    let rhs     = read operand 1 : bits<w>;
+    let zeroes  = const 0 : bits<w>;
+    let both    = binop and(lhs, rhs) : bits<w>;
+    let zf_bit  = cmp eq(both, zeroes);
+    // SDM: CF is set from `SRC2 AND NOT SRC1` being zero — operand 0 is SRC1 and
+    // operand 1 is SRC2, and `andnot(a, b)` is `a & ~b`, so the inverted operand
+    // must be `lhs`.  The reversed spelling computed `SRC1 & ~SRC2` instead.
+    let outside = binop andnot(rhs, lhs) : bits<w>;
+    let cf_bit  = cmp eq(outside, zeroes);
+    flags {
+        zero  <- zf_bit;
+        carry <- cf_bit;
+        rest  <- 0;
+    }
+    finish fallthrough;
+}
+
+program KORTESTB route "KORTESTB" = kortest(8);
+program KORTESTW route "KORTESTW" = kortest(16);
+program KORTESTD route "KORTESTD" = kortest(32);
+program KORTESTQ route "KORTESTQ" = kortest(64);
+
+program KTESTB route "KTESTB" = ktest(8);
+program KTESTW route "KTESTW" = ktest(16);
+program KTESTD route "KTESTD" = ktest(32);
+program KTESTQ route "KTESTQ" = ktest(64);
+
+form KORTESTB_KR_KR for KORTESTB {
+    decoder "VEX_Kortestb_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering mask_test;
+    operand 0 read reg mask : bits<8>;
+    operand 1 read reg mask : bits<8>;
+}
+form KORTESTW_KR_KR for KORTESTW {
+    decoder "VEX_Kortestw_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512f);
+    lowering mask_test;
+    operand 0 read reg mask : bits<16>;
+    operand 1 read reg mask : bits<16>;
+}
+form KORTESTD_KR_KR for KORTESTD {
+    decoder "VEX_Kortestd_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_test;
+    operand 0 read reg mask : bits<32>;
+    operand 1 read reg mask : bits<32>;
+}
+form KORTESTQ_KR_KR for KORTESTQ {
+    decoder "VEX_Kortestq_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_test;
+    operand 0 read reg mask : bits<64>;
+    operand 1 read reg mask : bits<64>;
+}
+form KTESTB_KR_KR for KTESTB {
+    decoder "VEX_Ktestb_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering mask_test;
+    operand 0 read reg mask : bits<8>;
+    operand 1 read reg mask : bits<8>;
+}
+form KTESTW_KR_KR for KTESTW {
+    decoder "VEX_Ktestw_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering mask_test;
+    operand 0 read reg mask : bits<16>;
+    operand 1 read reg mask : bits<16>;
+}
+form KTESTD_KR_KR for KTESTD {
+    decoder "VEX_Ktestd_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_test;
+    operand 0 read reg mask : bits<32>;
+    operand 1 read reg mask : bits<32>;
+}
+form KTESTQ_KR_KR for KTESTQ {
+    decoder "VEX_Ktestq_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_test;
+    operand 0 read reg mask : bits<64>;
+    operand 1 read reg mask : bits<64>;
+}

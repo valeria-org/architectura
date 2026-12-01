@@ -1,0 +1,91 @@
+language asem 1.0;
+module x86.fp_sqrt;
+import "mxcsr.asem";
+
+// MXCSR.RC is named by every arithmetic op in this module, via
+// `round(control_reg MXCSR)`.
+//
+// addps.pdf (and divps/mulps/subps/sqrtps), EVEX Operation:
+//   IF (VL = 512) AND (EVEX.b = 1) THEN SET_ROUNDING_MODE_FOR_THIS_INSTRUCTION(EVEX.RC);
+//   ELSE SET_ROUNDING_MODE_FOR_THIS_INSTRUCTION(MXCSR.RC); FI;
+// The `{er}` arm models the first branch; the `else` arm now names MXCSR rather
+// than reaching a rounding-free `vec_fp_binop`/`fp_binop`, which carried no
+// `RoundSrc` at all and so recorded no MXCSR read — an omission in a summary
+// documented as a conservative *may*-effect set, i.e. the unsound direction.
+//
+// Both halves bind the IEEE exception status of the square root and fold it
+// into MXCSR's sticky flags. The packed form raises one status for the whole
+// vector -- the union of what every lane raised -- because MXCSR has one set of
+// six bits, as in `packed_fp_binary.asem`. Unmasked-exception `#XM` delivery is
+// the residual fault facet named by the coverage audit.
+
+template packed_sqrt(elem_bits: width, lane_count: width) {
+    let src = read operand 1 : bits<128>;
+    let result = vec_fp_unop_ex sqrt(src) lanes(elem_bits, lane_count) round(control_reg MXCSR) status(raised);
+    write operand 0 <- result;
+    expand accumulate_mxcsr_status(raised);
+    finish fallthrough;
+}
+
+template scalar_sqrt(elem_bits: width) {
+    let dst = read operand 0 : bits<128>;
+    let src = read operand 1 : bits<128>;
+    let element = vec_extract(src, 0) : bits<elem_bits>;
+    let root = fp_unop_ex sqrt(element) : bits<elem_bits> round(control_reg MXCSR) status(raised);
+    let result = vec_insert(dst, root, 0);
+    write operand 0 <- result;
+    expand accumulate_mxcsr_status(raised);
+    finish fallthrough;
+}
+
+program SQRTPS route "SQRTPS" = packed_sqrt(32, 4);
+program SQRTPD route "SQRTPD" = packed_sqrt(64, 2);
+program SQRTSS route "SQRTSS" = scalar_sqrt(32);
+program SQRTSD route "SQRTSD" = scalar_sqrt(64);
+form SQRTPS_XMM_XMMM128 for SQRTPS {
+    decoder "Sqrtps_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering fp_alu;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    // MXCSR.RC is the rounding source; the sticky status flags are updated.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+
+form SQRTPD_XMM_XMMM128 for SQRTPD {
+    decoder "Sqrtpd_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering fp_alu;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    // MXCSR.RC is the rounding source; the sticky status flags are updated.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+
+form SQRTSS_XMM_XMMM32 for SQRTSS {
+    decoder "Sqrtss_xmm_xmmm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering fp_alu;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<32>;
+    // MXCSR.RC is the rounding source; the sticky status flags are updated.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+
+form SQRTSD_XMM_XMMM64 for SQRTSD {
+    decoder "Sqrtsd_xmm_xmmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering fp_alu;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<64>;
+    // MXCSR.RC is the rounding source; the sticky status flags are updated.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}

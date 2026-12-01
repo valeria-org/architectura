@@ -1,0 +1,834 @@
+language asem 1.0;
+module x86.avx_masked_moves;
+
+// Explicit VEX/EVEX packed moves.
+//
+// The unmasked realization (every VEX form, and an EVEX form encoded with k0)
+// is a single full-width access, which is what `write masked` lowers to when
+// the instruction carries no mask.  That path is unchanged.
+//
+// A *masked* realization cannot go through `write masked`, because WriteMasked
+// reads the destination full-width, blends, and writes it back full-width.
+// For an EVEX masked store that is wrong three times over: the masked-off bytes
+// must not be written, must not be read, and must not fault.  A masked load has
+// the mirror-image problem — masked-off elements must not be fetched and must
+// not fault.  Both therefore lower to per-element `store_cond`/`load_cond`
+// loops gated on the write mask, the same shape `avx_compress_expand.asem` and
+// `avx_narrow_moves.asem` use.  Note that a masked store is merge-only: {z} is
+// not encodable with a memory destination, so `store_cond` simply skips the
+// inactive lanes.
+//
+// (The full-width `write masked` here was inherited verbatim from the
+// handwritten streams in archsem-x86/src/programs.rs.)
+template packed_move(elem_bits: width, log2_lanes: width) {
+    static if has_write_mask {
+        static if operand_is_memory(0) {
+            let address = effective_address operand 0;
+            let source = read operand 1 : bits<operand_width(1)>;
+            let mask = read write_mask : bits<64>;
+            static for lane in 0 .. shr(operand_width(1), log2_lanes) {
+                let lane_index = const lane : bits<64>;
+                let shifted = binop lshr(mask, lane_index) : bits<64>;
+                let active = trunc(shifted) : bits<1>;
+                let value = vec_extract(source, lane) : bits<elem_bits>;
+                let byte_offset = const mul(lane, div(elem_bits, 8)) : bits<addr_width>;
+                let target = binop add(address, byte_offset) : bits<addr_width>;
+                store_cond(target, value, active);
+            }
+            finish fallthrough;
+        } else {
+            static if operand_is_memory(1) {
+                let address = effective_address operand 1;
+                let old = read operand 0 : bits<operand_width(0)>;
+                let mask = read write_mask : bits<64>;
+                let result = const 0 : bits<operand_width(0)>;
+                static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+                    let lane_index = const lane : bits<64>;
+                    let shifted = binop lshr(mask, lane_index) : bits<64>;
+                    let active = trunc(shifted) : bits<1>;
+                    let byte_offset = const mul(lane, div(elem_bits, 8)) : bits<addr_width>;
+                    let element_address = binop add(address, byte_offset) : bits<addr_width>;
+                    let loaded = load_cond(element_address, active) : bits<elem_bits>;
+                    static if mask_zeroing {
+                        let fallback = const 0 : bits<elem_bits>;
+                    } else {
+                        let fallback = vec_extract(old, lane) : bits<elem_bits>;
+                    }
+                    let chosen = select(active, loaded, fallback);
+                    let result = vec_insert(result, chosen, lane);
+                }
+                write operand 0 <- result;
+                finish fallthrough;
+            } else {
+                // Register to register: no memory is touched, so the blend that
+                // WriteMasked performs is exactly the architectural behavior.
+                let source = read operand 1 : bits<operand_width(0)>;
+                write masked operand 0 <- source
+                    lanes(elem_bits, shr(operand_width(0), log2_lanes));
+                finish fallthrough;
+            }
+        }
+    } else {
+        let source = read operand 1 : bits<operand_width(0)>;
+        write masked operand 0 <- source
+            lanes(elem_bits, shr(operand_width(0), log2_lanes));
+        finish fallthrough;
+    }
+}
+
+program VMOVUPS route "VMOVUPS" = packed_move(32, 5);
+program VMOVAPS route "VMOVAPS" = packed_move(32, 5);
+program VMOVUPD route "VMOVUPD" = packed_move(64, 6);
+program VMOVAPD route "VMOVAPD" = packed_move(64, 6);
+program VMOVDQA32 route "VMOVDQA32" = packed_move(32, 5);
+program VMOVDQA64 route "VMOVDQA64" = packed_move(64, 6);
+program VMOVDQU8 route "VMOVDQU8" = packed_move(8, 3);
+program VMOVDQU16 route "VMOVDQU16" = packed_move(16, 4);
+program VMOVDQU32 route "VMOVDQU32" = packed_move(32, 5);
+program VMOVDQU64 route "VMOVDQU64" = packed_move(64, 6);
+form VMOVUPS_XMM_XMMM128 for VMOVUPS {
+    decoder "VEX_Vmovups_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form VMOVUPS_XMMM128_XMM for VMOVUPS {
+    decoder "VEX_Vmovups_xmmm128_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+}
+form VMOVUPS_YMM_YMMM256 for VMOVUPS {
+    decoder "VEX_Vmovups_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+}
+form VMOVUPS_YMMM256_YMM for VMOVUPS {
+    decoder "VEX_Vmovups_ymmm256_ymm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+}
+form VMOVAPS_XMM_XMMM128 for VMOVAPS {
+    decoder "VEX_Vmovaps_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form VMOVAPS_XMMM128_XMM for VMOVAPS {
+    decoder "VEX_Vmovaps_xmmm128_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+}
+form VMOVAPS_YMM_YMMM256 for VMOVAPS {
+    decoder "VEX_Vmovaps_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+}
+form VMOVAPS_YMMM256_YMM for VMOVAPS {
+    decoder "VEX_Vmovaps_ymmm256_ymm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+}
+form VMOVUPD_XMM_XMMM128 for VMOVUPD {
+    decoder "VEX_Vmovupd_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form VMOVUPD_XMMM128_XMM for VMOVUPD {
+    decoder "VEX_Vmovupd_xmmm128_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+}
+form VMOVUPD_YMM_YMMM256 for VMOVUPD {
+    decoder "VEX_Vmovupd_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+}
+form VMOVUPD_YMMM256_YMM for VMOVUPD {
+    decoder "VEX_Vmovupd_ymmm256_ymm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+}
+form VMOVAPD_XMM_XMMM128 for VMOVAPD {
+    decoder "VEX_Vmovapd_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form VMOVAPD_XMMM128_XMM for VMOVAPD {
+    decoder "VEX_Vmovapd_xmmm128_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+}
+form VMOVAPD_YMM_YMMM256 for VMOVAPD {
+    decoder "VEX_Vmovapd_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+}
+form VMOVAPD_YMMM256_YMM for VMOVAPD {
+    decoder "VEX_Vmovapd_ymmm256_ymm";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_move;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+}
+
+// EVEX/legacy/VEX realizations completing decoder-identity coverage.
+form EVEX_VMOVUPS_XMM_K1Z_XMMM128 for VMOVUPS {
+    decoder "EVEX_Vmovups_xmm_k1z_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVUPS_YMM_K1Z_YMMM256 for VMOVUPS {
+    decoder "EVEX_Vmovups_ymm_k1z_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVUPS_ZMM_K1Z_ZMMM512 for VMOVUPS {
+    decoder "EVEX_Vmovups_zmm_k1z_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVUPD_XMM_K1Z_XMMM128 for VMOVUPD {
+    decoder "EVEX_Vmovupd_xmm_k1z_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVUPD_YMM_K1Z_YMMM256 for VMOVUPD {
+    decoder "EVEX_Vmovupd_ymm_k1z_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVUPD_ZMM_K1Z_ZMMM512 for VMOVUPD {
+    decoder "EVEX_Vmovupd_zmm_k1z_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVUPS_XMMM128_K1Z_XMM for VMOVUPS {
+    decoder "EVEX_Vmovups_xmmm128_k1z_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVUPS_YMMM256_K1Z_YMM for VMOVUPS {
+    decoder "EVEX_Vmovups_ymmm256_k1z_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVUPS_ZMMM512_K1Z_ZMM for VMOVUPS {
+    decoder "EVEX_Vmovups_zmmm512_k1z_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write rm vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVUPD_XMMM128_K1Z_XMM for VMOVUPD {
+    decoder "EVEX_Vmovupd_xmmm128_k1z_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVUPD_YMMM256_K1Z_YMM for VMOVUPD {
+    decoder "EVEX_Vmovupd_ymmm256_k1z_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVUPD_ZMMM512_K1Z_ZMM for VMOVUPD {
+    decoder "EVEX_Vmovupd_zmmm512_k1z_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write rm vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVAPS_XMM_K1Z_XMMM128 for VMOVAPS {
+    decoder "EVEX_Vmovaps_xmm_k1z_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVAPS_YMM_K1Z_YMMM256 for VMOVAPS {
+    decoder "EVEX_Vmovaps_ymm_k1z_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVAPS_ZMM_K1Z_ZMMM512 for VMOVAPS {
+    decoder "EVEX_Vmovaps_zmm_k1z_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVAPD_XMM_K1Z_XMMM128 for VMOVAPD {
+    decoder "EVEX_Vmovapd_xmm_k1z_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVAPD_YMM_K1Z_YMMM256 for VMOVAPD {
+    decoder "EVEX_Vmovapd_ymm_k1z_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVAPD_ZMM_K1Z_ZMMM512 for VMOVAPD {
+    decoder "EVEX_Vmovapd_zmm_k1z_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVAPS_XMMM128_K1Z_XMM for VMOVAPS {
+    decoder "EVEX_Vmovaps_xmmm128_k1z_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVAPS_YMMM256_K1Z_YMM for VMOVAPS {
+    decoder "EVEX_Vmovaps_ymmm256_k1z_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVAPS_ZMMM512_K1Z_ZMM for VMOVAPS {
+    decoder "EVEX_Vmovaps_zmmm512_k1z_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write rm vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVAPD_XMMM128_K1Z_XMM for VMOVAPD {
+    decoder "EVEX_Vmovapd_xmmm128_k1z_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVAPD_YMMM256_K1Z_YMM for VMOVAPD {
+    decoder "EVEX_Vmovapd_ymmm256_k1z_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVAPD_ZMMM512_K1Z_ZMM for VMOVAPD {
+    decoder "EVEX_Vmovapd_zmmm512_k1z_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write rm vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQA32_XMM_K1Z_XMMM128 for VMOVDQA32 {
+    decoder "EVEX_Vmovdqa32_xmm_k1z_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQA32_YMM_K1Z_YMMM256 for VMOVDQA32 {
+    decoder "EVEX_Vmovdqa32_ymm_k1z_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQA32_ZMM_K1Z_ZMMM512 for VMOVDQA32 {
+    decoder "EVEX_Vmovdqa32_zmm_k1z_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQA64_XMM_K1Z_XMMM128 for VMOVDQA64 {
+    decoder "EVEX_Vmovdqa64_xmm_k1z_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQA64_YMM_K1Z_YMMM256 for VMOVDQA64 {
+    decoder "EVEX_Vmovdqa64_ymm_k1z_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQA64_ZMM_K1Z_ZMMM512 for VMOVDQA64 {
+    decoder "EVEX_Vmovdqa64_zmm_k1z_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQU32_XMM_K1Z_XMMM128 for VMOVDQU32 {
+    decoder "EVEX_Vmovdqu32_xmm_k1z_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQU32_YMM_K1Z_YMMM256 for VMOVDQU32 {
+    decoder "EVEX_Vmovdqu32_ymm_k1z_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQU32_ZMM_K1Z_ZMMM512 for VMOVDQU32 {
+    decoder "EVEX_Vmovdqu32_zmm_k1z_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQU64_XMM_K1Z_XMMM128 for VMOVDQU64 {
+    decoder "EVEX_Vmovdqu64_xmm_k1z_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQU64_YMM_K1Z_YMMM256 for VMOVDQU64 {
+    decoder "EVEX_Vmovdqu64_ymm_k1z_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQU64_ZMM_K1Z_ZMMM512 for VMOVDQU64 {
+    decoder "EVEX_Vmovdqu64_zmm_k1z_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQU8_XMM_K1Z_XMMM128 for VMOVDQU8 {
+    decoder "EVEX_Vmovdqu8_xmm_k1z_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQU8_YMM_K1Z_YMMM256 for VMOVDQU8 {
+    decoder "EVEX_Vmovdqu8_ymm_k1z_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_move;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQU8_ZMM_K1Z_ZMMM512 for VMOVDQU8 {
+    decoder "EVEX_Vmovdqu8_zmm_k1z_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering vector_move;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQU16_XMM_K1Z_XMMM128 for VMOVDQU16 {
+    decoder "EVEX_Vmovdqu16_xmm_k1z_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_move;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQU16_YMM_K1Z_YMMM256 for VMOVDQU16 {
+    decoder "EVEX_Vmovdqu16_ymm_k1z_ymmm256";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_move;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQU16_ZMM_K1Z_ZMMM512 for VMOVDQU16 {
+    decoder "EVEX_Vmovdqu16_zmm_k1z_zmmm512";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering vector_move;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQA32_XMMM128_K1Z_XMM for VMOVDQA32 {
+    decoder "EVEX_Vmovdqa32_xmmm128_k1z_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQA32_YMMM256_K1Z_YMM for VMOVDQA32 {
+    decoder "EVEX_Vmovdqa32_ymmm256_k1z_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQA32_ZMMM512_K1Z_ZMM for VMOVDQA32 {
+    decoder "EVEX_Vmovdqa32_zmmm512_k1z_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write rm vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQA64_XMMM128_K1Z_XMM for VMOVDQA64 {
+    decoder "EVEX_Vmovdqa64_xmmm128_k1z_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQA64_YMMM256_K1Z_YMM for VMOVDQA64 {
+    decoder "EVEX_Vmovdqa64_ymmm256_k1z_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQA64_ZMMM512_K1Z_ZMM for VMOVDQA64 {
+    decoder "EVEX_Vmovdqa64_zmmm512_k1z_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write rm vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQU32_XMMM128_K1Z_XMM for VMOVDQU32 {
+    decoder "EVEX_Vmovdqu32_xmmm128_k1z_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQU32_YMMM256_K1Z_YMM for VMOVDQU32 {
+    decoder "EVEX_Vmovdqu32_ymmm256_k1z_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQU32_ZMMM512_K1Z_ZMM for VMOVDQU32 {
+    decoder "EVEX_Vmovdqu32_zmmm512_k1z_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write rm vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQU64_XMMM128_K1Z_XMM for VMOVDQU64 {
+    decoder "EVEX_Vmovdqu64_xmmm128_k1z_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQU64_YMMM256_K1Z_YMM for VMOVDQU64 {
+    decoder "EVEX_Vmovdqu64_ymmm256_k1z_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_move;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQU64_ZMMM512_K1Z_ZMM for VMOVDQU64 {
+    decoder "EVEX_Vmovdqu64_zmmm512_k1z_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_move;
+    operand 0 write rm vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQU8_XMMM128_K1Z_XMM for VMOVDQU8 {
+    decoder "EVEX_Vmovdqu8_xmmm128_k1z_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_move;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQU8_YMMM256_K1Z_YMM for VMOVDQU8 {
+    decoder "EVEX_Vmovdqu8_ymmm256_k1z_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_move;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQU8_ZMMM512_K1Z_ZMM for VMOVDQU8 {
+    decoder "EVEX_Vmovdqu8_zmmm512_k1z_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering vector_move;
+    operand 0 write rm vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQU16_XMMM128_K1Z_XMM for VMOVDQU16 {
+    decoder "EVEX_Vmovdqu16_xmmm128_k1z_xmm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_move;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQU16_YMMM256_K1Z_YMM for VMOVDQU16 {
+    decoder "EVEX_Vmovdqu16_ymmm256_k1z_ymm";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_move;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VMOVDQU16_ZMMM512_K1Z_ZMM for VMOVDQU16 {
+    decoder "EVEX_Vmovdqu16_zmmm512_k1z_zmm";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering vector_move;
+    operand 0 write rm vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+}

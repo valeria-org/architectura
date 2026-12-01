@@ -1,0 +1,537 @@
+language asem 1.0;
+module arm64.crypto_sha;
+
+// AArch64 SHA crypto extension family (FEAT_SHA1, FEAT_SHA256, FEAT_SHA512).
+// This file is the authoritative semantics; dispatch uses the generated
+// `archsem-arm64/src/programs/crypto_sha.rs`.
+//
+// These programs use only rotate/shift/add/xor/and/or micro-ops -- no
+// `Lut`/table-lookup, no opaque intrinsic -- so they are fully portable.
+// Widths: SHA-256 lanes are 32 bits (4 lanes/128-bit vector); SHA-512 lanes
+// are 64 bits (2 lanes/128-bit vector); SHA-1 lanes are 32 bits, with the 5th
+// hash word (`e`) carried in a 32-bit scalar operand rather than a vector lane.
+
+// ─────────────────────────── SHA-256 (FEAT_SHA256) ───────────────────────────
+
+// `SHA256H Qd, Qn, Vm.4S` -- one round-quad of the SHA-256 compression
+// function. Vd = {a,b,c,d} (updated in place across 4 rounds using the
+// standard T1/T2 chain); Vn = {e,f,g,h} (also updated in place); Vm supplies
+// the 4 packed `W[i]+K[i]` round inputs, one per lane.
+pattern SHA256H {
+    let abcd = read operand 0 : bits<128>;
+    let efgh = read operand 1 : bits<128>;
+    let wk = read operand 2 : bits<128>;
+    let a = vec_extract(abcd, 0) : bits<32>;
+    let b = vec_extract(abcd, 1) : bits<32>;
+    let c = vec_extract(abcd, 2) : bits<32>;
+    let d = vec_extract(abcd, 3) : bits<32>;
+    let e = vec_extract(efgh, 0) : bits<32>;
+    let f = vec_extract(efgh, 1) : bits<32>;
+    let g = vec_extract(efgh, 2) : bits<32>;
+    let h = vec_extract(efgh, 3) : bits<32>;
+    let rot2 = const 2 : bits<32>;
+    let rot13 = const 13 : bits<32>;
+    let rot22 = const 22 : bits<32>;
+    let rot6 = const 6 : bits<32>;
+    let rot11 = const 11 : bits<32>;
+    let rot25 = const 25 : bits<32>;
+    static for lane in 0 .. 4 {
+        let w = vec_extract(wk, lane) : bits<32>;
+        let ch = binop xor(f, g) : bits<32>;
+        let ch = binop and(e, ch) : bits<32>;
+        let ch = binop xor(ch, g) : bits<32>;
+        let rotated = binop ror(e, rot6) : bits<32>;
+        let sigma1 = binop ror(e, rot11) : bits<32>;
+        let sigma1 = binop xor(rotated, sigma1) : bits<32>;
+        let rotated = binop ror(e, rot25) : bits<32>;
+        let sigma1 = binop xor(sigma1, rotated) : bits<32>;
+        let t1 = binop add(ch, h) : bits<32>;
+        let t1 = binop add(t1, sigma1) : bits<32>;
+        let t1 = binop add(t1, w) : bits<32>;
+        let new_e = binop add(d, t1) : bits<32>;
+        let maj = binop and(a, b) : bits<32>;
+        let partial = binop and(a, c) : bits<32>;
+        let maj = binop xor(maj, partial) : bits<32>;
+        let partial = binop and(b, c) : bits<32>;
+        let maj = binop xor(maj, partial) : bits<32>;
+        let partial = binop ror(a, rot2) : bits<32>;
+        let sigma0 = binop ror(a, rot13) : bits<32>;
+        let sigma0 = binop xor(partial, sigma0) : bits<32>;
+        let partial = binop ror(a, rot22) : bits<32>;
+        let sigma0 = binop xor(sigma0, partial) : bits<32>;
+        let t2 = binop add(t1, maj) : bits<32>;
+        let t2 = binop add(t2, sigma0) : bits<32>;
+        let h = binop or(g, g) : bits<32>;
+        let g = binop or(f, f) : bits<32>;
+        let f = binop or(e, e) : bits<32>;
+        let e = binop or(new_e, new_e) : bits<32>;
+        let d = binop or(c, c) : bits<32>;
+        let c = binop or(b, b) : bits<32>;
+        let b = binop or(a, a) : bits<32>;
+        let a = binop or(t2, t2) : bits<32>;
+    }
+    let result = const 0 : bits<128>;
+    let result = vec_insert(result, a, 0);
+    let result = vec_insert(result, b, 1);
+    let result = vec_insert(result, c, 2);
+    let result = vec_insert(result, d, 3);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// `SHA256H2 Qd, Qn, Vm.4S` -- companion op producing the new {e,f,g,h}. Vd
+// (operand 0) holds the working {e,f,g,h}; Vn (operand 1) holds the ORIGINAL
+// (constant, not updated) {a,b,c,d} from before SHA256H ran, indexed in
+// reverse (lane `3 - i`) each round.
+pattern SHA256H2 {
+    let efgh = read operand 0 : bits<128>;
+    let abcd = read operand 1 : bits<128>;
+    let wk = read operand 2 : bits<128>;
+    let e = vec_extract(efgh, 0) : bits<32>;
+    let f = vec_extract(efgh, 1) : bits<32>;
+    let g = vec_extract(efgh, 2) : bits<32>;
+    let h = vec_extract(efgh, 3) : bits<32>;
+    let rot6 = const 6 : bits<32>;
+    let rot11 = const 11 : bits<32>;
+    let rot25 = const 25 : bits<32>;
+    static for lane in 0 .. 4 {
+        let w = vec_extract(wk, lane) : bits<32>;
+        let ch = binop xor(f, g) : bits<32>;
+        let ch = binop and(e, ch) : bits<32>;
+        let ch = binop xor(ch, g) : bits<32>;
+        let rotated = binop ror(e, rot6) : bits<32>;
+        let sigma1 = binop ror(e, rot11) : bits<32>;
+        let sigma1 = binop xor(rotated, sigma1) : bits<32>;
+        let rotated = binop ror(e, rot25) : bits<32>;
+        let sigma1 = binop xor(sigma1, rotated) : bits<32>;
+        let t1 = binop add(ch, h) : bits<32>;
+        let t1 = binop add(t1, sigma1) : bits<32>;
+        let t1 = binop add(t1, w) : bits<32>;
+        let d = vec_extract(abcd, sub(3, lane)) : bits<32>;
+        let new_e = binop add(d, t1) : bits<32>;
+        let h = binop or(g, g) : bits<32>;
+        let g = binop or(f, f) : bits<32>;
+        let f = binop or(e, e) : bits<32>;
+        let e = binop or(new_e, new_e) : bits<32>;
+    }
+    let result = const 0 : bits<128>;
+    let result = vec_insert(result, e, 0);
+    let result = vec_insert(result, f, 1);
+    let result = vec_insert(result, g, 2);
+    let result = vec_insert(result, h, 3);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// `SHA256SU0 Vd.4S, Vn.4S` -- message-schedule update part 1 (sigma0). Each
+// output lane i = d[i] + sigma0(d[i+1]), where d[4] is Vn's lane 0, written
+// out fully per-lane since the "d[i+1]" source alternates between Vd and Vn.
+pattern SHA256SU0 {
+    let w0_3 = read operand 0 : bits<128>;
+    let w4_7 = read operand 1 : bits<128>;
+    let rot7 = const 7 : bits<32>;
+    let rot18 = const 18 : bits<32>;
+    let shr3 = const 3 : bits<32>;
+    let w0 = vec_extract(w0_3, 0) : bits<32>;
+    let w1 = vec_extract(w0_3, 1) : bits<32>;
+    let w2 = vec_extract(w0_3, 2) : bits<32>;
+    let w3 = vec_extract(w0_3, 3) : bits<32>;
+    let w4 = vec_extract(w4_7, 0) : bits<32>;
+    let result = const 0 : bits<128>;
+    let sum = binop ror(w1, rot7) : bits<32>;
+    let partial = binop ror(w1, rot18) : bits<32>;
+    let sum = binop xor(sum, partial) : bits<32>;
+    let partial = binop lshr(w1, shr3) : bits<32>;
+    let sum = binop xor(sum, partial) : bits<32>;
+    let sum = binop add(w0, sum) : bits<32>;
+    let result = vec_insert(result, sum, 0);
+    let sum = binop ror(w2, rot7) : bits<32>;
+    let partial = binop ror(w2, rot18) : bits<32>;
+    let sum = binop xor(sum, partial) : bits<32>;
+    let partial = binop lshr(w2, shr3) : bits<32>;
+    let sum = binop xor(sum, partial) : bits<32>;
+    let sum = binop add(w1, sum) : bits<32>;
+    let result = vec_insert(result, sum, 1);
+    let sum = binop ror(w3, rot7) : bits<32>;
+    let partial = binop ror(w3, rot18) : bits<32>;
+    let sum = binop xor(sum, partial) : bits<32>;
+    let partial = binop lshr(w3, shr3) : bits<32>;
+    let sum = binop xor(sum, partial) : bits<32>;
+    let sum = binop add(w2, sum) : bits<32>;
+    let result = vec_insert(result, sum, 2);
+    let sum = binop ror(w4, rot7) : bits<32>;
+    let partial = binop ror(w4, rot18) : bits<32>;
+    let sum = binop xor(sum, partial) : bits<32>;
+    let partial = binop lshr(w4, shr3) : bits<32>;
+    let sum = binop xor(sum, partial) : bits<32>;
+    let sum = binop add(w3, sum) : bits<32>;
+    let result = vec_insert(result, sum, 3);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// `SHA256SU1 Vd.4S, Vn.4S, Vm.4S` -- message-schedule update part 2 (sigma1 +
+// wrap). new_d0/new_d1 depend only on the read-only lanes; new_d2 depends on
+// new_d0, and new_d3 depends on new_d1 (in-place chained accumulation).
+pattern SHA256SU1 {
+    let w0_3 = read operand 0 : bits<128>;
+    let w8_11 = read operand 1 : bits<128>;
+    let w12_15 = read operand 2 : bits<128>;
+    let rot17 = const 17 : bits<32>;
+    let rot19 = const 19 : bits<32>;
+    let shr10 = const 10 : bits<32>;
+    let w0 = vec_extract(w0_3, 0) : bits<32>;
+    let w1 = vec_extract(w0_3, 1) : bits<32>;
+    let w2 = vec_extract(w0_3, 2) : bits<32>;
+    let w3 = vec_extract(w0_3, 3) : bits<32>;
+    let w9 = vec_extract(w8_11, 1) : bits<32>;
+    let w10 = vec_extract(w8_11, 2) : bits<32>;
+    let w11 = vec_extract(w8_11, 3) : bits<32>;
+    let w12 = vec_extract(w12_15, 0) : bits<32>;
+    let w14 = vec_extract(w12_15, 2) : bits<32>;
+    let w15 = vec_extract(w12_15, 3) : bits<32>;
+    // new[i] = w[i] + sigma1(src) + w[i + 9]; src is w14/w15 for i = 0/1
+    // and the freshly computed new[0]/new[1] for i = 2/3.
+    let sigma = binop ror(w14, rot17) : bits<32>;
+    let partial = binop ror(w14, rot19) : bits<32>;
+    let sigma = binop xor(sigma, partial) : bits<32>;
+    let partial = binop lshr(w14, shr10) : bits<32>;
+    let sigma = binop xor(sigma, partial) : bits<32>;
+    let new0 = binop add(w0, sigma) : bits<32>;
+    let new0 = binop add(new0, w9) : bits<32>;
+    let sigma = binop ror(w15, rot17) : bits<32>;
+    let partial = binop ror(w15, rot19) : bits<32>;
+    let sigma = binop xor(sigma, partial) : bits<32>;
+    let partial = binop lshr(w15, shr10) : bits<32>;
+    let sigma = binop xor(sigma, partial) : bits<32>;
+    let new1 = binop add(w1, sigma) : bits<32>;
+    let new1 = binop add(new1, w10) : bits<32>;
+    let sigma = binop ror(new0, rot17) : bits<32>;
+    let partial = binop ror(new0, rot19) : bits<32>;
+    let sigma = binop xor(sigma, partial) : bits<32>;
+    let partial = binop lshr(new0, shr10) : bits<32>;
+    let sigma = binop xor(sigma, partial) : bits<32>;
+    let new2 = binop add(w2, sigma) : bits<32>;
+    let new2 = binop add(new2, w11) : bits<32>;
+    let sigma = binop ror(new1, rot17) : bits<32>;
+    let partial = binop ror(new1, rot19) : bits<32>;
+    let sigma = binop xor(sigma, partial) : bits<32>;
+    let partial = binop lshr(new1, shr10) : bits<32>;
+    let sigma = binop xor(sigma, partial) : bits<32>;
+    let new3 = binop add(w3, sigma) : bits<32>;
+    let new3 = binop add(new3, w12) : bits<32>;
+    let result = const 0 : bits<128>;
+    let result = vec_insert(result, new0, 0);
+    let result = vec_insert(result, new1, 1);
+    let result = vec_insert(result, new2, 2);
+    let result = vec_insert(result, new3, 3);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// ──────────────────────────── SHA-1 (FEAT_SHA1) ────────────────────────────
+// Little-endian word lanes: a = lane0, b = lane1, c = lane2, d = lane3 of the
+// packed Qd; e = Sn<31:0> (a plain 32-bit scalar operand, not a vector lane).
+// W[i] = Vm lane i. SHA1C/SHA1P/SHA1M share this round structure and differ
+// only in the f-function (Ch / Parity / Maj), selected by the template flags.
+
+template sha1_hash(parity: width, majority: width) {
+    let abcd = read operand 0 : bits<128>;
+    let a = vec_extract(abcd, 0) : bits<32>;
+    let b = vec_extract(abcd, 1) : bits<32>;
+    let c = vec_extract(abcd, 2) : bits<32>;
+    let d = vec_extract(abcd, 3) : bits<32>;
+    let e = read operand 1 : bits<32>;
+    let wk = read operand 2 : bits<128>;
+    let rot5 = const 5 : bits<32>;
+    let rot30 = const 30 : bits<32>;
+    static for lane in 0 .. 4 {
+        let w = vec_extract(wk, lane) : bits<32>;
+        static if parity {
+            // Parity(b, c, d) = b ^ c ^ d
+            let t = binop xor(b, c) : bits<32>;
+            let t = binop xor(t, d) : bits<32>;
+        } else {
+            static if majority {
+                // Maj(b, c, d) = (b & c) | ((b | c) & d)
+                let t = binop and(b, c) : bits<32>;
+                let partial = binop or(b, c) : bits<32>;
+                let partial = binop and(partial, d) : bits<32>;
+                let t = binop or(t, partial) : bits<32>;
+            } else {
+                // Ch(b, c, d) = (b & (c ^ d)) ^ d
+                let t = binop xor(c, d) : bits<32>;
+                let t = binop and(b, t) : bits<32>;
+                let t = binop xor(t, d) : bits<32>;
+            }
+        }
+        // t = f(b, c, d) + ROL(a, 5) + e + W[i]
+        let partial = binop rol(a, rot5) : bits<32>;
+        let t = binop add(t, partial) : bits<32>;
+        let t = binop add(t, e) : bits<32>;
+        let t = binop add(t, w) : bits<32>;
+        let b_rotated = binop rol(b, rot30) : bits<32>;
+        let e = binop or(d, d) : bits<32>;
+        let d = binop or(c, c) : bits<32>;
+        let c = binop or(b_rotated, b_rotated) : bits<32>;
+        let b = binop or(a, a) : bits<32>;
+        let a = binop or(t, t) : bits<32>;
+    }
+    let result = const 0 : bits<128>;
+    let result = vec_insert(result, a, 0);
+    let result = vec_insert(result, b, 1);
+    let result = vec_insert(result, c, 2);
+    let result = vec_insert(result, d, 3);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+program SHA1C route "SHA1C" = sha1_hash(0, 0);
+program SHA1P route "SHA1P" = sha1_hash(1, 0);
+program SHA1M route "SHA1M" = sha1_hash(0, 1);
+
+// `SHA1H Sd, Sn` = ROL(Sn, 30).
+pattern SHA1H {
+    let sn = read operand 1 : bits<32>;
+    let r30 = const 30 : bits<32>;
+    let result = binop rol(sn, r30) : bits<32>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// `SHA1SU0 Vd.4S, Vn.4S, Vm.4S` -- per-lane triple XOR of a sliding window
+// across the three source vectors: lane_i = Vd[i+2] ^ Vd[i] ^ Vm[i] for
+// i in {0,1}, then lane_i = Vn[i-2] ^ Vd[i] ^ Vm[i] for i in {2,3}.
+pattern SHA1SU0 {
+    let vd = read operand 0 : bits<128>;
+    let vn = read operand 1 : bits<128>;
+    let vm = read operand 2 : bits<128>;
+    let result = const 0 : bits<128>;
+
+    // lane0 = Vd2 ^ Vd0 ^ Vm0
+    let hi = vec_extract(vd, 2) : bits<32>;
+    let lo = vec_extract(vd, 0) : bits<32>;
+    let hi = binop xor(hi, lo) : bits<32>;
+    let lo = vec_extract(vm, 0) : bits<32>;
+    let hi = binop xor(hi, lo) : bits<32>;
+    let result = vec_insert(result, hi, 0);
+
+    // lane1 = Vd3 ^ Vd1 ^ Vm1
+    let hi = vec_extract(vd, 3) : bits<32>;
+    let lo = vec_extract(vd, 1) : bits<32>;
+    let hi = binop xor(hi, lo) : bits<32>;
+    let lo = vec_extract(vm, 1) : bits<32>;
+    let hi = binop xor(hi, lo) : bits<32>;
+    let result = vec_insert(result, hi, 1);
+
+    // lane2 = Vn0 ^ Vd2 ^ Vm2
+    let hi = vec_extract(vn, 0) : bits<32>;
+    let lo = vec_extract(vd, 2) : bits<32>;
+    let hi = binop xor(hi, lo) : bits<32>;
+    let lo = vec_extract(vm, 2) : bits<32>;
+    let hi = binop xor(hi, lo) : bits<32>;
+    let result = vec_insert(result, hi, 2);
+
+    // lane3 = Vn1 ^ Vd3 ^ Vm3
+    let hi = vec_extract(vn, 1) : bits<32>;
+    let lo = vec_extract(vd, 3) : bits<32>;
+    let hi = binop xor(hi, lo) : bits<32>;
+    let lo = vec_extract(vm, 3) : bits<32>;
+    let hi = binop xor(hi, lo) : bits<32>;
+    let result = vec_insert(result, hi, 3);
+
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// `SHA1SU1 Vd.4S, Vn.4S`: lane_i = ROL(Vd_i ^ Vn_{i+1}, 1) for i in {0,1,2},
+// but lane3 = ROL(Vd_3 ^ new_lane0, 1) -- it uses the freshly computed lane0,
+// not the original Vd_0.
+pattern SHA1SU1 {
+    let vd = read operand 0 : bits<128>;
+    let vn = read operand 1 : bits<128>;
+    let one = const 1 : bits<32>;
+
+    let hi = vec_extract(vd, 0) : bits<32>;
+    let lo = vec_extract(vn, 1) : bits<32>;
+    let hi = binop xor(hi, lo) : bits<32>;
+    let new0 = binop rol(hi, one) : bits<32>;
+
+    let hi = vec_extract(vd, 1) : bits<32>;
+    let lo = vec_extract(vn, 2) : bits<32>;
+    let hi = binop xor(hi, lo) : bits<32>;
+    let new1 = binop rol(hi, one) : bits<32>;
+
+    let hi = vec_extract(vd, 2) : bits<32>;
+    let lo = vec_extract(vn, 3) : bits<32>;
+    let hi = binop xor(hi, lo) : bits<32>;
+    let new2 = binop rol(hi, one) : bits<32>;
+
+    let hi = vec_extract(vd, 3) : bits<32>;
+    let hi = binop xor(hi, new0) : bits<32>;
+    let new3 = binop rol(hi, one) : bits<32>;
+
+    let result = const 0 : bits<128>;
+    let result = vec_insert(result, new0, 0);
+    let result = vec_insert(result, new1, 1);
+    let result = vec_insert(result, new2, 2);
+    let result = vec_insert(result, new3, 3);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// ─────────────── SHA-512 / SHA-3 (FEAT_SHA512/SHA3) ───────────────
+// Fixed-width 128-bit forms with 2 lanes of 64 bits. Lane 0 is the low lane;
+// every operand is captured before the (possibly aliasing) destination is
+// written.
+
+// `SHA512H Qd, Qn, Vm.2D`.
+pattern SHA512H {
+    let vd = read operand 0 : bits<128>;
+    let vn = read operand 1 : bits<128>;
+    let vm = read operand 2 : bits<128>;
+    let d_lo = vec_extract(vd, 0) : bits<64>;
+    let d_hi = vec_extract(vd, 1) : bits<64>;
+    let n_lo = vec_extract(vn, 0) : bits<64>;
+    let n_hi = vec_extract(vn, 1) : bits<64>;
+    let m_lo = vec_extract(vm, 0) : bits<64>;
+    let m_hi = vec_extract(vm, 1) : bits<64>;
+    let rot14 = const 14 : bits<64>;
+    let rot18 = const 18 : bits<64>;
+    let rot41 = const 41 : bits<64>;
+    // hi = d_hi + Sigma1(m_hi) + Ch(m_hi, n_lo, n_hi)
+    let sigma = binop ror(m_hi, rot14) : bits<64>;
+    let partial = binop ror(m_hi, rot18) : bits<64>;
+    let sigma = binop xor(sigma, partial) : bits<64>;
+    let partial = binop ror(m_hi, rot41) : bits<64>;
+    let sigma = binop xor(sigma, partial) : bits<64>;
+    let ch = binop xor(n_lo, n_hi) : bits<64>;
+    let ch = binop and(m_hi, ch) : bits<64>;
+    let ch = binop xor(ch, n_hi) : bits<64>;
+    let hi = binop add(d_hi, sigma) : bits<64>;
+    let hi = binop add(hi, ch) : bits<64>;
+    // lo = d_lo + Sigma1(hi + m_lo) + Ch(hi + m_lo, m_hi, n_lo)
+    let x = binop add(hi, m_lo) : bits<64>;
+    let sigma = binop ror(x, rot14) : bits<64>;
+    let partial = binop ror(x, rot18) : bits<64>;
+    let sigma = binop xor(sigma, partial) : bits<64>;
+    let partial = binop ror(x, rot41) : bits<64>;
+    let sigma = binop xor(sigma, partial) : bits<64>;
+    let ch = binop xor(m_hi, n_lo) : bits<64>;
+    let ch = binop and(x, ch) : bits<64>;
+    let ch = binop xor(ch, n_lo) : bits<64>;
+    let lo = binop add(d_lo, sigma) : bits<64>;
+    let lo = binop add(lo, ch) : bits<64>;
+    let result = const 0 : bits<128>;
+    let result = vec_insert(result, lo, 0);
+    let result = vec_insert(result, hi, 1);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// `SHA512H2 Qd, Qn, Vm.2D`.
+pattern SHA512H2 {
+    let vd = read operand 0 : bits<128>;
+    let vn = read operand 1 : bits<128>;
+    let vm = read operand 2 : bits<128>;
+    let d_lo = vec_extract(vd, 0) : bits<64>;
+    let d_hi = vec_extract(vd, 1) : bits<64>;
+    let n_lo = vec_extract(vn, 0) : bits<64>;
+    let m_lo = vec_extract(vm, 0) : bits<64>;
+    let m_hi = vec_extract(vm, 1) : bits<64>;
+    let rot28 = const 28 : bits<64>;
+    let rot34 = const 34 : bits<64>;
+    let rot39 = const 39 : bits<64>;
+    // hi = d_hi + Sigma0(m_lo) + Maj(m_lo, n_lo, m_hi)
+    let sigma = binop ror(m_lo, rot28) : bits<64>;
+    let partial = binop ror(m_lo, rot34) : bits<64>;
+    let sigma = binop xor(sigma, partial) : bits<64>;
+    let partial = binop ror(m_lo, rot39) : bits<64>;
+    let sigma = binop xor(sigma, partial) : bits<64>;
+    let maj = binop and(n_lo, m_hi) : bits<64>;
+    let partial = binop or(n_lo, m_hi) : bits<64>;
+    let partial = binop and(partial, m_lo) : bits<64>;
+    let maj = binop or(maj, partial) : bits<64>;
+    let hi = binop add(d_hi, sigma) : bits<64>;
+    let hi = binop add(hi, maj) : bits<64>;
+    // lo = d_lo + Sigma0(hi) + Maj(hi, m_lo, m_hi)
+    let sigma = binop ror(hi, rot28) : bits<64>;
+    let partial = binop ror(hi, rot34) : bits<64>;
+    let sigma = binop xor(sigma, partial) : bits<64>;
+    let partial = binop ror(hi, rot39) : bits<64>;
+    let sigma = binop xor(sigma, partial) : bits<64>;
+    let maj = binop and(hi, m_lo) : bits<64>;
+    let partial = binop or(hi, m_lo) : bits<64>;
+    let partial = binop and(partial, m_hi) : bits<64>;
+    let maj = binop or(maj, partial) : bits<64>;
+    let lo = binop add(d_lo, sigma) : bits<64>;
+    let lo = binop add(lo, maj) : bits<64>;
+    let result = const 0 : bits<128>;
+    let result = vec_insert(result, lo, 0);
+    let result = vec_insert(result, hi, 1);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// `SHA512SU0 Vd.2D, Vn.2D`.
+pattern SHA512SU0 {
+    let vd = read operand 0 : bits<128>;
+    let vn = read operand 1 : bits<128>;
+    let w0 = vec_extract(vd, 0) : bits<64>;
+    let w1 = vec_extract(vd, 1) : bits<64>;
+    let w2 = vec_extract(vn, 0) : bits<64>;
+    let rot1 = const 1 : bits<64>;
+    let rot8 = const 8 : bits<64>;
+    let shr7 = const 7 : bits<64>;
+    let sigma = binop ror(w1, rot1) : bits<64>;
+    let partial = binop ror(w1, rot8) : bits<64>;
+    let sigma = binop xor(sigma, partial) : bits<64>;
+    let partial = binop lshr(w1, shr7) : bits<64>;
+    let sigma = binop xor(sigma, partial) : bits<64>;
+    let lo = binop add(w0, sigma) : bits<64>;
+    let sigma = binop ror(w2, rot1) : bits<64>;
+    let partial = binop ror(w2, rot8) : bits<64>;
+    let sigma = binop xor(sigma, partial) : bits<64>;
+    let partial = binop lshr(w2, shr7) : bits<64>;
+    let sigma = binop xor(sigma, partial) : bits<64>;
+    let hi = binop add(w1, sigma) : bits<64>;
+    let result = const 0 : bits<128>;
+    let result = vec_insert(result, lo, 0);
+    let result = vec_insert(result, hi, 1);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// `SHA512SU1 Vd.2D, Vn.2D, Vm.2D`.
+pattern SHA512SU1 {
+    let vd = read operand 0 : bits<128>;
+    let vn = read operand 1 : bits<128>;
+    let vm = read operand 2 : bits<128>;
+    let d_lo = vec_extract(vd, 0) : bits<64>;
+    let d_hi = vec_extract(vd, 1) : bits<64>;
+    let n_lo = vec_extract(vn, 0) : bits<64>;
+    let n_hi = vec_extract(vn, 1) : bits<64>;
+    let m_lo = vec_extract(vm, 0) : bits<64>;
+    let m_hi = vec_extract(vm, 1) : bits<64>;
+    let rot19 = const 19 : bits<64>;
+    let rot61 = const 61 : bits<64>;
+    let shr6 = const 6 : bits<64>;
+    let sigma = binop ror(n_lo, rot19) : bits<64>;
+    let partial = binop ror(n_lo, rot61) : bits<64>;
+    let sigma = binop xor(sigma, partial) : bits<64>;
+    let partial = binop lshr(n_lo, shr6) : bits<64>;
+    let sigma = binop xor(sigma, partial) : bits<64>;
+    let lo = binop add(d_lo, sigma) : bits<64>;
+    let lo = binop add(lo, m_lo) : bits<64>;
+    let sigma = binop ror(n_hi, rot19) : bits<64>;
+    let partial = binop ror(n_hi, rot61) : bits<64>;
+    let sigma = binop xor(sigma, partial) : bits<64>;
+    let partial = binop lshr(n_hi, shr6) : bits<64>;
+    let sigma = binop xor(sigma, partial) : bits<64>;
+    let hi = binop add(d_hi, sigma) : bits<64>;
+    let hi = binop add(hi, m_hi) : bits<64>;
+    let result = const 0 : bits<128>;
+    let result = vec_insert(result, lo, 0);
+    let result = vec_insert(result, hi, 1);
+    write operand 0 <- result;
+    finish fallthrough;
+}

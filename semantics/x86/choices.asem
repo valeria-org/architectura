@@ -1,0 +1,153 @@
+language asem 1.0;
+module x86.choices;
+
+// Shared x86 architectural choice declarations and correlation keys.
+// Units import this file (`import "choices.asem";`) and reference `choose NAME`
+// so correlation keys are checked for global uniqueness in one catalog.
+
+// ───────────────────── Segmentation & Far Control (8600–8799) ─────────────────────
+
+// PUSH Sreg (32-bit operand size): 1 zero-fills upper 16 bits of the 32-bit stack slot; 0 leaves memory untouched.
+choice PUSH_SREG_ZERO_FILL = implementation_defined scope machine_profile key 8601 : bits<1>;
+
+// Far CALL / INT selector push (32/64-bit slot): 1 zero-fills upper bytes above the 16-bit CS/SS selector; 0 writes 16 bits.
+choice FAR_PUSH_SELECTOR_ZERO_FILL = implementation_defined scope machine_profile key 8602 : bits<1>;
+
+// MOV r32/m32, Sreg outside 64-bit mode: 1 zero-extends selector to 32 bits; 0 leaves upper 16 bits unspecified on memory.
+choice MOV_FROM_SREG_ZERO_EXTEND = implementation_defined scope machine_profile key 8701 : bits<1>;
+
+// LLDT in IA-32e mode: 1 checks upper descriptor bits [44:40] == 0 (Intel); 0 ignores them (AMD).
+choice LLDT_IA32E_UPPER_TYPE_CHECK = implementation_defined scope machine_profile key 8702 : bits<1>;
+
+// SYSRET SS descriptor cache reload: 1 reloads flat SS cache attributes; 0 updates selector/CPL only.
+choice SYSRET_RELOADS_SS_CACHE = implementation_defined scope machine_profile key 8703 : bits<1>;
+
+// SYSENTER / SYSEXIT in IA-32e mode: 1 supported (Intel); 0 raises #UD (AMD).
+choice SYSENTER_IA32E_SUPPORTED = implementation_defined scope machine_profile key 8704 : bits<1>;
+
+// BSF / BSR 32-bit destination in 64-bit mode on zero source: 1 preserves R64[63:32]; 0 zero-extends R32.
+choice BIT_SCAN_ZERO_PRESERVES_UPPER32 = implementation_defined scope machine_profile key 8710 : bits<1>;
+
+// CMPXCHG r32, r32 in 64-bit mode on comparison failure: 1 zero-extends EAX into RAX[63:32] anyway; 0 only writes RAX on mismatch/accumulator.
+choice CMPXCHG32_FAIL_WRITES_RAX = implementation_defined scope machine_profile key 8711 : bits<1>;
+
+// SYSCALL in IA-32e mode: 1 clears RFLAGS.RF before saving to R11 or on transition; 0 preserves RF in saved image.
+choice SYSCALL_CLEARS_RF = implementation_defined scope machine_profile key 8712 : bits<1>;
+
+// ─────────────────────── Control & String Operations (8850–8899) ───────────────────────
+
+// ENTER final stack-top write probe: 1 probes byte at final RSP for write permission (Intel); 0 performs no probe.
+choice ENTER_PROBES_STACK_TOP = implementation_defined scope machine_profile key 8850 : bits<1>;
+
+// CMPS memory read order: 1 reads ES:[rDI] before DS:[rSI]; 0 reads DS:[rSI] before ES:[rDI].
+choice CMPS_ES_BEFORE_DS = implementation_defined scope machine_profile key 8851 : bits<1>;
+
+// ─────────────────────────── x87 FPU & MMX (8900–9099) ───────────────────────────
+
+// FOP compatibility mode: 1 records FOP on every non-control x87 instruction; 0 only per modern Core policy.
+choice FOP_COMPATIBILITY = implementation_defined scope machine_profile key 8900 : bits<1>;
+
+// CPUID.7.0:EBX[6]: 1 records FDP/FDS only on unmasked x87 exceptions; 0 updates on every memory x87 op.
+choice FDP_EXCEPTION_ONLY = implementation_defined scope machine_profile key 8901 : bits<1>;
+
+// CPUID.7.0:EBX[13]: 1 deprecates FCS/FDS (records zero); 0 records segment selectors.
+choice FCS_FDS_DEPRECATED = implementation_defined scope machine_profile key 8902 : bits<1>;
+
+// Effective precision of reserved FCW.PC encoding 01 (0 = single, 2 = double, 3 = extended).
+choice RESERVED_PRECISION = implementation_defined scope machine_profile key 8903 values(0, 2, 3) : bits<2>;
+
+// FCOMI/FUCOMI(P) C1 behavior: 1 preserves FPSW.C1 unless stack fault; 0 clears C1 per SDM pseudocode.
+choice FCOMI_C1_PRESERVED = implementation_defined scope machine_profile key 8904 : bits<1>;
+
+// FPREM/FPREM1 partial reduction step offset c in N = 32 + ((D + c) mod 32).
+choice PARTIAL_REMAINDER = implementation_defined scope instruction_execution key 8905 : bits<5>;
+
+// Legacy 8087/287 ignored controls (FENI..FRSTPM): 1 records FIP like FNOP; 0 leaves FPU pointers untouched.
+choice LEGACY_CONTROL_POINTER = implementation_defined scope machine_profile key 8906 : bits<1>;
+
+// 387SL FNSTSG signature word.
+choice SIGNATURE_WORD = implementation_defined scope machine_profile key 8907 : bits<16>;
+
+// FNSTENV/FNSAVE reserved 16-bit image halves: bit 16 enables writing, bits 15:0 supply fill pattern.
+choice ENVIRONMENT_RESERVED_FILL = implementation_defined scope machine_profile key 8908 : bits<17>;
+
+// FXSAVE reserved-field zeroing and MXCSR_MASK reporting bitmap.
+choice FXSAVE_RESERVED = implementation_defined scope machine_profile key 8909 : bits<6>;
+
+// FXRSTOR64 FDP canonicalization: 1 sign-extends FDP from FPU_POINTER_BITS; 0 restores all 64 bits.
+choice FDP_RESTORE_CANONICAL = implementation_defined scope machine_profile key 8910 : bits<1>;
+
+// EMMS/FEMMS X87_TOP behavior: 1 resets TOP to 0 (Intel); 0 preserves TOP (AMD).
+choice EMMS_RESETS_TOP = implementation_defined scope machine_profile key 8911 : bits<1>;
+
+// Cyrix EMMI PAVEB byte signedness: 1 signed average (pre-v1.3 M2); 0 unsigned average.
+choice EMMI_PAVEB_SIGNED = implementation_defined scope machine_profile key 9000 : bits<1>;
+
+// ───────────────────── Knights Corner MVEX (9150–9199) ─────────────────────
+
+// KNC performance filter MSR availability.
+choice KNC_PERF_FILTER_IMPLEMENTED = implementation_defined scope machine_profile key 9150 : bits<1>;
+
+// KNC VGMIN/VGMAX denormal reporting alongside NaN under abs modifier.
+choice KNC_GMINMAX_NAN_DENORMAL = implementation_defined scope machine_profile key 9178 : bits<1>;
+
+// KNC gather subset mask executed by one MVEX gather iteration.
+choice KNC_GATHER_SUBSET = unspecified scope instruction_execution key 9192 : bits<16>;
+
+// KNC scatter subset mask executed by one MVEX scatter iteration.
+choice KNC_SCATTER_SUBSET = unspecified scope instruction_execution key 9193 : bits<16>;
+
+// KNC gather/scatter prefetch subset mask.
+choice KNC_PREFETCH_SUBSET = unspecified scope instruction_execution key 9194 : bits<16>;
+
+// ───────────────────── System, UINTR & Vendor Crypto (9250–9399) ─────────────────────
+
+// AMD CLZERO cache-line size shift code (64B / 128B / ...).
+choice CLZERO_LINE_CODE = implementation_defined scope machine_profile key 9250 : bits<3>;
+
+// User-interrupt instruction executed inside an SGX enclave (#UD when 1).
+choice UINTR_IN_ENCLAVE = environment scope execution_session key 9251 : bits<1>;
+
+// VIA PadLock PHE scratch clobber of bytes 20..127 in [rDI].
+choice PADLOCK_PHE_SCRATCH_CLOBBER = implementation_defined scope machine_profile key 9366 : bits<1>;
+
+// VIA PadLock PHE hardware unit enabled in machine profile.
+choice PADLOCK_PHE_ENABLED = environment scope machine_profile key 9367 : bits<1>;
+
+// VIA PadLock SHA384/SHA512 16-byte rDI alignment enforcement.
+choice PADLOCK_SHA512_ALIGN_CHECK = implementation_defined scope machine_profile key 9368 : bits<1>;
+
+// VIA PadLock SHA384/SHA512 digest state endianness (1 = FIPS big-endian bytes; 0 = little-endian qwords).
+choice PADLOCK_SHA512_BIG_ENDIAN = implementation_defined scope machine_profile key 9369 : bits<1>;
+
+// VIA PadLock SHA384/SHA512 EFLAGS[30] reload-bit clearing.
+choice PADLOCK_SHA512_CLEARS_RELOAD = implementation_defined scope machine_profile key 9370 : bits<1>;
+
+// Zhaoxin CCS SM3 digest byte order at [rDI].
+choice ZHAOXIN_CCS_BIG_ENDIAN_DIGEST = implementation_defined scope machine_profile key 9385 : bits<1>;
+
+// Zhaoxin CCS SM4 CTR counter increment width (1 = 32-bit low counter; 0 = 128-bit counter).
+choice ZHAOXIN_CCS_SHORT_COUNTER = implementation_defined scope machine_profile key 9386 : bits<1>;
+
+// Zhaoxin CCS hash 16-byte rDI alignment requirement.
+choice ZHAOXIN_CCS_HASH_ALIGNED = implementation_defined scope machine_profile key 9387 : bits<1>;
+
+// Zhaoxin CCS hash 128-byte work buffer clobber (bytes 32..127).
+choice ZHAOXIN_CCS_WORK_BUFFER = implementation_defined scope machine_profile key 9388 : bits<1>;
+
+// VIA vs Zhaoxin PadLock ACE/PHE/RNG microarchitecture variant (1 = Zhaoxin; 0 = VIA).
+choice PADLOCK_ZHAOXIN_VARIANT = implementation_defined scope machine_profile key 9393 : bits<1>;
+
+// Cyrix SMM RSDC into CS: 1 faults (#GP/#UD); 0 restores CS descriptor directly.
+choice CYRIX_RSDC_CS_FAULTS = implementation_defined scope machine_profile key 9394 : bits<1>;
+
+// ───────────────────── Externally Supplied MSRs ─────────────────────
+
+choice MSR_IA32_SYSENTER_CS  = environment scope externally_supplied key 0x4d53520000000174 : bits<64>;
+choice MSR_IA32_SYSENTER_ESP = environment scope externally_supplied key 0x4d53520000000175 : bits<64>;
+choice MSR_IA32_SYSENTER_EIP = environment scope externally_supplied key 0x4d53520000000176 : bits<64>;
+choice MSR_IA32_EFER         = environment scope externally_supplied key 0x4d535200c0000080 : bits<64>;
+choice MSR_IA32_STAR         = environment scope externally_supplied key 0x4d535200c0000081 : bits<64>;
+choice MSR_IA32_LSTAR        = environment scope externally_supplied key 0x4d535200c0000082 : bits<64>;
+choice MSR_IA32_CSTAR        = environment scope externally_supplied key 0x4d535200c0000083 : bits<64>;
+choice MSR_IA32_FMASK        = environment scope externally_supplied key 0x4d535200c0000084 : bits<64>;

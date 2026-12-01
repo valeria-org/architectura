@@ -1,0 +1,46 @@
+language asem 1.0;
+module x86.cet_ibt;
+import "nop_family.asem";
+
+// CET indirect-branch tracking markers ENDBR32 (F3 0F 1E FB) and ENDBR64
+// (F3 0F 1E FA). Source: Intel SDM Vol. 2A, "ENDBR32"/"ENDBR64", and Vol. 1,
+// ch. 18 "Control-flow Enforcement Technology".
+//
+// The SDM operation is
+//
+//     IF EndbranchEnabled(CPL) and the mode matches (ENDBR64: IA32_EFER.LMA = 1
+//        and CS.L = 1; ENDBR32: otherwise)
+//         IA32_{U,S}_CET.TRACKER  := IDLE   (U at CPL 3, S below)
+//         IA32_{U,S}_CET.SUPPRESS := 0
+//
+// with no flags affected and no exceptions in any mode. When IBT is disabled
+// at the current privilege, or the marker does not match the mode, the
+// instruction is a NOP.
+//
+// archsem models no IBT state: there is no TRACKER/SUPPRESS cell in the x86
+// manifest, and no indirect JMP/CALL moves a tracker to WAIT_FOR_ENDBRANCH.
+// Relative to the modelled state ENDBR therefore has no effect in any mode or
+// privilege, and the exact relation is a plain fall-through. What is left out
+// is the tracker itself: the TRACKER/SUPPRESS update above, and the #CP
+// (ENDBRANCH) raised when an indirect branch lands on anything else while IBT
+// is enabled. That fault belongs to the branch target, not to ENDBR, and
+// needs the same unmodelled tracker. The audit names it as the residual
+// missing architectural state rather than inventing a host-specific value.
+
+program ENDBR32 route "ENDBR32" = no_effect();
+program ENDBR64 route "ENDBR64" = no_effect();
+
+form ENDBR32 for ENDBR32 {
+    decoder "Endbr32";
+    family cet;
+    modes(16, 32, 64);
+    features(cet);
+    lowering nop;
+}
+form ENDBR64 for ENDBR64 {
+    decoder "Endbr64";
+    family cet;
+    modes(16, 32, 64);
+    features(cet);
+    lowering nop;
+}

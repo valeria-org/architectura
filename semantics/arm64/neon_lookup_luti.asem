@@ -1,0 +1,410 @@
+language asem 1.0;
+module arm64.neon_lookup_luti;
+
+// `vector_length` (the IsSVEEnabled/CurrentVL query), the SME storage-access
+// query, and registers SM/ZA_EN.
+import "sve_common.asem";
+import "sme_common.asem";
+
+// LUTI2/LUTI4 packed-index table lookup: the Advanced SIMD (FEAT_LUT) fixed
+// form, the SVE form and the SME2 ZT0 form.
+//
+// Arm pseudocode (LUTI2/LUTI4, Arm A64 ISA 2026-03): every destination element
+// i takes `table[index]`, where `index` is the `isize`-bit field selected from
+// the index source at element `segment * elements + i`. The SVE and SME forms
+// read the effective vector length first (the SME form through the guest's
+// storage-access query, which also resolves ZT0/streaming permissions); the
+// Advanced SIMD form checks only that FEAT_LUT is accessible at a 128-bit
+// extent. Destination elements at or above the effective element count take
+// the SVEZEROUPPER choice (zero or preserve).
+//
+// All sources and destinations are snapshotted into 2048-bit storage before
+// any destination is written, so an overlapping destination never feeds a
+// later element. The index field and table element are extracted from wide
+// storage through bounded 512-bit chunks; every shift is masked before
+// evaluation, including for discarded lanes.
+//
+// One template serves every decoded realization. The Rust decoder adapter
+// (`vector_lookup.rs`) only chooses the route from the decoded form; the
+// segment, element width, register count and table/source shape are all
+// compile-time parameters here.
+
+// Advanced SIMD FEAT_LUT accessibility check (index width in, nothing out).
+opaque intrinsic lut_access {
+    identity: "aarch64.simd.lut.access";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// UNDEFINED unless the effective vector length is at least `minimum` bits.
+fragment require_vl(vl: bits<16>, minimum: const) {
+    let floor @slot(20) = const minimum : bits<16>;
+    let too_short @slot(21) = cmp ult(vl, floor);
+    fault UNDEFINED when too_short;
+}
+
+// A fixed-width source is placed in the low Q of zeroed 2048-bit storage so
+// every form reads its windows the same way.
+fragment widen_q(source: value) {
+    let wide @slot(53) = const 0 : bits<2048>;
+    let wide = vec_insert(wide, source, 0);
+    let source = snapshot(wide) : bits<2048>;
+}
+
+// Element `position` (`field` bits wide) of a `storage_bits`-bit window, read
+// through bounded 512-bit chunks: the chunk is selected by comparison and the
+// in-chunk shift is masked before evaluation, so an out-of-range position
+// never produces an oversized shift.
+fragment element_at(window: value, position: bits<16>, field: const, wide: const) -> (element) {
+    let field_bits @slot(40) = const field : bits<16>;
+    let bit_offset @slot(41) = binop mul(position, field_bits) : bits<16>;
+    let chunk_shift @slot(42) = const 9 : bits<16>;
+    let chunk_index @slot(43) = binop lshr(bit_offset, chunk_shift) : bits<16>;
+    let chunk_mask @slot(44) = const 511 : bits<16>;
+    let chunk_offset @slot(45) = binop and(bit_offset, chunk_mask) : bits<16>;
+    let chunk_bit @slot(46) = zext(chunk_offset) : bits<512>;
+    let chunk @slot(47) = vec_extract(window, 0) : bits<512>;
+    static if wide {
+        static for part in {1, 2, 3} {
+            let part_index @slot(48) = const part : bits<16>;
+            let is_part @slot(49) = cmp eq(chunk_index, part_index);
+            let candidate @slot(50) = vec_extract(window, part) : bits<512>;
+            let chunk = select(is_part, candidate, chunk);
+        }
+    }
+    let shifted @slot(51) = binop lshr(chunk, chunk_bit) : bits<512>;
+    let element = trunc(shifted) : bits<field>;
+}
+
+// Destination register `r` of the group: element `lane` takes the table entry
+// selected by index field `(segment * count + r) * elements + lane`. Elements
+// at or above the effective element count keep the prior value, or zero under
+// the SVEZEROUPPER choice.
+//
+// `second` is the other half of a two-register operand: the second index
+// register of an index pair or the second table register (a form has at most
+// one of them); forms with neither pass any bound value, which is unused.
+fragment lookup_register(dst: value, out: value, r: const,
+                         indices0: value, table0: value, second: value,
+                         elements: bits<16>, zero_upper: bits<1>, zero_element: value) {
+    static for lane in 0 .. lit(div(storage, bits)) {
+        let lane_index @slot(34) = const lane : bits<16>;
+        let position @slot(20) = const lit(add(mul(seg, count), r)) : bits<16>;
+        let position = binop mul(position, elements) : bits<16>;
+        let position = binop add(position, lane_index) : bits<16>;
+        let window @slot(53) = snapshot(indices0) : bits<2048>;
+        // An index pair continues into the second register past its elements.
+        static if two_sources {
+            let split @slot(21) = const lit(div(bits, ib)) : bits<16>;
+            let split = binop mul(split, elements) : bits<16>;
+            let upper @slot(22) = const 1 : bits<16>;
+            let split = binop umax(split, upper) : bits<16>;
+            let upper = cmp uge(position, split);
+            let window = select(upper, second, window);
+            let position = binop urem(position, split) : bits<16>;
+        }
+        expand element_at(window, position, ib, 1) -> (index_field @slot(10));
+        let position = zext(index_field) : bits<16>;
+        // A two-register table continues into the second register.
+        static if two_tables {
+            let split @slot(21) = const lit(div(128, bits)) : bits<16>;
+            let upper @slot(22) = cmp uge(position, split);
+            let window = select(upper, second, table0);
+            let position = binop urem(position, split) : bits<16>;
+        } else {
+            static if zt {
+                let window = snapshot(table0) : bits<512>;
+            } else {
+                let window = snapshot(table0) : bits<2048>;
+            }
+        }
+        // ZT0 holds 32-bit entries; the low `bits` are the element.
+        static if zt {
+            expand element_at(window, position, 32, 0) -> (element @slot(12));
+            let element = trunc(element) : bits<bits>;
+        } else {
+            expand element_at(window, position, bits, 1) -> (element @slot(12));
+        }
+        let in_range @slot(31) = cmp ult(lane_index, elements);
+        let prior @slot(39) = vec_extract(dst, lane) : bits<elem_bits>;
+        let prior = select(zero_upper, zero_element, prior);
+        let element = select(in_range, element, prior);
+        let out = vec_insert(out, element, lane);
+    }
+}
+
+// The lookup. Every source is snapshotted before any destination is written.
+template luti(fixed: width, zt: width, ib: width, bits: width, count: width,
+              seg: width, storage: width, two_tables: width, two_sources: width,
+              check_vl: width, req: width, c2: width, c4: width)
+    @no_hoist @identity("aarch64.vector.lookup.packed") {
+    // ── Effective vector length in slot 1 ──
+    static if zt {
+        let vl_operand @slot(0) = const req : bits<8>;
+        let streaming @slot(2) = read reg SM : bits<1>;
+        let za_enabled @slot(3) = read reg ZA_EN : bits<1>;
+        opaque (vl @slot(1)) = storage_access(vl_operand, streaming, za_enabled) : bits<16>;
+        let vl_operand @slot(0) = const 128 : bits<16>;
+        let vl = binop umax(vl, vl_operand) : bits<16>;
+        let vl_operand @slot(0) = const 2048 : bits<16>;
+        let vl = binop umin(vl, vl_operand) : bits<16>;
+    } else {
+        static if fixed {
+            let vl_operand @slot(0) = const ib : bits<8>;
+            let vl @slot(1) = const 128 : bits<16>;
+            opaque () = lut_access(vl_operand) : bits<1>;
+        } else {
+            let vl_operand @slot(0) = const 8 : bits<8>;
+            static for once in 0 .. 1 {
+                opaque (vl @slot(1)) = vector_length(vl_operand) : bits<16>;
+                let vl_operand @slot(0) = const 128 : bits<16>;
+                let vl = binop umax(vl, vl_operand) : bits<16>;
+                let vl_operand @slot(0) = const 2048 : bits<16>;
+                let vl = binop umin(vl, vl_operand) : bits<16>;
+            }
+        }
+    }
+    // The 16-bit, 4-bit single-table SVE form needs VL >= 256.
+    static if check_vl {
+        expand require_vl(vl, 256);
+    }
+    let elements @slot(6) = const bits : bits<16>;
+    let elements = binop udiv(vl, elements) : bits<16>;
+    let zero_element @slot(7) = const 0 : bits<bits>;
+    // SVEZEROUPPER ("SVEZEROU"): zero or preserve elements past the VL.
+    let zero_upper @slot(30) = choose constrained_unpredictable scope instruction_execution key 0x5356455a45524f55 : bits<1>;
+
+    // ── Snapshot every source before any destination is written ──
+    // Operands: `count` destinations, then the table (ZT0, or one or two
+    // registers), then the index register(s).
+    let dst0 @slot(104) = read operand 0 : bits<storage>;
+    static if c2 {
+        let dst1 @slot(105) = read operand 1 : bits<storage>;
+    }
+    static if c4 {
+        let dst2 @slot(106) = read operand 2 : bits<storage>;
+        let dst3 @slot(107) = read operand 3 : bits<storage>;
+    }
+    static if zt {
+        let table0 @slot(114) = read operand count : bits<512>;
+    } else {
+        let table0 @slot(114) = read operand count : bits<storage>;
+        static if fixed {
+            expand widen_q(table0);
+        }
+        static if two_tables {
+            let table1 @slot(115) = read operand add(count, 1) : bits<storage>;
+            static if fixed {
+                expand widen_q(table1);
+            }
+        }
+    }
+    let indices0 @slot(112) = read operand add(count, add(two_tables, 1)) : bits<storage>;
+    // Only the four-register ZT0 LUTI4 form takes an index pair.
+    static if two_sources {
+        let indices1 @slot(113) = read operand add(count, 2) : bits<storage>;
+    }
+    static if fixed {
+        expand widen_q(indices0);
+    }
+
+    // ── Per-destination lookup ──
+    let out0 @slot(108) = snapshot(dst0) : bits<storage>;
+    static if two_sources {
+        expand lookup_register(dst0, out0, 0, indices0, table0, indices1, elements, zero_upper, zero_element);
+    } else {
+        static if two_tables {
+            expand lookup_register(dst0, out0, 0, indices0, table0, table1, elements, zero_upper, zero_element);
+        } else {
+            expand lookup_register(dst0, out0, 0, indices0, table0, indices0, elements, zero_upper, zero_element);
+        }
+    }
+    static if c2 {
+        let out1 @slot(109) = snapshot(dst1) : bits<storage>;
+        static if two_sources {
+            expand lookup_register(dst1, out1, 1, indices0, table0, indices1, elements, zero_upper, zero_element);
+        } else {
+            expand lookup_register(dst1, out1, 1, indices0, table0, indices0, elements, zero_upper, zero_element);
+        }
+    }
+    static if c4 {
+        let out2 @slot(110) = snapshot(dst2) : bits<storage>;
+        static if two_sources {
+            expand lookup_register(dst2, out2, 2, indices0, table0, indices1, elements, zero_upper, zero_element);
+        } else {
+            expand lookup_register(dst2, out2, 2, indices0, table0, indices0, elements, zero_upper, zero_element);
+        }
+    }
+    static if c4 {
+        let out3 @slot(111) = snapshot(dst3) : bits<storage>;
+        static if two_sources {
+            expand lookup_register(dst3, out3, 3, indices0, table0, indices1, elements, zero_upper, zero_element);
+        } else {
+            expand lookup_register(dst3, out3, 3, indices0, table0, indices0, elements, zero_upper, zero_element);
+        }
+    }
+
+    write operand 0 <- out0;
+    static if c2 {
+        write operand 1 <- out1;
+    }
+    static if c4 {
+        write operand 2 <- out2;
+        write operand 3 <- out3;
+    }
+    finish fallthrough;
+}
+
+// Decoded realizations; every one reserves the full 116-slot frame. Arguments: fixed, zt, index bits, element bits,
+// destination count, segment, source storage bits, two tables, two index
+// sources, VL >= 256 check, SME access requirements, count >= 2, count == 4.
+// The segment is `index % segments` (segments = elements / (ib * count) for
+// ZT0, elements / ib otherwise); a two-source ZT0 form has no segment. SME
+// requirements: STREAMING|ZT0|SME2 (70), plus LUT_V2 (16) for two sources and
+// SME2p1 (32) for a strided destination group.
+program LUTI2_SIMD_B8_SEG0 @slots(116) route "LUTI2.simd.b8.seg0" = luti(1, 0, 2, 8, 1, 0, 128, 0, 0, 0, 0, 0, 0);
+program LUTI2_SIMD_B8_SEG1 @slots(116) route "LUTI2.simd.b8.seg1" = luti(1, 0, 2, 8, 1, 1, 128, 0, 0, 0, 0, 0, 0);
+program LUTI2_SIMD_B8_SEG2 @slots(116) route "LUTI2.simd.b8.seg2" = luti(1, 0, 2, 8, 1, 2, 128, 0, 0, 0, 0, 0, 0);
+program LUTI2_SIMD_B8_SEG3 @slots(116) route "LUTI2.simd.b8.seg3" = luti(1, 0, 2, 8, 1, 3, 128, 0, 0, 0, 0, 0, 0);
+program LUTI2_SIMD_B16_SEG0 @slots(116) route "LUTI2.simd.b16.seg0" = luti(1, 0, 2, 16, 1, 0, 128, 0, 0, 0, 0, 0, 0);
+program LUTI2_SIMD_B16_SEG1 @slots(116) route "LUTI2.simd.b16.seg1" = luti(1, 0, 2, 16, 1, 1, 128, 0, 0, 0, 0, 0, 0);
+program LUTI2_SIMD_B16_SEG2 @slots(116) route "LUTI2.simd.b16.seg2" = luti(1, 0, 2, 16, 1, 2, 128, 0, 0, 0, 0, 0, 0);
+program LUTI2_SIMD_B16_SEG3 @slots(116) route "LUTI2.simd.b16.seg3" = luti(1, 0, 2, 16, 1, 3, 128, 0, 0, 0, 0, 0, 0);
+program LUTI2_SIMD_B16_SEG4 @slots(116) route "LUTI2.simd.b16.seg4" = luti(1, 0, 2, 16, 1, 4, 128, 0, 0, 0, 0, 0, 0);
+program LUTI2_SIMD_B16_SEG5 @slots(116) route "LUTI2.simd.b16.seg5" = luti(1, 0, 2, 16, 1, 5, 128, 0, 0, 0, 0, 0, 0);
+program LUTI2_SIMD_B16_SEG6 @slots(116) route "LUTI2.simd.b16.seg6" = luti(1, 0, 2, 16, 1, 6, 128, 0, 0, 0, 0, 0, 0);
+program LUTI2_SIMD_B16_SEG7 @slots(116) route "LUTI2.simd.b16.seg7" = luti(1, 0, 2, 16, 1, 7, 128, 0, 0, 0, 0, 0, 0);
+program LUTI2_SVE_B8_SEG0 @slots(116) route "LUTI2.sve.b8.seg0" = luti(0, 0, 2, 8, 1, 0, 2048, 0, 0, 0, 0, 0, 0);
+program LUTI2_SVE_B8_SEG1 @slots(116) route "LUTI2.sve.b8.seg1" = luti(0, 0, 2, 8, 1, 1, 2048, 0, 0, 0, 0, 0, 0);
+program LUTI2_SVE_B8_SEG2 @slots(116) route "LUTI2.sve.b8.seg2" = luti(0, 0, 2, 8, 1, 2, 2048, 0, 0, 0, 0, 0, 0);
+program LUTI2_SVE_B8_SEG3 @slots(116) route "LUTI2.sve.b8.seg3" = luti(0, 0, 2, 8, 1, 3, 2048, 0, 0, 0, 0, 0, 0);
+program LUTI2_SVE_B16_SEG0 @slots(116) route "LUTI2.sve.b16.seg0" = luti(0, 0, 2, 16, 1, 0, 2048, 0, 0, 0, 0, 0, 0);
+program LUTI2_SVE_B16_SEG1 @slots(116) route "LUTI2.sve.b16.seg1" = luti(0, 0, 2, 16, 1, 1, 2048, 0, 0, 0, 0, 0, 0);
+program LUTI2_SVE_B16_SEG2 @slots(116) route "LUTI2.sve.b16.seg2" = luti(0, 0, 2, 16, 1, 2, 2048, 0, 0, 0, 0, 0, 0);
+program LUTI2_SVE_B16_SEG3 @slots(116) route "LUTI2.sve.b16.seg3" = luti(0, 0, 2, 16, 1, 3, 2048, 0, 0, 0, 0, 0, 0);
+program LUTI2_SVE_B16_SEG4 @slots(116) route "LUTI2.sve.b16.seg4" = luti(0, 0, 2, 16, 1, 4, 2048, 0, 0, 0, 0, 0, 0);
+program LUTI2_SVE_B16_SEG5 @slots(116) route "LUTI2.sve.b16.seg5" = luti(0, 0, 2, 16, 1, 5, 2048, 0, 0, 0, 0, 0, 0);
+program LUTI2_SVE_B16_SEG6 @slots(116) route "LUTI2.sve.b16.seg6" = luti(0, 0, 2, 16, 1, 6, 2048, 0, 0, 0, 0, 0, 0);
+program LUTI2_SVE_B16_SEG7 @slots(116) route "LUTI2.sve.b16.seg7" = luti(0, 0, 2, 16, 1, 7, 2048, 0, 0, 0, 0, 0, 0);
+program LUTI2_ZT_B8_X1_SEG0 @slots(116) route "LUTI2.zt.b8.x1.seg0" = luti(0, 1, 2, 8, 1, 0, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B8_X1_SEG1 @slots(116) route "LUTI2.zt.b8.x1.seg1" = luti(0, 1, 2, 8, 1, 1, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B8_X1_SEG2 @slots(116) route "LUTI2.zt.b8.x1.seg2" = luti(0, 1, 2, 8, 1, 2, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B8_X1_SEG3 @slots(116) route "LUTI2.zt.b8.x1.seg3" = luti(0, 1, 2, 8, 1, 3, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B16_X1_SEG0 @slots(116) route "LUTI2.zt.b16.x1.seg0" = luti(0, 1, 2, 16, 1, 0, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B16_X1_SEG1 @slots(116) route "LUTI2.zt.b16.x1.seg1" = luti(0, 1, 2, 16, 1, 1, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B16_X1_SEG2 @slots(116) route "LUTI2.zt.b16.x1.seg2" = luti(0, 1, 2, 16, 1, 2, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B16_X1_SEG3 @slots(116) route "LUTI2.zt.b16.x1.seg3" = luti(0, 1, 2, 16, 1, 3, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B16_X1_SEG4 @slots(116) route "LUTI2.zt.b16.x1.seg4" = luti(0, 1, 2, 16, 1, 4, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B16_X1_SEG5 @slots(116) route "LUTI2.zt.b16.x1.seg5" = luti(0, 1, 2, 16, 1, 5, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B16_X1_SEG6 @slots(116) route "LUTI2.zt.b16.x1.seg6" = luti(0, 1, 2, 16, 1, 6, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B16_X1_SEG7 @slots(116) route "LUTI2.zt.b16.x1.seg7" = luti(0, 1, 2, 16, 1, 7, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B32_X1_SEG0 @slots(116) route "LUTI2.zt.b32.x1.seg0" = luti(0, 1, 2, 32, 1, 0, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B32_X1_SEG1 @slots(116) route "LUTI2.zt.b32.x1.seg1" = luti(0, 1, 2, 32, 1, 1, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B32_X1_SEG2 @slots(116) route "LUTI2.zt.b32.x1.seg2" = luti(0, 1, 2, 32, 1, 2, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B32_X1_SEG3 @slots(116) route "LUTI2.zt.b32.x1.seg3" = luti(0, 1, 2, 32, 1, 3, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B32_X1_SEG4 @slots(116) route "LUTI2.zt.b32.x1.seg4" = luti(0, 1, 2, 32, 1, 4, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B32_X1_SEG5 @slots(116) route "LUTI2.zt.b32.x1.seg5" = luti(0, 1, 2, 32, 1, 5, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B32_X1_SEG6 @slots(116) route "LUTI2.zt.b32.x1.seg6" = luti(0, 1, 2, 32, 1, 6, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B32_X1_SEG7 @slots(116) route "LUTI2.zt.b32.x1.seg7" = luti(0, 1, 2, 32, 1, 7, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B32_X1_SEG8 @slots(116) route "LUTI2.zt.b32.x1.seg8" = luti(0, 1, 2, 32, 1, 8, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B32_X1_SEG9 @slots(116) route "LUTI2.zt.b32.x1.seg9" = luti(0, 1, 2, 32, 1, 9, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B32_X1_SEG10 @slots(116) route "LUTI2.zt.b32.x1.seg10" = luti(0, 1, 2, 32, 1, 10, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B32_X1_SEG11 @slots(116) route "LUTI2.zt.b32.x1.seg11" = luti(0, 1, 2, 32, 1, 11, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B32_X1_SEG12 @slots(116) route "LUTI2.zt.b32.x1.seg12" = luti(0, 1, 2, 32, 1, 12, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B32_X1_SEG13 @slots(116) route "LUTI2.zt.b32.x1.seg13" = luti(0, 1, 2, 32, 1, 13, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B32_X1_SEG14 @slots(116) route "LUTI2.zt.b32.x1.seg14" = luti(0, 1, 2, 32, 1, 14, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B32_X1_SEG15 @slots(116) route "LUTI2.zt.b32.x1.seg15" = luti(0, 1, 2, 32, 1, 15, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI2_ZT_B8_X2_SEG0 @slots(116) route "LUTI2.zt.b8.x2.seg0" = luti(0, 1, 2, 8, 2, 0, 2048, 0, 0, 0, 70, 1, 0);
+program LUTI2_ZT_B8_X2_SEG1 @slots(116) route "LUTI2.zt.b8.x2.seg1" = luti(0, 1, 2, 8, 2, 1, 2048, 0, 0, 0, 70, 1, 0);
+program LUTI2_ZT_B8_X2_SEG0_STRIDED @slots(116) route "LUTI2.zt.b8.x2.seg0.strided" = luti(0, 1, 2, 8, 2, 0, 2048, 0, 0, 0, 102, 1, 0);
+program LUTI2_ZT_B8_X2_SEG1_STRIDED @slots(116) route "LUTI2.zt.b8.x2.seg1.strided" = luti(0, 1, 2, 8, 2, 1, 2048, 0, 0, 0, 102, 1, 0);
+program LUTI2_ZT_B16_X2_SEG0 @slots(116) route "LUTI2.zt.b16.x2.seg0" = luti(0, 1, 2, 16, 2, 0, 2048, 0, 0, 0, 70, 1, 0);
+program LUTI2_ZT_B16_X2_SEG1 @slots(116) route "LUTI2.zt.b16.x2.seg1" = luti(0, 1, 2, 16, 2, 1, 2048, 0, 0, 0, 70, 1, 0);
+program LUTI2_ZT_B16_X2_SEG2 @slots(116) route "LUTI2.zt.b16.x2.seg2" = luti(0, 1, 2, 16, 2, 2, 2048, 0, 0, 0, 70, 1, 0);
+program LUTI2_ZT_B16_X2_SEG3 @slots(116) route "LUTI2.zt.b16.x2.seg3" = luti(0, 1, 2, 16, 2, 3, 2048, 0, 0, 0, 70, 1, 0);
+program LUTI2_ZT_B16_X2_SEG0_STRIDED @slots(116) route "LUTI2.zt.b16.x2.seg0.strided" = luti(0, 1, 2, 16, 2, 0, 2048, 0, 0, 0, 102, 1, 0);
+program LUTI2_ZT_B16_X2_SEG1_STRIDED @slots(116) route "LUTI2.zt.b16.x2.seg1.strided" = luti(0, 1, 2, 16, 2, 1, 2048, 0, 0, 0, 102, 1, 0);
+program LUTI2_ZT_B16_X2_SEG2_STRIDED @slots(116) route "LUTI2.zt.b16.x2.seg2.strided" = luti(0, 1, 2, 16, 2, 2, 2048, 0, 0, 0, 102, 1, 0);
+program LUTI2_ZT_B16_X2_SEG3_STRIDED @slots(116) route "LUTI2.zt.b16.x2.seg3.strided" = luti(0, 1, 2, 16, 2, 3, 2048, 0, 0, 0, 102, 1, 0);
+program LUTI2_ZT_B32_X2_SEG0 @slots(116) route "LUTI2.zt.b32.x2.seg0" = luti(0, 1, 2, 32, 2, 0, 2048, 0, 0, 0, 70, 1, 0);
+program LUTI2_ZT_B32_X2_SEG1 @slots(116) route "LUTI2.zt.b32.x2.seg1" = luti(0, 1, 2, 32, 2, 1, 2048, 0, 0, 0, 70, 1, 0);
+program LUTI2_ZT_B32_X2_SEG2 @slots(116) route "LUTI2.zt.b32.x2.seg2" = luti(0, 1, 2, 32, 2, 2, 2048, 0, 0, 0, 70, 1, 0);
+program LUTI2_ZT_B32_X2_SEG3 @slots(116) route "LUTI2.zt.b32.x2.seg3" = luti(0, 1, 2, 32, 2, 3, 2048, 0, 0, 0, 70, 1, 0);
+program LUTI2_ZT_B32_X2_SEG4 @slots(116) route "LUTI2.zt.b32.x2.seg4" = luti(0, 1, 2, 32, 2, 4, 2048, 0, 0, 0, 70, 1, 0);
+program LUTI2_ZT_B32_X2_SEG5 @slots(116) route "LUTI2.zt.b32.x2.seg5" = luti(0, 1, 2, 32, 2, 5, 2048, 0, 0, 0, 70, 1, 0);
+program LUTI2_ZT_B32_X2_SEG6 @slots(116) route "LUTI2.zt.b32.x2.seg6" = luti(0, 1, 2, 32, 2, 6, 2048, 0, 0, 0, 70, 1, 0);
+program LUTI2_ZT_B32_X2_SEG7 @slots(116) route "LUTI2.zt.b32.x2.seg7" = luti(0, 1, 2, 32, 2, 7, 2048, 0, 0, 0, 70, 1, 0);
+program LUTI2_ZT_B8_X4_SEG0 @slots(116) route "LUTI2.zt.b8.x4.seg0" = luti(0, 1, 2, 8, 4, 0, 2048, 0, 0, 0, 70, 1, 1);
+program LUTI2_ZT_B8_X4_SEG0_STRIDED @slots(116) route "LUTI2.zt.b8.x4.seg0.strided" = luti(0, 1, 2, 8, 4, 0, 2048, 0, 0, 0, 102, 1, 1);
+program LUTI2_ZT_B16_X4_SEG0 @slots(116) route "LUTI2.zt.b16.x4.seg0" = luti(0, 1, 2, 16, 4, 0, 2048, 0, 0, 0, 70, 1, 1);
+program LUTI2_ZT_B16_X4_SEG1 @slots(116) route "LUTI2.zt.b16.x4.seg1" = luti(0, 1, 2, 16, 4, 1, 2048, 0, 0, 0, 70, 1, 1);
+program LUTI2_ZT_B16_X4_SEG0_STRIDED @slots(116) route "LUTI2.zt.b16.x4.seg0.strided" = luti(0, 1, 2, 16, 4, 0, 2048, 0, 0, 0, 102, 1, 1);
+program LUTI2_ZT_B16_X4_SEG1_STRIDED @slots(116) route "LUTI2.zt.b16.x4.seg1.strided" = luti(0, 1, 2, 16, 4, 1, 2048, 0, 0, 0, 102, 1, 1);
+program LUTI2_ZT_B32_X4_SEG0 @slots(116) route "LUTI2.zt.b32.x4.seg0" = luti(0, 1, 2, 32, 4, 0, 2048, 0, 0, 0, 70, 1, 1);
+program LUTI2_ZT_B32_X4_SEG1 @slots(116) route "LUTI2.zt.b32.x4.seg1" = luti(0, 1, 2, 32, 4, 1, 2048, 0, 0, 0, 70, 1, 1);
+program LUTI2_ZT_B32_X4_SEG2 @slots(116) route "LUTI2.zt.b32.x4.seg2" = luti(0, 1, 2, 32, 4, 2, 2048, 0, 0, 0, 70, 1, 1);
+program LUTI2_ZT_B32_X4_SEG3 @slots(116) route "LUTI2.zt.b32.x4.seg3" = luti(0, 1, 2, 32, 4, 3, 2048, 0, 0, 0, 70, 1, 1);
+program LUTI4_SIMD_B8_SEG0 @slots(116) route "LUTI4.simd.b8.seg0" = luti(1, 0, 4, 8, 1, 0, 128, 0, 0, 0, 0, 0, 0);
+program LUTI4_SIMD_B8_SEG1 @slots(116) route "LUTI4.simd.b8.seg1" = luti(1, 0, 4, 8, 1, 1, 128, 0, 0, 0, 0, 0, 0);
+program LUTI4_SIMD_B16_T2_SEG0 @slots(116) route "LUTI4.simd.b16.t2.seg0" = luti(1, 0, 4, 16, 1, 0, 128, 1, 0, 0, 0, 0, 0);
+program LUTI4_SIMD_B16_T2_SEG1 @slots(116) route "LUTI4.simd.b16.t2.seg1" = luti(1, 0, 4, 16, 1, 1, 128, 1, 0, 0, 0, 0, 0);
+program LUTI4_SIMD_B16_T2_SEG2 @slots(116) route "LUTI4.simd.b16.t2.seg2" = luti(1, 0, 4, 16, 1, 2, 128, 1, 0, 0, 0, 0, 0);
+program LUTI4_SIMD_B16_T2_SEG3 @slots(116) route "LUTI4.simd.b16.t2.seg3" = luti(1, 0, 4, 16, 1, 3, 128, 1, 0, 0, 0, 0, 0);
+program LUTI4_SVE_B8_SEG0 @slots(116) route "LUTI4.sve.b8.seg0" = luti(0, 0, 4, 8, 1, 0, 2048, 0, 0, 0, 0, 0, 0);
+program LUTI4_SVE_B8_SEG1 @slots(116) route "LUTI4.sve.b8.seg1" = luti(0, 0, 4, 8, 1, 1, 2048, 0, 0, 0, 0, 0, 0);
+program LUTI4_SVE_B16_SEG0 @slots(116) route "LUTI4.sve.b16.seg0" = luti(0, 0, 4, 16, 1, 0, 2048, 0, 0, 1, 0, 0, 0);
+program LUTI4_SVE_B16_SEG1 @slots(116) route "LUTI4.sve.b16.seg1" = luti(0, 0, 4, 16, 1, 1, 2048, 0, 0, 1, 0, 0, 0);
+program LUTI4_SVE_B16_SEG2 @slots(116) route "LUTI4.sve.b16.seg2" = luti(0, 0, 4, 16, 1, 2, 2048, 0, 0, 1, 0, 0, 0);
+program LUTI4_SVE_B16_SEG3 @slots(116) route "LUTI4.sve.b16.seg3" = luti(0, 0, 4, 16, 1, 3, 2048, 0, 0, 1, 0, 0, 0);
+program LUTI4_SVE_B16_T2_SEG0 @slots(116) route "LUTI4.sve.b16.t2.seg0" = luti(0, 0, 4, 16, 1, 0, 2048, 1, 0, 0, 0, 0, 0);
+program LUTI4_SVE_B16_T2_SEG1 @slots(116) route "LUTI4.sve.b16.t2.seg1" = luti(0, 0, 4, 16, 1, 1, 2048, 1, 0, 0, 0, 0, 0);
+program LUTI4_SVE_B16_T2_SEG2 @slots(116) route "LUTI4.sve.b16.t2.seg2" = luti(0, 0, 4, 16, 1, 2, 2048, 1, 0, 0, 0, 0, 0);
+program LUTI4_SVE_B16_T2_SEG3 @slots(116) route "LUTI4.sve.b16.t2.seg3" = luti(0, 0, 4, 16, 1, 3, 2048, 1, 0, 0, 0, 0, 0);
+program LUTI4_ZT_B8_X1_SEG0 @slots(116) route "LUTI4.zt.b8.x1.seg0" = luti(0, 1, 4, 8, 1, 0, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI4_ZT_B8_X1_SEG1 @slots(116) route "LUTI4.zt.b8.x1.seg1" = luti(0, 1, 4, 8, 1, 1, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI4_ZT_B16_X1_SEG0 @slots(116) route "LUTI4.zt.b16.x1.seg0" = luti(0, 1, 4, 16, 1, 0, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI4_ZT_B16_X1_SEG1 @slots(116) route "LUTI4.zt.b16.x1.seg1" = luti(0, 1, 4, 16, 1, 1, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI4_ZT_B16_X1_SEG2 @slots(116) route "LUTI4.zt.b16.x1.seg2" = luti(0, 1, 4, 16, 1, 2, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI4_ZT_B16_X1_SEG3 @slots(116) route "LUTI4.zt.b16.x1.seg3" = luti(0, 1, 4, 16, 1, 3, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI4_ZT_B32_X1_SEG0 @slots(116) route "LUTI4.zt.b32.x1.seg0" = luti(0, 1, 4, 32, 1, 0, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI4_ZT_B32_X1_SEG1 @slots(116) route "LUTI4.zt.b32.x1.seg1" = luti(0, 1, 4, 32, 1, 1, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI4_ZT_B32_X1_SEG2 @slots(116) route "LUTI4.zt.b32.x1.seg2" = luti(0, 1, 4, 32, 1, 2, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI4_ZT_B32_X1_SEG3 @slots(116) route "LUTI4.zt.b32.x1.seg3" = luti(0, 1, 4, 32, 1, 3, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI4_ZT_B32_X1_SEG4 @slots(116) route "LUTI4.zt.b32.x1.seg4" = luti(0, 1, 4, 32, 1, 4, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI4_ZT_B32_X1_SEG5 @slots(116) route "LUTI4.zt.b32.x1.seg5" = luti(0, 1, 4, 32, 1, 5, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI4_ZT_B32_X1_SEG6 @slots(116) route "LUTI4.zt.b32.x1.seg6" = luti(0, 1, 4, 32, 1, 6, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI4_ZT_B32_X1_SEG7 @slots(116) route "LUTI4.zt.b32.x1.seg7" = luti(0, 1, 4, 32, 1, 7, 2048, 0, 0, 0, 70, 0, 0);
+program LUTI4_ZT_B8_X2_SEG0 @slots(116) route "LUTI4.zt.b8.x2.seg0" = luti(0, 1, 4, 8, 2, 0, 2048, 0, 0, 0, 70, 1, 0);
+program LUTI4_ZT_B8_X2_SEG0_STRIDED @slots(116) route "LUTI4.zt.b8.x2.seg0.strided" = luti(0, 1, 4, 8, 2, 0, 2048, 0, 0, 0, 102, 1, 0);
+program LUTI4_ZT_B16_X2_SEG0 @slots(116) route "LUTI4.zt.b16.x2.seg0" = luti(0, 1, 4, 16, 2, 0, 2048, 0, 0, 0, 70, 1, 0);
+program LUTI4_ZT_B16_X2_SEG1 @slots(116) route "LUTI4.zt.b16.x2.seg1" = luti(0, 1, 4, 16, 2, 1, 2048, 0, 0, 0, 70, 1, 0);
+program LUTI4_ZT_B16_X2_SEG0_STRIDED @slots(116) route "LUTI4.zt.b16.x2.seg0.strided" = luti(0, 1, 4, 16, 2, 0, 2048, 0, 0, 0, 102, 1, 0);
+program LUTI4_ZT_B16_X2_SEG1_STRIDED @slots(116) route "LUTI4.zt.b16.x2.seg1.strided" = luti(0, 1, 4, 16, 2, 1, 2048, 0, 0, 0, 102, 1, 0);
+program LUTI4_ZT_B32_X2_SEG0 @slots(116) route "LUTI4.zt.b32.x2.seg0" = luti(0, 1, 4, 32, 2, 0, 2048, 0, 0, 0, 70, 1, 0);
+program LUTI4_ZT_B32_X2_SEG1 @slots(116) route "LUTI4.zt.b32.x2.seg1" = luti(0, 1, 4, 32, 2, 1, 2048, 0, 0, 0, 70, 1, 0);
+program LUTI4_ZT_B32_X2_SEG2 @slots(116) route "LUTI4.zt.b32.x2.seg2" = luti(0, 1, 4, 32, 2, 2, 2048, 0, 0, 0, 70, 1, 0);
+program LUTI4_ZT_B32_X2_SEG3 @slots(116) route "LUTI4.zt.b32.x2.seg3" = luti(0, 1, 4, 32, 2, 3, 2048, 0, 0, 0, 70, 1, 0);
+program LUTI4_ZT_B8_X4_PAIR @slots(116) route "LUTI4.zt.b8.x4.pair" = luti(0, 1, 4, 8, 4, 0, 2048, 0, 1, 0, 86, 1, 1);
+program LUTI4_ZT_B8_X4_PAIR_STRIDED @slots(116) route "LUTI4.zt.b8.x4.pair.strided" = luti(0, 1, 4, 8, 4, 0, 2048, 0, 1, 0, 118, 1, 1);
+program LUTI4_ZT_B16_X4_SEG0 @slots(116) route "LUTI4.zt.b16.x4.seg0" = luti(0, 1, 4, 16, 4, 0, 2048, 0, 0, 0, 70, 1, 1);
+program LUTI4_ZT_B16_X4_SEG0_STRIDED @slots(116) route "LUTI4.zt.b16.x4.seg0.strided" = luti(0, 1, 4, 16, 4, 0, 2048, 0, 0, 0, 102, 1, 1);
+program LUTI4_ZT_B32_X4_SEG0 @slots(116) route "LUTI4.zt.b32.x4.seg0" = luti(0, 1, 4, 32, 4, 0, 2048, 0, 0, 0, 70, 1, 1);
+program LUTI4_ZT_B32_X4_SEG1 @slots(116) route "LUTI4.zt.b32.x4.seg1" = luti(0, 1, 4, 32, 4, 1, 2048, 0, 0, 0, 70, 1, 1);

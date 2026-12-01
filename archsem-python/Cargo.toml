@@ -1,0 +1,31 @@
+[package]
+name = "archsem-python"
+version = "0.1.0"
+description = "CPython 3.11.9 baseline wordcode decoding and ASEM-authored lifting for archsem"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+readme = "README.md"
+
+[features]
+default = ["python"]
+python = ["dep:archsem-core"]
+
+[dependencies]
+archsem-core = { workspace = true, optional = true }
+
+[dev-dependencies]
+archsem-lang = { path = "../archsem-lang" }
+archsem-ref.workspace = true
+
+[package.metadata.docs.rs]
+features = ["python"]
+
+[[test]]
+name = "handlers"
+required-features = ["python"]

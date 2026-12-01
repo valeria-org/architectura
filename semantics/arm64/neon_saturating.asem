@@ -1,0 +1,32 @@
+language asem 1.0;
+module arm64.neon_saturating;
+import "registers.asem";
+
+// AArch64 NEON saturating add/subtract: SQADD/UQADD/SQSUB/UQSUB.
+
+// SQADD/UQADD/SQSUB/UQSUB Vd.<T>, Vn.<T>, Vm.<T> - compute both the
+// saturating and the modulo (wrapping) lane result; comparing the two
+// whole-vector bit patterns is an exact test for "some lane saturated"
+// (they differ iff at least one lane clamped). FPSR.QC (bit 27) is
+// sticky-set on any saturation.
+template vec_saturating<Sat: binop, Raw: binop>() {
+    let n = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let m = read operand 2 : bits<mul(elem_bits, lane_count)>;
+    let sat_result = vec_binop Sat(n, m) lanes(elem_bits, lane_count);
+    let raw_result = vec_binop Raw(n, m) lanes(elem_bits, lane_count);
+    let saturated = cmp ne(sat_result, raw_result);
+    let fpsr = read reg FPSR : bits<32>;
+    let saturated_wide = zext(saturated) : bits<32>;
+    let qc_bit_pos = const 27 : bits<32>;
+    let qc_bit = binop shl(saturated_wide, qc_bit_pos) : bits<32>;
+    let fpsr_updated = binop or(fpsr, qc_bit) : bits<32>;
+    write reg FPSR <- fpsr_updated : bits<32>;
+    let result = zext(sat_result) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program SQADD route "SQADD" = vec_saturating<add_sat_s, add>();
+program UQADD route "UQADD" = vec_saturating<add_sat_u, add>();
+program SQSUB route "SQSUB" = vec_saturating<sub_sat_s, sub>();
+program UQSUB route "UQSUB" = vec_saturating<sub_sat_u, sub>();

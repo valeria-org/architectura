@@ -1,0 +1,44 @@
+language asem 1.0;
+module arm64.neon_shift_accumulate;
+
+// SSRA/USRA/SRSRA/URSRA Vd.<T>, Vn.<T>, #shift: shift each lane right
+// (optionally rounding) and add it to the old destination lane. One extra bit retains signed range and unsigned rounding carry, including
+// shift==64. Build the rounding bit as a value shift so it stays positive at
+// 65-bit width. Scalar D writes clear the full 128-bit parent explicitly.
+template shift_right_accumulate(signed: width, round: width) {
+    let old = read operand 0 : bits<mul(elem_bits, lane_count)>;
+    let src = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let result = const 0 : bits<operand_width(0)>;
+    let shift = const imm_of_operand(2) : bits<add(elem_bits, 1)>;
+    let flag = const round : bits<add(elem_bits, 1)>;
+    let one = const 1 : bits<add(elem_bits, 1)>;
+    let shift_m1 = binop sub(shift, one) : bits<add(elem_bits, 1)>;
+    let rounding = binop shl(flag, shift_m1) : bits<add(elem_bits, 1)>;
+    static for lane in 0 .. lane_count {
+        let acc = vec_extract(old, lane) : bits<elem_bits>;
+        let value = vec_extract(src, lane) : bits<elem_bits>;
+        static if signed {
+            let widened = sext(value) : bits<add(elem_bits, 1)>;
+            let rounded = binop add(widened, rounding) : bits<add(elem_bits, 1)>;
+            let shifted = binop ashr(rounded, shift) : bits<add(elem_bits, 1)>;
+        } else {
+            let widened = zext(value) : bits<add(elem_bits, 1)>;
+            let rounded = binop add(widened, rounding) : bits<add(elem_bits, 1)>;
+            let shifted = binop lshr(rounded, shift) : bits<add(elem_bits, 1)>;
+        }
+        let narrow = trunc(shifted) : bits<elem_bits>;
+        let sum = binop add(acc, narrow) : bits<elem_bits>;
+        let result = vec_insert(result, sum, lane);
+    }
+    static if operand_width(0) >= 128 {
+        write operand 0 <- result;
+    } else {
+        write decoded operand 0 <- result : bits<operand_width(0)> parent bits<128> zero_extend;
+    }
+    finish fallthrough;
+}
+
+program SSRA route "SSRA" = shift_right_accumulate(1, 0);
+program SRSRA route "SRSRA" = shift_right_accumulate(1, 1);
+program USRA route "USRA" = shift_right_accumulate(0, 0);
+program URSRA route "URSRA" = shift_right_accumulate(0, 1);

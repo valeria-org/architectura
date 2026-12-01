@@ -1,0 +1,30 @@
+[package]
+name = "archsem-lsp"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "archsem-lsp: a Language Server Protocol implementation for the Asem source language."
+
+[lib]
+name = "archsem_lsp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "archsem-lsp"
+path = "src/main.rs"
+
+[dependencies]
+archsem-lang.workspace = true
+crossbeam-channel = "0.5"
+lsp-server = "0.7"
+# 0.95 is the last release whose `Url` still exposes `to_file_path`; 0.97
+# swaps in a `Uri` newtype with no filesystem conversion, which every
+# workspace-scoped feature here needs.
+lsp-types = "=0.95.1"
+serde = { workspace = true }
+serde_json.workspace = true
+# Not used directly: selects idna's unicode-rs backend (idna_adapter 1.1) rather
+# than the ICU crates that idna_adapter 1.2 pulls in via `lsp-types` -> `url`.
+idna_adapter = "~1.1"

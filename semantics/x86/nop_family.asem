@@ -1,0 +1,282 @@
+language asem 1.0;
+module x86.nop_family;
+
+// Architecturally effect-free rows migrated from the shared Pattern::Nop route.
+//
+// "No effect" is a real semantic claim here, not a placeholder: these rows have
+// no register, flag, or memory relation at all.  CLDEMOTE and the multi-byte
+// NOP still *take* a memory operand, and their forms record it, but neither
+// reads nor writes it -- CLDEMOTE's cache-line hint is not an architectural
+// state change, and the long NOP's operand exists only to pad the encoding.
+template no_effect() {
+    finish fallthrough;
+}
+
+program NOP         route "NOP"         = no_effect();
+program CLDEMOTE    route "CLDEMOTE"    = no_effect();
+program RESERVEDNOP route "RESERVEDNOP" = no_effect();
+
+form NOP_RM16 for NOP {
+    decoder "Nop_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering nop;
+    operand 0 read rm gpr : bits<16>;
+}
+form NOP_RM32 for NOP {
+    decoder "Nop_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering nop;
+    operand 0 read rm gpr : bits<32>;
+}
+form NOP_RM64 for NOP {
+    decoder "Nop_rm64";
+    family legacy;
+    modes(64);
+    lowering nop;
+    operand 0 read rm gpr : bits<64>;
+}
+form NOPW for NOP {
+    decoder "Nopw";
+    family legacy;
+    modes(16, 32, 64);
+    lowering nop;
+}
+form NOPD for NOP {
+    decoder "Nopd";
+    family legacy;
+    modes(16, 32, 64);
+    lowering nop;
+}
+form NOPQ for NOP {
+    decoder "Nopq";
+    family legacy;
+    modes(64);
+    lowering nop;
+}
+form CLDEMOTE_M8 for CLDEMOTE {
+    decoder "Cldemote_m8";
+    family legacy;
+    modes(16, 32, 64);
+    features(cldemote);
+    lowering nop;
+    operand 0 address mem any : bits<8>;
+}
+// Every reserved 0F-map NOP opcode, at each r/m width it decodes at.
+form RESERVEDNOP_RM16_0F0D for RESERVEDNOP {
+    decoder "Reservednop_rm16_r16_0F0D";
+    family legacy;
+    modes(16, 32, 64);
+    lowering nop;
+    operand 0 read rm gpr : bits<16>;
+    operand 1 read reg gpr : bits<16>;
+}
+form RESERVEDNOP_RM32_0F0D for RESERVEDNOP {
+    decoder "Reservednop_rm32_r32_0F0D";
+    family legacy;
+    modes(16, 32, 64);
+    lowering nop;
+    operand 0 read rm gpr : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+}
+form RESERVEDNOP_RM64_0F0D for RESERVEDNOP {
+    decoder "Reservednop_rm64_r64_0F0D";
+    family legacy;
+    modes(64);
+    lowering nop;
+    operand 0 read rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+}
+form RESERVEDNOP_RM16_0F18 for RESERVEDNOP {
+    decoder "Reservednop_rm16_r16_0F18";
+    family legacy;
+    modes(16, 32, 64);
+    lowering nop;
+    operand 0 read rm gpr : bits<16>;
+    operand 1 read reg gpr : bits<16>;
+}
+form RESERVEDNOP_RM32_0F18 for RESERVEDNOP {
+    decoder "Reservednop_rm32_r32_0F18";
+    family legacy;
+    modes(16, 32, 64);
+    lowering nop;
+    operand 0 read rm gpr : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+}
+form RESERVEDNOP_RM64_0F18 for RESERVEDNOP {
+    decoder "Reservednop_rm64_r64_0F18";
+    family legacy;
+    modes(64);
+    lowering nop;
+    operand 0 read rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+}
+form RESERVEDNOP_RM16_0F19 for RESERVEDNOP {
+    decoder "Reservednop_rm16_r16_0F19";
+    family legacy;
+    modes(16, 32, 64);
+    lowering nop;
+    operand 0 read rm gpr : bits<16>;
+    operand 1 read reg gpr : bits<16>;
+}
+form RESERVEDNOP_RM32_0F19 for RESERVEDNOP {
+    decoder "Reservednop_rm32_r32_0F19";
+    family legacy;
+    modes(16, 32, 64);
+    lowering nop;
+    operand 0 read rm gpr : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+}
+form RESERVEDNOP_RM64_0F19 for RESERVEDNOP {
+    decoder "Reservednop_rm64_r64_0F19";
+    family legacy;
+    modes(64);
+    lowering nop;
+    operand 0 read rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+}
+form RESERVEDNOP_RM16_0F1A for RESERVEDNOP {
+    decoder "Reservednop_rm16_r16_0F1A";
+    family legacy;
+    modes(16, 32, 64);
+    lowering nop;
+    operand 0 read rm gpr : bits<16>;
+    operand 1 read reg gpr : bits<16>;
+}
+form RESERVEDNOP_RM32_0F1A for RESERVEDNOP {
+    decoder "Reservednop_rm32_r32_0F1A";
+    family legacy;
+    modes(16, 32, 64);
+    lowering nop;
+    operand 0 read rm gpr : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+}
+form RESERVEDNOP_RM64_0F1A for RESERVEDNOP {
+    decoder "Reservednop_rm64_r64_0F1A";
+    family legacy;
+    modes(64);
+    lowering nop;
+    operand 0 read rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+}
+form RESERVEDNOP_RM16_0F1B for RESERVEDNOP {
+    decoder "Reservednop_rm16_r16_0F1B";
+    family legacy;
+    modes(16, 32, 64);
+    lowering nop;
+    operand 0 read rm gpr : bits<16>;
+    operand 1 read reg gpr : bits<16>;
+}
+form RESERVEDNOP_RM32_0F1B for RESERVEDNOP {
+    decoder "Reservednop_rm32_r32_0F1B";
+    family legacy;
+    modes(16, 32, 64);
+    lowering nop;
+    operand 0 read rm gpr : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+}
+form RESERVEDNOP_RM64_0F1B for RESERVEDNOP {
+    decoder "Reservednop_rm64_r64_0F1B";
+    family legacy;
+    modes(64);
+    lowering nop;
+    operand 0 read rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+}
+form RESERVEDNOP_RM16_0F1C for RESERVEDNOP {
+    decoder "Reservednop_rm16_r16_0F1C";
+    family legacy;
+    modes(16, 32, 64);
+    lowering nop;
+    operand 0 read rm gpr : bits<16>;
+    operand 1 read reg gpr : bits<16>;
+}
+form RESERVEDNOP_RM32_0F1C for RESERVEDNOP {
+    decoder "Reservednop_rm32_r32_0F1C";
+    family legacy;
+    modes(16, 32, 64);
+    lowering nop;
+    operand 0 read rm gpr : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+}
+form RESERVEDNOP_RM64_0F1C for RESERVEDNOP {
+    decoder "Reservednop_rm64_r64_0F1C";
+    family legacy;
+    modes(64);
+    lowering nop;
+    operand 0 read rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+}
+form RESERVEDNOP_RM16_0F1D for RESERVEDNOP {
+    decoder "Reservednop_rm16_r16_0F1D";
+    family legacy;
+    modes(16, 32, 64);
+    lowering nop;
+    operand 0 read rm gpr : bits<16>;
+    operand 1 read reg gpr : bits<16>;
+}
+form RESERVEDNOP_RM32_0F1D for RESERVEDNOP {
+    decoder "Reservednop_rm32_r32_0F1D";
+    family legacy;
+    modes(16, 32, 64);
+    lowering nop;
+    operand 0 read rm gpr : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+}
+form RESERVEDNOP_RM64_0F1D for RESERVEDNOP {
+    decoder "Reservednop_rm64_r64_0F1D";
+    family legacy;
+    modes(64);
+    lowering nop;
+    operand 0 read rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+}
+form RESERVEDNOP_RM16_0F1E for RESERVEDNOP {
+    decoder "Reservednop_rm16_r16_0F1E";
+    family legacy;
+    modes(16, 32, 64);
+    lowering nop;
+    operand 0 read rm gpr : bits<16>;
+    operand 1 read reg gpr : bits<16>;
+}
+form RESERVEDNOP_RM32_0F1E for RESERVEDNOP {
+    decoder "Reservednop_rm32_r32_0F1E";
+    family legacy;
+    modes(16, 32, 64);
+    lowering nop;
+    operand 0 read rm gpr : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+}
+form RESERVEDNOP_RM64_0F1E for RESERVEDNOP {
+    decoder "Reservednop_rm64_r64_0F1E";
+    family legacy;
+    modes(64);
+    lowering nop;
+    operand 0 read rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+}
+form RESERVEDNOP_RM16_0F1F for RESERVEDNOP {
+    decoder "Reservednop_rm16_r16_0F1F";
+    family legacy;
+    modes(16, 32, 64);
+    lowering nop;
+    operand 0 read rm gpr : bits<16>;
+    operand 1 read reg gpr : bits<16>;
+}
+form RESERVEDNOP_RM32_0F1F for RESERVEDNOP {
+    decoder "Reservednop_rm32_r32_0F1F";
+    family legacy;
+    modes(16, 32, 64);
+    lowering nop;
+    operand 0 read rm gpr : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+}
+form RESERVEDNOP_RM64_0F1F for RESERVEDNOP {
+    decoder "Reservednop_rm64_r64_0F1F";
+    family legacy;
+    modes(64);
+    lowering nop;
+    operand 0 read rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+}

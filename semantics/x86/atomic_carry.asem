@@ -1,0 +1,60 @@
+language asem 1.0;
+module x86.atomic_carry;
+import "atomic_alu.asem";
+
+// ADC/SBB fold the incoming carry into the atomic update amount.  The
+// AtomicRmw event owns the only memory write and returns the pre-update value;
+// reconstruct the architectural result from that value for flag synthesis.
+template locked_adc() {
+    let value = read operand 1 : bits<dst_width>;
+    let cf = read flag carry;
+    let cf_wide = zext(cf) : bits<dst_width>;
+    let amount = binop add(value, cf_wide) : bits<dst_width>;
+    let addr = effective_address operand 0;
+    let old = atomic_rmw add(addr, amount) using x86_atomic_event : bits<dst_width>;
+    let result = binop entry(old, value) : bits<dst_width>;
+    let result = binop entry(result, cf_wide) : bits<dst_width>;
+    emit_flags entry(result: result, a: old, b: value) : bits<dst_width>;
+    finish fallthrough;
+}
+
+template locked_sbb() {
+    let value = read operand 1 : bits<dst_width>;
+    let cf = read flag carry;
+    let cf_wide = zext(cf) : bits<dst_width>;
+    let amount = binop add(value, cf_wide) : bits<dst_width>;
+    let addr = effective_address operand 0;
+    let old = atomic_rmw sub(addr, amount) using x86_atomic_event : bits<dst_width>;
+    let result = binop entry(old, value) : bits<dst_width>;
+    let result = binop entry(result, cf_wide) : bits<dst_width>;
+    emit_flags entry(result: result, a: old, b: value) : bits<dst_width>;
+    finish fallthrough;
+}
+
+program ATOMIC_ADC atomic route "ADC" = locked_adc();
+program ATOMIC_SBB atomic route "SBB" = locked_sbb();
+
+// `prefix lock required` is what makes these the LOCK realizations. With the
+// prefix contract omitted the lowering defaults it to *forbidden*, which
+// rejected the LOCK encodings these programs exist for and handed the plain
+// non-LOCK encoding the atomic program instead.
+
+form ATOMIC_ADC_RM64_R64 for ATOMIC_ADC {
+    decoder "Adc_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    prefix lock required;
+}
+
+form ATOMIC_SBB_RM64_R64 for ATOMIC_SBB {
+    decoder "Sbb_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    prefix lock required;
+}

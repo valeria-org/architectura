@@ -1,0 +1,159 @@
+language asem 1.0;
+module arm64.sve_mem_prefetch;
+import "sve_common.asem";
+// SVE PRFB/PRFH/PRFW/PRFD (scalar+imm MUL VL, scalar+scalar, scalar+vector
+// gather, vector+imm). Arm 2026-03 pseudocode: Hint_Prefetch per active
+// element; no architectural data load or alignment check is performed.
+// https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+// Each active lane passes (active, address, prfop<3:0>) to an explicit
+// cache-visible prefetch hint; an inactive lane performs no hint.
+// Inputs active:u1, address:u64, exact hint:u4. True active implements
+// Hint_Prefetch (type bit3, cache level bits2:1, streaming bit0) with no
+// architectural data access; the implementation-selected footprint stays
+// explicit.
+opaque intrinsic prefetch_hint {
+    identity: "aarch64.sve.prefetch.hint";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(1);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: exact(64);
+            data_width: unknown;
+            endian: unknown;
+            class: prefetch;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: never;
+        }
+    };
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, memory, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+// One template for every SVE prefetch form. Parameters: gather (vector
+// offsets or bases; also the vector-length query selector), scaled_vl
+// (scalar + imm MUL VL), scaled_index (scalar + LSL-scaled scalar),
+// vector_base (vector + imm), offset_bits (element / offset lane width),
+// bytes (the prefetched element size), stride (offset_bits / 8, the
+// predicate bit stride), lanes (2048 / offset_bits), narrow and signed (a
+// UXTW/SXTW 32-bit offset).
+template prefetch(gather: width, scaled_vl: width, scaled_index: width, vector_base: width, offset_bits: width, bytes: width, stride: width, lanes: width, narrow: width, signed: width) @no_hoist @identity("aarch64.sve.prefetch") {
+    let access = const gather : bits<8>;
+    expand sve_vl_query(access) -> (vl);
+    let elements = const offset_bits : bits<16>;
+    let elements = binop udiv(vl, elements) : bits<16>;
+    let governing = read operand 1 : bits<256>;
+    let base = memory_base operand 2;
+    let index = memory_index operand 2;
+    // Exact prfop is normalized from word<3:0>, independent of generic PRFM tokens.
+    let prfop = read operand 0 : bits<4>;
+    static if scaled_vl {
+        let offset = const mem_disp(2) : bits<64>;
+        let scaled = zext(elements) : bits<64>;
+        let element_bytes = const bytes : bits<64>;
+        let scaled = binop mul(scaled, element_bytes) : bits<64>;
+        let offset = binop mul(offset, scaled) : bits<64>;
+        let base = binop add(base, offset) : bits<64>;
+    }
+    static if scaled_index {
+        let offset = const mem_disp(2) : bits<64>;
+        let scaled = const mem_scale(2) : bits<64>;
+        let scaled = binop mul(index, scaled) : bits<64>;
+        let offset = binop add(offset, scaled) : bits<64>;
+        let base = binop add(base, offset) : bits<64>;
+    }
+    static for lane in 0 .. lanes {
+        let position = const lane : bits<16>;
+        let in_vl = cmp ult(position, elements);
+        let active = vec_extract(governing, mul(lane, stride)) : bits<1>;
+        let active = binop and(in_vl, active) : bits<1>;
+        static if gather {
+            static if vector_base {
+                let address = vec_extract(base, lane) : bits<offset_bits>;
+            } else {
+                let address = vec_extract(index, lane) : bits<offset_bits>;
+            }
+            static if narrow {
+                let address = trunc(address) : bits<32>;
+            }
+            static if signed {
+                let address = sext(address) : bits<64>;
+            } else {
+                let address = zext(address) : bits<64>;
+            }
+            static if vector_base {
+                let displacement = const mem_disp(2) : bits<64>;
+                let address = binop add(address, displacement) : bits<64>;
+            } else {
+                let scale = const mem_scale(2) : bits<64>;
+                let address = binop mul(address, scale) : bits<64>;
+                let address = binop add(base, address) : bits<64>;
+            }
+        } else {
+            let address = const mul(lane, bytes) : bits<64>;
+            let address = binop add(base, address) : bits<64>;
+        }
+        opaque () = prefetch_hint(active, address, prfop) : bits<1>;
+    }
+    finish fallthrough;
+}
+
+
+// gather, scaled_vl, scaled_index, vector_base, offset_bits, bytes, stride,
+// lanes, narrow, signed.
+program PRFB_VL route "PRFB.vl" = prefetch(0, 1, 0, 0, 8, 1, 1, 256, 0, 0);
+program PRFB_SS route "PRFB.ss" = prefetch(0, 0, 1, 0, 8, 1, 1, 256, 0, 0);
+program PRFB_SV32_UXTW route "PRFB.sv32.uxtw" = prefetch(1, 0, 0, 0, 32, 1, 4, 64, 1, 0);
+program PRFB_SV32_SXTW route "PRFB.sv32.sxtw" = prefetch(1, 0, 0, 0, 32, 1, 4, 64, 1, 1);
+program PRFB_SV64 route "PRFB.sv64" = prefetch(1, 0, 0, 0, 64, 1, 8, 32, 0, 0);
+program PRFB_SV64_UXTW route "PRFB.sv64.uxtw" = prefetch(1, 0, 0, 0, 64, 1, 8, 32, 1, 0);
+program PRFB_SV64_SXTW route "PRFB.sv64.sxtw" = prefetch(1, 0, 0, 0, 64, 1, 8, 32, 1, 1);
+program PRFB_VI32 route "PRFB.vi32" = prefetch(1, 0, 0, 1, 32, 1, 4, 64, 0, 0);
+program PRFB_VI64 route "PRFB.vi64" = prefetch(1, 0, 0, 1, 64, 1, 8, 32, 0, 0);
+program PRFH_VL route "PRFH.vl" = prefetch(0, 1, 0, 0, 16, 2, 2, 128, 0, 0);
+program PRFH_SS route "PRFH.ss" = prefetch(0, 0, 1, 0, 16, 2, 2, 128, 0, 0);
+program PRFH_SV32_UXTW route "PRFH.sv32.uxtw" = prefetch(1, 0, 0, 0, 32, 2, 4, 64, 1, 0);
+program PRFH_SV32_SXTW route "PRFH.sv32.sxtw" = prefetch(1, 0, 0, 0, 32, 2, 4, 64, 1, 1);
+program PRFH_SV64 route "PRFH.sv64" = prefetch(1, 0, 0, 0, 64, 2, 8, 32, 0, 0);
+program PRFH_SV64_UXTW route "PRFH.sv64.uxtw" = prefetch(1, 0, 0, 0, 64, 2, 8, 32, 1, 0);
+program PRFH_SV64_SXTW route "PRFH.sv64.sxtw" = prefetch(1, 0, 0, 0, 64, 2, 8, 32, 1, 1);
+program PRFH_VI32 route "PRFH.vi32" = prefetch(1, 0, 0, 1, 32, 2, 4, 64, 0, 0);
+program PRFH_VI64 route "PRFH.vi64" = prefetch(1, 0, 0, 1, 64, 2, 8, 32, 0, 0);
+program PRFW_VL route "PRFW.vl" = prefetch(0, 1, 0, 0, 32, 4, 4, 64, 0, 0);
+program PRFW_SS route "PRFW.ss" = prefetch(0, 0, 1, 0, 32, 4, 4, 64, 0, 0);
+program PRFW_SV32_UXTW route "PRFW.sv32.uxtw" = prefetch(1, 0, 0, 0, 32, 4, 4, 64, 1, 0);
+program PRFW_SV32_SXTW route "PRFW.sv32.sxtw" = prefetch(1, 0, 0, 0, 32, 4, 4, 64, 1, 1);
+program PRFW_SV64 route "PRFW.sv64" = prefetch(1, 0, 0, 0, 64, 4, 8, 32, 0, 0);
+program PRFW_SV64_UXTW route "PRFW.sv64.uxtw" = prefetch(1, 0, 0, 0, 64, 4, 8, 32, 1, 0);
+program PRFW_SV64_SXTW route "PRFW.sv64.sxtw" = prefetch(1, 0, 0, 0, 64, 4, 8, 32, 1, 1);
+program PRFW_VI32 route "PRFW.vi32" = prefetch(1, 0, 0, 1, 32, 4, 4, 64, 0, 0);
+program PRFW_VI64 route "PRFW.vi64" = prefetch(1, 0, 0, 1, 64, 4, 8, 32, 0, 0);
+program PRFD_VL route "PRFD.vl" = prefetch(0, 1, 0, 0, 64, 8, 8, 32, 0, 0);
+program PRFD_SS route "PRFD.ss" = prefetch(0, 0, 1, 0, 64, 8, 8, 32, 0, 0);
+program PRFD_SV32_UXTW route "PRFD.sv32.uxtw" = prefetch(1, 0, 0, 0, 32, 8, 4, 64, 1, 0);
+program PRFD_SV32_SXTW route "PRFD.sv32.sxtw" = prefetch(1, 0, 0, 0, 32, 8, 4, 64, 1, 1);
+program PRFD_SV64 route "PRFD.sv64" = prefetch(1, 0, 0, 0, 64, 8, 8, 32, 0, 0);
+program PRFD_SV64_UXTW route "PRFD.sv64.uxtw" = prefetch(1, 0, 0, 0, 64, 8, 8, 32, 1, 0);
+program PRFD_SV64_SXTW route "PRFD.sv64.sxtw" = prefetch(1, 0, 0, 0, 64, 8, 8, 32, 1, 1);
+program PRFD_VI32 route "PRFD.vi32" = prefetch(1, 0, 0, 1, 32, 8, 4, 64, 0, 0);
+program PRFD_VI64 route "PRFD.vi64" = prefetch(1, 0, 0, 1, 64, 8, 8, 32, 0, 0);

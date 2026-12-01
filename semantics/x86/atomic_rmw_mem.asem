@@ -1,0 +1,144 @@
+language asem 1.0;
+module x86.atomic_rmw_mem;
+
+// AADD/AAND/AOR/AXOR (RAO-INT) are *weakly ordered*: the ISE specifies that
+// they are not ordered with respect to older or younger loads and stores, so
+// they carry no fence semantics of their own. `relaxed` is the ordering that
+// says so; `sequentially_consistent` claimed a barrier the instructions do not
+// provide, which would let a consumer drop a fence that is architecturally
+// required around them.
+atomic event x86_atomic_event {
+    memory_operand: 0;
+    ordering: relaxed;
+    unit: access;
+    scope: system;
+    domain: full_system;
+    interleaving: event_indivisible;
+    reservation: none;
+}
+
+template aadd() {
+    let addr = effective_address operand 0;
+    let value = read operand 1 : bits<dst_width>;
+    let old = atomic_rmw add(addr, value) using x86_atomic_event : bits<dst_width>;
+    finish fallthrough;
+}
+
+template aand() {
+    let addr = effective_address operand 0;
+    let value = read operand 1 : bits<dst_width>;
+    let old = atomic_rmw and(addr, value) using x86_atomic_event : bits<dst_width>;
+    finish fallthrough;
+}
+
+template aor() {
+    let addr = effective_address operand 0;
+    let value = read operand 1 : bits<dst_width>;
+    let old = atomic_rmw or(addr, value) using x86_atomic_event : bits<dst_width>;
+    finish fallthrough;
+}
+
+template axor() {
+    let addr = effective_address operand 0;
+    let value = read operand 1 : bits<dst_width>;
+    let old = atomic_rmw xor(addr, value) using x86_atomic_event : bits<dst_width>;
+    finish fallthrough;
+}
+
+// These route through the *ordinary* dispatcher, not `atomic_program_for`.
+// That dispatcher exists for LOCK-gated instructions: `lift_with_limits` only
+// consults it when the decoder saw an explicit LOCK prefix (or for XCHG with a
+// memory destination). RAO-INT carries no LOCK prefix -- it is unconditionally
+// atomic -- so an `atomic route` here registered these four programs somewhere
+// lift would never look, and the rows audited as unreachable natives with no
+// semantics at all. The atomicity is not lost by moving them: it lives in the
+// `AtomicRmw` event in the body, which is where it belongs for an instruction
+// whose indivisibility is not prefix-conditional.
+program AADD route "AADD" = aadd();
+program AAND route "AAND" = aand();
+program AOR route "AOR"  = aor();
+program AXOR route "AXOR" = axor();
+
+// RAO-INT ships two widths per operation. The memory operand is the
+// destination and is contracted `atomic`, which is what separates these from
+// an ordinary `nonatomic` read-modify-write store.
+form AADD_M32_R32 for AADD {
+    decoder "Aadd_m32_r32";
+    family legacy;
+    modes(16, 32, 64);
+    features(rao_int);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias atomic;
+}
+form AADD_M64_R64 for AADD {
+    decoder "Aadd_m64_r64";
+    family legacy;
+    modes(64);
+    features(rao_int);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias atomic;
+}
+form AAND_M32_R32 for AAND {
+    decoder "Aand_m32_r32";
+    family legacy;
+    modes(16, 32, 64);
+    features(rao_int);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias atomic;
+}
+form AAND_M64_R64 for AAND {
+    decoder "Aand_m64_r64";
+    family legacy;
+    modes(64);
+    features(rao_int);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias atomic;
+}
+form AOR_M32_R32 for AOR {
+    decoder "Aor_m32_r32";
+    family legacy;
+    modes(16, 32, 64);
+    features(rao_int);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias atomic;
+}
+form AOR_M64_R64 for AOR {
+    decoder "Aor_m64_r64";
+    family legacy;
+    modes(64);
+    features(rao_int);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias atomic;
+}
+form AXOR_M32_R32 for AXOR {
+    decoder "Axor_m32_r32";
+    family legacy;
+    modes(16, 32, 64);
+    features(rao_int);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias atomic;
+}
+form AXOR_M64_R64 for AXOR {
+    decoder "Axor_m64_r64";
+    family legacy;
+    modes(64);
+    features(rao_int);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias atomic;
+}

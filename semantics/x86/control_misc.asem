@@ -1,0 +1,149 @@
+language asem 1.0;
+module x86.control_misc;
+import "registers.asem";
+import "choices.asem";
+
+// ENTER imm16, imm8 — create a stack frame with `imm8 MOD 32` levels of
+// display. SDM Vol. 2A, ENTER:
+//
+//     NestingLevel <- Level MOD 32
+//     Push(BP/EBP/RBP); FrameTemp <- SP/ESP/RSP          (operand size)
+//     IF NestingLevel > 0 THEN
+//         FOR i <- 1 TO NestingLevel - 1:
+//             BP/EBP/RBP <- BP/EBP/RBP - OperandBytes      (stack size)
+//             Push([BP/EBP/RBP])                          (operand size)
+//         Push(FrameTemp)
+//     FI
+//     BP/EBP/RBP <- FrameTemp; SP/ESP/RSP <- SP/ESP/RSP - Size
+//
+// Two widths, as for PUSH/POP (`stack_push_pop.asem`). Every pushed slot, the
+// pointer delta per push, and the frame-pointer write are the operand size,
+// `dst_width`; the stack pointer and the display walk through the old frame
+// pointer are at the stack address size, `addr_width` (the mode's: ENTER pins
+// no address size, so a `67` prefix does not change it).
+template enter() {
+    transaction progressive;
+    let old_bp = read reg RBP : bits<dst_width>;
+    let stack_pointer = read reg stack_pointer : bits<addr_width>;
+    let slot_bytes = const shr(dst_width, 3) : bits<addr_width>;
+    // Push(BP). FrameTemp is the stack pointer *after* that push, so it is also
+    // the address the pushed value lands at.
+    let frame_temp = binop sub(stack_pointer, slot_bytes) : bits<addr_width>;
+    store(frame_temp, old_bp);
+
+    // The display walk reads the old frame pointer at the stack size. With a
+    // 64-bit operand that is the value just pushed (only long mode has one, and
+    // its stack size is 64 too); otherwise the operand-size read above may be
+    // narrower (`66 C8` in 32-bit mode pushes BP but walks EBP) or wider (a
+    // 32-bit operand on a 16-bit stack pushes EBP but walks BP), so it is read
+    // again at the stack size.
+    static if dst_width_eq(64) {
+        let frame_pointer = vec_resize unsigned(old_bp) from(dst_width) lanes(addr_width, 1);
+    } else {
+        let frame_pointer = read reg RBP : bits<addr_width>;
+    }
+
+    let raw_level = const imm_of_operand(1) : bits<addr_width>;
+    let level_mask = const 31 : bits<addr_width>;
+    let level = binop and(raw_level, level_mask) : bits<addr_width>;
+    let no_level = const 0 : bits<addr_width>;
+    let nested = cmp ne(level, no_level);
+
+    // The NestingLevel - 1 display pointers copied out of the caller's frame.
+    // NestingLevel is bounded by 31, so this is a bounded unroll with one
+    // guarded load/store pair per possible slot; the inactive slots perform no
+    // access and so cannot fault (the INCSSP probe idiom).
+    static for display_slot in 0 .. 31 {
+        let index = const add(lane, 1) : bits<addr_width>;
+        let active = cmp ugt(level, index);
+        let offset = const mul(add(lane, 1), shr(dst_width, 3)) : bits<addr_width>;
+        let source = binop sub(frame_pointer, offset) : bits<addr_width>;
+        let display = load_cond(source, active) : bits<dst_width>;
+        let destination = binop sub(frame_temp, offset) : bits<addr_width>;
+        store_cond(destination, display, active);
+    }
+
+    // FrameTemp as an operand-size value: the pushed copy and the new frame
+    // pointer. In long mode the stack pointer is 64 bits, and a 16-bit operand
+    // keeps its low word (`FrameTemp <- SP`). Outside it the operand may be
+    // wider than the 16-bit stack pointer — a 32-bit operand on a 16-bit stack
+    // takes `FrameTemp <- ESP`, whose upper half the push left untouched — so
+    // the stack-size result is merged over the operand-size stack register.
+    // `high_half` is ESP[31:16] exactly then, and zero whenever the stack is at
+    // least as wide as the operand.
+    static if long_mode {
+        let frame_value = vec_resize unsigned(frame_temp) from(addr_width) lanes(dst_width, 1);
+    } else {
+        let operand_stack = read reg RSP : bits<dst_width>;
+        let high_mask = const sub(0, shl(1, addr_width)) : bits<dst_width>;
+        let high_half = binop and(operand_stack, high_mask) : bits<dst_width>;
+        let low_half = vec_resize unsigned(frame_temp) from(addr_width) lanes(dst_width, 1);
+        let frame_value = binop or(high_half, low_half) : bits<dst_width>;
+    }
+
+    // Push(FrameTemp), which happens only when NestingLevel > 0. After the
+    // NestingLevel - 1 display pushes the stack pointer is
+    // FrameTemp - OperandBytes*(level-1), so this slot is FrameTemp -
+    // OperandBytes*level.
+    let frame_offset = binop mul(level, slot_bytes) : bits<addr_width>;
+    let frame_slot = binop sub(frame_temp, frame_offset) : bits<addr_width>;
+    store_cond(frame_slot, frame_value, nested);
+
+    let frame_size = const imm_of_operand(0) : bits<addr_width>;
+    // `frame_slot` is the stack pointer after every push: FrameTemp when level
+    // is 0, since `frame_offset` is then 0 as well.
+    let new_stack_pointer = binop sub(frame_slot, frame_size) : bits<addr_width>;
+
+    // The final stack top. The SDM pseudocode performs no access there, but
+    // Intel processors fault (#SS/#PF) when the byte at the new stack pointer
+    // is not writable, even with nothing pushed to it; the 32-bit host
+    // differential observes this on Arrow Lake. Whether that probe happens is
+    // an implementation-defined machine-profile choice (key 8850; Branch
+    // range 8850-8899): 1 probes, 0 performs no access. The probe is a
+    // write probe: it faults exactly as a one-byte store would and changes
+    // no memory. Commit RBP and RSP only after the probe succeeds.
+    let probes_top = choose ENTER_PROBES_STACK_TOP;
+    probe_write(new_stack_pointer, probes_top) : bits<8>;
+    write reg RBP <- frame_value : bits<dst_width>;
+    write reg stack_pointer <- new_stack_pointer : bits<addr_width>;
+    finish fallthrough;
+}
+
+program ENTER route "ENTER" = enter();
+
+// Every operand size is admitted in every mode that encodes it: `enter()`
+// sizes its slots from the operand size and its stack arithmetic from the
+// mode's stack size. `Enterw` exists in 64-bit mode as well (`66 C8`).
+form ENTER_W_IMM16_IMM8 for ENTER {
+    decoder "Enterw_imm16_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering stack_frame_enter;
+    operand 0 read imm any : bits<16>;
+    operand 1 read imm any : bits<8>;
+    implicit "RBP" reg read_write gpr : bits<16>;
+}
+form ENTER_D_IMM16_IMM8 for ENTER {
+    decoder "Enterd_imm16_imm8";
+    family legacy;
+    modes(16, 32);
+    lowering stack_frame_enter;
+    operand 0 read imm any : bits<16>;
+    operand 1 read imm any : bits<8>;
+    implicit "RBP" reg read_write gpr : bits<32>;
+}
+form ENTER_Q_IMM16_IMM8 for ENTER {
+    decoder "Enterq_imm16_imm8";
+    family legacy;
+    modes(64);
+    lowering stack_frame_enter;
+    operand 0 read imm any : bits<16> value zero_extend to bits<64>;
+    operand 1 read imm any : bits<8> value zero_extend to bits<64>;
+    implicit "RBP" reg read_write gpr : bits<64>;
+    // The stack pointer is reached through `stack_pointer`, the architecture's
+    // canonical stack reference, not through a named RSP register, so it is not
+    // declared as a named implicit here (compare LEAVE, whose program does name
+    // RSP directly). The same holds for the narrower forms, whose extra
+    // operand-size read of the stack register outside long mode is the same
+    // register the stack reference already names.
+}

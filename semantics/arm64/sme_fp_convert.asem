@@ -1,0 +1,376 @@
+language asem 1.0;
+module arm64.sme_fp_convert;
+// SME2 multi-vector FP conversions: FCVT/FCVTN (FP32 -> FP16), FCVT/FCVTL
+// (FP16 -> FP32), BFCVT/BFCVTN (FP32 -> BF16), SCVTF/UCVTF, FCVTZS/FCVTZU,
+// FRINTN/FRINTP/FRINTM/FRINTA over two- and four-register groups, and the
+// SVE2.3 FCVTZSN/FCVTZUN interleaving narrows.
+// https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+//
+// The numeric primitives use the guest's effective SME2 Z-result controls
+// (ignoring AHP). Each element's ARM cumulative status is recorded in a
+// per-destination trace; the effects binding resolves access and enabled
+// exceptions from those ordered records before any destination commits, and
+// returns the FPSR bits to accumulate.
+import "sme_arith_common.asem";
+import "sve_common.asem";
+
+// Inputs: operation, VL, destination/source element widths, packed group
+// shape, effective FPCR, four captured sources, four old destinations and
+// four destination-major ARM status traces (unused inputs are zero). Returns
+// the cumulative FPSR mask or raises the guest exception before commit.
+opaque intrinsic convert_effects {
+    identity: "aarch64.sme.fp.convert.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, registers, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// The same contract for the SVE2.3 FCVTZSN/FCVTZUN forms.
+opaque intrinsic v23_convert_effects {
+    identity: "aarch64.sve.v23.fp.convert.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, registers, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// FP32 `input` -> BF16 `converted` under the effective controls `fpcr`
+// (`ah`, `fiz`, `fz`, `dn`, `rmode`), with the ARM cumulative `status`.
+// Every source classification precedes rounding or flushing.
+fragment fp32_to_bf16(input: value, fpcr: value, ah: value, fiz: value, fz: value, dn: value, rmode: value) -> (converted, status) {
+    let zero = const 0 : bits<32>;
+    let k = const 2147483647 : bits<32>;
+    let magnitude = binop and(input, k) : bits<32>;
+    let k = const 8388607 : bits<32>;
+    let fraction = binop and(magnitude, k) : bits<32>;
+    let k = const 2139095040 : bits<32>;
+    let exponent = binop and(magnitude, k) : bits<32>;
+    let sign = vec_extract(input, 31) : bits<1>;
+    let is_zero = cmp eq(magnitude, zero);
+    let is_nan = cmp ugt(magnitude, k);
+    // A NaN whose quiet bit is clear is signalling and raises Invalid Operation.
+    let signalling = vec_extract(input, 22) : bits<1>;
+    let k = const 1 : bits<1>;
+    let signalling = binop xor(signalling, k) : bits<1>;
+    let signalling = binop and(signalling, is_nan) : bits<1>;
+    let k = const 8388608 : bits<32>;
+    let denormal = cmp ult(magnitude, k);
+    let nonzero_magnitude = cmp ne(magnitude, zero);
+    let denormal = binop and(denormal, nonzero_magnitude) : bits<1>;
+    // AH, FIZ and FZ each flush a denormal input to a signed zero.
+    let flush = binop or(ah, fiz) : bits<1>;
+    let flush = binop or(flush, fz) : bits<1>;
+    let flush = binop and(flush, denormal) : bits<1>;
+    let k = const 2147483648 : bits<32>;
+    let operand = binop and(input, k) : bits<32>;
+    let operand = select(flush, operand, input);
+    let k = const 2147483647 : bits<32>;
+    let operand_magnitude = binop and(operand, k) : bits<32>;
+    let k = const 16 : bits<32>;
+    let truncated = binop lshr(operand, k) : bits<32>;
+    let k = const 65535 : bits<32>;
+    let dropped = binop and(operand_magnitude, k) : bits<32>;
+    let inexact = cmp ne(dropped, zero);
+    let lsb = vec_extract(truncated, 0) : bits<1>;
+    let k = const 32768 : bits<32>;
+    let tie = cmp eq(dropped, k);
+    let above_half = cmp ugt(dropped, k);
+    let nearest_up = binop and(tie, lsb) : bits<1>;
+    let nearest_up = binop or(nearest_up, above_half) : bits<1>;
+    let k = const 0 : bits<32>;
+    let mode_nearest = cmp eq(rmode, k);
+    // Round towards +Inf increments positive inexact values and towards -Inf
+    // increments negative ones; towards zero never increments.
+    let k = const 1 : bits<1>;
+    let increment = binop xor(sign, k) : bits<1>;
+    let increment = binop and(increment, inexact) : bits<1>;
+    let k = const 1 : bits<32>;
+    let mode_directed = cmp eq(rmode, k);
+    let increment = binop and(increment, mode_directed) : bits<1>;
+    let mode_down = binop and(sign, inexact) : bits<1>;
+    let k = const 2 : bits<32>;
+    let mode_minus = cmp eq(rmode, k);
+    let mode_down = binop and(mode_down, mode_minus) : bits<1>;
+    let increment = binop or(increment, mode_down) : bits<1>;
+    let increment = select(mode_nearest, nearest_up, increment);
+    let increment = zext(increment) : bits<32>;
+    let rounded = binop add(truncated, increment) : bits<32>;
+    let k = const 2139095040 : bits<32>;
+    let finite = cmp ult(magnitude, k);
+    let inexact = binop and(inexact, finite) : bits<1>;
+    let k = const 32767 : bits<32>;
+    let overflow = binop and(rounded, k) : bits<32>;
+    let k = const 32640 : bits<32>;
+    let overflow = cmp eq(overflow, k);
+    let overflow = binop and(overflow, finite) : bits<1>;
+    // Underflow is signalled for a tiny result that is inexact, or always
+    // when the exception is trapped (UFE).
+    let k = const 8388608 : bits<32>;
+    let underflow = cmp ult(operand_magnitude, k);
+    let nonzero = cmp ne(operand_magnitude, zero);
+    let underflow = binop and(underflow, nonzero) : bits<1>;
+    let ufe = vec_extract(fpcr, 11) : bits<1>;
+    let ufe = binop or(ufe, inexact) : bits<1>;
+    let underflow = binop and(underflow, ufe) : bits<1>;
+    // NaN: the default NaN under DN (negative under AH), otherwise the quieted
+    // input truncated to BF16.
+    let k = const 16 : bits<32>;
+    let quieted = binop lshr(input, k) : bits<32>;
+    let k = const 64 : bits<32>;
+    let quieted = binop or(quieted, k) : bits<32>;
+    let default_nan = zext(ah) : bits<32>;
+    let k = const 15 : bits<32>;
+    let default_nan = binop shl(default_nan, k) : bits<32>;
+    let k = const 32704 : bits<32>;
+    let default_nan = binop or(default_nan, k) : bits<32>;
+    let quieted = select(dn, default_nan, quieted);
+    let rounded = select(is_nan, quieted, rounded);
+    let converted = trunc(rounded) : bits<16>;
+    // Cumulative status: IOC, IXC, OFC|IXC, UFC, then IDC; AH suppresses all.
+    let status = const 0 : bits<32>;
+    let k = const 1 : bits<32>;
+    let flag = select(signalling, k, zero);
+    let status = binop or(status, flag) : bits<32>;
+    let k = const 16 : bits<32>;
+    let flag = select(inexact, k, zero);
+    let status = binop or(status, flag) : bits<32>;
+    let k = const 20 : bits<32>;
+    let flag = select(overflow, k, zero);
+    let status = binop or(status, flag) : bits<32>;
+    let k = const 8 : bits<32>;
+    let flag = select(underflow, k, zero);
+    let status = binop or(status, flag) : bits<32>;
+    let denormal = binop and(denormal, fz) : bits<1>;
+    let k = const 128 : bits<32>;
+    let flag = select(denormal, k, zero);
+    let status = binop or(status, flag) : bits<32>;
+    let status = select(ah, zero, status);
+}
+
+// `operation` is the effects-binding selector: 0 convert, 1 BF16, 2/3
+// signed/unsigned integer to FP, 4/5 FP to signed/unsigned integer, 6..9
+// round to integral (nearest, +Inf, -Inf, away). Exactly one of the kind
+// flags is set: `convert` (FP width change), `bfloat`, `int_to_fp`,
+// `fp_to_int` (truncating, `S` signedness) or `round_int` (operator `O`
+// rounding in static mode `R`).
+// `interleaved` forms take element i from/to member i % group; `half` adds the
+// F16F16 requirement; `v23` forms resolve access from the instruction word.
+// `trace_bits` is the per-destination status trace width.
+template fp_group_convert<S: signedness, R: round, O: fp_unop>(operation: width, convert: width, bfloat: width, int_to_fp: width, fp_to_int: width, round_int: width, destinations: width, sources: width, bits: width, source_bits: width, interleaved: width, half: width, v23: width, trace_bits: width) @identity("aarch64.sme.fp.convert.group") @no_hoist {
+    static if v23 {
+        let word = const insn_word : bits<32>;
+        let streaming = read reg SM : bits<1>;
+        opaque (vl) = v23_access(word, streaming) : bits<16>;
+        let bound = const 128 : bits<16>;
+        let vl = binop umax(vl, bound) : bits<16>;
+        let bound = const 2048 : bits<16>;
+        let vl = binop umin(vl, bound) : bits<16>;
+    } else {
+        // Requirements: streaming | SME2 (66), plus F16F16 (322).
+        static if half {
+            expand sme_access(322, 16) -> (vl);
+        } else {
+            expand sme_access(66, 8) -> (vl);
+        }
+    }
+    let elements = const bits : bits<16>;
+    let elements = binop udiv(vl, elements) : bits<16>;
+    let source_elements = const source_bits : bits<16>;
+    let source_elements = binop udiv(vl, source_elements) : bits<16>;
+    let zero = const 0 : bits<bits>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 0x5356455a45524f55 : bits<1>;
+    let fpcr = read reg FPCR : bits<32>;
+    opaque (fpcr) = bfloat_controls(fpcr) : bits<32>;
+    static if bfloat {
+        let ah = vec_extract(fpcr, 1) : bits<1>;
+        let fiz = vec_extract(fpcr, 0) : bits<1>;
+        let fz = vec_extract(fpcr, 24) : bits<1>;
+        let dn = vec_extract(fpcr, 25) : bits<1>;
+        let nep = vec_extract(fpcr, 2) : bits<1>;
+        // FPCR.RMode, overridden to round-to-nearest under AH.
+        let rmode = const 22 : bits<32>;
+        let rmode = binop lshr(fpcr, rmode) : bits<32>;
+        let rmode_mask = const 3 : bits<32>;
+        let rmode = binop and(rmode, rmode_mask) : bits<32>;
+        let nearest = const 0 : bits<32>;
+        let rmode = select(ah, nearest, rmode);
+    }
+    static for r in {0 .. 4} {
+        let trace[r] = const 0 : bits<trace_bits>;
+    }
+    static for r in {0 .. sources} {
+        let source[r] = read operand add(destinations, r) : bits<2048>;
+    }
+    static for r in {0 .. destinations} {
+        let old[r] = read operand r : bits<2048>;
+        let result[r] = snapshot(old[r]) : bits<2048>;
+        static for lane in 0 .. div(2048, bits) {
+            let lane_number = const lane : bits<16>;
+            static if lit(div(bits, source_bits)) {
+                static if lit(sub(bits, source_bits)) {
+                    // Widening: each source register feeds two results.
+                    static if interleaved {
+                        let index = const 2 : bits<16>;
+                        let index = binop mul(lane_number, index) : bits<16>;
+                        let member = const r : bits<16>;
+                        let index = binop add(index, member) : bits<16>;
+                    } else {
+                        let index = const r : bits<16>;
+                        let index = binop mul(index, elements) : bits<16>;
+                        let index = binop add(index, lane_number) : bits<16>;
+                    }
+                    let group = snapshot(source[div(r, 2)]) : bits<2048>;
+                } else {
+                    let index = snapshot(lane_number) : bits<16>;
+                    let group = snapshot(source[r]) : bits<2048>;
+                }
+            } else {
+                // Narrowing: the group's members are concatenated, or
+                // interleaved element by element.
+                static if interleaved {
+                    let members = const sources : bits<16>;
+                    let member = binop urem(lane_number, members) : bits<16>;
+                    let index = binop udiv(lane_number, members) : bits<16>;
+                } else {
+                    let member = binop udiv(lane_number, source_elements) : bits<16>;
+                    let index = binop urem(lane_number, source_elements) : bits<16>;
+                }
+                let group = snapshot(source[0]) : bits<2048>;
+                static for k in {1 .. sources} {
+                    let number = const k : bits<16>;
+                    let is_member = cmp eq(member, number);
+                    let group = select(is_member, source[k], group);
+                }
+            }
+            expand storage_element(group, index, source_bits, 4) -> (input);
+            static if bfloat {
+                expand fp32_to_bf16(input, fpcr, ah, fiz, fz, dn, rmode) -> (value, status);
+            }
+            static if convert {
+                let value = fp_convert_ex(input) from bits<source_bits> to bits<bits> round(control_reg FPCR) status(status);
+            }
+            static if int_to_fp {
+                let value = int_to_fp_ex S(input) : bits<bits> round(control_reg FPCR) status(status);
+            }
+            static if fp_to_int {
+                let value = fp_to_int_ex S(input) : bits<bits> round(static zero) status(status);
+            }
+            static if round_int {
+                let value = fp_unop_ex O(input) : bits<bits> round(static R) status(status);
+                // Round to integral never reports Inexact.
+                let inexact_mask = const 0xffffffef : bits<32>;
+                let status = binop and(status, inexact_mask) : bits<32>;
+            }
+            let lane_number = const lane : bits<16>;
+            static if bfloat {
+                let record = snapshot(status) : bits<32>;
+            } else {
+                // Keep IOC..IXC; move the input-denormal flag (bit 5) to IDC.
+                let mask = const 31 : bits<32>;
+                let record = binop and(status, mask) : bits<32>;
+                let mask = const 32 : bits<32>;
+                let denormal = binop and(status, mask) : bits<32>;
+                let mask = const 2 : bits<32>;
+                let denormal = binop shl(denormal, mask) : bits<32>;
+                let record = binop or(record, denormal) : bits<32>;
+            }
+            let active = cmp ult(lane_number, elements);
+            let inactive = const 0 : bits<32>;
+            let record = select(active, record, inactive);
+            let trace[r] = vec_insert(trace[r], record, lane);
+            let upper = vec_extract(old[r], lane) : bits<elem_bits>;
+            let upper = select(zero_upper, zero, upper);
+            let value = select(active, value, upper);
+            let result[r] = vec_insert(result[r], value, lane);
+        }
+    }
+    // Unused inputs are zero so one guest contract serves every form.
+    static for r in {sources .. 4} {
+        let source[r] = const 0 : bits<2048>;
+    }
+    static for r in {destinations .. 4} {
+        let old[r] = const 0 : bits<2048>;
+    }
+    let selector = const operation : bits<8>;
+    let destination_bits = const bits : bits<16>;
+    let source_width = const source_bits : bits<16>;
+    let shape = const add(add(shl(destinations, 8), sources), shl(interleaved, 16)) : bits<32>;
+    static if v23 {
+        opaque (fpsr_mask) = v23_convert_effects(selector, vl, destination_bits, source_width, shape, fpcr, source[0], source[1], source[2], source[3], old[0], old[1], old[2], old[3], trace[0], trace[1], trace[2], trace[3]) : bits<32>;
+    } else {
+        opaque (fpsr_mask) = convert_effects(selector, vl, destination_bits, source_width, shape, fpcr, source[0], source[1], source[2], source[3], old[0], old[1], old[2], old[3], trace[0], trace[1], trace[2], trace[3]) : bits<32>;
+    }
+    let fpsr = read reg FPSR : bits<32>;
+    let fpsr = binop or(fpsr, fpsr_mask) : bits<32>;
+    write reg FPSR <- fpsr : bits<32>;
+    static for r in {0 .. destinations} {
+        write operand r <- result[r];
+    }
+    finish fallthrough;
+}
+
+// FP32 -> FP16 (FCVT consecutive, FCVTN interleaved) and FP16 -> FP32.
+program FCVT_H_S route "FCVT.h.s" = fp_group_convert<signed, nearest, round_nearest>(0, 1, 0, 0, 0, 0, 1, 2, 16, 32, 0, 0, 0, 4096);
+program FCVTN_H_S route "FCVTN.h.s" = fp_group_convert<signed, nearest, round_nearest>(0, 1, 0, 0, 0, 0, 1, 2, 16, 32, 1, 1, 0, 4096);
+program FCVT_S_H route "FCVT.s.h" = fp_group_convert<signed, nearest, round_nearest>(0, 1, 0, 0, 0, 0, 2, 1, 32, 16, 0, 1, 0, 4096);
+program FCVTL_S_H route "FCVTL.s.h" = fp_group_convert<signed, nearest, round_nearest>(0, 1, 0, 0, 0, 0, 2, 1, 32, 16, 1, 1, 0, 4096);
+// FP32 -> BF16.
+program BFCVT route "BFCVT" = fp_group_convert<signed, nearest, round_nearest>(1, 0, 1, 0, 0, 0, 1, 2, 16, 32, 0, 0, 0, 4096);
+program BFCVTN route "BFCVTN" = fp_group_convert<signed, nearest, round_nearest>(1, 0, 1, 0, 0, 0, 1, 2, 16, 32, 1, 1, 0, 4096);
+// Same-width integer <-> FP and round to integral, two- and four-register.
+program SCVTF_X2 route "SCVTF.x2" = fp_group_convert<signed, nearest, round_nearest>(2, 0, 0, 1, 0, 0, 2, 2, 32, 32, 0, 0, 0, 4096);
+program SCVTF_X4 route "SCVTF.x4" = fp_group_convert<signed, nearest, round_nearest>(2, 0, 0, 1, 0, 0, 4, 4, 32, 32, 0, 0, 0, 4096);
+program UCVTF_X2 route "UCVTF.x2" = fp_group_convert<unsigned, nearest, round_nearest>(3, 0, 0, 1, 0, 0, 2, 2, 32, 32, 0, 0, 0, 4096);
+program UCVTF_X4 route "UCVTF.x4" = fp_group_convert<unsigned, nearest, round_nearest>(3, 0, 0, 1, 0, 0, 4, 4, 32, 32, 0, 0, 0, 4096);
+program FCVTZS_X2 route "FCVTZS.x2" = fp_group_convert<signed, nearest, round_nearest>(4, 0, 0, 0, 1, 0, 2, 2, 32, 32, 0, 0, 0, 4096);
+program FCVTZS_X4 route "FCVTZS.x4" = fp_group_convert<signed, nearest, round_nearest>(4, 0, 0, 0, 1, 0, 4, 4, 32, 32, 0, 0, 0, 4096);
+program FCVTZU_X2 route "FCVTZU.x2" = fp_group_convert<unsigned, nearest, round_nearest>(5, 0, 0, 0, 1, 0, 2, 2, 32, 32, 0, 0, 0, 4096);
+program FCVTZU_X4 route "FCVTZU.x4" = fp_group_convert<unsigned, nearest, round_nearest>(5, 0, 0, 0, 1, 0, 4, 4, 32, 32, 0, 0, 0, 4096);
+program FRINTN_X2 route "FRINTN.x2" = fp_group_convert<signed, nearest, round_nearest>(6, 0, 0, 0, 0, 1, 2, 2, 32, 32, 0, 0, 0, 4096);
+program FRINTN_X4 route "FRINTN.x4" = fp_group_convert<signed, nearest, round_nearest>(6, 0, 0, 0, 0, 1, 4, 4, 32, 32, 0, 0, 0, 4096);
+program FRINTP_X2 route "FRINTP.x2" = fp_group_convert<signed, up, round_up>(7, 0, 0, 0, 0, 1, 2, 2, 32, 32, 0, 0, 0, 4096);
+program FRINTP_X4 route "FRINTP.x4" = fp_group_convert<signed, up, round_up>(7, 0, 0, 0, 0, 1, 4, 4, 32, 32, 0, 0, 0, 4096);
+program FRINTM_X2 route "FRINTM.x2" = fp_group_convert<signed, down, round_down>(8, 0, 0, 0, 0, 1, 2, 2, 32, 32, 0, 0, 0, 4096);
+program FRINTM_X4 route "FRINTM.x4" = fp_group_convert<signed, down, round_down>(8, 0, 0, 0, 0, 1, 4, 4, 32, 32, 0, 0, 0, 4096);
+program FRINTA_X2 route "FRINTA.x2" = fp_group_convert<signed, nearest_away, round_nearest_away>(9, 0, 0, 0, 0, 1, 2, 2, 32, 32, 0, 0, 0, 4096);
+program FRINTA_X4 route "FRINTA.x4" = fp_group_convert<signed, nearest_away, round_nearest_away>(9, 0, 0, 0, 0, 1, 4, 4, 32, 32, 0, 0, 0, 4096);
+// SVE2.3 FCVTZSN/FCVTZUN: two interleaved sources, truncating, narrowing.
+program FCVTZSN_B route "FCVTZSN.b" = fp_group_convert<signed, nearest, round_nearest>(4, 0, 0, 0, 1, 0, 1, 2, 8, 16, 1, 0, 1, 8192);
+program FCVTZSN_H route "FCVTZSN.h" = fp_group_convert<signed, nearest, round_nearest>(4, 0, 0, 0, 1, 0, 1, 2, 16, 32, 1, 0, 1, 4096);
+program FCVTZSN_S route "FCVTZSN.s" = fp_group_convert<signed, nearest, round_nearest>(4, 0, 0, 0, 1, 0, 1, 2, 32, 64, 1, 0, 1, 4096);
+program FCVTZUN_B route "FCVTZUN.b" = fp_group_convert<unsigned, nearest, round_nearest>(5, 0, 0, 0, 1, 0, 1, 2, 8, 16, 1, 0, 1, 8192);
+program FCVTZUN_H route "FCVTZUN.h" = fp_group_convert<unsigned, nearest, round_nearest>(5, 0, 0, 0, 1, 0, 1, 2, 16, 32, 1, 0, 1, 4096);
+program FCVTZUN_S route "FCVTZUN.s" = fp_group_convert<unsigned, nearest, round_nearest>(5, 0, 0, 0, 1, 0, 1, 2, 32, 64, 1, 0, 1, 4096);

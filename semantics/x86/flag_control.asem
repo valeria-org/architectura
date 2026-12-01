@@ -1,0 +1,64 @@
+language asem 1.0;
+module x86.flag_control;
+import "registers.asem";
+
+// DF is a direct one-bit flag-register write, not a conceptual Asem flag.
+
+template set_carry(value: width) {
+    let bit = const value : bits<1>;
+    write flag carry <- bit;
+    finish fallthrough;
+}
+
+template complement_carry() {
+    let carry = read flag carry;
+    let one   = const 1 : bits<1>;
+    let bit   = binop xor(carry, one) : bits<1>;
+    write flag carry <- bit;
+    finish fallthrough;
+}
+
+template set_direction(value: width) {
+    let bit = const value : bits<1>;
+    write reg DF <- bit : bits<1>;
+    finish fallthrough;
+}
+
+program CLC route "CLC" = set_carry(0);
+program STC route "STC" = set_carry(1);
+program CMC route "CMC" = complement_carry();
+program CLD route "CLD" = set_direction(0);
+program STD route "STD" = set_direction(1);
+
+form CLC for CLC {
+    decoder "Clc";
+    family legacy;
+    modes(16, 32, 64);
+    lowering flag_control;
+}
+form STC for STC {
+    decoder "Stc";
+    family legacy;
+    modes(16, 32, 64);
+    lowering flag_control;
+}
+form CMC for CMC {
+    decoder "Cmc";
+    family legacy;
+    modes(16, 32, 64);
+    lowering flag_control;
+}
+form CLD for CLD {
+    decoder "Cld";
+    family legacy;
+    modes(16, 32, 64);
+    lowering flag_control;
+    implicit "DF" flag write : bits<1>;
+}
+form STD for STD {
+    decoder "Std";
+    family legacy;
+    modes(16, 32, 64);
+    lowering flag_control;
+    implicit "DF" flag write : bits<1>;
+}

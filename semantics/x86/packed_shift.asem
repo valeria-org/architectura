@@ -1,0 +1,265 @@
+language asem 1.0;
+module x86.packed_shift;
+
+// SSE packed shifts. These templates follow the retired explicit
+// `packed_shift!`/`packed_ashift!` streams in archsem-x86/src/programs.rs,
+// including the immediate-versus-vector count specialization, the
+// out-of-range count selects, and the non-sequential safe-count slot.
+// They deviate from those streams in one place: the register-count range check
+// is made against the full low quadword of the count operand (SDM), not against
+// its low element only.
+
+template packed_shift<Op: binop>(elem_bits: width, lane_count: width) {
+    let source = read operand 0 : bits<128>;
+    let count_source = read operand 1 : bits<128>;
+    let result = const 0 : bits<128>;
+    static if operand_is_immediate(1) {
+        let count = const imm_of_operand(1) : bits<elem_bits>;
+        let count_wide = const imm_of_operand(1) : bits<64>;
+    } else {
+        let count = vec_extract(count_source, 0) : bits<elem_bits>;
+        let count_wide = vec_extract(count_source, 0) : bits<64>;
+    }
+    // The SDM range check reads the whole low quadword of the count operand, not
+    // just its low element: any count >= the element width shifts every lane out.
+    // `in_range` is therefore the quadword predicate and decides each lane's
+    // result. `safe_count` needs its own element-width compare so the verifier
+    // can still discharge `ShiftCountBelowWidth`; when `in_range` holds the two
+    // agree, and when it does not the shifted value is discarded anyway.
+    let bound = const elem_bits : bits<64>;
+    let in_range = cmp ult(count_wide, bound);
+    let zero = const 0 : bits<elem_bits>;
+    let bound_low = const elem_bits : bits<elem_bits>;
+    let count_ok = cmp ult(count, bound_low);
+    let safe_count = select(count_ok, count, zero);
+    static for lane in 0 .. lane_count {
+        let element = vec_extract(source, lane) : bits<elem_bits>;
+        let shifted = binop Op(element, safe_count) : bits<elem_bits>;
+        let selected = select(in_range, shifted, zero);
+        let result = vec_insert(result, selected, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template packed_ashift(elem_bits: width, sign_fill: width, lane_count: width) {
+    let source = read operand 0 : bits<128>;
+    let count_source = read operand 1 : bits<128>;
+    let result = const 0 : bits<128>;
+    static if operand_is_immediate(1) {
+        let count = const imm_of_operand(1) : bits<elem_bits>;
+        let count_wide = const imm_of_operand(1) : bits<64>;
+    } else {
+        let count = vec_extract(count_source, 0) : bits<elem_bits>;
+        let count_wide = vec_extract(count_source, 0) : bits<64>;
+    }
+    // Whole-quadword range check; see `packed_shift`, including why the sanitized
+    // count keeps its own element-width compare. Out of range fills with the sign
+    // bit rather than zero.
+    let bound = const elem_bits : bits<64>;
+    let in_range = cmp ult(count_wide, bound);
+    let sign_shift = const sign_fill : bits<elem_bits>;
+    let bound_low = const elem_bits : bits<elem_bits>;
+    let count_ok = cmp ult(count, bound_low);
+    let safe_count = const 0 : bits<elem_bits>;
+    let safe_count = select(count_ok, count, safe_count);
+    static for lane in 0 .. lane_count {
+        let element = vec_extract(source, lane) : bits<elem_bits>;
+        let shifted = binop ashr(element, safe_count) : bits<elem_bits>;
+        let sign_filled = binop ashr(element, sign_shift) : bits<elem_bits>;
+        let selected = select(in_range, shifted, sign_filled);
+        let result = vec_insert(result, selected, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// `PSLLDQ`/`PSRLDQ` shift the whole 128-bit register by an immediate byte
+// count. The immediate is converted to bits before the bounds check, exactly
+// as in the handwritten `byte_shift_dq!` stream.
+template byte_shift_dq<Op: binop>() {
+    let source = read operand 0 : bits<128>;
+    let count = const mul(imm_of_operand(1), 8) : bits<128>;
+    let bound = const 128 : bits<128>;
+    let in_range = cmp ult(count, bound);
+    let zero = const 0 : bits<128>;
+    let safe_count = select(in_range, count, zero);
+    let shifted = binop Op(source, safe_count) : bits<128>;
+    let result = select(in_range, shifted, zero);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program PSLLW route "PSLLW"  = packed_shift<shl>(16, 8);
+program PSLLD route "PSLLD"  = packed_shift<shl>(32, 4);
+program PSLLQ route "PSLLQ"  = packed_shift<shl>(64, 2);
+program PSRLW route "PSRLW"  = packed_shift<lshr>(16, 8);
+program PSRLD route "PSRLD"  = packed_shift<lshr>(32, 4);
+program PSRLQ route "PSRLQ"  = packed_shift<lshr>(64, 2);
+program PSRAW route "PSRAW"  = packed_ashift(16, 15, 8);
+program PSRAD route "PSRAD"  = packed_ashift(32, 31, 4);
+program PSLLDQ  route "PSLLDQ" = byte_shift_dq<shl>();
+program PSRLDQ  route "PSRLDQ" = byte_shift_dq<lshr>();
+
+form PSLLW_XMM_IMM8 for PSLLW {
+    decoder "Psllw_xmm_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_shift;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read imm any : bits<8> value zero_extend to bits<128>;
+}
+form PSLLD_XMM_IMM8 for PSLLD {
+    decoder "Pslld_xmm_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_shift;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read imm any : bits<8> value zero_extend to bits<128>;
+}
+form PSLLQ_XMM_IMM8 for PSLLQ {
+    decoder "Psllq_xmm_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_shift;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read imm any : bits<8> value zero_extend to bits<128>;
+}
+form PSRLW_XMM_IMM8 for PSRLW {
+    decoder "Psrlw_xmm_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_shift;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read imm any : bits<8> value zero_extend to bits<128>;
+}
+form PSRLD_XMM_IMM8 for PSRLD {
+    decoder "Psrld_xmm_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_shift;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read imm any : bits<8> value zero_extend to bits<128>;
+}
+form PSRLQ_XMM_IMM8 for PSRLQ {
+    decoder "Psrlq_xmm_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_shift;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read imm any : bits<8> value zero_extend to bits<128>;
+}
+form PSRAW_XMM_IMM8 for PSRAW {
+    decoder "Psraw_xmm_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_shift;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read imm any : bits<8> value zero_extend to bits<128>;
+}
+form PSRAD_XMM_IMM8 for PSRAD {
+    decoder "Psrad_xmm_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_shift;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read imm any : bits<8> value zero_extend to bits<128>;
+}
+form PSLLDQ_XMM_IMM8 for PSLLDQ {
+    decoder "Pslldq_xmm_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_shift;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read imm any : bits<8> value zero_extend to bits<128>;
+}
+form PSRLDQ_XMM_IMM8 for PSRLDQ {
+    decoder "Psrldq_xmm_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_shift;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read imm any : bits<8> value zero_extend to bits<128>;
+}
+form PSRLW_XMM_XMMM128 for PSRLW {
+    decoder "Psrlw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_shift;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PSRLD_XMM_XMMM128 for PSRLD {
+    decoder "Psrld_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_shift;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PSRLQ_XMM_XMMM128 for PSRLQ {
+    decoder "Psrlq_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_shift;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PSRAW_XMM_XMMM128 for PSRAW {
+    decoder "Psraw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_shift;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PSRAD_XMM_XMMM128 for PSRAD {
+    decoder "Psrad_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_shift;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PSLLW_XMM_XMMM128 for PSLLW {
+    decoder "Psllw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_shift;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PSLLD_XMM_XMMM128 for PSLLD {
+    decoder "Pslld_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_shift;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PSLLQ_XMM_XMMM128 for PSLLQ {
+    decoder "Psllq_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_shift;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}

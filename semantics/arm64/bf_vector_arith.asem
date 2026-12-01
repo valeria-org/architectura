@@ -1,0 +1,459 @@
+language asem 1.0;
+module arm64.bf_vector_arith;
+import "sve_common.asem";
+import "fp_common.asem";
+
+// BF16 vector arithmetic and the FP16/BF16 widening multiply-accumulates:
+// AdvSIMD BFDOT/BFMMLA/BFMLALB/BFMLALT and FMLAL/FMLAL2/FMLSL/FMLSL2 (vector
+// and indexed); SVE BFADD/BFSUB/BFMUL/BFMAX/BFMIN/BFMAXNM/BFMINNM/BFMLA/BFMLS/
+// BFCLAMP/BFDOT/BFMMLA/BFMLALB/BFMLALT/BFMLSLB/BFMLSLT and FMLALB/FMLALT/
+// FMLSLB/FMLSLT (unpredicated, predicated and indexed); SME2 multi-vector
+// BFMUL/BFMAX/BFMIN/BFMAXNM/BFMINNM/BFCLAMP.
+//
+// Storage, indexing, predicate masks, the matrix dot topology and the
+// architectural commits are dataflow. BF16 values and status remain declared
+// primitives with their own numerical contract; FP16 primitives are never
+// substituted for BF16.
+
+// Flags: bit0 legacy BF16, bit1 B16B16, bit8 fixed SIMD, bit9 SME2. Resolves
+// the optional-feature and guest access policy before any arithmetic.
+opaque intrinsic bfloat_access {
+    identity: "aarch64.fp.bfloat.access";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// As bfloat_access, for the FEAT_FHM FP16 widening multiply-accumulates.
+opaque intrinsic half_widening_access {
+    identity: "aarch64.fp.half.widening.access";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// IEEE FP16 product fused with the FP32 accumulator (FPMulAddH). Inputs:
+// product-subtraction flags:u16, effective FPCR:u32, addend:u32 and two FP16
+// values. NaN priority, AH, FZ16 and exception processing follow FPMulAddH,
+// including negating operand A with FPNeg. Output packs result:u32 and ARM
+// status:u32. Pure; traps are delivered by half_widening_effects.
+opaque intrinsic half_multiply_add {
+    identity: "aarch64.fp.half.multiply_add";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+// Selector, VL, element width, group count, Pg, effective FPCR, source groups,
+// old destinations and four 8192-bit traces (two ARM status words per lane).
+// Delivers enabled guest FP exceptions in architectural order before returning
+// the cumulative mask; no numerical values cross this boundary.
+opaque intrinsic bfloat_effects {
+    identity: "aarch64.fp.bfloat.vector.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, registers, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// As bfloat_effects, for the FP16 widening multiply-accumulates.
+opaque intrinsic half_widening_effects {
+    identity: "aarch64.fp.half.widening.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, registers, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// One vector register group member: its old destination, both sources and
+// an empty status trace. Fixed (128-bit) sources are widened to the 2048-bit
+// storage the element extraction works on.
+fragment register_inputs(acc_op: const, first_op: const, second_op: const) -> (acc, first, second, trace) {
+    let acc = read operand acc_op : bits<storage>;
+    let first = read operand first_op : bits<storage>;
+    let second = read operand second_op : bits<storage>;
+    static if fixed {
+        let wide = const 0 : bits<2048>;
+        let wide = vec_insert(wide, first, 0);
+        let first = snapshot(wide) : bits<2048>;
+        let wide = const 0 : bits<2048>;
+        let wide = vec_insert(wide, second, 0);
+        let second = snapshot(wide) : bits<2048>;
+    }
+    let trace = const 0 : bits<8192>;
+}
+
+// A group member the instruction does not name: zero placeholders for the
+// effects boundary.
+fragment absent_register() -> (acc, first, second, trace) {
+    let acc = const 0 : bits<storage>;
+    let first = const 0 : bits<2048>;
+    let second = const 0 : bits<2048>;
+    let trace = const 0 : bits<8192>;
+}
+
+// One primitive application: `a`, `b` and the accumulator under `selector`.
+fragment primitive(selector: value, flags: value, fpcr: value, accumulator: value, a: value, b: value,
+                   result_bits: const) -> (value, status) {
+    static if half {
+        opaque (packed) = half_multiply_add(flags, fpcr, accumulator, a, b) : bits<64>;
+    } else {
+        opaque (packed) = bfloat_operation(selector, flags, fpcr, accumulator, a, b) : bits<64>;
+    }
+    let value = trunc(packed) : bits<result_bits>;
+    let status = vec_extract(packed, 1) : bits<32>;
+}
+
+// Record an active element's status word (two per lane) in the trace.
+fragment record_status(status: value, active: value, trace: value, step: const) {
+    let inactive = const 0 : bits<32>;
+    let status = select(active, status, inactive);
+    let trace = vec_insert(trace, status, add(mul(lane, 2), step));
+}
+
+// The operands of one lane: `a` from the first source at `lane_index`, and
+// `b` from the second source at the same position or at the indexed element.
+fragment lane_operands(first: value, second: value, lane_index: const) -> (a, b) {
+    let a = vec_extract(first, lane_index) : bits<input_bits>;
+    static if indexed {
+        static if fixed {
+            let position = const operand_lane(2) : bits<16>;
+            expand sve_dynamic_element_compact(second, position, input_bits) -> (b);
+        } else {
+            let position = const add(mul(div(lane, lit(div(128, elem_width))), lit(div(128, input_bits))), operand_lane(2)) : bits<16>;
+            expand sve_dynamic_element_compact(second, position, input_bits) -> (b);
+        }
+    } else {
+        let b = vec_extract(second, lane_index) : bits<input_bits>;
+    }
+}
+
+// Every lane of one group member. Inactive elements keep the old destination
+// value; SVE elements beyond VL are zero or kept; fixed forms zero the upper
+// V bits.
+fragment register_lanes(acc: value, first: value, second: value, trace: value, elements: value,
+                        governing: value, selector: value, flags: value, fpcr: value,
+                        zero_element: value, zero_upper: value) -> (result) {
+    let result = snapshot(acc) : bits<storage>;
+    static for lane in 0 .. lit(div(storage, elem_width)) {
+        let index = const lane : bits<16>;
+        let in_vl = cmp ult(index, elements);
+        let active = vec_extract(governing, mul(lane, lit(div(elem_width, 8)))) : bits<1>;
+        let active = binop and(active, in_vl) : bits<1>;
+        let accumulator = vec_extract(acc, lane) : bits<elem_bits>;
+        static if matrix {
+            // BFMMLA: each 2x2 segment element is the dot of a row of the
+            // first source and a column of the second, pair by pair.
+            let position = const add(add(mul(div(lane, 4), 4), mul(shr(and(lane, 3), 1), 2)), 0) : bits<16>;
+            expand sve_dynamic_element_compact(first, position, 32) -> (a);
+            let position = const add(add(mul(div(lane, 4), 4), mul(and(lane, 1), 2)), 0) : bits<16>;
+            expand sve_dynamic_element_compact(second, position, 32) -> (b);
+            expand primitive(selector, flags, fpcr, accumulator, a, b, 32) -> (value, status);
+            expand record_status(status, active, trace, 0);
+            let accumulator = snapshot(value) : bits<32>;
+            let position = const add(add(mul(div(lane, 4), 4), mul(shr(and(lane, 3), 1), 2)), 1) : bits<16>;
+            expand sve_dynamic_element_compact(first, position, 32) -> (a);
+            let position = const add(add(mul(div(lane, 4), 4), mul(and(lane, 1), 2)), 1) : bits<16>;
+            expand sve_dynamic_element_compact(second, position, 32) -> (b);
+            expand primitive(selector, flags, fpcr, accumulator, a, b, 32) -> (value, status);
+            expand record_status(status, active, trace, 1);
+        } else {
+            static if fixed_long {
+                expand lane_operands(first, second, add(lane, lane_offset)) -> (a, b);
+            } else {
+                static if paired {
+                    expand lane_operands(first, second, add(mul(lane, 2), lane_offset)) -> (a, b);
+                } else {
+                    expand lane_operands(first, second, lane) -> (a, b);
+                }
+            }
+            static if clamp {
+                // BFCLAMP: min(max(d, n), m) with altfp=false NaN handling.
+                let operation = const 10 : bits<8>;
+                let maximum = snapshot(b) : bits<16>;
+                let b = snapshot(accumulator) : bits<16>;
+                expand primitive(operation, flags, fpcr, accumulator, a, b, 16) -> (value, status);
+                expand record_status(status, active, trace, 0);
+                let a = snapshot(value) : bits<16>;
+                let b = snapshot(maximum) : bits<16>;
+                let operation = const 11 : bits<8>;
+                expand primitive(operation, flags, fpcr, accumulator, a, b, 16) -> (value, status);
+                expand record_status(status, active, trace, 1);
+            } else {
+                expand primitive(selector, flags, fpcr, accumulator, a, b, elem_width) -> (value, status);
+                expand record_status(status, active, trace, 0);
+            }
+        }
+        let old = vec_extract(acc, lane) : bits<elem_bits>;
+        let value = select(active, value, old);
+        static if fixed {
+            let old = const 0 : bits<elem_width>;
+        } else {
+            let old = select(zero_upper, zero_element, old);
+        }
+        let value = select(in_vl, value, old);
+        let result = vec_insert(result, value, lane);
+    }
+}
+
+// Form parameters:
+//   access_flags  the bfloat/half access-check flags;
+//   half          FEAT_FHM FMLAL/FMLSL family (FPMulAddH primitive);
+//   fixed         AdvSIMD V registers (fixed_bits active, 128-bit storage);
+//   sve_kind      SVE/SME vector-length query kind (0 SVE, 1 BFMMLA, 6 SME2);
+//   selector      the primitive selector; subtract_flag product negation;
+//   elem_width    element width; storage: 128 (fixed) or 2048;
+//   predicated    SVE governing predicate at operand `count`;
+//   count         destination group size (1, 2 or 4; `two`/`four` select
+//                 the members present), member r's sources at
+//                 first_base + first_step * r and second_base + second_step * r;
+//   matrix/clamp  BFMMLA and BFCLAMP lane bodies;
+//   fixed_long    AdvSIMD FMLAL/FMLAL2 (lower or upper half: lane + lane_offset);
+//   paired        even/odd widening (2 * lane + lane_offset);
+//   input_bits    source element width (32 for BFDOT pairs, else 16);
+//   indexed       the second operand is the element of operand 2's decoded
+//                 lane in each 128-bit segment;
+//   effects       not BFDOT/BFMMLA, whose primitive raises no status.
+template bfloat_vector(access_flags: width, half: width, fixed: width, fixed_bits: width, sve_kind: width,
+                       selector: width, subtract_flag: width, elem_width: width,
+                       storage: width, predicated: width, count: width,
+                       two: width, four: width, first_base: width, first_step: width,
+                       second_base: width, second_step: width,
+                       matrix: width, clamp: width, fixed_long: width, paired: width, lane_offset: width,
+                       input_bits: width, indexed: width, effects: width)
+                       @identity("aarch64.bfloat.vector.arithmetic") @no_hoist {
+    let access = const access_flags : bits<16>;
+    static if half {
+        opaque () = half_widening_access(access) : bits<1>;
+    } else {
+        opaque () = bfloat_access(access) : bits<1>;
+    }
+    static if fixed {
+        let vl = const fixed_bits : bits<16>;
+    } else {
+        let access = const sve_kind : bits<8>;
+        expand sve_vl_query(access) -> (vl);
+    }
+    let fpcr = read reg FPCR : bits<32>;
+    opaque (fpcr) = bfloat_arithmetic_controls(fpcr) : bits<32>;
+    let operation = const selector : bits<8>;
+    let flags = const subtract_flag : bits<16>;
+    let elements = const elem_width : bits<16>;
+    let elements = binop udiv(vl, elements) : bits<16>;
+    let zero_element = const 0 : bits<elem_width>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 0x5356_455a_4552_4f55 : bits<1>;
+    static if predicated {
+        let governing = read operand count : bits<256>;
+    } else {
+        let governing = const -1 : bits<256>;
+    }
+    // Group member r reads its old destination from operand r and its sources
+    // from base + step * r: one register shared by every member (BFCLAMP),
+    // one per member (multi-vector) or one second source for all members.
+    expand register_inputs(0, first_base, second_base) -> (acc0, first0, second0, trace0);
+    static if two {
+        expand register_inputs(1, add(first_base, first_step), add(second_base, second_step)) -> (acc1, first1, second1, trace1);
+    } else {
+        expand absent_register() -> (acc1, first1, second1, trace1);
+    }
+    static if four {
+        expand register_inputs(2, add(first_base, mul(first_step, 2)), add(second_base, mul(second_step, 2))) -> (acc2, first2, second2, trace2);
+        expand register_inputs(3, add(first_base, mul(first_step, 3)), add(second_base, mul(second_step, 3))) -> (acc3, first3, second3, trace3);
+    } else {
+        expand absent_register() -> (acc2, first2, second2, trace2);
+        expand absent_register() -> (acc3, first3, second3, trace3);
+    }
+    expand register_lanes(acc0, first0, second0, trace0, elements, governing, operation, flags, fpcr, zero_element, zero_upper) -> (result0);
+    static if two {
+        expand register_lanes(acc1, first1, second1, trace1, elements, governing, operation, flags, fpcr, zero_element, zero_upper) -> (result1);
+    }
+    static if four {
+        expand register_lanes(acc2, first2, second2, trace2, elements, governing, operation, flags, fpcr, zero_element, zero_upper) -> (result2);
+        expand register_lanes(acc3, first3, second3, trace3, elements, governing, operation, flags, fpcr, zero_element, zero_upper) -> (result3);
+    }
+    static if effects {
+        let form_selector = const selector : bits<8>;
+        let size = const elem_width : bits<16>;
+        let group = const count : bits<8>;
+        static if half {
+            opaque (exceptions) = half_widening_effects(form_selector, vl, size, group, governing, fpcr,
+                acc0, acc1, acc2, acc3, first0, first1, first2, first3,
+                second0, second1, second2, second3, trace0, trace1, trace2, trace3) : bits<32>;
+        } else {
+            opaque (exceptions) = bfloat_effects(form_selector, vl, size, group, governing, fpcr,
+                acc0, acc1, acc2, acc3, first0, first1, first2, first3,
+                second0, second1, second2, second3, trace0, trace1, trace2, trace3) : bits<32>;
+        }
+        let fpsr = read reg FPSR : bits<32>;
+        let fpsr = binop or(fpsr, exceptions) : bits<32>;
+        write reg FPSR <- fpsr : bits<32>;
+    }
+    write operand 0 <- result0;
+    static if two {
+        write operand 1 <- result1;
+    }
+    static if four {
+        write operand 2 <- result2;
+        write operand 3 <- result3;
+    }
+    finish fallthrough;
+}
+
+// Instantiations: one per decoded form. Fixed forms carry their V width; SVE
+// forms `.sve` (`.p` predicated); SME2 multi-vector forms `.x2`/`.x4`
+// (`.single` for a single second source); indexed forms `.idx`.
+program BFADD_SVE route "BFADD.sve" = bfloat_vector(2, 0, 0, 0, 0, 0, 0, 16, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 16, 0, 1);
+program BFADD_SVE_P route "BFADD.sve.p" = bfloat_vector(2, 0, 0, 0, 0, 0, 0, 16, 2048, 1, 1, 0, 0, 2, 0, 3, 0, 0, 0, 0, 0, 0, 16, 0, 1);
+program BFCLAMP_SVE route "BFCLAMP.sve" = bfloat_vector(2, 0, 0, 0, 0, 10, 0, 16, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 1, 0, 0, 0, 16, 0, 1);
+program BFCLAMP_X2 route "BFCLAMP.x2" = bfloat_vector(514, 0, 0, 0, 6, 10, 0, 16, 2048, 0, 2, 1, 0, 2, 0, 3, 0, 0, 1, 0, 0, 0, 16, 0, 1);
+program BFCLAMP_X4 route "BFCLAMP.x4" = bfloat_vector(514, 0, 0, 0, 6, 10, 0, 16, 2048, 0, 4, 1, 1, 4, 0, 5, 0, 0, 1, 0, 0, 0, 16, 0, 1);
+program BFDOT_128 route "BFDOT.128" = bfloat_vector(257, 0, 1, 128, 0, 8, 0, 32, 128, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 32, 0, 0);
+program BFDOT_128_IDX route "BFDOT.128.idx" = bfloat_vector(257, 0, 1, 128, 0, 8, 0, 32, 128, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 32, 1, 0);
+program BFDOT_64 route "BFDOT.64" = bfloat_vector(257, 0, 1, 64, 0, 8, 0, 32, 128, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 32, 0, 0);
+program BFDOT_64_IDX route "BFDOT.64.idx" = bfloat_vector(257, 0, 1, 64, 0, 8, 0, 32, 128, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 32, 1, 0);
+program BFDOT_SVE route "BFDOT.sve" = bfloat_vector(1, 0, 0, 0, 0, 8, 0, 32, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 32, 0, 0);
+program BFDOT_SVE_IDX route "BFDOT.sve.idx" = bfloat_vector(1, 0, 0, 0, 0, 8, 0, 32, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 32, 1, 0);
+program BFMAX_SVE route "BFMAX.sve" = bfloat_vector(2, 0, 0, 0, 0, 4, 0, 16, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 16, 0, 1);
+program BFMAX_SVE_P route "BFMAX.sve.p" = bfloat_vector(2, 0, 0, 0, 0, 4, 0, 16, 2048, 1, 1, 0, 0, 2, 0, 3, 0, 0, 0, 0, 0, 0, 16, 0, 1);
+program BFMAXNM_SVE route "BFMAXNM.sve" = bfloat_vector(2, 0, 0, 0, 0, 6, 0, 16, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 16, 0, 1);
+program BFMAXNM_SVE_P route "BFMAXNM.sve.p" = bfloat_vector(2, 0, 0, 0, 0, 6, 0, 16, 2048, 1, 1, 0, 0, 2, 0, 3, 0, 0, 0, 0, 0, 0, 16, 0, 1);
+program BFMIN_SVE route "BFMIN.sve" = bfloat_vector(2, 0, 0, 0, 0, 5, 0, 16, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 16, 0, 1);
+program BFMIN_SVE_P route "BFMIN.sve.p" = bfloat_vector(2, 0, 0, 0, 0, 5, 0, 16, 2048, 1, 1, 0, 0, 2, 0, 3, 0, 0, 0, 0, 0, 0, 16, 0, 1);
+program BFMINNM_SVE route "BFMINNM.sve" = bfloat_vector(2, 0, 0, 0, 0, 7, 0, 16, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 16, 0, 1);
+program BFMINNM_SVE_P route "BFMINNM.sve.p" = bfloat_vector(2, 0, 0, 0, 0, 7, 0, 16, 2048, 1, 1, 0, 0, 2, 0, 3, 0, 0, 0, 0, 0, 0, 16, 0, 1);
+program BFMLA_SVE route "BFMLA.sve" = bfloat_vector(2, 0, 0, 0, 0, 3, 0, 16, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 16, 0, 1);
+program BFMLA_SVE_IDX route "BFMLA.sve.idx" = bfloat_vector(2, 0, 0, 0, 0, 3, 0, 16, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 16, 1, 1);
+program BFMLA_SVE_P route "BFMLA.sve.p" = bfloat_vector(2, 0, 0, 0, 0, 3, 0, 16, 2048, 1, 1, 0, 0, 2, 0, 3, 0, 0, 0, 0, 0, 0, 16, 0, 1);
+program BFMLALB_128 route "BFMLALB.128" = bfloat_vector(257, 0, 1, 128, 0, 9, 0, 32, 128, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 1, 0, 16, 0, 1);
+program BFMLALB_128_IDX route "BFMLALB.128.idx" = bfloat_vector(257, 0, 1, 128, 0, 9, 0, 32, 128, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 1, 0, 16, 1, 1);
+program BFMLALB_SVE route "BFMLALB.sve" = bfloat_vector(1, 0, 0, 0, 0, 9, 0, 32, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 1, 0, 16, 0, 1);
+program BFMLALB_SVE_IDX route "BFMLALB.sve.idx" = bfloat_vector(1, 0, 0, 0, 0, 9, 0, 32, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 1, 0, 16, 1, 1);
+program BFMLALT_128 route "BFMLALT.128" = bfloat_vector(257, 0, 1, 128, 0, 9, 0, 32, 128, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 1, 1, 16, 0, 1);
+program BFMLALT_128_IDX route "BFMLALT.128.idx" = bfloat_vector(257, 0, 1, 128, 0, 9, 0, 32, 128, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 1, 1, 16, 1, 1);
+program BFMLALT_SVE route "BFMLALT.sve" = bfloat_vector(1, 0, 0, 0, 0, 9, 0, 32, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 1, 1, 16, 0, 1);
+program BFMLALT_SVE_IDX route "BFMLALT.sve.idx" = bfloat_vector(1, 0, 0, 0, 0, 9, 0, 32, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 1, 1, 16, 1, 1);
+program BFMLS_SVE route "BFMLS.sve" = bfloat_vector(2, 0, 0, 0, 0, 3, 2, 16, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 16, 0, 1);
+program BFMLS_SVE_IDX route "BFMLS.sve.idx" = bfloat_vector(2, 0, 0, 0, 0, 3, 2, 16, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 16, 1, 1);
+program BFMLS_SVE_P route "BFMLS.sve.p" = bfloat_vector(2, 0, 0, 0, 0, 3, 2, 16, 2048, 1, 1, 0, 0, 2, 0, 3, 0, 0, 0, 0, 0, 0, 16, 0, 1);
+program BFMLSLB_SVE route "BFMLSLB.sve" = bfloat_vector(1, 0, 0, 0, 0, 9, 2, 32, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 1, 0, 16, 0, 1);
+program BFMLSLB_SVE_IDX route "BFMLSLB.sve.idx" = bfloat_vector(1, 0, 0, 0, 0, 9, 2, 32, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 1, 0, 16, 1, 1);
+program BFMLSLT_SVE route "BFMLSLT.sve" = bfloat_vector(1, 0, 0, 0, 0, 9, 2, 32, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 1, 1, 16, 0, 1);
+program BFMLSLT_SVE_IDX route "BFMLSLT.sve.idx" = bfloat_vector(1, 0, 0, 0, 0, 9, 2, 32, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 1, 1, 16, 1, 1);
+program BFMMLA_128 route "BFMMLA.128" = bfloat_vector(257, 0, 1, 128, 1, 8, 0, 32, 128, 0, 1, 0, 0, 1, 0, 2, 0, 1, 0, 0, 0, 0, 32, 0, 0);
+program BFMMLA_SVE route "BFMMLA.sve" = bfloat_vector(1, 0, 0, 0, 1, 8, 0, 32, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 1, 0, 0, 0, 0, 32, 0, 0);
+program BFMUL_SVE route "BFMUL.sve" = bfloat_vector(2, 0, 0, 0, 0, 2, 0, 16, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 16, 0, 1);
+program BFMUL_SVE_IDX route "BFMUL.sve.idx" = bfloat_vector(2, 0, 0, 0, 0, 2, 0, 16, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 16, 1, 1);
+program BFMUL_SVE_P route "BFMUL.sve.p" = bfloat_vector(2, 0, 0, 0, 0, 2, 0, 16, 2048, 1, 1, 0, 0, 2, 0, 3, 0, 0, 0, 0, 0, 0, 16, 0, 1);
+program BFMUL_X2 route "BFMUL.x2" = bfloat_vector(514, 0, 0, 0, 6, 2, 0, 16, 2048, 0, 2, 1, 0, 2, 1, 4, 1, 0, 0, 0, 0, 0, 16, 0, 1);
+program BFMUL_X2_SINGLE route "BFMUL.x2.single" = bfloat_vector(514, 0, 0, 0, 6, 2, 0, 16, 2048, 0, 2, 1, 0, 2, 1, 4, 0, 0, 0, 0, 0, 0, 16, 0, 1);
+program BFMUL_X4 route "BFMUL.x4" = bfloat_vector(514, 0, 0, 0, 6, 2, 0, 16, 2048, 0, 4, 1, 1, 4, 1, 8, 1, 0, 0, 0, 0, 0, 16, 0, 1);
+program BFMUL_X4_SINGLE route "BFMUL.x4.single" = bfloat_vector(514, 0, 0, 0, 6, 2, 0, 16, 2048, 0, 4, 1, 1, 4, 1, 8, 0, 0, 0, 0, 0, 0, 16, 0, 1);
+program BFSUB_SVE route "BFSUB.sve" = bfloat_vector(2, 0, 0, 0, 0, 1, 0, 16, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 16, 0, 1);
+program BFSUB_SVE_P route "BFSUB.sve.p" = bfloat_vector(2, 0, 0, 0, 0, 1, 0, 16, 2048, 1, 1, 0, 0, 2, 0, 3, 0, 0, 0, 0, 0, 0, 16, 0, 1);
+program FMLAL_128 route "FMLAL.128" = bfloat_vector(257, 1, 1, 128, 0, 12, 0, 32, 128, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 1, 0, 0, 16, 0, 1);
+program FMLAL_128_IDX route "FMLAL.128.idx" = bfloat_vector(257, 1, 1, 128, 0, 12, 0, 32, 128, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 1, 0, 0, 16, 1, 1);
+program FMLAL_64 route "FMLAL.64" = bfloat_vector(257, 1, 1, 64, 0, 12, 0, 32, 128, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 1, 0, 0, 16, 0, 1);
+program FMLAL_64_IDX route "FMLAL.64.idx" = bfloat_vector(257, 1, 1, 64, 0, 12, 0, 32, 128, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 1, 0, 0, 16, 1, 1);
+program FMLAL2_128 route "FMLAL2.128" = bfloat_vector(257, 1, 1, 128, 0, 12, 0, 32, 128, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 1, 0, 4, 16, 0, 1);
+program FMLAL2_128_IDX route "FMLAL2.128.idx" = bfloat_vector(257, 1, 1, 128, 0, 12, 0, 32, 128, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 1, 0, 4, 16, 1, 1);
+program FMLAL2_64 route "FMLAL2.64" = bfloat_vector(257, 1, 1, 64, 0, 12, 0, 32, 128, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 1, 0, 2, 16, 0, 1);
+program FMLAL2_64_IDX route "FMLAL2.64.idx" = bfloat_vector(257, 1, 1, 64, 0, 12, 0, 32, 128, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 1, 0, 2, 16, 1, 1);
+program FMLALB_SVE route "FMLALB.sve" = bfloat_vector(1, 1, 0, 0, 0, 12, 0, 32, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 1, 0, 16, 0, 1);
+program FMLALB_SVE_IDX route "FMLALB.sve.idx" = bfloat_vector(1, 1, 0, 0, 0, 12, 0, 32, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 1, 0, 16, 1, 1);
+program FMLALT_SVE route "FMLALT.sve" = bfloat_vector(1, 1, 0, 0, 0, 12, 0, 32, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 1, 1, 16, 0, 1);
+program FMLALT_SVE_IDX route "FMLALT.sve.idx" = bfloat_vector(1, 1, 0, 0, 0, 12, 0, 32, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 1, 1, 16, 1, 1);
+program FMLSL_128 route "FMLSL.128" = bfloat_vector(257, 1, 1, 128, 0, 12, 2, 32, 128, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 1, 0, 0, 16, 0, 1);
+program FMLSL_128_IDX route "FMLSL.128.idx" = bfloat_vector(257, 1, 1, 128, 0, 12, 2, 32, 128, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 1, 0, 0, 16, 1, 1);
+program FMLSL_64 route "FMLSL.64" = bfloat_vector(257, 1, 1, 64, 0, 12, 2, 32, 128, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 1, 0, 0, 16, 0, 1);
+program FMLSL_64_IDX route "FMLSL.64.idx" = bfloat_vector(257, 1, 1, 64, 0, 12, 2, 32, 128, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 1, 0, 0, 16, 1, 1);
+program FMLSL2_128 route "FMLSL2.128" = bfloat_vector(257, 1, 1, 128, 0, 12, 2, 32, 128, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 1, 0, 4, 16, 0, 1);
+program FMLSL2_128_IDX route "FMLSL2.128.idx" = bfloat_vector(257, 1, 1, 128, 0, 12, 2, 32, 128, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 1, 0, 4, 16, 1, 1);
+program FMLSL2_64 route "FMLSL2.64" = bfloat_vector(257, 1, 1, 64, 0, 12, 2, 32, 128, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 1, 0, 2, 16, 0, 1);
+program FMLSL2_64_IDX route "FMLSL2.64.idx" = bfloat_vector(257, 1, 1, 64, 0, 12, 2, 32, 128, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 1, 0, 2, 16, 1, 1);
+program FMLSLB_SVE route "FMLSLB.sve" = bfloat_vector(1, 1, 0, 0, 0, 12, 2, 32, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 1, 0, 16, 0, 1);
+program FMLSLB_SVE_IDX route "FMLSLB.sve.idx" = bfloat_vector(1, 1, 0, 0, 0, 12, 2, 32, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 1, 0, 16, 1, 1);
+program FMLSLT_SVE route "FMLSLT.sve" = bfloat_vector(1, 1, 0, 0, 0, 12, 2, 32, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 1, 1, 16, 0, 1);
+program FMLSLT_SVE_IDX route "FMLSLT.sve.idx" = bfloat_vector(1, 1, 0, 0, 0, 12, 2, 32, 2048, 0, 1, 0, 0, 1, 0, 2, 0, 0, 0, 0, 1, 1, 16, 1, 1);

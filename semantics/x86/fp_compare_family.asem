@@ -1,0 +1,1546 @@
+language asem 1.0;
+module x86.fp_compare_family;
+import "mxcsr.asem";
+
+// MXCSR.DAZ applies to every source operand of these compares (SDM Vol. 1
+// 10.2.3.4: denormal sources become a zero of the same sign before any
+// computation, and DE is then not raised). `FpCmp` takes no control register,
+// so the flush is explicit: each lane is replaced by its signed zero when DAZ
+// is set and its exponent field is zero. That makes the result depend on MXCSR
+// in the program itself rather than only in whichever FP environment
+// evaluates the compare. FTZ has nothing to act on: a compare produces a mask.
+//
+// `mant_bits` is the format's fraction width (23 for binary32, 52 for
+// binary64); `shl(1, mant_bits)` is the smallest normal magnitude.
+
+// SSE CMPPS/CMPPD and CMPSS/CMPSD.  The immediate is an instruction-encoding
+// predicate, so each comparison remains a typed fp_compare while the static
+// tree preserves the original imm8[2:0] mapping.
+//
+// The core `FpCmp` vocabulary has no unordered-true relational predicates, so
+// the NLT(5)/NLE(6) arms — which are architecturally TRUE when either operand is
+// NaN — are built as `not(<opposite ordered predicate>)`: `uge = not(olt)` and
+// `ugt = not(ole)`. They used to lower to the ordered `oge`/`ogt`, which is
+// false on NaN and therefore wrong for exactly the NaN inputs the predicates
+// exist to catch.
+template sse_fp_compare(elem_bits: width, log2_lanes: width, mant_bits: width) {
+    let lhs = read operand 0 : bits<operand_width(0)>;
+    let rhs = read operand 1 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    let raised = const 0 : bits<32>;
+    // MXCSR.DAZ (bit 6) reads a denormal source as a zero of its sign before
+    // the comparison, so it then raises no DE; see the note above the templates.
+    let daz_control = read reg MXCSR : bits<32>;
+    let daz_shift = const 6 : bits<32>;
+    let daz_word = binop lshr(daz_control, daz_shift) : bits<32>;
+    let daz = trunc(daz_word) : bits<1>;
+    let daz_magnitude = const mask(sub(elem_bits, 1)) : bits<elem_bits>;
+    let daz_min_normal = const shl(1, mant_bits) : bits<elem_bits>;
+    static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+        let lhs_lane = vec_extract(lhs, lane) : bits<elem_bits>;
+        let rhs_lane = vec_extract(rhs, lane) : bits<elem_bits>;
+        let flush_magnitude = binop and(lhs_lane, daz_magnitude) : bits<elem_bits>;
+        let flush_tiny = cmp ult(flush_magnitude, daz_min_normal);
+        let flush_now = binop and(flush_tiny, daz) : bits<1>;
+        let flush_zero = binop xor(lhs_lane, flush_magnitude) : bits<elem_bits>;
+        let lhs_lane = select(flush_now, flush_zero, lhs_lane);
+        let flush_magnitude = binop and(rhs_lane, daz_magnitude) : bits<elem_bits>;
+        let flush_tiny = cmp ult(flush_magnitude, daz_min_normal);
+        let flush_now = binop and(flush_tiny, daz) : bits<1>;
+        let flush_zero = binop xor(rhs_lane, flush_magnitude) : bits<elem_bits>;
+        let rhs_lane = select(flush_now, flush_zero, rhs_lane);
+        static if operand_imm_bit(2, 2) {
+            static if operand_imm_bit(2, 1) {
+                static if operand_imm_bit(2, 0) {
+                    let predicate = fp_compare ord(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                    let raised = binop or(raised, step) : bits<32>;
+                } else {
+                    let predicate = fp_compare ole(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                    let raised = binop or(raised, step) : bits<32>;
+                    // A relational predicate is the signalling form: invalid for a
+                    // quiet NaN too, which the quiet status misses. INVALID is bit 0
+                    // of the neutral layout, so the unordered mask is the term.
+                    let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                    let raised = binop or(raised, step) : bits<32>;
+                    let any_nan = zext(unordered) : bits<32>;
+                    let raised = binop or(raised, any_nan) : bits<32>;
+                    // NLE is unordered-true: the negation of the opposite ordered predicate.
+                    let predicate = unop not(predicate) : bits<1>;
+                }
+            } else {
+                static if operand_imm_bit(2, 0) {
+                    let predicate = fp_compare olt(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                    let raised = binop or(raised, step) : bits<32>;
+                    // A relational predicate is the signalling form: invalid for a
+                    // quiet NaN too, which the quiet status misses. INVALID is bit 0
+                    // of the neutral layout, so the unordered mask is the term.
+                    let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                    let raised = binop or(raised, step) : bits<32>;
+                    let any_nan = zext(unordered) : bits<32>;
+                    let raised = binop or(raised, any_nan) : bits<32>;
+                    // NLT is unordered-true: the negation of the opposite ordered predicate.
+                    let predicate = unop not(predicate) : bits<1>;
+                } else {
+                    let predicate = fp_compare une(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                    let raised = binop or(raised, step) : bits<32>;
+                }
+            }
+        } else {
+            static if operand_imm_bit(2, 1) {
+                static if operand_imm_bit(2, 0) {
+                    let predicate = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                    let raised = binop or(raised, step) : bits<32>;
+                } else {
+                    let predicate = fp_compare ole(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                    let raised = binop or(raised, step) : bits<32>;
+                    // A relational predicate is the signalling form: invalid for a
+                    // quiet NaN too, which the quiet status misses. INVALID is bit 0
+                    // of the neutral layout, so the unordered mask is the term.
+                    let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                    let raised = binop or(raised, step) : bits<32>;
+                    let any_nan = zext(unordered) : bits<32>;
+                    let raised = binop or(raised, any_nan) : bits<32>;
+                }
+            } else {
+                static if operand_imm_bit(2, 0) {
+                    let predicate = fp_compare olt(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                    let raised = binop or(raised, step) : bits<32>;
+                    // A relational predicate is the signalling form: invalid for a
+                    // quiet NaN too, which the quiet status misses. INVALID is bit 0
+                    // of the neutral layout, so the unordered mask is the term.
+                    let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                    let raised = binop or(raised, step) : bits<32>;
+                    let any_nan = zext(unordered) : bits<32>;
+                    let raised = binop or(raised, any_nan) : bits<32>;
+                } else {
+                    let predicate = fp_compare oeq(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                    let raised = binop or(raised, step) : bits<32>;
+                }
+            }
+        }
+        let mask = sext(predicate) : bits<elem_bits>;
+        let result = vec_insert(result, mask, lane);
+    }
+    write operand 0 <- result;
+    expand accumulate_mxcsr_status(raised);
+    finish fallthrough;
+}
+
+template sse_fp_compare_scalar(elem_bits: width, mant_bits: width) {
+    let lhs = read operand 0 : bits<128>;
+    let rhs = read operand 1 : bits<128>;
+    let lhs_lane = vec_extract(lhs, 0) : bits<elem_bits>;
+    let rhs_lane = vec_extract(rhs, 0) : bits<elem_bits>;
+    let raised = const 0 : bits<32>;
+    // MXCSR.DAZ (bit 6) reads a denormal source as a zero of its sign before
+    // the comparison, so it then raises no DE; see the note above the templates.
+    let daz_control = read reg MXCSR : bits<32>;
+    let daz_shift = const 6 : bits<32>;
+    let daz_word = binop lshr(daz_control, daz_shift) : bits<32>;
+    let daz = trunc(daz_word) : bits<1>;
+    let daz_magnitude = const mask(sub(elem_bits, 1)) : bits<elem_bits>;
+    let daz_min_normal = const shl(1, mant_bits) : bits<elem_bits>;
+    let flush_magnitude = binop and(lhs_lane, daz_magnitude) : bits<elem_bits>;
+    let flush_tiny = cmp ult(flush_magnitude, daz_min_normal);
+    let flush_now = binop and(flush_tiny, daz) : bits<1>;
+    let flush_zero = binop xor(lhs_lane, flush_magnitude) : bits<elem_bits>;
+    let lhs_lane = select(flush_now, flush_zero, lhs_lane);
+    let flush_magnitude = binop and(rhs_lane, daz_magnitude) : bits<elem_bits>;
+    let flush_tiny = cmp ult(flush_magnitude, daz_min_normal);
+    let flush_now = binop and(flush_tiny, daz) : bits<1>;
+    let flush_zero = binop xor(rhs_lane, flush_magnitude) : bits<elem_bits>;
+    let rhs_lane = select(flush_now, flush_zero, rhs_lane);
+    static if operand_imm_bit(2, 2) {
+        static if operand_imm_bit(2, 1) {
+            static if operand_imm_bit(2, 0) {
+                let predicate = fp_compare ord(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                let raised = binop or(raised, step) : bits<32>;
+            } else {
+                let predicate = fp_compare ole(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                let raised = binop or(raised, step) : bits<32>;
+                // A relational predicate is the signalling form: invalid for a
+                // quiet NaN too, which the quiet status misses. INVALID is bit 0
+                // of the neutral layout, so the unordered mask is the term.
+                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                let raised = binop or(raised, step) : bits<32>;
+                let any_nan = zext(unordered) : bits<32>;
+                let raised = binop or(raised, any_nan) : bits<32>;
+                // NLE is unordered-true: the negation of the opposite ordered predicate.
+                let predicate = unop not(predicate) : bits<1>;
+            }
+        } else {
+            static if operand_imm_bit(2, 0) {
+                let predicate = fp_compare olt(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                let raised = binop or(raised, step) : bits<32>;
+                // A relational predicate is the signalling form: invalid for a
+                // quiet NaN too, which the quiet status misses. INVALID is bit 0
+                // of the neutral layout, so the unordered mask is the term.
+                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                let raised = binop or(raised, step) : bits<32>;
+                let any_nan = zext(unordered) : bits<32>;
+                let raised = binop or(raised, any_nan) : bits<32>;
+                // NLT is unordered-true: the negation of the opposite ordered predicate.
+                let predicate = unop not(predicate) : bits<1>;
+            } else {
+                let predicate = fp_compare une(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                let raised = binop or(raised, step) : bits<32>;
+            }
+        }
+    } else {
+        static if operand_imm_bit(2, 1) {
+            static if operand_imm_bit(2, 0) {
+                let predicate = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                let raised = binop or(raised, step) : bits<32>;
+            } else {
+                let predicate = fp_compare ole(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                let raised = binop or(raised, step) : bits<32>;
+                // A relational predicate is the signalling form: invalid for a
+                // quiet NaN too, which the quiet status misses. INVALID is bit 0
+                // of the neutral layout, so the unordered mask is the term.
+                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                let raised = binop or(raised, step) : bits<32>;
+                let any_nan = zext(unordered) : bits<32>;
+                let raised = binop or(raised, any_nan) : bits<32>;
+            }
+        } else {
+            static if operand_imm_bit(2, 0) {
+                let predicate = fp_compare olt(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                let raised = binop or(raised, step) : bits<32>;
+                // A relational predicate is the signalling form: invalid for a
+                // quiet NaN too, which the quiet status misses. INVALID is bit 0
+                // of the neutral layout, so the unordered mask is the term.
+                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                let raised = binop or(raised, step) : bits<32>;
+                let any_nan = zext(unordered) : bits<32>;
+                let raised = binop or(raised, any_nan) : bits<32>;
+            } else {
+                let predicate = fp_compare oeq(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                let raised = binop or(raised, step) : bits<32>;
+            }
+        }
+    }
+    let mask = sext(predicate) : bits<elem_bits>;
+    let result = vec_insert(lhs, mask, 0);
+    write operand 0 <- result;
+    expand accumulate_mxcsr_status(raised);
+    finish fallthrough;
+}
+
+// VEX/EVEX VCMPPS/VCMPPD.  VEX writes a vector mask, while the EVEX form
+// packs one predicate bit per lane into the K destination.  imm8[3:0] selects
+// the predicate and imm8[4] flips it between its signalling and quiet forms
+// (vcmpps.pdf, Table 5-4): the low sixteen predicates signal on a QNaN exactly
+// when imm8[1:0] is 01 or 10 (LT/LE/NLT/NLE/NGE/NGT/GE/GT), and imm8[4] = 1
+// inverts that, so GT_OQ (0x1E) is quiet while EQ_OS (0x10) signals. Every
+// predicate, TRUE and FALSE included, still compares its operands: an sNaN is
+// invalid and a denormal raises DE whichever predicate is selected.
+//
+// The four `_US`/`_UQ` negated predicates — NLT(0x05), NLE(0x06), NGE(0x09)
+// and NGT(0x0A) — are unordered-true and are built as the negation of the
+// opposite ordered predicate (see the SSE note above): `uge = not(olt)`,
+// `ugt = not(ole)`, `ult = not(oge)`, `ule = not(ogt)`.
+template vex_fp_compare_packed(elem_bits: width, log2_lanes: width, mant_bits: width) {
+    static if operand_width(0) >= 128 {
+        let lhs = read operand 1 : bits<operand_width(1)>;
+        let rhs = read operand 2 : bits<operand_width(1)>;
+        let result = const 0 : bits<operand_width(1)>;
+        let raised = const 0 : bits<32>;
+        // MXCSR.DAZ (bit 6) reads a denormal source as a zero of its sign before
+        // the comparison, so it then raises no DE; see the note above the templates.
+        let daz_control = read reg MXCSR : bits<32>;
+        let daz_shift = const 6 : bits<32>;
+        let daz_word = binop lshr(daz_control, daz_shift) : bits<32>;
+        let daz = trunc(daz_word) : bits<1>;
+        let daz_magnitude = const mask(sub(elem_bits, 1)) : bits<elem_bits>;
+        let daz_min_normal = const shl(1, mant_bits) : bits<elem_bits>;
+        static for lane in 0 .. shr(operand_width(1), log2_lanes) {
+            let lhs_lane = vec_extract(lhs, lane) : bits<elem_bits>;
+            let rhs_lane = vec_extract(rhs, lane) : bits<elem_bits>;
+            let flush_magnitude = binop and(lhs_lane, daz_magnitude) : bits<elem_bits>;
+            let flush_tiny = cmp ult(flush_magnitude, daz_min_normal);
+            let flush_now = binop and(flush_tiny, daz) : bits<1>;
+            let flush_zero = binop xor(lhs_lane, flush_magnitude) : bits<elem_bits>;
+            let lhs_lane = select(flush_now, flush_zero, lhs_lane);
+            let flush_magnitude = binop and(rhs_lane, daz_magnitude) : bits<elem_bits>;
+            let flush_tiny = cmp ult(flush_magnitude, daz_min_normal);
+            let flush_now = binop and(flush_tiny, daz) : bits<1>;
+            let flush_zero = binop xor(rhs_lane, flush_magnitude) : bits<elem_bits>;
+            let rhs_lane = select(flush_now, flush_zero, rhs_lane);
+            static if operand_imm_bit(3, 3) {
+                static if operand_imm_bit(3, 2) {
+                    static if operand_imm_bit(3, 1) {
+                        static if operand_imm_bit(3, 0) {
+                            // TRUE_UQ / TRUE_US (imm8[4] = 0 / 1).
+                            let predicate = const 1 : bits<1>;
+                            // The result ignores the operands, but the comparison still runs:
+                            // an sNaN is invalid and a denormal raises DE for every predicate.
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                        } else {
+                            // GT_OS / GT_OQ (imm8[4] = 0 / 1).
+                            let predicate = fp_compare ogt(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                            } else {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                        }
+                    } else {
+                        static if operand_imm_bit(3, 0) {
+                            // GE_OS / GE_OQ (imm8[4] = 0 / 1).
+                            let predicate = fp_compare oge(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                            } else {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                        } else {
+                            // NEQ_OQ / NEQ_OS (imm8[4] = 0 / 1).
+                            let predicate = fp_compare one(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                        }
+                    }
+                } else {
+                    static if operand_imm_bit(3, 1) {
+                        static if operand_imm_bit(3, 0) {
+                            // FALSE_OQ / FALSE_OS (imm8[4] = 0 / 1).
+                            let predicate = const 0 : bits<1>;
+                            // The result ignores the operands, but the comparison still runs:
+                            // an sNaN is invalid and a denormal raises DE for every predicate.
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                        } else {
+                            // NGT_US / NGT_UQ (imm8[4] = 0 / 1).
+                            let predicate = fp_compare ogt(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                            } else {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                            let predicate = unop not(predicate) : bits<1>;
+                        }
+                    } else {
+                        static if operand_imm_bit(3, 0) {
+                            // NGE_US / NGE_UQ (imm8[4] = 0 / 1).
+                            let predicate = fp_compare oge(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                            } else {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                            let predicate = unop not(predicate) : bits<1>;
+                        } else {
+                            // EQ_UQ / EQ_US (imm8[4] = 0 / 1).
+                            let predicate = fp_compare ueq(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                        }
+                    }
+                }
+            } else {
+                static if operand_imm_bit(3, 2) {
+                    static if operand_imm_bit(3, 1) {
+                        static if operand_imm_bit(3, 0) {
+                            // ORD_Q / ORD_S (imm8[4] = 0 / 1).
+                            let predicate = fp_compare ord(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                        } else {
+                            // NLE_US / NLE_UQ (imm8[4] = 0 / 1).
+                            let predicate = fp_compare ole(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                            } else {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                            let predicate = unop not(predicate) : bits<1>;
+                        }
+                    } else {
+                        static if operand_imm_bit(3, 0) {
+                            // NLT_US / NLT_UQ (imm8[4] = 0 / 1).
+                            let predicate = fp_compare olt(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                            } else {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                            let predicate = unop not(predicate) : bits<1>;
+                        } else {
+                            // NEQ_UQ / NEQ_US (imm8[4] = 0 / 1).
+                            let predicate = fp_compare une(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                        }
+                    }
+                } else {
+                    static if operand_imm_bit(3, 1) {
+                        static if operand_imm_bit(3, 0) {
+                            // UNORD_Q / UNORD_S (imm8[4] = 0 / 1).
+                            let predicate = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                        } else {
+                            // LE_OS / LE_OQ (imm8[4] = 0 / 1).
+                            let predicate = fp_compare ole(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                            } else {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                        }
+                    } else {
+                        static if operand_imm_bit(3, 0) {
+                            // LT_OS / LT_OQ (imm8[4] = 0 / 1).
+                            let predicate = fp_compare olt(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                            } else {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                        } else {
+                            // EQ_OQ / EQ_OS (imm8[4] = 0 / 1).
+                            let predicate = fp_compare oeq(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                        }
+                    }
+                }
+            }
+            let mask = sext(predicate) : bits<elem_bits>;
+            let result = vec_insert(result, mask, lane);
+        }
+        write operand 0 <- result;
+        static if suppresses_all_exceptions {
+            // `{sae}` raises nothing and leaves the sticky flags alone.
+        } else {
+            expand accumulate_mxcsr_status(raised);
+        }
+        finish fallthrough;
+    } else {
+        let lhs = read operand 1 : bits<operand_width(1)>;
+        static if has_broadcast {
+            let scalar = read operand 2 : bits<elem_bits>;
+            let rhs = vec_broadcast(scalar)
+                lanes(elem_bits, shr(operand_width(1), log2_lanes));
+        } else {
+            let rhs = read operand 2 : bits<operand_width(1)>;
+        }
+        let write_mask = read write_mask : bits<64>;
+        let result = const 0 : bits<64>;
+        let raised = const 0 : bits<32>;
+        // MXCSR.DAZ (bit 6) reads a denormal source as a zero of its sign before
+        // the comparison, so it then raises no DE; see the note above the templates.
+        let daz_control = read reg MXCSR : bits<32>;
+        let daz_shift = const 6 : bits<32>;
+        let daz_word = binop lshr(daz_control, daz_shift) : bits<32>;
+        let daz = trunc(daz_word) : bits<1>;
+        let daz_magnitude = const mask(sub(elem_bits, 1)) : bits<elem_bits>;
+        let daz_min_normal = const shl(1, mant_bits) : bits<elem_bits>;
+        static for lane in 0 .. shr(operand_width(1), log2_lanes) {
+            let lhs_lane = vec_extract(lhs, lane) : bits<elem_bits>;
+            let rhs_lane = vec_extract(rhs, lane) : bits<elem_bits>;
+            let flush_magnitude = binop and(lhs_lane, daz_magnitude) : bits<elem_bits>;
+            let flush_tiny = cmp ult(flush_magnitude, daz_min_normal);
+            let flush_now = binop and(flush_tiny, daz) : bits<1>;
+            let flush_zero = binop xor(lhs_lane, flush_magnitude) : bits<elem_bits>;
+            let lhs_lane = select(flush_now, flush_zero, lhs_lane);
+            let flush_magnitude = binop and(rhs_lane, daz_magnitude) : bits<elem_bits>;
+            let flush_tiny = cmp ult(flush_magnitude, daz_min_normal);
+            let flush_now = binop and(flush_tiny, daz) : bits<1>;
+            let flush_zero = binop xor(rhs_lane, flush_magnitude) : bits<elem_bits>;
+            let rhs_lane = select(flush_now, flush_zero, rhs_lane);
+            // A masked-off lane is not compared, so it raises nothing: its
+            // status is folded into `raised` only when its k1 bit is set.
+            let raised_before = snapshot(raised) : bits<32>;
+            static if operand_imm_bit(3, 3) {
+                static if operand_imm_bit(3, 2) {
+                    static if operand_imm_bit(3, 1) {
+                        static if operand_imm_bit(3, 0) {
+                            // TRUE_UQ / TRUE_US (imm8[4] = 0 / 1).
+                            let predicate = const 1 : bits<1>;
+                            // The result ignores the operands, but the comparison still runs:
+                            // an sNaN is invalid and a denormal raises DE for every predicate.
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                        } else {
+                            // GT_OS / GT_OQ (imm8[4] = 0 / 1).
+                            let predicate = fp_compare ogt(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                            } else {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                        }
+                    } else {
+                        static if operand_imm_bit(3, 0) {
+                            // GE_OS / GE_OQ (imm8[4] = 0 / 1).
+                            let predicate = fp_compare oge(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                            } else {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                        } else {
+                            // NEQ_OQ / NEQ_OS (imm8[4] = 0 / 1).
+                            let predicate = fp_compare one(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                        }
+                    }
+                } else {
+                    static if operand_imm_bit(3, 1) {
+                        static if operand_imm_bit(3, 0) {
+                            // FALSE_OQ / FALSE_OS (imm8[4] = 0 / 1).
+                            let predicate = const 0 : bits<1>;
+                            // The result ignores the operands, but the comparison still runs:
+                            // an sNaN is invalid and a denormal raises DE for every predicate.
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                        } else {
+                            // NGT_US / NGT_UQ (imm8[4] = 0 / 1).
+                            let predicate = fp_compare ogt(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                            } else {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                            let predicate = unop not(predicate) : bits<1>;
+                        }
+                    } else {
+                        static if operand_imm_bit(3, 0) {
+                            // NGE_US / NGE_UQ (imm8[4] = 0 / 1).
+                            let predicate = fp_compare oge(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                            } else {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                            let predicate = unop not(predicate) : bits<1>;
+                        } else {
+                            // EQ_UQ / EQ_US (imm8[4] = 0 / 1).
+                            let predicate = fp_compare ueq(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                        }
+                    }
+                }
+            } else {
+                static if operand_imm_bit(3, 2) {
+                    static if operand_imm_bit(3, 1) {
+                        static if operand_imm_bit(3, 0) {
+                            // ORD_Q / ORD_S (imm8[4] = 0 / 1).
+                            let predicate = fp_compare ord(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                        } else {
+                            // NLE_US / NLE_UQ (imm8[4] = 0 / 1).
+                            let predicate = fp_compare ole(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                            } else {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                            let predicate = unop not(predicate) : bits<1>;
+                        }
+                    } else {
+                        static if operand_imm_bit(3, 0) {
+                            // NLT_US / NLT_UQ (imm8[4] = 0 / 1).
+                            let predicate = fp_compare olt(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                            } else {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                            let predicate = unop not(predicate) : bits<1>;
+                        } else {
+                            // NEQ_UQ / NEQ_US (imm8[4] = 0 / 1).
+                            let predicate = fp_compare une(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                        }
+                    }
+                } else {
+                    static if operand_imm_bit(3, 1) {
+                        static if operand_imm_bit(3, 0) {
+                            // UNORD_Q / UNORD_S (imm8[4] = 0 / 1).
+                            let predicate = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                        } else {
+                            // LE_OS / LE_OQ (imm8[4] = 0 / 1).
+                            let predicate = fp_compare ole(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                            } else {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                        }
+                    } else {
+                        static if operand_imm_bit(3, 0) {
+                            // LT_OS / LT_OQ (imm8[4] = 0 / 1).
+                            let predicate = fp_compare olt(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                            } else {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                        } else {
+                            // EQ_OQ / EQ_OS (imm8[4] = 0 / 1).
+                            let predicate = fp_compare oeq(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            static if operand_imm_bit(3, 4) {
+                                let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                                let raised = binop or(raised, step) : bits<32>;
+                                let any_nan = zext(unordered) : bits<32>;
+                                let raised = binop or(raised, any_nan) : bits<32>;
+                            }
+                        }
+                    }
+                }
+            }
+            let mask = zext(predicate) : bits<64>;
+            let lane_bit = const lane : bits<64>;
+            let positioned = binop shl(mask, lane_bit) : bits<64>;
+            let result = binop or(result, positioned) : bits<64>;
+            let lane_shifted = binop lshr(write_mask, lane_bit) : bits<64>;
+            let active = trunc(lane_shifted) : bits<1>;
+            let raised = select(active, raised, raised_before);
+        }
+        // A masked-off lane writes 0 to the K destination (the K form has no
+        // merge behaviour), so the raw compare bits are ANDed with k1. A form
+        // without `{k}` reads an all-ones write mask, leaving this a no-op.
+        let result = binop and(result, write_mask) : bits<64>;
+        write operand 0 <- result;
+        static if suppresses_all_exceptions {
+            // `{sae}` raises nothing and leaves the sticky flags alone.
+        } else {
+            expand accumulate_mxcsr_status(raised);
+        }
+        finish fallthrough;
+    }
+}
+
+// VEX/EVEX VCMPSS/VCMPSD.  VEX preserves the upper 128 bits from src1;
+// EVEX writes K bit 0 and uses the scalar write-mask to suppress a memory
+// access and to select the defined false result when lane 0 is inactive.
+template vex_fp_compare_scalar(elem_bits: width, mant_bits: width) {
+    static if operand_width(0) >= 128 {
+        let upper = read operand 1 : bits<128>;
+        let source = read operand 2 : bits<128>;
+        let lhs_lane = vec_extract(upper, 0) : bits<elem_bits>;
+        let rhs_lane = vec_extract(source, 0) : bits<elem_bits>;
+        let raised = const 0 : bits<32>;
+        // MXCSR.DAZ (bit 6) reads a denormal source as a zero of its sign before
+        // the comparison, so it then raises no DE; see the note above the templates.
+        let daz_control = read reg MXCSR : bits<32>;
+        let daz_shift = const 6 : bits<32>;
+        let daz_word = binop lshr(daz_control, daz_shift) : bits<32>;
+        let daz = trunc(daz_word) : bits<1>;
+        let daz_magnitude = const mask(sub(elem_bits, 1)) : bits<elem_bits>;
+        let daz_min_normal = const shl(1, mant_bits) : bits<elem_bits>;
+        let flush_magnitude = binop and(lhs_lane, daz_magnitude) : bits<elem_bits>;
+        let flush_tiny = cmp ult(flush_magnitude, daz_min_normal);
+        let flush_now = binop and(flush_tiny, daz) : bits<1>;
+        let flush_zero = binop xor(lhs_lane, flush_magnitude) : bits<elem_bits>;
+        let lhs_lane = select(flush_now, flush_zero, lhs_lane);
+        let flush_magnitude = binop and(rhs_lane, daz_magnitude) : bits<elem_bits>;
+        let flush_tiny = cmp ult(flush_magnitude, daz_min_normal);
+        let flush_now = binop and(flush_tiny, daz) : bits<1>;
+        let flush_zero = binop xor(rhs_lane, flush_magnitude) : bits<elem_bits>;
+        let rhs_lane = select(flush_now, flush_zero, rhs_lane);
+        static if operand_imm_bit(3, 3) {
+            static if operand_imm_bit(3, 2) {
+                static if operand_imm_bit(3, 1) {
+                    static if operand_imm_bit(3, 0) {
+                        // TRUE_UQ / TRUE_US (imm8[4] = 0 / 1).
+                        let predicate = const 1 : bits<1>;
+                        // The result ignores the operands, but the comparison still runs:
+                        // an sNaN is invalid and a denormal raises DE for every predicate.
+                        let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                    } else {
+                        // GT_OS / GT_OQ (imm8[4] = 0 / 1).
+                        let predicate = fp_compare ogt(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                        } else {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                    }
+                } else {
+                    static if operand_imm_bit(3, 0) {
+                        // GE_OS / GE_OQ (imm8[4] = 0 / 1).
+                        let predicate = fp_compare oge(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                        } else {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                    } else {
+                        // NEQ_OQ / NEQ_OS (imm8[4] = 0 / 1).
+                        let predicate = fp_compare one(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                    }
+                }
+            } else {
+                static if operand_imm_bit(3, 1) {
+                    static if operand_imm_bit(3, 0) {
+                        // FALSE_OQ / FALSE_OS (imm8[4] = 0 / 1).
+                        let predicate = const 0 : bits<1>;
+                        // The result ignores the operands, but the comparison still runs:
+                        // an sNaN is invalid and a denormal raises DE for every predicate.
+                        let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                    } else {
+                        // NGT_US / NGT_UQ (imm8[4] = 0 / 1).
+                        let predicate = fp_compare ogt(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                        } else {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                        let predicate = unop not(predicate) : bits<1>;
+                    }
+                } else {
+                    static if operand_imm_bit(3, 0) {
+                        // NGE_US / NGE_UQ (imm8[4] = 0 / 1).
+                        let predicate = fp_compare oge(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                        } else {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                        let predicate = unop not(predicate) : bits<1>;
+                    } else {
+                        // EQ_UQ / EQ_US (imm8[4] = 0 / 1).
+                        let predicate = fp_compare ueq(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                    }
+                }
+            }
+        } else {
+            static if operand_imm_bit(3, 2) {
+                static if operand_imm_bit(3, 1) {
+                    static if operand_imm_bit(3, 0) {
+                        // ORD_Q / ORD_S (imm8[4] = 0 / 1).
+                        let predicate = fp_compare ord(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                    } else {
+                        // NLE_US / NLE_UQ (imm8[4] = 0 / 1).
+                        let predicate = fp_compare ole(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                        } else {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                        let predicate = unop not(predicate) : bits<1>;
+                    }
+                } else {
+                    static if operand_imm_bit(3, 0) {
+                        // NLT_US / NLT_UQ (imm8[4] = 0 / 1).
+                        let predicate = fp_compare olt(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                        } else {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                        let predicate = unop not(predicate) : bits<1>;
+                    } else {
+                        // NEQ_UQ / NEQ_US (imm8[4] = 0 / 1).
+                        let predicate = fp_compare une(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                    }
+                }
+            } else {
+                static if operand_imm_bit(3, 1) {
+                    static if operand_imm_bit(3, 0) {
+                        // UNORD_Q / UNORD_S (imm8[4] = 0 / 1).
+                        let predicate = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                    } else {
+                        // LE_OS / LE_OQ (imm8[4] = 0 / 1).
+                        let predicate = fp_compare ole(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                        } else {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                    }
+                } else {
+                    static if operand_imm_bit(3, 0) {
+                        // LT_OS / LT_OQ (imm8[4] = 0 / 1).
+                        let predicate = fp_compare olt(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                        } else {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                    } else {
+                        // EQ_OQ / EQ_OS (imm8[4] = 0 / 1).
+                        let predicate = fp_compare oeq(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                    }
+                }
+            }
+        }
+        let mask = sext(predicate) : bits<elem_bits>;
+        let result = vec_insert(upper, mask, 0);
+        write operand 0 <- result;
+        static if suppresses_all_exceptions {
+            // `{sae}` raises nothing and leaves the sticky flags alone.
+        } else {
+            expand accumulate_mxcsr_status(raised);
+        }
+        finish fallthrough;
+    } else {
+        let upper = read operand 1 : bits<128>;
+        let write_mask = read write_mask : bits<64>;
+        let one = const 1 : bits<64>;
+        let masked = binop and(write_mask, one) : bits<64>;
+        let zero = const 0 : bits<64>;
+        let active = cmp ne(masked, zero);
+        let lhs_lane = vec_extract(upper, 0) : bits<elem_bits>;
+        static if operand_is_memory(2) {
+            let address = effective_address operand 2;
+            let rhs_lane = load_cond(address, active) : bits<elem_bits>;
+        } else {
+            let source = read operand 2 : bits<128>;
+            let rhs_lane = vec_extract(source, 0) : bits<elem_bits>;
+        }
+        let raised = const 0 : bits<32>;
+        // MXCSR.DAZ (bit 6) reads a denormal source as a zero of its sign before
+        // the comparison, so it then raises no DE; see the note above the templates.
+        let daz_control = read reg MXCSR : bits<32>;
+        let daz_shift = const 6 : bits<32>;
+        let daz_word = binop lshr(daz_control, daz_shift) : bits<32>;
+        let daz = trunc(daz_word) : bits<1>;
+        let daz_magnitude = const mask(sub(elem_bits, 1)) : bits<elem_bits>;
+        let daz_min_normal = const shl(1, mant_bits) : bits<elem_bits>;
+        let flush_magnitude = binop and(lhs_lane, daz_magnitude) : bits<elem_bits>;
+        let flush_tiny = cmp ult(flush_magnitude, daz_min_normal);
+        let flush_now = binop and(flush_tiny, daz) : bits<1>;
+        let flush_zero = binop xor(lhs_lane, flush_magnitude) : bits<elem_bits>;
+        let lhs_lane = select(flush_now, flush_zero, lhs_lane);
+        let flush_magnitude = binop and(rhs_lane, daz_magnitude) : bits<elem_bits>;
+        let flush_tiny = cmp ult(flush_magnitude, daz_min_normal);
+        let flush_now = binop and(flush_tiny, daz) : bits<1>;
+        let flush_zero = binop xor(rhs_lane, flush_magnitude) : bits<elem_bits>;
+        let rhs_lane = select(flush_now, flush_zero, rhs_lane);
+        static if operand_imm_bit(3, 3) {
+            static if operand_imm_bit(3, 2) {
+                static if operand_imm_bit(3, 1) {
+                    static if operand_imm_bit(3, 0) {
+                        // TRUE_UQ / TRUE_US (imm8[4] = 0 / 1).
+                        let predicate = const 1 : bits<1>;
+                        // The result ignores the operands, but the comparison still runs:
+                        // an sNaN is invalid and a denormal raises DE for every predicate.
+                        let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                    } else {
+                        // GT_OS / GT_OQ (imm8[4] = 0 / 1).
+                        let predicate = fp_compare ogt(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                        } else {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                    }
+                } else {
+                    static if operand_imm_bit(3, 0) {
+                        // GE_OS / GE_OQ (imm8[4] = 0 / 1).
+                        let predicate = fp_compare oge(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                        } else {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                    } else {
+                        // NEQ_OQ / NEQ_OS (imm8[4] = 0 / 1).
+                        let predicate = fp_compare one(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                    }
+                }
+            } else {
+                static if operand_imm_bit(3, 1) {
+                    static if operand_imm_bit(3, 0) {
+                        // FALSE_OQ / FALSE_OS (imm8[4] = 0 / 1).
+                        let predicate = const 0 : bits<1>;
+                        // The result ignores the operands, but the comparison still runs:
+                        // an sNaN is invalid and a denormal raises DE for every predicate.
+                        let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                    } else {
+                        // NGT_US / NGT_UQ (imm8[4] = 0 / 1).
+                        let predicate = fp_compare ogt(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                        } else {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                        let predicate = unop not(predicate) : bits<1>;
+                    }
+                } else {
+                    static if operand_imm_bit(3, 0) {
+                        // NGE_US / NGE_UQ (imm8[4] = 0 / 1).
+                        let predicate = fp_compare oge(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                        } else {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                        let predicate = unop not(predicate) : bits<1>;
+                    } else {
+                        // EQ_UQ / EQ_US (imm8[4] = 0 / 1).
+                        let predicate = fp_compare ueq(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                    }
+                }
+            }
+        } else {
+            static if operand_imm_bit(3, 2) {
+                static if operand_imm_bit(3, 1) {
+                    static if operand_imm_bit(3, 0) {
+                        // ORD_Q / ORD_S (imm8[4] = 0 / 1).
+                        let predicate = fp_compare ord(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                    } else {
+                        // NLE_US / NLE_UQ (imm8[4] = 0 / 1).
+                        let predicate = fp_compare ole(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                        } else {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                        let predicate = unop not(predicate) : bits<1>;
+                    }
+                } else {
+                    static if operand_imm_bit(3, 0) {
+                        // NLT_US / NLT_UQ (imm8[4] = 0 / 1).
+                        let predicate = fp_compare olt(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                        } else {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                        let predicate = unop not(predicate) : bits<1>;
+                    } else {
+                        // NEQ_UQ / NEQ_US (imm8[4] = 0 / 1).
+                        let predicate = fp_compare une(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                    }
+                }
+            } else {
+                static if operand_imm_bit(3, 1) {
+                    static if operand_imm_bit(3, 0) {
+                        // UNORD_Q / UNORD_S (imm8[4] = 0 / 1).
+                        let predicate = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                    } else {
+                        // LE_OS / LE_OQ (imm8[4] = 0 / 1).
+                        let predicate = fp_compare ole(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                        } else {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                    }
+                } else {
+                    static if operand_imm_bit(3, 0) {
+                        // LT_OS / LT_OQ (imm8[4] = 0 / 1).
+                        let predicate = fp_compare olt(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                        } else {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                    } else {
+                        // EQ_OQ / EQ_OS (imm8[4] = 0 / 1).
+                        let predicate = fp_compare oeq(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                        let raised = binop or(raised, step) : bits<32>;
+                        static if operand_imm_bit(3, 4) {
+                            let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<elem_bits> status(step);
+                            let raised = binop or(raised, step) : bits<32>;
+                            let any_nan = zext(unordered) : bits<32>;
+                            let raised = binop or(raised, any_nan) : bits<32>;
+                        }
+                    }
+                }
+            }
+        }
+        // A masked-off lane 0 is not compared, so it raises nothing.
+        let masked_quiet = const 0 : bits<32>;
+        let raised = select(active, raised, masked_quiet);
+        let zero_pred = const 0 : bits<1>;
+        let selected = select(active, predicate, zero_pred);
+        let mask = zext(selected) : bits<64>;
+        write operand 0 <- mask;
+        static if suppresses_all_exceptions {
+            // `{sae}` raises nothing and leaves the sticky flags alone.
+        } else {
+            expand accumulate_mxcsr_status(raised);
+        }
+        finish fallthrough;
+    }
+}
+
+program CMPPS  route "CMPPS"  = sse_fp_compare(32, 5, 23);
+program CMPPD  route "CMPPD"  = sse_fp_compare(64, 6, 52);
+program CMPSS  route "CMPSS"  = sse_fp_compare_scalar(32, 23);
+program CMPSD  route "CMPSD"  = sse_fp_compare_scalar(64, 52);
+program VCMPPS route "VCMPPS" = vex_fp_compare_packed(32, 5, 23);
+program VCMPPD route "VCMPPD" = vex_fp_compare_packed(64, 6, 52);
+program VCMPSS route "VCMPSS" = vex_fp_compare_scalar(32, 23);
+program VCMPSD route "VCMPSD" = vex_fp_compare_scalar(64, 52);
+
+form CMPPS_XMM_XMMM128_IMM8 for CMPPS {
+    decoder "Cmpps_xmm_xmmm128_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering compare;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    // MXCSR: the comparison reads no rounding control, but an sNaN operand —
+    // and for a signalling predicate any NaN — accumulates IE into the sticky
+    // flags, as does a denormal operand.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form CMPPD_XMM_XMMM128_IMM8 for CMPPD {
+    decoder "Cmppd_xmm_xmmm128_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering compare;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    // MXCSR: the comparison reads no rounding control, but an sNaN operand —
+    // and for a signalling predicate any NaN — accumulates IE into the sticky
+    // flags, as does a denormal operand.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form CMPSS_XMM_XMMM32_IMM8 for CMPSS {
+    decoder "Cmpss_xmm_xmmm32_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    lowering compare;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<32>;
+    operand 2 read imm any : bits<8>;
+    // MXCSR: the comparison reads no rounding control, but an sNaN operand —
+    // and for a signalling predicate any NaN — accumulates IE into the sticky
+    // flags, as does a denormal operand.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form CMPSD_XMM_XMMM64_IMM8 for CMPSD {
+    decoder "Cmpsd_xmm_xmmm64_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering compare;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<64>;
+    operand 2 read imm any : bits<8>;
+    // MXCSR: the comparison reads no rounding control, but an sNaN operand —
+    // and for a signalling predicate any NaN — accumulates IE into the sticky
+    // flags, as does a denormal operand.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VCMPPS_XMM_XMM_XMMM128_IMM8 for VCMPPS {
+    decoder "VEX_Vcmpps_xmm_xmm_xmmm128_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering compare;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    // MXCSR: the comparison reads no rounding control, but an sNaN operand —
+    // and for a signalling predicate any NaN — accumulates IE into the sticky
+    // flags, as does a denormal operand.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VCMPPS_YMM_YMM_YMMM256_IMM8 for VCMPPS {
+    decoder "VEX_Vcmpps_ymm_ymm_ymmm256_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering compare;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+    // MXCSR: the comparison reads no rounding control, but an sNaN operand —
+    // and for a signalling predicate any NaN — accumulates IE into the sticky
+    // flags, as does a denormal operand.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VCMPPD_XMM_XMM_XMMM128_IMM8 for VCMPPD {
+    decoder "VEX_Vcmppd_xmm_xmm_xmmm128_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering compare;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    // MXCSR: the comparison reads no rounding control, but an sNaN operand —
+    // and for a signalling predicate any NaN — accumulates IE into the sticky
+    // flags, as does a denormal operand.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VCMPPD_YMM_YMM_YMMM256_IMM8 for VCMPPD {
+    decoder "VEX_Vcmppd_ymm_ymm_ymmm256_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering compare;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+    // MXCSR: the comparison reads no rounding control, but an sNaN operand —
+    // and for a signalling predicate any NaN — accumulates IE into the sticky
+    // flags, as does a denormal operand.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VCMPSS_XMM_XMM_XMMM32_IMM8 for VCMPSS {
+    decoder "VEX_Vcmpss_xmm_xmm_xmmm32_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering compare;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<32>;
+    operand 3 read imm any : bits<8>;
+    // MXCSR: the comparison reads no rounding control, but an sNaN operand —
+    // and for a signalling predicate any NaN — accumulates IE into the sticky
+    // flags, as does a denormal operand.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VCMPSD_XMM_XMM_XMMM64_IMM8 for VCMPSD {
+    decoder "VEX_Vcmpsd_xmm_xmm_xmmm64_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering compare;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<64>;
+    operand 3 read imm any : bits<8>;
+    // MXCSR: the comparison reads no rounding control, but an sNaN operand —
+    // and for a signalling predicate any NaN — accumulates IE into the sticky
+    // flags, as does a denormal operand.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+
+// EVEX VCMPP[SD].  These write an opmask register, so they take iced's
+// four-explicit-operand shape -- k destination, vvvv source, rm source, imm8 --
+// with the `{k1}` predicate as a decorator on operand 0 rather than a numbered
+// operand, exactly as the VPTESTM forms in avx_mask_compare_test.asem do.  A
+// K destination has no merge behaviour, so `{z}` is architecturally forbidden
+// (iced: `can_use_zeroing_masking() == false`) and the template ANDs the raw
+// compare bits with k1 instead.  `operand_width(0)` is 64 here, which is what
+// selects `vex_fp_compare_packed`'s K-destination branch.
+form VCMPPS_KR_K1_XMM_XMMM128_IMM8 for VCMPPS {
+    decoder "EVEX_Vcmpps_kr_k1_xmm_xmmm128b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing forbidden;
+    evex_b broadcast operand 2 bits<32> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+    // MXCSR: the comparison reads no rounding control, but an sNaN operand —
+    // and for a signalling predicate any NaN — accumulates IE into the sticky
+    // flags, as does a denormal operand.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VCMPPS_KR_K1_YMM_YMMM256_IMM8 for VCMPPS {
+    decoder "EVEX_Vcmpps_kr_k1_ymm_ymmm256b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing forbidden;
+    evex_b broadcast operand 2 bits<32> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+    // MXCSR: the comparison reads no rounding control, but an sNaN operand —
+    // and for a signalling predicate any NaN — accumulates IE into the sticky
+    // flags, as does a denormal operand.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VCMPPS_KR_K1_ZMM_ZMMM512_IMM8_SAE for VCMPPS {
+    decoder "EVEX_Vcmpps_kr_k1_zmm_zmmm512b32_imm8_sae";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing forbidden;
+    sae optional;
+    evex_b broadcast operand 2 bits<32> register sae optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+    // MXCSR: the comparison reads no rounding control, but an sNaN operand —
+    // and for a signalling predicate any NaN — accumulates IE into the sticky
+    // flags, as does a denormal operand.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VCMPPD_KR_K1_XMM_XMMM128_IMM8 for VCMPPD {
+    decoder "EVEX_Vcmppd_kr_k1_xmm_xmmm128b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing forbidden;
+    evex_b broadcast operand 2 bits<64> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+    // MXCSR: the comparison reads no rounding control, but an sNaN operand —
+    // and for a signalling predicate any NaN — accumulates IE into the sticky
+    // flags, as does a denormal operand.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VCMPPD_KR_K1_YMM_YMMM256_IMM8 for VCMPPD {
+    decoder "EVEX_Vcmppd_kr_k1_ymm_ymmm256b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing forbidden;
+    evex_b broadcast operand 2 bits<64> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+    // MXCSR: the comparison reads no rounding control, but an sNaN operand —
+    // and for a signalling predicate any NaN — accumulates IE into the sticky
+    // flags, as does a denormal operand.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VCMPPD_KR_K1_ZMM_ZMMM512_IMM8_SAE for VCMPPD {
+    decoder "EVEX_Vcmppd_kr_k1_zmm_zmmm512b64_imm8_sae";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing forbidden;
+    sae optional;
+    evex_b broadcast operand 2 bits<64> register sae optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+    // MXCSR: the comparison reads no rounding control, but an sNaN operand —
+    // and for a signalling predicate any NaN — accumulates IE into the sticky
+    // flags, as does a denormal operand.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+
+form VCMPSS_KR_K1_XMM_XMMM32_IMM8_SAE for VCMPSS {
+    decoder "EVEX_Vcmpss_kr_k1_xmm_xmmm32_imm8_sae";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<32>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing forbidden;
+    sae optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+    // MXCSR: the comparison reads no rounding control, but an sNaN operand —
+    // and for a signalling predicate any NaN — accumulates IE into the sticky
+    // flags, as does a denormal operand.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VCMPSD_KR_K1_XMM_XMMM64_IMM8_SAE for VCMPSD {
+    decoder "EVEX_Vcmpsd_kr_k1_xmm_xmmm64_imm8_sae";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering compare;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<64>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing forbidden;
+    sae optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+    // MXCSR: the comparison reads no rounding control, but an sNaN operand —
+    // and for a signalling predicate any NaN — accumulates IE into the sticky
+    // flags, as does a denormal operand.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}

@@ -1,0 +1,77 @@
+language asem 1.0;
+module arm64.sve_pred_last;
+import "sve_common.asem";
+// Arm 2026-03 pseudocode: LASTA/LASTB and CLASTA/CLASTB (scalar and SIMD&FP
+// destination): https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+// LastActiveElement selects the last active element of Pg; LASTA reads the
+// element after it (wrapping to 0), LASTB the active element itself (the
+// final element when none is active). CLAST* keep the old destination value
+// when Pg has no active element.
+
+// conditional: CLAST (source is operand 3, fallback is operand 2).
+// before: LASTB/CLASTB. simd: SIMD&FP scalar destination.
+template last(conditional: width, before: width, simd: width) @no_hoist {
+    // Current VL in bits, clamped to the architectural 128..2048 range.
+    let access = const 0 : bits<8>;
+    expand sve_vl_query(access) -> (vl);
+    static if conditional {
+        let source = read operand 3 : bits<2048>;
+    } else {
+        let source = read operand 2 : bits<2048>;
+    }
+    let pg = read operand 1 : bits<256>;
+    let elements = const elem_bits : bits<16>;
+    let elements = binop udiv(vl, elements) : bits<16>;
+    expand sve_predicate_extents(pg, elements) -> (any_active, first_active, last_active);
+    let one = const 1 : bits<16>;
+    static if before {
+        // LASTB with no active element reads the final element.
+        let final_element = binop sub(elements, one) : bits<16>;
+        let element = select(any_active, last_active, final_element);
+    } else {
+        // LASTA reads the element after the last active one, wrapping to 0.
+        let next = binop add(last_active, one) : bits<16>;
+        let zero = const 0 : bits<16>;
+        let next = select(any_active, next, zero);
+        let wraps = cmp uge(next, elements);
+        let element = select(wraps, zero, next);
+    }
+    expand sve_dynamic_element(source, element, elem_bits) -> (result);
+    static if conditional {
+        let fallback = read operand 2 : bits<elem_bits>;
+        let result = select(any_active, result, fallback);
+    }
+    static if simd {
+        // A SIMD&FP scalar write zeroes Z bits above the element up to VL;
+        // bytes beyond VL are preserved or zeroed (constrained unpredictable).
+        let parent = read decoded operand 0 parent bits<2048> zero_extend;
+        let written = const 0 : bits<2048>;
+        let written = vec_insert(written, result, 0);
+        let vl_bytes = const 3 : bits<16>;
+        let vl_bytes = binop lshr(vl, vl_bytes) : bits<16>;
+        let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+        static for byte in 0 .. 256 {
+            let byte_index = const byte : bits<16>;
+            let in_vl = cmp ult(byte_index, vl_bytes);
+            let zeroed = binop or(in_vl, zero_upper) : bits<1>;
+            let new_byte = vec_extract(written, byte) : bits<8>;
+            let old_byte = vec_extract(parent, byte) : bits<8>;
+            let kept = select(zeroed, new_byte, old_byte);
+            let written = vec_insert(written, kept, byte);
+        }
+        write decoded operand 0 <- written : bits<2048> parent bits<2048> zero_extend;
+    } else {
+        let result = zext(result) : bits<operand_width(0)>;
+        write operand 0 <- result;
+    }
+    finish fallthrough;
+}
+
+program LASTA @identity("aarch64.sve.last.scalar") route "LASTA" = last(0, 0, 0);
+program LASTB @identity("aarch64.sve.last.scalar") route "LASTB" = last(0, 1, 0);
+program LASTA_SIMD @identity("aarch64.sve.last.scalar") route "LASTA.simd" = last(0, 0, 1);
+program LASTB_SIMD @identity("aarch64.sve.last.scalar") route "LASTB.simd" = last(0, 1, 1);
+program CLASTA @identity("aarch64.sve.clast.scalar") route "CLASTA" = last(1, 0, 0);
+program CLASTB @identity("aarch64.sve.clast.scalar") route "CLASTB" = last(1, 1, 0);
+program CLASTA_SIMD @identity("aarch64.sve.clast.scalar") route "CLASTA.simd" = last(1, 0, 1);
+program CLASTB_SIMD @identity("aarch64.sve.clast.scalar") route "CLASTB.simd" = last(1, 1, 1);

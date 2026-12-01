@@ -1,0 +1,1193 @@
+language asem 1.0;
+module x86.knc_int;
+import "knc_common.asem";
+
+// Knights Corner (Intel Xeon Phi x100) MVEX 32/64-bit integer vector
+// instructions. Reference: Intel Xeon Phi Coprocessor Instruction Set
+// Architecture Reference Manual, 327364-001 (cited as "KNC ISA §n").
+//
+// Every program here is routed only from MVEX encodings (`KNC_<MNEMONIC>`
+// rows), so it never sees an EVEX `{z}` or `{1toN}` decorator. The write mask
+// is a 16-bit `k` register (bit n predicates element n; 64-bit-element forms
+// use the low 8 bits), `k0` selects no masking, and masked-off destination
+// elements merge (KNC ISA §2.1.2). Memory operand alignment (#GP(0) unless
+// aligned to the bytes actually accessed) is the decoder-supplied
+// `memory_alignment` requirement checked before the first op.
+
+// ── Shared KNC conversion stage ──────────────────────────────────────────
+// The stages every `knc_*.asem` unit shares are in `knc_common.asem`; this
+// unit's own follow.
+
+// Operand N read whole for the pages that state "No swizzle, broadcast, or
+// conversion is performed by this instruction" (VPERMD, VALIGND, VPSHUFD,
+// VPERMF32X4; any other SwizzUpConv selector is #UD, which the decoder
+// rejects). A memory form still carries the MVEX.EH eviction hint.
+fragment knc_plain_op2() -> (src) {
+    let src = read operand 2 : bits<512>;
+    static if operand_is_memory(2) {
+        static if mvex_eviction_hint {
+            let evict_address = effective_address operand 2;
+            opaque () = knc_eviction_hint(evict_address) : bits<1>;
+        }
+    }
+}
+
+// Places the one-bit `bit` at bit `lane` of the 64-bit `bit_placed`; the
+// caller ORs it into its k accumulator.
+fragment knc_kbit_place(bit: value) -> (bit_placed) {
+    let bit_wide = zext(bit) : bits<64>;
+    let bit_lane = const lane : bits<64>;
+    let bit_placed = binop shl(bit_wide, bit_lane) : bits<64>;
+}
+
+// ── Element-wise int32/int64 arithmetic and logic ────────────────────────
+
+// dst{k1} <- Op(operand 1, Si32(operand 2)), sixteen 32-bit elements.
+template knc_i32_binop<Op: binop>() {
+    let lhs = read operand 1 : bits<512>;
+    let src = knc_si32_op2();
+    let result = vec_binop Op(lhs, src) lanes(32, 16);
+    write masked operand 0 <- result lanes(32, 16);
+    finish fallthrough;
+}
+
+// dst{k1} <- Op(Si32(operand 2), operand 1): VPSUBRD (`-zmm2 + tmpSrc3`)
+// and VPANDND (`~zmm2 & tmpSrc3`, i.e. `andnot(tmpSrc3, zmm2)`).
+template knc_i32_binop_rev<Op: binop>() {
+    let lhs = read operand 1 : bits<512>;
+    let src = knc_si32_op2();
+    let result = vec_binop Op(src, lhs) lanes(32, 16);
+    write masked operand 0 <- result lanes(32, 16);
+    finish fallthrough;
+}
+
+// dst{k1} <- Op(operand 1, Si64(operand 2)), eight 64-bit elements under the
+// low 8 write-mask bits.
+template knc_i64_binop<Op: binop>() {
+    let lhs = read operand 1 : bits<512>;
+    let src = knc_s64_op2();
+    let result = vec_binop Op(lhs, src) lanes(64, 8);
+    write masked operand 0 <- result lanes(64, 8);
+    finish fallthrough;
+}
+
+template knc_i64_binop_rev<Op: binop>() {
+    let lhs = read operand 1 : bits<512>;
+    let src = knc_s64_op2();
+    let result = vec_binop Op(src, lhs) lanes(64, 8);
+    write masked operand 0 <- result lanes(64, 8);
+    finish fallthrough;
+}
+
+// VPMULHD / VPMULHUD: bits 63:32 of the full signed / unsigned 64-bit product.
+template knc_i32_mulhi_signed() {
+    let lhs = read operand 1 : bits<512>;
+    let src = knc_si32_op2();
+    let result = const 0 : bits<512>;
+    let high_shift = const 32 : bits<64>;
+    static for lane in 0 .. 16 {
+        let a = vec_extract(lhs, lane) : bits<32>;
+        let b = vec_extract(src, lane) : bits<32>;
+        let a_wide = sext(a) : bits<64>;
+        let b_wide = sext(b) : bits<64>;
+        let product = binop mul(a_wide, b_wide) : bits<64>;
+        let high = binop lshr(product, high_shift) : bits<64>;
+        let element = trunc(high) : bits<32>;
+        let result = vec_insert(result, element, lane);
+    }
+    write masked operand 0 <- result lanes(32, 16);
+    finish fallthrough;
+}
+
+template knc_i32_mulhi_unsigned() {
+    let lhs = read operand 1 : bits<512>;
+    let src = knc_si32_op2();
+    let result = const 0 : bits<512>;
+    let high_shift = const 32 : bits<64>;
+    static for lane in 0 .. 16 {
+        let a = vec_extract(lhs, lane) : bits<32>;
+        let b = vec_extract(src, lane) : bits<32>;
+        let a_wide = zext(a) : bits<64>;
+        let b_wide = zext(b) : bits<64>;
+        let product = binop mul(a_wide, b_wide) : bits<64>;
+        let high = binop lshr(product, high_shift) : bits<64>;
+        let element = trunc(high) : bits<32>;
+        let result = vec_insert(result, element, lane);
+    }
+    write masked operand 0 <- result lanes(32, 16);
+    finish fallthrough;
+}
+
+// VPMADD231D: zmm1{k1} <- zmm2 * Si32(zmm3/m) + zmm1 (low 32 bits).
+template knc_i32_madd231() {
+    let acc = read operand 0 : bits<512>;
+    let lhs = read operand 1 : bits<512>;
+    let src = knc_si32_op2();
+    let product = vec_binop mul(lhs, src) lanes(32, 16);
+    let result = vec_binop add(product, acc) lanes(32, 16);
+    write masked operand 0 <- result lanes(32, 16);
+    finish fallthrough;
+}
+
+// VPMADD233D: element n of zmm1{k1} <- zmm2[n] * t3[base+1] + t3[base] with
+// base = n & ~3 (scale and bias from each 4-element set of Si32(zmm3/m);
+// only no-conversion and {4to16} are legal, the decoder rejects the rest).
+template knc_i32_madd233() {
+    let lhs = read operand 1 : bits<512>;
+    let src = knc_si32_op2();
+    let result = const 0 : bits<512>;
+    static for lane in 0 .. 16 {
+        let a = vec_extract(lhs, lane) : bits<32>;
+        let scale = vec_extract(src, add(sub(lane, and(lane, 3)), 1)) : bits<32>;
+        let bias = vec_extract(src, sub(lane, and(lane, 3))) : bits<32>;
+        let product = binop mul(a, scale) : bits<32>;
+        let element = binop add(product, bias) : bits<32>;
+        let result = vec_insert(result, element, lane);
+    }
+    write masked operand 0 <- result lanes(32, 16);
+    finish fallthrough;
+}
+
+// ── Shifts ───────────────────────────────────────────────────────────────
+// Counts are 32-bit unsigned shift amounts: "If the value specified by the
+// shift operand is greater than 31 then the destination operand is set to
+// all 0s" (logical) / "filled with the initial value of the sign bit"
+// (arithmetic).
+
+// VPSLLD/VPSRLD imm: zmm1{k1} <- Si32(zmm2/m) Op imm8.
+template knc_i32_shift_imm_logical<Op: binop>() {
+    let src = knc_si32_op1();
+    let count = const imm_of_operand(2) : bits<32>;
+    let bound = const 32 : bits<32>;
+    let zero = const 0 : bits<32>;
+    let in_range = cmp ult(count, bound);
+    let safe_count = select(in_range, count, zero);
+    let result = const 0 : bits<512>;
+    static for lane in 0 .. 16 {
+        let element = vec_extract(src, lane) : bits<32>;
+        let shifted = binop Op(element, safe_count) : bits<32>;
+        let selected = select(in_range, shifted, zero);
+        let result = vec_insert(result, selected, lane);
+    }
+    write masked operand 0 <- result lanes(32, 16);
+    finish fallthrough;
+}
+
+// VPSRAD imm: counts above 31 behave as 31 (sign fill).
+template knc_i32_shift_imm_arithmetic() {
+    let src = knc_si32_op1();
+    let count = const imm_of_operand(2) : bits<32>;
+    let bound = const 32 : bits<32>;
+    let zero = const 0 : bits<32>;
+    let sign_count = const 31 : bits<32>;
+    let in_range = cmp ult(count, bound);
+    let safe_count = select(in_range, count, zero);
+    let result = const 0 : bits<512>;
+    static for lane in 0 .. 16 {
+        let element = vec_extract(src, lane) : bits<32>;
+        let shifted = binop ashr(element, safe_count) : bits<32>;
+        let filled = binop ashr(element, sign_count) : bits<32>;
+        let selected = select(in_range, shifted, filled);
+        let result = vec_insert(result, selected, lane);
+    }
+    write masked operand 0 <- result lanes(32, 16);
+    finish fallthrough;
+}
+
+// VPSLLVD/VPSRLVD: zmm1{k1} <- zmm2 Op Si32(zmm3/m), per-element counts.
+template knc_i32_shift_var_logical<Op: binop>() {
+    let lhs = read operand 1 : bits<512>;
+    let src = knc_si32_op2();
+    let bound = const 32 : bits<32>;
+    let zero = const 0 : bits<32>;
+    let result = const 0 : bits<512>;
+    static for lane in 0 .. 16 {
+        let element = vec_extract(lhs, lane) : bits<32>;
+        let count = vec_extract(src, lane) : bits<32>;
+        let in_range = cmp ult(count, bound);
+        let safe_count = select(in_range, count, zero);
+        let shifted = binop Op(element, safe_count) : bits<32>;
+        let selected = select(in_range, shifted, zero);
+        let result = vec_insert(result, selected, lane);
+    }
+    write masked operand 0 <- result lanes(32, 16);
+    finish fallthrough;
+}
+
+// VPSRAVD: counts above 31 sign-fill.
+template knc_i32_shift_var_arithmetic() {
+    let lhs = read operand 1 : bits<512>;
+    let src = knc_si32_op2();
+    let bound = const 32 : bits<32>;
+    let zero = const 0 : bits<32>;
+    let sign_count = const 31 : bits<32>;
+    let result = const 0 : bits<512>;
+    static for lane in 0 .. 16 {
+        let element = vec_extract(lhs, lane) : bits<32>;
+        let count = vec_extract(src, lane) : bits<32>;
+        let in_range = cmp ult(count, bound);
+        let safe_count = select(in_range, count, zero);
+        let shifted = binop ashr(element, safe_count) : bits<32>;
+        let filled = binop ashr(element, sign_count) : bits<32>;
+        let selected = select(in_range, shifted, filled);
+        let result = vec_insert(result, selected, lane);
+    }
+    write masked operand 0 <- result lanes(32, 16);
+    finish fallthrough;
+}
+
+// ── Compares and tests into a vector mask ────────────────────────────────
+// k2[n] <- k1[n] ? (zmm1[n] OP Si32(zmm2/m)[n]) : 0 (the write mask zeroes,
+// it does not merge, KNC ISA VPCMPD "Description"); k2 is 16 bits wide, so
+// bits 63:16 of the model's k cell are written 0. `cmp_lanes` holds all-ones
+// in every lane where the predicate holds.
+fragment knc_cmp_lanes_to_k(cmp_lanes: value) {
+    let mask = read write_mask : bits<64>;
+    let kbits = const 0 : bits<64>;
+    static for lane in 0 .. 16 {
+        let cmp_lane = vec_extract(cmp_lanes, lane) : bits<32>;
+        let bit = trunc(cmp_lane) : bits<1>;
+        let bit_placed = knc_kbit_place(bit);
+        let kbits = binop or(kbits, bit_placed) : bits<64>;
+    }
+    let kbits = binop and(kbits, mask) : bits<64>;
+    write operand 0 <- kbits;
+}
+
+template knc_i32_cmp_eq() {
+    let lhs = read operand 1 : bits<512>;
+    let src = knc_si32_op2();
+    let cmp_lanes = vec_compare eq(lhs, src) lanes(32, 16);
+    expand knc_cmp_lanes_to_k(cmp_lanes);
+    finish fallthrough;
+}
+
+template knc_i32_cmp_gt() {
+    let lhs = read operand 1 : bits<512>;
+    let src = knc_si32_op2();
+    let cmp_lanes = vec_compare sgt(lhs, src) lanes(32, 16);
+    expand knc_cmp_lanes_to_k(cmp_lanes);
+    finish fallthrough;
+}
+
+template knc_i32_cmp_lt() {
+    let lhs = read operand 1 : bits<512>;
+    let src = knc_si32_op2();
+    let cmp_lanes = vec_compare slt(lhs, src) lanes(32, 16);
+    expand knc_cmp_lanes_to_k(cmp_lanes);
+    finish fallthrough;
+}
+
+// VPTESTMD: k2[n] <- k1[n] ? ((zmm1[n] & Si32(zmm2/m)[n]) != 0) : 0.
+template knc_i32_testm() {
+    let lhs = read operand 1 : bits<512>;
+    let src = knc_si32_op2();
+    let both = vec_binop and(lhs, src) lanes(32, 16);
+    let zero = const 0 : bits<512>;
+    let cmp_lanes = vec_compare ne(both, zero) lanes(32, 16);
+    expand knc_cmp_lanes_to_k(cmp_lanes);
+    finish fallthrough;
+}
+
+// VPCMPD / VPCMPUD: IMM8[2:0] selects eq(0) lt(1) le(2) neq(4) nlt(5)
+// nle(6); IMM8[7:3] is ignored. Selectors 3 and 7 are "Reserved" in the
+// Operation switch and the page lists no exception for them, so the
+// predicate result of every enabled element is an uncorrelated
+// `unspecified` choice per execution; disabled elements are still 0.
+template knc_i32_cmp_signed() {
+    let lhs = read operand 1 : bits<512>;
+    let src = knc_si32_op2();
+    static if operand_imm_bit(3, 0) {
+        static if operand_imm_bit(3, 1) {
+            // Reserved: each enabled element's predicate (bit 0 of its
+            // lane) is unspecified.
+            let cmp_lanes = choose unspecified : bits<512>;
+        } else {
+            static if operand_imm_bit(3, 2) {
+                let cmp_lanes = vec_compare sge(lhs, src) lanes(32, 16);
+            } else {
+                let cmp_lanes = vec_compare slt(lhs, src) lanes(32, 16);
+            }
+        }
+    } else {
+        static if operand_imm_bit(3, 1) {
+            static if operand_imm_bit(3, 2) {
+                let cmp_lanes = vec_compare sgt(lhs, src) lanes(32, 16);
+            } else {
+                let cmp_lanes = vec_compare sle(lhs, src) lanes(32, 16);
+            }
+        } else {
+            static if operand_imm_bit(3, 2) {
+                let cmp_lanes = vec_compare ne(lhs, src) lanes(32, 16);
+            } else {
+                let cmp_lanes = vec_compare eq(lhs, src) lanes(32, 16);
+            }
+        }
+    }
+    expand knc_cmp_lanes_to_k(cmp_lanes);
+    finish fallthrough;
+}
+
+template knc_i32_cmp_unsigned() {
+    let lhs = read operand 1 : bits<512>;
+    let src = knc_si32_op2();
+    static if operand_imm_bit(3, 0) {
+        static if operand_imm_bit(3, 1) {
+            let cmp_lanes = choose unspecified : bits<512>;
+        } else {
+            static if operand_imm_bit(3, 2) {
+                let cmp_lanes = vec_compare uge(lhs, src) lanes(32, 16);
+            } else {
+                let cmp_lanes = vec_compare ult(lhs, src) lanes(32, 16);
+            }
+        }
+    } else {
+        static if operand_imm_bit(3, 1) {
+            static if operand_imm_bit(3, 2) {
+                let cmp_lanes = vec_compare ugt(lhs, src) lanes(32, 16);
+            } else {
+                let cmp_lanes = vec_compare ule(lhs, src) lanes(32, 16);
+            }
+        } else {
+            static if operand_imm_bit(3, 2) {
+                let cmp_lanes = vec_compare ne(lhs, src) lanes(32, 16);
+            } else {
+                let cmp_lanes = vec_compare eq(lhs, src) lanes(32, 16);
+            }
+        }
+    }
+    expand knc_cmp_lanes_to_k(cmp_lanes);
+    finish fallthrough;
+}
+
+// ── Blend and permutes ───────────────────────────────────────────────────
+
+// VPBLENDMD: zmm1[n] <- (k1[n] or no write-mask) ? Si32(zmm3/m)[n] : zmm2[n].
+// Every destination element is written (the mask selects, it does not merge).
+template knc_i32_blendm() {
+    let lhs = read operand 1 : bits<512>;
+    let src = knc_si32_op2();
+    let mask = read write_mask : bits<64>;
+    let result = const 0 : bits<512>;
+    static for lane in 0 .. 16 {
+        let active = knc_lane_active(mask);
+        let from_src = vec_extract(src, lane) : bits<32>;
+        let from_lhs = vec_extract(lhs, lane) : bits<32>;
+        let element = select(active, from_src, from_lhs);
+        let result = vec_insert(result, element, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// VPBLENDMQ: the same over eight 64-bit elements of Si64(zmm3/m).
+template knc_i64_blendm() {
+    let lhs = read operand 1 : bits<512>;
+    let src = knc_s64_op2();
+    let mask = read write_mask : bits<64>;
+    let result = const 0 : bits<512>;
+    static for lane in 0 .. 8 {
+        let active = knc_lane_active(mask);
+        let from_src = vec_extract(src, lane) : bits<64>;
+        let from_lhs = vec_extract(lhs, lane) : bits<64>;
+        let element = select(active, from_src, from_lhs);
+        let result = vec_insert(result, element, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// VPERMD: zmm1[n]{k1} <- src[zmm2[n] & 15] (KNC ISA: `j = zmm2[i+3:i]*32`).
+template knc_permd() {
+    let src = knc_plain_op2();
+    let controls = read operand 1 : bits<512>;
+    let index_mask = const 15 : bits<32>;
+    let shift_bits = const 5 : bits<512>;
+    let result = const 0 : bits<512>;
+    static for lane in 0 .. 16 {
+        let control = vec_extract(controls, lane) : bits<32>;
+        let index = binop and(control, index_mask) : bits<32>;
+        let index_wide = zext(index) : bits<512>;
+        let bit_offset = binop shl(index_wide, shift_bits) : bits<512>;
+        let shifted = binop lshr(src, bit_offset) : bits<512>;
+        let element = trunc(shifted) : bits<32>;
+        let result = vec_insert(result, element, lane);
+    }
+    write masked operand 0 <- result lanes(32, 16);
+    finish fallthrough;
+}
+
+// VPSHUFD: element n <- src[4*(n >> 2) + ((imm8 >> 2*(n & 3)) & 3)].
+template knc_pshufd() {
+    let src = knc_plain_op1();
+    let result = const 0 : bits<512>;
+    static for lane in 0 .. 16 {
+        let element = vec_extract(src, add(mul(shr(lane, 2), 4), and(shr(imm_of_operand(2), mul(2, and(lane, 3))), 3))) : bits<32>;
+        let result = vec_insert(result, element, lane);
+    }
+    write masked operand 0 <- result lanes(32, 16);
+    finish fallthrough;
+}
+
+// VPERMF32X4: 128-bit block n <- src block ((imm8 >> 2n) & 3), then the
+// per-element write mask.
+template knc_permf32x4() {
+    let src = knc_plain_op1();
+    let result = const 0 : bits<512>;
+    static for lane in 0 .. 16 {
+        let element = vec_extract(src, add(mul(and(shr(imm_of_operand(2), mul(2, shr(lane, 2))), 3), 4), and(lane, 3))) : bits<32>;
+        let result = vec_insert(result, element, lane);
+    }
+    write masked operand 0 <- result lanes(32, 16);
+    finish fallthrough;
+}
+
+// VALIGND: tmp = zmm2:src (1024 bits) >> 32*imm8[3:0]; element n of the
+// result is tmp element n + SHIFT, i.e. src[n + SHIFT] below 16 and
+// zmm2[n + SHIFT - 16] from 16 on.
+template knc_valignd() {
+    let src = knc_plain_op2();
+    let high = read operand 1 : bits<512>;
+    let low_lanes = const 16 : bits<32>;
+    let result = const 0 : bits<512>;
+    static for lane in 0 .. 16 {
+        let index = const add(lane, and(imm_of_operand(3), 15)) : bits<32>;
+        let from_low = vec_extract(src, and(add(lane, and(imm_of_operand(3), 15)), 15)) : bits<32>;
+        let from_high = vec_extract(high, and(add(lane, and(imm_of_operand(3), 15)), 15)) : bits<32>;
+        let in_low = cmp ult(index, low_lanes);
+        let element = select(in_low, from_low, from_high);
+        let result = vec_insert(result, element, lane);
+    }
+    write masked operand 0 <- result lanes(32, 16);
+    finish fallthrough;
+}
+
+// ── Carry / borrow / sign into a vector mask ─────────────────────────────
+// The 32-bit operation runs on zero-extended 64-bit values; bit 32 of the
+// 64-bit result is the carry (add) or borrow (subtract) out of bit 31.
+// zmm1 is both a source and the destination (merge under k1); the k
+// operand (operand 1) keeps its bit for every disabled element. zmm1 is
+// written before the k register so a k operand that is also the write mask
+// cannot change which elements merge.
+
+// `with_carry_in`: k2[n] is added (VPADCD) / subtracted (VPSBBD, VPSBBRD);
+// `subtract`: borrow forms; `reverse`: Si32(zmm3/m) is the minuend.
+template knc_i32_carry_k(with_carry_in: width, subtract: width, reverse: width) {
+    let acc = read operand 0 : bits<512>;
+    let kin = read operand 1 : bits<64>;
+    let src = knc_si32_op2();
+    let mask = read write_mask : bits<64>;
+    let low16 = const 65535 : bits<64>;
+    let mask = binop and(mask, low16) : bits<64>;
+    let carry_shift = const 32 : bits<64>;
+    let result = const 0 : bits<512>;
+    let kbits = const 0 : bits<64>;
+    static for lane in 0 .. 16 {
+        let zmm1_lane = vec_extract(acc, lane) : bits<32>;
+        let src_lane = vec_extract(src, lane) : bits<32>;
+        static if reverse {
+            let left = zext(src_lane) : bits<64>;
+            let right = zext(zmm1_lane) : bits<64>;
+        } else {
+            let left = zext(zmm1_lane) : bits<64>;
+            let right = zext(src_lane) : bits<64>;
+        }
+        static if subtract {
+            let wide = binop sub(left, right) : bits<64>;
+        } else {
+            let wide = binop add(left, right) : bits<64>;
+        }
+        static if with_carry_in {
+            let cin_lane = const lane : bits<64>;
+            let cin_bits = binop lshr(kin, cin_lane) : bits<64>;
+            let cin = trunc(cin_bits) : bits<1>;
+            let cin_wide = zext(cin) : bits<64>;
+            static if subtract {
+                let wide = binop sub(wide, cin_wide) : bits<64>;
+            } else {
+                let wide = binop add(wide, cin_wide) : bits<64>;
+            }
+        }
+        let element = trunc(wide) : bits<32>;
+        let result = vec_insert(result, element, lane);
+        let carry_bits = binop lshr(wide, carry_shift) : bits<64>;
+        let bit = trunc(carry_bits) : bits<1>;
+        let bit_placed = knc_kbit_place(bit);
+        let kbits = binop or(kbits, bit_placed) : bits<64>;
+    }
+    write masked operand 0 <- result lanes(32, 16);
+    let kept = binop andnot(kin, mask) : bits<64>;
+    let kept = binop and(kept, low16) : bits<64>;
+    let kbits = binop and(kbits, mask) : bits<64>;
+    let kbits = binop or(kbits, kept) : bits<64>;
+    write operand 1 <- kbits;
+    finish fallthrough;
+}
+
+// VPADDSETSD: zmm1{k1} <- zmm2 + Si32(zmm3/m); k1[n] <- sign of the sum for
+// every enabled element. k1 is both the write mask and the destination, so
+// disabled bits stay 0 and the new k1 is `k1 & signs`. The page requires a
+// non-k0 write mask (#UD otherwise); the decoder rejects k0.
+template knc_i32_addsets() {
+    let lhs = read operand 1 : bits<512>;
+    let src = knc_si32_op2();
+    let mask = read write_mask : bits<64>;
+    let result = vec_binop add(lhs, src) lanes(32, 16);
+    let sign_shift = const 31 : bits<32>;
+    let kbits = const 0 : bits<64>;
+    static for lane in 0 .. 16 {
+        let element = vec_extract(result, lane) : bits<32>;
+        let sign_bits = binop lshr(element, sign_shift) : bits<32>;
+        let bit = trunc(sign_bits) : bits<1>;
+        let bit_placed = knc_kbit_place(bit);
+        let kbits = binop or(kbits, bit_placed) : bits<64>;
+    }
+    write masked operand 0 <- result lanes(32, 16);
+    let low16 = const 65535 : bits<64>;
+    let kbits = binop and(kbits, mask) : bits<64>;
+    let kbits = binop and(kbits, low16) : bits<64>;
+    write write_mask <- kbits : bits<64>;
+    finish fallthrough;
+}
+
+program KNC_VPADDD route "KNC_VPADDD" = knc_i32_binop<add>();
+program KNC_VPSUBD route "KNC_VPSUBD" = knc_i32_binop<sub>();
+program KNC_VPSUBRD route "KNC_VPSUBRD" = knc_i32_binop_rev<sub>();
+program KNC_VPANDD route "KNC_VPANDD" = knc_i32_binop<and>();
+program KNC_VPANDND route "KNC_VPANDND" = knc_i32_binop_rev<andnot>();
+program KNC_VPORD route "KNC_VPORD" = knc_i32_binop<or>();
+program KNC_VPXORD route "KNC_VPXORD" = knc_i32_binop<xor>();
+program KNC_VPANDQ route "KNC_VPANDQ" = knc_i64_binop<and>();
+program KNC_VPANDNQ route "KNC_VPANDNQ" = knc_i64_binop_rev<andnot>();
+program KNC_VPORQ route "KNC_VPORQ" = knc_i64_binop<or>();
+program KNC_VPXORQ route "KNC_VPXORQ" = knc_i64_binop<xor>();
+program KNC_VPMULLD route "KNC_VPMULLD" = knc_i32_binop<mul>();
+program KNC_VPMULHD route "KNC_VPMULHD" = knc_i32_mulhi_signed();
+program KNC_VPMULHUD route "KNC_VPMULHUD" = knc_i32_mulhi_unsigned();
+program KNC_VPMINSD route "KNC_VPMINSD" = knc_i32_binop<smin>();
+program KNC_VPMINUD route "KNC_VPMINUD" = knc_i32_binop<umin>();
+program KNC_VPMAXSD route "KNC_VPMAXSD" = knc_i32_binop<smax>();
+program KNC_VPMAXUD route "KNC_VPMAXUD" = knc_i32_binop<umax>();
+program KNC_VPMADD231D route "KNC_VPMADD231D" = knc_i32_madd231();
+program KNC_VPMADD233D route "KNC_VPMADD233D" = knc_i32_madd233();
+program KNC_VPSLLD route "KNC_VPSLLD" = knc_i32_shift_imm_logical<shl>();
+program KNC_VPSRLD route "KNC_VPSRLD" = knc_i32_shift_imm_logical<lshr>();
+program KNC_VPSRAD route "KNC_VPSRAD" = knc_i32_shift_imm_arithmetic();
+program KNC_VPSLLVD route "KNC_VPSLLVD" = knc_i32_shift_var_logical<shl>();
+program KNC_VPSRLVD route "KNC_VPSRLVD" = knc_i32_shift_var_logical<lshr>();
+program KNC_VPSRAVD route "KNC_VPSRAVD" = knc_i32_shift_var_arithmetic();
+program KNC_VPCMPEQD route "KNC_VPCMPEQD" = knc_i32_cmp_eq();
+program KNC_VPCMPGTD route "KNC_VPCMPGTD" = knc_i32_cmp_gt();
+program KNC_VPCMPLTD route "KNC_VPCMPLTD" = knc_i32_cmp_lt();
+program KNC_VPCMPD route "KNC_VPCMPD" = knc_i32_cmp_signed();
+program KNC_VPCMPUD route "KNC_VPCMPUD" = knc_i32_cmp_unsigned();
+program KNC_VPTESTMD route "KNC_VPTESTMD" = knc_i32_testm();
+program KNC_VPBLENDMD route "KNC_VPBLENDMD" = knc_i32_blendm();
+program KNC_VPBLENDMQ route "KNC_VPBLENDMQ" = knc_i64_blendm();
+program KNC_VPERMD route "KNC_VPERMD" = knc_permd();
+program KNC_VPSHUFD route "KNC_VPSHUFD" = knc_pshufd();
+program KNC_VPERMF32X4 route "KNC_VPERMF32X4" = knc_permf32x4();
+program KNC_VALIGND route "KNC_VALIGND" = knc_valignd();
+program KNC_VPADCD route "KNC_VPADCD" = knc_i32_carry_k(1, 0, 0);
+program KNC_VPADDSETCD route "KNC_VPADDSETCD" = knc_i32_carry_k(0, 0, 0);
+program KNC_VPSBBD route "KNC_VPSBBD" = knc_i32_carry_k(1, 1, 0);
+program KNC_VPSBBRD route "KNC_VPSBBRD" = knc_i32_carry_k(1, 1, 1);
+program KNC_VPSUBSETBD route "KNC_VPSUBSETBD" = knc_i32_carry_k(0, 1, 0);
+program KNC_VPSUBRSETBD route "KNC_VPSUBRSETBD" = knc_i32_carry_k(0, 1, 1);
+program KNC_VPADDSETSD route "KNC_VPADDSETSD" = knc_i32_addsets();
+
+// ── Machine-code forms (KNC; 64-bit only, 16-bit k write masks, no {z}) ──
+// Each form's `mvex` fields list the MVEX.SSS memory conversions it admits
+// (with the width of the memory access each performs), its register
+// swizzles, and what MVEX.EH means on memory (KNC ISA reference, MVEX
+// SSS/EH tables); the programs select the transform from the decoded
+// instruction.
+
+form VPCMPGTD_KR_K1_ZMM_ZMMMT for KNC_VPCMPGTD {
+    decoder "MVEX_Vpcmpgtd_kr_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg mask : bits<16>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPSHUFD_ZMM_K1_ZMMMT_IMM8 for KNC_VPSHUFD {
+    decoder "MVEX_Vpshufd_zmm_k1_zmmmt_imm8";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    mvex operand 1 convert(none bits<512>) swizzle(dcba);
+    mvex eviction_hint optional;
+}
+form VPSRLD_ZMM_K1_ZMMMT_IMM8 for KNC_VPSRLD {
+    decoder "MVEX_Vpsrld_zmm_k1_zmmmt_imm8";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    mvex operand 1 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPSRAD_ZMM_K1_ZMMMT_IMM8 for KNC_VPSRAD {
+    decoder "MVEX_Vpsrad_zmm_k1_zmmmt_imm8";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    mvex operand 1 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPSLLD_ZMM_K1_ZMMMT_IMM8 for KNC_VPSLLD {
+    decoder "MVEX_Vpslld_zmm_k1_zmmmt_imm8";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    mvex operand 1 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPCMPEQD_KR_K1_ZMM_ZMMMT for KNC_VPCMPEQD {
+    decoder "MVEX_Vpcmpeqd_kr_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg mask : bits<16>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPANDD_ZMM_K1_ZMM_ZMMMT for KNC_VPANDD {
+    decoder "MVEX_Vpandd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPANDQ_ZMM_K1_ZMM_ZMMMT for KNC_VPANDQ {
+    decoder "MVEX_Vpandq_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPANDND_ZMM_K1_ZMM_ZMMMT for KNC_VPANDND {
+    decoder "MVEX_Vpandnd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPANDNQ_ZMM_K1_ZMM_ZMMMT for KNC_VPANDNQ {
+    decoder "MVEX_Vpandnq_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPORD_ZMM_K1_ZMM_ZMMMT for KNC_VPORD {
+    decoder "MVEX_Vpord_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPORQ_ZMM_K1_ZMM_ZMMMT for KNC_VPORQ {
+    decoder "MVEX_Vporq_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPXORD_ZMM_K1_ZMM_ZMMMT for KNC_VPXORD {
+    decoder "MVEX_Vpxord_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPXORQ_ZMM_K1_ZMM_ZMMMT for KNC_VPXORQ {
+    decoder "MVEX_Vpxorq_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPSUBD_ZMM_K1_ZMM_ZMMMT for KNC_VPSUBD {
+    decoder "MVEX_Vpsubd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPADDD_ZMM_K1_ZMM_ZMMMT for KNC_VPADDD {
+    decoder "MVEX_Vpaddd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPTESTMD_KR_K1_ZMM_ZMMMT for KNC_VPTESTMD {
+    decoder "MVEX_Vptestmd_kr_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg mask : bits<16>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPERMD_ZMM_K1_ZMM_ZMMMT for KNC_VPERMD {
+    decoder "MVEX_Vpermd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>) swizzle(dcba);
+    mvex eviction_hint optional;
+}
+form VPMINSD_ZMM_K1_ZMM_ZMMMT for KNC_VPMINSD {
+    decoder "MVEX_Vpminsd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPMINUD_ZMM_K1_ZMM_ZMMMT for KNC_VPMINUD {
+    decoder "MVEX_Vpminud_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPMAXSD_ZMM_K1_ZMM_ZMMMT for KNC_VPMAXSD {
+    decoder "MVEX_Vpmaxsd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPMAXUD_ZMM_K1_ZMM_ZMMMT for KNC_VPMAXUD {
+    decoder "MVEX_Vpmaxud_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPMULLD_ZMM_K1_ZMM_ZMMMT for KNC_VPMULLD {
+    decoder "MVEX_Vpmulld_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPSRLVD_ZMM_K1_ZMM_ZMMMT for KNC_VPSRLVD {
+    decoder "MVEX_Vpsrlvd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPSRAVD_ZMM_K1_ZMM_ZMMMT for KNC_VPSRAVD {
+    decoder "MVEX_Vpsravd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPSLLVD_ZMM_K1_ZMM_ZMMMT for KNC_VPSLLVD {
+    decoder "MVEX_Vpsllvd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPADCD_ZMM_K1_KR_ZMMMT for KNC_VPADCD {
+    decoder "MVEX_Vpadcd_zmm_k1_kr_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read_write reg mask : bits<16>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPADDSETCD_ZMM_K1_KR_ZMMMT for KNC_VPADDSETCD {
+    decoder "MVEX_Vpaddsetcd_zmm_k1_kr_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read_write reg mask : bits<16>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPSBBD_ZMM_K1_KR_ZMMMT for KNC_VPSBBD {
+    decoder "MVEX_Vpsbbd_zmm_k1_kr_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read_write reg mask : bits<16>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPSUBSETBD_ZMM_K1_KR_ZMMMT for KNC_VPSUBSETBD {
+    decoder "MVEX_Vpsubsetbd_zmm_k1_kr_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read_write reg mask : bits<16>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPBLENDMD_ZMM_K1_ZMM_ZMMMT for KNC_VPBLENDMD {
+    decoder "MVEX_Vpblendmd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPBLENDMQ_ZMM_K1_ZMM_ZMMMT for KNC_VPBLENDMQ {
+    decoder "MVEX_Vpblendmq_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPSUBRD_ZMM_K1_ZMM_ZMMMT for KNC_VPSUBRD {
+    decoder "MVEX_Vpsubrd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPSBBRD_ZMM_K1_KR_ZMMMT for KNC_VPSBBRD {
+    decoder "MVEX_Vpsbbrd_zmm_k1_kr_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read_write reg mask : bits<16>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPSUBRSETBD_ZMM_K1_KR_ZMMMT for KNC_VPSUBRSETBD {
+    decoder "MVEX_Vpsubrsetbd_zmm_k1_kr_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read_write reg mask : bits<16>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPCMPLTD_KR_K1_ZMM_ZMMMT for KNC_VPCMPLTD {
+    decoder "MVEX_Vpcmpltd_kr_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg mask : bits<16>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPMULHUD_ZMM_K1_ZMM_ZMMMT for KNC_VPMULHUD {
+    decoder "MVEX_Vpmulhud_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPMULHD_ZMM_K1_ZMM_ZMMMT for KNC_VPMULHD {
+    decoder "MVEX_Vpmulhd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPMADD233D_ZMM_K1_ZMM_ZMMMT for KNC_VPMADD233D {
+    decoder "MVEX_Vpmadd233d_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_4 bits<128>) swizzle(dcba);
+    mvex eviction_hint optional;
+}
+form VPMADD231D_ZMM_K1_ZMM_ZMMMT for KNC_VPMADD231D {
+    decoder "MVEX_Vpmadd231d_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPADDSETSD_ZMM_K1_ZMM_ZMMMT for KNC_VPADDSETSD {
+    decoder "MVEX_Vpaddsetsd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VALIGND_ZMM_K1_ZMM_ZMMMT_IMM8 for KNC_VALIGND {
+    decoder "MVEX_Valignd_zmm_k1_zmm_zmmmt_imm8";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>) swizzle(dcba);
+    mvex eviction_hint optional;
+}
+form VPERMF32X4_ZMM_K1_ZMMMT_IMM8 for KNC_VPERMF32X4 {
+    decoder "MVEX_Vpermf32x4_zmm_k1_zmmmt_imm8";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    mvex operand 1 convert(none bits<512>) swizzle(dcba);
+    mvex eviction_hint optional;
+}
+form VPCMPUD_KR_K1_ZMM_ZMMMT_IMM8 for KNC_VPCMPUD {
+    decoder "MVEX_Vpcmpud_kr_k1_zmm_zmmmt_imm8";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg mask : bits<16>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VPCMPD_KR_K1_ZMM_ZMMMT_IMM8 for KNC_VPCMPD {
+    decoder "MVEX_Vpcmpd_kr_k1_zmm_zmmmt_imm8";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg mask : bits<16>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}

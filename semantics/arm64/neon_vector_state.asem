@@ -1,0 +1,81 @@
+language asem 1.0;
+module arm64.neon_vector_state;
+import "registers.asem";
+
+// Fixed-width SIMD writes through the overlapping scalable Z storage.
+//
+// A V register is the low 128 bits of the corresponding Z register. Arm
+// pseudocode `V[n, width] = value` writes Z[n] as: the low `width` bits from
+// the value, the rest of the low Q per the instruction (zero-extension or
+// merge, which the original program already commits), and every bit from 128
+// up to the current vector length set to zero -- where the vector length is
+// CurrentVL when IsSVEEnabled(EL), otherwise 128. Storage beyond the current
+// VL keeps or zeroes its contents per the SVEZEROUPPER constrained
+// unpredictable choice.
+//
+// The hook brackets every write of a decoded V operand (and every V member
+// of a structured-load register list) in a fixed-width program: the full
+// 2048-bit Z storage is saved before the write, and after it the register is
+// rebuilt from the freshly written low Q plus, for each further 128-bit part,
+// zero inside the extent (or under SVEZEROUPPER) and the saved bits outside.
+
+register V = physical 256 arch 1 count 32;
+
+// Read-only, non-trapping guest state query: IsSVEEnabled(EL) ? CurrentVL()
+// : 128, as a 16-bit bit count. Resolving the access is the guest's job; the
+// query never performs CheckSVEEnabled or invents an access trap.
+opaque intrinsic write_extent {
+    identity: "aarch64.simd.write_extent";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: (register(SM) : bits<1> read);
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, registers, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, opaque_primitive);
+    };
+}
+
+write_hook vector_overlap on register V max_bits 128 {
+    identity "aarch64.simd.{mnemonic}.overlap.{hash}";
+    // Up to four list registers (LD1-LD4) are saved before a structured load.
+    list_spill @slot(9) count 4;
+    prologue {
+        opaque (extent) = write_extent() : bits<16>;
+        // SVEZEROUPPER ("SVEZEROU"): zero or keep storage past the extent.
+        let zero_upper = choose constrained_unpredictable scope instruction_execution key 0x5356455a4552_4f55 : bits<1>;
+    }
+    before_write(target) {
+        let saved = read decoded operand target parent bits<2048> zero_extend;
+    }
+    after_write(target, guard) {
+        // The original write owns the low Q (extension or merge, incl. NEP).
+        let low = read decoded operand target parent bits<128> preserve;
+        let merged = const 0 : bits<2048>;
+        let merged = vec_insert(merged, low, 0);
+        let zero @slot(8) = const 0 : bits<128>;
+        static for part in {1 .. 16} {
+            let offset = const lit(mul(part, 128)) : bits<16>;
+            let inside = cmp ult(offset, extent);
+            let inside = binop or(inside, zero_upper) : bits<1>;
+            let upper = vec_extract(saved, part) : bits<128>;
+            let upper = select(inside, zero, upper);
+            let merged = vec_insert(merged, upper, part);
+        }
+        when guard {
+            write decoded operand target <- merged : bits<2048> parent bits<2048> zero_extend;
+        }
+    }
+}

@@ -1,0 +1,131 @@
+language asem 1.0;
+module x86.kshift;
+
+// AVX-512 opmask shift family: KSHIFTL/KSHIFTR at B/W/D/Q widths.
+//
+// Each shifts a mask register left or right by an 8-bit immediate count. Per the
+// ISA, a count at or beyond the mask width produces zero — modeled here by
+// clamping: the in-range predicate `count < width` selects the count (else 0)
+// before the shift, and selects the shifted value (else 0) after. These are
+// self-contained explicit programs replacing the hand-written `kshift!` macro
+// programs previously in `programs.rs`.
+//
+// This file is the single hand-authored source for these programs. `archsemc`
+// lowers each `program` to the canonical archsem-core SemProgramBuilder, runs the
+// authoritative semantic verifier, and emits
+// archsem-x86/src/generated/kshift_programs.rs.
+
+// dst <- (count < w) ? Op(mask & lowbits(w), count) : 0, in the 64-bit register.
+//
+// The mask register is 64 bits wide at every suffix; `w` selects which of its
+// bits participate, not how wide the value is. Working at the register width and
+// masking to `w` on both sides says exactly that: the source mask ignores bits
+// at or above `w`, and the result clears them, which is what makes `KSHIFTLW`
+// drop what it shifts past bit 15 and leave `k1[63:16]` zero. Computing at `w`
+// and widening afterwards would say the same thing for B/W/D but needs a cast
+// that is the identity at Q, and the mask is needed either way.
+template kshift_by_imm<Op: binop>(w: width) {
+    let width_mask = const mask(w) : bits<64>;
+    let raw      = read operand 1 : bits<64>;
+    let mask     = binop and(raw, width_mask) : bits<64>;
+    let count    = const imm_of_operand(2) : bits<64>;
+    let bound    = const w : bits<64>;
+    let in_range = cmp ult(count, bound);
+    let zero     = const 0 : bits<64>;
+    let amount   = select(in_range, count, zero);
+    let shifted  = binop Op(mask, amount) : bits<64>;
+    let clamped  = select(in_range, shifted, zero);
+    let result   = binop and(clamped, width_mask) : bits<64>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program KSHIFTLB route "KSHIFTLB" = kshift_by_imm<shl>(8);
+program KSHIFTLW route "KSHIFTLW" = kshift_by_imm<shl>(16);
+program KSHIFTLD route "KSHIFTLD" = kshift_by_imm<shl>(32);
+program KSHIFTLQ route "KSHIFTLQ" = kshift_by_imm<shl>(64);
+program KSHIFTRB route "KSHIFTRB" = kshift_by_imm<lshr>(8);
+program KSHIFTRW route "KSHIFTRW" = kshift_by_imm<lshr>(16);
+program KSHIFTRD route "KSHIFTRD" = kshift_by_imm<lshr>(32);
+program KSHIFTRQ route "KSHIFTRQ" = kshift_by_imm<lshr>(64);
+
+form KSHIFTLB_KR_KR_IMM8 for KSHIFTLB {
+    decoder "VEX_Kshiftlb_kr_kr_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering mask_shift;
+    operand 0 write reg mask : bits<8>;
+    operand 1 read reg mask : bits<8>;
+    operand 2 read imm any : bits<8>;
+}
+form KSHIFTLW_KR_KR_IMM8 for KSHIFTLW {
+    decoder "VEX_Kshiftlw_kr_kr_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx512f);
+    lowering mask_shift;
+    operand 0 write reg mask : bits<16>;
+    operand 1 read reg mask : bits<16>;
+    operand 2 read imm any : bits<8> value zero_extend to bits<16>;
+}
+form KSHIFTLD_KR_KR_IMM8 for KSHIFTLD {
+    decoder "VEX_Kshiftld_kr_kr_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_shift;
+    operand 0 write reg mask : bits<32>;
+    operand 1 read reg mask : bits<32>;
+    operand 2 read imm any : bits<8> value zero_extend to bits<32>;
+}
+form KSHIFTLQ_KR_KR_IMM8 for KSHIFTLQ {
+    decoder "VEX_Kshiftlq_kr_kr_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_shift;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg mask : bits<64>;
+    operand 2 read imm any : bits<8> value zero_extend to bits<64>;
+}
+form KSHIFTRB_KR_KR_IMM8 for KSHIFTRB {
+    decoder "VEX_Kshiftrb_kr_kr_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering mask_shift;
+    operand 0 write reg mask : bits<8>;
+    operand 1 read reg mask : bits<8>;
+    operand 2 read imm any : bits<8>;
+}
+form KSHIFTRW_KR_KR_IMM8 for KSHIFTRW {
+    decoder "VEX_Kshiftrw_kr_kr_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx512f);
+    lowering mask_shift;
+    operand 0 write reg mask : bits<16>;
+    operand 1 read reg mask : bits<16>;
+    operand 2 read imm any : bits<8> value zero_extend to bits<16>;
+}
+form KSHIFTRD_KR_KR_IMM8 for KSHIFTRD {
+    decoder "VEX_Kshiftrd_kr_kr_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_shift;
+    operand 0 write reg mask : bits<32>;
+    operand 1 read reg mask : bits<32>;
+    operand 2 read imm any : bits<8> value zero_extend to bits<32>;
+}
+form KSHIFTRQ_KR_KR_IMM8 for KSHIFTRQ {
+    decoder "VEX_Kshiftrq_kr_kr_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_shift;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg mask : bits<64>;
+    operand 2 read imm any : bits<8> value zero_extend to bits<64>;
+}

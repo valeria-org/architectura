@@ -1,0 +1,1115 @@
+language asem 1.0;
+module x86.pcmpstr;
+import "registers.asem";
+
+// Exact SSE4.2 PCMPESTRI/PCMPISTRI state-machine stream.  The slot names are
+// intentionally slot-based: the handwritten SemProgram reuses scratch slots
+// between the validity, aggregation, output, and flag phases.
+
+template pcmpstr_explicit_stri(len_bits: width, wide: width) {
+    let v0 = read operand 0 : bits<128>;
+    let v1 = read operand 1 : bits<128>;
+    let v6 = const 1 : bits<32>;
+    let v7 = const 0 : bits<32>;
+
+    // PCS_VALID_E, wrapped as Unroll{count:1,...} in the handwritten stream.
+    static for phase in 0 .. 1 {
+        let v20 = read reg RAX : bits<len_bits>;
+        let v21 = const 0 : bits<len_bits>;
+        let v22 = cmp slt(v20, v21);
+        let v23 = unop neg(v20) : bits<len_bits>;
+        let v24 = select(v22, v23, v20);
+        let v25 = const shr(16, and(imm_of_operand(2), 1)) : bits<len_bits>;
+        let v26 = cmp ult(v24, v25);
+        let v9 = select(v26, v24, v25);
+        let v27 = read reg RDX : bits<len_bits>;
+        let v28 = cmp slt(v27, v21);
+        let v29 = unop neg(v27) : bits<len_bits>;
+        let v30 = select(v28, v29, v27);
+        let v31 = cmp ult(v30, v25);
+        let v10 = select(v31, v30, v25);
+        let v2 = const 0 : bits<32>;
+        static for lane1 in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+            let v23 = const lane1 : bits<32>;
+            // The validity comparison happens at the length width; the shift
+            // amount below stays 32-bit. `wide` is a template parameter, so the
+            // compiler picks an arm at instantiation and emits no `StaticIf`:
+            // the 32-bit programs are byte-identical to before.
+            static if wide {
+                let v49 = const lane1 : bits<len_bits>;
+                let v32 = cmp ult(v49, v9);
+            } else {
+                let v32 = cmp ult(v23, v9);
+            }
+            let v33 = zext(v32) : bits<32>;
+            let v34 = binop shl(v33, v23) : bits<32>;
+            let v2 = binop or(v2, v34) : bits<32>;
+        }
+        let v3 = const 0 : bits<32>;
+        static for lane2 in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+            let v23 = const lane2 : bits<32>;
+            // The validity comparison happens at the length width; the shift
+            // amount below stays 32-bit. `wide` is a template parameter, so the
+            // compiler picks an arm at instantiation and emits no `StaticIf`:
+            // the 32-bit programs are byte-identical to before.
+            static if wide {
+                let v49 = const lane2 : bits<len_bits>;
+                let v32 = cmp ult(v49, v10);
+            } else {
+                let v32 = cmp ult(v23, v10);
+            }
+            let v33 = zext(v32) : bits<32>;
+            let v34 = binop shl(v33, v23) : bits<32>;
+            let v3 = binop or(v3, v34) : bits<32>;
+        }
+    }
+
+    // PCS_AGG_STEP, also wrapped in Unroll{count:1,...}.
+    static for phase in 0 .. 1 {
+        static if operand_imm_bit(2, 3) {
+            static if operand_imm_bit(2, 2) {
+                // PCS_AGG_EQUAL_ORDERED.
+                let v4 = const mask(shr(16, and(imm_of_operand(2), 1))) : bits<32>;
+                static for flat_index in 0 .. mul(shr(16, and(imm_of_operand(2), 1)), shr(16, and(imm_of_operand(2), 1))) {
+                    let v20 = vec_extract(v0, and(flat_index, mask(sub(4, and(imm_of_operand(2), 1))))) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v21 = vec_extract(v1, and(add(and(flat_index, mask(sub(4, and(imm_of_operand(2), 1)))), shr(flat_index, sub(4, and(imm_of_operand(2), 1)))), mask(sub(4, and(imm_of_operand(2), 1))))) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v22 = const and(flat_index, mask(sub(4, and(imm_of_operand(2), 1)))) : bits<32>;
+                    let v23 = binop lshr(v2, v22) : bits<32>;
+                    let v24 = binop and(v23, v6) : bits<32>;
+                    let v25 = trunc(v24) : bits<1>;
+                    let v26 = const add(and(flat_index, mask(sub(4, and(imm_of_operand(2), 1)))), shr(flat_index, sub(4, and(imm_of_operand(2), 1)))) : bits<32>;
+                    let v27 = binop lshr(v3, v26) : bits<32>;
+                    let v28 = binop and(v27, v6) : bits<32>;
+                    let v29 = trunc(v28) : bits<1>;
+                    let v30 = cmp eq(v20, v21);
+                    // Haystack element k = i + j is invalid. Inside the register
+                    // that is a mismatch; past its end (k >= UpperBound + 1) the
+                    // SDM never ANDs the term (`for i = 0 to UpperBound - j`), so
+                    // it must count as a match: a needle prefix at the tail of a
+                    // full haystack is a partial match. k < 2 * elements, so the
+                    // shift yields exactly that 0/1 bit.
+                    let v31 = const shr(add(and(flat_index, mask(sub(4, and(imm_of_operand(2), 1)))), shr(flat_index, sub(4, and(imm_of_operand(2), 1)))), sub(4, and(imm_of_operand(2), 1))) : bits<1>;
+                    let v32 = const 1 : bits<1>;
+                    let v33 = select(v29, v30, v31);
+                    let v34 = select(v25, v33, v32);
+                    let v35 = unop not(v34) : bits<1>;
+                    let v36 = zext(v35) : bits<32>;
+                    let v37 = const shr(flat_index, sub(4, and(imm_of_operand(2), 1))) : bits<32>;
+                    let v38 = binop shl(v36, v37) : bits<32>;
+                    let v4 = binop andnot(v4, v38) : bits<32>;
+                }
+            } else {
+                // PCS_AGG_EQUAL_EACH.
+                let v4 = const 0 : bits<32>;
+                static for lane in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+                    let v20 = vec_extract(v0, lane) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v21 = vec_extract(v1, lane) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v22 = const lane : bits<32>;
+                    let v23 = binop lshr(v2, v22) : bits<32>;
+                    let v24 = binop and(v23, v6) : bits<32>;
+                    let v25 = trunc(v24) : bits<1>;
+                    let v26 = binop lshr(v3, v22) : bits<32>;
+                    let v27 = binop and(v26, v6) : bits<32>;
+                    let v28 = trunc(v27) : bits<1>;
+                    let v29 = cmp eq(v20, v21);
+                    let v30 = binop and(v25, v28) : bits<1>;
+                    let v31 = unop not(v25) : bits<1>;
+                    let v32 = unop not(v28) : bits<1>;
+                    let v33 = binop and(v31, v32) : bits<1>;
+                    let v34 = const 1 : bits<1>;
+                    let v48 = const 0 : bits<1>;
+                    let v35 = select(v33, v34, v48);
+                    let v36 = select(v30, v29, v35);
+                    let v37 = zext(v36) : bits<32>;
+                    let v38 = binop shl(v37, v22) : bits<32>;
+                    let v4 = binop or(v4, v38) : bits<32>;
+                }
+            }
+        } else {
+            static if operand_imm_bit(2, 2) {
+                // PCS_AGG_RANGES.
+                let v4 = const 0 : bits<32>;
+                static for pair in 0 .. shr(shr(16, and(imm_of_operand(2), 1)), 1) {
+                    let v20 = vec_extract(v0, mul(pair, 2)) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v21 = vec_extract(v0, add(mul(pair, 2), 1)) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v22 = const mul(pair, 2) : bits<32>;
+                    let v23 = binop lshr(v2, v22) : bits<32>;
+                    let v24 = binop and(v23, v6) : bits<32>;
+                    let v25 = trunc(v24) : bits<1>;
+                    let v26 = const add(mul(pair, 2), 1) : bits<32>;
+                    let v27 = binop lshr(v2, v26) : bits<32>;
+                    let v28 = binop and(v27, v6) : bits<32>;
+                    let v29 = trunc(v28) : bits<1>;
+                    let v35 = binop and(v25, v29) : bits<1>;
+                    static for lane in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+                        let v36 = vec_extract(v1, lane) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                        let v37 = const lane : bits<32>;
+                        let v38 = binop lshr(v3, v37) : bits<32>;
+                        let v39 = binop and(v38, v6) : bits<32>;
+                        let v40 = trunc(v39) : bits<1>;
+                        static if operand_imm_bit(2, 1) {
+                            let v41 = cmp sle(v20, v36);
+                            let v42 = cmp sle(v36, v21);
+                            let v43 = binop and(v41, v42) : bits<1>;
+                        } else {
+                            let v41 = cmp ule(v20, v36);
+                            let v42 = cmp ule(v36, v21);
+                            let v43 = binop and(v41, v42) : bits<1>;
+                        }
+                        let v44 = binop and(v43, v35) : bits<1>;
+                        let v45 = binop and(v44, v40) : bits<1>;
+                        let v46 = zext(v45) : bits<32>;
+                        let v47 = binop shl(v46, v37) : bits<32>;
+                        let v4 = binop or(v4, v47) : bits<32>;
+                    }
+                }
+            } else {
+                // PCS_AGG_EQUAL_ANY.
+                let v4 = const 0 : bits<32>;
+                static for outer_lane in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+                    let v20 = vec_extract(v0, outer_lane) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v21 = const outer_lane : bits<32>;
+                    let v22 = binop lshr(v2, v21) : bits<32>;
+                    let v23 = binop and(v22, v6) : bits<32>;
+                    let v24 = trunc(v23) : bits<1>;
+                    static for inner_lane in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+                        let v25 = vec_extract(v1, inner_lane) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                        let v26 = const inner_lane : bits<32>;
+                        let v27 = binop lshr(v3, v26) : bits<32>;
+                        let v28 = binop and(v27, v6) : bits<32>;
+                        let v29 = trunc(v28) : bits<1>;
+                        let v30 = cmp eq(v20, v25);
+                        let v31 = binop and(v30, v24) : bits<1>;
+                        let v32 = binop and(v31, v29) : bits<1>;
+                        let v33 = zext(v32) : bits<32>;
+                        let v34 = binop shl(v33, v26) : bits<32>;
+                        let v4 = binop or(v4, v34) : bits<32>;
+                    }
+                }
+            }
+        }
+    }
+
+    // PCS_POL_STEP.
+    static for phase in 0 .. 1 {
+        static if operand_imm_bit(2, 4) {
+            static if operand_imm_bit(2, 5) {
+                let v5 = binop xor(v4, v3) : bits<32>;
+            } else {
+                let v22 = const mask(shr(16, and(imm_of_operand(2), 1))) : bits<32>;
+                let v5 = binop xor(v4, v22) : bits<32>;
+            }
+        } else {
+            let v5 = binop or(v4, v4) : bits<32>;
+        }
+    }
+
+    // PCS_OUT_STRI.
+    static for phase in 0 .. 1 {
+        let v20 = cmp eq(v5, v7);
+        let v21 = const shr(16, and(imm_of_operand(2), 1)) : bits<32>;
+        static if operand_imm_bit(2, 6) {
+            let v22 = unop clz(v5) : bits<32>;
+            let v23 = const 31 : bits<32>;
+            let v24 = binop sub(v23, v22) : bits<32>;
+        } else {
+            let v24 = unop ctz(v5) : bits<32>;
+        }
+        let v25 = select(v20, v21, v24);
+        let v26 = zext(v25) : bits<64>;
+        write reg RCX <- v26 : bits<64>;
+    }
+
+    // PCS_FLAGS.
+    static for phase in 0 .. 1 {
+        // The all-elements-valid mask: sixteen elements for the byte forms, eight
+        // for the word forms, selected by imm8[0].
+        let all_valid = const mask(shr(16, and(imm_of_operand(2), 1))) : bits<32>;
+        let first_has_null = cmp ne(v2, all_valid);
+        let second_has_null = cmp ne(v3, all_valid);
+        // The roles supply the block's operand width: every flag here is derived
+        // from one of the 32-bit element masks, not from a 128-bit lane value.
+        flags over(result: v5, a: v2, b: v3) : bits<32> {
+            // CF is "the aggregation matched somewhere": IntRes2 is non-zero.
+            carry     <- not(is_zero(v5));
+            // ZF and SF do not describe the result at all — they report whether
+            // each source string ended early, i.e. held a null element.
+            zero      <- second_has_null;
+            sign      <- first_has_null;
+            // OF is IntRes2[0], the match state of element zero. Nothing here
+            // overflows; the flag is reused as a result bit.
+            overflow  <- lsb(v5);
+            // AF and PF are architecturally cleared by every form.
+            aux_carry <- 0;
+            parity    <- 0;
+        }
+    }
+
+    finish fallthrough;
+}
+
+template pcmpstr_explicit_strm(len_bits: width, wide: width, vex: width) {
+    let v0 = read operand 0 : bits<128>;
+    let v1 = read operand 1 : bits<128>;
+    let v6 = const 1 : bits<32>;
+
+    static for phase in 0 .. 1 {
+        let v20 = read reg RAX : bits<len_bits>;
+        let v21 = const 0 : bits<len_bits>;
+        let v22 = cmp slt(v20, v21);
+        let v23 = unop neg(v20) : bits<len_bits>;
+        let v24 = select(v22, v23, v20);
+        let v25 = const shr(16, and(imm_of_operand(2), 1)) : bits<len_bits>;
+        let v26 = cmp ult(v24, v25);
+        let v9 = select(v26, v24, v25);
+        let v27 = read reg RDX : bits<len_bits>;
+        let v28 = cmp slt(v27, v21);
+        let v29 = unop neg(v27) : bits<len_bits>;
+        let v30 = select(v28, v29, v27);
+        let v31 = cmp ult(v30, v25);
+        let v10 = select(v31, v30, v25);
+        let v2 = const 0 : bits<32>;
+        static for lane1 in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+            let v23 = const lane1 : bits<32>;
+            // The validity comparison happens at the length width; the shift
+            // amount below stays 32-bit. `wide` is a template parameter, so the
+            // compiler picks an arm at instantiation and emits no `StaticIf`:
+            // the 32-bit programs are byte-identical to before.
+            static if wide {
+                let v49 = const lane1 : bits<len_bits>;
+                let v32 = cmp ult(v49, v9);
+            } else {
+                let v32 = cmp ult(v23, v9);
+            }
+            let v33 = zext(v32) : bits<32>;
+            let v34 = binop shl(v33, v23) : bits<32>;
+            let v2 = binop or(v2, v34) : bits<32>;
+        }
+        let v3 = const 0 : bits<32>;
+        static for lane2 in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+            let v23 = const lane2 : bits<32>;
+            // The validity comparison happens at the length width; the shift
+            // amount below stays 32-bit. `wide` is a template parameter, so the
+            // compiler picks an arm at instantiation and emits no `StaticIf`:
+            // the 32-bit programs are byte-identical to before.
+            static if wide {
+                let v49 = const lane2 : bits<len_bits>;
+                let v32 = cmp ult(v49, v10);
+            } else {
+                let v32 = cmp ult(v23, v10);
+            }
+            let v33 = zext(v32) : bits<32>;
+            let v34 = binop shl(v33, v23) : bits<32>;
+            let v3 = binop or(v3, v34) : bits<32>;
+        }
+    }
+
+    static for phase in 0 .. 1 {
+        static if operand_imm_bit(2, 3) {
+            static if operand_imm_bit(2, 2) {
+                let v4 = const mask(shr(16, and(imm_of_operand(2), 1))) : bits<32>;
+                static for flat_index in 0 .. mul(shr(16, and(imm_of_operand(2), 1)), shr(16, and(imm_of_operand(2), 1))) {
+                    let v20 = vec_extract(v0, and(flat_index, mask(sub(4, and(imm_of_operand(2), 1))))) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v21 = vec_extract(v1, and(add(and(flat_index, mask(sub(4, and(imm_of_operand(2), 1)))), shr(flat_index, sub(4, and(imm_of_operand(2), 1)))), mask(sub(4, and(imm_of_operand(2), 1))))) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v22 = const and(flat_index, mask(sub(4, and(imm_of_operand(2), 1)))) : bits<32>;
+                    let v23 = binop lshr(v2, v22) : bits<32>;
+                    let v24 = binop and(v23, v6) : bits<32>;
+                    let v25 = trunc(v24) : bits<1>;
+                    let v26 = const add(and(flat_index, mask(sub(4, and(imm_of_operand(2), 1)))), shr(flat_index, sub(4, and(imm_of_operand(2), 1)))) : bits<32>;
+                    let v27 = binop lshr(v3, v26) : bits<32>;
+                    let v28 = binop and(v27, v6) : bits<32>;
+                    let v29 = trunc(v28) : bits<1>;
+                    let v30 = cmp eq(v20, v21);
+                    // Haystack element k = i + j is invalid. Inside the register
+                    // that is a mismatch; past its end (k >= UpperBound + 1) the
+                    // SDM never ANDs the term (`for i = 0 to UpperBound - j`), so
+                    // it must count as a match: a needle prefix at the tail of a
+                    // full haystack is a partial match. k < 2 * elements, so the
+                    // shift yields exactly that 0/1 bit.
+                    let v31 = const shr(add(and(flat_index, mask(sub(4, and(imm_of_operand(2), 1)))), shr(flat_index, sub(4, and(imm_of_operand(2), 1)))), sub(4, and(imm_of_operand(2), 1))) : bits<1>;
+                    let v32 = const 1 : bits<1>;
+                    let v33 = select(v29, v30, v31);
+                    let v34 = select(v25, v33, v32);
+                    let v35 = unop not(v34) : bits<1>;
+                    let v36 = zext(v35) : bits<32>;
+                    let v37 = const shr(flat_index, sub(4, and(imm_of_operand(2), 1))) : bits<32>;
+                    let v38 = binop shl(v36, v37) : bits<32>;
+                    let v4 = binop andnot(v4, v38) : bits<32>;
+                }
+            } else {
+                let v4 = const 0 : bits<32>;
+                static for lane in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+                    let v20 = vec_extract(v0, lane) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v21 = vec_extract(v1, lane) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v22 = const lane : bits<32>;
+                    let v23 = binop lshr(v2, v22) : bits<32>;
+                    let v24 = binop and(v23, v6) : bits<32>;
+                    let v25 = trunc(v24) : bits<1>;
+                    let v26 = binop lshr(v3, v22) : bits<32>;
+                    let v27 = binop and(v26, v6) : bits<32>;
+                    let v28 = trunc(v27) : bits<1>;
+                    let v29 = cmp eq(v20, v21);
+                    let v30 = binop and(v25, v28) : bits<1>;
+                    let v31 = unop not(v25) : bits<1>;
+                    let v32 = unop not(v28) : bits<1>;
+                    let v33 = binop and(v31, v32) : bits<1>;
+                    let v34 = const 1 : bits<1>;
+                    let v48 = const 0 : bits<1>;
+                    let v35 = select(v33, v34, v48);
+                    let v36 = select(v30, v29, v35);
+                    let v37 = zext(v36) : bits<32>;
+                    let v38 = binop shl(v37, v22) : bits<32>;
+                    let v4 = binop or(v4, v38) : bits<32>;
+                }
+            }
+        } else {
+            static if operand_imm_bit(2, 2) {
+                let v4 = const 0 : bits<32>;
+                static for pair in 0 .. shr(shr(16, and(imm_of_operand(2), 1)), 1) {
+                    let v20 = vec_extract(v0, mul(pair, 2)) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v21 = vec_extract(v0, add(mul(pair, 2), 1)) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v22 = const mul(pair, 2) : bits<32>;
+                    let v23 = binop lshr(v2, v22) : bits<32>;
+                    let v24 = binop and(v23, v6) : bits<32>;
+                    let v25 = trunc(v24) : bits<1>;
+                    let v26 = const add(mul(pair, 2), 1) : bits<32>;
+                    let v27 = binop lshr(v2, v26) : bits<32>;
+                    let v28 = binop and(v27, v6) : bits<32>;
+                    let v29 = trunc(v28) : bits<1>;
+                    let v35 = binop and(v25, v29) : bits<1>;
+                    static for lane in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+                        let v36 = vec_extract(v1, lane) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                        let v37 = const lane : bits<32>;
+                        let v38 = binop lshr(v3, v37) : bits<32>;
+                        let v39 = binop and(v38, v6) : bits<32>;
+                        let v40 = trunc(v39) : bits<1>;
+                        static if operand_imm_bit(2, 1) {
+                            let v41 = cmp sle(v20, v36);
+                            let v42 = cmp sle(v36, v21);
+                            let v43 = binop and(v41, v42) : bits<1>;
+                        } else {
+                            let v41 = cmp ule(v20, v36);
+                            let v42 = cmp ule(v36, v21);
+                            let v43 = binop and(v41, v42) : bits<1>;
+                        }
+                        let v44 = binop and(v43, v35) : bits<1>;
+                        let v45 = binop and(v44, v40) : bits<1>;
+                        let v46 = zext(v45) : bits<32>;
+                        let v47 = binop shl(v46, v37) : bits<32>;
+                        let v4 = binop or(v4, v47) : bits<32>;
+                    }
+                }
+            } else {
+                let v4 = const 0 : bits<32>;
+                static for outer_lane in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+                    let v20 = vec_extract(v0, outer_lane) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v21 = const outer_lane : bits<32>;
+                    let v22 = binop lshr(v2, v21) : bits<32>;
+                    let v23 = binop and(v22, v6) : bits<32>;
+                    let v24 = trunc(v23) : bits<1>;
+                    static for inner_lane in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+                        let v25 = vec_extract(v1, inner_lane) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                        let v26 = const inner_lane : bits<32>;
+                        let v27 = binop lshr(v3, v26) : bits<32>;
+                        let v28 = binop and(v27, v6) : bits<32>;
+                        let v29 = trunc(v28) : bits<1>;
+                        let v30 = cmp eq(v20, v25);
+                        let v31 = binop and(v30, v24) : bits<1>;
+                        let v32 = binop and(v31, v29) : bits<1>;
+                        let v33 = zext(v32) : bits<32>;
+                        let v34 = binop shl(v33, v26) : bits<32>;
+                        let v4 = binop or(v4, v34) : bits<32>;
+                    }
+                }
+            }
+        }
+    }
+
+    static for phase in 0 .. 1 {
+        static if operand_imm_bit(2, 4) {
+            static if operand_imm_bit(2, 5) {
+                let v5 = binop xor(v4, v3) : bits<32>;
+            } else {
+                let v22 = const mask(shr(16, and(imm_of_operand(2), 1))) : bits<32>;
+                let v5 = binop xor(v4, v22) : bits<32>;
+            }
+        } else {
+            let v5 = binop or(v4, v4) : bits<32>;
+        }
+    }
+
+    // PCS_OUT_STRM.
+    static for phase in 0 .. 1 {
+        static if operand_imm_bit(2, 6) {
+            let v20 = const 0 : bits<128>;
+            static for lane in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+                let v21 = const lane : bits<32>;
+                let v22 = binop lshr(v5, v21) : bits<32>;
+                let v23 = binop and(v22, v6) : bits<32>;
+                let v24 = trunc(v23) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                let v25 = const 0 : bits<shl(8, and(imm_of_operand(2), 1))>;
+                let v26 = unop neg(v24) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                let v20 = vec_insert(v20, v26, lane);
+            }
+            write reg VEC0 <- v20 : bits<128>;
+        } else {
+            let v20 = zext(v5) : bits<128>;
+            write reg VEC0 <- v20 : bits<128>;
+        }
+        // pcmpestrm.pdf: "In VEX.128 encoded versions, bits (MAXVL-1:128) of
+        // XMM0 are zeroed"; the legacy SSE encoding leaves them unchanged.
+        static if vex {
+            let upper_zero = const 0 : bits<384>;
+            write reg VEC0_UPPER <- upper_zero : bits<384>;
+        }
+    }
+
+    static for phase in 0 .. 1 {
+        // The all-elements-valid mask: sixteen elements for the byte forms, eight
+        // for the word forms, selected by imm8[0].
+        let all_valid = const mask(shr(16, and(imm_of_operand(2), 1))) : bits<32>;
+        let first_has_null = cmp ne(v2, all_valid);
+        let second_has_null = cmp ne(v3, all_valid);
+        // The roles supply the block's operand width: every flag here is derived
+        // from one of the 32-bit element masks, not from a 128-bit lane value.
+        flags over(result: v5, a: v2, b: v3) : bits<32> {
+            // CF is "the aggregation matched somewhere": IntRes2 is non-zero.
+            carry     <- not(is_zero(v5));
+            // ZF and SF do not describe the result at all — they report whether
+            // each source string ended early, i.e. held a null element.
+            zero      <- second_has_null;
+            sign      <- first_has_null;
+            // OF is IntRes2[0], the match state of element zero. Nothing here
+            // overflows; the flag is reused as a result bit.
+            overflow  <- lsb(v5);
+            // AF and PF are architecturally cleared by every form.
+            aux_carry <- 0;
+            parity    <- 0;
+        }
+    }
+
+    finish fallthrough;
+}
+
+template pcmpstr_implicit_stri() {
+    let v0 = read operand 0 : bits<128>;
+    let v1 = read operand 1 : bits<128>;
+    let v6 = const 1 : bits<32>;
+    let v7 = const 0 : bits<32>;
+
+    // PCS_VALID_I.
+    static for phase in 0 .. 1 {
+        let v2 = const 0 : bits<32>;
+        let v11 = const 1 : bits<1>;
+        static for lane1 in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+            let v20 = vec_extract(v0, lane1) : bits<shl(8, and(imm_of_operand(2), 1))>;
+            let v21 = const 0 : bits<shl(8, and(imm_of_operand(2), 1))>;
+            let v22 = cmp ne(v20, v21);
+            let v11 = binop and(v11, v22) : bits<1>;
+            let v23 = const lane1 : bits<32>;
+            let v24 = zext(v11) : bits<32>;
+            let v25 = binop shl(v24, v23) : bits<32>;
+            let v2 = binop or(v2, v25) : bits<32>;
+        }
+        let v3 = const 0 : bits<32>;
+        let v12 = const 1 : bits<1>;
+        static for lane2 in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+            let v20 = vec_extract(v1, lane2) : bits<shl(8, and(imm_of_operand(2), 1))>;
+            let v21 = const 0 : bits<shl(8, and(imm_of_operand(2), 1))>;
+            let v22 = cmp ne(v20, v21);
+            let v12 = binop and(v12, v22) : bits<1>;
+            let v23 = const lane2 : bits<32>;
+            let v24 = zext(v12) : bits<32>;
+            let v25 = binop shl(v24, v23) : bits<32>;
+            let v3 = binop or(v3, v25) : bits<32>;
+        }
+    }
+
+    static for phase in 0 .. 1 {
+        static if operand_imm_bit(2, 3) {
+            static if operand_imm_bit(2, 2) {
+                let v4 = const mask(shr(16, and(imm_of_operand(2), 1))) : bits<32>;
+                static for flat_index in 0 .. mul(shr(16, and(imm_of_operand(2), 1)), shr(16, and(imm_of_operand(2), 1))) {
+                    let v20 = vec_extract(v0, and(flat_index, mask(sub(4, and(imm_of_operand(2), 1))))) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v21 = vec_extract(v1, and(add(and(flat_index, mask(sub(4, and(imm_of_operand(2), 1)))), shr(flat_index, sub(4, and(imm_of_operand(2), 1)))), mask(sub(4, and(imm_of_operand(2), 1))))) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v22 = const and(flat_index, mask(sub(4, and(imm_of_operand(2), 1)))) : bits<32>;
+                    let v23 = binop lshr(v2, v22) : bits<32>;
+                    let v24 = binop and(v23, v6) : bits<32>;
+                    let v25 = trunc(v24) : bits<1>;
+                    let v26 = const add(and(flat_index, mask(sub(4, and(imm_of_operand(2), 1)))), shr(flat_index, sub(4, and(imm_of_operand(2), 1)))) : bits<32>;
+                    let v27 = binop lshr(v3, v26) : bits<32>;
+                    let v28 = binop and(v27, v6) : bits<32>;
+                    let v29 = trunc(v28) : bits<1>;
+                    let v30 = cmp eq(v20, v21);
+                    // Haystack element k = i + j is invalid. Inside the register
+                    // that is a mismatch; past its end (k >= UpperBound + 1) the
+                    // SDM never ANDs the term (`for i = 0 to UpperBound - j`), so
+                    // it must count as a match: a needle prefix at the tail of a
+                    // full haystack is a partial match. k < 2 * elements, so the
+                    // shift yields exactly that 0/1 bit.
+                    let v31 = const shr(add(and(flat_index, mask(sub(4, and(imm_of_operand(2), 1)))), shr(flat_index, sub(4, and(imm_of_operand(2), 1)))), sub(4, and(imm_of_operand(2), 1))) : bits<1>;
+                    let v32 = const 1 : bits<1>;
+                    let v33 = select(v29, v30, v31);
+                    let v34 = select(v25, v33, v32);
+                    let v35 = unop not(v34) : bits<1>;
+                    let v36 = zext(v35) : bits<32>;
+                    let v37 = const shr(flat_index, sub(4, and(imm_of_operand(2), 1))) : bits<32>;
+                    let v38 = binop shl(v36, v37) : bits<32>;
+                    let v4 = binop andnot(v4, v38) : bits<32>;
+                }
+            } else {
+                let v4 = const 0 : bits<32>;
+                static for lane in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+                    let v20 = vec_extract(v0, lane) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v21 = vec_extract(v1, lane) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v22 = const lane : bits<32>;
+                    let v23 = binop lshr(v2, v22) : bits<32>;
+                    let v24 = binop and(v23, v6) : bits<32>;
+                    let v25 = trunc(v24) : bits<1>;
+                    let v26 = binop lshr(v3, v22) : bits<32>;
+                    let v27 = binop and(v26, v6) : bits<32>;
+                    let v28 = trunc(v27) : bits<1>;
+                    let v29 = cmp eq(v20, v21);
+                    let v30 = binop and(v25, v28) : bits<1>;
+                    let v31 = unop not(v25) : bits<1>;
+                    let v32 = unop not(v28) : bits<1>;
+                    let v33 = binop and(v31, v32) : bits<1>;
+                    let v34 = const 1 : bits<1>;
+                    let v48 = const 0 : bits<1>;
+                    let v35 = select(v33, v34, v48);
+                    let v36 = select(v30, v29, v35);
+                    let v37 = zext(v36) : bits<32>;
+                    let v38 = binop shl(v37, v22) : bits<32>;
+                    let v4 = binop or(v4, v38) : bits<32>;
+                }
+            }
+        } else {
+            static if operand_imm_bit(2, 2) {
+                let v4 = const 0 : bits<32>;
+                static for pair in 0 .. shr(shr(16, and(imm_of_operand(2), 1)), 1) {
+                    let v20 = vec_extract(v0, mul(pair, 2)) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v21 = vec_extract(v0, add(mul(pair, 2), 1)) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v22 = const mul(pair, 2) : bits<32>;
+                    let v23 = binop lshr(v2, v22) : bits<32>;
+                    let v24 = binop and(v23, v6) : bits<32>;
+                    let v25 = trunc(v24) : bits<1>;
+                    let v26 = const add(mul(pair, 2), 1) : bits<32>;
+                    let v27 = binop lshr(v2, v26) : bits<32>;
+                    let v28 = binop and(v27, v6) : bits<32>;
+                    let v29 = trunc(v28) : bits<1>;
+                    let v35 = binop and(v25, v29) : bits<1>;
+                    static for lane in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+                        let v36 = vec_extract(v1, lane) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                        let v37 = const lane : bits<32>;
+                        let v38 = binop lshr(v3, v37) : bits<32>;
+                        let v39 = binop and(v38, v6) : bits<32>;
+                        let v40 = trunc(v39) : bits<1>;
+                        static if operand_imm_bit(2, 1) {
+                            let v41 = cmp sle(v20, v36);
+                            let v42 = cmp sle(v36, v21);
+                            let v43 = binop and(v41, v42) : bits<1>;
+                        } else {
+                            let v41 = cmp ule(v20, v36);
+                            let v42 = cmp ule(v36, v21);
+                            let v43 = binop and(v41, v42) : bits<1>;
+                        }
+                        let v44 = binop and(v43, v35) : bits<1>;
+                        let v45 = binop and(v44, v40) : bits<1>;
+                        let v46 = zext(v45) : bits<32>;
+                        let v47 = binop shl(v46, v37) : bits<32>;
+                        let v4 = binop or(v4, v47) : bits<32>;
+                    }
+                }
+            } else {
+                let v4 = const 0 : bits<32>;
+                static for outer_lane in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+                    let v20 = vec_extract(v0, outer_lane) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v21 = const outer_lane : bits<32>;
+                    let v22 = binop lshr(v2, v21) : bits<32>;
+                    let v23 = binop and(v22, v6) : bits<32>;
+                    let v24 = trunc(v23) : bits<1>;
+                    static for inner_lane in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+                        let v25 = vec_extract(v1, inner_lane) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                        let v26 = const inner_lane : bits<32>;
+                        let v27 = binop lshr(v3, v26) : bits<32>;
+                        let v28 = binop and(v27, v6) : bits<32>;
+                        let v29 = trunc(v28) : bits<1>;
+                        let v30 = cmp eq(v20, v25);
+                        let v31 = binop and(v30, v24) : bits<1>;
+                        let v32 = binop and(v31, v29) : bits<1>;
+                        let v33 = zext(v32) : bits<32>;
+                        let v34 = binop shl(v33, v26) : bits<32>;
+                        let v4 = binop or(v4, v34) : bits<32>;
+                    }
+                }
+            }
+        }
+    }
+
+    static for phase in 0 .. 1 {
+        static if operand_imm_bit(2, 4) {
+            static if operand_imm_bit(2, 5) {
+                let v5 = binop xor(v4, v3) : bits<32>;
+            } else {
+                let v22 = const mask(shr(16, and(imm_of_operand(2), 1))) : bits<32>;
+                let v5 = binop xor(v4, v22) : bits<32>;
+            }
+        } else {
+            let v5 = binop or(v4, v4) : bits<32>;
+        }
+    }
+
+    static for phase in 0 .. 1 {
+        let v20 = cmp eq(v5, v7);
+        let v21 = const shr(16, and(imm_of_operand(2), 1)) : bits<32>;
+        static if operand_imm_bit(2, 6) {
+            let v22 = unop clz(v5) : bits<32>;
+            let v23 = const 31 : bits<32>;
+            let v24 = binop sub(v23, v22) : bits<32>;
+        } else {
+            let v24 = unop ctz(v5) : bits<32>;
+        }
+        let v25 = select(v20, v21, v24);
+        let v26 = zext(v25) : bits<64>;
+        write reg RCX <- v26 : bits<64>;
+    }
+
+    static for phase in 0 .. 1 {
+        // The all-elements-valid mask: sixteen elements for the byte forms, eight
+        // for the word forms, selected by imm8[0].
+        let all_valid = const mask(shr(16, and(imm_of_operand(2), 1))) : bits<32>;
+        let first_has_null = cmp ne(v2, all_valid);
+        let second_has_null = cmp ne(v3, all_valid);
+        // The roles supply the block's operand width: every flag here is derived
+        // from one of the 32-bit element masks, not from a 128-bit lane value.
+        flags over(result: v5, a: v2, b: v3) : bits<32> {
+            // CF is "the aggregation matched somewhere": IntRes2 is non-zero.
+            carry     <- not(is_zero(v5));
+            // ZF and SF do not describe the result at all — they report whether
+            // each source string ended early, i.e. held a null element.
+            zero      <- second_has_null;
+            sign      <- first_has_null;
+            // OF is IntRes2[0], the match state of element zero. Nothing here
+            // overflows; the flag is reused as a result bit.
+            overflow  <- lsb(v5);
+            // AF and PF are architecturally cleared by every form.
+            aux_carry <- 0;
+            parity    <- 0;
+        }
+    }
+
+    finish fallthrough;
+}
+
+template pcmpstr_implicit_strm(vex: width) {
+    let v0 = read operand 0 : bits<128>;
+    let v1 = read operand 1 : bits<128>;
+    let v6 = const 1 : bits<32>;
+
+    static for phase in 0 .. 1 {
+        let v2 = const 0 : bits<32>;
+        let v11 = const 1 : bits<1>;
+        static for lane1 in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+            let v20 = vec_extract(v0, lane1) : bits<shl(8, and(imm_of_operand(2), 1))>;
+            let v21 = const 0 : bits<shl(8, and(imm_of_operand(2), 1))>;
+            let v22 = cmp ne(v20, v21);
+            let v11 = binop and(v11, v22) : bits<1>;
+            let v23 = const lane1 : bits<32>;
+            let v24 = zext(v11) : bits<32>;
+            let v25 = binop shl(v24, v23) : bits<32>;
+            let v2 = binop or(v2, v25) : bits<32>;
+        }
+        let v3 = const 0 : bits<32>;
+        let v12 = const 1 : bits<1>;
+        static for lane2 in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+            let v20 = vec_extract(v1, lane2) : bits<shl(8, and(imm_of_operand(2), 1))>;
+            let v21 = const 0 : bits<shl(8, and(imm_of_operand(2), 1))>;
+            let v22 = cmp ne(v20, v21);
+            let v12 = binop and(v12, v22) : bits<1>;
+            let v23 = const lane2 : bits<32>;
+            let v24 = zext(v12) : bits<32>;
+            let v25 = binop shl(v24, v23) : bits<32>;
+            let v3 = binop or(v3, v25) : bits<32>;
+        }
+    }
+
+    static for phase in 0 .. 1 {
+        static if operand_imm_bit(2, 3) {
+            static if operand_imm_bit(2, 2) {
+                let v4 = const mask(shr(16, and(imm_of_operand(2), 1))) : bits<32>;
+                static for flat_index in 0 .. mul(shr(16, and(imm_of_operand(2), 1)), shr(16, and(imm_of_operand(2), 1))) {
+                    let v20 = vec_extract(v0, and(flat_index, mask(sub(4, and(imm_of_operand(2), 1))))) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v21 = vec_extract(v1, and(add(and(flat_index, mask(sub(4, and(imm_of_operand(2), 1)))), shr(flat_index, sub(4, and(imm_of_operand(2), 1)))), mask(sub(4, and(imm_of_operand(2), 1))))) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v22 = const and(flat_index, mask(sub(4, and(imm_of_operand(2), 1)))) : bits<32>;
+                    let v23 = binop lshr(v2, v22) : bits<32>;
+                    let v24 = binop and(v23, v6) : bits<32>;
+                    let v25 = trunc(v24) : bits<1>;
+                    let v26 = const add(and(flat_index, mask(sub(4, and(imm_of_operand(2), 1)))), shr(flat_index, sub(4, and(imm_of_operand(2), 1)))) : bits<32>;
+                    let v27 = binop lshr(v3, v26) : bits<32>;
+                    let v28 = binop and(v27, v6) : bits<32>;
+                    let v29 = trunc(v28) : bits<1>;
+                    let v30 = cmp eq(v20, v21);
+                    // Haystack element k = i + j is invalid. Inside the register
+                    // that is a mismatch; past its end (k >= UpperBound + 1) the
+                    // SDM never ANDs the term (`for i = 0 to UpperBound - j`), so
+                    // it must count as a match: a needle prefix at the tail of a
+                    // full haystack is a partial match. k < 2 * elements, so the
+                    // shift yields exactly that 0/1 bit.
+                    let v31 = const shr(add(and(flat_index, mask(sub(4, and(imm_of_operand(2), 1)))), shr(flat_index, sub(4, and(imm_of_operand(2), 1)))), sub(4, and(imm_of_operand(2), 1))) : bits<1>;
+                    let v32 = const 1 : bits<1>;
+                    let v33 = select(v29, v30, v31);
+                    let v34 = select(v25, v33, v32);
+                    let v35 = unop not(v34) : bits<1>;
+                    let v36 = zext(v35) : bits<32>;
+                    let v37 = const shr(flat_index, sub(4, and(imm_of_operand(2), 1))) : bits<32>;
+                    let v38 = binop shl(v36, v37) : bits<32>;
+                    let v4 = binop andnot(v4, v38) : bits<32>;
+                }
+            } else {
+                let v4 = const 0 : bits<32>;
+                static for lane in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+                    let v20 = vec_extract(v0, lane) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v21 = vec_extract(v1, lane) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v22 = const lane : bits<32>;
+                    let v23 = binop lshr(v2, v22) : bits<32>;
+                    let v24 = binop and(v23, v6) : bits<32>;
+                    let v25 = trunc(v24) : bits<1>;
+                    let v26 = binop lshr(v3, v22) : bits<32>;
+                    let v27 = binop and(v26, v6) : bits<32>;
+                    let v28 = trunc(v27) : bits<1>;
+                    let v29 = cmp eq(v20, v21);
+                    let v30 = binop and(v25, v28) : bits<1>;
+                    let v31 = unop not(v25) : bits<1>;
+                    let v32 = unop not(v28) : bits<1>;
+                    let v33 = binop and(v31, v32) : bits<1>;
+                    let v34 = const 1 : bits<1>;
+                    let v48 = const 0 : bits<1>;
+                    let v35 = select(v33, v34, v48);
+                    let v36 = select(v30, v29, v35);
+                    let v37 = zext(v36) : bits<32>;
+                    let v38 = binop shl(v37, v22) : bits<32>;
+                    let v4 = binop or(v4, v38) : bits<32>;
+                }
+            }
+        } else {
+            static if operand_imm_bit(2, 2) {
+                let v4 = const 0 : bits<32>;
+                static for pair in 0 .. shr(shr(16, and(imm_of_operand(2), 1)), 1) {
+                    let v20 = vec_extract(v0, mul(pair, 2)) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v21 = vec_extract(v0, add(mul(pair, 2), 1)) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v22 = const mul(pair, 2) : bits<32>;
+                    let v23 = binop lshr(v2, v22) : bits<32>;
+                    let v24 = binop and(v23, v6) : bits<32>;
+                    let v25 = trunc(v24) : bits<1>;
+                    let v26 = const add(mul(pair, 2), 1) : bits<32>;
+                    let v27 = binop lshr(v2, v26) : bits<32>;
+                    let v28 = binop and(v27, v6) : bits<32>;
+                    let v29 = trunc(v28) : bits<1>;
+                    let v35 = binop and(v25, v29) : bits<1>;
+                    static for lane in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+                        let v36 = vec_extract(v1, lane) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                        let v37 = const lane : bits<32>;
+                        let v38 = binop lshr(v3, v37) : bits<32>;
+                        let v39 = binop and(v38, v6) : bits<32>;
+                        let v40 = trunc(v39) : bits<1>;
+                        static if operand_imm_bit(2, 1) {
+                            let v41 = cmp sle(v20, v36);
+                            let v42 = cmp sle(v36, v21);
+                            let v43 = binop and(v41, v42) : bits<1>;
+                        } else {
+                            let v41 = cmp ule(v20, v36);
+                            let v42 = cmp ule(v36, v21);
+                            let v43 = binop and(v41, v42) : bits<1>;
+                        }
+                        let v44 = binop and(v43, v35) : bits<1>;
+                        let v45 = binop and(v44, v40) : bits<1>;
+                        let v46 = zext(v45) : bits<32>;
+                        let v47 = binop shl(v46, v37) : bits<32>;
+                        let v4 = binop or(v4, v47) : bits<32>;
+                    }
+                }
+            } else {
+                let v4 = const 0 : bits<32>;
+                static for outer_lane in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+                    let v20 = vec_extract(v0, outer_lane) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                    let v21 = const outer_lane : bits<32>;
+                    let v22 = binop lshr(v2, v21) : bits<32>;
+                    let v23 = binop and(v22, v6) : bits<32>;
+                    let v24 = trunc(v23) : bits<1>;
+                    static for inner_lane in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+                        let v25 = vec_extract(v1, inner_lane) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                        let v26 = const inner_lane : bits<32>;
+                        let v27 = binop lshr(v3, v26) : bits<32>;
+                        let v28 = binop and(v27, v6) : bits<32>;
+                        let v29 = trunc(v28) : bits<1>;
+                        let v30 = cmp eq(v20, v25);
+                        let v31 = binop and(v30, v24) : bits<1>;
+                        let v32 = binop and(v31, v29) : bits<1>;
+                        let v33 = zext(v32) : bits<32>;
+                        let v34 = binop shl(v33, v26) : bits<32>;
+                        let v4 = binop or(v4, v34) : bits<32>;
+                    }
+                }
+            }
+        }
+    }
+
+    static for phase in 0 .. 1 {
+        static if operand_imm_bit(2, 4) {
+            static if operand_imm_bit(2, 5) {
+                let v5 = binop xor(v4, v3) : bits<32>;
+            } else {
+                let v22 = const mask(shr(16, and(imm_of_operand(2), 1))) : bits<32>;
+                let v5 = binop xor(v4, v22) : bits<32>;
+            }
+        } else {
+            let v5 = binop or(v4, v4) : bits<32>;
+        }
+    }
+
+    static for phase in 0 .. 1 {
+        static if operand_imm_bit(2, 6) {
+            let v20 = const 0 : bits<128>;
+            static for lane in 0 .. shr(16, and(imm_of_operand(2), 1)) {
+                let v21 = const lane : bits<32>;
+                let v22 = binop lshr(v5, v21) : bits<32>;
+                let v23 = binop and(v22, v6) : bits<32>;
+                let v24 = trunc(v23) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                let v25 = const 0 : bits<shl(8, and(imm_of_operand(2), 1))>;
+                let v26 = unop neg(v24) : bits<shl(8, and(imm_of_operand(2), 1))>;
+                let v20 = vec_insert(v20, v26, lane);
+            }
+            write reg VEC0 <- v20 : bits<128>;
+        } else {
+            let v20 = zext(v5) : bits<128>;
+            write reg VEC0 <- v20 : bits<128>;
+        }
+        // pcmpistrm.pdf: VEX.128 zeroes XMM0 bits (MAXVL-1:128); legacy
+        // preserves them.
+        static if vex {
+            let upper_zero = const 0 : bits<384>;
+            write reg VEC0_UPPER <- upper_zero : bits<384>;
+        }
+    }
+
+    static for phase in 0 .. 1 {
+        // The all-elements-valid mask: sixteen elements for the byte forms, eight
+        // for the word forms, selected by imm8[0].
+        let all_valid = const mask(shr(16, and(imm_of_operand(2), 1))) : bits<32>;
+        let first_has_null = cmp ne(v2, all_valid);
+        let second_has_null = cmp ne(v3, all_valid);
+        // The roles supply the block's operand width: every flag here is derived
+        // from one of the 32-bit element masks, not from a 128-bit lane value.
+        flags over(result: v5, a: v2, b: v3) : bits<32> {
+            // CF is "the aggregation matched somewhere": IntRes2 is non-zero.
+            carry     <- not(is_zero(v5));
+            // ZF and SF do not describe the result at all — they report whether
+            // each source string ended early, i.e. held a null element.
+            zero      <- second_has_null;
+            sign      <- first_has_null;
+            // OF is IntRes2[0], the match state of element zero. Nothing here
+            // overflows; the flag is reused as a result bit.
+            overflow  <- lsb(v5);
+            // AF and PF are architecturally cleared by every form.
+            aux_carry <- 0;
+            parity    <- 0;
+        }
+    }
+
+    finish fallthrough;
+}
+
+program PCMPESTRI route "PCMPESTRI" = pcmpstr_explicit_stri(32, 0);
+program PCMPESTRM route "PCMPESTRM" = pcmpstr_explicit_strm(32, 0, 0);
+program PCMPISTRI route "PCMPISTRI" = pcmpstr_implicit_stri();
+program PCMPISTRM route "PCMPISTRM" = pcmpstr_implicit_strm(0);
+
+// The AVX encodings. `pcmpestri.pdf` and friends state the flag paragraph once,
+// ahead of any encoding split, so it governs the VEX row identically:
+//   CFlag  — reset if IntRes2 is zero, set otherwise
+//   ZFlag  — |EDX| < 16 (8)          [explicit length]  /  any element of the
+//   SFlag  — |EAX| < 16 (8)                                second/first operand
+//                                                          is null [implicit]
+//   OFlag  — IntRes2[0];  AFlag — reset;  PFlag — reset
+// iced gives the VEX forms their own mnemonics (`Mnemonic::Vpcmpestri`), and the
+// route key is the uppercased mnemonic with no V-prefix stripping, so without
+// their own routes these encodings resolved to nothing and produced none of the
+// six flag writes. The behaviour is identical to the legacy row, so they
+// instantiate the same templates.
+// The REX.W explicit-length encodings. pcmpestri.pdf's "Effective Operand Size"
+// table gives the REX.W row "Length 1 = RAX, Length 2 = RDX" where every other
+// row uses EAX/EDX, so these are NOT the same program: the length templates are
+// instantiated at `len_bits = 64` so the sign test, negation and 16/8-element
+// saturation all happen at the architectural width.
+//
+// Aliasing them onto the 32-bit programs would be a real defect, not a
+// shortcut. `RAX = 0xFFFF_FFFF_0000_0005` has |RAX| far above the saturation
+// bound, so SF must reset — but a low-32 read sees 5 and would set it.
+
+program PCMPESTRI64 route "PCMPESTRI64"  = pcmpstr_explicit_stri(64, 1);
+program PCMPESTRM64 route "PCMPESTRM64"  = pcmpstr_explicit_strm(64, 1, 0);
+program VPCMPESTRI64 route "VPCMPESTRI64" = pcmpstr_explicit_stri(64, 1);
+program VPCMPESTRM64 route "VPCMPESTRM64" = pcmpstr_explicit_strm(64, 1, 1);
+
+program VPCMPESTRI route "VPCMPESTRI" = pcmpstr_explicit_stri(32, 0);
+program VPCMPESTRM route "VPCMPESTRM" = pcmpstr_explicit_strm(32, 0, 1);
+program VPCMPISTRI route "VPCMPISTRI" = pcmpstr_implicit_stri();
+program VPCMPISTRM route "VPCMPISTRM" = pcmpstr_implicit_strm(1);
+
+form PCMPESTRI_XMM_XMMM128_IMM8 for PCMPESTRI {
+    decoder "Pcmpestri_xmm_xmmm128_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_2);
+    lowering string_compare;
+    operand 0 read reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RCX" reg write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+form PCMPESTRM_XMM_XMMM128_IMM8 for PCMPESTRM {
+    decoder "Pcmpestrm_xmm_xmmm128_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_2);
+    lowering string_compare;
+    operand 0 read reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+    implicit "VEC0" reg write vector : bits<128>;
+}
+form PCMPISTRI_XMM_XMMM128_IMM8 for PCMPISTRI {
+    decoder "Pcmpistri_xmm_xmmm128_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_2);
+    lowering string_compare;
+    operand 0 read reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    implicit "RCX" reg write gpr : bits<64>;
+}
+form PCMPISTRM_XMM_XMMM128_IMM8 for PCMPISTRM {
+    decoder "Pcmpistrm_xmm_xmmm128_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_2);
+    lowering string_compare;
+    operand 0 read reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    implicit "VEC0" reg write vector : bits<128>;
+}
+
+form VPCMPESTRI_XMM_XMMM128_IMM8 for VPCMPESTRI {
+    decoder "VEX_Vpcmpestri_xmm_xmmm128_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering string_compare;
+    operand 0 read reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RCX" reg write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+// pcmpestrm.pdf: "Note: In VEX.128 encoded versions, bits (MAXVL-1:128) of XMM0
+// are zeroed." The program writes the mask to XMM0[127:0] and zeroes the upper
+// slice through `VEC0_UPPER`, so both writes are declared.
+form VPCMPESTRM_XMM_XMMM128_IMM8 for VPCMPESTRM {
+    decoder "VEX_Vpcmpestrm_xmm_xmmm128_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering string_compare;
+    operand 0 read reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+    implicit "VEC0" reg write vector : bits<128>;
+    implicit "VEC0_UPPER" reg write vector : bits<384>;
+}
+form VPCMPISTRI_XMM_XMMM128_IMM8 for VPCMPISTRI {
+    decoder "VEX_Vpcmpistri_xmm_xmmm128_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering string_compare;
+    operand 0 read reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    implicit "RCX" reg write gpr : bits<64>;
+}
+// Same XMM0 upper-lane note as VPCMPESTRM above.
+form VPCMPISTRM_XMM_XMMM128_IMM8 for VPCMPISTRM {
+    decoder "VEX_Vpcmpistrm_xmm_xmmm128_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering string_compare;
+    operand 0 read reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    implicit "VEC0" reg write vector : bits<128>;
+    implicit "VEC0_UPPER" reg write vector : bits<384>;
+}
+
+form PCMPESTRI64_XMM_XMMM128_IMM8 for PCMPESTRI64 {
+    decoder "Pcmpestri64_xmm_xmmm128_imm8";
+    family legacy;
+    modes(64);
+    features(sse4_2);
+    lowering string_compare;
+    operand 0 read reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RCX" reg write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+}
+form PCMPESTRM64_XMM_XMMM128_IMM8 for PCMPESTRM64 {
+    decoder "Pcmpestrm64_xmm_xmmm128_imm8";
+    family legacy;
+    modes(64);
+    features(sse4_2);
+    lowering string_compare;
+    operand 0 read reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "VEC0" reg write vector : bits<128>;
+}
+form VPCMPESTRI64_XMM_XMMM128_IMM8 for VPCMPESTRI64 {
+    decoder "VEX_Vpcmpestri64_xmm_xmmm128_imm8";
+    family vex;
+    modes(64);
+    features(avx);
+    lowering string_compare;
+    operand 0 read reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RCX" reg write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+}
+form VPCMPESTRM64_XMM_XMMM128_IMM8 for VPCMPESTRM64 {
+    decoder "VEX_Vpcmpestrm64_xmm_xmmm128_imm8";
+    family vex;
+    modes(64);
+    features(avx);
+    lowering string_compare;
+    operand 0 read reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "VEC0" reg write vector : bits<128>;
+    implicit "VEC0_UPPER" reg write vector : bits<384>;
+}

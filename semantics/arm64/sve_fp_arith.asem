@@ -1,0 +1,763 @@
+language asem 1.0;
+module arm64.sve_fp_arith;
+import "sve_common.asem";
+import "fp_common.asem";
+// SVE floating-point arithmetic: FADD/FSUB/FSUBR/FMUL/FMULX/FDIV/FDIVR,
+// FMIN/FMAX/FMINNM/FMAXNM (vectors and immediates), FADDP/FMAXP/FMINP/
+// FMAXNMP/FMINNMP, FABD, FMLA/FMLS/FNMLA/FNMLS/FMAD/FMSB/FNMAD/FNMSB (and the
+// indexed FMLA/FMLS/FMUL), FSQRT, FCLAMP, FLOGB, FAMAX/FAMIN and the FCVT*,
+// FCVTZS/FCVTZU, SCVTF/UCVTF conversions including the top-half and SVE2.2
+// zeroing forms. Arm 2026-03 pseudocode: FPAdd, FPSub, FPMul, FPMulX, FPDiv,
+// FPMin/FPMax(NM), FPAbs, FPNeg, FPMulAdd, FPSqrt, FPLogB, FPAbsMax/Min,
+// FPConvert, FPToFixed and FixedToFP:
+// https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+// Each lane records its IEEE status as an ARM status word; the effects
+// binding applies guest controls and enabled-exception policy, and the
+// program commits the cumulative mask to FPSR.
+
+// Inputs: operation selector, VL, element size, Pg, first source, second
+// source (scalar for an immediate form), original destination, 128
+// lane-ordered 32-bit ARM status records, then the form word (bit 0
+// immediate, bit 1 indexed, bit 2 top half, bit 3 round-to-odd, the index in
+// bits 8..15, conversion source/destination sizes in bits 16..23/24..31).
+// Inactive and above-VL records are zero. Without an enabled exception the
+// binding preserves FPSR and returns the cumulative ARM mask after guest
+// control-policy adjustments; the program commits that mask.
+opaque intrinsic fp_effects {
+    identity: "aarch64.sve.fp.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// Frame shared by every form: VL, Zd (and its original value), Zn (operand
+// `n`), the status trace, the element count, a zero element, the status
+// union and the zero-upper choice.
+fragment frame(n: const) -> (access, vl, zd, original, zn, trace, elements, zero, union, zero_upper) {
+    let access = const 0 : bits<8>;
+    expand sve_vl_query(access) -> (vl);
+    let zd = read operand 0 : bits<2048>;
+    let original = snapshot(zd) : bits<2048>;
+    let zn = read operand n : bits<2048>;
+    let trace = const 0 : bits<4096>;
+    let elements = const elem_bits : bits<16>;
+    let elements = binop udiv(vl, elements) : bits<16>;
+    let zero = const 0 : bits<elem_bits>;
+    let union = const 0 : bits<32>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+}
+
+// The governing predicate (all-true for unpredicated forms) and the second
+// source: a Z register, the immediate scalar, or nothing.
+fragment governing(pg_operand: const) -> (pg) {
+    static if pg_operand {
+        let pg = read operand pg_operand : bits<256>;
+    } else {
+        let pg = const -1 : bits<256>;
+    }
+}
+fragment second(m: const, immediate: const) -> (zm) {
+    static if m {
+        static if immediate {
+            let zm = read operand m : bits<elem_bits>;
+        } else {
+            let zm = read operand m : bits<2048>;
+        }
+    } else {
+        let zm = const 0 : bits<2048>;
+    }
+}
+
+// Lane prologue: the element index, its VL bound, the governing bit, and
+// the first source and original destination elements.
+fragment lane_head(elements: bits<16>, pg: bits<256>, zn: bits<2048>, original: bits<2048>)
+        -> (index, in_vl, governing, active, a, d) {
+    let index = const lane : bits<16>;
+    let in_vl = cmp ult(index, elements);
+    let governing = vec_extract(pg, mul(lane, div(elem_bits, 8))) : bits<1>;
+    let active = binop and(in_vl, governing) : bits<1>;
+    let a = vec_extract(zn, lane) : bits<elem_bits>;
+    let d = vec_extract(original, lane) : bits<elem_bits>;
+}
+
+// The second-source element: the immediate, the indexed element of the
+// lane's 128-bit segment, or the lane's own element.
+fragment lane_second(zm: value, immediate: const, indexed: const) -> (b) {
+    static if immediate {
+        let b = snapshot(zm) : bits<elem_bits>;
+    } else {
+        static if indexed {
+            let b = vec_extract(zm, add(mul(div(lane, div(128, elem_bits)), div(128, elem_bits)), operand_lane(2))) : bits<elem_bits>;
+        } else {
+            let b = vec_extract(zm, lane) : bits<elem_bits>;
+        }
+    }
+}
+
+// Lane epilogue: the ARM status record (IEEE bits 0..4; input denormal bit 5
+// moved to IDC bit 7) for active lanes, then the merge into Zd. Inside VL an
+// inactive lane keeps Zd, or takes `inactive` for zeroing forms; above VL
+// the zero-upper choice applies.
+// `value` may have a decoded or a form-specific constant width.
+fragment lane_tail(status: bits<32>, active: bits<1>, in_vl: bits<1>, value: value,
+                   zero: bits<elem_bits>, zero_upper: bits<1>, inactive: value, zeroing: const,
+                   trace: value, union: value, zd: value) -> (k, record, high, prior, merged, lane_result) {
+    let k = const 31 : bits<32>;
+    let record = binop and(status, k) : bits<32>;
+    let k = const 32 : bits<32>;
+    let high = binop and(status, k) : bits<32>;
+    let k = const 2 : bits<32>;
+    let high = binop shl(high, k) : bits<32>;
+    let record = binop or(record, high) : bits<32>;
+    let k = const 0 : bits<32>;
+    let record = select(active, record, k);
+    let trace = vec_insert(trace, record, lane);
+    let union = binop or(union, record) : bits<32>;
+    let prior = vec_extract(zd, lane) : bits<elem_bits>;
+    let merged = select(zero_upper, zero, prior);
+    static if zeroing {
+        let merged = select(in_vl, inactive, merged);
+    } else {
+        let merged = select(in_vl, prior, merged);
+    }
+    let lane_result = select(active, value, merged);
+    let zd = vec_insert(zd, lane_result, lane);
+}
+
+// Commit: hand the trace to the effects binding, OR its cumulative mask into
+// FPSR and write Zd.
+fragment commit(selector: const, form: const, indexed: const, vl: bits<16>, pg: bits<256>,
+                zn: bits<2048>, zm: value, original: bits<2048>, trace: bits<4096>, zd: bits<2048>)
+        -> (code, esize, form_word, index_word, cumulative, fpsr) {
+    let code = const selector : bits<8>;
+    let esize = const elem_bits : bits<16>;
+    let form_word = const form : bits<32>;
+    static if indexed {
+        let index_word = const shl(operand_lane(2), 8) : bits<32>;
+    } else {
+        let index_word = const 0 : bits<32>;
+    }
+    let form_word = binop or(form_word, index_word) : bits<32>;
+    opaque (cumulative) = fp_effects(code, vl, esize, pg, zn, zm, original, trace, form_word) : bits<32>;
+    let fpsr = read reg FPSR : bits<32>;
+    let fpsr = binop or(fpsr, cumulative) : bits<32>;
+    write reg FPSR <- fpsr : bits<32>;
+    write operand 0 <- zd;
+}
+
+// Binary arithmetic: Zd = Zn OP Zm (or the immediate, or the indexed
+// element). `reverse` swaps the operands (FSUBR, FDIVR).
+template binary<F: fp_binop>(n: width, pg_operand: width, m: width, immediate: width,
+                             indexed: width, reverse: width, selector: width, form: width)
+        @identity("aarch64.sve.fp") @no_hoist {
+    expand frame(n) -> (access, vl, zd, original, zn, trace, elements, zero, union, zero_upper);
+    expand governing(pg_operand) -> (pg);
+    expand second(m, immediate) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        expand lane_head(elements, pg, zn, original) -> (index, in_vl, governing, active, a, d);
+        expand lane_second(zm, immediate, indexed) -> (b);
+        static if reverse {
+            let value = fp_binop_ex F(b, a) : bits<elem_bits> round(control_reg FPCR) status(status);
+        } else {
+            let value = fp_binop_ex F(a, b) : bits<elem_bits> round(control_reg FPCR) status(status);
+        }
+        expand lane_tail(status, active, in_vl, value, zero, zero_upper, zero, 0, trace, union, zd)
+            -> (k, record, high, prior, merged, lane_result);
+    }
+    expand commit(selector, form, indexed, vl, pg, zn, zm, original, trace, zd)
+        -> (code, esize, form_word, index_word, cumulative, fpsr);
+    finish fallthrough;
+}
+
+// Pairwise: even lanes combine the adjacent pair of Zdn, odd lanes the pair
+// of Zm.
+template pairwise<F: fp_binop>(selector: width) @identity("aarch64.sve.fp") @no_hoist {
+    expand frame(2) -> (access, vl, zd, original, zn, trace, elements, zero, union, zero_upper);
+    expand governing(1) -> (pg);
+    expand second(3, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        expand lane_head(elements, pg, zn, original) -> (index, in_vl, governing, active, a, d);
+        expand lane_second(zm, 0, 0) -> (b);
+        let odd = const and(lane, 1) : bits<1>;
+        let first_n = vec_extract(zn, and(lane, -2)) : bits<elem_bits>;
+        let second_n = vec_extract(zn, add(and(lane, -2), 1)) : bits<elem_bits>;
+        let first_m = vec_extract(zm, and(lane, -2)) : bits<elem_bits>;
+        let second_m = vec_extract(zm, add(and(lane, -2), 1)) : bits<elem_bits>;
+        let a = select(odd, first_m, first_n);
+        let b = select(odd, second_m, second_n);
+        let value = fp_binop_ex F(a, b) : bits<elem_bits> round(control_reg FPCR) status(status);
+        expand lane_tail(status, active, in_vl, value, zero, zero_upper, zero, 0, trace, union, zd)
+            -> (k, record, high, prior, merged, lane_result);
+    }
+    expand commit(selector, 0, 0, vl, pg, zn, zm, original, trace, zd)
+        -> (code, esize, form_word, index_word, cumulative, fpsr);
+    finish fallthrough;
+}
+
+// FABD: FPAbs(FPSub(Zdn, Zm)).
+template difference() @identity("aarch64.sve.fp") @no_hoist {
+    expand frame(2) -> (access, vl, zd, original, zn, trace, elements, zero, union, zero_upper);
+    expand effective_ah() -> (fpcr, ah);
+    expand governing(1) -> (pg);
+    expand second(3, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        expand lane_head(elements, pg, zn, original) -> (index, in_vl, governing, active, a, d);
+        expand lane_second(zm, 0, 0) -> (b);
+        let value = fp_binop_ex sub(a, b) : bits<elem_bits> round(control_reg FPCR) status(status);
+        expand fp_sign_adjust(inout value, ah, 0) -> (mask, magnitude, nan);
+        expand lane_tail(status, active, in_vl, value, zero, zero_upper, zero, 0, trace, union, zd)
+            -> (k, record, high, prior, merged, lane_result);
+    }
+    expand commit(41, 0, 0, vl, pg, zn, zm, original, trace, zd)
+        -> (code, esize, form_word, index_word, cumulative, fpsr);
+    finish fallthrough;
+}
+
+// Fused multiply-add: Zda + Zn * Zm, or Zm + Zdn * Zn for the
+// destination-multiplicand forms (FMAD, FMSB, FNMAD, FNMSB), with the
+// product and/or addend negated through FPNeg.
+template fused(n: width, pg_operand: width, m: width, indexed: width, destination_multiplicand: width,
+               negate_product: width, negate_addend: width, selector: width, form: width)
+        @identity("aarch64.sve.fp") @no_hoist {
+    expand frame(n) -> (access, vl, zd, original, zn, trace, elements, zero, union, zero_upper);
+    static if negate_product {
+        expand effective_ah() -> (fpcr, ah);
+    } else {
+        static if negate_addend {
+            expand effective_ah() -> (fpcr, ah);
+        }
+    }
+    expand governing(pg_operand) -> (pg);
+    expand second(m, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        expand lane_head(elements, pg, zn, original) -> (index, in_vl, governing, active, a, d);
+        expand lane_second(zm, 0, indexed) -> (b);
+        static if destination_multiplicand {
+            let product = snapshot(d) : bits<elem_bits>;
+            let addend = snapshot(b) : bits<elem_bits>;
+        } else {
+            let product = snapshot(a) : bits<elem_bits>;
+            let addend = snapshot(d) : bits<elem_bits>;
+        }
+        static if negate_product {
+            let sign_bit = const shl(1, sub(elem_bits, 1)) : bits<elem_bits>;
+            expand fp_sign_adjust(inout product, ah, 1) -> (mask, magnitude, nan);
+        }
+        static if negate_addend {
+            static if negate_product {
+            } else {
+                let sign_bit = const shl(1, sub(elem_bits, 1)) : bits<elem_bits>;
+            }
+            expand fp_sign_adjust(inout addend, ah, 1) -> (mask, magnitude, nan);
+        }
+        static if destination_multiplicand {
+            let value = fp_fma_ex(product, a, addend) : bits<elem_bits> round(control_reg FPCR) status(status);
+        } else {
+            let value = fp_fma_ex(product, b, addend) : bits<elem_bits> round(control_reg FPCR) status(status);
+        }
+        expand lane_tail(status, active, in_vl, value, zero, zero_upper, zero, 0, trace, union, zd)
+            -> (k, record, high, prior, merged, lane_result);
+    }
+    expand commit(selector, form, indexed, vl, pg, zn, zm, original, trace, zd)
+        -> (code, esize, form_word, index_word, cumulative, fpsr);
+    finish fallthrough;
+}
+
+// FSQRT (merging, or the SVE2.2 zeroing form).
+template square_root(zeroing: width) @identity("aarch64.sve.fp") @no_hoist {
+    expand frame(2) -> (access, vl, zd, original, zn, trace, elements, zero, union, zero_upper);
+    expand governing(1) -> (pg);
+    expand second(0, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        expand lane_head(elements, pg, zn, original) -> (index, in_vl, governing, active, a, d);
+        let value = fp_unop_ex sqrt(a) : bits<elem_bits> round(control_reg FPCR) status(status);
+        expand lane_tail(status, active, in_vl, value, zero, zero_upper, zero, zeroing, trace, union, zd)
+            -> (k, record, high, prior, merged, lane_result);
+    }
+    expand commit(13, 0, 0, vl, pg, zn, zm, original, trace, zd)
+        -> (code, esize, form_word, index_word, cumulative, fpsr);
+    finish fallthrough;
+}
+
+// FCLAMP: FPMinNum(FPMaxNum(Zd, Zn), Zm), both steps raising status.
+template clamp() @identity("aarch64.sve.fp") @no_hoist {
+    expand frame(1) -> (access, vl, zd, original, zn, trace, elements, zero, union, zero_upper);
+    expand governing(0) -> (pg);
+    expand second(2, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        expand lane_head(elements, pg, zn, original) -> (index, in_vl, governing, active, a, d);
+        expand lane_second(zm, 0, 0) -> (b);
+        let value = fp_binop_ex maxnm(a, d) : bits<elem_bits> round(control_reg FPCR) status(status);
+        let first = snapshot(status) : bits<32>;
+        let value = fp_binop_ex minnm(value, b) : bits<elem_bits> round(control_reg FPCR) status(status);
+        let status = binop or(status, first) : bits<32>;
+        expand lane_tail(status, active, in_vl, value, zero, zero_upper, zero, 0, trace, union, zd)
+            -> (k, record, high, prior, merged, lane_result);
+    }
+    expand commit(45, 0, 0, vl, pg, zn, zm, original, trace, zd)
+        -> (code, esize, form_word, index_word, cumulative, fpsr);
+    finish fallthrough;
+}
+
+// FPLogB: floor(log2(|a|)) as a signed integer. Zero and NaN return the
+// minimum integer with IOC, infinity the maximum. Subnormals follow FZ16
+// (half) or FIZ/FZ without AH, with the pre-flush IDC and, under AH, the
+// post-unpack input-denormal stage. `k` holds each constant operand; `work`
+// and `flag` are the graph's reused temporaries.
+fragment logb_value(a: bits<elem_bits>, fpcr: bits<32>, bits: const, frac: const, exp: const,
+                    bias: const, half: const, max_int: const, min_int: const)
+        -> (value, status, k, fraction, exponent, special, exp_zero, nonzero_fraction,
+            subnormal, ah, work, flag) {
+    let k = const lit(sub(shl(1, frac), 1)) : bits<bits>;
+    let fraction = binop and(a, k) : bits<bits>;
+    let k = const frac : bits<bits>;
+    let exponent = binop lshr(a, k) : bits<bits>;
+    let k = const exp : bits<bits>;
+    let exponent = binop and(exponent, k) : bits<bits>;
+    let special = cmp eq(exponent, k);
+    let k = const 0 : bits<bits>;
+    let exp_zero = cmp eq(exponent, k);
+    let nonzero_fraction = cmp ne(fraction, k);
+    let subnormal = binop and(exp_zero, nonzero_fraction) : bits<1>;
+    let status = const 0 : bits<32>;
+    let ah = vec_extract(fpcr, 1) : bits<1>;
+    let work = vec_extract(fpcr, 24) : bits<1>;
+    let flag = unop not(ah) : bits<1>;
+    // work: FZ without AH.
+    let work = binop and(work, flag) : bits<1>;
+    static if half {
+        let flag = vec_extract(fpcr, 19) : bits<1>;
+    } else {
+        // IDC for a subnormal flushed by FZ, before unpacking.
+        let flag = binop and(subnormal, work) : bits<1>;
+        let status = zext(flag) : bits<32>;
+        let k = const 5 : bits<32>;
+        let status = binop shl(status, k) : bits<32>;
+        let flag = vec_extract(fpcr, 0) : bits<1>;
+        let flag = binop or(flag, work) : bits<1>;
+    }
+    // flag: the subnormal input is flushed to zero.
+    let flag = binop and(flag, subnormal) : bits<1>;
+    let k = const 0 : bits<bits>;
+    let fraction = select(flag, k, fraction);
+    let nonzero_fraction = cmp ne(fraction, k);
+    let subnormal = binop and(exp_zero, nonzero_fraction) : bits<1>;
+    // flag: zero or NaN input (IOC).
+    let flag = cmp eq(fraction, k);
+    let flag = binop and(flag, exp_zero) : bits<1>;
+    let work = binop and(special, nonzero_fraction) : bits<1>;
+    let flag = binop or(flag, work) : bits<1>;
+    let work = zext(flag) : bits<32>;
+    let status = binop or(status, work) : bits<32>;
+    // A subnormal's exponent comes from its leading zeros.
+    let k = const 1 : bits<bits>;
+    let fraction = binop umax(fraction, k) : bits<bits>;
+    let work = unop clz(fraction) : bits<bits>;
+    let k = const lit(sub(sub(bits, bias), frac)) : bits<bits>;
+    let work = binop sub(k, work) : bits<bits>;
+    let k = const bias : bits<bits>;
+    let value = binop sub(exponent, k) : bits<bits>;
+    let value = select(exp_zero, work, value);
+    let k = const max_int : bits<bits>;
+    let value = select(special, k, value);
+    let k = const min_int : bits<bits>;
+    let value = select(flag, k, value);
+    static if half {
+    } else {
+        // IDC for an unflushed subnormal under AH.
+        let subnormal = binop and(subnormal, ah) : bits<1>;
+        let work = zext(subnormal) : bits<32>;
+        let k = const 5 : bits<32>;
+        let work = binop shl(work, k) : bits<32>;
+        let status = binop or(status, work) : bits<32>;
+    }
+}
+
+// FPAbsMax/FPAbsMin: compare magnitudes with no input flushing. A NaN keeps
+// its sign and payload (quietened), a signaling NaN precedes a quiet one,
+// and DN returns the positive default NaN.
+fragment absolute_value(a: bits<elem_bits>, b: bits<elem_bits>, fpcr: bits<32>, bits: const,
+                        magnitude_mask: const, exponent_mask: const, quiet: const, min: const)
+        -> (value, status, k, magnitude_a, magnitude_b, nan_a, nan_b, snan_a, snan_b, zero_or_pick,
+            flag, nan_result) {
+    let k = const magnitude_mask : bits<bits>;
+    let magnitude_a = binop and(a, k) : bits<bits>;
+    let magnitude_b = binop and(b, k) : bits<bits>;
+    let k = const exponent_mask : bits<bits>;
+    let nan_a = cmp ugt(magnitude_a, k);
+    let nan_b = cmp ugt(magnitude_b, k);
+    let k = const quiet : bits<bits>;
+    let snan_a = binop and(a, k) : bits<bits>;
+    let snan_b = binop and(b, k) : bits<bits>;
+    let zero_or_pick = const 0 : bits<bits>;
+    let snan_a = cmp eq(snan_a, zero_or_pick);
+    let snan_b = cmp eq(snan_b, zero_or_pick);
+    let snan_a = binop and(snan_a, nan_a) : bits<1>;
+    let snan_b = binop and(snan_b, nan_b) : bits<1>;
+    let flag = binop or(snan_a, snan_b) : bits<1>;
+    let status = zext(flag) : bits<32>;
+    static if min {
+        let zero_or_pick = cmp ult(magnitude_a, magnitude_b);
+    } else {
+        let zero_or_pick = cmp ugt(magnitude_a, magnitude_b);
+    }
+    let value = select(zero_or_pick, magnitude_a, magnitude_b);
+    let nan_result = select(nan_a, a, b);
+    let nan_result = select(snan_b, b, nan_result);
+    let nan_result = select(snan_a, a, nan_result);
+    let nan_result = binop or(nan_result, k) : bits<bits>;
+    let flag = vec_extract(fpcr, 25) : bits<1>;
+    let k = const lit(add(exponent_mask, quiet)) : bits<bits>;
+    let nan_result = select(flag, k, nan_result);
+    let flag = binop or(nan_a, nan_b) : bits<1>;
+    let value = select(flag, nan_result, value);
+}
+
+// FLOGB, FAMAX and FAMIN: guest access check (flags: 0 FLOGB, 2 the absolute
+// min/max), the effective FPCR, then the integer graphs above.
+template misc(bits: width, frac: width, exp: width, bias: width, half: width, logb: width,
+              min: width, m: width, flags: width, zeroing: width, selector: width,
+              magnitude_mask: width, exponent_mask: width, quiet: width, max_int: width,
+              min_int: width) @identity("aarch64.sve.fp") @no_hoist {
+    expand frame(2) -> (access, vl, zd, original, zn, trace, elements, zero, union, zero_upper);
+    let access_flags = const flags : bits<8>;
+    opaque () = misc_access(access_flags) : bits<1>;
+    let fpcr = read reg FPCR : bits<32>;
+    opaque (fpcr) = bfloat_arithmetic_controls(fpcr) : bits<32>;
+    expand governing(1) -> (pg);
+    expand second(m, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        expand lane_head(elements, pg, zn, original) -> (index, in_vl, governing, active, a, d);
+        static if logb {
+            expand logb_value(a, fpcr, bits, frac, exp, bias, half, max_int, min_int)
+                -> (value, status, k, fraction, exponent, special, exp_zero, nonzero_fraction,
+                    subnormal, ah, work, flag);
+        } else {
+            expand lane_second(zm, 0, 0) -> (b);
+            expand absolute_value(a, b, fpcr, bits, magnitude_mask, exponent_mask, quiet, min)
+                -> (value, status, k, magnitude_a, magnitude_b, nan_a, nan_b, snan_a, snan_b,
+                    zero_or_pick, flag, nan_result);
+        }
+        expand lane_tail(status, active, in_vl, value, zero, zero_upper, zero, zeroing, trace, union, zd)
+            -> (k32, record, high, prior, merged, lane_result);
+    }
+    expand commit(selector, 0, 0, vl, pg, zn, zm, original, trace, zd)
+        -> (code, esize, form_word, index_word, cumulative, fpsr);
+    finish fallthrough;
+}
+
+// FPToFixed with rounding toward zero: the IEEE source's saturating integer.
+// NaNs produce zero; infinities and finite overflow saturate. Status: IOC on
+// NaN/overflow, IXC when bits are lost, input-denormal for a subnormal
+// source. All shifts are totalized before evaluation, including discarded
+// paths. `wide_k`/`k` hold 128-bit/16-bit constant operands.
+fragment float_to_integer(a: bits<from>, from: const, to: const, signed: const, mantissa: const,
+                          exp: const, bias: const, magnitude_mask: const, infinity: const)
+        -> (value, status, wide, negative, wide_k, magnitude, exponent, k, special, nan, zero,
+            nonzero, subnormal, below_one, too_big, shift_amount, right_shift, distance,
+            significand, shifted, bound, limit, work, result, overflow) {
+    let wide = zext(a) : bits<128>;
+    let negative = vec_extract(a, lit(sub(from, 1))) : bits<1>;
+    let wide_k = const magnitude_mask : bits<128>;
+    let magnitude = binop and(wide, wide_k) : bits<128>;
+    let wide_k = const mantissa : bits<128>;
+    let exponent = binop lshr(magnitude, wide_k) : bits<128>;
+    let exponent = trunc(exponent) : bits<16>;
+    let k = const lit(sub(shl(1, exp), 1)) : bits<16>;
+    let special = cmp eq(exponent, k);
+    let k = const infinity : bits<128>;
+    let nan = cmp ugt(magnitude, k);
+    let zero = const 0 : bits<128>;
+    let nonzero = cmp ne(magnitude, zero);
+    let k = const 0 : bits<16>;
+    let subnormal = cmp eq(exponent, k);
+    let subnormal = binop and(subnormal, nonzero) : bits<1>;
+    let k = const bias : bits<16>;
+    let exponent = binop sub(exponent, k) : bits<16>;
+    let k = const 0 : bits<16>;
+    let below_one = cmp slt(exponent, k);
+    let k = const to : bits<16>;
+    let too_big = cmp sge(exponent, k);
+    let k = const mantissa : bits<16>;
+    let shift_amount = binop sub(exponent, k) : bits<16>;
+    let k = const 0 : bits<16>;
+    let right_shift = cmp slt(shift_amount, k);
+    let distance = unop neg(shift_amount) : bits<16>;
+    let distance = select(right_shift, distance, shift_amount);
+    let k = const 127 : bits<16>;
+    let distance = binop umin(distance, k) : bits<16>;
+    let distance = zext(distance) : bits<128>;
+    let wide_k = const lit(sub(shl(1, mantissa), 1)) : bits<128>;
+    let significand = binop and(magnitude, wide_k) : bits<128>;
+    let wide_k = const lit(shl(1, mantissa)) : bits<128>;
+    let significand = binop or(significand, wide_k) : bits<128>;
+    let shifted = binop shl(significand, distance) : bits<128>;
+    let bound = binop lshr(significand, distance) : bits<128>;
+    let shifted = select(right_shift, bound, shifted);
+    let shifted = select(below_one, zero, shifted);
+    // The saturation bound for the sign: 2^(to-1) (negative, signed),
+    // 0 (negative, unsigned), else 2^(to-signed) - 1.
+    let limit = const lit(sub(to, signed)) : bits<128>;
+    let work = const 1 : bits<128>;
+    let limit = binop shl(work, limit) : bits<128>;
+    let work = binop sub(limit, work) : bits<128>;
+    static if signed {
+        let bound = select(negative, limit, work);
+    } else {
+        let bound = select(negative, zero, work);
+    }
+    let overflow = cmp ugt(shifted, bound);
+    let overflow = binop or(overflow, too_big) : bits<1>;
+    let overflow = binop or(overflow, special) : bits<1>;
+    let result = select(overflow, bound, shifted);
+    let bound = unop neg(result) : bits<128>;
+    let result = select(negative, bound, result);
+    let result = select(nan, zero, result);
+    let value = trunc(result) : bits<to>;
+    // Inexact: bits shifted out of a finite in-range value.
+    let limit = const 1 : bits<128>;
+    let work = binop shl(limit, distance) : bits<128>;
+    let work = binop sub(work, limit) : bits<128>;
+    let work = binop and(significand, work) : bits<128>;
+    let result = cmp ne(work, zero);
+    let result = binop and(result, right_shift) : bits<1>;
+    let result = binop and(result, nonzero) : bits<1>;
+    let nonzero = unop not(overflow) : bits<1>;
+    let result = binop and(result, nonzero) : bits<1>;
+    let status = zext(overflow) : bits<32>;
+    let work = const 16 : bits<32>;
+    let limit = const 0 : bits<32>;
+    let work = select(result, work, limit);
+    let status = binop or(status, work) : bits<32>;
+    let work = const 32 : bits<32>;
+    let work = select(subnormal, work, limit);
+    let status = binop or(status, work) : bits<32>;
+}
+
+// Conversions. kind: 0 FCVT/FCVTX (round to odd when `odd`), 1 FCVTZS,
+// 2 FCVTZU, 3 SCVTF, 4 UCVTF. A top-half widening form reads the odd
+// narrow element; a top-half narrowing form writes it, keeping the even
+// element (zeroing forms zero only the written half of an inactive lane).
+template convert(from: width, to: width, n: width, pg_operand: width, zeroing: width, selector: width,
+                 form: width, top_widen: width, top_narrow: width, fcvt: width, odd: width,
+                 to_int: width, signed: width, to_float: width, mantissa: width, exp: width,
+                 bias: width, magnitude_mask: width, infinity: width)
+        @identity("aarch64.sve.fp") @no_hoist {
+    expand frame(n) -> (access, vl, zd, original, zn, trace, elements, zero, union, zero_upper);
+    expand governing(pg_operand) -> (pg);
+    expand second(0, 0) -> (zm);
+    static for lane in 0 .. div(2048, elem_bits) {
+        expand lane_head(elements, pg, zn, original) -> (index, in_vl, governing, active, a, d);
+        static if top_widen {
+            let a = vec_extract(a, 1) : bits<from>;
+        } else {
+            let a = trunc(a) : bits<from>;
+        }
+        static if to_int {
+            expand float_to_integer(a, from, to, signed, mantissa, exp, bias, magnitude_mask, infinity)
+                -> (value, status, wide, negative, wide_k, magnitude, exponent, k, special, nan,
+                    zero_wide, nonzero, subnormal, below_one, too_big, shift_amount, right_shift,
+                    distance, significand, shifted, bound, limit, work, result, overflow);
+        }
+        static if fcvt {
+            static if odd {
+                let value = fp_convert_ex(a) from bits<from> to bits<to> round(static odd) status(status);
+            } else {
+                let value = fp_convert_ex(a) from bits<from> to bits<to> round(control_reg FPCR) status(status);
+            }
+        }
+        static if to_float {
+            static if signed {
+                let value = int_to_fp_ex signed(a) : bits<to> round(control_reg FPCR) status(status);
+            } else {
+                let value = int_to_fp_ex unsigned(a) : bits<to> round(control_reg FPCR) status(status);
+            }
+        }
+        static if top_narrow {
+            let value = vec_insert(d, value, 1);
+            let narrow_zero = const 0 : bits<to>;
+            let top_zeroed = vec_insert(d, narrow_zero, 1);
+            expand lane_tail(status, active, in_vl, value, zero, zero_upper, top_zeroed, zeroing, trace,
+                             union, zd) -> (k32, record, high, prior, merged, lane_result);
+        } else {
+            static if to_int {
+                static if signed {
+                    let value = sext(value) : bits<elem_bits>;
+                } else {
+                    let value = zext(value) : bits<elem_bits>;
+                }
+            } else {
+                let value = zext(value) : bits<elem_bits>;
+            }
+            expand lane_tail(status, active, in_vl, value, zero, zero_upper, zero, zeroing, trace,
+                             union, zd) -> (k32, record, high, prior, merged, lane_result);
+        }
+    }
+    expand commit(selector, form, 0, vl, pg, zn, zm, original, trace, zd)
+        -> (code, esize, form_word, index_word, cumulative, fpsr);
+    finish fallthrough;
+}
+
+program FADD_ZPZI @slots(96) route "FADD.zpzi" = binary<add>(2, 1, 3, 1, 0, 0, 0, 1);
+program FADD_ZPZZ @slots(96) route "FADD.zpzz" = binary<add>(2, 1, 3, 0, 0, 0, 0, 0);
+program FADD_ZZZ @slots(96) route "FADD.zzz" = binary<add>(1, 0, 2, 0, 0, 0, 0, 0);
+program FDIV_ZPZZ @slots(96) route "FDIV.zpzz" = binary<div>(2, 1, 3, 0, 0, 0, 3, 0);
+program FDIVR_ZPZZ @slots(96) route "FDIVR.zpzz" = binary<div>(2, 1, 3, 0, 0, 1, 19, 0);
+program FMAX_ZPZI @slots(96) route "FMAX.zpzi" = binary<max>(2, 1, 3, 1, 0, 0, 15, 1);
+program FMAX_ZPZZ @slots(96) route "FMAX.zpzz" = binary<max>(2, 1, 3, 0, 0, 0, 15, 0);
+program FMAXNM_ZPZI @slots(96) route "FMAXNM.zpzi" = binary<maxnm>(2, 1, 3, 1, 0, 0, 17, 1);
+program FMAXNM_ZPZZ @slots(96) route "FMAXNM.zpzz" = binary<maxnm>(2, 1, 3, 0, 0, 0, 17, 0);
+program FMIN_ZPZI @slots(96) route "FMIN.zpzi" = binary<min>(2, 1, 3, 1, 0, 0, 14, 1);
+program FMIN_ZPZZ @slots(96) route "FMIN.zpzz" = binary<min>(2, 1, 3, 0, 0, 0, 14, 0);
+program FMINNM_ZPZI @slots(96) route "FMINNM.zpzi" = binary<minnm>(2, 1, 3, 1, 0, 0, 16, 1);
+program FMINNM_ZPZZ @slots(96) route "FMINNM.zpzz" = binary<minnm>(2, 1, 3, 0, 0, 0, 16, 0);
+program FMUL_IDX @slots(96) route "FMUL.idx" = binary<mul>(1, 0, 2, 0, 1, 0, 2, 2);
+program FMUL_ZPZI @slots(96) route "FMUL.zpzi" = binary<mul>(2, 1, 3, 1, 0, 0, 2, 1);
+program FMUL_ZPZZ @slots(96) route "FMUL.zpzz" = binary<mul>(2, 1, 3, 0, 0, 0, 2, 0);
+program FMUL_ZZZ @slots(96) route "FMUL.zzz" = binary<mul>(1, 0, 2, 0, 0, 0, 2, 0);
+program FMULX_ZPZZ @slots(96) route "FMULX.zpzz" = binary<mulx>(2, 1, 3, 0, 0, 0, 4, 0);
+program FSUB_ZPZI @slots(96) route "FSUB.zpzi" = binary<sub>(2, 1, 3, 1, 0, 0, 1, 1);
+program FSUB_ZPZZ @slots(96) route "FSUB.zpzz" = binary<sub>(2, 1, 3, 0, 0, 0, 1, 0);
+program FSUB_ZZZ @slots(96) route "FSUB.zzz" = binary<sub>(1, 0, 2, 0, 0, 0, 1, 0);
+program FSUBR_ZPZI @slots(96) route "FSUBR.zpzi" = binary<sub>(2, 1, 3, 1, 0, 1, 18, 1);
+program FSUBR_ZPZZ @slots(96) route "FSUBR.zpzz" = binary<sub>(2, 1, 3, 0, 0, 1, 18, 0);
+program FADDP_ZPZZ @slots(96) route "FADDP.zpzz" = pairwise<add>(42);
+program FMAXP_ZPZZ @slots(96) route "FMAXP.zpzz" = pairwise<max>(43);
+program FMINP_ZPZZ @slots(96) route "FMINP.zpzz" = pairwise<min>(44);
+program FMAXNMP_ZPZZ @slots(96) route "FMAXNMP.zpzz" = pairwise<maxnm>(45);
+program FMINNMP_ZPZZ @slots(96) route "FMINNMP.zpzz" = pairwise<minnm>(46);
+program FABD_ZPZZ @slots(96) route "FABD.zpzz" = difference();
+program FMLA_ZPZZZ @slots(96) route "FMLA.zpzzz" = fused(2, 1, 3, 0, 0, 0, 0, 5, 0);
+program FMLA_IDX @slots(96) route "FMLA.idx" = fused(1, 0, 2, 1, 0, 0, 0, 5, 2);
+program FMLS_ZPZZZ @slots(96) route "FMLS.zpzzz" = fused(2, 1, 3, 0, 0, 1, 0, 6, 0);
+program FMLS_IDX @slots(96) route "FMLS.idx" = fused(1, 0, 2, 1, 0, 1, 0, 6, 2);
+program FNMLA_ZPZZZ @slots(96) route "FNMLA.zpzzz" = fused(2, 1, 3, 0, 0, 1, 1, 7, 0);
+program FNMLS_ZPZZZ @slots(96) route "FNMLS.zpzzz" = fused(2, 1, 3, 0, 0, 0, 1, 8, 0);
+program FMAD_ZPZZZ @slots(96) route "FMAD.zpzzz" = fused(2, 1, 3, 0, 1, 0, 0, 9, 0);
+program FMSB_ZPZZZ @slots(96) route "FMSB.zpzzz" = fused(2, 1, 3, 0, 1, 1, 0, 10, 0);
+program FNMAD_ZPZZZ @slots(96) route "FNMAD.zpzzz" = fused(2, 1, 3, 0, 1, 1, 1, 11, 0);
+program FNMSB_ZPZZZ @slots(96) route "FNMSB.zpzzz" = fused(2, 1, 3, 0, 1, 0, 1, 12, 0);
+program FSQRT_ZPZ @slots(96) route "FSQRT.zpz" = square_root(0);
+program FSQRT_Z @slots(96) route "FSQRT.z" = square_root(1);
+program FCLAMP @slots(96) route "FCLAMP" = clamp();
+program FLOGB_ZPZ_H @slots(96) route "FLOGB.zpz.h" = misc(16, 10, 31, 15, 1, 1, 0, 0, 0, 0, 42, 32767, 0x7c00, 0x200, 32767, 32768);
+program FLOGB_Z_H @slots(96) route "FLOGB.z.h" = misc(16, 10, 31, 15, 1, 1, 0, 0, 0, 1, 42, 32767, 0x7c00, 0x200, 32767, 32768);
+program FAMAX_H @slots(96) route "FAMAX.h" = misc(16, 10, 31, 15, 1, 0, 0, 3, 2, 0, 43, 32767, 0x7c00, 0x200, 32767, 32768);
+program FAMIN_H @slots(96) route "FAMIN.h" = misc(16, 10, 31, 15, 1, 0, 1, 3, 2, 0, 44, 32767, 0x7c00, 0x200, 32767, 32768);
+program FLOGB_ZPZ_S @slots(96) route "FLOGB.zpz.s" = misc(32, 23, 255, 127, 0, 1, 0, 0, 0, 0, 42, 2147483647, 0x7f800000, 0x400000, 2147483647, 2147483648);
+program FLOGB_Z_S @slots(96) route "FLOGB.z.s" = misc(32, 23, 255, 127, 0, 1, 0, 0, 0, 1, 42, 2147483647, 0x7f800000, 0x400000, 2147483647, 2147483648);
+program FAMAX_S @slots(96) route "FAMAX.s" = misc(32, 23, 255, 127, 0, 0, 0, 3, 2, 0, 43, 2147483647, 0x7f800000, 0x400000, 2147483647, 2147483648);
+program FAMIN_S @slots(96) route "FAMIN.s" = misc(32, 23, 255, 127, 0, 0, 1, 3, 2, 0, 44, 2147483647, 0x7f800000, 0x400000, 2147483647, 2147483648);
+program FLOGB_ZPZ_D @slots(96) route "FLOGB.zpz.d" = misc(64, 52, 2047, 1023, 0, 1, 0, 0, 0, 0, 42, 9223372036854775807, 0x7ff0000000000000, 0x8000000000000, 9223372036854775807, -9223372036854775808);
+program FLOGB_Z_D @slots(96) route "FLOGB.z.d" = misc(64, 52, 2047, 1023, 0, 1, 0, 0, 0, 1, 42, 9223372036854775807, 0x7ff0000000000000, 0x8000000000000, 9223372036854775807, -9223372036854775808);
+program FAMAX_D @slots(96) route "FAMAX.d" = misc(64, 52, 2047, 1023, 0, 0, 0, 3, 2, 0, 43, 9223372036854775807, 0x7ff0000000000000, 0x8000000000000, 9223372036854775807, -9223372036854775808);
+program FAMIN_D @slots(96) route "FAMIN.d" = misc(64, 52, 2047, 1023, 0, 0, 1, 3, 2, 0, 44, 9223372036854775807, 0x7ff0000000000000, 0x8000000000000, 9223372036854775807, -9223372036854775808);
+program FCVT_16TO32 @slots(96) route "FCVT.16to32" = convert(16, 32, 2, 1, 0, 27, 0x20100000, 0, 0, 1, 0, 0, 0, 0, 10, 5, 15, 0x7fff, 0x7c00);
+program FCVT_16TO64 @slots(96) route "FCVT.16to64" = convert(16, 64, 2, 1, 0, 27, 0x40100000, 0, 0, 1, 0, 0, 0, 0, 10, 5, 15, 0x7fff, 0x7c00);
+program FCVT_32TO16 @slots(96) route "FCVT.32to16" = convert(32, 16, 2, 1, 0, 27, 0x10200000, 0, 0, 1, 0, 0, 0, 0, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program FCVT_32TO64 @slots(96) route "FCVT.32to64" = convert(32, 64, 2, 1, 0, 27, 0x40200000, 0, 0, 1, 0, 0, 0, 0, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program FCVT_64TO16 @slots(96) route "FCVT.64to16" = convert(64, 16, 2, 1, 0, 27, 0x10400000, 0, 0, 1, 0, 0, 0, 0, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program FCVT_64TO32 @slots(96) route "FCVT.64to32" = convert(64, 32, 2, 1, 0, 27, 0x20400000, 0, 0, 1, 0, 0, 0, 0, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program FCVT_Z_16TO32 @slots(96) route "FCVT.z.16to32" = convert(16, 32, 2, 1, 1, 27, 0x20100000, 0, 0, 1, 0, 0, 0, 0, 10, 5, 15, 0x7fff, 0x7c00);
+program FCVT_Z_16TO64 @slots(96) route "FCVT.z.16to64" = convert(16, 64, 2, 1, 1, 27, 0x40100000, 0, 0, 1, 0, 0, 0, 0, 10, 5, 15, 0x7fff, 0x7c00);
+program FCVT_Z_32TO16 @slots(96) route "FCVT.z.32to16" = convert(32, 16, 2, 1, 1, 27, 0x10200000, 0, 0, 1, 0, 0, 0, 0, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program FCVT_Z_32TO64 @slots(96) route "FCVT.z.32to64" = convert(32, 64, 2, 1, 1, 27, 0x40200000, 0, 0, 1, 0, 0, 0, 0, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program FCVT_Z_64TO16 @slots(96) route "FCVT.z.64to16" = convert(64, 16, 2, 1, 1, 27, 0x10400000, 0, 0, 1, 0, 0, 0, 0, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program FCVT_Z_64TO32 @slots(96) route "FCVT.z.64to32" = convert(64, 32, 2, 1, 1, 27, 0x20400000, 0, 0, 1, 0, 0, 0, 0, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program FCVTLT_16TO32 @slots(96) route "FCVTLT.16to32" = convert(16, 32, 2, 1, 0, 33, 0x20100004, 1, 0, 1, 0, 0, 0, 0, 10, 5, 15, 0x7fff, 0x7c00);
+program FCVTLT_32TO64 @slots(96) route "FCVTLT.32to64" = convert(32, 64, 2, 1, 0, 33, 0x40200004, 1, 0, 1, 0, 0, 0, 0, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program FCVTLT_Z_16TO32 @slots(96) route "FCVTLT.z.16to32" = convert(16, 32, 2, 1, 1, 33, 0x20100004, 1, 0, 1, 0, 0, 0, 0, 10, 5, 15, 0x7fff, 0x7c00);
+program FCVTLT_Z_32TO64 @slots(96) route "FCVTLT.z.32to64" = convert(32, 64, 2, 1, 1, 33, 0x40200004, 1, 0, 1, 0, 0, 0, 0, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program FCVTNT_32TO16 @slots(96) route "FCVTNT.32to16" = convert(32, 16, 2, 1, 0, 34, 0x10200004, 0, 1, 1, 0, 0, 0, 0, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program FCVTNT_64TO32 @slots(96) route "FCVTNT.64to32" = convert(64, 32, 2, 1, 0, 34, 0x20400004, 0, 1, 1, 0, 0, 0, 0, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program FCVTNT_Z_32TO16 @slots(96) route "FCVTNT.z.32to16" = convert(32, 16, 2, 1, 1, 34, 0x10200004, 0, 1, 1, 0, 0, 0, 0, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program FCVTNT_Z_64TO32 @slots(96) route "FCVTNT.z.64to32" = convert(64, 32, 2, 1, 1, 34, 0x20400004, 0, 1, 1, 0, 0, 0, 0, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program FCVTX @slots(96) route "FCVTX" = convert(64, 32, 2, 1, 0, 28, 0x20400008, 0, 0, 1, 1, 0, 0, 0, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program FCVTX_Z @slots(96) route "FCVTX.z" = convert(64, 32, 2, 1, 1, 28, 0x20400008, 0, 0, 1, 1, 0, 0, 0, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program FCVTXNT @slots(96) route "FCVTXNT" = convert(64, 32, 2, 1, 0, 35, 0x2040000c, 0, 1, 1, 1, 0, 0, 0, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program FCVTXNT_Z @slots(96) route "FCVTXNT.z" = convert(64, 32, 2, 1, 1, 35, 0x2040000c, 0, 1, 1, 1, 0, 0, 0, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program FCVTZS_16TO16 @slots(96) route "FCVTZS.16to16" = convert(16, 16, 2, 1, 0, 29, 0x10100000, 0, 0, 0, 0, 1, 1, 0, 10, 5, 15, 0x7fff, 0x7c00);
+program FCVTZS_16TO32 @slots(96) route "FCVTZS.16to32" = convert(16, 32, 2, 1, 0, 29, 0x20100000, 0, 0, 0, 0, 1, 1, 0, 10, 5, 15, 0x7fff, 0x7c00);
+program FCVTZS_16TO64 @slots(96) route "FCVTZS.16to64" = convert(16, 64, 2, 1, 0, 29, 0x40100000, 0, 0, 0, 0, 1, 1, 0, 10, 5, 15, 0x7fff, 0x7c00);
+program FCVTZS_32TO32 @slots(96) route "FCVTZS.32to32" = convert(32, 32, 2, 1, 0, 29, 0x20200000, 0, 0, 0, 0, 1, 1, 0, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program FCVTZS_32TO64 @slots(96) route "FCVTZS.32to64" = convert(32, 64, 2, 1, 0, 29, 0x40200000, 0, 0, 0, 0, 1, 1, 0, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program FCVTZS_64TO32 @slots(96) route "FCVTZS.64to32" = convert(64, 32, 2, 1, 0, 29, 0x20400000, 0, 0, 0, 0, 1, 1, 0, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program FCVTZS_64TO64 @slots(96) route "FCVTZS.64to64" = convert(64, 64, 2, 1, 0, 29, 0x40400000, 0, 0, 0, 0, 1, 1, 0, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program FCVTZS_Z_16TO16 @slots(96) route "FCVTZS.z.16to16" = convert(16, 16, 2, 1, 1, 29, 0x10100000, 0, 0, 0, 0, 1, 1, 0, 10, 5, 15, 0x7fff, 0x7c00);
+program FCVTZS_Z_16TO32 @slots(96) route "FCVTZS.z.16to32" = convert(16, 32, 2, 1, 1, 29, 0x20100000, 0, 0, 0, 0, 1, 1, 0, 10, 5, 15, 0x7fff, 0x7c00);
+program FCVTZS_Z_16TO64 @slots(96) route "FCVTZS.z.16to64" = convert(16, 64, 2, 1, 1, 29, 0x40100000, 0, 0, 0, 0, 1, 1, 0, 10, 5, 15, 0x7fff, 0x7c00);
+program FCVTZS_Z_32TO32 @slots(96) route "FCVTZS.z.32to32" = convert(32, 32, 2, 1, 1, 29, 0x20200000, 0, 0, 0, 0, 1, 1, 0, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program FCVTZS_Z_32TO64 @slots(96) route "FCVTZS.z.32to64" = convert(32, 64, 2, 1, 1, 29, 0x40200000, 0, 0, 0, 0, 1, 1, 0, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program FCVTZS_Z_64TO32 @slots(96) route "FCVTZS.z.64to32" = convert(64, 32, 2, 1, 1, 29, 0x20400000, 0, 0, 0, 0, 1, 1, 0, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program FCVTZS_Z_64TO64 @slots(96) route "FCVTZS.z.64to64" = convert(64, 64, 2, 1, 1, 29, 0x40400000, 0, 0, 0, 0, 1, 1, 0, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program FCVTZU_16TO16 @slots(96) route "FCVTZU.16to16" = convert(16, 16, 2, 1, 0, 30, 0x10100000, 0, 0, 0, 0, 1, 0, 0, 10, 5, 15, 0x7fff, 0x7c00);
+program FCVTZU_16TO32 @slots(96) route "FCVTZU.16to32" = convert(16, 32, 2, 1, 0, 30, 0x20100000, 0, 0, 0, 0, 1, 0, 0, 10, 5, 15, 0x7fff, 0x7c00);
+program FCVTZU_16TO64 @slots(96) route "FCVTZU.16to64" = convert(16, 64, 2, 1, 0, 30, 0x40100000, 0, 0, 0, 0, 1, 0, 0, 10, 5, 15, 0x7fff, 0x7c00);
+program FCVTZU_32TO32 @slots(96) route "FCVTZU.32to32" = convert(32, 32, 2, 1, 0, 30, 0x20200000, 0, 0, 0, 0, 1, 0, 0, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program FCVTZU_32TO64 @slots(96) route "FCVTZU.32to64" = convert(32, 64, 2, 1, 0, 30, 0x40200000, 0, 0, 0, 0, 1, 0, 0, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program FCVTZU_64TO32 @slots(96) route "FCVTZU.64to32" = convert(64, 32, 2, 1, 0, 30, 0x20400000, 0, 0, 0, 0, 1, 0, 0, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program FCVTZU_64TO64 @slots(96) route "FCVTZU.64to64" = convert(64, 64, 2, 1, 0, 30, 0x40400000, 0, 0, 0, 0, 1, 0, 0, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program FCVTZU_Z_16TO16 @slots(96) route "FCVTZU.z.16to16" = convert(16, 16, 2, 1, 1, 30, 0x10100000, 0, 0, 0, 0, 1, 0, 0, 10, 5, 15, 0x7fff, 0x7c00);
+program FCVTZU_Z_16TO32 @slots(96) route "FCVTZU.z.16to32" = convert(16, 32, 2, 1, 1, 30, 0x20100000, 0, 0, 0, 0, 1, 0, 0, 10, 5, 15, 0x7fff, 0x7c00);
+program FCVTZU_Z_16TO64 @slots(96) route "FCVTZU.z.16to64" = convert(16, 64, 2, 1, 1, 30, 0x40100000, 0, 0, 0, 0, 1, 0, 0, 10, 5, 15, 0x7fff, 0x7c00);
+program FCVTZU_Z_32TO32 @slots(96) route "FCVTZU.z.32to32" = convert(32, 32, 2, 1, 1, 30, 0x20200000, 0, 0, 0, 0, 1, 0, 0, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program FCVTZU_Z_32TO64 @slots(96) route "FCVTZU.z.32to64" = convert(32, 64, 2, 1, 1, 30, 0x40200000, 0, 0, 0, 0, 1, 0, 0, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program FCVTZU_Z_64TO32 @slots(96) route "FCVTZU.z.64to32" = convert(64, 32, 2, 1, 1, 30, 0x20400000, 0, 0, 0, 0, 1, 0, 0, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program FCVTZU_Z_64TO64 @slots(96) route "FCVTZU.z.64to64" = convert(64, 64, 2, 1, 1, 30, 0x40400000, 0, 0, 0, 0, 1, 0, 0, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program SCVTF_16TO16 @slots(96) route "SCVTF.16to16" = convert(16, 16, 2, 1, 0, 31, 0x10100000, 0, 0, 0, 0, 0, 1, 1, 10, 5, 15, 0x7fff, 0x7c00);
+program SCVTF_32TO16 @slots(96) route "SCVTF.32to16" = convert(32, 16, 2, 1, 0, 31, 0x10200000, 0, 0, 0, 0, 0, 1, 1, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program SCVTF_32TO32 @slots(96) route "SCVTF.32to32" = convert(32, 32, 2, 1, 0, 31, 0x20200000, 0, 0, 0, 0, 0, 1, 1, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program SCVTF_32TO64 @slots(96) route "SCVTF.32to64" = convert(32, 64, 2, 1, 0, 31, 0x40200000, 0, 0, 0, 0, 0, 1, 1, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program SCVTF_64TO16 @slots(96) route "SCVTF.64to16" = convert(64, 16, 2, 1, 0, 31, 0x10400000, 0, 0, 0, 0, 0, 1, 1, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program SCVTF_64TO32 @slots(96) route "SCVTF.64to32" = convert(64, 32, 2, 1, 0, 31, 0x20400000, 0, 0, 0, 0, 0, 1, 1, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program SCVTF_64TO64 @slots(96) route "SCVTF.64to64" = convert(64, 64, 2, 1, 0, 31, 0x40400000, 0, 0, 0, 0, 0, 1, 1, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program SCVTF_WIDEN_16TO32 @slots(96) route "SCVTF.widen.16to32" = convert(16, 32, 1, 0, 0, 39, 0x20100000, 0, 0, 0, 0, 0, 1, 1, 10, 5, 15, 0x7fff, 0x7c00);
+program SCVTF_WIDEN_32TO64 @slots(96) route "SCVTF.widen.32to64" = convert(32, 64, 1, 0, 0, 39, 0x40200000, 0, 0, 0, 0, 0, 1, 1, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program SCVTF_WIDEN_8TO16 @slots(96) route "SCVTF.widen.8to16" = convert(8, 16, 1, 0, 0, 39, 0x10080000, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0x0, 0x0);
+program SCVTF_Z_16TO16 @slots(96) route "SCVTF.z.16to16" = convert(16, 16, 2, 1, 1, 31, 0x10100000, 0, 0, 0, 0, 0, 1, 1, 10, 5, 15, 0x7fff, 0x7c00);
+program SCVTF_Z_32TO16 @slots(96) route "SCVTF.z.32to16" = convert(32, 16, 2, 1, 1, 31, 0x10200000, 0, 0, 0, 0, 0, 1, 1, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program SCVTF_Z_32TO32 @slots(96) route "SCVTF.z.32to32" = convert(32, 32, 2, 1, 1, 31, 0x20200000, 0, 0, 0, 0, 0, 1, 1, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program SCVTF_Z_32TO64 @slots(96) route "SCVTF.z.32to64" = convert(32, 64, 2, 1, 1, 31, 0x40200000, 0, 0, 0, 0, 0, 1, 1, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program SCVTF_Z_64TO16 @slots(96) route "SCVTF.z.64to16" = convert(64, 16, 2, 1, 1, 31, 0x10400000, 0, 0, 0, 0, 0, 1, 1, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program SCVTF_Z_64TO32 @slots(96) route "SCVTF.z.64to32" = convert(64, 32, 2, 1, 1, 31, 0x20400000, 0, 0, 0, 0, 0, 1, 1, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program SCVTF_Z_64TO64 @slots(96) route "SCVTF.z.64to64" = convert(64, 64, 2, 1, 1, 31, 0x40400000, 0, 0, 0, 0, 0, 1, 1, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program SCVTFLT_16TO32 @slots(96) route "SCVTFLT.16to32" = convert(16, 32, 1, 0, 0, 39, 0x20100004, 1, 0, 0, 0, 0, 1, 1, 10, 5, 15, 0x7fff, 0x7c00);
+program SCVTFLT_32TO64 @slots(96) route "SCVTFLT.32to64" = convert(32, 64, 1, 0, 0, 39, 0x40200004, 1, 0, 0, 0, 0, 1, 1, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program SCVTFLT_8TO16 @slots(96) route "SCVTFLT.8to16" = convert(8, 16, 1, 0, 0, 39, 0x10080004, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0x0, 0x0);
+program UCVTF_16TO16 @slots(96) route "UCVTF.16to16" = convert(16, 16, 2, 1, 0, 32, 0x10100000, 0, 0, 0, 0, 0, 0, 1, 10, 5, 15, 0x7fff, 0x7c00);
+program UCVTF_32TO16 @slots(96) route "UCVTF.32to16" = convert(32, 16, 2, 1, 0, 32, 0x10200000, 0, 0, 0, 0, 0, 0, 1, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program UCVTF_32TO32 @slots(96) route "UCVTF.32to32" = convert(32, 32, 2, 1, 0, 32, 0x20200000, 0, 0, 0, 0, 0, 0, 1, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program UCVTF_32TO64 @slots(96) route "UCVTF.32to64" = convert(32, 64, 2, 1, 0, 32, 0x40200000, 0, 0, 0, 0, 0, 0, 1, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program UCVTF_64TO16 @slots(96) route "UCVTF.64to16" = convert(64, 16, 2, 1, 0, 32, 0x10400000, 0, 0, 0, 0, 0, 0, 1, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program UCVTF_64TO32 @slots(96) route "UCVTF.64to32" = convert(64, 32, 2, 1, 0, 32, 0x20400000, 0, 0, 0, 0, 0, 0, 1, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program UCVTF_64TO64 @slots(96) route "UCVTF.64to64" = convert(64, 64, 2, 1, 0, 32, 0x40400000, 0, 0, 0, 0, 0, 0, 1, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program UCVTF_WIDEN_16TO32 @slots(96) route "UCVTF.widen.16to32" = convert(16, 32, 1, 0, 0, 40, 0x20100000, 0, 0, 0, 0, 0, 0, 1, 10, 5, 15, 0x7fff, 0x7c00);
+program UCVTF_WIDEN_32TO64 @slots(96) route "UCVTF.widen.32to64" = convert(32, 64, 1, 0, 0, 40, 0x40200000, 0, 0, 0, 0, 0, 0, 1, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program UCVTF_WIDEN_8TO16 @slots(96) route "UCVTF.widen.8to16" = convert(8, 16, 1, 0, 0, 40, 0x10080000, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0x0, 0x0);
+program UCVTF_Z_16TO16 @slots(96) route "UCVTF.z.16to16" = convert(16, 16, 2, 1, 1, 32, 0x10100000, 0, 0, 0, 0, 0, 0, 1, 10, 5, 15, 0x7fff, 0x7c00);
+program UCVTF_Z_32TO16 @slots(96) route "UCVTF.z.32to16" = convert(32, 16, 2, 1, 1, 32, 0x10200000, 0, 0, 0, 0, 0, 0, 1, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program UCVTF_Z_32TO32 @slots(96) route "UCVTF.z.32to32" = convert(32, 32, 2, 1, 1, 32, 0x20200000, 0, 0, 0, 0, 0, 0, 1, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program UCVTF_Z_32TO64 @slots(96) route "UCVTF.z.32to64" = convert(32, 64, 2, 1, 1, 32, 0x40200000, 0, 0, 0, 0, 0, 0, 1, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program UCVTF_Z_64TO16 @slots(96) route "UCVTF.z.64to16" = convert(64, 16, 2, 1, 1, 32, 0x10400000, 0, 0, 0, 0, 0, 0, 1, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program UCVTF_Z_64TO32 @slots(96) route "UCVTF.z.64to32" = convert(64, 32, 2, 1, 1, 32, 0x20400000, 0, 0, 0, 0, 0, 0, 1, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program UCVTF_Z_64TO64 @slots(96) route "UCVTF.z.64to64" = convert(64, 64, 2, 1, 1, 32, 0x40400000, 0, 0, 0, 0, 0, 0, 1, 52, 11, 1023, 0x7fffffffffffffff, 0x7ff0000000000000);
+program UCVTFLT_16TO32 @slots(96) route "UCVTFLT.16to32" = convert(16, 32, 1, 0, 0, 40, 0x20100004, 1, 0, 0, 0, 0, 0, 1, 10, 5, 15, 0x7fff, 0x7c00);
+program UCVTFLT_32TO64 @slots(96) route "UCVTFLT.32to64" = convert(32, 64, 1, 0, 0, 40, 0x40200004, 1, 0, 0, 0, 0, 0, 1, 23, 8, 127, 0x7fffffff, 0x7f800000);
+program UCVTFLT_8TO16 @slots(96) route "UCVTFLT.8to16" = convert(8, 16, 1, 0, 0, 40, 0x10080004, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0x0, 0x0);

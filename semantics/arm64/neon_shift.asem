@@ -1,0 +1,139 @@
+language asem 1.0;
+module arm64.neon_shift;
+
+// AArch64 NEON immediate and register shifts: SRSHR/URSHR, SLI/SRI,
+// SHL/SSHR/USHR and SSHL/USHL. `elem_bits`/`lane_count` come from the decoded
+// arrangement, so one program covers every `<T>`.
+
+// SRSHR/URSHR Vd.<T>, Vn.<T>, #shift: rounding shift right. The lane is
+// extended one bit so adding `1 << (shift - 1)` cannot overflow and
+// shift == elem_bits stays defined.
+template round_shift_right(signed: width) {
+    let source   = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let result   = const 0 : bits<operand_width(0)>;
+    let shift    = const imm_of_operand(2) : bits<add(elem_bits, 1)>;
+    let one_a    = const 1 : bits<add(elem_bits, 1)>;
+    let one_b    = const 1 : bits<add(elem_bits, 1)>;
+    let shift_m1 = binop sub(shift, one_b) : bits<add(elem_bits, 1)>;
+    let round    = binop shl(one_a, shift_m1) : bits<add(elem_bits, 1)>;
+    static for lane in 0 .. lane_count {
+        let elem = vec_extract(source, lane) : bits<elem_bits>;
+        static if signed {
+            let widened = sext(elem) : bits<add(elem_bits, 1)>;
+            let rounded = binop add(widened, round) : bits<add(elem_bits, 1)>;
+            let shifted = binop ashr(rounded, shift) : bits<add(elem_bits, 1)>;
+        } else {
+            let widened = zext(elem) : bits<add(elem_bits, 1)>;
+            let rounded = binop add(widened, round) : bits<add(elem_bits, 1)>;
+            let shifted = binop lshr(rounded, shift) : bits<add(elem_bits, 1)>;
+        }
+        let narrow = trunc(shifted) : bits<elem_bits>;
+        let result = vec_insert(result, narrow, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program SRSHR route "SRSHR" = round_shift_right(1);
+program URSHR route "URSHR" = round_shift_right(0);
+
+// SLI Vd.<T>, Vn.<T>, #shift = shift Vn left by #shift and retain the low
+// `#shift` bits of the old Vd. The shift is uniform across lanes, so this is
+// a whole-vector formula. `keep_mask` is built as
+// `((-1 << shift) xor -1)`, i.e. the low `shift` bits set and the rest clear.
+pattern SLI {
+    let rd        = read operand 0 : bits<mul(elem_bits, lane_count)>;
+    let rn        = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let shift     = const imm_of_operand(2) : bits<elem_bits>;
+    let shift_vec = vec_broadcast(shift) lanes(elem_bits, lane_count);
+    let shifted   = vec_binop shl(rn, shift_vec) lanes(elem_bits, lane_count);
+    let ones      = const -1 : bits<elem_bits>;
+    let ones_vec  = vec_broadcast(ones) lanes(elem_bits, lane_count);
+    let shl_mask  = vec_binop shl(ones_vec, shift_vec) lanes(elem_bits, lane_count);
+    let keep_mask = vec_binop xor(shl_mask, ones_vec) lanes(elem_bits, lane_count);
+    let preserved = vec_binop and(rd, keep_mask) lanes(elem_bits, lane_count);
+    let merged    = vec_binop or(shifted, preserved) lanes(elem_bits, lane_count);
+    let result    = zext(merged) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// SRI Vd.<T>, Vn.<T>, #shift = shift Vn right by #shift and retain the high
+// `#shift` bits of the old Vd. Per lane: Vn is zero-extended by one bit before
+// the logical shift right so `#shift == elem_bits` is a defined
+// update rather than a raw shift-by-width.
+// `keep_mask = -1 << (elem_bits - shift)` covers the high `shift` bits.
+pattern SRI {
+    let rd        = read operand 0 : bits<mul(elem_bits, lane_count)>;
+    let rn        = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let result    = const 0 : bits<operand_width(0)>;
+    let shift     = const imm_of_operand(2) : bits<add(elem_bits, 1)>;
+    let ones      = const -1 : bits<elem_bits>;
+    let shl_amt   = const sub(elem_bits, imm_of_operand(2)) : bits<elem_bits>;
+    let keep_mask = binop shl(ones, shl_amt) : bits<elem_bits>;
+    static for lane in 0 .. lane_count {
+        let rd_lane   = vec_extract(rd, lane) : bits<elem_bits>;
+        let rn_lane   = vec_extract(rn, lane) : bits<elem_bits>;
+        let widened   = zext(rn_lane) : bits<add(elem_bits, 1)>;
+        let shifted   = binop lshr(widened, shift) : bits<add(elem_bits, 1)>;
+        let narrowed  = trunc(shifted) : bits<elem_bits>;
+        let preserved = binop and(rd_lane, keep_mask) : bits<elem_bits>;
+        let merged    = binop or(preserved, narrowed) : bits<elem_bits>;
+        let result    = vec_insert(result, merged, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// SHL/SSHR/USHR Vd.<T>, Vn.<T>, #shift -- uniform immediate shift of every
+// lane. The count is clamped once and broadcast. An out-of-range count (not
+// encodable, but kept total) yields zero for SHL/USHR and the sign-filled
+// lane for SSHR; both fallbacks are computed and `sign_fallback` picks one.
+template vec_shift_imm<Op: binop>(sign_fallback: width) {
+    let source      = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let shift       = const imm_of_operand(2) : bits<elem_bits>;
+    let bound       = const elem_bits : bits<elem_bits>;
+    let in_range    = cmp ult(shift, bound);
+    let zero        = const 0 : bits<elem_bits>;
+    let safe_shift  = select(in_range, shift, zero);
+    let shift_vec   = vec_broadcast(safe_shift) lanes(elem_bits, lane_count);
+    let shifted     = vec_binop Op(source, shift_vec) lanes(elem_bits, lane_count);
+    let sign_amt    = const sub(elem_bits, 1) : bits<elem_bits>;
+    let sign_vec    = vec_broadcast(sign_amt) lanes(elem_bits, lane_count);
+    let sign_filled = vec_binop ashr(source, sign_vec) lanes(elem_bits, lane_count);
+    let zero_vec    = vec_broadcast(zero) lanes(elem_bits, lane_count);
+    static if sign_fallback {
+        let selected = select(in_range, shifted, sign_filled);
+    } else {
+        let selected = select(in_range, shifted, zero_vec);
+    }
+    let result      = zext(selected) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program SHL route "SHL" = vec_shift_imm<shl>(0);
+program SSHR route "SSHR" = vec_shift_imm<ashr>(1);
+program USHR route "USHR" = vec_shift_imm<lshr>(0);
+
+// SSHL/USHL Vd.<T>, Vn.<T>, Vm.<T>: per-lane variable shift. The count is the
+// signed low byte of each Vm lane; a non-negative count shifts left, a
+// negative one shifts right (arithmetic for SSHL, logical for USHL), and an
+// out-of-range magnitude gives zero or, for a signed right shift, the sign fill.
+pattern SSHL {
+    let vn      = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let vm      = read operand 2 : bits<mul(elem_bits, lane_count)>;
+    let shifted = vec_shift_var signed(vn, vm) lanes(elem_bits, lane_count);
+    let result  = zext(shifted) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+pattern USHL {
+    let vn      = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let vm      = read operand 2 : bits<mul(elem_bits, lane_count)>;
+    let shifted = vec_shift_var unsigned(vn, vm) lanes(elem_bits, lane_count);
+    let result  = zext(shifted) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}

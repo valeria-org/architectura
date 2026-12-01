@@ -1,0 +1,624 @@
+language asem 1.0;
+module x86.vextract_insert_blocks;
+
+// Explicit AVX-512 block extract/insert programs, originally ported from the
+// `vextract_block!` and `vinsert_block!` definitions in
+// archsem-x86/src/programs.rs.
+//
+// Two properties the original port dropped are modelled here.
+//
+//  1. The block index is imm8 taken modulo the number of blocks the operand
+//     actually holds: for a 128-bit block that is imm8[0] at VL=256 and
+//     imm8[1:0] at VL=512.  A single shared lane mask cannot express both, and
+//     the 256-bit forms would otherwise select nonexistent blocks 2 and 3, so
+//     the mask is derived from the real widths instead.
+//
+//  2. These forms carry {k1}{z}, which predicates the destination at the
+//     instruction's own element granularity (32-bit for the 32X4/32X8 forms,
+//     64-bit for 64X2/64X4) — not at block granularity.  A register
+//     destination goes through `write masked`, which honours both merging and
+//     {z}.  A memory destination merges only and must leave masked-off
+//     elements untouched rather than being rewritten full-width, so it uses the
+//     per-element `store_cond` loop that `avx_narrow_moves.asem` also uses.
+//
+//  3. VEXTRACT* is exception class E6NF (SDM Vol. 2A Table 2-45): no memory
+//     fault suppression, "#PF(fault-code) For a page fault" with no mask
+//     qualification (Table 2-56).  A masked-off element of the memory
+//     destination therefore still faults although it is not written.  The
+//     whole destination is write-probed once, unconditionally, before the
+//     stores (`probe_write`: faults exactly as a full-width store would but
+//     moves no data), so every page and segment fault of the operand is
+//     raised whatever k1 holds, reported as a write access, including a
+//     present but read-only page under masked-off elements only.
+
+template vextract_block(block: width, elem_bits: width) {
+    static if operand_is_memory(0) {
+        let address = effective_address operand 0;
+        probe_write(address) : bits<block>;
+        let src     = read operand 1 : bits<operand_width(1)>;
+        let elem    = vec_extract(
+            src,
+            and(imm_of_operand(2), sub(div(operand_width(1), block), 1))
+        ) : bits<block>;
+        let mask    = read write_mask : bits<64>;
+        static for lane in 0 .. div(block, elem_bits) {
+            let lane_index  = const lane : bits<64>;
+            let shifted     = binop lshr(mask, lane_index) : bits<64>;
+            let active      = trunc(shifted) : bits<1>;
+            let value       = vec_extract(elem, lane) : bits<elem_bits>;
+            let byte_offset = const mul(lane, div(elem_bits, 8)) : bits<addr_width>;
+            let destination = binop add(address, byte_offset) : bits<addr_width>;
+            store_cond(destination, value, active);
+        }
+        finish fallthrough;
+    } else {
+        let src  = read operand 1 : bits<operand_width(1)>;
+        let elem = vec_extract(
+            src,
+            and(imm_of_operand(2), sub(div(operand_width(1), block), 1))
+        ) : bits<block>;
+        write masked operand 0 <- elem lanes(elem_bits, div(block, elem_bits));
+        finish fallthrough;
+    }
+}
+
+// VINSERT's destination is always a register, so it needs no memory branch.
+template vinsert_block(block: width, elem_bits: width) {
+    let dst  = read operand 1 : bits<operand_width(0)>;
+    let elem = read operand 2 : bits<block>;
+    let dst  = vec_insert(
+        dst,
+        elem,
+        and(imm_of_operand(3), sub(div(operand_width(0), block), 1))
+    );
+    write masked operand 0 <- dst lanes(elem_bits, div(operand_width(0), elem_bits));
+    finish fallthrough;
+}
+
+// VSHUFF32X4/VSHUFF64X2/VSHUFI32X4/VSHUFI64X2 assemble the destination from
+// whole 128-bit blocks: the low half of the destination's blocks select from
+// SRC1 and the high half from SRC2, each by its own imm8 field.  At VL=256 a
+// field is one bit (imm8[0] from SRC1, imm8[1] from SRC2); at VL=512 it is two
+// (imm8[1:0], imm8[3:2] from SRC1; imm8[5:4], imm8[7:6] from SRC2).  With
+// two or four blocks the field width is blocks/2 and the field mask
+// blocks-1, and `block div (blocks/2)` is 1 exactly for the SRC2 half.
+// EVEX.b replicates one SRC2 element before selection; `{k1}{z}` predicates
+// the destination at the instruction's element width.
+template vshuf_blocks(elem_bits: width, elem_log2: width) {
+    let src1 = read operand 1 : bits<operand_width(0)>;
+    static if has_broadcast {
+        let scalar = read operand 2 : bits<elem_bits>;
+        let src2 = vec_broadcast(scalar) lanes(elem_bits, shr(operand_width(0), elem_log2));
+    } else {
+        let src2 = read operand 2 : bits<operand_width(0)>;
+    }
+    let result = const 0 : bits<operand_width(0)>;
+    static for block in 0 .. shr(operand_width(0), 7) {
+        let from_src1 = vec_extract(
+            src1,
+            and(
+                shr(imm_of_operand(3), mul(block, shr(shr(operand_width(0), 7), 1))),
+                sub(shr(operand_width(0), 7), 1)
+            )
+        ) : bits<128>;
+        let from_src2 = vec_extract(
+            src2,
+            and(
+                shr(imm_of_operand(3), mul(block, shr(shr(operand_width(0), 7), 1))),
+                sub(shr(operand_width(0), 7), 1)
+            )
+        ) : bits<128>;
+        let upper_half = const div(block, shr(shr(operand_width(0), 7), 1)) : bits<1>;
+        let selected = select(upper_half, from_src2, from_src1);
+        let result = vec_insert(result, selected, block);
+    }
+    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), elem_log2));
+    finish fallthrough;
+}
+
+program VEXTRACTF32X4 route "VEXTRACTF32X4" = vextract_block(128, 32);
+program VEXTRACTI32X4 route "VEXTRACTI32X4" = vextract_block(128, 32);
+program VEXTRACTF64X2 route "VEXTRACTF64X2" = vextract_block(128, 64);
+program VEXTRACTI64X2 route "VEXTRACTI64X2" = vextract_block(128, 64);
+program VEXTRACTF32X8 route "VEXTRACTF32X8" = vextract_block(256, 32);
+program VEXTRACTI32X8 route "VEXTRACTI32X8" = vextract_block(256, 32);
+program VEXTRACTF64X4 route "VEXTRACTF64X4" = vextract_block(256, 64);
+program VEXTRACTI64X4 route "VEXTRACTI64X4" = vextract_block(256, 64);
+
+program VINSERTF32X4 route "VINSERTF32X4" = vinsert_block(128, 32);
+program VINSERTI32X4 route "VINSERTI32X4" = vinsert_block(128, 32);
+program VINSERTF64X2 route "VINSERTF64X2" = vinsert_block(128, 64);
+program VINSERTI64X2 route "VINSERTI64X2" = vinsert_block(128, 64);
+program VINSERTF32X8 route "VINSERTF32X8" = vinsert_block(256, 32);
+program VINSERTI32X8 route "VINSERTI32X8" = vinsert_block(256, 32);
+program VINSERTF64X4 route "VINSERTF64X4" = vinsert_block(256, 64);
+program VINSERTI64X4 route "VINSERTI64X4" = vinsert_block(256, 64);
+
+program VSHUFF32X4 route "VSHUFF32X4" = vshuf_blocks(32, 5);
+program VSHUFF64X2 route "VSHUFF64X2" = vshuf_blocks(64, 6);
+program VSHUFI32X4 route "VSHUFI32X4" = vshuf_blocks(32, 5);
+program VSHUFI64X2 route "VSHUFI64X2" = vshuf_blocks(64, 6);
+form VEXTRACTF32X4_XMMM128_YMM for VEXTRACTF32X4 {
+    decoder "EVEX_Vextractf32x4_xmmm128_k1z_ymm_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering vector_block_extract;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VEXTRACTF32X4_XMMM128_ZMM for VEXTRACTF32X4 {
+    decoder "EVEX_Vextractf32x4_xmmm128_k1z_zmm_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_block_extract;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VEXTRACTF32X8_YMMM256_ZMM for VEXTRACTF32X8 {
+    decoder "EVEX_Vextractf32x8_ymmm256_k1z_zmm_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering vector_block_extract;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VEXTRACTI32X4_XMMM128_YMM for VEXTRACTI32X4 {
+    decoder "EVEX_Vextracti32x4_xmmm128_k1z_ymm_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering vector_block_extract;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VEXTRACTI32X4_XMMM128_ZMM for VEXTRACTI32X4 {
+    decoder "EVEX_Vextracti32x4_xmmm128_k1z_zmm_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_block_extract;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VEXTRACTI32X8_YMMM256_ZMM for VEXTRACTI32X8 {
+    decoder "EVEX_Vextracti32x8_ymmm256_k1z_zmm_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering vector_block_extract;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VINSERTF32X4_YMM_XMMM128 for VINSERTF32X4 {
+    decoder "EVEX_Vinsertf32x4_ymm_k1z_ymm_xmmm128_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering vector_block_insert;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    alternative operand 2 mem any : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VEXTRACTF64X2_XMMM128_YMM for VEXTRACTF64X2 {
+    decoder "EVEX_Vextractf64x2_xmmm128_k1z_ymm_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512dq, avx512vl);
+    lowering vector_block_extract;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VEXTRACTF64X2_XMMM128_ZMM for VEXTRACTF64X2 {
+    decoder "EVEX_Vextractf64x2_xmmm128_k1z_zmm_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering vector_block_extract;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VEXTRACTF64X4_YMMM256_ZMM for VEXTRACTF64X4 {
+    decoder "EVEX_Vextractf64x4_ymmm256_k1z_zmm_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_block_extract;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VEXTRACTI64X2_XMMM128_YMM for VEXTRACTI64X2 {
+    decoder "EVEX_Vextracti64x2_xmmm128_k1z_ymm_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512dq, avx512vl);
+    lowering vector_block_extract;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VEXTRACTI64X2_XMMM128_ZMM for VEXTRACTI64X2 {
+    decoder "EVEX_Vextracti64x2_xmmm128_k1z_zmm_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering vector_block_extract;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VEXTRACTI64X4_YMMM256_ZMM for VEXTRACTI64X4 {
+    decoder "EVEX_Vextracti64x4_ymmm256_k1z_zmm_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_block_extract;
+    operand 0 write rm vector : bits<256>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form VINSERTF64X2_YMM_XMMM128 for VINSERTF64X2 {
+    decoder "EVEX_Vinsertf64x2_ymm_k1z_ymm_xmmm128_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512dq, avx512vl);
+    lowering vector_block_insert;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    alternative operand 2 mem any : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VINSERTF64X2_ZMM_XMMM128 for VINSERTF64X2 {
+    decoder "EVEX_Vinsertf64x2_zmm_k1z_zmm_xmmm128_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering vector_block_insert;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    alternative operand 2 mem any : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VINSERTF64X4_ZMM_YMMM256 for VINSERTF64X4 {
+    decoder "EVEX_Vinsertf64x4_zmm_k1z_zmm_ymmm256_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_block_insert;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    alternative operand 2 mem any : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VINSERTI64X2_YMM_XMMM128 for VINSERTI64X2 {
+    decoder "EVEX_Vinserti64x2_ymm_k1z_ymm_xmmm128_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512dq, avx512vl);
+    lowering vector_block_insert;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    alternative operand 2 mem any : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VINSERTI64X2_ZMM_XMMM128 for VINSERTI64X2 {
+    decoder "EVEX_Vinserti64x2_zmm_k1z_zmm_xmmm128_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering vector_block_insert;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    alternative operand 2 mem any : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VINSERTI64X4_ZMM_YMMM256 for VINSERTI64X4 {
+    decoder "EVEX_Vinserti64x4_zmm_k1z_zmm_ymmm256_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_block_insert;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    alternative operand 2 mem any : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VINSERTF32X4_ZMM_XMMM128 for VINSERTF32X4 {
+    decoder "EVEX_Vinsertf32x4_zmm_k1z_zmm_xmmm128_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_block_insert;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    alternative operand 2 mem any : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VINSERTF32X8_ZMM_YMMM256 for VINSERTF32X8 {
+    decoder "EVEX_Vinsertf32x8_zmm_k1z_zmm_ymmm256_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering vector_block_insert;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    alternative operand 2 mem any : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VINSERTI32X4_YMM_XMMM128 for VINSERTI32X4 {
+    decoder "EVEX_Vinserti32x4_ymm_k1z_ymm_xmmm128_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering vector_block_insert;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    alternative operand 2 mem any : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VINSERTI32X4_ZMM_XMMM128 for VINSERTI32X4 {
+    decoder "EVEX_Vinserti32x4_zmm_k1z_zmm_xmmm128_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_block_insert;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    alternative operand 2 mem any : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VINSERTI32X8_ZMM_YMMM256 for VINSERTI32X8 {
+    decoder "EVEX_Vinserti32x8_zmm_k1z_zmm_ymmm256_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering vector_block_insert;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    alternative operand 2 mem any : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VSHUFF32X4_YMM for VSHUFF32X4 {
+    decoder "EVEX_Vshuff32x4_ymm_k1z_ymm_ymmm256b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_block_shuffle;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VSHUFF32X4_ZMM for VSHUFF32X4 {
+    decoder "EVEX_Vshuff32x4_zmm_k1z_zmm_zmmm512b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_block_shuffle;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VSHUFF64X2_YMM for VSHUFF64X2 {
+    decoder "EVEX_Vshuff64x2_ymm_k1z_ymm_ymmm256b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_block_shuffle;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VSHUFF64X2_ZMM for VSHUFF64X2 {
+    decoder "EVEX_Vshuff64x2_zmm_k1z_zmm_zmmm512b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_block_shuffle;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VSHUFI32X4_YMM for VSHUFI32X4 {
+    decoder "EVEX_Vshufi32x4_ymm_k1z_ymm_ymmm256b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_block_shuffle;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VSHUFI32X4_ZMM for VSHUFI32X4 {
+    decoder "EVEX_Vshufi32x4_zmm_k1z_zmm_zmmm512b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_block_shuffle;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    evex_b broadcast operand 2 bits<32> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VSHUFI64X2_YMM for VSHUFI64X2 {
+    decoder "EVEX_Vshufi64x2_ymm_k1z_ymm_ymmm256b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_block_shuffle;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VSHUFI64X2_ZMM for VSHUFI64X2 {
+    decoder "EVEX_Vshufi64x2_zmm_k1z_zmm_zmmm512b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_block_shuffle;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    operand 3 read imm any : bits<8>;
+    immediate operand 3 unsigned priority 0;
+    evex_b broadcast operand 2 bits<64> optional;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}

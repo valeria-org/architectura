@@ -1,0 +1,322 @@
+language asem 1.0;
+module x86.avx512_blend_broadcast;
+
+// AVX-512 masked packed blends.  Each enabled lane selects SRC2 (or its
+// embedded broadcast element); disabled lanes select 0 under `{z}` or SRC1
+// otherwise, written once via `vec_blend`.
+template blendm(elem_bits: width, log2_lanes: width) {
+    let src2 = read vector operand 2 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    let mask = read write_mask : bits<64>;
+    static if mask_zeroing {
+        let base = const 0 : bits<operand_width(0)>;
+    } else {
+        let base = read operand 1 : bits<operand_width(0)>;
+    }
+    let result = vec_blend(mask, src2, base) lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program VBLENDMPS route "VBLENDMPS" = blendm(32, 5);
+program VBLENDMPD route "VBLENDMPD" = blendm(64, 6);
+program VPBLENDMB route "VPBLENDMB" = blendm(8, 3);
+program VPBLENDMW route "VPBLENDMW" = blendm(16, 4);
+program VPBLENDMD route "VPBLENDMD" = blendm(32, 5);
+program VPBLENDMQ route "VPBLENDMQ" = blendm(64, 6);
+
+// AVX-512 block broadcasts.  The source is one 64-, 128- or 256-bit block;
+// VBroadcast replicates that block across the destination, and the write mask
+// is applied at the instruction element width.  The 32X2 forms take their
+// block from the low 64 bits of an XMM register or from an m64.
+template block_broadcast(
+    block_bits: width,
+    block_log2: width,
+    elem_bits: width,
+    elem_log2: width
+) {
+    let source = read operand 1 : bits<block_bits>;
+    let result = vec_broadcast(source)
+        lanes(block_bits, shr(operand_width(0), block_log2));
+    write masked operand 0 <- result
+        lanes(elem_bits, shr(operand_width(0), elem_log2));
+    finish fallthrough;
+}
+
+program VBROADCASTF32X4 route "VBROADCASTF32X4" = block_broadcast(128, 7, 32, 5);
+program VBROADCASTI32X4 route "VBROADCASTI32X4" = block_broadcast(128, 7, 32, 5);
+program VBROADCASTF64X2 route "VBROADCASTF64X2" = block_broadcast(128, 7, 64, 6);
+program VBROADCASTI64X2 route "VBROADCASTI64X2" = block_broadcast(128, 7, 64, 6);
+program VBROADCASTF32X8 route "VBROADCASTF32X8" = block_broadcast(256, 8, 32, 5);
+program VBROADCASTI32X8 route "VBROADCASTI32X8" = block_broadcast(256, 8, 32, 5);
+program VBROADCASTF64X4 route "VBROADCASTF64X4" = block_broadcast(256, 8, 64, 6);
+program VBROADCASTI64X4 route "VBROADCASTI64X4" = block_broadcast(256, 8, 64, 6);
+program VBROADCASTF32X2 route "VBROADCASTF32X2" = block_broadcast(64, 6, 32, 5);
+program VBROADCASTI32X2 route "VBROADCASTI32X2" = block_broadcast(64, 6, 32, 5);
+
+static for (prog, dec, bcst) in [
+    (VBLENDMPS, Vblendmps, 32),
+    (VBLENDMPD, Vblendmpd, 64),
+] {
+    static for (reg_up, reg_lo, vl) in [(XMM, xmm, 128), (YMM, ymm, 256), (ZMM, zmm, 512)] {
+        form ${prog}_${reg_up} for ${prog} {
+            decoder "EVEX_${dec}_${reg_lo}_k1z_${reg_lo}_${reg_lo}m${vl}b${bcst}";
+            family evex;
+            modes(32, 64);
+            static if lt(vl, 512) {
+                features(avx512f, avx512vl);
+            } else {
+                features(avx512f);
+            }
+            lowering vector_blend;
+            operand 0 write reg vector : bits<vl>;
+            operand 1 read reg vector : bits<vl>;
+            operand 2 read rm vector : bits<vl>;
+            alternative operand 2 mem any : bits<bcst>;
+            evex_b broadcast operand 2 bits<bcst> optional;
+            mask operand 0 : bits<64> zeroing optional;
+            memory operand 2 read may_fault may_alias nonatomic;
+        }
+    }
+}
+
+static for (prog, dec) in [
+    (VPBLENDMB, Vpblendmb),
+    (VPBLENDMW, Vpblendmw),
+] {
+    static for (reg_up, reg_lo, vl) in [(XMM, xmm, 128), (YMM, ymm, 256), (ZMM, zmm, 512)] {
+        form ${prog}_${reg_up} for ${prog} {
+            decoder "EVEX_${dec}_${reg_lo}_k1z_${reg_lo}_${reg_lo}m${vl}";
+            family evex;
+            modes(32, 64);
+            static if lt(vl, 512) {
+                features(avx512bw, avx512vl);
+            } else {
+                features(avx512bw);
+            }
+            lowering vector_blend;
+            operand 0 write reg vector : bits<vl>;
+            operand 1 read reg vector : bits<vl>;
+            operand 2 read rm vector : bits<vl>;
+            mask operand 0 : bits<64> zeroing optional;
+            memory operand 2 read may_fault may_alias nonatomic;
+        }
+    }
+}
+
+static for (prog, dec, bcst) in [
+    (VPBLENDMD, Vpblendmd, 32),
+    (VPBLENDMQ, Vpblendmq, 64),
+] {
+    static for (reg_up, reg_lo, vl) in [(XMM, xmm, 128), (YMM, ymm, 256), (ZMM, zmm, 512)] {
+        form ${prog}_${reg_up} for ${prog} {
+            decoder "EVEX_${dec}_${reg_lo}_k1z_${reg_lo}_${reg_lo}m${vl}b${bcst}";
+            family evex;
+            modes(32, 64);
+            static if lt(vl, 512) {
+                features(avx512f, avx512vl);
+            } else {
+                features(avx512f);
+            }
+            lowering vector_blend;
+            operand 0 write reg vector : bits<vl>;
+            operand 1 read reg vector : bits<vl>;
+            operand 2 read rm vector : bits<vl>;
+            alternative operand 2 mem any : bits<bcst>;
+            evex_b broadcast operand 2 bits<bcst> optional;
+            mask operand 0 : bits<64> zeroing optional;
+            memory operand 2 read may_fault may_alias nonatomic;
+        }
+    }
+}
+form VBROADCASTF32X4_YMM for VBROADCASTF32X4 {
+    decoder "EVEX_Vbroadcastf32x4_ymm_k1z_m128";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering vector_block_broadcast;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read mem any : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VBROADCASTF32X4_ZMM for VBROADCASTF32X4 {
+    decoder "EVEX_Vbroadcastf32x4_zmm_k1z_m128";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_block_broadcast;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read mem any : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VBROADCASTF32X8_ZMM for VBROADCASTF32X8 {
+    decoder "EVEX_Vbroadcastf32x8_zmm_k1z_m256";
+    family evex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering vector_block_broadcast;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read mem any : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VBROADCASTI32X4_YMM for VBROADCASTI32X4 {
+    decoder "EVEX_Vbroadcasti32x4_ymm_k1z_m128";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512vl);
+    lowering vector_block_broadcast;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read mem any : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VBROADCASTI32X4_ZMM for VBROADCASTI32X4 {
+    decoder "EVEX_Vbroadcasti32x4_zmm_k1z_m128";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_block_broadcast;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read mem any : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VBROADCASTI32X8_ZMM for VBROADCASTI32X8 {
+    decoder "EVEX_Vbroadcasti32x8_zmm_k1z_m256";
+    family evex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering vector_block_broadcast;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read mem any : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VBROADCASTF64X2_YMM for VBROADCASTF64X2 {
+    decoder "EVEX_Vbroadcastf64x2_ymm_k1z_m128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512dq);
+    lowering vector_block_broadcast;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read mem any : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VBROADCASTF64X2_ZMM for VBROADCASTF64X2 {
+    decoder "EVEX_Vbroadcastf64x2_zmm_k1z_m128";
+    family evex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering vector_block_broadcast;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read mem any : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VBROADCASTF64X4_ZMM for VBROADCASTF64X4 {
+    decoder "EVEX_Vbroadcastf64x4_zmm_k1z_m256";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_block_broadcast;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read mem any : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VBROADCASTI64X2_YMM for VBROADCASTI64X2 {
+    decoder "EVEX_Vbroadcasti64x2_ymm_k1z_m128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512dq);
+    lowering vector_block_broadcast;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read mem any : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VBROADCASTI64X2_ZMM for VBROADCASTI64X2 {
+    decoder "EVEX_Vbroadcasti64x2_zmm_k1z_m128";
+    family evex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering vector_block_broadcast;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read mem any : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VBROADCASTI64X4_ZMM for VBROADCASTI64X4 {
+    decoder "EVEX_Vbroadcasti64x4_zmm_k1z_m256";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_block_broadcast;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read mem any : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VBROADCASTF32X2_YMM for VBROADCASTF32X2 {
+    decoder "EVEX_Vbroadcastf32x2_ymm_k1z_xmmm64";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512dq);
+    lowering vector_block_broadcast;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<128>;
+    alternative operand 1 mem any : bits<64>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VBROADCASTF32X2_ZMM for VBROADCASTF32X2 {
+    decoder "EVEX_Vbroadcastf32x2_zmm_k1z_xmmm64";
+    family evex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering vector_block_broadcast;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<128>;
+    alternative operand 1 mem any : bits<64>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VBROADCASTI32X2_XMM for VBROADCASTI32X2 {
+    decoder "EVEX_Vbroadcasti32x2_xmm_k1z_xmmm64";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512dq);
+    lowering vector_block_broadcast;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    alternative operand 1 mem any : bits<64>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VBROADCASTI32X2_YMM for VBROADCASTI32X2 {
+    decoder "EVEX_Vbroadcasti32x2_ymm_k1z_xmmm64";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512dq);
+    lowering vector_block_broadcast;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<128>;
+    alternative operand 1 mem any : bits<64>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form VBROADCASTI32X2_ZMM for VBROADCASTI32X2 {
+    decoder "EVEX_Vbroadcasti32x2_zmm_k1z_xmmm64";
+    family evex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering vector_block_broadcast;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<128>;
+    alternative operand 1 mem any : bits<64>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}

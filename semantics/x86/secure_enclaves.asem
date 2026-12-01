@@ -1,0 +1,961 @@
+language asem 1.0;
+module x86.secure_enclaves;
+import "registers.asem";
+
+// Trusted-execution and platform-security leaf instructions: Intel SGX
+// (ENCLS/ENCLU/ENCLV), SMX (GETSEC), TDX (TDCALL, SEAMCALL, SEAMOPS, SEAMRET),
+// AMD SEV-SNP (PSMASH, PVALIDATE, RMPADJUST, RMPUPDATE, RMPQUERY), PCONFIG,
+// PBNDKB, and RSM.
+//
+// Every one of them is an interface to state the model does not contain --
+// the EPC and its metadata, the authenticated-code environment, the TDX
+// module, the RMP, the key tables, SMRAM -- so each is a structured boundary.
+// The edges that are architectural are explicit: the leaf selector (EAX/RAX)
+// and the GPR parameters are inputs; registers a leaf may return through are
+// declared clobbers (or written from an explicit status output where the
+// instruction always returns one); the flags are clobbered where a leaf
+// reports through them; memory is `unknown` where leaves reach arbitrary
+// in-memory structures; and leaves that transfer control (EENTER/ERESUME/
+// EEXIT, ENTERACCS/EXITAC/SENTER, SEAMRET, RSM) end the block with an
+// indirect jump to the opaque target.
+//
+// GPR parameters are read at the mode's width (`addr_width`, which these
+// memory-operand-free encodings take from the execution mode).
+
+// ENCLS (CPL 0): EAX selects ECREATE/EADD/EINIT/EREMOVE/EDBGRD/.../EAUG/
+// EMODPR/ERDINFO/...; RBX, RCX, RDX are the leaf parameters and may return
+// values; EAX returns an error code and ZF reports failure for some leaves.
+opaque intrinsic encls_state {
+    identity: "x86.encls";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, value, value, value);
+    outputs: ();
+    registers: (register(RAX) : bits<64> conservative_clobber, register(RBX) : bits<64> conservative_clobber, register(RCX) : bits<64> conservative_clobber, register(RDX) : bits<64> conservative_clobber, all_flags conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, registers, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// ENCLU (CPL 3): EAX selects EREPORT/EGETKEY/EENTER/ERESUME/EEXIT/EACCEPT/...;
+// EENTER/ERESUME enter the enclave and EEXIT leaves it to RBX, so the target
+// is an output (the next instruction for the non-transfer leaves). An enclave
+// exit hands back every GPR and flag the enclave left behind. The enclave's
+// mode must equal the current one, so the mode is unchanged.
+opaque intrinsic enclu_state {
+    identity: "x86.enclu";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, value, value, value);
+    outputs: (control_target unknown);
+    registers: (all_registers conservative_clobber, all_flags conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: indirect_jump output(0) mode same;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, registers, memory, faults, control);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// ENCLV (VMX root): EAX selects EDECVIRTCHILD/EINCVIRTCHILD/ESETCONTEXT.
+opaque intrinsic enclv_state {
+    identity: "x86.enclv";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, value, value, value);
+    outputs: ();
+    registers: (register(RAX) : bits<64> conservative_clobber, register(RBX) : bits<64> conservative_clobber, register(RCX) : bits<64> conservative_clobber, register(RDX) : bits<64> conservative_clobber, all_flags conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, registers, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// GETSEC: EAX selects CAPABILITIES/ENTERACCS/EXITAC/SENTER/SEXIT/PARAMETERS/
+// SMCTRL/WAKEUP. ENTERACCS and SENTER launch an authenticated code module and
+// reload CR0, EFER, segments and more; EXITAC jumps to EBX/RBX (REX.W selects
+// the 64-bit return); the target is the next instruction for the others.
+opaque intrinsic getsec_state {
+    identity: "x86.getsec";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, value, value, value);
+    outputs: (control_target unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: indirect_jump output(0) mode dynamic;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, registers, memory, faults, control);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// GETSEC with REX.W (EXITAC returning to 64-bit code).
+opaque intrinsic getsecq_state {
+    identity: "x86.getsecq";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, value, value, value);
+    outputs: (control_target unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: indirect_jump output(0) mode dynamic;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, registers, memory, faults, control);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// TDCALL (TDX guest): RAX selects the TDX-module or VMM service; leaves pass
+// and return values in RAX, RCX, RDX, R8-R15 (TDG.VP.VMCALL by an RCX mask), so
+// every GPR and flag is a declared clobber.
+opaque intrinsic tdcall_state {
+    identity: "x86.tdcall";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector);
+    outputs: ();
+    registers: (all_registers conservative_clobber, all_flags conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, registers, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// SEAMCALL (VMX root): a call into the TDX module that resumes at the next
+// instruction after SEAMRET, with RAX the completion status, the leaf's
+// return GPRs, and CF/ZF reporting VMfailInvalid.
+opaque intrinsic seamcall_state {
+    identity: "x86.seamcall";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector);
+    outputs: ();
+    registers: (all_registers conservative_clobber, all_flags conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, registers, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// SEAMOPS (SEAM root): RAX selects CAPABILITIES/SEAMREPORT/SEAMDB_*.
+opaque intrinsic seamops_state {
+    identity: "x86.seamops";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector);
+    outputs: ();
+    registers: (all_registers conservative_clobber, all_flags conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, registers, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// SEAMRET (SEAM root): VM exit from the TDX module back to the VMM, loading
+// the host state from the SEAM transfer VMCS.
+opaque intrinsic seamret_state {
+    identity: "x86.seamret";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (control_target unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: indirect_jump output(0) mode dynamic;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, registers, memory, faults, control);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// PSMASH (hypervisor): RAX is the 2 MB-aligned system-physical address whose
+// RMP entry is split into 512 4-KB entries; EAX returns the status.
+opaque intrinsic psmash_state {
+    identity: "x86.psmash";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: (status unknown);
+    registers: (all_flags conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// PVALIDATE (SNP guest): rAX (address size) is the guest virtual address,
+// ECX the page size, EDX the new Validated bit; EAX returns the status and CF
+// reports an unchanged RMP entry.
+opaque intrinsic pvalidate_state {
+    identity: "x86.pvalidate";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, value, value);
+    outputs: (status unknown);
+    registers: (all_flags conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// RMPADJUST (SNP guest): RAX guest virtual address, RCX page size, RDX the
+// target VMPL permissions/VMSA attributes; EAX returns the status.
+opaque intrinsic rmpadjust_state {
+    identity: "x86.rmpadjust";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, value, value);
+    outputs: (status unknown);
+    registers: (all_flags conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// RMPUPDATE (hypervisor): RAX the system-physical page, RCX the address of
+// the 16-byte new RMP entry; EAX returns the status.
+opaque intrinsic rmpupdate_state {
+    identity: "x86.rmpupdate";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value, address);
+    outputs: (status unknown);
+    registers: (all_flags conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// RMPQUERY (SNP guest): RAX guest virtual address; the page's permissions
+// and attributes return in RCX/RDX and the status in EAX.
+opaque intrinsic rmpquery_state {
+    identity: "x86.rmpquery";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: (status unknown);
+    registers: (register(RCX) : bits<64> conservative_clobber, register(RDX) : bits<64> conservative_clobber, all_flags conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, registers, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// PCONFIG (CPL 0): EAX selects MKTME_KEY_PROGRAM/TSE_KEY_PROGRAM/...; RBX,
+// RCX, RDX are the leaf parameters (RBX addresses the key-program structure);
+// EAX returns the status and ZF reports failure.
+opaque intrinsic pconfig_state {
+    identity: "x86.pconfig";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, value, value, value);
+    outputs: (status unknown);
+    registers: (all_flags conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// PBNDKB (TSE, CPL 0): binds a platform key; RBX addresses the bind
+// structure (read) and RCX the output buffer (written); EAX returns the status
+// and ZF reports failure.
+opaque intrinsic pbndkb_state {
+    identity: "x86.pbndkb";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, address);
+    outputs: (status unknown);
+    registers: (all_flags conservative_clobber);
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(1);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// RSM: leaves system-management mode by reloading the whole processor
+// context from the SMRAM state-save area (#UD outside SMM). The resumed
+// instruction pointer and mode come from that image.
+opaque intrinsic rsm_state {
+    identity: "x86.rsm";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (control_target unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: events {
+        event read {
+            address: none;
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: indirect_jump output(0) mode dynamic;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, registers, memory, faults, control);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// A 32-bit status in EAX, committed as a 32-bit GPR result.
+fragment write_status_eax(status: value) {
+    static if long_mode {
+        let wide_status = zext(status) : bits<64>;
+        write reg RAX <- wide_status : bits<64>;
+    } else {
+        write reg RAX <- status : bits<32>;
+    }
+}
+
+fragment leaf_parameters() -> (leaf, rbx, rcx, rdx) {
+    let leaf = read reg RAX : bits<32>;
+    let rbx = read reg RBX : bits<addr_width>;
+    let rcx = read reg RCX : bits<addr_width>;
+    let rdx = read reg RDX : bits<addr_width>;
+}
+
+template encls() {
+    let (leaf, rbx, rcx, rdx) = leaf_parameters();
+    opaque () = encls_state(leaf, rbx, rcx, rdx) : bits<1>;
+    finish fallthrough;
+}
+
+template enclu() {
+    let (leaf, rbx, rcx, rdx) = leaf_parameters();
+    opaque (target) = enclu_state(leaf, rbx, rcx, rdx) : bits<addr_width>;
+    jump indirect(target);
+}
+
+template enclv() {
+    let (leaf, rbx, rcx, rdx) = leaf_parameters();
+    opaque () = enclv_state(leaf, rbx, rcx, rdx) : bits<1>;
+    finish fallthrough;
+}
+
+template getsec() {
+    let (leaf, rbx, rcx, rdx) = leaf_parameters();
+    opaque (target) = getsec_state(leaf, rbx, rcx, rdx) : bits<addr_width>;
+    jump indirect(target) mode dynamic;
+}
+
+template getsecq() {
+    let (leaf, rbx, rcx, rdx) = leaf_parameters();
+    opaque (target) = getsecq_state(leaf, rbx, rcx, rdx) : bits<addr_width>;
+    jump indirect(target) mode dynamic;
+}
+
+template tdcall() {
+    let leaf = read reg RAX : bits<64>;
+    opaque () = tdcall_state(leaf) : bits<1>;
+    finish fallthrough;
+}
+
+template seamcall() {
+    let leaf = read reg RAX : bits<64>;
+    opaque () = seamcall_state(leaf) : bits<1>;
+    finish fallthrough;
+}
+
+template seamops() {
+    let leaf = read reg RAX : bits<64>;
+    opaque () = seamops_state(leaf) : bits<1>;
+    finish fallthrough;
+}
+
+template seamret() {
+    opaque (target) = seamret_state() : bits<64>;
+    jump indirect(target) mode dynamic;
+}
+
+template psmash() {
+    let page = read reg RAX : bits<64>;
+    opaque (status) = psmash_state(page) : bits<32>;
+    expand write_status_eax(status);
+    finish fallthrough;
+}
+
+template pvalidate() {
+    let address = read reg RAX : bits<addr_width>;
+    let page_size = read reg RCX : bits<32>;
+    let validate = read reg RDX : bits<32>;
+    opaque (status) = pvalidate_state(address, page_size, validate) : bits<32>;
+    expand write_status_eax(status);
+    finish fallthrough;
+}
+
+template rmpadjust() {
+    let address = read reg RAX : bits<64>;
+    let page_size = read reg RCX : bits<64>;
+    let attributes = read reg RDX : bits<64>;
+    opaque (status) = rmpadjust_state(address, page_size, attributes) : bits<32>;
+    expand write_status_eax(status);
+    finish fallthrough;
+}
+
+template rmpupdate() {
+    let page = read reg RAX : bits<64>;
+    let entry = read reg RCX : bits<64>;
+    opaque (status) = rmpupdate_state(page, entry) : bits<32>;
+    expand write_status_eax(status);
+    finish fallthrough;
+}
+
+template rmpquery() {
+    let address = read reg RAX : bits<64>;
+    opaque (status) = rmpquery_state(address) : bits<32>;
+    expand write_status_eax(status);
+    finish fallthrough;
+}
+
+template pconfig() {
+    let (leaf, rbx, rcx, rdx) = leaf_parameters();
+    opaque (status) = pconfig_state(leaf, rbx, rcx, rdx) : bits<32>;
+    expand write_status_eax(status);
+    finish fallthrough;
+}
+
+template pbndkb() {
+    let bind_structure = read reg RBX : bits<64>;
+    let output_buffer = read reg RCX : bits<64>;
+    opaque (status) = pbndkb_state(bind_structure, output_buffer) : bits<32>;
+    expand write_status_eax(status);
+    finish fallthrough;
+}
+
+template rsm() {
+    opaque (target) = rsm_state() : bits<addr_width>;
+    jump indirect(target) mode dynamic;
+}
+
+program ENCLS route "ENCLS" = encls();
+program ENCLU route "ENCLU" = enclu();
+program ENCLV route "ENCLV" = enclv();
+program GETSEC route "GETSEC" = getsec();
+program GETSECQ route "GETSECQ" = getsecq();
+program TDCALL route "TDCALL" = tdcall();
+program SEAMCALL route "SEAMCALL" = seamcall();
+program SEAMOPS route "SEAMOPS" = seamops();
+program SEAMRET route "SEAMRET" = seamret();
+program PSMASH route "PSMASH" = psmash();
+program PVALIDATE route "PVALIDATE" = pvalidate();
+program RMPADJUST route "RMPADJUST" = rmpadjust();
+program RMPUPDATE route "RMPUPDATE" = rmpupdate();
+program RMPQUERY route "RMPQUERY" = rmpquery();
+program PCONFIG route "PCONFIG" = pconfig();
+program PBNDKB route "PBNDKB" = pbndkb();
+program RSM route "RSM" = rsm();
+
+// SGX leaf instructions: EAX selects the leaf, RBX/RCX/RDX (address width) carry
+// its parameters. ENCLS/ENCLV conservatively clobber exactly those four GPRs and
+// the status flags; ENCLU (EENTER/ERESUME/EEXIT) and GETSEC may clobber any
+// register, which the REGISTERS / ARCHITECTURAL_STATE state accounts for.
+form ENCLV for ENCLV {
+    decoder "Enclv";
+    family legacy;
+    modes(32, 64);
+    features(oss);
+    lowering privileged_system;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RBX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "ZF" flag read_write : bits<1>;
+    implicit "CF" flag read_write : bits<1>;
+    implicit "OF" flag read_write : bits<1>;
+    implicit "SF" flag read_write : bits<1>;
+    implicit "AF" flag read_write : bits<1>;
+    implicit "PF" flag read_write : bits<1>;
+}
+
+form PCONFIG for PCONFIG {
+    decoder "Pconfig";
+    family legacy;
+    modes(16, 32, 64);
+    features(pconfig);
+    lowering privileged_system;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "ZF" flag read_write : bits<1>;
+    implicit "CF" flag read_write : bits<1>;
+    implicit "OF" flag read_write : bits<1>;
+    implicit "SF" flag read_write : bits<1>;
+    implicit "AF" flag read_write : bits<1>;
+    implicit "PF" flag read_write : bits<1>;
+}
+
+form ENCLS for ENCLS {
+    decoder "Encls";
+    family legacy;
+    modes(32, 64);
+    features(sgx1);
+    lowering privileged_system;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RBX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "ZF" flag read_write : bits<1>;
+    implicit "CF" flag read_write : bits<1>;
+    implicit "OF" flag read_write : bits<1>;
+    implicit "SF" flag read_write : bits<1>;
+    implicit "AF" flag read_write : bits<1>;
+    implicit "PF" flag read_write : bits<1>;
+}
+
+form ENCLU for ENCLU {
+    decoder "Enclu";
+    family legacy;
+    modes(32, 64);
+    features(sgx1);
+    lowering control_transfer;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "REGISTERS" state read_write;
+    implicit "ZF" flag read_write : bits<1>;
+    implicit "CF" flag read_write : bits<1>;
+    implicit "OF" flag read_write : bits<1>;
+    implicit "SF" flag read_write : bits<1>;
+    implicit "AF" flag read_write : bits<1>;
+    implicit "PF" flag read_write : bits<1>;
+}
+
+form GETSECD for GETSEC {
+    decoder "Getsecd";
+    family legacy;
+    modes(16, 32, 64);
+    features(smx);
+    lowering control_transfer;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "ARCHITECTURAL_STATE" state read_write;
+}
+
+form GETSECQ for GETSECQ {
+    decoder "Getsecq";
+    family legacy;
+    modes(64);
+    features(smx);
+    lowering control_transfer;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "ARCHITECTURAL_STATE" state read_write;
+}
+
+// RSM restores the processor state saved on SMM entry.
+form RSM for RSM {
+    decoder "Rsm";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    implicit "ARCHITECTURAL_STATE" state read_write;
+}
+
+// SEV-SNP RMP management: RAX carries the page address and receives the 32-bit
+// status; the status flags are a conservative clobber.
+form RMPADJUST for RMPADJUST {
+    decoder "Rmpadjust";
+    family legacy;
+    modes(64);
+    features(sev_snp);
+    lowering privileged_system;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "ZF" flag read_write : bits<1>;
+    implicit "CF" flag read_write : bits<1>;
+    implicit "OF" flag read_write : bits<1>;
+    implicit "SF" flag read_write : bits<1>;
+    implicit "AF" flag read_write : bits<1>;
+    implicit "PF" flag read_write : bits<1>;
+}
+
+form RMPUPDATE for RMPUPDATE {
+    decoder "Rmpupdate";
+    family legacy;
+    modes(64);
+    features(sev_snp);
+    lowering privileged_system;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<64>;
+    implicit "ZF" flag read_write : bits<1>;
+    implicit "CF" flag read_write : bits<1>;
+    implicit "OF" flag read_write : bits<1>;
+    implicit "SF" flag read_write : bits<1>;
+    implicit "AF" flag read_write : bits<1>;
+    implicit "PF" flag read_write : bits<1>;
+}
+
+form PSMASH for PSMASH {
+    decoder "Psmash";
+    family legacy;
+    modes(64);
+    features(sev_snp);
+    lowering privileged_system;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "ZF" flag read_write : bits<1>;
+    implicit "CF" flag read_write : bits<1>;
+    implicit "OF" flag read_write : bits<1>;
+    implicit "SF" flag read_write : bits<1>;
+    implicit "AF" flag read_write : bits<1>;
+    implicit "PF" flag read_write : bits<1>;
+}
+
+// PVALIDATE's address-size variants: rAX at the address size names the page. The
+// 16-bit address size is reachable only where 16 bits is the default or 67h
+// selects it; a 32-bit address size is reachable in every mode.
+form PVALIDATE_W for PVALIDATE {
+    decoder "Pvalidatew";
+    family legacy;
+    modes(16, 32);
+    features(sev_snp);
+    lowering privileged_system;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+    implicit "ZF" flag read_write : bits<1>;
+    implicit "CF" flag read_write : bits<1>;
+    implicit "OF" flag read_write : bits<1>;
+    implicit "SF" flag read_write : bits<1>;
+    implicit "AF" flag read_write : bits<1>;
+    implicit "PF" flag read_write : bits<1>;
+}
+
+form PVALIDATE_D for PVALIDATE {
+    decoder "Pvalidated";
+    family legacy;
+    modes(16, 32, 64);
+    features(sev_snp);
+    lowering privileged_system;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+    implicit "ZF" flag read_write : bits<1>;
+    implicit "CF" flag read_write : bits<1>;
+    implicit "OF" flag read_write : bits<1>;
+    implicit "SF" flag read_write : bits<1>;
+    implicit "AF" flag read_write : bits<1>;
+    implicit "PF" flag read_write : bits<1>;
+}
+
+form PVALIDATE_Q for PVALIDATE {
+    decoder "Pvalidateq";
+    family legacy;
+    modes(64);
+    features(sev_snp);
+    lowering privileged_system;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+    implicit "ZF" flag read_write : bits<1>;
+    implicit "CF" flag read_write : bits<1>;
+    implicit "OF" flag read_write : bits<1>;
+    implicit "SF" flag read_write : bits<1>;
+    implicit "AF" flag read_write : bits<1>;
+    implicit "PF" flag read_write : bits<1>;
+}
+
+// TDX transitions: RAX selects the leaf; the call may change any register and
+// the status flags. SEAMRET returns from the SEAM module, restoring the VMM's
+// state.
+form TDCALL for TDCALL {
+    decoder "Tdcall";
+    family legacy;
+    modes(16, 32, 64);
+    features(tdx);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "REGISTERS" state read_write;
+    implicit "ZF" flag read_write : bits<1>;
+    implicit "CF" flag read_write : bits<1>;
+    implicit "OF" flag read_write : bits<1>;
+    implicit "SF" flag read_write : bits<1>;
+    implicit "AF" flag read_write : bits<1>;
+    implicit "PF" flag read_write : bits<1>;
+}
+
+form SEAMRET for SEAMRET {
+    decoder "Seamret";
+    family legacy;
+    modes(64);
+    features(tdx);
+    lowering control_transfer;
+    implicit "ARCHITECTURAL_STATE" state read_write;
+}
+
+form SEAMOPS for SEAMOPS {
+    decoder "Seamops";
+    family legacy;
+    modes(64);
+    features(tdx);
+    lowering privileged_system;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "REGISTERS" state read_write;
+    implicit "ZF" flag read_write : bits<1>;
+    implicit "CF" flag read_write : bits<1>;
+    implicit "OF" flag read_write : bits<1>;
+    implicit "SF" flag read_write : bits<1>;
+    implicit "AF" flag read_write : bits<1>;
+    implicit "PF" flag read_write : bits<1>;
+}
+
+form SEAMCALL for SEAMCALL {
+    decoder "Seamcall";
+    family legacy;
+    modes(64);
+    features(tdx);
+    lowering privileged_system;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "REGISTERS" state read_write;
+    implicit "ZF" flag read_write : bits<1>;
+    implicit "CF" flag read_write : bits<1>;
+    implicit "OF" flag read_write : bits<1>;
+    implicit "SF" flag read_write : bits<1>;
+    implicit "AF" flag read_write : bits<1>;
+    implicit "PF" flag read_write : bits<1>;
+}
+
+form RMPQUERY for RMPQUERY {
+    decoder "Rmpquery";
+    family legacy;
+    modes(64);
+    features(rmpquery);
+    lowering privileged_system;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "ZF" flag read_write : bits<1>;
+    implicit "CF" flag read_write : bits<1>;
+    implicit "OF" flag read_write : bits<1>;
+    implicit "SF" flag read_write : bits<1>;
+    implicit "AF" flag read_write : bits<1>;
+    implicit "PF" flag read_write : bits<1>;
+}
+
+form PBNDKB for PBNDKB {
+    decoder "Pbndkb";
+    family legacy;
+    modes(64);
+    features(tse);
+    lowering privileged_system;
+    implicit "RAX" reg write gpr : bits<64>;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<64>;
+    implicit "ZF" flag read_write : bits<1>;
+    implicit "CF" flag read_write : bits<1>;
+    implicit "OF" flag read_write : bits<1>;
+    implicit "SF" flag read_write : bits<1>;
+    implicit "AF" flag read_write : bits<1>;
+    implicit "PF" flag read_write : bits<1>;
+}

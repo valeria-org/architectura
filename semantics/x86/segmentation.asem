@@ -1,0 +1,953 @@
+language asem 1.0;
+module x86.segmentation;
+import "registers.asem";
+import "choices.asem";
+
+// Segment-descriptor and selector instructions: LAR, LSL, VERR, VERW, the far
+// pointer loads LDS/LES/LFS/LGS/LSS, ARPL, and PUSH/POP of a segment register.
+//
+// These programs are the flat segmentation model's routes (the default; see
+// `archsem_core::SegmentationModel`). Under the flat model the descriptor
+// tables -- GDT, LDT, and the CPL/DPL/RPL privilege comparison that governs
+// access to them -- are not machine state, so each descriptor-reading route is
+// a structured opaque boundary: the selector input, the destination write, and
+// the ZF result are all declared, and only the descriptor lookup itself is
+// opaque. That lookup reads no register: the boundaries declare no register
+// effect (`registers: ()`), stay volatile (the descriptor tables are external
+// state), and keep their declared memory events. A blanket `all_registers
+// read` made a consumer treat every register as an input of a selector
+// query. ARPL and PUSH sreg read no descriptor and are modeled exactly.
+//
+// Under the opt-in architectural model (PROT32/REAL16) the descriptor caches,
+// GDTR/LDTR and CPL are modeled state, and LAR/LSL/VERR/VERW, the far pointer
+// loads and POP sreg are lifted exactly by `archsem-x86/src/segmentation.rs`
+// and `task_transfer.rs` instead of these programs. LAR, LSL, VERR, VERW and
+// ARPL are not recognized in real-address mode (#UD) and have no 16-bit form.
+//
+// These rows previously resolved through `Pattern::Native`. LAR and LSL had Rust
+// handlers that already emitted a volatile intrinsic with an ad-hoc clobber
+// list; VERR, VERW, LFS, and LSS had no handler at all and audited `Absent` /
+// `unsupported_instruction` -- the worst label in the table, meaning checked
+// lifting had nothing to offer for them. Expressing the same boundary in ASEM
+// turns the clobber list into a declared contract and makes all six admissible.
+
+// ── LAR / LSL: load access rights or segment limit ───────────────────────────
+//
+// Both produce two results: the descriptor field, and ZF as the accessibility
+// bit. ZF is set when the descriptor is visible and its privilege check passes,
+// and the destination is architecturally unmodified when it is not -- which the
+// opaque destination output covers, since an unknown value subsumes "unchanged".
+opaque intrinsic lar_descriptor {
+    identity: "x86.lar";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value);
+    outputs: (value unknown, value unknown);
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, registers, flags, faults, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic lsl_descriptor {
+    identity: "x86.lsl";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value);
+    outputs: (value unknown, value unknown);
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, registers, flags, faults, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+template lar() {
+    let selector = read operand 1 : bits<16>;
+    opaque (rights, status) = lar_descriptor(selector) : bits<operand_width(0)>;
+    let accessible = trunc(status) : bits<1>;
+    write operand 0 <- rights;
+    write flag zero <- accessible;
+    finish fallthrough;
+}
+
+template lsl() {
+    let selector = read operand 1 : bits<16>;
+    opaque (limit, status) = lsl_descriptor(selector) : bits<operand_width(0)>;
+    let accessible = trunc(status) : bits<1>;
+    write operand 0 <- limit;
+    write flag zero <- accessible;
+    finish fallthrough;
+}
+
+// ── VERR / VERW: verify a segment for reading or writing ─────────────────────
+//
+// ZF carries the entire architectural result; there is no destination. The two
+// keep separate identities because they ask different questions of the same
+// descriptor, and collapsing them would make a readable-but-not-writable
+// segment indistinguishable.
+opaque intrinsic verr_descriptor {
+    identity: "x86.verr";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value);
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, registers, flags, faults, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic verw_descriptor {
+    identity: "x86.verw";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value);
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, registers, flags, faults, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+template verr() {
+    let selector = read operand 0 : bits<16>;
+    opaque (status) = verr_descriptor(selector) : bits<16>;
+    let readable = trunc(status) : bits<1>;
+    write flag zero <- readable;
+    finish fallthrough;
+}
+
+template verw() {
+    let selector = read operand 0 : bits<16>;
+    opaque (status) = verw_descriptor(selector) : bits<16>;
+    let writable = trunc(status) : bits<1>;
+    write flag zero <- writable;
+    finish fallthrough;
+}
+
+// ── LDS / LES / LFS / LGS / LSS: load a far pointer ──────────────────────────
+//
+// The memory access is real and is declared as such: the far pointer is an
+// offset followed by a 16-bit selector, read from one location. What is opaque
+// is what happens to the selector -- loading a segment register runs the
+// descriptor load and its privilege checks, which is the same unmodeled state
+// the four routes above depend on. The offset reaches the destination GPR and
+// the selector reaches the named segment register, both declared.
+opaque intrinsic far_pointer_load {
+    identity: "x86.load_far_pointer";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address);
+    outputs: (value unknown, value unknown);
+    registers: ();
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: output(0);
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, registers, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+template load_far_pointer_fs() {
+    let address = effective_address operand 1;
+    opaque (offset, selector) = far_pointer_load(address) : bits<operand_width(0)>;
+    let selector_bits = trunc(selector) : bits<16>;
+    write operand 0 <- offset;
+    write reg FS <- selector_bits : bits<16>;
+    finish fallthrough;
+}
+
+template load_far_pointer_ss() {
+    let address = effective_address operand 1;
+    opaque (offset, selector) = far_pointer_load(address) : bits<operand_width(0)>;
+    let selector_bits = trunc(selector) : bits<16>;
+    write operand 0 <- offset;
+    write reg SS <- selector_bits : bits<16>;
+    finish fallthrough;
+}
+
+template load_far_pointer_ds() {
+    let address = effective_address operand 1;
+    opaque (offset, selector) = far_pointer_load(address) : bits<operand_width(0)>;
+    let selector_bits = trunc(selector) : bits<16>;
+    write operand 0 <- offset;
+    write reg DS <- selector_bits : bits<16>;
+    finish fallthrough;
+}
+
+template load_far_pointer_es() {
+    let address = effective_address operand 1;
+    opaque (offset, selector) = far_pointer_load(address) : bits<operand_width(0)>;
+    let selector_bits = trunc(selector) : bits<16>;
+    write operand 0 <- offset;
+    write reg ES <- selector_bits : bits<16>;
+    finish fallthrough;
+}
+
+template load_far_pointer_gs() {
+    let address = effective_address operand 1;
+    opaque (offset, selector) = far_pointer_load(address) : bits<operand_width(0)>;
+    let selector_bits = trunc(selector) : bits<16>;
+    write operand 0 <- offset;
+    write reg GS <- selector_bits : bits<16>;
+    finish fallthrough;
+}
+
+// ── ARPL: adjust a selector's requested privilege level ──────────────────────
+//
+// SDM Vol. 2A ARPL r/m16, r16:
+//
+//     IF DEST[RPL] < SRC[RPL]
+//         THEN ZF <- 1; DEST[RPL] <- SRC[RPL];
+//         ELSE ZF <- 0;
+//     FI;
+//
+// RPL is bits 1:0 of the selector; the comparison is unsigned. ARPL is a 16-bit
+// operation whatever the operand-size attribute: the `Arpl_r32m16_r32` decoder
+// identity reaches this program with its register operands narrowed to the
+// 16-bit registers by the decoder adapter, so only bits 15:0 of a register
+// destination are written and bits 16 and up are preserved. ZF is the only flag
+// written. A memory destination is a 16-bit read-modify-write: the selector is
+// stored back unchanged when no adjustment is made, which is the access the
+// SDM's unconditional "#GP(0) if the destination is located in a non-writable
+// segment" implies.
+template arpl() {
+    let destination = read operand 0 : bits<16>;
+    let source      = read operand 1 : bits<16>;
+    let rpl_mask    = const 3 : bits<16>;
+    let dest_rpl    = binop and(destination, rpl_mask) : bits<16>;
+    let source_rpl  = binop and(source, rpl_mask) : bits<16>;
+    let raise       = cmp ult(dest_rpl, source_rpl);
+    let cleared     = binop andnot(destination, rpl_mask) : bits<16>;
+    let adjusted    = binop or(cleared, source_rpl) : bits<16>;
+    let result      = select(raise, adjusted, destination);
+    write operand 0 <- result;
+    write flag zero <- raise;
+    finish fallthrough;
+}
+
+// ── PUSH sreg / POP sreg ─────────────────────────────────────────────────────
+//
+// Two widths are in play, as for the general-purpose PUSH/POP in
+// `stack_push_pop.asem`, plus a third. The stack *slot* is the instruction's
+// operand size -- 16, 32, or 64 bits -- which the decoder adapter reports as
+// `dst_width` for these encodings; the pointer arithmetic is at `addr_width`;
+// and the segment register operand itself is always a 16-bit selector.
+//
+// PUSH sreg (SDM Vol. 2B PUSH): "If the source operand is a segment register
+// (16 bits) and the operand size is 64-bits, a zero-extended value is pushed on
+// the stack; if the operand size is 32-bits, either a zero-extended value is
+// pushed on the stack or the segment selector is written on the stack using a
+// 16-bit move. For the last case, all recent Core and Atom processors perform a
+// 16-bit move, leaving the upper portion of the stack location unmodified."
+// The 32-bit case is therefore an implementation-defined policy of the machine,
+// not a value: the selector is always stored at the low two bytes of the slot,
+// and the upper two bytes are zero-filled exactly when the machine profile's
+// `implementation_defined` choice under key 8601 ("a 32-bit selector push
+// zero-fills the upper slot bytes") is set -- left unmodified otherwise. The
+// choice is keyed at `machine_profile` scope so every selector push on one
+// machine follows the same policy.
+//
+// POP sreg (SDM Vol. 2B POP): the slot-width value is read through the old
+// stack pointer, the selector is its low 16 bits, and the stack pointer moves by
+// the slot. Loading a segment register runs the descriptor load and its
+// privilege/presence checks (#GP, #SS, #NP), the same unmodeled descriptor
+// state as the far pointer loads above, so that step is the opaque
+// `segment_descriptor_load` boundary, ordered before any architectural write
+// because its faults leave the stack pointer and the register unchanged. The
+// selector write itself is declared. POP SS's one-instruction interrupt and
+// debug-trap shadow is outside this model, which has no interrupt delivery to
+// inhibit. POP CS (8086 `0Fh`; the two-byte escape on every later processor)
+// is not a segment load but a far transfer, and is `undocumented_legacy.asem`'s
+// `POP_CS`, decoded only under the 8086 decoder personality.
+opaque intrinsic segment_descriptor_load {
+    identity: "x86.load_segment_descriptor";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, registers, faults, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+template push_segment() {
+    let selector = read operand 0 : bits<16>;
+    let sp       = read reg stack_pointer : bits<addr_width>;
+    let slot     = const shr(dst_width, 3) : bits<addr_width>;
+    let new_sp   = binop sub(sp, slot) : bits<addr_width>;
+    static if dst_width_eq(16) {
+        store(new_sp, selector);
+    } else {
+        static if dst_width_eq(32) {
+            store(new_sp, selector);
+            let zero_fill      = choose PUSH_SREG_ZERO_FILL;
+            let selector_bytes = const 2 : bits<addr_width>;
+            let upper_address  = binop add(new_sp, selector_bytes) : bits<addr_width>;
+            let upper_zero     = const 0 : bits<16>;
+            store_cond(upper_address, upper_zero, zero_fill);
+        } else {
+            let widened = zext(selector) : bits<dst_width>;
+            store(new_sp, widened);
+        }
+    }
+    write reg stack_pointer <- new_sp : bits<addr_width>;
+    finish fallthrough;
+}
+
+template pop_segment() {
+    let sp       = read reg stack_pointer : bits<addr_width>;
+    let value    = load(sp) : bits<dst_width>;
+    let selector = trunc(value) : bits<16>;
+    opaque () = segment_descriptor_load(selector) : bits<1>;
+    let slot     = const shr(dst_width, 3) : bits<addr_width>;
+    let new_sp   = binop add(sp, slot) : bits<addr_width>;
+    write reg stack_pointer <- new_sp : bits<addr_width>;
+    write operand 0 <- selector;
+    finish fallthrough;
+}
+
+program LAR      route "LAR"      = lar();
+program LSL      route "LSL"      = lsl();
+program VERR     route "VERR"     = verr();
+program VERW     route "VERW"     = verw();
+program LFS      route "LFS"      = load_far_pointer_fs();
+program LSS      route "LSS"      = load_far_pointer_ss();
+program LDS      route "LDS"      = load_far_pointer_ds();
+program LES      route "LES"      = load_far_pointer_es();
+program LGS      route "LGS"      = load_far_pointer_gs();
+program ARPL     route "ARPL"     = arpl();
+program PUSH_SREG route "PUSH_SREG" = push_segment();
+program POP_SREG route "POP_SREG" = pop_segment();
+
+// LAR/LSL take a 16-bit selector. At 32 and 64 bits the register and memory
+// realizations of one decoder identity differ in width -- `r32` versus `m16` --
+// so the memory case is recorded as an operand alternative and the register
+// case truncates to the selector the program actually reads.
+form LAR_R16 for LAR {
+    decoder "Lar_r16_rm16";
+    family legacy;
+    modes(32, 64);
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    implicit "ZF" flag write : bits<1>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form LAR_R32 for LAR {
+    decoder "Lar_r32_r32m16";
+    family legacy;
+    modes(32, 64);
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32> value truncate to bits<16>;
+    alternative operand 1 mem any : bits<16>;
+    implicit "ZF" flag write : bits<1>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form LAR_R64 for LAR {
+    decoder "Lar_r64_r64m16";
+    family legacy;
+    modes(64);
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64> value truncate to bits<16>;
+    alternative operand 1 mem any : bits<16>;
+    implicit "ZF" flag write : bits<1>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form LSL_R16 for LSL {
+    decoder "Lsl_r16_rm16";
+    family legacy;
+    modes(32, 64);
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    implicit "ZF" flag write : bits<1>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form LSL_R32 for LSL {
+    decoder "Lsl_r32_r32m16";
+    family legacy;
+    modes(32, 64);
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32> value truncate to bits<16>;
+    alternative operand 1 mem any : bits<16>;
+    implicit "ZF" flag write : bits<1>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form LSL_R64 for LSL {
+    decoder "Lsl_r64_r64m16";
+    family legacy;
+    modes(64);
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64> value truncate to bits<16>;
+    alternative operand 1 mem any : bits<16>;
+    implicit "ZF" flag write : bits<1>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+// VERR/VERW have no destination: ZF is the whole result.
+form VERR_RM16 for VERR {
+    decoder "Verr_rm16";
+    family legacy;
+    modes(32, 64);
+    lowering privileged_system;
+    operand 0 read rm gpr : bits<16>;
+    implicit "ZF" flag write : bits<1>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form VERR_RM32 for VERR {
+    decoder "Verr_r32m16";
+    family legacy;
+    modes(32, 64);
+    lowering privileged_system;
+    operand 0 read rm gpr : bits<32> value truncate to bits<16>;
+    alternative operand 0 mem any : bits<16>;
+    implicit "ZF" flag write : bits<1>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form VERR_RM64 for VERR {
+    decoder "Verr_r64m16";
+    family legacy;
+    modes(64);
+    lowering privileged_system;
+    operand 0 read rm gpr : bits<64> value truncate to bits<16>;
+    alternative operand 0 mem any : bits<16>;
+    implicit "ZF" flag write : bits<1>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form VERW_RM16 for VERW {
+    decoder "Verw_rm16";
+    family legacy;
+    modes(32, 64);
+    lowering privileged_system;
+    operand 0 read rm gpr : bits<16>;
+    implicit "ZF" flag write : bits<1>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form VERW_RM32 for VERW {
+    decoder "Verw_r32m16";
+    family legacy;
+    modes(32, 64);
+    lowering privileged_system;
+    operand 0 read rm gpr : bits<32> value truncate to bits<16>;
+    alternative operand 0 mem any : bits<16>;
+    implicit "ZF" flag write : bits<1>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form VERW_RM64 for VERW {
+    decoder "Verw_r64m16";
+    family legacy;
+    modes(64);
+    lowering privileged_system;
+    operand 0 read rm gpr : bits<64> value truncate to bits<16>;
+    alternative operand 0 mem any : bits<16>;
+    implicit "ZF" flag write : bits<1>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+
+// LFS/LSS read an offset:selector pair from one memory location: 16:16, 16:32,
+// or 16:64, so the source is 32, 48, or 80 bits wide.
+form LFS_R16 for LFS {
+    decoder "Lfs_r16_m1616";
+    family legacy;
+    modes(16, 32, 64);
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read mem any : bits<32>;
+    implicit "FS" reg write segment : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form LFS_R32 for LFS {
+    decoder "Lfs_r32_m1632";
+    family legacy;
+    modes(16, 32, 64);
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read mem any : bits<48>;
+    implicit "FS" reg write segment : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form LFS_R64 for LFS {
+    decoder "Lfs_r64_m1664";
+    family legacy;
+    modes(64);
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read mem any : bits<80>;
+    implicit "FS" reg write segment : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form LSS_R16 for LSS {
+    decoder "Lss_r16_m1616";
+    family legacy;
+    modes(16, 32, 64);
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read mem any : bits<32>;
+    implicit "SS" reg write segment : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form LSS_R32 for LSS {
+    decoder "Lss_r32_m1632";
+    family legacy;
+    modes(16, 32, 64);
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read mem any : bits<48>;
+    implicit "SS" reg write segment : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form LSS_R64 for LSS {
+    decoder "Lss_r64_m1664";
+    family legacy;
+    modes(64);
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read mem any : bits<80>;
+    implicit "SS" reg write segment : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+// LDS/LES are invalid in 64-bit mode, where C5h/C4h are the VEX escapes; LGS
+// keeps its 0F B5 encoding in every mode.
+form LDS_R16 for LDS {
+    decoder "Lds_r16_m1616";
+    family legacy;
+    modes(16, 32);
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read mem any : bits<32>;
+    implicit "DS" reg write segment : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form LDS_R32 for LDS {
+    decoder "Lds_r32_m1632";
+    family legacy;
+    modes(16, 32);
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read mem any : bits<48>;
+    implicit "DS" reg write segment : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form LES_R16 for LES {
+    decoder "Les_r16_m1616";
+    family legacy;
+    modes(16, 32);
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read mem any : bits<32>;
+    implicit "ES" reg write segment : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form LES_R32 for LES {
+    decoder "Les_r32_m1632";
+    family legacy;
+    modes(16, 32);
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read mem any : bits<48>;
+    implicit "ES" reg write segment : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form LGS_R16 for LGS {
+    decoder "Lgs_r16_m1616";
+    family legacy;
+    modes(16, 32, 64);
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read mem any : bits<32>;
+    implicit "GS" reg write segment : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form LGS_R32 for LGS {
+    decoder "Lgs_r32_m1632";
+    family legacy;
+    modes(16, 32, 64);
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read mem any : bits<48>;
+    implicit "GS" reg write segment : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form LGS_R64 for LGS {
+    decoder "Lgs_r64_m1664";
+    family legacy;
+    modes(64);
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read mem any : bits<80>;
+    implicit "GS" reg write segment : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+// ARPL is invalid in 64-bit mode, where 63h is MOVSXD. `Arpl_r32m16_r32` is
+// the same 16-bit operation under a 32-bit operand-size attribute; the decoder
+// adapter presents its register operands as the 16-bit registers ARPL reads and
+// writes, so both identities declare a 16-bit selector destination.
+form ARPL_RM16_R16 for ARPL {
+    decoder "Arpl_rm16_r16";
+    family legacy;
+    modes(32);
+    lowering system;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<16>;
+    implicit "ZF" flag write : bits<1>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form ARPL_R32M16_R32 for ARPL {
+    decoder "Arpl_r32m16_r32";
+    family legacy;
+    modes(32);
+    lowering system;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<16>;
+    implicit "ZF" flag write : bits<1>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+
+// PUSH/POP sreg. ES, CS, SS, and DS are invalid in 64-bit mode; FS and GS have
+// 16- and 64-bit slots there, and 16- and 32-bit slots elsewhere.
+form PUSHW_ES for PUSH_SREG {
+    decoder "Pushw_ES";
+    family legacy;
+    modes(16, 32);
+    lowering stack_push;
+    operand 0 read reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSHD_ES for PUSH_SREG {
+    decoder "Pushd_ES";
+    family legacy;
+    modes(16, 32);
+    lowering stack_push;
+    operand 0 read reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSHW_CS for PUSH_SREG {
+    decoder "Pushw_CS";
+    family legacy;
+    modes(16, 32);
+    lowering stack_push;
+    operand 0 read reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSHD_CS for PUSH_SREG {
+    decoder "Pushd_CS";
+    family legacy;
+    modes(16, 32);
+    lowering stack_push;
+    operand 0 read reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSHW_SS for PUSH_SREG {
+    decoder "Pushw_SS";
+    family legacy;
+    modes(16, 32);
+    lowering stack_push;
+    operand 0 read reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSHD_SS for PUSH_SREG {
+    decoder "Pushd_SS";
+    family legacy;
+    modes(16, 32);
+    lowering stack_push;
+    operand 0 read reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSHW_DS for PUSH_SREG {
+    decoder "Pushw_DS";
+    family legacy;
+    modes(16, 32);
+    lowering stack_push;
+    operand 0 read reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSHD_DS for PUSH_SREG {
+    decoder "Pushd_DS";
+    family legacy;
+    modes(16, 32);
+    lowering stack_push;
+    operand 0 read reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSHW_FS for PUSH_SREG {
+    decoder "Pushw_FS";
+    family legacy;
+    modes(16, 32, 64);
+    lowering stack_push;
+    operand 0 read reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSHD_FS for PUSH_SREG {
+    decoder "Pushd_FS";
+    family legacy;
+    modes(16, 32);
+    lowering stack_push;
+    operand 0 read reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSHQ_FS for PUSH_SREG {
+    decoder "Pushq_FS";
+    family legacy;
+    modes(64);
+    lowering stack_push;
+    operand 0 read reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSHW_GS for PUSH_SREG {
+    decoder "Pushw_GS";
+    family legacy;
+    modes(16, 32, 64);
+    lowering stack_push;
+    operand 0 read reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSHD_GS for PUSH_SREG {
+    decoder "Pushd_GS";
+    family legacy;
+    modes(16, 32);
+    lowering stack_push;
+    operand 0 read reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSHQ_GS for PUSH_SREG {
+    decoder "Pushq_GS";
+    family legacy;
+    modes(64);
+    lowering stack_push;
+    operand 0 read reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form POPW_ES for POP_SREG {
+    decoder "Popw_ES";
+    family legacy;
+    modes(16, 32);
+    lowering stack_pop;
+    operand 0 write reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+form POPD_ES for POP_SREG {
+    decoder "Popd_ES";
+    family legacy;
+    modes(16, 32);
+    lowering stack_pop;
+    operand 0 write reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+form POPW_SS for POP_SREG {
+    decoder "Popw_SS";
+    family legacy;
+    modes(16, 32);
+    lowering stack_pop;
+    operand 0 write reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+form POPD_SS for POP_SREG {
+    decoder "Popd_SS";
+    family legacy;
+    modes(16, 32);
+    lowering stack_pop;
+    operand 0 write reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+form POPW_DS for POP_SREG {
+    decoder "Popw_DS";
+    family legacy;
+    modes(16, 32);
+    lowering stack_pop;
+    operand 0 write reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+form POPD_DS for POP_SREG {
+    decoder "Popd_DS";
+    family legacy;
+    modes(16, 32);
+    lowering stack_pop;
+    operand 0 write reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+form POPW_FS for POP_SREG {
+    decoder "Popw_FS";
+    family legacy;
+    modes(16, 32, 64);
+    lowering stack_pop;
+    operand 0 write reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+form POPD_FS for POP_SREG {
+    decoder "Popd_FS";
+    family legacy;
+    modes(16, 32);
+    lowering stack_pop;
+    operand 0 write reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+form POPQ_FS for POP_SREG {
+    decoder "Popq_FS";
+    family legacy;
+    modes(64);
+    lowering stack_pop;
+    operand 0 write reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+form POPW_GS for POP_SREG {
+    decoder "Popw_GS";
+    family legacy;
+    modes(16, 32, 64);
+    lowering stack_pop;
+    operand 0 write reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+form POPD_GS for POP_SREG {
+    decoder "Popd_GS";
+    family legacy;
+    modes(16, 32);
+    lowering stack_pop;
+    operand 0 write reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+form POPQ_GS for POP_SREG {
+    decoder "Popq_GS";
+    family legacy;
+    modes(64);
+    lowering stack_pop;
+    operand 0 write reg segment : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}

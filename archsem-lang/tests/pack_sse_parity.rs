@@ -1,0 +1,500 @@
+//! Migration parity for the packed narrowing/saturation family.
+//!
+//! These routes reproduce the former `pack_body!`, `pack_sse!`, and
+//! `pack_avx!` streams from `archsem-x86/src/programs.rs`. The expected
+//! programs below intentionally spell out every `MicroOpRef`, including the
+//! 14-slot allocation (15 for the EVEX-broadcast VPACK{SS,US}DW routes), lane mapping, signed bounds, and terminal write form.
+
+use std::path::PathBuf;
+
+use archsem_core::display_sem_program;
+use archsem_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
+use archsem_core::CmpOp;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("archsem-lang is a direct workspace member")
+        .to_path_buf()
+}
+
+fn module_body(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n");
+    let offset = normalized
+        .find("//!")
+        .expect("generated module must contain a `//!` module doc comment");
+    normalized[offset..].to_string()
+}
+
+/// `ImmExprRef` nests by reference, and a `Lit` of a runtime value is not
+/// const-promotable, so these trees need process-lifetime storage to build on
+/// the 1.88 MSRV. The other parity tests use the same idiom.
+fn leak(expr: ImmExprRef<'static>) -> &'static ImmExprRef<'static> {
+    Box::leak(Box::new(expr))
+}
+
+macro_rules! pack_body {
+    (
+        $in_eb:expr,
+        $out_eb:expr,
+        $half:expr,
+        $half_mask:expr,
+        $log2half:expr,
+        $operand_mask:expr,
+        $lower_bound:expr,
+        $upper_bound:expr
+    ) => {
+        [
+            MicroOpRef::VExtract {
+                dst: 3,
+                vec: 0,
+                lane: ImmExprRef::Add(
+                    leak(ImmExprRef::Shr(
+                        leak(ImmExprRef::Sub(
+                            leak(ImmExprRef::Lane),
+                            leak(ImmExprRef::And(
+                                leak(ImmExprRef::Lane),
+                                leak(ImmExprRef::Lit($operand_mask)),
+                            )),
+                        )),
+                        leak(ImmExprRef::Lit(1)),
+                    )),
+                    leak(ImmExprRef::And(
+                        leak(ImmExprRef::Lane),
+                        leak(ImmExprRef::Lit($half_mask)),
+                    )),
+                ),
+                elem_bits: ImmExprRef::Lit($in_eb),
+            },
+            MicroOpRef::VExtract {
+                dst: 4,
+                vec: 1,
+                lane: ImmExprRef::Add(
+                    leak(ImmExprRef::Shr(
+                        leak(ImmExprRef::Sub(
+                            leak(ImmExprRef::Lane),
+                            leak(ImmExprRef::And(
+                                leak(ImmExprRef::Lane),
+                                leak(ImmExprRef::Lit($operand_mask)),
+                            )),
+                        )),
+                        leak(ImmExprRef::Lit(1)),
+                    )),
+                    leak(ImmExprRef::And(
+                        leak(ImmExprRef::Lane),
+                        leak(ImmExprRef::Lit($half_mask)),
+                    )),
+                ),
+                elem_bits: ImmExprRef::Lit($in_eb),
+            },
+            MicroOpRef::Const {
+                dst: 5,
+                val: ImmExprRef::Xor(
+                    leak(ImmExprRef::Shr(
+                        leak(ImmExprRef::And(
+                            leak(ImmExprRef::Lane),
+                            leak(ImmExprRef::Lit($half)),
+                        )),
+                        leak(ImmExprRef::Lit($log2half)),
+                    )),
+                    leak(ImmExprRef::Lit(1)),
+                ),
+                w: ImmExprRef::Lit(1),
+            },
+            MicroOpRef::Select {
+                dst: 6,
+                cond: 5,
+                a: 3,
+                b: 4,
+            },
+            MicroOpRef::Cmp {
+                dst: 8,
+                op: CmpOp::SGt,
+                a: 6,
+                b: 7,
+            },
+            MicroOpRef::Select {
+                dst: 9,
+                cond: 8,
+                a: 7,
+                b: 6,
+            },
+            MicroOpRef::Cmp {
+                dst: 11,
+                op: CmpOp::SLt,
+                a: 9,
+                b: 10,
+            },
+            MicroOpRef::Select {
+                dst: 12,
+                cond: 11,
+                a: 10,
+                b: 9,
+            },
+            MicroOpRef::Trunc {
+                dst: 13,
+                a: 12,
+                w: ImmExprRef::Lit($out_eb),
+            },
+            MicroOpRef::VInsert {
+                dst: 2,
+                vec: 2,
+                elem: 13,
+                lane: ImmExprRef::Lane,
+            },
+        ]
+    };
+}
+
+/// The nine lane constants one PACK* route is built from. Named fields
+/// because every one of them is an `i64`, so a positional swap between,
+/// say, `half_mask` and `operand_mask` would silently build a different
+/// expected program and still compile.
+struct PackShape {
+    in_eb: i64,
+    out_eb: i64,
+    half: i64,
+    half_mask: i64,
+    log2half: i64,
+    operand_mask: i64,
+    lower_bound: i64,
+    upper_bound: i64,
+    lanes: i64,
+}
+
+fn pack_sse(request: PackShape) -> String {
+    let PackShape {
+        in_eb,
+        out_eb,
+        half,
+        half_mask,
+        log2half,
+        operand_mask,
+        lower_bound,
+        upper_bound,
+        lanes,
+    } = request;
+
+    let body = pack_body!(
+        in_eb,
+        out_eb,
+        half,
+        half_mask,
+        log2half,
+        operand_mask,
+        lower_bound,
+        upper_bound
+    );
+    let ops = [
+        MicroOpRef::ReadOp {
+            dst: 0,
+            op: 0,
+            w: ImmExprRef::Lit(128),
+        },
+        MicroOpRef::ReadOp {
+            dst: 1,
+            op: 1,
+            w: ImmExprRef::Lit(128),
+        },
+        MicroOpRef::Const {
+            dst: 2,
+            val: ImmExprRef::Lit(0),
+            w: ImmExprRef::Lit(128),
+        },
+        // Lane-independent saturation bounds, hoisted out of the loop.
+        MicroOpRef::Const {
+            dst: 7,
+            val: ImmExprRef::Lit(upper_bound),
+            w: ImmExprRef::Lit(in_eb),
+        },
+        MicroOpRef::Const {
+            dst: 10,
+            val: ImmExprRef::Lit(lower_bound),
+            w: ImmExprRef::Lit(in_eb),
+        },
+        MicroOpRef::Unroll {
+            count: ImmExprRef::Lit(lanes),
+            body: &body,
+        },
+        MicroOpRef::WriteOp { op: 0, src: 2 },
+        MicroOpRef::Return(EffectSpecRef::FallThrough),
+    ];
+    format!("{}", display_sem_program(&SemProgramRef::new(14, &ops)))
+}
+
+/// The VEX sibling of [`PackShape`]: same nine-constant shape, except a
+/// 256-bit route derives its lane count from `log2_out_eb` rather than
+/// carrying `lanes` directly. Named fields for the same reason.
+struct PackAvxShape {
+    in_eb: i64,
+    out_eb: i64,
+    log2_out_eb: i64,
+    half: i64,
+    half_mask: i64,
+    log2half: i64,
+    operand_mask: i64,
+    lower_bound: i64,
+    upper_bound: i64,
+    /// EVEX `{1toN}` routes (VPACK{SS,US}DW) read the rm source through a
+    /// `has_broadcast` split that needs a fifteenth slot for the scalar.
+    broadcast: bool,
+}
+
+fn pack_avx(request: PackAvxShape) -> String {
+    let PackAvxShape {
+        in_eb,
+        out_eb,
+        log2_out_eb,
+        half,
+        half_mask,
+        log2half,
+        operand_mask,
+        lower_bound,
+        upper_bound,
+        broadcast,
+    } = request;
+
+    let body = pack_body!(
+        in_eb,
+        out_eb,
+        half,
+        half_mask,
+        log2half,
+        operand_mask,
+        lower_bound,
+        upper_bound
+    );
+    let lanes = ImmExprRef::Shr(
+        leak(ImmExprRef::OperandWidth(0)),
+        leak(ImmExprRef::Lit(log2_out_eb)),
+    );
+    let plain = [MicroOpRef::ReadOp {
+        dst: 1,
+        op: 2,
+        w: ImmExprRef::OperandWidth(0),
+    }];
+    // EVEX `{1toN}`: one input-width element splat across the input lanes.
+    let splat = [
+        MicroOpRef::ReadOp {
+            dst: 14,
+            op: 2,
+            w: ImmExprRef::Lit(in_eb),
+        },
+        MicroOpRef::VBroadcast {
+            dst: 1,
+            scalar: 14,
+            elem_bits: ImmExprRef::Lit(in_eb),
+            lanes: ImmExprRef::Shr(
+                leak(ImmExprRef::OperandWidth(0)),
+                leak(ImmExprRef::Add(
+                    leak(ImmExprRef::Lit(log2_out_eb)),
+                    leak(ImmExprRef::Lit(1)),
+                )),
+            ),
+        },
+    ];
+    let src1 = if broadcast {
+        MicroOpRef::StaticIf {
+            pred: BuildPred::HasBroadcast,
+            then: &splat,
+            els: &plain,
+        }
+    } else {
+        plain[0]
+    };
+    let ops = [
+        MicroOpRef::ReadOp {
+            dst: 0,
+            op: 1,
+            w: ImmExprRef::OperandWidth(0),
+        },
+        src1,
+        MicroOpRef::Const {
+            dst: 2,
+            val: ImmExprRef::Lit(0),
+            w: ImmExprRef::OperandWidth(0),
+        },
+        // Lane-independent saturation bounds, hoisted out of the loop.
+        MicroOpRef::Const {
+            dst: 7,
+            val: ImmExprRef::Lit(upper_bound),
+            w: ImmExprRef::Lit(in_eb),
+        },
+        MicroOpRef::Const {
+            dst: 10,
+            val: ImmExprRef::Lit(lower_bound),
+            w: ImmExprRef::Lit(in_eb),
+        },
+        MicroOpRef::Unroll {
+            count: lanes,
+            body: &body,
+        },
+        MicroOpRef::WriteMasked {
+            op: 0,
+            src: 2,
+            elem_bits: ImmExprRef::Lit(out_eb),
+            lanes,
+        },
+        MicroOpRef::Return(EffectSpecRef::FallThrough),
+    ];
+    let slots = if broadcast { 15 } else { 14 };
+    format!("{}", display_sem_program(&SemProgramRef::new(slots, &ops)))
+}
+
+#[test]
+fn pack_sse_asem_reproduces_checked_in_module() {
+    let root = repo_root();
+    let source = std::fs::read_to_string(root.join("semantics/x86/pack_sse.asem"))
+        .expect("read pack_sse.asem");
+    let checked_in =
+        std::fs::read_to_string(root.join("archsem-x86/src/generated/pack_sse_programs.rs"))
+            .expect("read pack_sse_programs.rs");
+
+    let generated = archsem_lang::compile_to_rust("pack_sse.asem", &source)
+        .unwrap_or_else(|d| panic!("pack_sse.asem must compile:\n{}", d.render()));
+    assert_eq!(
+        module_body(&generated),
+        module_body(&checked_in),
+        "generated pack_sse module diverges; regenerate with archsemc build --emit rust --write"
+    );
+}
+
+#[test]
+fn each_route_is_the_exact_packed_narrowing_structure() {
+    let root = repo_root();
+    let source = std::fs::read_to_string(root.join("semantics/x86/pack_sse.asem"))
+        .expect("read pack_sse.asem");
+    let unit = archsem_lang::compile("pack_sse.asem", &source)
+        .unwrap_or_else(|d| panic!("pack_sse.asem must compile:\n{}", d.render()));
+
+    for (route, expected) in [
+        (
+            "PACKSSWB",
+            pack_sse(PackShape {
+                in_eb: 16,
+                out_eb: 8,
+                half: 8,
+                half_mask: 7,
+                log2half: 3,
+                operand_mask: 15,
+                lower_bound: -128,
+                upper_bound: 127,
+                lanes: 16,
+            }),
+        ),
+        (
+            "PACKSSDW",
+            pack_sse(PackShape {
+                in_eb: 32,
+                out_eb: 16,
+                half: 4,
+                half_mask: 3,
+                log2half: 2,
+                operand_mask: 7,
+                lower_bound: -32768,
+                upper_bound: 32767,
+                lanes: 8,
+            }),
+        ),
+        (
+            "PACKUSWB",
+            pack_sse(PackShape {
+                in_eb: 16,
+                out_eb: 8,
+                half: 8,
+                half_mask: 7,
+                log2half: 3,
+                operand_mask: 15,
+                lower_bound: 0,
+                upper_bound: 255,
+                lanes: 16,
+            }),
+        ),
+        (
+            "PACKUSDW",
+            pack_sse(PackShape {
+                in_eb: 32,
+                out_eb: 16,
+                half: 4,
+                half_mask: 3,
+                log2half: 2,
+                operand_mask: 7,
+                lower_bound: 0,
+                upper_bound: 65535,
+                lanes: 8,
+            }),
+        ),
+        (
+            "VPACKSSWB",
+            pack_avx(PackAvxShape {
+                in_eb: 16,
+                out_eb: 8,
+                log2_out_eb: 3,
+                half: 8,
+                half_mask: 7,
+                log2half: 3,
+                operand_mask: 15,
+                lower_bound: -128,
+                upper_bound: 127,
+                broadcast: false,
+            }),
+        ),
+        (
+            "VPACKSSDW",
+            pack_avx(PackAvxShape {
+                in_eb: 32,
+                out_eb: 16,
+                log2_out_eb: 4,
+                half: 4,
+                half_mask: 3,
+                log2half: 2,
+                operand_mask: 7,
+                lower_bound: -32768,
+                upper_bound: 32767,
+                broadcast: true,
+            }),
+        ),
+        (
+            "VPACKUSWB",
+            pack_avx(PackAvxShape {
+                in_eb: 16,
+                out_eb: 8,
+                log2_out_eb: 3,
+                half: 8,
+                half_mask: 7,
+                log2half: 3,
+                operand_mask: 15,
+                lower_bound: 0,
+                upper_bound: 255,
+                broadcast: false,
+            }),
+        ),
+        (
+            "VPACKUSDW",
+            pack_avx(PackAvxShape {
+                in_eb: 32,
+                out_eb: 16,
+                log2_out_eb: 4,
+                half: 4,
+                half_mask: 3,
+                log2half: 2,
+                operand_mask: 7,
+                lower_bound: 0,
+                upper_bound: 65535,
+                broadcast: true,
+            }),
+        ),
+    ] {
+        let program = unit
+            .programs
+            .iter()
+            .find(|program| program.route == route)
+            .unwrap_or_else(|| panic!("{route} present"));
+        assert_eq!(
+            format!("{}", display_sem_program(&program.program.as_program())),
+            expected,
+            "{route} is not the expected packed narrowing stream"
+        );
+    }
+    assert_eq!(unit.programs.len(), 8);
+}

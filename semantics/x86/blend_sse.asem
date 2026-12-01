@@ -1,0 +1,178 @@
+language asem 1.0;
+module x86.blend_sse;
+
+// Immediate SIMD blends. These templates reproduce the former blend_sse! and
+// blend_avx! streams from archsem-x86/src/programs.rs exactly, including the
+// seven allocated slots and the per-lane immediate selection.
+
+template blend_sse(elem_bits: width, lanes: width) {
+    let src1 = read operand 0 : bits<128>;
+    let src2 = read operand 1 : bits<128>;
+    let result = const 0 : bits<128>;
+    static for lane in 0 .. lanes {
+        let elem1 = vec_extract(src1, lane) : bits<elem_bits>;
+        let elem2 = vec_extract(src2, lane) : bits<elem_bits>;
+        let use_src2 = const and(shr(imm_of_operand(2), lane), 1) : bits<1>;
+        let selected = select(use_src2, elem2, elem1);
+        let result = vec_insert(result, selected, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template blend_avx(elem_bits: width, log2_lanes: width) {
+    let src1 = read operand 1 : bits<operand_width(0)>;
+    let src2 = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+        let elem1 = vec_extract(src1, lane) : bits<elem_bits>;
+        let elem2 = vec_extract(src2, lane) : bits<elem_bits>;
+        let use_src2 = const and(shr(imm_of_operand(3), lane), 1) : bits<1>;
+        let selected = select(use_src2, elem2, elem1);
+        let result = vec_insert(result, selected, lane);
+    }
+    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    finish fallthrough;
+}
+
+template blend_avx_word() {
+    let src1 = read operand 1 : bits<operand_width(0)>;
+    let src2 = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 4) {
+        let elem1 = vec_extract(src1, lane) : bits<16>;
+        let elem2 = vec_extract(src2, lane) : bits<16>;
+        let use_src2 = const and(shr(imm_of_operand(3), and(lane, 7)), 1) : bits<1>;
+        let selected = select(use_src2, elem2, elem1);
+        let result = vec_insert(result, selected, lane);
+    }
+    write masked operand 0 <- result lanes(16, shr(operand_width(0), 4));
+    finish fallthrough;
+}
+
+program PBLENDW route "PBLENDW" = blend_sse(16, 8);
+program BLENDPS route "BLENDPS" = blend_sse(32, 4);
+program BLENDPD route "BLENDPD" = blend_sse(64, 2);
+program VPBLENDD route "VPBLENDD" = blend_avx(32, 5);
+program VBLENDPS route "VBLENDPS" = blend_avx(32, 5);
+program VBLENDPD route "VBLENDPD" = blend_avx(64, 6);
+program VPBLENDW route "VPBLENDW" = blend_avx_word();
+
+form PBLENDW_XMM_XMMM128_IMM8 for PBLENDW {
+    decoder "Pblendw_xmm_xmmm128_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering blend;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form BLENDPS_XMM_XMMM128_IMM8 for BLENDPS {
+    decoder "Blendps_xmm_xmmm128_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering blend;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form BLENDPD_XMM_XMMM128_IMM8 for BLENDPD {
+    decoder "Blendpd_xmm_xmmm128_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering blend;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form VPBLENDD_XMM_XMM_XMMM128_IMM8 for VPBLENDD {
+    decoder "VEX_Vpblendd_xmm_xmm_xmmm128_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering blend;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+}
+form VPBLENDD_YMM_YMM_YMMM256_IMM8 for VPBLENDD {
+    decoder "VEX_Vpblendd_ymm_ymm_ymmm256_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering blend;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+}
+form VBLENDPS_XMM_XMM_XMMM128_IMM8 for VBLENDPS {
+    decoder "VEX_Vblendps_xmm_xmm_xmmm128_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering blend;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+}
+form VBLENDPS_YMM_YMM_YMMM256_IMM8 for VBLENDPS {
+    decoder "VEX_Vblendps_ymm_ymm_ymmm256_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering blend;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+}
+form VBLENDPD_XMM_XMM_XMMM128_IMM8 for VBLENDPD {
+    decoder "VEX_Vblendpd_xmm_xmm_xmmm128_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering blend;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+}
+form VBLENDPD_YMM_YMM_YMMM256_IMM8 for VBLENDPD {
+    decoder "VEX_Vblendpd_ymm_ymm_ymmm256_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering blend;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+}
+form VPBLENDW_XMM_XMM_XMMM128_IMM8 for VPBLENDW {
+    decoder "VEX_Vpblendw_xmm_xmm_xmmm128_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering blend;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+}
+form VPBLENDW_YMM_YMM_YMMM256_IMM8 for VPBLENDW {
+    decoder "VEX_Vpblendw_ymm_ymm_ymmm256_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering blend;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+}

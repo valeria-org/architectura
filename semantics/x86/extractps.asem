@@ -1,0 +1,94 @@
+language asem 1.0;
+module x86.extractps;
+
+// `EXTRACTPS` and its VEX alias share the explicit two-slot extract stream.
+//
+// The extracted lane is always 32 bits but the destination is not: `REX.W`
+// selects a 64-bit register destination, which takes the lane zero-extended.
+// The width comes from the operand rather than `dst_width`, because the memory
+// alternative is `m32` in both forms and so the instruction's dominant width
+// stays 32 even when the register destination is 64.
+template extractps() {
+    let src = read operand 1 : bits<128>;
+    let elem = vec_extract(src, and(imm_of_operand(2), 3)) : bits<32>;
+    let result = vec_resize unsigned(elem) from(32) lanes(operand_width(0), 1);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program EXTRACTPS route "EXTRACTPS" = extractps();
+program VEXTRACTPS route "VEXTRACTPS" = extractps();
+
+form EXTRACTPS_RM32_XMM_IMM8 for EXTRACTPS {
+    decoder "Extractps_rm32_xmm_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering extract_lane;
+    // The register realization is a 32-bit GPR write, which zeroes the 64-bit
+    // parent (the PEXTRD contract); the m32 alternative is the same width.
+    operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+
+form VEX_EXTRACTPS_RM32_XMM_IMM8 for VEXTRACTPS {
+    decoder "VEX_Vextractps_rm32_xmm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering extract_lane;
+    // The register realization is a 32-bit GPR write, which zeroes the 64-bit
+    // parent (the PEXTRD contract); the m32 alternative is the same width.
+    operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+
+// The `REX.W` destination forms. The lane is still 32 bits; the register
+// realization is a full 64-bit GPR write of the zero-extended lane, and the
+// `m32` alternative is unchanged.
+form EXTRACTPS_R64M32_XMM_IMM8 for EXTRACTPS {
+    decoder "Extractps_r64m32_xmm_imm8";
+    family legacy;
+    modes(64);
+    features(sse4_1);
+    lowering extract_lane;
+    operand 0 write rm gpr : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    alternative operand 0 mem any : bits<32>;
+}
+
+form VEX_EXTRACTPS_R64M32_XMM_IMM8 for VEXTRACTPS {
+    decoder "VEX_Vextractps_r64m32_xmm_imm8";
+    family vex;
+    modes(64);
+    features(avx);
+    lowering extract_lane;
+    operand 0 write rm gpr : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    alternative operand 0 mem any : bits<32>;
+}
+form EVEX_EXTRACTPS_RM32_XMM_IMM8 for VEXTRACTPS {
+    decoder "EVEX_Vextractps_rm32_xmm_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering extract_lane;
+    operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form EVEX_EXTRACTPS_R64M32_XMM_IMM8 for VEXTRACTPS {
+    decoder "EVEX_Vextractps_r64m32_xmm_imm8";
+    family evex;
+    modes(64);
+    features(avx512f);
+    lowering extract_lane;
+    operand 0 write rm gpr : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    alternative operand 0 mem any : bits<32>;
+}

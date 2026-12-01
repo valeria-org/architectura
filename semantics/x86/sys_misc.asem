@@ -1,0 +1,1175 @@
+language asem 1.0;
+module x86.sys_misc;
+import "registers.asem";
+import "choices.asem";
+
+fault DEBUG_TRAP = "#DB" trigger breakpoint class trap;
+
+// Remaining system and vendor-extension instructions: SERIALIZE, CLZERO,
+// ENQCMD/ENQCMDS, PTWRITE, INT1, HRESET, PCOMMIT, MCOMMIT, RDPRU, AMD LWP,
+// IA-64 JMPE, and the FRED returns ERETS/ERETU.
+
+// IA32_PASID: ENQCMD's process address-space identifier. #GP(0) when the
+// MSR's valid bit (31) is clear.
+opaque intrinsic ia32_pasid_state {
+    identity: "x86.ia32_pasid";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: may {
+        fault "#GP" trigger privileged class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// The enqueue store of ENQCMD: a 64-byte non-posted write to the enqueue
+// register at the destination (64-byte aligned, else #GP), completed by the
+// device with a success or retry response. The output is that retry status.
+opaque intrinsic enqcmd_store {
+    identity: "x86.enqcmd";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, value);
+    outputs: (predicate unknown);
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(1));
+            result: output(0);
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(512);
+            endian: little;
+            class: device;
+            volatility: volatile;
+            ordering: unordered;
+            atomicity: unknown;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// The enqueue store of ENQCMDS (CPL 0, else #GP).
+opaque intrinsic enqcmds_store {
+    identity: "x86.enqcmds";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, value);
+    outputs: (predicate unknown);
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(1));
+            result: output(0);
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(512);
+            endian: little;
+            class: device;
+            volatility: volatile;
+            ordering: unordered;
+            atomicity: unknown;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// PTWRITE r/m32|r/m64: when Intel PT packet generation with PTWRITE is
+// enabled, the operand is emitted as a PTW packet into the trace output (a
+// write to the PT output region, outside the program's addresses); otherwise
+// it has no effect.
+opaque intrinsic ptwrite_state {
+    identity: "x86.ptwrite";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: none;
+            data: (input(0));
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: debug;
+            volatility: volatile;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// HRESET imm8: EAX selects the processor history to reset (IA32_HRESET_ENABLE
+// gates each bit; an unsupported bit is #GP(0)). No register or flag changes.
+opaque intrinsic hreset_state {
+    identity: "x86.hreset";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: may {
+        fault "#GP" trigger privileged class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// PCOMMIT (withdrawn): makes prior stores to persistent memory durable.
+opaque intrinsic pcommit_state {
+    identity: "x86.pcommit";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// MCOMMIT (AMD): waits until all prior stores are committed to memory and
+// reports through CF whether an error was detected. No other flags are affected.
+opaque intrinsic mcommit_state {
+    identity: "x86.mcommit";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (predicate unknown);
+    registers: ();
+    memory: none;
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// RDPRU (AMD): ECX selects a processor register (0 MPERF, 1 APERF); returns
+// the 64-bit value in EDX:EAX (zero for an unsupported selector) and affects
+// no flags.
+opaque intrinsic rdpru_state {
+    identity: "x86.rdpru";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector);
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// LLWPCB r32/r64 (AMD LWP): loads the LWP control block address and enables
+// profiling with the configuration read from that block.
+opaque intrinsic llwpcb_state {
+    identity: "x86.llwpcb";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// SLWPCB r32/r64 (AMD LWP): flushes the processor's LWP state into the active
+// control block and returns its address (zero when LWP is disabled).
+opaque intrinsic slwpcb_state {
+    identity: "x86.slwpcb";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (value unknown);
+    registers: ();
+    memory: events {
+        event write {
+            address: output(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// LWPINS r, r/m32, imm32 (AMD LWP): inserts a programmed event record (the
+// VEX.vvvv register, r/m32 and imm32 as payload) into the LWP ring buffer.
+// CF reports whether the record was stored; no other flags are affected.
+opaque intrinsic lwpins_state {
+    identity: "x86.lwpins";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value, value, value);
+    outputs: (predicate unknown);
+    registers: ();
+    memory: events {
+        event write {
+            address: none;
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// LWPVAL r, r/m32, imm32 (AMD LWP): counts a programmed-value sample event and
+// stores a record into the ring buffer when its counter expires. Affects no flags.
+opaque intrinsic lwpval_state {
+    identity: "x86.lwpval";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value, value, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: none;
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// JMPE (Itanium IA-32 execution layer): transfers to the Itanium instruction
+// set at the target, leaving x86 execution. Every processor without IA-64
+// raises #UD instead, which is the declared fault.
+opaque intrinsic jmpe_transition {
+    identity: "x86.jmpe";
+    revision: 0;
+    reason: external_environment;
+    inputs: (control_target);
+    outputs: ();
+    registers: (all_architectural_state conservative_clobber);
+    memory: none;
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: indirect_jump input(0) mode dynamic;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, registers, faults, control);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// ERETS (FRED, CPL 0): returns through the FRED stack frame at RSP, restoring
+// RIP, CS, RFLAGS, RSP and SS from it (and SSP under supervisor shadow
+// stacks). Outputs: the return RIP and the restored RSP.
+opaque intrinsic erets_frame {
+    identity: "x86.erets";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: (control_target unknown, value unknown);
+    registers: (all_flags conservative_clobber, flag(DF) conservative_clobber, register(RFLAGS_CONTROL) : bits<64> conservative_clobber, register(CS) : bits<16> conservative_clobber, register(SS) : bits<16> conservative_clobber, register(SSP) : bits<64> conservative_clobber);
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: stack;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: return output(0);
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, registers, memory, faults, control);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// ERETU (FRED, CPL 0 to 3): the ERETS frame return into user mode, which also
+// swaps GS_BASE with IA32_KERNEL_GS_BASE and may return to compatibility mode.
+opaque intrinsic eretu_frame {
+    identity: "x86.eretu";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: (control_target unknown, value unknown);
+    registers: (all_flags conservative_clobber, flag(DF) conservative_clobber, register(RFLAGS_CONTROL) : bits<64> conservative_clobber, register(CS) : bits<16> conservative_clobber, register(SS) : bits<16> conservative_clobber, register(SSP) : bits<64> conservative_clobber, register(GS_BASE) : bits<64> conservative_clobber, register(KERNEL_GS_BASE) : bits<64> conservative_clobber);
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: stack;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: return output(0);
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, registers, memory, faults, control);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// SERIALIZE: a full serializing fence. Every prior instruction completes,
+// every buffered write drains, and the next instruction is fetched only
+// afterwards (SDM Vol. 3A §9.3), with no register, flag, or memory effect.
+template serialize() {
+    fence combined sequentially_consistent all completion synchronize_instruction_stream;
+    finish fallthrough;
+}
+
+// CLZERO (AMD): writes zero to every byte of the cache line containing the
+// address in rAX (address size; DS, overridable). The line is the CLFLUSH line
+// of CPUID Fn0000_0001_EBX[15:8] (in 8-byte units): a power of two from 8 to
+// 1024 bytes. Its log2 minus 3 is the declared implementation-defined machine
+// choice key 9250, so the zeroed span is exactly the line containing rAX, its
+// base aligned down to the line size. The stores are ordinary weakly-ordered
+// stores, each of which can fault like any write.
+template clzero() {
+    let address = read reg RAX : bits<addr_width>;
+    let line_code = choose CLZERO_LINE_CODE;
+    let line_code_wide = zext(line_code) : bits<addr_width>;
+    let three = const 3 : bits<addr_width>;
+    let line_log2 = binop add(line_code_wide, three) : bits<addr_width>;
+    // 3..10 already; the mask states the bound the verifier needs to prove the
+    // shift count below the narrowest (16-bit) address width.
+    let shift_mask = const 15 : bits<addr_width>;
+    let line_shift = binop and(line_log2, shift_mask) : bits<addr_width>;
+    let one = const 1 : bits<addr_width>;
+    let line_bytes = binop shl(one, line_shift) : bits<addr_width>;
+    let line_mask = unop neg(line_bytes) : bits<addr_width>;
+    let line_base = binop and(address, line_mask) : bits<addr_width>;
+    let zero = const 0 : bits<64>;
+    static for chunk in 0 .. 128 {
+        let offset = const mul(chunk, 8) : bits<addr_width>;
+        let in_line = cmp ult(offset, line_bytes);
+        let target = binop add(line_base, offset) : bits<addr_width>;
+        store_cond(target, zero, in_line);
+    }
+    finish fallthrough;
+}
+
+// ENQCMD r, m512: the 64-byte command is an ordinary load of the source; its
+// low doubleword is replaced by IA32_PASID[19:0] with bits 31:20 cleared
+// (`(SRC & ~FFFFFFFFH) | (IA32_PASID & FFFFFH)`), and the result is the
+// enqueue store to the address in the register operand (address size, ES).
+// ZF reports the device's retry response; every other flag is cleared.
+template enqcmd() {
+    let destination = read operand 0 : bits<operand_width(0)>;
+    let command = read operand 1 : bits<512>;
+    opaque (pasid) = ia32_pasid_state() : bits<32>;
+    let pasid_mask = const 1048575 : bits<32>;
+    let pasid_field = binop and(pasid, pasid_mask) : bits<32>;
+    let dword_shift = const 32 : bits<512>;
+    let upper = binop lshr(command, dword_shift) : bits<512>;
+    let upper_in_place = binop shl(upper, dword_shift) : bits<512>;
+    let pasid_wide = zext(pasid_field) : bits<512>;
+    let written = binop or(upper_in_place, pasid_wide) : bits<512>;
+    opaque (retry) = enqcmd_store(destination, written) : bits<1>;
+    flags {
+        zero      <- retry;
+        carry     <- 0;
+        sign      <- 0;
+        parity    <- 0;
+        overflow  <- 0;
+        aux_carry <- 0;
+    }
+    finish fallthrough;
+}
+
+// ENQCMDS: the command is written unchanged (`DEST := SRC`).
+template enqcmds() {
+    let destination = read operand 0 : bits<operand_width(0)>;
+    let command = read operand 1 : bits<512>;
+    opaque (retry) = enqcmds_store(destination, command) : bits<1>;
+    flags {
+        zero      <- retry;
+        carry     <- 0;
+        sign      <- 0;
+        parity    <- 0;
+        overflow  <- 0;
+        aux_carry <- 0;
+    }
+    finish fallthrough;
+}
+
+template ptwrite() {
+    let value = read operand 0 : bits<operand_width(0)>;
+    opaque () = ptwrite_state(value) : bits<1>;
+    finish fallthrough;
+}
+
+// INT1 (ICEBP, F1): a #DB trap delivered through vector 1 after the
+// instruction, like INT3 through vector 3 (it is not subject to the IDT gate
+// DPL check that INT n is).
+template int1() {
+    trap DEBUG_TRAP payload vector implicit(1) : bits<8>;
+}
+
+template hreset() {
+    let request = read reg RAX : bits<32>;
+    opaque () = hreset_state(request) : bits<1>;
+    finish fallthrough;
+}
+
+template pcommit() {
+    opaque () = pcommit_state() : bits<1>;
+    finish fallthrough;
+}
+
+template mcommit() {
+    opaque (failed) = mcommit_state() : bits<1>;
+    write flag carry <- failed;
+    finish fallthrough;
+}
+
+// RDPRU: EDX:EAX <- the selected register; affects no flags.
+template rdpru() {
+    let selector = read reg RCX : bits<32>;
+    opaque (value) = rdpru_state(selector) : bits<64>;
+    let low = trunc(value) : bits<32>;
+    let half_shift = const 32 : bits<64>;
+    let high_wide = binop lshr(value, half_shift) : bits<64>;
+    let high = trunc(high_wide) : bits<32>;
+    write reg RAX <- low : bits<32>;
+    write reg RDX <- high : bits<32>;
+    finish fallthrough;
+}
+
+template llwpcb() {
+    let control_block = read operand 0 : bits<operand_width(0)>;
+    opaque () = llwpcb_state(control_block) : bits<1>;
+    finish fallthrough;
+}
+
+template slwpcb() {
+    opaque (control_block) = slwpcb_state() : bits<operand_width(0)>;
+    write operand 0 <- control_block;
+    finish fallthrough;
+}
+
+template lwpins() {
+    let data2 = read operand 0 : bits<operand_width(0)>;
+    let data1 = read operand 1 : bits<32>;
+    let flags_imm = read operand 2 : bits<32>;
+    opaque (not_stored) = lwpins_state(data2, data1, flags_imm) : bits<1>;
+    write flag carry <- not_stored;
+    finish fallthrough;
+}
+
+template lwpval() {
+    let data2 = read operand 0 : bits<operand_width(0)>;
+    let data1 = read operand 1 : bits<32>;
+    let flags_imm = read operand 2 : bits<32>;
+    opaque () = lwpval_state(data2, data1, flags_imm) : bits<1>;
+    finish fallthrough;
+}
+
+template jmpe() {
+    static if operand_is_immediate(0) {
+        let target = const imm_of_operand(0) : bits<addr_width>;
+    } else {
+        let target = read operand 0 : bits<addr_width>;
+    }
+    opaque () = jmpe_transition(target) : bits<1>;
+    jump indirect(target) mode dynamic;
+}
+
+template erets() {
+    let stack_pointer = read reg RSP : bits<64>;
+    opaque (target, new_stack_pointer) = erets_frame(stack_pointer) : bits<64>;
+    write reg RSP <- new_stack_pointer : bits<64>;
+    return target mode dynamic;
+}
+
+template eretu() {
+    let stack_pointer = read reg RSP : bits<64>;
+    opaque (target, new_stack_pointer) = eretu_frame(stack_pointer) : bits<64>;
+    write reg RSP <- new_stack_pointer : bits<64>;
+    return target mode dynamic;
+}
+
+program SERIALIZE route "SERIALIZE" = serialize();
+program CLZERO route "CLZERO" = clzero();
+program ENQCMD route "ENQCMD" = enqcmd();
+program ENQCMDS route "ENQCMDS" = enqcmds();
+program PTWRITE route "PTWRITE" = ptwrite();
+program INT1 route "INT1" = int1();
+program HRESET route "HRESET" = hreset();
+program PCOMMIT route "PCOMMIT" = pcommit();
+program MCOMMIT route "MCOMMIT" = mcommit();
+program RDPRU route "RDPRU" = rdpru();
+program LLWPCB route "LLWPCB" = llwpcb();
+program SLWPCB route "SLWPCB" = slwpcb();
+program LWPINS route "LWPINS" = lwpins();
+program LWPVAL route "LWPVAL" = lwpval();
+program JMPE route "JMPE" = jmpe();
+program ERETS route "ERETS" = erets();
+program ERETU route "ERETU" = eretu();
+
+// INT1 (ICEBP, F1) has no explicit operand: the #DB trap is its whole effect.
+form INT1 for INT1 {
+    decoder "Int1";
+    family legacy;
+    modes(16, 32, 64);
+    lowering trap;
+}
+
+// JMPE leaves x86 execution for the IA-64 instruction set (every other processor
+// raises #UD), conservatively clobbering all architectural state. The target is
+// a register/memory operand or an absolute -- not IP-relative -- displacement.
+form JMPE_RM16 for JMPE {
+    decoder "Jmpe_rm16";
+    family legacy;
+    modes(16, 32);
+    features(ia64);
+    lowering control_transfer;
+    operand 0 read rm gpr : bits<16>;
+    memory operand 0 read may_fault may_alias nonatomic;
+    implicit "ARCHITECTURAL_STATE" state read_write;
+}
+
+form JMPE_RM32 for JMPE {
+    decoder "Jmpe_rm32";
+    family legacy;
+    modes(16, 32);
+    features(ia64);
+    lowering control_transfer;
+    operand 0 read rm gpr : bits<32>;
+    memory operand 0 read may_fault may_alias nonatomic;
+    implicit "ARCHITECTURAL_STATE" state read_write;
+}
+
+form JMPE_DISP16 for JMPE {
+    decoder "Jmpe_disp16";
+    family legacy;
+    modes(16, 32);
+    features(ia64);
+    lowering control_transfer;
+    operand 0 read imm any : bits<16>;
+    implicit "ARCHITECTURAL_STATE" state read_write;
+}
+
+form JMPE_DISP32 for JMPE {
+    decoder "Jmpe_disp32";
+    family legacy;
+    modes(16, 32);
+    features(ia64);
+    lowering control_transfer;
+    operand 0 read imm any : bits<32>;
+    implicit "ARCHITECTURAL_STATE" state read_write;
+}
+
+// MCOMMIT reports through CF; no other flags are affected.
+form MCOMMIT for MCOMMIT {
+    decoder "Mcommit";
+    family legacy;
+    modes(16, 32, 64);
+    features(mcommit);
+    lowering system;
+    implicit "CF" flag write : bits<1>;
+}
+
+// CLZERO's address-size variants: rAX at the address size names the zeroed
+// cache line. The 16-bit address size is reachable only where 16 bits is the
+// default or 67h selects it; a 32-bit address size is reachable in every mode.
+form CLZERO_W for CLZERO {
+    decoder "Clzerow";
+    family legacy;
+    modes(16, 32);
+    features(clzero);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "DEST" memory write;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+}
+
+form CLZERO_D for CLZERO {
+    decoder "Clzerod";
+    family legacy;
+    modes(16, 32, 64);
+    features(clzero);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "DEST" memory write;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+}
+
+form CLZERO_Q for CLZERO {
+    decoder "Clzeroq";
+    family legacy;
+    modes(64);
+    features(clzero);
+    lowering system;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "DEST" memory write;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+}
+
+// RDPRU: ECX selects the register, EDX:EAX receive it; affects no flags.
+form RDPRU for RDPRU {
+    decoder "Rdpru";
+    family legacy;
+    modes(16, 32, 64);
+    features(rdpru);
+    lowering system;
+    implicit "RAX" reg write gpr : bits<32>;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "RDX" reg write gpr : bits<32>;
+}
+
+form PTWRITE_RM32 for PTWRITE {
+    decoder "Ptwrite_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(ptwrite);
+    lowering system;
+    operand 0 read rm gpr : bits<32>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+
+form PTWRITE_RM64 for PTWRITE {
+    decoder "Ptwrite_rm64";
+    family legacy;
+    modes(64);
+    features(ptwrite);
+    lowering system;
+    operand 0 read rm gpr : bits<64>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+
+form PCOMMIT for PCOMMIT {
+    decoder "Pcommit";
+    family legacy;
+    modes(16, 32, 64);
+    features(pcommit);
+    lowering system;
+}
+
+// ENQCMD/ENQCMDS: the register operand holds the enqueue-register address and is
+// 16, 32, or 64 bits wide with the address size; the command is a 64-byte memory
+// operand. The 64-byte device store is the implicit DEST, ZF reports a retry and
+// the other status flags are cleared.
+form ENQCMDS_R16_M512 for ENQCMDS {
+    decoder "Enqcmds_r16_m512";
+    family legacy;
+    modes(16, 32);
+    features(enqcmd);
+    lowering system;
+    operand 0 read reg gpr : bits<16>;
+    operand 1 read mem any : bits<512>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "DEST" memory write : bits<512>;
+    memory implicit "DEST" write may_fault volatile atomic;
+    implicit "ZF" flag write : bits<1>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+}
+
+form ENQCMDS_R32_M512 for ENQCMDS {
+    decoder "Enqcmds_r32_m512";
+    family legacy;
+    modes(16, 32, 64);
+    features(enqcmd);
+    lowering system;
+    operand 0 read reg gpr : bits<32>;
+    operand 1 read mem any : bits<512>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "DEST" memory write : bits<512>;
+    memory implicit "DEST" write may_fault volatile atomic;
+    implicit "ZF" flag write : bits<1>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+}
+
+form ENQCMDS_R64_M512 for ENQCMDS {
+    decoder "Enqcmds_r64_m512";
+    family legacy;
+    modes(64);
+    features(enqcmd);
+    lowering system;
+    operand 0 read reg gpr : bits<64>;
+    operand 1 read mem any : bits<512>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "DEST" memory write : bits<512>;
+    memory implicit "DEST" write may_fault volatile atomic;
+    implicit "ZF" flag write : bits<1>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+}
+
+form ENQCMD_R16_M512 for ENQCMD {
+    decoder "Enqcmd_r16_m512";
+    family legacy;
+    modes(16, 32);
+    features(enqcmd);
+    lowering system;
+    operand 0 read reg gpr : bits<16>;
+    operand 1 read mem any : bits<512>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "IA32_PASID" state read : bits<32>;
+    implicit "DEST" memory write : bits<512>;
+    memory implicit "DEST" write may_fault volatile atomic;
+    implicit "ZF" flag write : bits<1>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+}
+
+form ENQCMD_R32_M512 for ENQCMD {
+    decoder "Enqcmd_r32_m512";
+    family legacy;
+    modes(16, 32, 64);
+    features(enqcmd);
+    lowering system;
+    operand 0 read reg gpr : bits<32>;
+    operand 1 read mem any : bits<512>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "IA32_PASID" state read : bits<32>;
+    implicit "DEST" memory write : bits<512>;
+    memory implicit "DEST" write may_fault volatile atomic;
+    implicit "ZF" flag write : bits<1>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+}
+
+form ENQCMD_R64_M512 for ENQCMD {
+    decoder "Enqcmd_r64_m512";
+    family legacy;
+    modes(64);
+    features(enqcmd);
+    lowering system;
+    operand 0 read reg gpr : bits<64>;
+    operand 1 read mem any : bits<512>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "IA32_PASID" state read : bits<32>;
+    implicit "DEST" memory write : bits<512>;
+    memory implicit "DEST" write may_fault volatile atomic;
+    implicit "ZF" flag write : bits<1>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+}
+
+// AMD LWP. LLWPCB reads the control block the register addresses; SLWPCB flushes
+// the LWP state into the active block and returns its address; LWPINS/LWPVAL
+// store event records into the ring buffer (LWPINS reports through CF), with
+// the status flags otherwise a conservative clobber.
+form LLWPCB_R32 for LLWPCB {
+    decoder "XOP_Llwpcb_r32";
+    family xop;
+    modes(32, 64);
+    features(lwp);
+    lowering system;
+    operand 0 read reg gpr : bits<32>;
+    implicit "LWPCB" memory read;
+    memory implicit "LWPCB" read may_fault may_alias nonatomic;
+}
+
+form LLWPCB_R64 for LLWPCB {
+    decoder "XOP_Llwpcb_r64";
+    family xop;
+    modes(64);
+    features(lwp);
+    lowering system;
+    operand 0 read reg gpr : bits<64>;
+    implicit "LWPCB" memory read;
+    memory implicit "LWPCB" read may_fault may_alias nonatomic;
+}
+
+form SLWPCB_R32 for SLWPCB {
+    decoder "XOP_Slwpcb_r32";
+    family xop;
+    modes(32, 64);
+    features(lwp);
+    lowering system;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    implicit "LWPCB" memory write;
+    memory implicit "LWPCB" write may_fault may_alias nonatomic;
+}
+
+form SLWPCB_R64 for SLWPCB {
+    decoder "XOP_Slwpcb_r64";
+    family xop;
+    modes(64);
+    features(lwp);
+    lowering system;
+    operand 0 write reg gpr : bits<64>;
+    implicit "LWPCB" memory write;
+    memory implicit "LWPCB" write may_fault may_alias nonatomic;
+}
+
+form LWPINS_R32_RM32_IMM32 for LWPINS {
+    decoder "XOP_Lwpins_r32_rm32_imm32";
+    family xop;
+    modes(32, 64);
+    features(lwp);
+    lowering system;
+    operand 0 read reg gpr : bits<32>;
+    operand 1 read rm gpr : bits<32>;
+    operand 2 read imm any : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "RING_BUFFER" memory write;
+    memory implicit "RING_BUFFER" write may_fault may_alias nonatomic;
+    implicit "CF" flag write : bits<1>;
+}
+
+form LWPINS_R64_RM32_IMM32 for LWPINS {
+    decoder "XOP_Lwpins_r64_rm32_imm32";
+    family xop;
+    modes(64);
+    features(lwp);
+    lowering system;
+    operand 0 read reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<32>;
+    operand 2 read imm any : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "RING_BUFFER" memory write;
+    memory implicit "RING_BUFFER" write may_fault may_alias nonatomic;
+    implicit "CF" flag write : bits<1>;
+}
+
+form LWPVAL_R32_RM32_IMM32 for LWPVAL {
+    decoder "XOP_Lwpval_r32_rm32_imm32";
+    family xop;
+    modes(32, 64);
+    features(lwp);
+    lowering system;
+    operand 0 read reg gpr : bits<32>;
+    operand 1 read rm gpr : bits<32>;
+    operand 2 read imm any : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "RING_BUFFER" memory write;
+    memory implicit "RING_BUFFER" write may_fault may_alias nonatomic;
+}
+
+form LWPVAL_R64_RM32_IMM32 for LWPVAL {
+    decoder "XOP_Lwpval_r64_rm32_imm32";
+    family xop;
+    modes(64);
+    features(lwp);
+    lowering system;
+    operand 0 read reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<32>;
+    operand 2 read imm any : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "RING_BUFFER" memory write;
+    memory implicit "RING_BUFFER" write may_fault may_alias nonatomic;
+}
+
+form SERIALIZE for SERIALIZE {
+    decoder "Serialize";
+    family legacy;
+    modes(16, 32, 64);
+    features(serialize);
+    lowering fence_seq_cst;
+}
+
+// HRESET ignores its encoded imm8 operand; EAX selects the history components to reset.
+form HRESET_IMM8 for HRESET @allow(form_mismatch) {
+    decoder "Hreset_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(hreset);
+    lowering system;
+    operand 0 read imm any : bits<8>;
+    implicit "RAX" reg read gpr : bits<32>;
+}
+
+// FRED returns pop the frame at RSP; RFLAGS, SSP (and for ERETU the GS_BASE swap)
+// are conservative clobbers of the frame restore.
+form ERETU for ERETU {
+    decoder "Eretu";
+    family legacy;
+    modes(64);
+    features(fred);
+    lowering control_transfer;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read_write system : bits<64>;
+    implicit "CS" reg read_write segment : bits<16>;
+    implicit "SS" reg read_write segment : bits<16>;
+    implicit "SSP" reg read_write system : bits<64>;
+    implicit "GS_BASE" reg read_write system : bits<64>;
+    implicit "KERNEL_GS_BASE" reg read_write system : bits<64>;
+    implicit "DF" flag read_write : bits<1>;
+    implicit "ZF" flag read_write : bits<1>;
+    implicit "CF" flag read_write : bits<1>;
+    implicit "OF" flag read_write : bits<1>;
+    implicit "SF" flag read_write : bits<1>;
+    implicit "AF" flag read_write : bits<1>;
+    implicit "PF" flag read_write : bits<1>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+
+form ERETS for ERETS {
+    decoder "Erets";
+    family legacy;
+    modes(64);
+    features(fred);
+    lowering control_transfer;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read_write system : bits<64>;
+    implicit "CS" reg read_write segment : bits<16>;
+    implicit "SS" reg read_write segment : bits<16>;
+    implicit "SSP" reg read_write system : bits<64>;
+    implicit "DF" flag read_write : bits<1>;
+    implicit "ZF" flag read_write : bits<1>;
+    implicit "CF" flag read_write : bits<1>;
+    implicit "OF" flag read_write : bits<1>;
+    implicit "SF" flag read_write : bits<1>;
+    implicit "AF" flag read_write : bits<1>;
+    implicit "PF" flag read_write : bits<1>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}

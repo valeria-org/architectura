@@ -1,0 +1,801 @@
+language asem 1.0;
+module x86.port_io;
+import "registers.asem";
+
+// Port I/O (IN, OUT, INS, OUTS) is an exact access to the architecturally
+// separate I/O address space (`space io`): the port number is the address, the
+// operand size is the data width, and the access is volatile.
+//
+// Two parts are not neutral machine state and stay a structured boundary:
+//
+//   * The I/O permission check (SDM Vol. 1 §19.5). In protected mode with
+//     CPL > IOPL, and always in virtual-8086 mode, every port byte of the
+//     access is checked against the I/O permission bitmap in the current TSS;
+//     a set bit (or a bitmap beyond the TSS limit) is #GP(0). In real-address
+//     mode the check never applies. Whether the bitmap is consulted is decided
+//     here from CR0.PE, EFLAGS.VM/IOPL and the CPL (`io_privilege`), so the
+//     boundary only reads the bitmap through the hidden TR base, which is the
+//     descriptor's memory event.
+//   * Nothing else: the value an IN returns comes from the device behind the
+//     port, which is exactly what a volatile I/O-space load expresses.
+//
+// Ordering (SDM Vol. 3A §9.2.2): "Reads or writes cannot be reordered with
+// I/O instructions, locked instructions, or serializing instructions", and
+// Vol. 1 §19.6: the processor waits for all previous instructions to complete
+// and all buffered writes to drain before executing an I/O instruction, and
+// does not start the next instruction until an I/O write completes. That is a
+// sequentially-consistent completing fence on each side of the access.
+opaque intrinsic io_permission {
+    identity: "x86.io_permission";
+    revision: 1;
+    reason: external_environment;
+    // Port, access size in bytes, and whether the I/O permission bitmap must
+    // be consulted (1) or the access is allowed outright (0).
+    inputs: (value, value, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event read {
+            address: none;
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Whether an I/O access consults the TSS I/O permission bitmap: never in
+// real-address mode (CR0.PE = 0, CPL 0), always in virtual-8086 mode, and in
+// protected/IA-32e mode when CS.RPL (the CPL) exceeds IOPL. Real-address and
+// virtual-8086 code only runs in the 16-bit lift mode (`mode16`); with 32- or
+// 64-bit defaults CR0.PE = 1 and VM = 0, so only CPL > IOPL decides.
+fragment io_privilege() -> (consult_bitmap) {
+    let io_control = read reg RFLAGS_CONTROL : bits<64>;
+    let io_cs = read reg CS : bits<16>;
+    let io_rpl_mask = const 3 : bits<16>;
+    let io_rpl = binop and(io_cs, io_rpl_mask) : bits<16>;
+    let io_rpl_wide = zext(io_rpl) : bits<64>;
+    let io_iopl_shift = const 12 : bits<64>;
+    let io_iopl_shifted = binop lshr(io_control, io_iopl_shift) : bits<64>;
+    let io_iopl_mask = const 3 : bits<64>;
+    let io_iopl = binop and(io_iopl_shifted, io_iopl_mask) : bits<64>;
+    static if mode16 {
+        let io_above_iopl = cmp ugt(io_rpl_wide, io_iopl);
+        let io_cr0 = read reg CR0 : bits<64>;
+        let io_pe_mask = const 1 : bits<64>;
+        let io_pe = binop and(io_cr0, io_pe_mask) : bits<64>;
+        let io_pe_zero = const 0 : bits<64>;
+        let io_protected = cmp ne(io_pe, io_pe_zero);
+        let io_vm_mask = const 131072 : bits<64>;
+        let io_vm = binop and(io_control, io_vm_mask) : bits<64>;
+        let io_zero64 = const 0 : bits<64>;
+        let io_vm_set = cmp ne(io_vm, io_zero64);
+        let io_restricted = binop or(io_vm_set, io_above_iopl) : bits<1>;
+        let consult_bitmap = binop and(io_protected, io_restricted) : bits<1>;
+    } else {
+        let consult_bitmap = cmp ugt(io_rpl_wide, io_iopl);
+    }
+}
+
+subprogram REP_IO_COUNT_LATCH {
+    let count = read reg RCX : bits<addr_width>;
+    let zero = const 0 : bits<addr_width>;
+    let nonzero = cmp ne(count, zero);
+    finish loop_latch nonzero;
+}
+
+// One INS iteration: read the port in DX, then store to ES:rDI. The port read
+// is performed before the memory write, so a faulting store has already
+// consumed the device read, as on hardware.
+subprogram INS_BODY {
+    // Snapshot register inputs before the external I/O boundary. Architectural
+    // writes remain after the port read and destination store, so a fault
+    // still leaves rDI/rCX unchanged.
+    let port = read reg RDX : bits<16>;
+    let rdi = read reg RDI : bits<addr_width>;
+    let direction = read reg DF : bits<1>;
+    let step_size = const shr(dst_width, 3) : bits<addr_width>;
+    let neg_size = const sub(0, shr(dst_width, 3)) : bits<addr_width>;
+    let step = select(direction, neg_size, step_size);
+    let next_rdi = binop add(rdi, step) : bits<addr_width>;
+    let count = read reg RCX : bits<addr_width>;
+    let one = const 1 : bits<addr_width>;
+    let next_count = binop sub(count, one) : bits<addr_width>;
+    let size = const shr(dst_width, 3) : bits<8>;
+    let consult_bitmap = io_privilege();
+    opaque () = io_permission(port, size, consult_bitmap) : bits<1>;
+    fence memory sequentially_consistent reads_and_writes;
+    let value = load(port) : bits<dst_width> volatile space io;
+    fence memory sequentially_consistent reads_and_writes;
+    store(rdi, value);
+    write reg RDI <- next_rdi : bits<addr_width>;
+    write reg RCX <- next_count : bits<addr_width>;
+    finish fallthrough;
+}
+
+// One OUTS iteration: load DS:rSI (segment-overridable), then write the port.
+// The data width is the memory source, operand 1; operand 0 is DX.
+subprogram OUTS_BODY {
+    // Snapshot register inputs before the external I/O boundary; commit the
+    // pointer and count only after the source load and port write complete.
+    let rsi = read reg RSI : bits<addr_width>;
+    let direction = read reg DF : bits<1>;
+    let step_size = const shr(operand_width(1), 3) : bits<addr_width>;
+    let neg_size = const sub(0, shr(operand_width(1), 3)) : bits<addr_width>;
+    let step = select(direction, neg_size, step_size);
+    let next_rsi = binop add(rsi, step) : bits<addr_width>;
+    let count = read reg RCX : bits<addr_width>;
+    let one = const 1 : bits<addr_width>;
+    let next_count = binop sub(count, one) : bits<addr_width>;
+    let port = read reg RDX : bits<16>;
+    let size = const shr(operand_width(1), 3) : bits<8>;
+    let consult_bitmap = io_privilege();
+    opaque () = io_permission(port, size, consult_bitmap) : bits<1>;
+    let src = effective_address operand 1;
+    let value = load(src) : bits<operand_width(1)>;
+    fence memory sequentially_consistent reads_and_writes;
+    store(port, value) volatile space io;
+    fence memory sequentially_consistent reads_and_writes;
+    write reg RSI <- next_rsi : bits<addr_width>;
+    write reg RCX <- next_count : bits<addr_width>;
+    finish fallthrough;
+}
+
+// IN AL/AX/EAX, imm8|DX. The port is the zero-extended imm8 or DX; the
+// destination write follows the ordinary GPR write rules (a 32-bit EAX result
+// zero-extends into RAX in 64-bit mode).
+template port_in() {
+    static if operand_is_immediate(1) {
+        let port_byte = read operand 1 : bits<8>;
+        let port = zext(port_byte) : bits<16>;
+    } else {
+        let port = read operand 1 : bits<16>;
+    }
+    let size = const shr(dst_width, 3) : bits<8>;
+    let consult_bitmap = io_privilege();
+    opaque () = io_permission(port, size, consult_bitmap) : bits<1>;
+    fence memory sequentially_consistent reads_and_writes;
+    let value = load(port) : bits<dst_width> volatile space io;
+    fence memory sequentially_consistent reads_and_writes;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+// OUT imm8|DX, AL/AX/EAX. The data width is the accumulator, operand 1.
+template port_out() {
+    static if operand_is_immediate(0) {
+        let port_byte = read operand 0 : bits<8>;
+        let port = zext(port_byte) : bits<16>;
+    } else {
+        let port = read operand 0 : bits<16>;
+    }
+    let value = read operand 1 : bits<operand_width(1)>;
+    let size = const shr(operand_width(1), 3) : bits<8>;
+    let consult_bitmap = io_privilege();
+    opaque () = io_permission(port, size, consult_bitmap) : bits<1>;
+    fence memory sequentially_consistent reads_and_writes;
+    store(port, value) volatile space io;
+    fence memory sequentially_consistent reads_and_writes;
+    finish fallthrough;
+}
+
+// INS/OUTS without REP perform one iteration and do not touch rCX; with REP
+// (F3, and F2 which the processor treats identically for INS/OUTS) they repeat
+// while rCX at the address size is nonzero, exactly like REP STOS/LODS.
+template ins_root() {
+    static if has_rep_prefix {
+        let count = read reg RCX : bits<addr_width>;
+        let zero = const 0 : bits<addr_width>;
+        let nonzero = cmp ne(count, zero);
+        finish rep nonzero body INS_BODY latch REP_IO_COUNT_LATCH;
+    } else {
+        let port = read reg RDX : bits<16>;
+        let rdi = read reg RDI : bits<addr_width>;
+        let direction = read reg DF : bits<1>;
+        let step_size = const shr(dst_width, 3) : bits<addr_width>;
+        let neg_size = const sub(0, shr(dst_width, 3)) : bits<addr_width>;
+        let step = select(direction, neg_size, step_size);
+        let next_rdi = binop add(rdi, step) : bits<addr_width>;
+        let size = const shr(dst_width, 3) : bits<8>;
+        let consult_bitmap = io_privilege();
+        opaque () = io_permission(port, size, consult_bitmap) : bits<1>;
+        fence memory sequentially_consistent reads_and_writes;
+        let value = load(port) : bits<dst_width> volatile space io;
+        fence memory sequentially_consistent reads_and_writes;
+        store(rdi, value);
+        write reg RDI <- next_rdi : bits<addr_width>;
+        finish fallthrough;
+    }
+}
+
+template outs_root() {
+    static if has_rep_prefix {
+        let count = read reg RCX : bits<addr_width>;
+        let zero = const 0 : bits<addr_width>;
+        let nonzero = cmp ne(count, zero);
+        finish rep nonzero body OUTS_BODY latch REP_IO_COUNT_LATCH;
+    } else {
+        let rsi = read reg RSI : bits<addr_width>;
+        let direction = read reg DF : bits<1>;
+        let step_size = const shr(operand_width(1), 3) : bits<addr_width>;
+        let neg_size = const sub(0, shr(operand_width(1), 3)) : bits<addr_width>;
+        let step = select(direction, neg_size, step_size);
+        let next_rsi = binop add(rsi, step) : bits<addr_width>;
+        let port = read reg RDX : bits<16>;
+        let size = const shr(operand_width(1), 3) : bits<8>;
+        let consult_bitmap = io_privilege();
+        opaque () = io_permission(port, size, consult_bitmap) : bits<1>;
+        let src = effective_address operand 1;
+        let value = load(src) : bits<operand_width(1)>;
+        fence memory sequentially_consistent reads_and_writes;
+        store(port, value) volatile space io;
+        fence memory sequentially_consistent reads_and_writes;
+        write reg RSI <- next_rsi : bits<addr_width>;
+        finish fallthrough;
+    }
+}
+
+program IN route "IN" = port_in();
+program OUT route "OUT" = port_out();
+program INSB route "INSB" = ins_root();
+program INSW route "INSW" = ins_root();
+program INSD route "INSD" = ins_root();
+program OUTSB route "OUTSB" = outs_root();
+program OUTSW route "OUTSW" = outs_root();
+program OUTSD route "OUTSD" = outs_root();
+
+// Machine-code forms. IN/OUT name the accumulator and DX operands with
+// `fixed`; INS/OUTS follow `string_ops.asem` and account for rDI/rSI, DX,
+// DF, and (under F3 or F2, which INS/OUTS treat identically) rCX implicitly.
+form IN_AL_IMM8 for IN {
+    decoder "In_AL_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering port_io;
+    operand 0 write reg gpr : bits<8> parent bits<64> preserve;
+    operand 1 read imm any : bits<8>;
+    fixed operand 0 "AL";
+    immediate operand 1 unsigned priority 0;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "PORT" memory read : bits<8>;
+    memory implicit "PORT" read may_fault volatile nonatomic;
+}
+form IN_AX_IMM8 for IN {
+    decoder "In_AX_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering port_io;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read imm any : bits<8>;
+    fixed operand 0 "AX";
+    immediate operand 1 unsigned priority 0;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "PORT" memory read : bits<16>;
+    memory implicit "PORT" read may_fault volatile nonatomic;
+}
+form IN_EAX_IMM8 for IN {
+    decoder "In_EAX_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering port_io;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read imm any : bits<8>;
+    fixed operand 0 "EAX";
+    immediate operand 1 unsigned priority 0;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "PORT" memory read : bits<32>;
+    memory implicit "PORT" read may_fault volatile nonatomic;
+}
+form IN_AL_DX for IN {
+    decoder "In_AL_DX";
+    family legacy;
+    modes(16, 32, 64);
+    lowering port_io;
+    operand 0 write reg gpr : bits<8> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<16>;
+    fixed operand 0 "AL";
+    fixed operand 1 "DX";
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "PORT" memory read : bits<8>;
+    memory implicit "PORT" read may_fault volatile nonatomic;
+}
+form IN_AX_DX for IN {
+    decoder "In_AX_DX";
+    family legacy;
+    modes(16, 32, 64);
+    lowering port_io;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<16>;
+    fixed operand 0 "AX";
+    fixed operand 1 "DX";
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "PORT" memory read : bits<16>;
+    memory implicit "PORT" read may_fault volatile nonatomic;
+}
+form IN_EAX_DX for IN {
+    decoder "In_EAX_DX";
+    family legacy;
+    modes(16, 32, 64);
+    lowering port_io;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg gpr : bits<16>;
+    fixed operand 0 "EAX";
+    fixed operand 1 "DX";
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "PORT" memory read : bits<32>;
+    memory implicit "PORT" read may_fault volatile nonatomic;
+}
+form OUT_IMM8_AL for OUT {
+    decoder "Out_imm8_AL";
+    family legacy;
+    modes(16, 32, 64);
+    prefix rep optional;
+    prefix repne optional;
+    lowering port_io;
+    operand 0 read imm any : bits<8>;
+    operand 1 read reg gpr : bits<8>;
+    fixed operand 1 "AL";
+    immediate operand 0 unsigned priority 0;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "PORT" memory write : bits<8>;
+    memory implicit "PORT" write may_fault volatile nonatomic;
+}
+form OUT_IMM8_AX for OUT {
+    decoder "Out_imm8_AX";
+    family legacy;
+    modes(16, 32, 64);
+    prefix rep optional;
+    prefix repne optional;
+    lowering port_io;
+    operand 0 read imm any : bits<8>;
+    operand 1 read reg gpr : bits<16>;
+    fixed operand 1 "AX";
+    immediate operand 0 unsigned priority 0;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "PORT" memory write : bits<16>;
+    memory implicit "PORT" write may_fault volatile nonatomic;
+}
+form OUT_IMM8_EAX for OUT {
+    decoder "Out_imm8_EAX";
+    family legacy;
+    modes(16, 32, 64);
+    prefix rep optional;
+    prefix repne optional;
+    lowering port_io;
+    operand 0 read imm any : bits<8>;
+    operand 1 read reg gpr : bits<32>;
+    fixed operand 1 "EAX";
+    immediate operand 0 unsigned priority 0;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "PORT" memory write : bits<32>;
+    memory implicit "PORT" write may_fault volatile nonatomic;
+}
+form OUT_DX_AL for OUT {
+    decoder "Out_DX_AL";
+    family legacy;
+    modes(16, 32, 64);
+    prefix rep optional;
+    prefix repne optional;
+    lowering port_io;
+    operand 0 read reg gpr : bits<16>;
+    operand 1 read reg gpr : bits<8>;
+    fixed operand 0 "DX";
+    fixed operand 1 "AL";
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "PORT" memory write : bits<8>;
+    memory implicit "PORT" write may_fault volatile nonatomic;
+}
+form OUT_DX_AX for OUT {
+    decoder "Out_DX_AX";
+    family legacy;
+    modes(16, 32, 64);
+    prefix rep optional;
+    prefix repne optional;
+    lowering port_io;
+    operand 0 read reg gpr : bits<16>;
+    operand 1 read reg gpr : bits<16>;
+    fixed operand 0 "DX";
+    fixed operand 1 "AX";
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "PORT" memory write : bits<16>;
+    memory implicit "PORT" write may_fault volatile nonatomic;
+}
+form OUT_DX_EAX for OUT {
+    decoder "Out_DX_EAX";
+    family legacy;
+    modes(16, 32, 64);
+    prefix rep optional;
+    prefix repne optional;
+    lowering port_io;
+    operand 0 read reg gpr : bits<16>;
+    operand 1 read reg gpr : bits<32>;
+    fixed operand 0 "DX";
+    fixed operand 1 "EAX";
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "PORT" memory write : bits<32>;
+    memory implicit "PORT" write may_fault volatile nonatomic;
+}
+form INS_B_PLAIN for INSB {
+    decoder "Insb_m8_DX";
+    family legacy;
+    modes(16, 32, 64);
+    lowering port_io_string;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<16>;
+    implicit "DF" flag read : bits<1>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "PORT" memory read : bits<8>;
+    memory implicit "PORT" read may_fault volatile nonatomic;
+    implicit "DEST" memory write : bits<8>;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form INS_B_REP for INSB {
+    decoder "Insb_m8_DX";
+    family legacy;
+    modes(16, 32, 64);
+    lowering port_io_string;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<16>;
+    implicit "DF" flag read : bits<1>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "PORT" memory read : bits<8>;
+    memory implicit "PORT" read may_fault volatile nonatomic;
+    implicit "DEST" memory write : bits<8>;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form INS_B_REPNE for INSB {
+    decoder "Insb_m8_DX";
+    family legacy;
+    modes(16, 32, 64);
+    lowering port_io_string;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<16>;
+    implicit "DF" flag read : bits<1>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "PORT" memory read : bits<8>;
+    memory implicit "PORT" read may_fault volatile nonatomic;
+    implicit "DEST" memory write : bits<8>;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep forbidden;
+    prefix repne required;
+}
+form INS_W_PLAIN for INSW {
+    decoder "Insw_m16_DX";
+    family legacy;
+    modes(16, 32, 64);
+    lowering port_io_string;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<16>;
+    implicit "DF" flag read : bits<1>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "PORT" memory read : bits<16>;
+    memory implicit "PORT" read may_fault volatile nonatomic;
+    implicit "DEST" memory write : bits<16>;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form INS_W_REP for INSW {
+    decoder "Insw_m16_DX";
+    family legacy;
+    modes(16, 32, 64);
+    lowering port_io_string;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<16>;
+    implicit "DF" flag read : bits<1>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "PORT" memory read : bits<16>;
+    memory implicit "PORT" read may_fault volatile nonatomic;
+    implicit "DEST" memory write : bits<16>;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form INS_W_REPNE for INSW {
+    decoder "Insw_m16_DX";
+    family legacy;
+    modes(16, 32, 64);
+    lowering port_io_string;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<16>;
+    implicit "DF" flag read : bits<1>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "PORT" memory read : bits<16>;
+    memory implicit "PORT" read may_fault volatile nonatomic;
+    implicit "DEST" memory write : bits<16>;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep forbidden;
+    prefix repne required;
+}
+form INS_D_PLAIN for INSD {
+    decoder "Insd_m32_DX";
+    family legacy;
+    modes(16, 32, 64);
+    lowering port_io_string;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<16>;
+    implicit "DF" flag read : bits<1>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "PORT" memory read : bits<32>;
+    memory implicit "PORT" read may_fault volatile nonatomic;
+    implicit "DEST" memory write : bits<32>;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form INS_D_REP for INSD {
+    decoder "Insd_m32_DX";
+    family legacy;
+    modes(16, 32, 64);
+    lowering port_io_string;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<16>;
+    implicit "DF" flag read : bits<1>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "PORT" memory read : bits<32>;
+    memory implicit "PORT" read may_fault volatile nonatomic;
+    implicit "DEST" memory write : bits<32>;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form INS_D_REPNE for INSD {
+    decoder "Insd_m32_DX";
+    family legacy;
+    modes(16, 32, 64);
+    lowering port_io_string;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<16>;
+    implicit "DF" flag read : bits<1>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "PORT" memory read : bits<32>;
+    memory implicit "PORT" read may_fault volatile nonatomic;
+    implicit "DEST" memory write : bits<32>;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep forbidden;
+    prefix repne required;
+}
+form OUTS_B_PLAIN for OUTSB {
+    decoder "Outsb_DX_m8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering port_io_string;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<16>;
+    implicit "DF" flag read : bits<1>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "SRC" memory read : bits<8>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    implicit "PORT" memory write : bits<8>;
+    memory implicit "PORT" write may_fault volatile nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form OUTS_B_REP for OUTSB {
+    decoder "Outsb_DX_m8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering port_io_string;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<16>;
+    implicit "DF" flag read : bits<1>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "SRC" memory read : bits<8>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    implicit "PORT" memory write : bits<8>;
+    memory implicit "PORT" write may_fault volatile nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form OUTS_B_REPNE for OUTSB {
+    decoder "Outsb_DX_m8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering port_io_string;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<16>;
+    implicit "DF" flag read : bits<1>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "SRC" memory read : bits<8>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    implicit "PORT" memory write : bits<8>;
+    memory implicit "PORT" write may_fault volatile nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep forbidden;
+    prefix repne required;
+}
+form OUTS_W_PLAIN for OUTSW {
+    decoder "Outsw_DX_m16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering port_io_string;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<16>;
+    implicit "DF" flag read : bits<1>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "SRC" memory read : bits<16>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    implicit "PORT" memory write : bits<16>;
+    memory implicit "PORT" write may_fault volatile nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form OUTS_W_REP for OUTSW {
+    decoder "Outsw_DX_m16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering port_io_string;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<16>;
+    implicit "DF" flag read : bits<1>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "SRC" memory read : bits<16>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    implicit "PORT" memory write : bits<16>;
+    memory implicit "PORT" write may_fault volatile nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form OUTS_W_REPNE for OUTSW {
+    decoder "Outsw_DX_m16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering port_io_string;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<16>;
+    implicit "DF" flag read : bits<1>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "SRC" memory read : bits<16>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    implicit "PORT" memory write : bits<16>;
+    memory implicit "PORT" write may_fault volatile nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep forbidden;
+    prefix repne required;
+}
+form OUTS_D_PLAIN for OUTSD {
+    decoder "Outsd_DX_m32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering port_io_string;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<16>;
+    implicit "DF" flag read : bits<1>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "SRC" memory read : bits<32>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    implicit "PORT" memory write : bits<32>;
+    memory implicit "PORT" write may_fault volatile nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form OUTS_D_REP for OUTSD {
+    decoder "Outsd_DX_m32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering port_io_string;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<16>;
+    implicit "DF" flag read : bits<1>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "SRC" memory read : bits<32>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    implicit "PORT" memory write : bits<32>;
+    memory implicit "PORT" write may_fault volatile nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form OUTS_D_REPNE for OUTSD {
+    decoder "Outsd_DX_m32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering port_io_string;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<16>;
+    implicit "DF" flag read : bits<1>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "SRC" memory read : bits<32>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    implicit "PORT" memory write : bits<32>;
+    memory implicit "PORT" write may_fault volatile nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep forbidden;
+    prefix repne required;
+}

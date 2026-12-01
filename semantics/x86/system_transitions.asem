@@ -1,0 +1,476 @@
+language asem 1.0;
+module x86.system_transitions;
+import "registers.asem";
+
+// The non-condition-code RFLAGS state, the same system cell `flags_stack.asem`
+// models. Every transition below rewrites it wholesale — SYSCALL masks by
+// IA32_FMASK, SYSRET reloads it from R11, SYSENTER clears IF and VM, and IRET
+// restores the stacked image — so the descriptors must declare it, not just the
+// condition-code flags.
+
+// SYSCALL outside 64-bit mode is #UD in real-address mode on both vendors,
+// whatever EFER.SCE says (the SCE check is #UD too, so their order is not
+// observable). Real-address code only runs in the 16-bit lift mode; a 32-bit
+// default code segment implies CR0.PE = 1, so only `mode16` reads CR0.
+fault SYSCALL_REAL_MODE = "#UD" trigger undefined class fault;
+
+// The descriptor keeps the transition's target/flags relationship opaque while
+// exposing the conservative architectural effects used by the x86 model.
+opaque intrinsic syscall_transition {
+    identity: "x86.syscall";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (control_target unknown, value unknown);
+    registers: (all_flags conservative_clobber, flag(DF) conservative_clobber, register(RFLAGS_CONTROL) : bits<64> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: indirect_jump output(0) mode dynamic;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, faults, control, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_flag_detail, missing_fault_detail);
+    };
+}
+
+opaque intrinsic sysret_transition {
+    identity: "x86.sysret";
+    revision: 0;
+    reason: external_environment;
+    inputs: (control_target, value);
+    outputs: ();
+    registers: (all_flags conservative_clobber, flag(DF) conservative_clobber, register(RFLAGS_CONTROL) : bits<64> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: indirect_jump input(0) mode dynamic;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, faults, control, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_flag_detail, missing_fault_detail);
+    };
+}
+
+// AMD's legacy-mode SYSRET, which is a *different instruction* from Intel's
+// behind the same opcode (0F 07) and the same decoder identity `Sysretd`.
+//
+// Outside 64-bit mode Intel raises #UD; AMD executes (APM vol. 3, SYSRET):
+// EIP <- ECX, CS and SS are reloaded from the STAR MSR (CS selector =
+// STAR.SYSRET_CS with RPL 3, SS = that selector + 8), and EFLAGS.IF <- 1.
+// There is no R11 involvement at all — legacy SYSCALL never saved a flags
+// image into it — so the descriptor takes the return target alone, and the
+// restored IF plus the reloaded segment state are the RFLAGS_CONTROL clobber
+// and the dynamic-mode indirect jump, at the same granularity as the siblings
+// above. STAR, CS, and SS stay inside the transition, exactly as the STAR-fed
+// CS/SS reload inside `x86.syscall` does.
+opaque intrinsic sysret_legacy_transition {
+    identity: "x86.sysret.legacy";
+    revision: 0;
+    reason: external_environment;
+    inputs: (control_target);
+    outputs: ();
+    registers: (all_flags conservative_clobber, register(RFLAGS_CONTROL) : bits<64> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: indirect_jump input(0) mode dynamic;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, faults, control, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_flag_detail, missing_fault_detail);
+    };
+}
+
+// AMD's legacy-mode SYSCALL, the entry half of the pair above, behind the same
+// opcode (0F 05) and decoder identity `Syscall`.
+//
+// Outside 64-bit mode Intel raises #UD; AMD executes (APM vol. 3, SYSCALL,
+// legacy mode): ECX <- the next instruction's EIP, CS and SS are loaded from
+// STAR.SYSCALL_CS (SS = that selector + 8) with fixed flat descriptors,
+// EFLAGS.VM, IF and RF are cleared, and EIP <- STAR[31:0]. Nothing is saved to
+// R11, which is why this is not Intel's `x86.syscall` with an argument
+// missing. The STAR-fed target is the opaque control output, the cleared
+// EFLAGS bits are the RFLAGS_CONTROL clobber, and the CS reload can change the
+// code size (16-bit code lands in 32-bit code), so the jump is mode-dynamic.
+// The Intel #UD and the AMD EFER.SCE=0 #UD are inside `faults: unknown`.
+opaque intrinsic syscall_legacy_transition {
+    identity: "x86.syscall.legacy";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (control_target unknown);
+    registers: (all_flags conservative_clobber, register(RFLAGS_CONTROL) : bits<64> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: indirect_jump output(0) mode dynamic;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, faults, control, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_flag_detail, missing_fault_detail);
+    };
+}
+
+opaque intrinsic sysenter_transition {
+    identity: "x86.sysenter";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (control_target unknown, value unknown);
+    registers: (all_flags conservative_clobber, register(RFLAGS_CONTROL) : bits<64> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: indirect_jump output(0) mode dynamic;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, faults, control, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_flag_detail, missing_fault_detail);
+    };
+}
+
+opaque intrinsic sysexit_transition {
+    identity: "x86.sysexit";
+    revision: 0;
+    reason: external_environment;
+    inputs: (control_target, value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: indirect_jump input(0) mode dynamic;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults, control);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic iret_transition {
+    identity: "x86.iret";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: (control_target unknown, value unknown);
+    registers: (all_flags conservative_clobber, flag(DF) conservative_clobber, register(RFLAGS_CONTROL) : bits<64> conservative_clobber, register(CS) : bits<16> conservative_clobber, register(SS) : bits<16> conservative_clobber);
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: return output(0);
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, flags, memory, faults, control, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_flag_detail, missing_fault_detail);
+    };
+}
+
+// SYSCALL and SYSRET are decoded outside 64-bit mode too, where they are the
+// AMD legacy-mode transitions (Intel: #UD). The vendor split is expressed by
+// the forms below; lifting resolves one row per mnemonic, so the SYSCALL and
+// SYSRET programs take the legacy arm outside 64-bit mode. That is a
+// difference in the architectural effect set -- no R11 write or read --
+// which is what `long_mode` exists for, and the 64-bit arms are the Intel/AMD
+// 64-bit programs unchanged. The legacy arms are the same fragments the
+// `*_AMD_LEGACY` routes use.
+fragment syscall_legacy_body() -> (target) {
+    static if mode16 {
+        let cr0 = read reg CR0 : bits<64>;
+        let pe = trunc(cr0) : bits<1>;
+        let real_mode = unop not(pe) : bits<1>;
+        fault SYSCALL_REAL_MODE when real_mode;
+    }
+    opaque (target) = syscall_legacy_transition() : bits<32>;
+    // AMD legacy SYSCALL always saves the 32-bit next EIP into ECX, even from
+    // 16-bit protected mode (APM Vol. 3, SYSCALL).
+    let next = const and(next_addr, 0xffffffff) : bits<32>;
+    write reg RCX <- next : bits<32>;
+}
+
+// The AMD legacy-mode return: EIP from 32-bit ECX, CS/SS from STAR, IF set.
+// No R11 read, which is the whole reason this cannot share Intel's program.
+fragment sysret_legacy_body() -> (target) {
+    let target = read reg RCX : bits<32>;
+    opaque () = sysret_legacy_transition(target) : bits<1>;
+}
+
+template syscall() {
+    static if long_mode {
+        opaque (target, flags) = syscall_transition() : bits<addr_width>;
+        let next = const next_addr : bits<addr_width>;
+        write reg RCX <- next : bits<addr_width>;
+        write reg R11 <- flags : bits<addr_width>;
+        jump indirect(target);
+    } else {
+        let target = syscall_legacy_body();
+        jump indirect(target) mode dynamic;
+    }
+}
+
+// SYSRET without REX.W returns to *compatibility* mode: RIP <- ECX
+// zero-extended (SDM: "ELSE RIP := ZeroExtend(RCX[31:0])"). The REX.W form,
+// SYSRETQ below, returns to 64-bit mode with the whole of RCX.
+template sysret() {
+    static if long_mode {
+        let target_low = read reg RCX : bits<32>;
+        let target = zext(target_low) : bits<64>;
+        let value = read reg R11 : bits<64>;
+        opaque () = sysret_transition(target, value) : bits<1>;
+        jump indirect(target) mode dynamic;
+    } else {
+        let target = sysret_legacy_body();
+        jump indirect(target) mode dynamic;
+    }
+}
+
+template sysretq() {
+    let target = read reg RCX : bits<64>;
+    let value = read reg R11 : bits<64>;
+    opaque () = sysret_transition(target, value) : bits<1>;
+    jump indirect(target) mode dynamic;
+}
+
+template syscall_legacy() {
+    let target = syscall_legacy_body();
+    jump indirect(target) mode dynamic;
+}
+
+template sysret_legacy() {
+    let target = sysret_legacy_body();
+    jump indirect(target) mode dynamic;
+}
+
+// SYSENTER lands in the mode IA32_EFER.LMA selects (64-bit under IA-32e,
+// 32-bit protected mode otherwise), so from 32-bit code its mode is not fixed.
+// 64-bit SYSCALL keeps the default: it lands in 64-bit mode. (The legacy-mode
+// SYSCALL above reloads CS and is mode-dynamic.)
+template sysenter() {
+    opaque (target, stack_pointer) = sysenter_transition() : bits<addr_width>;
+    write reg RSP <- stack_pointer : bits<addr_width>;
+    jump indirect(target) mode dynamic;
+}
+
+// SYSEXIT without REX.W returns to 32-bit code: RSP <- ECX and RIP <- EDX,
+// zero-extended in 64-bit mode. SYSEXITQ (REX.W) returns to 64-bit code with
+// the whole of RCX/RDX.
+template sysexit() {
+    static if long_mode {
+        let target_low = read reg RDX : bits<32>;
+        let target = zext(target_low) : bits<64>;
+        let stack_low = read reg RCX : bits<32>;
+        let stack_pointer = zext(stack_low) : bits<64>;
+    } else {
+        let target = read reg RDX : bits<addr_width>;
+        let stack_pointer = read reg RCX : bits<addr_width>;
+    }
+    opaque () = sysexit_transition(target, stack_pointer) : bits<1>;
+    write reg RSP <- stack_pointer : bits<addr_width>;
+    jump indirect(target) mode dynamic;
+}
+
+template sysexitq() {
+    let target = read reg RDX : bits<64>;
+    let stack_pointer = read reg RCX : bits<64>;
+    opaque () = sysexit_transition(target, stack_pointer) : bits<1>;
+    write reg RSP <- stack_pointer : bits<64>;
+    jump indirect(target) mode dynamic;
+}
+
+template iret() {
+    let stack_pointer = read reg RSP : bits<addr_width>;
+    opaque (new_target, new_stack_pointer) = iret_transition(stack_pointer) : bits<addr_width>;
+    write reg RSP <- new_stack_pointer : bits<addr_width>;
+    return new_target mode dynamic;
+}
+
+program SYSCALL route "SYSCALL" = syscall();
+program SYSRET route "SYSRET" = sysret();
+program SYSRETQ route "SYSRETQ" = sysretq();
+program SYSRET_AMD_LEGACY route "SYSRET_AMD_LEGACY" = sysret_legacy();
+program SYSCALL_AMD_LEGACY route "SYSCALL_AMD_LEGACY" = syscall_legacy();
+program SYSENTER route "SYSENTER" = sysenter();
+program SYSEXIT route "SYSEXIT" = sysexit();
+program SYSEXITQ route "SYSEXITQ" = sysexitq();
+
+// IRET, IRETD, and IRETQ share the same transition template and exact slots.
+program IRET route "IRET" = iret();
+program IRETD route "IRETD" = iret();
+program IRETQ route "IRETQ" = iret();
+
+form SYSCALL for SYSCALL {
+    decoder "Syscall";
+    family legacy;
+    modes(64);
+    lowering system_transition;
+    implicit "RCX" reg write gpr : bits<64>;
+    implicit "R11" reg write gpr : bits<64>;
+}
+// `Syscall` carries the same vendor split as `Sysretd` below: Intel admits it
+// only in 64-bit mode (#UD elsewhere); AMD also executes it in legacy protected
+// mode, saving the return EIP in ECX and nothing in R11.
+form SYSCALL_AMD_LEGACY for SYSCALL_AMD_LEGACY {
+    decoder "Syscall";
+    family legacy;
+    // Legacy protected mode only — the AMD vendor realization. As for
+    // `SYSRETD_AMD_LEGACY`, `modes(16)` follows the decoder's admission; real
+    // mode raises #UD in the program (CR0.PE), and the remaining checks stay
+    // inside the transition intrinsic.
+    modes(16, 32);
+    lowering system_transition;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "RCX" reg write gpr : bits<32>;
+}
+// `Sysretd` is SYSRET without REX.W, and the one decoder identity carries two
+// architecturally different instructions — the vendors diverge outside 64-bit
+// mode, so the split is by execution mode:
+//
+//   * Intel: SYSRET exists only in 64-bit mode; anywhere else it is #UD. That
+//     is `SYSRETD` below, which returns to *compatibility* mode and restores
+//     RFLAGS from R11.
+//   * AMD: SYSRET also executes in legacy protected mode, where there is no
+//     R11 (and legacy SYSCALL saved no flags image into one). That is
+//     `SYSRETD_AMD_LEGACY`, which loads EIP from ECX, CS/SS from STAR, and
+//     sets EFLAGS.IF.
+//
+// Two forms over disjoint mode sets sharing one decoder identity is the same
+// mechanism `flag_transfer.asem` uses to gate LAHF/SAHF on 64-bit mode; here
+// the two forms additionally route to *different* semantic programs, which is
+// exactly what a vendor divergence is. A consumer chooses a vendor by which
+// forms it admits — admitting both is the vendor-agnostic union, which is also
+// what the decoder itself allows: iced admits `Sysretd` in all three modes,
+// while `Sysretq` is 64-bit only.
+form SYSRETD for SYSRET {
+    decoder "Sysretd";
+    family legacy;
+    modes(64);
+    lowering system_transition;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "R11" reg read gpr : bits<32>;
+}
+form SYSRETD_AMD_LEGACY for SYSRET_AMD_LEGACY {
+    decoder "Sysretd";
+    family legacy;
+    // Legacy protected mode only — the AMD vendor realization. AMD raises
+    // #GP(0) outside protected mode or at CPL > 0 (virtual-8086 mode runs at
+    // CPL 3); Intel never admits this form. `modes(16)` here follows the
+    // decoder's admission of the encoding, not a claim that real mode executes
+    // it, and the privilege/mode checks stay inside the transition intrinsic
+    // with every other fault in this file.
+    modes(16, 32);
+    lowering system_transition;
+    implicit "RCX" reg read gpr : bits<32>;
+}
+form SYSRETQ for SYSRETQ {
+    decoder "Sysretq";
+    family legacy;
+    modes(64);
+    lowering system_transition;
+    implicit "RCX" reg read gpr : bits<64>;
+    implicit "R11" reg read gpr : bits<64>;
+}
+form SYSENTER for SYSENTER {
+    decoder "Sysenter";
+    family legacy;
+    modes(16, 32, 64);
+    lowering system_transition;
+    // This form admits every mode, so the stack pointer's touched width
+    // follows the mode rather than being single-valued.
+    implicit "RSP" reg write gpr;
+}
+form SYSEXITD for SYSEXIT {
+    decoder "Sysexitd";
+    family legacy;
+    // The operand-size variant, not a mode variant: `Sysexitq` is the REX.W
+    // form, so `Sysexitd` is reachable wherever SYSEXIT is.
+    modes(16, 32, 64);
+    lowering system_transition;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+    implicit "RSP" reg write gpr : bits<32>;
+}
+form SYSEXITQ for SYSEXITQ {
+    decoder "Sysexitq";
+    family legacy;
+    modes(64);
+    lowering system_transition;
+    implicit "RCX" reg read gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+    implicit "RSP" reg write gpr : bits<64>;
+}
+form IRETW for IRET {
+    decoder "Iretw";
+    family legacy;
+    // IRETW/IRETD/IRETQ are operand-size variants of one opcode (CF); each is
+    // reachable in every mode that can select its operand size, which for the
+    // 16- and 32-bit forms is all three.
+    modes(16, 32, 64);
+    lowering system_transition;
+    // Admits every mode, so the stack pointer's touched width follows the
+    // mode rather than being single-valued.
+    implicit "RSP" reg read_write gpr;
+}
+form IRETD for IRETD {
+    decoder "Iretd";
+    family legacy;
+    modes(16, 32, 64);
+    lowering system_transition;
+    implicit "RSP" reg read_write gpr : bits<32>;
+}
+form IRETQ for IRETQ {
+    decoder "Iretq";
+    family legacy;
+    modes(64);
+    lowering system_transition;
+    implicit "RSP" reg read_write gpr : bits<64>;
+}

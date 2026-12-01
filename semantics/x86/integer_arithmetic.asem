@@ -1,0 +1,599 @@
+language asem 1.0;
+module x86.integer_arithmetic;
+import "registers.asem";
+
+// MUL/IMUL and DIV/IDIV use the architectural accumulator pair RAX/RDX.  The
+// byte forms still address the architectural AX image, so their reads and
+// writes are explicitly 16-bit rather than being modeled as AL/AH subregister
+// operations.
+
+template mul() {
+    let source = read operand 0 : bits<dst_width>;
+    let accumulator = read reg RAX : bits<dst_width>;
+    let product = binop mul_wide_u(accumulator, source) : bits<dst_width>;
+    static if dst_width_eq(8) {
+        let low = trunc(product) : bits<dst_width>;
+        write reg RAX <- product : bits<16>;
+    } else {
+        let low = trunc(product) : bits<dst_width>;
+        let shift = const dst_width : bits<dst_width_x2>;
+        let shifted = binop lshr(product, shift) : bits<dst_width_x2>;
+        let high = trunc(shifted) : bits<dst_width>;
+        write reg RAX <- low : bits<dst_width>;
+        write reg RDX <- high : bits<dst_width>;
+    }
+
+    // CF and OF report whether the high half of the wide product is non-zero.
+    // SF, ZF, AF, and PF are architecturally *undefined* after MUL (SDM Vol. 2A,
+    // MUL); each gets its own fresh `unspecified` choice, the same convention
+    // DIV/IDIV below and `undefined_flags.asem` use.
+    let shift = const dst_width : bits<dst_width_x2>;
+    let high = binop lshr(product, shift) : bits<dst_width_x2>;
+    let zero_wide = const 0 : bits<dst_width_x2>;
+    let high_nonzero = cmp ne(high, zero_wide);
+    flags {
+        carry     <- high_nonzero;
+        overflow  <- high_nonzero;
+        zero      <- undefined;
+        sign      <- undefined;
+        parity    <- undefined;
+        aux_carry <- undefined;
+    }
+    finish fallthrough;
+}
+
+program MUL route "MUL" = mul();
+
+template imul() {
+    static if operand_count >= 2 {
+        static if operand_count >= 3 {
+            let lhs = read operand 1 : bits<dst_width>;
+            let rhs = read operand 2 : bits<dst_width>;
+        } else {
+            let lhs = read operand 0 : bits<dst_width>;
+            let rhs = read operand 1 : bits<dst_width>;
+        }
+        let product = binop mul_wide_s(lhs, rhs) : bits<dst_width>;
+        let result = trunc(product) : bits<dst_width>;
+        write operand 0 <- result;
+        let sign_extended = sext(result) : bits<dst_width_x2>;
+        let mul_overflow = cmp ne(sign_extended, product);
+        // CF/OF are committed here, inside each form, matching the
+        // handwritten stream's per-branch writes: the explicit- and
+        // implicit-operand forms compute the sign-extension mismatch from
+        // different operand graphs, so the two writes stay distinguishable
+        // per emitted form instead of merging into one after the branch.
+        flags {
+            carry    <- mul_overflow;
+            overflow <- mul_overflow;
+            rest     <- preserve;
+        }
+    } else {
+        let source = read operand 0 : bits<dst_width>;
+        let accumulator = read reg RAX : bits<dst_width>;
+        let product = binop mul_wide_s(accumulator, source) : bits<dst_width>;
+        static if dst_width_eq(8) {
+            let low = trunc(product) : bits<dst_width>;
+            write reg RAX <- product : bits<16>;
+        } else {
+            let low = trunc(product) : bits<dst_width>;
+            let shift = const dst_width : bits<dst_width_x2>;
+            let shifted = binop lshr(product, shift) : bits<dst_width_x2>;
+            let high = trunc(shifted) : bits<dst_width>;
+            write reg RAX <- low : bits<dst_width>;
+            write reg RDX <- high : bits<dst_width>;
+        }
+        let result = trunc(product) : bits<dst_width>;
+        let sign_extended = sext(result) : bits<dst_width_x2>;
+        let mul_overflow = cmp ne(sign_extended, product);
+        flags {
+            carry    <- mul_overflow;
+            overflow <- mul_overflow;
+            rest     <- preserve;
+        }
+    }
+    // SF, ZF, AF, and PF are architecturally *undefined* after IMUL (SDM
+    // Vol. 2A, IMUL) in every operand form, so they do not depend on which form
+    // was taken above and each is a fresh `unspecified` choice. CF/OF were
+    // already committed per form, so this block preserves them (a bare
+    // unguarded `preserve` emits no effect).
+    flags {
+        zero      <- undefined;
+        sign      <- undefined;
+        parity    <- undefined;
+        aux_carry <- undefined;
+        rest      <- preserve;
+    }
+    finish fallthrough;
+}
+
+program IMUL route "IMUL" = imul();
+
+// #DE is raised for a zero divisor or a quotient that cannot fit in the
+// destination width.  The pure division nodes use a sanitized divisor so the
+// backend never evaluates a partial operation on the faulting path.
+
+// Every status flag is architecturally unspecified after DIV. One `flags`
+// block states the whole clobber (see `undefined_flags.asem`); `status` names
+// all six flags, so a flag left out of coverage is a compile error rather than
+// a silent preserve, and each flag still gets its own independent fresh
+// `unspecified` choice at `produced_value` scope, matching the handwritten
+// stream's six separate `choose unspecified` micro-ops.
+template div() {
+    let divisor_source = read operand 0 : bits<dst_width>;
+    static if dst_width_eq(8) {
+        let dividend = read reg RAX : bits<16>;
+        let divisor_wide = zext(divisor_source) : bits<16>;
+        let zero = const 0 : bits<16>;
+        let divisor_zero = cmp eq(divisor_wide, zero);
+        let one = const 1 : bits<16>;
+        let safe_divisor = select(divisor_zero, one, divisor_wide);
+        let quotient = binop udiv(dividend, safe_divisor) : bits<16>;
+        let remainder = binop urem(dividend, safe_divisor) : bits<16>;
+        let quotient_low = trunc(quotient) : bits<8>;
+        let quotient_wide = zext(quotient_low) : bits<16>;
+        let quotient_overflow = cmp ne(quotient, quotient_wide);
+        let error = binop or(divisor_zero, quotient_overflow) : bits<1>;
+        fault DE when error;
+        flags { status <- undefined; }
+        let remainder_low = trunc(remainder) : bits<8>;
+        let remainder_wide = zext(remainder_low) : bits<16>;
+        let shift = const 8 : bits<16>;
+        let remainder_shifted = binop shl(remainder_wide, shift) : bits<16>;
+        let result = binop or(remainder_shifted, quotient_wide) : bits<16>;
+        write reg RAX <- result : bits<16>;
+    } else {
+        let low = read reg RAX : bits<dst_width>;
+        let high = read reg RDX : bits<dst_width>;
+        let low_wide = zext(low) : bits<dst_width_x2>;
+        let high_wide = zext(high) : bits<dst_width_x2>;
+        let shift = const dst_width : bits<dst_width_x2>;
+        let high_shifted = binop shl(high_wide, shift) : bits<dst_width_x2>;
+        let dividend = binop or(high_shifted, low_wide) : bits<dst_width_x2>;
+        let divisor = zext(divisor_source) : bits<dst_width_x2>;
+        let zero = const 0 : bits<dst_width_x2>;
+        let divisor_zero = cmp eq(divisor, zero);
+        let one = const 1 : bits<dst_width_x2>;
+        let safe_divisor = select(divisor_zero, one, divisor);
+        let quotient = binop udiv(dividend, safe_divisor) : bits<dst_width_x2>;
+        let remainder = binop urem(dividend, safe_divisor) : bits<dst_width_x2>;
+        let quotient_low = trunc(quotient) : bits<dst_width>;
+        let quotient_wide = zext(quotient_low) : bits<dst_width_x2>;
+        let quotient_overflow = cmp ne(quotient, quotient_wide);
+        let error = binop or(divisor_zero, quotient_overflow) : bits<1>;
+        fault DE when error;
+        flags { status <- undefined; }
+        let remainder_low = trunc(remainder) : bits<dst_width>;
+        write reg RAX <- quotient_low : bits<dst_width>;
+        write reg RDX <- remainder_low : bits<dst_width>;
+    }
+    finish fallthrough;
+}
+
+program DIV route "DIV" = div();
+
+// Same architecturally-unspecified clobber as DIV; see the note above `div()`.
+template idiv() {
+    let divisor_source = read operand 0 : bits<dst_width>;
+    static if dst_width_eq(8) {
+        let dividend = read reg RAX : bits<16>;
+        let divisor = sext(divisor_source) : bits<16>;
+        let zero = const 0 : bits<16>;
+        let divisor_zero = cmp eq(divisor, zero);
+        let minus_one = const -1 : bits<16>;
+        let divisor_minus_one = cmp eq(divisor, minus_one);
+        let one = const 1 : bits<16>;
+        let safe_zero = select(divisor_zero, one, divisor);
+        let safe_divisor = select(divisor_minus_one, one, safe_zero);
+        let quotient = binop sdiv(dividend, safe_divisor) : bits<16>;
+        let remainder = binop srem(dividend, safe_divisor) : bits<16>;
+        let negated_dividend = unop neg(dividend) : bits<16>;
+        let quotient_arch = select(divisor_minus_one, negated_dividend, quotient);
+        let remainder_arch = select(divisor_minus_one, zero, remainder);
+        let quotient_low = trunc(quotient_arch) : bits<8>;
+        let quotient_wide = sext(quotient_low) : bits<16>;
+        let quotient_overflow = cmp ne(quotient_arch, quotient_wide);
+        let error = binop or(divisor_zero, quotient_overflow) : bits<1>;
+        fault DE when error;
+        flags { status <- undefined; }
+        let remainder_low = trunc(remainder_arch) : bits<8>;
+        let remainder_wide = zext(remainder_low) : bits<16>;
+        let shift = const 8 : bits<16>;
+        let remainder_shifted = binop shl(remainder_wide, shift) : bits<16>;
+        let quotient_zero_extended = zext(quotient_low) : bits<16>;
+        let result = binop or(remainder_shifted, quotient_zero_extended) : bits<16>;
+        write reg RAX <- result : bits<16>;
+    } else {
+        let low = read reg RAX : bits<dst_width>;
+        let high = read reg RDX : bits<dst_width>;
+        let low_wide = zext(low) : bits<dst_width_x2>;
+        let high_wide = zext(high) : bits<dst_width_x2>;
+        let shift = const dst_width : bits<dst_width_x2>;
+        let high_shifted = binop shl(high_wide, shift) : bits<dst_width_x2>;
+        let dividend = binop or(high_shifted, low_wide) : bits<dst_width_x2>;
+        let divisor = sext(divisor_source) : bits<dst_width_x2>;
+        let zero = const 0 : bits<dst_width_x2>;
+        let divisor_zero = cmp eq(divisor, zero);
+        let minus_one = const mask(dst_width_x2) : bits<dst_width_x2>;
+        let divisor_minus_one = cmp eq(divisor, minus_one);
+        let one = const 1 : bits<dst_width_x2>;
+        let safe_zero = select(divisor_zero, one, divisor);
+        let safe_divisor = select(divisor_minus_one, one, safe_zero);
+        let quotient = binop sdiv(dividend, safe_divisor) : bits<dst_width_x2>;
+        let remainder = binop srem(dividend, safe_divisor) : bits<dst_width_x2>;
+        let negated_dividend = unop neg(dividend) : bits<dst_width_x2>;
+        let quotient_arch = select(divisor_minus_one, negated_dividend, quotient);
+        let remainder_arch = select(divisor_minus_one, zero, remainder);
+        let quotient_low = trunc(quotient_arch) : bits<dst_width>;
+        let quotient_wide = sext(quotient_low) : bits<dst_width_x2>;
+        let quotient_overflow = cmp ne(quotient_arch, quotient_wide);
+        let error = binop or(divisor_zero, quotient_overflow) : bits<1>;
+        fault DE when error;
+        flags { status <- undefined; }
+        let remainder_low = trunc(remainder_arch) : bits<dst_width>;
+        write reg RAX <- quotient_low : bits<dst_width>;
+        write reg RDX <- remainder_low : bits<dst_width>;
+    }
+    finish fallthrough;
+}
+
+program IDIV route "IDIV" = idiv();
+
+form MUL_RM8 for MUL {
+    decoder "Mul_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering integer_multiply;
+    operand 0 read rm gpr : bits<8>;
+    // The 8-bit form reads AL and writes the full AX result, so no single
+    // width states both extents; the access is declared without one.
+    implicit "RAX" reg read_write gpr;
+}
+form MUL_RM16 for MUL {
+    decoder "Mul_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering integer_multiply;
+    operand 0 read rm gpr : bits<16>;
+    implicit "RAX" reg read_write gpr : bits<16>;
+    implicit "RDX" reg write gpr : bits<16>;
+}
+form MUL_RM32 for MUL {
+    decoder "Mul_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering integer_multiply;
+    operand 0 read rm gpr : bits<32>;
+    implicit "RAX" reg read_write gpr : bits<32>;
+    implicit "RDX" reg write gpr : bits<32>;
+}
+form MUL_RM64 for MUL {
+    decoder "Mul_rm64";
+    family legacy;
+    modes(64);
+    lowering integer_multiply;
+    operand 0 read rm gpr : bits<64>;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg write gpr : bits<64>;
+}
+form IMUL_RM8 for IMUL {
+    decoder "Imul_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering integer_multiply;
+    operand 0 read rm gpr : bits<8>;
+    // The 8-bit form reads AL and writes the full AX result, so no single
+    // width states both extents; the access is declared without one.
+    implicit "RAX" reg read_write gpr;
+}
+form IMUL_RM16 for IMUL {
+    decoder "Imul_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering integer_multiply;
+    operand 0 read rm gpr : bits<16>;
+    implicit "RAX" reg read_write gpr : bits<16>;
+    implicit "RDX" reg write gpr : bits<16>;
+}
+form IMUL_RM32 for IMUL {
+    decoder "Imul_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering integer_multiply;
+    operand 0 read rm gpr : bits<32>;
+    implicit "RAX" reg read_write gpr : bits<32>;
+    implicit "RDX" reg write gpr : bits<32>;
+}
+form IMUL_RM64 for IMUL {
+    decoder "Imul_rm64";
+    family legacy;
+    modes(64);
+    lowering integer_multiply;
+    operand 0 read rm gpr : bits<64>;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg write gpr : bits<64>;
+}
+
+// IMUL r, r/m[, imm] runs the explicit-operand branch of `imul()`: no
+// accumulator, the truncated product to operand 0, CF/OF on overflow, and
+// SF/ZF/AF/PF undefined.
+form IMUL_R16_RM16_IMM16 for IMUL {
+    decoder "Imul_r16_rm16_imm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering integer_multiply;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    operand 2 read imm any : bits<16>;
+    immediate operand 2 signed priority 0;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form IMUL_R32_RM32_IMM32 for IMUL {
+    decoder "Imul_r32_rm32_imm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering integer_multiply;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    operand 2 read imm any : bits<32>;
+    immediate operand 2 signed priority 0;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form IMUL_R64_RM64_IMM32 for IMUL {
+    decoder "Imul_r64_rm64_imm32";
+    family legacy;
+    modes(64);
+    lowering integer_multiply;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    operand 2 read imm any : bits<32> value sign_extend to bits<64>;
+    immediate operand 2 signed priority 0;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form IMUL_R16_RM16_IMM8 for IMUL {
+    decoder "Imul_r16_rm16_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering integer_multiply;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    operand 2 read imm any : bits<8> value sign_extend to bits<16>;
+    immediate operand 2 signed priority 0;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form IMUL_R32_RM32_IMM8 for IMUL {
+    decoder "Imul_r32_rm32_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering integer_multiply;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    operand 2 read imm any : bits<8> value sign_extend to bits<32>;
+    immediate operand 2 signed priority 0;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form IMUL_R64_RM64_IMM8 for IMUL {
+    decoder "Imul_r64_rm64_imm8";
+    family legacy;
+    modes(64);
+    lowering integer_multiply;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    operand 2 read imm any : bits<8> value sign_extend to bits<64>;
+    immediate operand 2 signed priority 0;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form IMUL_R16_RM16 for IMUL {
+    decoder "Imul_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering integer_multiply;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form IMUL_R32_RM32 for IMUL {
+    decoder "Imul_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering integer_multiply;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form IMUL_R64_RM64 for IMUL {
+    decoder "Imul_r64_rm64";
+    family legacy;
+    modes(64);
+    lowering integer_multiply;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+// DIV/IDIV divide RDX:RAX (AX for the byte forms) by operand 0; every status
+// flag is undefined afterwards.
+form DIV_RM8 for DIV {
+    decoder "Div_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering integer_divide;
+    operand 0 read rm gpr : bits<8>;
+    // The 8-bit form reads the AX dividend and writes AH:AL, so the access is
+    // declared without a width, as for MUL_RM8.
+    implicit "RAX" reg read_write gpr;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form DIV_RM16 for DIV {
+    decoder "Div_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering integer_divide;
+    operand 0 read rm gpr : bits<16>;
+    implicit "RAX" reg read_write gpr : bits<16>;
+    implicit "RDX" reg read_write gpr : bits<16>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form DIV_RM32 for DIV {
+    decoder "Div_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering integer_divide;
+    operand 0 read rm gpr : bits<32>;
+    implicit "RAX" reg read_write gpr : bits<32>;
+    implicit "RDX" reg read_write gpr : bits<32>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form DIV_RM64 for DIV {
+    decoder "Div_rm64";
+    family legacy;
+    modes(64);
+    lowering integer_divide;
+    operand 0 read rm gpr : bits<64>;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form IDIV_RM8 for IDIV {
+    decoder "Idiv_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering integer_divide;
+    operand 0 read rm gpr : bits<8>;
+    // The 8-bit form reads the AX dividend and writes AH:AL, so the access is
+    // declared without a width, as for MUL_RM8.
+    implicit "RAX" reg read_write gpr;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form IDIV_RM16 for IDIV {
+    decoder "Idiv_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering integer_divide;
+    operand 0 read rm gpr : bits<16>;
+    implicit "RAX" reg read_write gpr : bits<16>;
+    implicit "RDX" reg read_write gpr : bits<16>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form IDIV_RM32 for IDIV {
+    decoder "Idiv_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering integer_divide;
+    operand 0 read rm gpr : bits<32>;
+    implicit "RAX" reg read_write gpr : bits<32>;
+    implicit "RDX" reg read_write gpr : bits<32>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form IDIV_RM64 for IDIV {
+    decoder "Idiv_rm64";
+    family legacy;
+    modes(64);
+    lowering integer_divide;
+    operand 0 read rm gpr : bits<64>;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}

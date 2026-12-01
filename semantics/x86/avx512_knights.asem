@@ -1,0 +1,1660 @@
+language asem 1.0;
+module x86.avx512_knights;
+import "mxcsr.asem";
+
+// The Xeon Phi AVX-512 extensions: AVX512_4FMAPS and AVX512_4VNNIW (Knights
+// Mill), AVX512ER and AVX512PF (Knights Landing).
+//
+// Register blocks.  `zmm2+3`/`xmm2+3` names four consecutive registers whose
+// first member is the encoded register rounded down to a multiple of four
+// (`src_base := src_reg_id & ~3`).  The x86 adapter presents that first member
+// as operand 1 and the other three as operands 3, 4 and 5, after iced's own
+// operands; operand 2 is the m128 that supplies one multiplier per step.
+//
+// Memory fault suppression.  The whole m128 is loaded only when some
+// destination element is selected: any of k1[15:0] for the packed forms,
+// k1[0] for the scalar ones, or no write mask at all.  A fully masked-off
+// instruction therefore performs no load and cannot fault on it.
+
+// The four register-block sources and the four m128 multipliers.
+fragment load_register_block(any_active: value) -> (block0, block1, block2, block3, multipliers) {
+    let block0 = read operand 1 : bits<operand_width(0)>;
+    let block1 = read operand 3 : bits<operand_width(0)>;
+    let block2 = read operand 4 : bits<operand_width(0)>;
+    let block3 = read operand 5 : bits<operand_width(0)>;
+    let address = effective_address operand 2;
+    let multipliers = load_cond(address, any_active) : bits<128>;
+}
+
+// ── AVX512_4FMAPS ──────────────────────────────────────────────────────────
+//
+// v4fmaddps:v4fnmaddps.pdf, NFMA_PS: for each step j in 0..3 and each selected
+// lane i, `tmp.single[i] := RoundFPControl_MXCSR(tmp.single[i] ± reg[src_base
+// + j].single[i] * msrc.single[j])` — one fused multiply-add per step, rounded
+// at every FMA boundary.  The negative form subtracts the product, which is
+// exactly an FMA with the register operand negated.  Unselected lanes compute
+// nothing and raise nothing, so each lane's status is gated by its mask bit
+// before it reaches MXCSR; `{k1}{z}` then merges or zeroes them.  Exceptions
+// are taken sequentially (step 1's before step 2's): the sticky status is the
+// union either way, and unmasked #XM delivery is the fault facet this unit,
+// like every MXCSR-folding program, leaves to the residual.
+template fma4_packed(negate: width) {
+    let destination = read operand 0 : bits<512>;
+    let mask = read write_mask : bits<64>;
+    let low_lanes = const 65535 : bits<64>;
+    let live = binop and(mask, low_lanes) : bits<64>;
+    let none = const 0 : bits<64>;
+    let any_active = cmp ne(live, none);
+    expand load_register_block(any_active) -> (block0, block1, block2, block3, multipliers);
+    let m0 = vec_extract(multipliers, 0) : bits<32>;
+    let m1 = vec_extract(multipliers, 1) : bits<32>;
+    let m2 = vec_extract(multipliers, 2) : bits<32>;
+    let m3 = vec_extract(multipliers, 3) : bits<32>;
+    // The product is negated inside the fused operation: a NaN operand keeps
+    // its sign (host-verified for VFNMADD*, see x86_fma_nan_sign.rs), so the
+    // sign flip is applied to non-NaN register operands only.
+    let sign_bit = const 2147483648 : bits<32>;
+    let magnitude_mask = const 2147483647 : bits<32>;
+    let infinity = const 2139095040 : bits<32>;
+    let result = snapshot(destination) : bits<512>;
+    let quiet = const 0 : bits<32>;
+    let raised = const 0 : bits<32>;
+    let step0 = const 0 : bits<32>;
+    let step1 = const 0 : bits<32>;
+    let step2 = const 0 : bits<32>;
+    let step3 = const 0 : bits<32>;
+    static for lane in 0 .. 16 {
+        let position = const lane : bits<64>;
+        let shifted = binop lshr(mask, position) : bits<64>;
+        let active = trunc(shifted) : bits<1>;
+        let accumulator = vec_extract(destination, lane) : bits<32>;
+        let a0 = vec_extract(block0, lane) : bits<32>;
+        let a1 = vec_extract(block1, lane) : bits<32>;
+        let a2 = vec_extract(block2, lane) : bits<32>;
+        let a3 = vec_extract(block3, lane) : bits<32>;
+        static if negate {
+            let magnitude = binop and(a0, magnitude_mask) : bits<32>;
+            let is_nan = cmp ugt(magnitude, infinity);
+            let flipped = binop xor(a0, sign_bit) : bits<32>;
+            let a0 = select(is_nan, a0, flipped);
+            let magnitude = binop and(a1, magnitude_mask) : bits<32>;
+            let is_nan = cmp ugt(magnitude, infinity);
+            let flipped = binop xor(a1, sign_bit) : bits<32>;
+            let a1 = select(is_nan, a1, flipped);
+            let magnitude = binop and(a2, magnitude_mask) : bits<32>;
+            let is_nan = cmp ugt(magnitude, infinity);
+            let flipped = binop xor(a2, sign_bit) : bits<32>;
+            let a2 = select(is_nan, a2, flipped);
+            let magnitude = binop and(a3, magnitude_mask) : bits<32>;
+            let is_nan = cmp ugt(magnitude, infinity);
+            let flipped = binop xor(a3, sign_bit) : bits<32>;
+            let a3 = select(is_nan, a3, flipped);
+        }
+        let accumulator = fp_fma_ex(a0, m0, accumulator) : bits<32> round(control_reg MXCSR) status(step0);
+        let accumulator = fp_fma_ex(a1, m1, accumulator) : bits<32> round(control_reg MXCSR) status(step1);
+        let accumulator = fp_fma_ex(a2, m2, accumulator) : bits<32> round(control_reg MXCSR) status(step2);
+        let accumulator = fp_fma_ex(a3, m3, accumulator) : bits<32> round(control_reg MXCSR) status(step3);
+        let lane_raised = binop or(step0, step1) : bits<32>;
+        let lane_raised = binop or(lane_raised, step2) : bits<32>;
+        let lane_raised = binop or(lane_raised, step3) : bits<32>;
+        let gated = select(active, lane_raised, quiet);
+        let raised = binop or(raised, gated) : bits<32>;
+        let result = vec_insert(result, accumulator, lane);
+    }
+    expand accumulate_mxcsr_status(raised);
+    write masked operand 0 <- result lanes(32, 16);
+    finish fallthrough;
+}
+
+// v4fmaddss:v4fnmaddss.pdf, NFMA_SS: the same four steps on element 0 only,
+// when k1[0] is set or there is no write mask; otherwise element 0 is zeroed
+// under `{z}` or kept.  `tmpdest := dest` keeps bits 127:32 of the destination,
+// and the 128-bit EVEX write clears bits above 127.
+template fma4_scalar(negate: width) {
+    let destination = read operand 0 : bits<128>;
+    let mask = read write_mask : bits<64>;
+    let low_lane = const 1 : bits<64>;
+    let live = binop and(mask, low_lane) : bits<64>;
+    let none = const 0 : bits<64>;
+    let any_active = cmp ne(live, none);
+    expand load_register_block(any_active) -> (block0, block1, block2, block3, multipliers);
+    let m0 = vec_extract(multipliers, 0) : bits<32>;
+    let m1 = vec_extract(multipliers, 1) : bits<32>;
+    let m2 = vec_extract(multipliers, 2) : bits<32>;
+    let m3 = vec_extract(multipliers, 3) : bits<32>;
+    // The product is negated inside the fused operation: a NaN operand keeps
+    // its sign (host-verified for VFNMADD*, see x86_fma_nan_sign.rs), so the
+    // sign flip is applied to non-NaN register operands only.
+    let sign_bit = const 2147483648 : bits<32>;
+    let magnitude_mask = const 2147483647 : bits<32>;
+    let infinity = const 2139095040 : bits<32>;
+    let accumulator = vec_extract(destination, 0) : bits<32>;
+    let a0 = vec_extract(block0, 0) : bits<32>;
+    let a1 = vec_extract(block1, 0) : bits<32>;
+    let a2 = vec_extract(block2, 0) : bits<32>;
+    let a3 = vec_extract(block3, 0) : bits<32>;
+    static if negate {
+        let magnitude = binop and(a0, magnitude_mask) : bits<32>;
+        let is_nan = cmp ugt(magnitude, infinity);
+        let flipped = binop xor(a0, sign_bit) : bits<32>;
+        let a0 = select(is_nan, a0, flipped);
+        let magnitude = binop and(a1, magnitude_mask) : bits<32>;
+        let is_nan = cmp ugt(magnitude, infinity);
+        let flipped = binop xor(a1, sign_bit) : bits<32>;
+        let a1 = select(is_nan, a1, flipped);
+        let magnitude = binop and(a2, magnitude_mask) : bits<32>;
+        let is_nan = cmp ugt(magnitude, infinity);
+        let flipped = binop xor(a2, sign_bit) : bits<32>;
+        let a2 = select(is_nan, a2, flipped);
+        let magnitude = binop and(a3, magnitude_mask) : bits<32>;
+        let is_nan = cmp ugt(magnitude, infinity);
+        let flipped = binop xor(a3, sign_bit) : bits<32>;
+        let a3 = select(is_nan, a3, flipped);
+    }
+    let step0 = const 0 : bits<32>;
+    let step1 = const 0 : bits<32>;
+    let step2 = const 0 : bits<32>;
+    let step3 = const 0 : bits<32>;
+    let accumulator = fp_fma_ex(a0, m0, accumulator) : bits<32> round(control_reg MXCSR) status(step0);
+    let accumulator = fp_fma_ex(a1, m1, accumulator) : bits<32> round(control_reg MXCSR) status(step1);
+    let accumulator = fp_fma_ex(a2, m2, accumulator) : bits<32> round(control_reg MXCSR) status(step2);
+    let accumulator = fp_fma_ex(a3, m3, accumulator) : bits<32> round(control_reg MXCSR) status(step3);
+    let lane_raised = binop or(step0, step1) : bits<32>;
+    let lane_raised = binop or(lane_raised, step2) : bits<32>;
+    let lane_raised = binop or(lane_raised, step3) : bits<32>;
+    let quiet = const 0 : bits<32>;
+    let raised = select(any_active, lane_raised, quiet);
+    expand accumulate_mxcsr_status(raised);
+    static if mask_zeroing {
+        let fallback = const 0 : bits<32>;
+    } else {
+        let fallback = vec_extract(destination, 0) : bits<32>;
+    }
+    let selected = select(any_active, accumulator, fallback);
+    let merged = vec_insert(destination, selected, 0);
+    write operand 0 <- merged;
+    finish fallthrough;
+}
+
+program V4FMADDPS route "V4FMADDPS" = fma4_packed(0);
+program V4FNMADDPS route "V4FNMADDPS" = fma4_packed(1);
+program V4FMADDSS route "V4FMADDSS" = fma4_scalar(0);
+program V4FNMADDSS route "V4FNMADDSS" = fma4_scalar(1);
+
+// ── AVX512_4VNNIW ──────────────────────────────────────────────────────────
+//
+// vp4dpwssd.pdf / vp4dpwssds.pdf: for each selected dword lane i and each step
+// m in 0..3, with t = msrc.dword[m],
+//   p1 = reg[src_base+m].word[2i] * t.word[0]
+//   p2 = reg[src_base+m].word[2i+1] * t.word[1]
+//   DEST.dword[i] := DEST.dword[i] + p1 + p2            (VP4DPWSSD, modulo 2^32)
+//   DEST.dword[i] := SIGNED_DWORD_SATURATE(DEST + p1 + p2)   (VP4DPWSSDS)
+// Every product of two signed words fits in a signed dword.  The saturating
+// form saturates once per step over the exact three-term sum, which is
+// evaluated at 64 bits; saturating after each addition would differ when p1
+// and p2 have opposite signs near a bound.  Unselected lanes keep or zero the
+// original destination element through `{k1}{z}`.
+template vnniw4(saturate: width) {
+    let destination = read operand 0 : bits<512>;
+    let mask = read write_mask : bits<64>;
+    let low_lanes = const 65535 : bits<64>;
+    let live = binop and(mask, low_lanes) : bits<64>;
+    let none = const 0 : bits<64>;
+    let any_active = cmp ne(live, none);
+    expand load_register_block(any_active) -> (block0, block1, block2, block3, multipliers);
+    let t00 = vec_extract(multipliers, 0) : bits<16>;
+    let t01 = vec_extract(multipliers, 1) : bits<16>;
+    let t10 = vec_extract(multipliers, 2) : bits<16>;
+    let t11 = vec_extract(multipliers, 3) : bits<16>;
+    let t20 = vec_extract(multipliers, 4) : bits<16>;
+    let t21 = vec_extract(multipliers, 5) : bits<16>;
+    let t30 = vec_extract(multipliers, 6) : bits<16>;
+    let t31 = vec_extract(multipliers, 7) : bits<16>;
+    let w00 = sext(t00) : bits<32>;
+    let w01 = sext(t01) : bits<32>;
+    let w10 = sext(t10) : bits<32>;
+    let w11 = sext(t11) : bits<32>;
+    let w20 = sext(t20) : bits<32>;
+    let w21 = sext(t21) : bits<32>;
+    let w30 = sext(t30) : bits<32>;
+    let w31 = sext(t31) : bits<32>;
+    let dword_max = const 2147483647 : bits<64>;
+    let dword_min = const sub(0, 2147483648) : bits<64>;
+    let result = snapshot(destination) : bits<512>;
+    static for lane in 0 .. 16 {
+        let accumulator = vec_extract(destination, lane) : bits<32>;
+        // step 0: reg[src_base+0] against msrc.dword[0]
+        let lo16 = vec_extract(block0, mul(lane, 2)) : bits<16>;
+        let hi16 = vec_extract(block0, add(mul(lane, 2), 1)) : bits<16>;
+        let lo32 = sext(lo16) : bits<32>;
+        let hi32 = sext(hi16) : bits<32>;
+        let p1 = binop mul(lo32, w00) : bits<32>;
+        let p2 = binop mul(hi32, w01) : bits<32>;
+        static if saturate {
+            let wide = sext(accumulator) : bits<64>;
+            let p1_wide = sext(p1) : bits<64>;
+            let p2_wide = sext(p2) : bits<64>;
+            let wide = binop add(wide, p1_wide) : bits<64>;
+            let wide = binop add(wide, p2_wide) : bits<64>;
+            let wide = binop smin(wide, dword_max) : bits<64>;
+            let wide = binop smax(wide, dword_min) : bits<64>;
+            let accumulator = trunc(wide) : bits<32>;
+        } else {
+            let accumulator = binop add(accumulator, p1) : bits<32>;
+            let accumulator = binop add(accumulator, p2) : bits<32>;
+        }
+        // step 1: reg[src_base+1] against msrc.dword[1]
+        let lo16 = vec_extract(block1, mul(lane, 2)) : bits<16>;
+        let hi16 = vec_extract(block1, add(mul(lane, 2), 1)) : bits<16>;
+        let lo32 = sext(lo16) : bits<32>;
+        let hi32 = sext(hi16) : bits<32>;
+        let p1 = binop mul(lo32, w10) : bits<32>;
+        let p2 = binop mul(hi32, w11) : bits<32>;
+        static if saturate {
+            let wide = sext(accumulator) : bits<64>;
+            let p1_wide = sext(p1) : bits<64>;
+            let p2_wide = sext(p2) : bits<64>;
+            let wide = binop add(wide, p1_wide) : bits<64>;
+            let wide = binop add(wide, p2_wide) : bits<64>;
+            let wide = binop smin(wide, dword_max) : bits<64>;
+            let wide = binop smax(wide, dword_min) : bits<64>;
+            let accumulator = trunc(wide) : bits<32>;
+        } else {
+            let accumulator = binop add(accumulator, p1) : bits<32>;
+            let accumulator = binop add(accumulator, p2) : bits<32>;
+        }
+        // step 2: reg[src_base+2] against msrc.dword[2]
+        let lo16 = vec_extract(block2, mul(lane, 2)) : bits<16>;
+        let hi16 = vec_extract(block2, add(mul(lane, 2), 1)) : bits<16>;
+        let lo32 = sext(lo16) : bits<32>;
+        let hi32 = sext(hi16) : bits<32>;
+        let p1 = binop mul(lo32, w20) : bits<32>;
+        let p2 = binop mul(hi32, w21) : bits<32>;
+        static if saturate {
+            let wide = sext(accumulator) : bits<64>;
+            let p1_wide = sext(p1) : bits<64>;
+            let p2_wide = sext(p2) : bits<64>;
+            let wide = binop add(wide, p1_wide) : bits<64>;
+            let wide = binop add(wide, p2_wide) : bits<64>;
+            let wide = binop smin(wide, dword_max) : bits<64>;
+            let wide = binop smax(wide, dword_min) : bits<64>;
+            let accumulator = trunc(wide) : bits<32>;
+        } else {
+            let accumulator = binop add(accumulator, p1) : bits<32>;
+            let accumulator = binop add(accumulator, p2) : bits<32>;
+        }
+        // step 3: reg[src_base+3] against msrc.dword[3]
+        let lo16 = vec_extract(block3, mul(lane, 2)) : bits<16>;
+        let hi16 = vec_extract(block3, add(mul(lane, 2), 1)) : bits<16>;
+        let lo32 = sext(lo16) : bits<32>;
+        let hi32 = sext(hi16) : bits<32>;
+        let p1 = binop mul(lo32, w30) : bits<32>;
+        let p2 = binop mul(hi32, w31) : bits<32>;
+        static if saturate {
+            let wide = sext(accumulator) : bits<64>;
+            let p1_wide = sext(p1) : bits<64>;
+            let p2_wide = sext(p2) : bits<64>;
+            let wide = binop add(wide, p1_wide) : bits<64>;
+            let wide = binop add(wide, p2_wide) : bits<64>;
+            let wide = binop smin(wide, dword_max) : bits<64>;
+            let wide = binop smax(wide, dword_min) : bits<64>;
+            let accumulator = trunc(wide) : bits<32>;
+        } else {
+            let accumulator = binop add(accumulator, p1) : bits<32>;
+            let accumulator = binop add(accumulator, p2) : bits<32>;
+        }
+        let result = vec_insert(result, accumulator, lane);
+    }
+    write masked operand 0 <- result lanes(32, 16);
+    finish fallthrough;
+}
+
+program VP4DPWSSD route "VP4DPWSSD" = vnniw4(0);
+program VP4DPWSSDS route "VP4DPWSSDS" = vnniw4(1);
+
+// ── AVX512ER ───────────────────────────────────────────────────────────────
+//
+// vexp2ps/vexp2pd.pdf, vrcp28ps/pd/ss/sd.pdf, vrsqrt28ps/pd/ss/sd.pdf. Each
+// page cites "a numerically exact implementation" of the instruction: Intel's
+// RECIP28EXP2.c (RCP28S/RCP28D, RSQRT28S/RSQRT28D, EXP2S/EXP2D), from
+// "Reference Implementations for Intel® Architecture Approximation
+// Instructions VRCP14, VRSQRT14, VRCP28, VRSQRT28, and VEXP2" (Intel article
+// 671685, 2015). Every element is that routine, transcribed operation for
+// operation in 64-bit integer arithmetic:
+//
+//  * `Emulation()`: a 30/31/28-bit argument splits into a ROM row (its top
+//    8/9/6 bits) and a 22-bit `z`; `a + b*z + c*((z*z) >> 24)` with the
+//    `SINIT`/`UINIT`-scaled coefficients of `_rcp28Table`, `_rsqrt28Table` or
+//    `_exp223Table` (the `rcp28_*`/`rsqrt28_*`/`exp2_*` byte planes of
+//    `archsem_core::approx_tables`), wrapped to 64 bits; a negative sum flips
+//    the sign; the magnitude is normalized to bit 63 (`clz`) with biased
+//    exponent `1033 - shifts`.
+//  * An exact power of two (RCP28), an even power of two (RSQRT28) or, for
+//    EXP2, an exactly converted fixed-point value passing the reference's
+//    `(iTmp << 11) == 0` test (EXP2S: the value is 0; EXP2D, where `iTmp` is
+//    the value shifted left 29: x is an integer) skips the polynomial:
+//    significand 1.0, exponent 1023.
+//  * `EmulationFinishf()` (binary32): rebias, clamp the scale at -25, shift a
+//    non-positive scale into range keeping a sticky bit, round to nearest even
+//    at bit 40 (a carry-out renormalizes), then flush a result below the
+//    hidden bit to a signed zero and saturate a biased exponent above 254 to
+//    infinity with Overflow. MXCSR.RC is not consulted.
+//  * `EmulationFinishd()` (binary64): the same clamp (-54) and sticky shift,
+//    then *truncation* to 52 fraction bits, the same flush and saturation.
+//    EXP2D first rounds the significand to 24 bits as EXP2S does.
+//  * EXP2 forms `round_to_nearest_even(x * 2^24)` (`_sCvtdl`) as a
+//    two's-complement integer: its high part is the binary exponent, its low
+//    24 bits the polynomial argument.
+//
+// Specials, per the routines' class switches: NaN -> the operand quieted,
+// Invalid for an SNaN; RCP28: ±0 and ±denormal -> ±inf with Divide-by-zero
+// (denormals read as zero irrespective of MXCSR.DAZ), ±inf -> ±0; RSQRT28:
+// ±0/±denormal -> ±inf with Divide-by-zero, +inf -> +0, a negative normal or
+// -inf -> the default QNaN with Invalid; EXP2: ±0/±denormal -> 1.0, -inf -> +0,
+// +inf -> +inf, x >= 128 (binary64: |x| >= 1024) -> +inf with Overflow,
+// x < -126 (binary64: x <= -1024) -> +0. Results below the normal range are
+// flushed irrespective of MXCSR.FTZ. MXCSR is neither read for DAZ/FTZ nor
+// for RC: the reference takes no MXCSR input.
+//
+// Status: each element's flags (the reference's `PUOZDI` word, which is MXCSR's
+// IE..PE layout) are gated by the element's write-mask bit — an element the
+// mask disables is not computed and raises nothing — and OR-ed into MXCSR's
+// sticky bits, unless `{sae}`. Unmasked-exception `#XM` delivery is the
+// residual fault facet, as for every MXCSR-folding program. The packed and
+// scalar templates take the element format and select the routine with
+// `is_rcp`/`is_rsqrt` (EXP2 otherwise) and `is_double`.
+
+fragment er_constants() -> (zero, sign_bit, magnitude_mask, mant_shift, mant_mask, hidden, infinity, quiet_bit, unit, default_nan, zero64, one64, two64, three64, bit63, shift63, mant64, exp_mask64, mant_mask64, hidden64, bias64, sign_bit64, sign_shift64, shift4, shift7, shift8, shift11, shift16, shift22, shift24, shift32, shift39, shift40, low22_mask, low24_mask, low30_mask, low31_mask, low39_mask, round_increment, clear_low40, emu_exp_base, exp_one, flag_invalid, flag_divide, flag_overflow) {
+    let zero = const 0 : bits<elem_bits>;
+    let sign_bit = const shl(1, sub(elem_bits, 1)) : bits<elem_bits>;
+    let magnitude_mask = const mask(sub(elem_bits, 1)) : bits<elem_bits>;
+    let mant_shift = const mant_bits : bits<elem_bits>;
+    let mant_mask = const mask(mant_bits) : bits<elem_bits>;
+    let hidden = const shl(1, mant_bits) : bits<elem_bits>;
+    let infinity = const shl(mask(exp_bits), mant_bits) : bits<elem_bits>;
+    let quiet_bit = const shl(1, sub(mant_bits, 1)) : bits<elem_bits>;
+    let unit = const shl(bias, mant_bits) : bits<elem_bits>;
+    let default_nan = binop or(sign_bit, infinity) : bits<elem_bits>;
+    let default_nan = binop or(default_nan, quiet_bit) : bits<elem_bits>;
+    let zero64 = const 0 : bits<64>;
+    let one64 = const 1 : bits<64>;
+    let two64 = const 2 : bits<64>;
+    let three64 = const 3 : bits<64>;
+    let bit63 = const shl(1, 63) : bits<64>;
+    let shift63 = const 63 : bits<64>;
+    let mant64 = const mant_bits : bits<64>;
+    let exp_mask64 = const mask(exp_bits) : bits<64>;
+    let mant_mask64 = const mask(mant_bits) : bits<64>;
+    let hidden64 = const shl(1, mant_bits) : bits<64>;
+    let bias64 = const bias : bits<64>;
+    let sign_bit64 = const shl(1, sub(elem_bits, 1)) : bits<64>;
+    let sign_shift64 = const sub(64, elem_bits) : bits<64>;
+    let shift4 = const 4 : bits<64>;
+    let shift7 = const 7 : bits<64>;
+    let shift8 = const 8 : bits<64>;
+    let shift11 = const 11 : bits<64>;
+    let shift16 = const 16 : bits<64>;
+    let shift22 = const 22 : bits<64>;
+    let shift24 = const 24 : bits<64>;
+    let shift32 = const 32 : bits<64>;
+    let shift39 = const 39 : bits<64>;
+    let shift40 = const 40 : bits<64>;
+    let low22_mask = const 4194303 : bits<64>;
+    let low24_mask = const 16777215 : bits<64>;
+    let low30_mask = const 1073741823 : bits<64>;
+    let low31_mask = const 2147483647 : bits<64>;
+    let low39_mask = const 549755813887 : bits<64>;
+    let round_increment = const 549755813888 : bits<64>;
+    let clear_low40 = const -1099511627776 : bits<64>;
+    let emu_exp_base = const 1033 : bits<64>;
+    let exp_one = const 1023 : bits<64>;
+    let flag_invalid = const 1 : bits<64>;
+    let flag_divide = const 4 : bits<64>;
+    let flag_overflow = const 8 : bits<64>;
+}
+
+// Classify `element` (binary32 or binary64) and widen it to `wide`.
+fragment er_classify(element: value, sign_bit: value, magnitude_mask: value, mant_shift: value, mant_mask: value, zero: value, infinity: value, quiet_bit: value, mant64: value, exp_mask64: value, bias64: value) -> (sign, fraction, negative, is_nan, is_snan, quieted, is_infinity, exp_field_zero, wide, wide_biased, unbiased) {
+    let sign = binop and(element, sign_bit) : bits<elem_bits>;
+    let magnitude = binop and(element, magnitude_mask) : bits<elem_bits>;
+    let biased = binop lshr(magnitude, mant_shift) : bits<elem_bits>;
+    let fraction = binop and(magnitude, mant_mask) : bits<elem_bits>;
+    let negative = cmp ne(sign, zero);
+    let is_nan = cmp ugt(magnitude, infinity);
+    let quiet_set = binop and(element, quiet_bit) : bits<elem_bits>;
+    let signalling = cmp eq(quiet_set, zero);
+    let is_snan = binop and(is_nan, signalling) : bits<1>;
+    let quieted = binop or(element, quiet_bit) : bits<elem_bits>;
+    let is_infinity = cmp eq(magnitude, infinity);
+    let exp_field_zero = cmp eq(biased, zero);
+    static if is_double {
+        let wide = snapshot(element) : bits<64>;
+    } else {
+        let wide = zext(element) : bits<64>;
+    }
+    let wide_biased = binop lshr(wide, mant64) : bits<64>;
+    let wide_biased = binop and(wide_biased, exp_mask64) : bits<64>;
+    let unbiased = binop sub(wide_biased, bias64) : bits<64>;
+}
+
+// Bytes of the 33-bit `A` (five planes), 22-bit `B` and 14-bit `C` fields, as
+// the unscaled ROM values `raw_a`, `raw_b`, `raw_c`.
+fragment er_assemble(a_byte0: value, a_byte1: value, shift8: value, a_byte2: value, shift16: value, a_byte3: value, shift24: value, a_byte4: value, shift32: value, b_byte0: value, b_byte1: value, b_byte2: value, c_byte0: value, c_byte1: value) -> (raw_a, raw_b, raw_c) {
+    let raw_a = zext(a_byte0) : bits<64>;
+    let raw_part = zext(a_byte1) : bits<64>;
+    let raw_part = binop shl(raw_part, shift8) : bits<64>;
+    let raw_a = binop or(raw_a, raw_part) : bits<64>;
+    let raw_part = zext(a_byte2) : bits<64>;
+    let raw_part = binop shl(raw_part, shift16) : bits<64>;
+    let raw_a = binop or(raw_a, raw_part) : bits<64>;
+    let raw_part = zext(a_byte3) : bits<64>;
+    let raw_part = binop shl(raw_part, shift24) : bits<64>;
+    let raw_a = binop or(raw_a, raw_part) : bits<64>;
+    let raw_part = zext(a_byte4) : bits<64>;
+    let raw_part = binop shl(raw_part, shift32) : bits<64>;
+    let raw_a = binop or(raw_a, raw_part) : bits<64>;
+    let raw_b = zext(b_byte0) : bits<64>;
+    let raw_part = zext(b_byte1) : bits<64>;
+    let raw_part = binop shl(raw_part, shift8) : bits<64>;
+    let raw_b = binop or(raw_b, raw_part) : bits<64>;
+    let raw_part = zext(b_byte2) : bits<64>;
+    let raw_part = binop shl(raw_part, shift16) : bits<64>;
+    let raw_b = binop or(raw_b, raw_part) : bits<64>;
+    let raw_c = zext(c_byte0) : bits<64>;
+    let raw_part = zext(c_byte1) : bits<64>;
+    let raw_part = binop shl(raw_part, shift8) : bits<64>;
+    let raw_c = binop or(raw_c, raw_part) : bits<64>;
+}
+
+// `SINIT(a, b, c)` with _N = 50, _S = 3: `a << 20`, `(b - 2^22) << 3`, `c << 3`.
+fragment er_scale_signed(raw_a: value, raw_b: value, raw_c: value) -> (coef_a, coef_b, coef_c) {
+    let sinit_a_shift = const 20 : bits<64>;
+    let sinit_b_offset = const 4194304 : bits<64>;
+    let sinit_bc_shift = const 3 : bits<64>;
+    let coef_a = binop shl(raw_a, sinit_a_shift) : bits<64>;
+    let coef_b = binop sub(raw_b, sinit_b_offset) : bits<64>;
+    let coef_b = binop shl(coef_b, sinit_bc_shift) : bits<64>;
+    let coef_c = binop shl(raw_c, sinit_bc_shift) : bits<64>;
+}
+
+fragment rcp28_coefficients(emu_index: value, shift8: value, shift16: value, shift24: value, shift32: value) -> (coef_a, coef_b, coef_c) {
+    let a_byte0 = lut rcp28_a0(emu_index) : bits<16>;
+    let a_byte1 = lut rcp28_a1(emu_index) : bits<16>;
+    let a_byte2 = lut rcp28_a2(emu_index) : bits<16>;
+    let a_byte3 = lut rcp28_a3(emu_index) : bits<16>;
+    let a_byte4 = lut rcp28_a4(emu_index) : bits<16>;
+    let b_byte0 = lut rcp28_b0(emu_index) : bits<16>;
+    let b_byte1 = lut rcp28_b1(emu_index) : bits<16>;
+    let b_byte2 = lut rcp28_b2(emu_index) : bits<16>;
+    let c_byte0 = lut rcp28_c0(emu_index) : bits<16>;
+    let c_byte1 = lut rcp28_c1(emu_index) : bits<16>;
+    let (raw_a, raw_b, raw_c) = er_assemble(a_byte0, a_byte1, shift8, a_byte2, shift16, a_byte3, shift24, a_byte4, shift32, b_byte0, b_byte1, b_byte2, c_byte0, c_byte1);
+    let (coef_a, coef_b, coef_c) = er_scale_signed(raw_a, raw_b, raw_c);
+}
+
+fragment rsqrt28_coefficients(emu_index: value, shift8: value, shift16: value, shift24: value, shift32: value) -> (coef_a, coef_b, coef_c) {
+    let a_byte0 = lut rsqrt28_a0(emu_index) : bits<16>;
+    let a_byte1 = lut rsqrt28_a1(emu_index) : bits<16>;
+    let a_byte2 = lut rsqrt28_a2(emu_index) : bits<16>;
+    let a_byte3 = lut rsqrt28_a3(emu_index) : bits<16>;
+    let a_byte4 = lut rsqrt28_a4(emu_index) : bits<16>;
+    let b_byte0 = lut rsqrt28_b0(emu_index) : bits<16>;
+    let b_byte1 = lut rsqrt28_b1(emu_index) : bits<16>;
+    let b_byte2 = lut rsqrt28_b2(emu_index) : bits<16>;
+    let c_byte0 = lut rsqrt28_c0(emu_index) : bits<16>;
+    let c_byte1 = lut rsqrt28_c1(emu_index) : bits<16>;
+    let (raw_a, raw_b, raw_c) = er_assemble(a_byte0, a_byte1, shift8, a_byte2, shift16, a_byte3, shift24, a_byte4, shift32, b_byte0, b_byte1, b_byte2, c_byte0, c_byte1);
+    let (coef_a, coef_b, coef_c) = er_scale_signed(raw_a, raw_b, raw_c);
+}
+
+// `UINIT(a, b, c)` with _N = 44, _S = 9: `a << 24`, `b << 9`, `c << 9`. `A`
+// has four planes (30 bits); the fifth plane of `er_assemble` reads as zero.
+fragment exp2_coefficients(emu_index: value, shift8: value, shift16: value, shift24: value, shift32: value) -> (coef_a, coef_b, coef_c) {
+    let a_byte0 = lut exp2_a0(emu_index) : bits<16>;
+    let a_byte1 = lut exp2_a1(emu_index) : bits<16>;
+    let a_byte2 = lut exp2_a2(emu_index) : bits<16>;
+    let a_byte3 = lut exp2_a3(emu_index) : bits<16>;
+    let a_byte4 = const 0 : bits<16>;
+    let b_byte0 = lut exp2_b0(emu_index) : bits<16>;
+    let b_byte1 = lut exp2_b1(emu_index) : bits<16>;
+    let b_byte2 = lut exp2_b2(emu_index) : bits<16>;
+    let c_byte0 = lut exp2_c0(emu_index) : bits<16>;
+    let c_byte1 = lut exp2_c1(emu_index) : bits<16>;
+    let (raw_a, raw_b, raw_c) = er_assemble(a_byte0, a_byte1, shift8, a_byte2, shift16, a_byte3, shift24, a_byte4, shift32, b_byte0, b_byte1, b_byte2, c_byte0, c_byte1);
+    let uinit_a_shift = const 24 : bits<64>;
+    let uinit_bc_shift = const 9 : bits<64>;
+    let coef_a = binop shl(raw_a, uinit_a_shift) : bits<64>;
+    let coef_b = binop shl(raw_b, uinit_bc_shift) : bits<64>;
+    let coef_c = binop shl(raw_c, uinit_bc_shift) : bits<64>;
+}
+
+// `Emulation()` over `emu_x`: `emu` normalized to bit 63, `emu_exp` its biased
+// exponent, `emu_flip` a negative polynomial value.
+fragment er_emulation(emu_x: value, low22_mask: value, shift24: value, coef_b: value, coef_c: value, coef_a: value, zero64: value, shift63: value, emu_exp_base: value) -> (emu, emu_flip, emu_exp) {
+    let emu_low = binop and(emu_x, low22_mask) : bits<64>;
+    let emu_square = binop mul(emu_low, emu_low) : bits<64>;
+    let emu_square = binop lshr(emu_square, shift24) : bits<64>;
+    let emu_linear = binop mul(coef_b, emu_low) : bits<64>;
+    let emu_quadratic = binop mul(coef_c, emu_square) : bits<64>;
+    let emu = binop add(coef_a, emu_linear) : bits<64>;
+    let emu = binop add(emu, emu_quadratic) : bits<64>;
+    let emu_flip = cmp slt(emu, zero64);
+    let emu_negated = unop neg(emu) : bits<64>;
+    let emu = select(emu_flip, emu_negated, emu);
+    // A zero sum is not shifted: `clz` = 64 wraps to 0 under the mask.
+    let emu_shift = unop clz(emu) : bits<64>;
+    let emu_shift = binop and(emu_shift, shift63) : bits<64>;
+    let emu = binop shl(emu, emu_shift) : bits<64>;
+    let emu_exp = binop sub(emu_exp_base, emu_shift) : bits<64>;
+}
+
+// `EmulationFinishf`/`EmulationFinishd` over `emu` (or 1.0 on `exact_path`)
+// at scale `scale_in` with sign `sign64`: the element bits in `approx` and
+// `overflowed` for the Overflow flag.
+fragment er_finish(exact_path: value, bit63: value, emu: value, exp_one: value, emu_exp: value, emu_flip: value, zero64: value, sign64: value, scale_in: value, low39_mask: value, shift39: value, three64: value, round_increment: value, clear_low40: value, one64: value, shift63: value, shift11: value, hidden64: value, mant64: value, mant_mask64: value, two64: value, shift40: value, shift32: value, flag_overflow: value) -> (approx, flags) {
+    let fin_emu = select(exact_path, bit63, emu);
+    let fin_exp = select(exact_path, exp_one, emu_exp);
+    let fin_flip = select(emu_flip, bit63, zero64);
+    let fin_flip = select(exact_path, zero64, fin_flip);
+    let fin_sign = binop xor(sign64, fin_flip) : bits<64>;
+    let fin_scale = binop add(scale_in, fin_exp) : bits<64>;
+    static if is_double {
+        static if is_rcp {
+        } else {
+            static if is_rsqrt {
+            } else {
+                // EXP2D rounds the significand to single precision first.
+                let fin_low = binop and(fin_emu, low39_mask) : bits<64>;
+                let fin_pair = binop lshr(fin_emu, shift39) : bits<64>;
+                let fin_pair = binop and(fin_pair, three64) : bits<64>;
+                let fin_low_clear = cmp eq(fin_low, zero64);
+                let fin_not_odd_tie = cmp ne(fin_pair, three64);
+                let fin_keep = binop and(fin_low_clear, fin_not_odd_tie) : bits<1>;
+                let fin_increment = select(fin_keep, zero64, round_increment);
+                let fin_emu = binop add(fin_emu, fin_increment) : bits<64>;
+                let fin_emu = binop and(fin_emu, clear_low40) : bits<64>;
+                let fin_wrapped = cmp eq(fin_emu, zero64);
+                let fin_emu = select(fin_wrapped, bit63, fin_emu);
+                let fin_carry = select(fin_wrapped, one64, zero64);
+                let fin_scale = binop add(fin_scale, fin_carry) : bits<64>;
+            }
+        }
+        let fin_floor = const -54 : bits<64>;
+    } else {
+        let fin_rebias = const 896 : bits<64>;
+        let fin_scale = binop sub(fin_scale, fin_rebias) : bits<64>;
+        let fin_floor = const -25 : bits<64>;
+    }
+    let fin_scale = binop smax(fin_scale, fin_floor) : bits<64>;
+    // A non-positive scale shifts right to scale 1, ORing out a sticky bit.
+    let fin_subnormal = cmp sle(fin_scale, zero64);
+    let fin_shift = binop sub(one64, fin_scale) : bits<64>;
+    let fin_shift = select(fin_subnormal, fin_shift, zero64);
+    let fin_shift = binop and(fin_shift, shift63) : bits<64>;
+    let fin_lost = binop shl(one64, fin_shift) : bits<64>;
+    let fin_lost = binop sub(fin_lost, one64) : bits<64>;
+    let fin_lost = binop and(fin_emu, fin_lost) : bits<64>;
+    let fin_sticky = cmp ne(fin_lost, zero64);
+    let fin_sticky = zext(fin_sticky) : bits<64>;
+    let fin_emu = binop lshr(fin_emu, fin_shift) : bits<64>;
+    let fin_emu = binop or(fin_emu, fin_sticky) : bits<64>;
+    let fin_scale = select(fin_subnormal, one64, fin_scale);
+    static if is_double {
+        let fin_res = binop lshr(fin_emu, shift11) : bits<64>;
+        let fin_tiny = cmp ult(fin_res, hidden64);
+        let fin_normal = cmp uge(fin_res, hidden64);
+        let fin_max = const 2046 : bits<64>;
+        let fin_over = cmp sgt(fin_scale, fin_max);
+        let fin_bits = binop shl(fin_scale, mant64) : bits<64>;
+        let fin_fraction = binop and(fin_res, mant_mask64) : bits<64>;
+        let fin_bits = binop or(fin_bits, fin_fraction) : bits<64>;
+        let fin_infinity = const shl(mask(11), 52) : bits<64>;
+        let fin_bits = select(fin_over, fin_infinity, fin_bits);
+        let fin_bits = select(fin_tiny, zero64, fin_bits);
+        let approx = binop or(fin_bits, fin_sign) : bits<64>;
+    } else {
+        // Round to nearest even at bit 40: round bit 39, sticky 38..0 joined
+        // with the low bit, as the reference's `rndIt` does.
+        let fin_low = binop and(fin_emu, low39_mask) : bits<64>;
+        let fin_round = binop lshr(fin_emu, shift39) : bits<64>;
+        let fin_round = binop and(fin_round, three64) : bits<64>;
+        let fin_inexact = cmp ne(fin_low, zero64);
+        let fin_round_sticky = binop or(fin_round, two64) : bits<64>;
+        let fin_round = select(fin_inexact, fin_round_sticky, fin_round);
+        let fin_up = cmp eq(fin_round, three64);
+        let fin_bumped = binop add(fin_emu, round_increment) : bits<64>;
+        let fin_emu = select(fin_up, fin_bumped, fin_emu);
+        let fin_carried = cmp ult(fin_emu, round_increment);
+        let fin_scale_up = binop add(fin_scale, one64) : bits<64>;
+        let fin_scale = select(fin_carried, fin_scale_up, fin_scale);
+        let fin_carry_emu = binop lshr(fin_emu, one64) : bits<64>;
+        let fin_carry_emu = binop or(fin_carry_emu, bit63) : bits<64>;
+        let fin_emu = select(fin_carried, fin_carry_emu, fin_emu);
+        let fin_res = binop lshr(fin_emu, shift40) : bits<64>;
+        let fin_hidden = const 8388608 : bits<64>;
+        let fin_tiny = cmp ult(fin_res, fin_hidden);
+        let fin_normal = cmp uge(fin_res, fin_hidden);
+        let fin_max = const 254 : bits<64>;
+        let fin_over = cmp sgt(fin_scale, fin_max);
+        let fin_mant = const 23 : bits<64>;
+        let fin_bits = binop shl(fin_scale, fin_mant) : bits<64>;
+        let fin_fraction_mask = const 8388607 : bits<64>;
+        let fin_fraction = binop and(fin_res, fin_fraction_mask) : bits<64>;
+        let fin_bits = binop or(fin_bits, fin_fraction) : bits<64>;
+        let fin_infinity = const 2139095040 : bits<64>;
+        let fin_bits = select(fin_over, fin_infinity, fin_bits);
+        let fin_bits = select(fin_tiny, zero64, fin_bits);
+        let fin_sign_low = binop lshr(fin_sign, shift32) : bits<64>;
+        let fin_bits = binop or(fin_bits, fin_sign_low) : bits<64>;
+        let approx = trunc(fin_bits) : bits<32>;
+    }
+    let overflowed = binop and(fin_over, fin_normal) : bits<1>;
+    let flags = select(overflowed, flag_overflow, zero64);
+}
+
+// RCP28S / RCP28D.
+fragment rcp28_core(unbiased: value, fraction: value, zero: value, wide: value, shift22: value, shift7: value, low30_mask: value, shift8: value, shift16: value, shift24: value, shift32: value, low22_mask: value, zero64: value, shift63: value, emu_exp_base: value, sign_bit64: value, sign_shift64: value, bit63: value, exp_one: value, low39_mask: value, shift39: value, three64: value, round_increment: value, clear_low40: value, one64: value, shift11: value, hidden64: value, mant64: value, mant_mask64: value, two64: value, shift40: value, flag_overflow: value, sign: value, infinity: value, exp_field_zero: value, flag_divide: value, is_infinity: value) -> (approx, flags) {
+    let scale_in = unop neg(unbiased) : bits<64>;
+    let exact_path = cmp eq(fraction, zero);
+    static if is_double {
+        let emu_x = binop lshr(wide, shift22) : bits<64>;
+    } else {
+        let emu_x = binop shl(wide, shift7) : bits<64>;
+    }
+    let emu_x = binop and(emu_x, low30_mask) : bits<64>;
+    let emu_row = binop lshr(emu_x, shift22) : bits<64>;
+    let emu_index = trunc(emu_row) : bits<16>;
+    let (coef_a, coef_b, coef_c) = rcp28_coefficients(emu_index, shift8, shift16, shift24, shift32);
+    let (emu, emu_flip, emu_exp) = er_emulation(emu_x, low22_mask, shift24, coef_b, coef_c, coef_a, zero64, shift63, emu_exp_base);
+    let sign64 = binop and(wide, sign_bit64) : bits<64>;
+    let sign64 = binop shl(sign64, sign_shift64) : bits<64>;
+    let (approx, flags) = er_finish(exact_path, bit63, emu, exp_one, emu_exp, emu_flip, zero64, sign64, scale_in, low39_mask, shift39, three64, round_increment, clear_low40, one64, shift63, shift11, hidden64, mant64, mant_mask64, two64, shift40, shift32, flag_overflow);
+    let signed_infinity = binop or(sign, infinity) : bits<elem_bits>;
+    let approx = select(exp_field_zero, signed_infinity, approx);
+    let flags = select(exp_field_zero, flag_divide, flags);
+    let approx = select(is_infinity, sign, approx);
+    let flags = select(is_infinity, zero64, flags);
+}
+
+// RSQRT28S / RSQRT28D.
+fragment rsqrt28_core(unbiased: value, one64: value, element: value, hidden: value, wide: value, shift22: value, shift7: value, low31_mask: value, shift8: value, shift16: value, shift24: value, shift32: value, low22_mask: value, zero64: value, shift63: value, emu_exp_base: value, bit63: value, exp_one: value, low39_mask: value, shift39: value, three64: value, round_increment: value, clear_low40: value, shift11: value, hidden64: value, mant64: value, mant_mask64: value, two64: value, shift40: value, flag_overflow: value, is_infinity: value, zero: value, negative: value, default_nan: value, flag_invalid: value, sign: value, infinity: value, exp_field_zero: value, flag_divide: value) -> (approx, flags) {
+    let half_exponent = binop ashr(unbiased, one64) : bits<64>;
+    let scale_in = unop neg(half_exponent) : bits<64>;
+    let even_power_mask = const mask(add(mant_bits, 1)) : bits<elem_bits>;
+    let even_power_bits = binop and(element, even_power_mask) : bits<elem_bits>;
+    let exact_path = cmp eq(even_power_bits, hidden);
+    static if is_double {
+        let emu_x = binop lshr(wide, shift22) : bits<64>;
+    } else {
+        let emu_x = binop shl(wide, shift7) : bits<64>;
+    }
+    let emu_x = binop and(emu_x, low31_mask) : bits<64>;
+    let emu_row = binop lshr(emu_x, shift22) : bits<64>;
+    let emu_index = trunc(emu_row) : bits<16>;
+    let (coef_a, coef_b, coef_c) = rsqrt28_coefficients(emu_index, shift8, shift16, shift24, shift32);
+    let (emu, emu_flip, emu_exp) = er_emulation(emu_x, low22_mask, shift24, coef_b, coef_c, coef_a, zero64, shift63, emu_exp_base);
+    let sign64 = const 0 : bits<64>;
+    let (approx, flags) = er_finish(exact_path, bit63, emu, exp_one, emu_exp, emu_flip, zero64, sign64, scale_in, low39_mask, shift39, three64, round_increment, clear_low40, one64, shift63, shift11, hidden64, mant64, mant_mask64, two64, shift40, shift32, flag_overflow);
+    let approx = select(is_infinity, zero, approx);
+    let flags = select(is_infinity, zero64, flags);
+    let approx = select(negative, default_nan, approx);
+    let flags = select(negative, flag_invalid, flags);
+    let signed_infinity = binop or(sign, infinity) : bits<elem_bits>;
+    let approx = select(exp_field_zero, signed_infinity, approx);
+    let flags = select(exp_field_zero, flag_divide, flags);
+}
+
+// EXP2S / EXP2D.
+fragment exp2_core(wide: value, mant_mask64: value, hidden64: value, wide_biased: value, zero64: value, shift63: value, one64: value, negative: value, shift11: value, shift24: value, low24_mask: value, shift4: value, shift22: value, shift8: value, shift16: value, shift32: value, low22_mask: value, emu_exp_base: value, bit63: value, exp_one: value, low39_mask: value, shift39: value, three64: value, round_increment: value, clear_low40: value, mant64: value, two64: value, shift40: value, flag_overflow: value, sign: value, zero: value, element: value, infinity: value, exp_field_zero: value, unit: value, is_infinity: value) -> (approx, flags) {
+    // round_to_nearest_even(x * 2^24): the significand shifted left (binary32
+    // x >= 2^-1) or right with round and sticky bits.
+    let fx_significand = binop and(wide, mant_mask64) : bits<64>;
+    let fx_significand = binop or(fx_significand, hidden64) : bits<64>;
+    let fx_point = const sub(add(bias, mant_bits), 24) : bits<64>;
+    let fx_right = binop sub(fx_point, wide_biased) : bits<64>;
+    let fx_is_left = cmp sle(fx_right, zero64);
+    let fx_left_count = unop neg(fx_right) : bits<64>;
+    let fx_left_count = binop and(fx_left_count, shift63) : bits<64>;
+    let fx_left_value = binop shl(fx_significand, fx_left_count) : bits<64>;
+    let fx_far = cmp sgt(fx_right, shift63);
+    let fx_count = select(fx_far, shift63, fx_right);
+    let fx_count = binop and(fx_count, shift63) : bits<64>;
+    let fx_quotient = binop lshr(fx_significand, fx_count) : bits<64>;
+    let fx_unit = binop shl(one64, fx_count) : bits<64>;
+    let fx_remainder_mask = binop sub(fx_unit, one64) : bits<64>;
+    let fx_remainder = binop and(fx_significand, fx_remainder_mask) : bits<64>;
+    let fx_half = binop lshr(fx_unit, one64) : bits<64>;
+    let fx_above = cmp ugt(fx_remainder, fx_half);
+    let fx_tie = cmp eq(fx_remainder, fx_half);
+    let fx_odd = binop and(fx_quotient, one64) : bits<64>;
+    let fx_odd = cmp ne(fx_odd, zero64);
+    let fx_tie_up = binop and(fx_tie, fx_odd) : bits<1>;
+    let fx_up = binop or(fx_above, fx_tie_up) : bits<1>;
+    let fx_up = zext(fx_up) : bits<64>;
+    let fx_rounded = binop add(fx_quotient, fx_up) : bits<64>;
+    let fx_value = select(fx_is_left, fx_left_value, fx_rounded);
+    let fx_no_remainder = cmp eq(fx_remainder, zero64);
+    let fx_exact = binop or(fx_is_left, fx_no_remainder) : bits<1>;
+    let fx_negated = unop neg(fx_value) : bits<64>;
+    let fixed = select(negative, fx_negated, fx_value);
+    static if is_double {
+        // EXP2D reads the integer as `iTmp = tmp << 29`: the binary exponent
+        // is bits 34..24 sign-extended from bit 34 (`iTmp >> 53`), so a value
+        // that rounds up to exactly 2^34 (x just below 1024) wraps to -1024,
+        // and "integral" means the low 24 bits are clear (`iTmp << 11 == 0`).
+        let fixed_view_shift = const 29 : bits<64>;
+        let fixed_exponent_shift = const 53 : bits<64>;
+        let fixed_view = binop shl(fixed, fixed_view_shift) : bits<64>;
+        let scale_in = binop ashr(fixed_view, fixed_exponent_shift) : bits<64>;
+        let fixed_high = binop shl(fixed_view, shift11) : bits<64>;
+    } else {
+        // EXP2S: `scale = iTmp >> 24`, "integral" when `iTmp << 11 == 0`.
+        let scale_in = binop ashr(fixed, shift24) : bits<64>;
+        let fixed_high = binop shl(fixed, shift11) : bits<64>;
+    }
+    let integral = cmp eq(fixed_high, zero64);
+    let exact_path = binop and(integral, fx_exact) : bits<1>;
+    let emu_x = binop and(fixed, low24_mask) : bits<64>;
+    let emu_x = binop shl(emu_x, shift4) : bits<64>;
+    let emu_row = binop lshr(emu_x, shift22) : bits<64>;
+    let emu_index = trunc(emu_row) : bits<16>;
+    let (coef_a, coef_b, coef_c) = exp2_coefficients(emu_index, shift8, shift16, shift24, shift32);
+    let (emu, emu_flip, emu_exp) = er_emulation(emu_x, low22_mask, shift24, coef_b, coef_c, coef_a, zero64, shift63, emu_exp_base);
+    let sign64 = const 0 : bits<64>;
+    let (approx, flags) = er_finish(exact_path, bit63, emu, exp_one, emu_exp, emu_flip, zero64, sign64, scale_in, low39_mask, shift39, three64, round_increment, clear_low40, one64, shift63, shift11, hidden64, mant64, mant_mask64, two64, shift40, shift32, flag_overflow);
+    let positive = cmp eq(sign, zero);
+    static if is_double {
+        let exp2_limit = const 1033 : bits<64>;
+        let out_of_range = cmp uge(wide_biased, exp2_limit);
+        let overflow_input = binop and(out_of_range, positive) : bits<1>;
+        let underflow_input = binop and(out_of_range, negative) : bits<1>;
+    } else {
+        // `iSrc > 0x42ffffff` (x >= 128) and `iSrc > 0xc2fc0000` (x < -126).
+        let exp2_over_limit = const 1124073471 : bits<32>;
+        let exp2_under_limit = const 3271294976 : bits<32>;
+        let above_limit = cmp ugt(element, exp2_over_limit);
+        let overflow_input = binop and(above_limit, positive) : bits<1>;
+        let underflow_input = cmp ugt(element, exp2_under_limit);
+    }
+    let approx = select(overflow_input, infinity, approx);
+    let flags = select(overflow_input, flag_overflow, flags);
+    let approx = select(underflow_input, zero, approx);
+    let flags = select(underflow_input, zero64, flags);
+    let approx = select(exp_field_zero, unit, approx);
+    let flags = select(exp_field_zero, zero64, flags);
+    let infinite_result = select(negative, zero, infinity);
+    let approx = select(is_infinity, infinite_result, approx);
+    let flags = select(is_infinity, zero64, flags);
+}
+
+// One element: `approx` and its reference status word `flags`.
+fragment er_element(element: value, sign_bit: value, magnitude_mask: value, mant_shift: value, mant_mask: value, zero: value, infinity: value, quiet_bit: value, mant64: value, exp_mask64: value, bias64: value, shift22: value, shift7: value, low30_mask: value, shift8: value, shift16: value, shift24: value, shift32: value, low22_mask: value, zero64: value, shift63: value, emu_exp_base: value, sign_bit64: value, sign_shift64: value, bit63: value, exp_one: value, low39_mask: value, shift39: value, three64: value, round_increment: value, clear_low40: value, one64: value, shift11: value, hidden64: value, mant_mask64: value, two64: value, shift40: value, flag_overflow: value, flag_divide: value, hidden: value, low31_mask: value, default_nan: value, flag_invalid: value, low24_mask: value, shift4: value, unit: value) -> (approx, flags) {
+    expand er_classify(element, sign_bit, magnitude_mask, mant_shift, mant_mask, zero, infinity, quiet_bit, mant64, exp_mask64, bias64) -> (sign, fraction, negative, is_nan, is_snan, quieted, is_infinity, exp_field_zero, wide, wide_biased, unbiased);
+    static if is_rcp {
+        let (approx, flags) = rcp28_core(unbiased, fraction, zero, wide, shift22, shift7, low30_mask, shift8, shift16, shift24, shift32, low22_mask, zero64, shift63, emu_exp_base, sign_bit64, sign_shift64, bit63, exp_one, low39_mask, shift39, three64, round_increment, clear_low40, one64, shift11, hidden64, mant64, mant_mask64, two64, shift40, flag_overflow, sign, infinity, exp_field_zero, flag_divide, is_infinity);
+    } else {
+        static if is_rsqrt {
+            let (approx, flags) = rsqrt28_core(unbiased, one64, element, hidden, wide, shift22, shift7, low31_mask, shift8, shift16, shift24, shift32, low22_mask, zero64, shift63, emu_exp_base, bit63, exp_one, low39_mask, shift39, three64, round_increment, clear_low40, shift11, hidden64, mant64, mant_mask64, two64, shift40, flag_overflow, is_infinity, zero, negative, default_nan, flag_invalid, sign, infinity, exp_field_zero, flag_divide);
+        } else {
+            let (approx, flags) = exp2_core(wide, mant_mask64, hidden64, wide_biased, zero64, shift63, one64, negative, shift11, shift24, low24_mask, shift4, shift22, shift8, shift16, shift32, low22_mask, emu_exp_base, bit63, exp_one, low39_mask, shift39, three64, round_increment, clear_low40, mant64, two64, shift40, flag_overflow, sign, zero, element, infinity, exp_field_zero, unit, is_infinity);
+        }
+    }
+    let approx = select(is_nan, quieted, approx);
+    let nan_flags = select(is_snan, flag_invalid, zero64);
+    let flags = select(is_nan, nan_flags, flags);
+}
+
+// OR the gated status word (MXCSR's IE..PE layout) into MXCSR.
+fragment er_accumulate_status(raised: value) {
+    let status = read reg MXCSR : bits<32>;
+    let raised_low = trunc(raised) : bits<32>;
+    let status = binop or(status, raised_low) : bits<32>;
+    write reg MXCSR <- status : bits<32>;
+}
+
+template packed_er(elem_bits: width, log2_lanes: width, mant_bits: width, exp_bits: width, bias: width, is_rcp: width, is_rsqrt: width, is_double: width) {
+    let source = read vector operand 1 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    expand er_constants() -> (zero, sign_bit, magnitude_mask, mant_shift, mant_mask, hidden, infinity, quiet_bit, unit, default_nan, zero64, one64, two64, three64, bit63, shift63, mant64, exp_mask64, mant_mask64, hidden64, bias64, sign_bit64, sign_shift64, shift4, shift7, shift8, shift11, shift16, shift22, shift24, shift32, shift39, shift40, low22_mask, low24_mask, low30_mask, low31_mask, low39_mask, round_increment, clear_low40, emu_exp_base, exp_one, flag_invalid, flag_divide, flag_overflow);
+    let write_mask = read write_mask : bits<64>;
+    let raised = const 0 : bits<64>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+        let element = vec_extract(source, lane) : bits<elem_bits>;
+        let (approx, flags) = er_element(element, sign_bit, magnitude_mask, mant_shift, mant_mask, zero, infinity, quiet_bit, mant64, exp_mask64, bias64, shift22, shift7, low30_mask, shift8, shift16, shift24, shift32, low22_mask, zero64, shift63, emu_exp_base, sign_bit64, sign_shift64, bit63, exp_one, low39_mask, shift39, three64, round_increment, clear_low40, one64, shift11, hidden64, mant_mask64, two64, shift40, flag_overflow, flag_divide, hidden, low31_mask, default_nan, flag_invalid, low24_mask, shift4, unit);
+        let lane_index = const lane : bits<64>;
+        let lane_bits = binop lshr(write_mask, lane_index) : bits<64>;
+        let lane_bit = binop and(lane_bits, one64) : bits<64>;
+        let lane_active = cmp ne(lane_bit, zero64);
+        let lane_flags = select(lane_active, flags, zero64);
+        let raised = binop or(raised, lane_flags) : bits<64>;
+        let result = vec_insert(result, approx, lane);
+    }
+    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    static if suppresses_all_exceptions {
+    } else {
+        expand er_accumulate_status(raised);
+    }
+    finish fallthrough;
+}
+
+template scalar_er(elem_bits: width, mant_bits: width, exp_bits: width, bias: width, is_rcp: width, is_rsqrt: width, is_double: width) {
+    let upper = read operand 1 : bits<128>;
+    let write_mask = read write_mask : bits<64>;
+    let mask_low_bit = const 1 : bits<64>;
+    let masked = binop and(write_mask, mask_low_bit) : bits<64>;
+    let mask_none = const 0 : bits<64>;
+    let active = cmp ne(masked, mask_none);
+    static if operand_is_memory(2) {
+        let address = effective_address operand 2;
+        let element = load_cond(address, active) : bits<elem_bits>;
+    } else {
+        let source_vector = read operand 2 : bits<128>;
+        let element = vec_extract(source_vector, 0) : bits<elem_bits>;
+    }
+    expand er_constants() -> (zero, sign_bit, magnitude_mask, mant_shift, mant_mask, hidden, infinity, quiet_bit, unit, default_nan, zero64, one64, two64, three64, bit63, shift63, mant64, exp_mask64, mant_mask64, hidden64, bias64, sign_bit64, sign_shift64, shift4, shift7, shift8, shift11, shift16, shift22, shift24, shift32, shift39, shift40, low22_mask, low24_mask, low30_mask, low31_mask, low39_mask, round_increment, clear_low40, emu_exp_base, exp_one, flag_invalid, flag_divide, flag_overflow);
+    let (approx, flags) = er_element(element, sign_bit, magnitude_mask, mant_shift, mant_mask, zero, infinity, quiet_bit, mant64, exp_mask64, bias64, shift22, shift7, low30_mask, shift8, shift16, shift24, shift32, low22_mask, zero64, shift63, emu_exp_base, sign_bit64, sign_shift64, bit63, exp_one, low39_mask, shift39, three64, round_increment, clear_low40, one64, shift11, hidden64, mant_mask64, two64, shift40, flag_overflow, flag_divide, hidden, low31_mask, default_nan, flag_invalid, low24_mask, shift4, unit);
+    static if has_write_mask {
+        static if mask_zeroing {
+            let fallback = const 0 : bits<elem_bits>;
+        } else {
+            let old = read operand 0 : bits<128>;
+            let fallback = vec_extract(old, 0) : bits<elem_bits>;
+        }
+        let selected = select(active, approx, fallback);
+    } else {
+        let selected = snapshot(approx) : bits<elem_bits>;
+    }
+    let result = vec_insert(upper, selected, 0);
+    write operand 0 <- result;
+    static if suppresses_all_exceptions {
+    } else {
+        let raised = select(active, flags, zero64);
+        expand er_accumulate_status(raised);
+    }
+    finish fallthrough;
+}
+
+program VEXP2PS route "VEXP2PS" = packed_er(32, 5, 23, 8, 127, 0, 0, 0);
+program VEXP2PD route "VEXP2PD" = packed_er(64, 6, 52, 11, 1023, 0, 0, 1);
+program VRCP28PS route "VRCP28PS" = packed_er(32, 5, 23, 8, 127, 1, 0, 0);
+program VRCP28PD route "VRCP28PD" = packed_er(64, 6, 52, 11, 1023, 1, 0, 1);
+program VRSQRT28PS route "VRSQRT28PS" = packed_er(32, 5, 23, 8, 127, 0, 1, 0);
+program VRSQRT28PD route "VRSQRT28PD" = packed_er(64, 6, 52, 11, 1023, 0, 1, 1);
+program VRCP28SS route "VRCP28SS" = scalar_er(32, 23, 8, 127, 1, 0, 0);
+program VRCP28SD route "VRCP28SD" = scalar_er(64, 52, 11, 1023, 1, 0, 1);
+program VRSQRT28SS route "VRSQRT28SS" = scalar_er(32, 23, 8, 127, 0, 1, 0);
+program VRSQRT28SD route "VRSQRT28SD" = scalar_er(64, 52, 11, 1023, 0, 1, 1);
+
+// ── AVX512PF ───────────────────────────────────────────────────────────────
+//
+// vgatherpf0*/vgatherpf1*/vscatterpf0*/vscatterpf1*.pdf: for every lane j with
+// k1[j] set, prefetch the byte at `base + SignExtend(vindex[j]) * scale + disp`
+// into the hinted level (T0 for the *PF0 forms, T1 for *PF1), requesting
+// ownership (RFO) for the scatter forms.  Each lane is one cache-or-prefetch
+// event at its own address, with that lane's mask bit as the commit
+// predicate: a clear bit performs no prefetch.  Prefetches are hints that may
+// happen in any order or not at all, never fault, and leave k1 unchanged.  The
+// lane count is the VSIB index width over the index element width (16 for
+// vm32z, 8 for vm32y and vm64z), and the index-to-address cast follows the
+// gathers in `vector_memory.asem`.
+
+// Hint: T0 (first-level cache).
+opaque intrinsic vgatherpf0_lane {
+    identity: "x86.vgatherpf0";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, predicate);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: prefetch;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: never;
+        }
+    };
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// Hint: T1 (second-level cache).
+opaque intrinsic vgatherpf1_lane {
+    identity: "x86.vgatherpf1";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, predicate);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: prefetch;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: never;
+        }
+    };
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// Hint: T0 (first-level cache) with intent to write.
+opaque intrinsic vscatterpf0_lane {
+    identity: "x86.vscatterpf0";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, predicate);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: prefetch;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: never;
+        }
+    };
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// Hint: T1 (second-level cache) with intent to write.
+opaque intrinsic vscatterpf1_lane {
+    identity: "x86.vscatterpf1";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, predicate);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: prefetch;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: never;
+        }
+    };
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+template sparse_vgatherpf0(index_bits: width, index_log2: width) {
+    let base = memory_base operand 0;
+    let index = memory_index operand 0;
+    let mask = read write_mask : bits<64>;
+    static for lane in 0 .. shr(mem_index_width(0), index_log2) {
+        let index_element = vec_extract(index, lane) : bits<index_bits>;
+        let signed_index = vec_resize signed(index_element) from(index_bits) lanes(addr_width, 1);
+        let scale = const mem_scale(0) : bits<addr_width>;
+        let scaled_index = binop mul(signed_index, scale) : bits<addr_width>;
+        let base_address = binop add(base, scaled_index) : bits<addr_width>;
+        let displacement = const mem_disp(0) : bits<addr_width>;
+        let lane_address = binop add(base_address, displacement) : bits<addr_width>;
+        let lane_bit = const lane : bits<64>;
+        let shifted_mask = binop lshr(mask, lane_bit) : bits<64>;
+        let active = trunc(shifted_mask) : bits<1>;
+        opaque () = vgatherpf0_lane(lane_address, active) : bits<1>;
+    }
+    finish fallthrough;
+}
+
+template sparse_vgatherpf1(index_bits: width, index_log2: width) {
+    let base = memory_base operand 0;
+    let index = memory_index operand 0;
+    let mask = read write_mask : bits<64>;
+    static for lane in 0 .. shr(mem_index_width(0), index_log2) {
+        let index_element = vec_extract(index, lane) : bits<index_bits>;
+        let signed_index = vec_resize signed(index_element) from(index_bits) lanes(addr_width, 1);
+        let scale = const mem_scale(0) : bits<addr_width>;
+        let scaled_index = binop mul(signed_index, scale) : bits<addr_width>;
+        let base_address = binop add(base, scaled_index) : bits<addr_width>;
+        let displacement = const mem_disp(0) : bits<addr_width>;
+        let lane_address = binop add(base_address, displacement) : bits<addr_width>;
+        let lane_bit = const lane : bits<64>;
+        let shifted_mask = binop lshr(mask, lane_bit) : bits<64>;
+        let active = trunc(shifted_mask) : bits<1>;
+        opaque () = vgatherpf1_lane(lane_address, active) : bits<1>;
+    }
+    finish fallthrough;
+}
+
+template sparse_vscatterpf0(index_bits: width, index_log2: width) {
+    let base = memory_base operand 0;
+    let index = memory_index operand 0;
+    let mask = read write_mask : bits<64>;
+    static for lane in 0 .. shr(mem_index_width(0), index_log2) {
+        let index_element = vec_extract(index, lane) : bits<index_bits>;
+        let signed_index = vec_resize signed(index_element) from(index_bits) lanes(addr_width, 1);
+        let scale = const mem_scale(0) : bits<addr_width>;
+        let scaled_index = binop mul(signed_index, scale) : bits<addr_width>;
+        let base_address = binop add(base, scaled_index) : bits<addr_width>;
+        let displacement = const mem_disp(0) : bits<addr_width>;
+        let lane_address = binop add(base_address, displacement) : bits<addr_width>;
+        let lane_bit = const lane : bits<64>;
+        let shifted_mask = binop lshr(mask, lane_bit) : bits<64>;
+        let active = trunc(shifted_mask) : bits<1>;
+        opaque () = vscatterpf0_lane(lane_address, active) : bits<1>;
+    }
+    finish fallthrough;
+}
+
+template sparse_vscatterpf1(index_bits: width, index_log2: width) {
+    let base = memory_base operand 0;
+    let index = memory_index operand 0;
+    let mask = read write_mask : bits<64>;
+    static for lane in 0 .. shr(mem_index_width(0), index_log2) {
+        let index_element = vec_extract(index, lane) : bits<index_bits>;
+        let signed_index = vec_resize signed(index_element) from(index_bits) lanes(addr_width, 1);
+        let scale = const mem_scale(0) : bits<addr_width>;
+        let scaled_index = binop mul(signed_index, scale) : bits<addr_width>;
+        let base_address = binop add(base, scaled_index) : bits<addr_width>;
+        let displacement = const mem_disp(0) : bits<addr_width>;
+        let lane_address = binop add(base_address, displacement) : bits<addr_width>;
+        let lane_bit = const lane : bits<64>;
+        let shifted_mask = binop lshr(mask, lane_bit) : bits<64>;
+        let active = trunc(shifted_mask) : bits<1>;
+        opaque () = vscatterpf1_lane(lane_address, active) : bits<1>;
+    }
+    finish fallthrough;
+}
+
+program VGATHERPF0DPS route "VGATHERPF0DPS" = sparse_vgatherpf0(32, 5);
+program VGATHERPF0DPD route "VGATHERPF0DPD" = sparse_vgatherpf0(32, 5);
+program VGATHERPF0QPS route "VGATHERPF0QPS" = sparse_vgatherpf0(64, 6);
+program VGATHERPF0QPD route "VGATHERPF0QPD" = sparse_vgatherpf0(64, 6);
+program VGATHERPF1DPS route "VGATHERPF1DPS" = sparse_vgatherpf1(32, 5);
+program VGATHERPF1DPD route "VGATHERPF1DPD" = sparse_vgatherpf1(32, 5);
+program VGATHERPF1QPS route "VGATHERPF1QPS" = sparse_vgatherpf1(64, 6);
+program VGATHERPF1QPD route "VGATHERPF1QPD" = sparse_vgatherpf1(64, 6);
+program VSCATTERPF0DPS route "VSCATTERPF0DPS" = sparse_vscatterpf0(32, 5);
+program VSCATTERPF0DPD route "VSCATTERPF0DPD" = sparse_vscatterpf0(32, 5);
+program VSCATTERPF0QPS route "VSCATTERPF0QPS" = sparse_vscatterpf0(64, 6);
+program VSCATTERPF0QPD route "VSCATTERPF0QPD" = sparse_vscatterpf0(64, 6);
+program VSCATTERPF1DPS route "VSCATTERPF1DPS" = sparse_vscatterpf1(32, 5);
+program VSCATTERPF1DPD route "VSCATTERPF1DPD" = sparse_vscatterpf1(32, 5);
+program VSCATTERPF1QPS route "VSCATTERPF1QPS" = sparse_vscatterpf1(64, 6);
+program VSCATTERPF1QPD route "VSCATTERPF1QPD" = sparse_vscatterpf1(64, 6);
+
+// ── Machine-code forms ──
+form VP4DPWSSD_ZMM_K1Z_ZMMP3_M128 for VP4DPWSSD {
+    decoder "EVEX_Vp4dpwssd_zmm_k1z_zmmp3_m128";
+    family evex;
+    modes(32, 64);
+    features(avx512_4vnniw);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<512>;
+    // Register block base (`src_base := reg & ~3`); the adapter appends the
+    // other three block members as operands 3..5 after iced's operands.
+    operand 1 read reg vector : bits<512>;
+    operand 2 read mem any : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    // The m128 is loaded only when some destination element is selected.
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VP4DPWSSDS_ZMM_K1Z_ZMMP3_M128 for VP4DPWSSDS {
+    decoder "EVEX_Vp4dpwssds_zmm_k1z_zmmp3_m128";
+    family evex;
+    modes(32, 64);
+    features(avx512_4vnniw);
+    lowering dot_product;
+    operand 0 read_write reg vector : bits<512>;
+    // Register block base (`src_base := reg & ~3`); the adapter appends the
+    // other three block members as operands 3..5 after iced's operands.
+    operand 1 read reg vector : bits<512>;
+    operand 2 read mem any : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    // The m128 is loaded only when some destination element is selected.
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form V4FMADDPS_ZMM_K1Z_ZMMP3_M128 for V4FMADDPS {
+    decoder "EVEX_V4fmaddps_zmm_k1z_zmmp3_m128";
+    family evex;
+    modes(32, 64);
+    features(avx512_4fmaps);
+    lowering multiply_accumulate;
+    operand 0 read_write reg vector : bits<512>;
+    // Register block base (`src_base := reg & ~3`); the adapter appends the
+    // other three block members as operands 3..5 after iced's operands.
+    operand 1 read reg vector : bits<512>;
+    operand 2 read mem any : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    // The m128 is loaded only when some destination element is selected.
+    memory operand 2 read may_fault may_alias nonatomic;
+    // MXCSR.RC rounds every fused step and the gated IEEE status accumulates
+    // into the sticky flags.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form V4FMADDSS_XMM_K1Z_XMMP3_M128 for V4FMADDSS {
+    decoder "EVEX_V4fmaddss_xmm_k1z_xmmp3_m128";
+    family evex;
+    modes(32, 64);
+    features(avx512_4fmaps);
+    lowering multiply_accumulate;
+    operand 0 read_write reg vector : bits<128>;
+    // Register block base (`src_base := reg & ~3`); the adapter appends the
+    // other three block members as operands 3..5 after iced's operands.
+    operand 1 read reg vector : bits<128>;
+    operand 2 read mem any : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    // The m128 is loaded only when some destination element is selected.
+    memory operand 2 read may_fault may_alias nonatomic;
+    // MXCSR.RC rounds every fused step and the gated IEEE status accumulates
+    // into the sticky flags.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form V4FNMADDPS_ZMM_K1Z_ZMMP3_M128 for V4FNMADDPS {
+    decoder "EVEX_V4fnmaddps_zmm_k1z_zmmp3_m128";
+    family evex;
+    modes(32, 64);
+    features(avx512_4fmaps);
+    lowering multiply_accumulate;
+    operand 0 read_write reg vector : bits<512>;
+    // Register block base (`src_base := reg & ~3`); the adapter appends the
+    // other three block members as operands 3..5 after iced's operands.
+    operand 1 read reg vector : bits<512>;
+    operand 2 read mem any : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    // The m128 is loaded only when some destination element is selected.
+    memory operand 2 read may_fault may_alias nonatomic;
+    // MXCSR.RC rounds every fused step and the gated IEEE status accumulates
+    // into the sticky flags.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form V4FNMADDSS_XMM_K1Z_XMMP3_M128 for V4FNMADDSS {
+    decoder "EVEX_V4fnmaddss_xmm_k1z_xmmp3_m128";
+    family evex;
+    modes(32, 64);
+    features(avx512_4fmaps);
+    lowering multiply_accumulate;
+    operand 0 read_write reg vector : bits<128>;
+    // Register block base (`src_base := reg & ~3`); the adapter appends the
+    // other three block members as operands 3..5 after iced's operands.
+    operand 1 read reg vector : bits<128>;
+    operand 2 read mem any : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    // The m128 is loaded only when some destination element is selected.
+    memory operand 2 read may_fault may_alias nonatomic;
+    // MXCSR.RC rounds every fused step and the gated IEEE status accumulates
+    // into the sticky flags.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VGATHERPF0DPS_VM32Z_K1 for VGATHERPF0DPS {
+    decoder "EVEX_Vgatherpf0dps_vm32z_k1";
+    family evex;
+    modes(32, 64);
+    features(avx512pf);
+    lowering prefetch;
+    operand 0 read mem any : bits<32>;
+    vsib operand 0 index bits<32> vector bits<512>;
+    // `{k1}` is mandatory (EVEX.aaa = 0 is #UD) and selects the prefetched
+    // VSIB lanes; there is nothing to merge or zero.
+    mask operand 0 : bits<64> required zeroing forbidden;
+    // A prefetch hint never faults and may be dropped.
+    memory operand 0 read no_fault may_alias nonatomic;
+}
+form VGATHERPF0DPD_VM32Y_K1 for VGATHERPF0DPD {
+    decoder "EVEX_Vgatherpf0dpd_vm32y_k1";
+    family evex;
+    modes(32, 64);
+    features(avx512pf);
+    lowering prefetch;
+    operand 0 read mem any : bits<64>;
+    vsib operand 0 index bits<32> vector bits<256>;
+    // `{k1}` is mandatory (EVEX.aaa = 0 is #UD) and selects the prefetched
+    // VSIB lanes; there is nothing to merge or zero.
+    mask operand 0 : bits<64> required zeroing forbidden;
+    // A prefetch hint never faults and may be dropped.
+    memory operand 0 read no_fault may_alias nonatomic;
+}
+form VGATHERPF1DPS_VM32Z_K1 for VGATHERPF1DPS {
+    decoder "EVEX_Vgatherpf1dps_vm32z_k1";
+    family evex;
+    modes(32, 64);
+    features(avx512pf);
+    lowering prefetch;
+    operand 0 read mem any : bits<32>;
+    vsib operand 0 index bits<32> vector bits<512>;
+    // `{k1}` is mandatory (EVEX.aaa = 0 is #UD) and selects the prefetched
+    // VSIB lanes; there is nothing to merge or zero.
+    mask operand 0 : bits<64> required zeroing forbidden;
+    // A prefetch hint never faults and may be dropped.
+    memory operand 0 read no_fault may_alias nonatomic;
+}
+form VGATHERPF1DPD_VM32Y_K1 for VGATHERPF1DPD {
+    decoder "EVEX_Vgatherpf1dpd_vm32y_k1";
+    family evex;
+    modes(32, 64);
+    features(avx512pf);
+    lowering prefetch;
+    operand 0 read mem any : bits<64>;
+    vsib operand 0 index bits<32> vector bits<256>;
+    // `{k1}` is mandatory (EVEX.aaa = 0 is #UD) and selects the prefetched
+    // VSIB lanes; there is nothing to merge or zero.
+    mask operand 0 : bits<64> required zeroing forbidden;
+    // A prefetch hint never faults and may be dropped.
+    memory operand 0 read no_fault may_alias nonatomic;
+}
+form VSCATTERPF0DPS_VM32Z_K1 for VSCATTERPF0DPS {
+    decoder "EVEX_Vscatterpf0dps_vm32z_k1";
+    family evex;
+    modes(32, 64);
+    features(avx512pf);
+    lowering prefetch;
+    operand 0 read mem any : bits<32>;
+    vsib operand 0 index bits<32> vector bits<512>;
+    // `{k1}` is mandatory (EVEX.aaa = 0 is #UD) and selects the prefetched
+    // VSIB lanes; there is nothing to merge or zero.
+    mask operand 0 : bits<64> required zeroing forbidden;
+    // A prefetch hint never faults and may be dropped.
+    memory operand 0 read no_fault may_alias nonatomic;
+}
+form VSCATTERPF0DPD_VM32Y_K1 for VSCATTERPF0DPD {
+    decoder "EVEX_Vscatterpf0dpd_vm32y_k1";
+    family evex;
+    modes(32, 64);
+    features(avx512pf);
+    lowering prefetch;
+    operand 0 read mem any : bits<64>;
+    vsib operand 0 index bits<32> vector bits<256>;
+    // `{k1}` is mandatory (EVEX.aaa = 0 is #UD) and selects the prefetched
+    // VSIB lanes; there is nothing to merge or zero.
+    mask operand 0 : bits<64> required zeroing forbidden;
+    // A prefetch hint never faults and may be dropped.
+    memory operand 0 read no_fault may_alias nonatomic;
+}
+form VSCATTERPF1DPS_VM32Z_K1 for VSCATTERPF1DPS {
+    decoder "EVEX_Vscatterpf1dps_vm32z_k1";
+    family evex;
+    modes(32, 64);
+    features(avx512pf);
+    lowering prefetch;
+    operand 0 read mem any : bits<32>;
+    vsib operand 0 index bits<32> vector bits<512>;
+    // `{k1}` is mandatory (EVEX.aaa = 0 is #UD) and selects the prefetched
+    // VSIB lanes; there is nothing to merge or zero.
+    mask operand 0 : bits<64> required zeroing forbidden;
+    // A prefetch hint never faults and may be dropped.
+    memory operand 0 read no_fault may_alias nonatomic;
+}
+form VSCATTERPF1DPD_VM32Y_K1 for VSCATTERPF1DPD {
+    decoder "EVEX_Vscatterpf1dpd_vm32y_k1";
+    family evex;
+    modes(32, 64);
+    features(avx512pf);
+    lowering prefetch;
+    operand 0 read mem any : bits<64>;
+    vsib operand 0 index bits<32> vector bits<256>;
+    // `{k1}` is mandatory (EVEX.aaa = 0 is #UD) and selects the prefetched
+    // VSIB lanes; there is nothing to merge or zero.
+    mask operand 0 : bits<64> required zeroing forbidden;
+    // A prefetch hint never faults and may be dropped.
+    memory operand 0 read no_fault may_alias nonatomic;
+}
+form VGATHERPF0QPS_VM64Z_K1 for VGATHERPF0QPS {
+    decoder "EVEX_Vgatherpf0qps_vm64z_k1";
+    family evex;
+    modes(32, 64);
+    features(avx512pf);
+    lowering prefetch;
+    operand 0 read mem any : bits<32>;
+    vsib operand 0 index bits<64> vector bits<512>;
+    // `{k1}` is mandatory (EVEX.aaa = 0 is #UD) and selects the prefetched
+    // VSIB lanes; there is nothing to merge or zero.
+    mask operand 0 : bits<64> required zeroing forbidden;
+    // A prefetch hint never faults and may be dropped.
+    memory operand 0 read no_fault may_alias nonatomic;
+}
+form VGATHERPF0QPD_VM64Z_K1 for VGATHERPF0QPD {
+    decoder "EVEX_Vgatherpf0qpd_vm64z_k1";
+    family evex;
+    modes(32, 64);
+    features(avx512pf);
+    lowering prefetch;
+    operand 0 read mem any : bits<64>;
+    vsib operand 0 index bits<64> vector bits<512>;
+    // `{k1}` is mandatory (EVEX.aaa = 0 is #UD) and selects the prefetched
+    // VSIB lanes; there is nothing to merge or zero.
+    mask operand 0 : bits<64> required zeroing forbidden;
+    // A prefetch hint never faults and may be dropped.
+    memory operand 0 read no_fault may_alias nonatomic;
+}
+form VGATHERPF1QPS_VM64Z_K1 for VGATHERPF1QPS {
+    decoder "EVEX_Vgatherpf1qps_vm64z_k1";
+    family evex;
+    modes(32, 64);
+    features(avx512pf);
+    lowering prefetch;
+    operand 0 read mem any : bits<32>;
+    vsib operand 0 index bits<64> vector bits<512>;
+    // `{k1}` is mandatory (EVEX.aaa = 0 is #UD) and selects the prefetched
+    // VSIB lanes; there is nothing to merge or zero.
+    mask operand 0 : bits<64> required zeroing forbidden;
+    // A prefetch hint never faults and may be dropped.
+    memory operand 0 read no_fault may_alias nonatomic;
+}
+form VGATHERPF1QPD_VM64Z_K1 for VGATHERPF1QPD {
+    decoder "EVEX_Vgatherpf1qpd_vm64z_k1";
+    family evex;
+    modes(32, 64);
+    features(avx512pf);
+    lowering prefetch;
+    operand 0 read mem any : bits<64>;
+    vsib operand 0 index bits<64> vector bits<512>;
+    // `{k1}` is mandatory (EVEX.aaa = 0 is #UD) and selects the prefetched
+    // VSIB lanes; there is nothing to merge or zero.
+    mask operand 0 : bits<64> required zeroing forbidden;
+    // A prefetch hint never faults and may be dropped.
+    memory operand 0 read no_fault may_alias nonatomic;
+}
+form VSCATTERPF0QPS_VM64Z_K1 for VSCATTERPF0QPS {
+    decoder "EVEX_Vscatterpf0qps_vm64z_k1";
+    family evex;
+    modes(32, 64);
+    features(avx512pf);
+    lowering prefetch;
+    operand 0 read mem any : bits<32>;
+    vsib operand 0 index bits<64> vector bits<512>;
+    // `{k1}` is mandatory (EVEX.aaa = 0 is #UD) and selects the prefetched
+    // VSIB lanes; there is nothing to merge or zero.
+    mask operand 0 : bits<64> required zeroing forbidden;
+    // A prefetch hint never faults and may be dropped.
+    memory operand 0 read no_fault may_alias nonatomic;
+}
+form VSCATTERPF0QPD_VM64Z_K1 for VSCATTERPF0QPD {
+    decoder "EVEX_Vscatterpf0qpd_vm64z_k1";
+    family evex;
+    modes(32, 64);
+    features(avx512pf);
+    lowering prefetch;
+    operand 0 read mem any : bits<64>;
+    vsib operand 0 index bits<64> vector bits<512>;
+    // `{k1}` is mandatory (EVEX.aaa = 0 is #UD) and selects the prefetched
+    // VSIB lanes; there is nothing to merge or zero.
+    mask operand 0 : bits<64> required zeroing forbidden;
+    // A prefetch hint never faults and may be dropped.
+    memory operand 0 read no_fault may_alias nonatomic;
+}
+form VSCATTERPF1QPS_VM64Z_K1 for VSCATTERPF1QPS {
+    decoder "EVEX_Vscatterpf1qps_vm64z_k1";
+    family evex;
+    modes(32, 64);
+    features(avx512pf);
+    lowering prefetch;
+    operand 0 read mem any : bits<32>;
+    vsib operand 0 index bits<64> vector bits<512>;
+    // `{k1}` is mandatory (EVEX.aaa = 0 is #UD) and selects the prefetched
+    // VSIB lanes; there is nothing to merge or zero.
+    mask operand 0 : bits<64> required zeroing forbidden;
+    // A prefetch hint never faults and may be dropped.
+    memory operand 0 read no_fault may_alias nonatomic;
+}
+form VSCATTERPF1QPD_VM64Z_K1 for VSCATTERPF1QPD {
+    decoder "EVEX_Vscatterpf1qpd_vm64z_k1";
+    family evex;
+    modes(32, 64);
+    features(avx512pf);
+    lowering prefetch;
+    operand 0 read mem any : bits<64>;
+    vsib operand 0 index bits<64> vector bits<512>;
+    // `{k1}` is mandatory (EVEX.aaa = 0 is #UD) and selects the prefetched
+    // VSIB lanes; there is nothing to merge or zero.
+    mask operand 0 : bits<64> required zeroing forbidden;
+    // A prefetch hint never faults and may be dropped.
+    memory operand 0 read no_fault may_alias nonatomic;
+}
+form VEXP2PS_ZMM_K1Z_ZMMM512B32_SAE for VEXP2PS {
+    decoder "EVEX_Vexp2ps_zmm_k1z_zmmm512b32_sae";
+    family evex;
+    modes(32, 64);
+    features(avx512er);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 1 bits<32> register sae optional;
+    sae optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR: the gated element status is OR-ed into the sticky bits (read and
+    // written) unless `{sae}`; DAZ/FTZ/RC are not read.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VEXP2PD_ZMM_K1Z_ZMMM512B64_SAE for VEXP2PD {
+    decoder "EVEX_Vexp2pd_zmm_k1z_zmmm512b64_sae";
+    family evex;
+    modes(32, 64);
+    features(avx512er);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 1 bits<64> register sae optional;
+    sae optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR: the gated element status is OR-ed into the sticky bits (read and
+    // written) unless `{sae}`; DAZ/FTZ/RC are not read.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VRCP28PS_ZMM_K1Z_ZMMM512B32_SAE for VRCP28PS {
+    decoder "EVEX_Vrcp28ps_zmm_k1z_zmmm512b32_sae";
+    family evex;
+    modes(32, 64);
+    features(avx512er);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 1 bits<32> register sae optional;
+    sae optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR: the gated element status is OR-ed into the sticky bits (read and
+    // written) unless `{sae}`; DAZ/FTZ/RC are not read.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VRCP28PD_ZMM_K1Z_ZMMM512B64_SAE for VRCP28PD {
+    decoder "EVEX_Vrcp28pd_zmm_k1z_zmmm512b64_sae";
+    family evex;
+    modes(32, 64);
+    features(avx512er);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 1 bits<64> register sae optional;
+    sae optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR: the gated element status is OR-ed into the sticky bits (read and
+    // written) unless `{sae}`; DAZ/FTZ/RC are not read.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VRCP28SS_XMM_K1Z_XMM_XMMM32_SAE for VRCP28SS {
+    decoder "EVEX_Vrcp28ss_xmm_k1z_xmm_xmmm32_sae";
+    family evex;
+    modes(32, 64);
+    features(avx512er);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<32>;
+    mask operand 0 : bits<64> zeroing optional;
+    sae optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    // MXCSR: the gated element status is OR-ed into the sticky bits (read and
+    // written) unless `{sae}`; DAZ/FTZ/RC are not read.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VRCP28SD_XMM_K1Z_XMM_XMMM64_SAE for VRCP28SD {
+    decoder "EVEX_Vrcp28sd_xmm_k1z_xmm_xmmm64_sae";
+    family evex;
+    modes(32, 64);
+    features(avx512er);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<64>;
+    mask operand 0 : bits<64> zeroing optional;
+    sae optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    // MXCSR: the gated element status is OR-ed into the sticky bits (read and
+    // written) unless `{sae}`; DAZ/FTZ/RC are not read.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VRSQRT28PS_ZMM_K1Z_ZMMM512B32_SAE for VRSQRT28PS {
+    decoder "EVEX_Vrsqrt28ps_zmm_k1z_zmmm512b32_sae";
+    family evex;
+    modes(32, 64);
+    features(avx512er);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 1 bits<32> register sae optional;
+    sae optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR: the gated element status is OR-ed into the sticky bits (read and
+    // written) unless `{sae}`; DAZ/FTZ/RC are not read.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VRSQRT28PD_ZMM_K1Z_ZMMM512B64_SAE for VRSQRT28PD {
+    decoder "EVEX_Vrsqrt28pd_zmm_k1z_zmmm512b64_sae";
+    family evex;
+    modes(32, 64);
+    features(avx512er);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 1 bits<64> register sae optional;
+    sae optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    // MXCSR: the gated element status is OR-ed into the sticky bits (read and
+    // written) unless `{sae}`; DAZ/FTZ/RC are not read.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VRSQRT28SS_XMM_K1Z_XMM_XMMM32_SAE for VRSQRT28SS {
+    decoder "EVEX_Vrsqrt28ss_xmm_k1z_xmm_xmmm32_sae";
+    family evex;
+    modes(32, 64);
+    features(avx512er);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<32>;
+    mask operand 0 : bits<64> zeroing optional;
+    sae optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    // MXCSR: the gated element status is OR-ed into the sticky bits (read and
+    // written) unless `{sae}`; DAZ/FTZ/RC are not read.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}
+form VRSQRT28SD_XMM_K1Z_XMM_XMMM64_SAE for VRSQRT28SD {
+    decoder "EVEX_Vrsqrt28sd_xmm_k1z_xmm_xmmm64_sae";
+    family evex;
+    modes(32, 64);
+    features(avx512er);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<64>;
+    mask operand 0 : bits<64> zeroing optional;
+    sae optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    // MXCSR: the gated element status is OR-ed into the sticky bits (read and
+    // written) unless `{sae}`; DAZ/FTZ/RC are not read.
+    implicit "MXCSR" reg read_write system : bits<32>;
+}

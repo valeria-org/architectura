@@ -1,0 +1,114 @@
+language asem 1.0;
+module arm64.memext_lse_pair;
+import "lse_atomics.asem";
+
+// FEAT_LSE128 pair read-modify-write (LDCLRP, LDSETP, SWPP and their A/L/AL
+// ordering variants): one indivisible 128-bit atomic event over the register
+// pair. The pair is endian-aware; equal register destinations preserve all
+// three architectural constrained alternatives (UNKNOWN result, UNDEF or NOP).
+//
+// Operands: 0 = Rt (low), 1 = Rt2 (high), 2 = [Xn], 3 = exact instruction word.
+// The A/L/AL suffix reaches the event through the instruction-sourced ordering.
+
+// Inputs exact instruction word and computed address. Checks LSE128, SP
+// alignment, tag/permission controls, and returns the guest access endianness
+// (1 = big-endian). This check does not perform the atomic memory event.
+opaque intrinsic lse128_access {
+    identity: "aarch64.lse128.access";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    default_output: value defined;
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, faults, ordering);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Overlap inputs: exact word:u32, address:u64, source pair:u64/u64. Resolves
+// UNKNOWN/UNDEF/NOP before alignment or memory. UNKNOWN performs the exact
+// opcode-selected atomic event and returns arbitrary data; NOP performs no
+// access and no commit; UNDEF traps. Output bit 128 is commit, the low 128
+// bits are data in register order. No backend may replace this with an
+// ordinary load/store.
+opaque intrinsic lse128_overlap {
+    identity: "aarch64.lse128.overlap";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    default_output: value defined;
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, faults, memory, ordering);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// `is_clr`/`is_set` select LDCLRP/LDSETP; neither selects SWPP.
+template lse128_pair(is_clr: width, is_set: width) @identity("aarch64.lse128.pair.rmw") {
+    let addr = memory_base operand 2;
+    let lo = read operand 0 : bits<64>;
+    let hi = read operand 1 : bits<64>;
+    let word = read operand 3 : bits<32>;
+    static if operands_same_register(0, 1) {
+        opaque (result) = lse128_overlap(word, addr, lo, hi) : bits<129>;
+        let commit = vec_extract(result, 128) : bits<1>;
+        let result = trunc(result) : bits<128>;
+        let lo = vec_extract(result, 0) : bits<64>;
+        let hi = vec_extract(result, 1) : bits<64>;
+        when commit {
+            write decoded operand 0 <- lo : bits<64> parent bits<64> preserve;
+            write decoded operand 1 <- hi : bits<64> parent bits<64> preserve;
+        }
+    } else {
+        opaque (big) = lse128_access(word, addr) : bits<1>;
+        let first = select(big, hi, lo);
+        let second = select(big, lo, hi);
+        let pair = const 0 : bits<128>;
+        let pair = vec_insert(pair, first, 0);
+        let pair = vec_insert(pair, second, 1);
+        static if is_clr {
+            let result = atomic_rmw clr(addr, pair) using lse_rmw_event : bits<128>;
+        } else {
+            static if is_set {
+                let result = atomic_rmw or(addr, pair) using lse_rmw_event : bits<128>;
+            } else {
+                let result = atomic_rmw xchg(addr, pair) using lse_rmw_event : bits<128>;
+            }
+        }
+        let first = vec_extract(result, 0) : bits<64>;
+        let second = vec_extract(result, 1) : bits<64>;
+        let lo = select(big, second, first);
+        let hi = select(big, first, second);
+        write operand 0 <- lo;
+        write operand 1 <- hi;
+    }
+    finish fallthrough;
+}
+
+program LDCLRP @slots(12) route "LDCLRP" = lse128_pair(1, 0);
+program LDSETP @slots(12) route "LDSETP" = lse128_pair(0, 1);
+program SWPP   @slots(12) route "SWPP"   = lse128_pair(0, 0);

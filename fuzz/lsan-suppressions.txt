@@ -1,0 +1,19 @@
+# LeakSanitizer suppressions for the fuzz targets.
+#
+# These are one-time allocations that are never freed by design, not leaks in
+# this repository. Each is reachable from a `lazy_static`/`OnceLock` cell that
+# lives for the life of the process, so the allocation count does not grow with
+# the number of inputs — the same 12 allocations appear after 20 executions and
+# after 722,502.
+#
+# Without these, a *clean* fuzz run exits non-zero, which makes a successful run
+# indistinguishable from a crashing one. Leak detection stays on: only these
+# named frames are excused, so a real leak in `archsem-*` still fails the run.
+#
+# LSAN needs a symbolizer to match by name. `cargo fuzz` does not put one on
+# PATH; see fuzz/README.md for the invocation.
+
+# iced-x86 deserializes its opcode handler tables once into a `lazy_static`
+# and never drops them. Reached from `Decoder::try_with_ip`, so any target that
+# decodes at all allocates them.
+leak:iced_x86::decoder::table_de

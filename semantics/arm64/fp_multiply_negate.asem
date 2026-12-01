@@ -1,0 +1,63 @@
+language asem 1.0;
+module arm64.fp_multiply_negate;
+import "registers.asem";
+
+opaque intrinsic fnmul_effects {
+    identity: "aarch64.fnmul.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value, value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// Multiply with FPCR rounding, then negate the rounded product. Negating an
+// operand first would change directed-rounding results and NaN propagation.
+// AH preserves a NaN product's sign; NEP retains the first source's upper bits.
+// The live route remains partial for Arm FP controls, cumulative flags/traps.
+pattern FNMUL {
+    let a = read operand 1 : bits<dst_width>;
+    let b = read operand 2 : bits<dst_width>;
+    let control = read reg FPCR : bits<32>;
+    let parent @slot(10) = read decoded operand 1 parent bits<128>;
+    let product = fp_binop_ex mul(a, b) : bits<dst_width> round(control_reg FPCR);
+    let result = fp_unop neg(product) : bits<dst_width>;
+    static if dst_width_eq(32) {
+        let magnitude_mask = const 2147483647 : bits<dst_width>;
+        let infinity = const 2139095040 : bits<dst_width>;
+    } else {
+        let magnitude_mask = const 9223372036854775807 : bits<dst_width>;
+        let infinity = const 9218868437227405312 : bits<dst_width>;
+    }
+    let preserve_nan = binop and(product, magnitude_mask) : bits<dst_width>;
+    let preserve_nan = cmp ugt(preserve_nan, infinity);
+    let shift = const 1 : bits<32>;
+    let ah = binop lshr(control, shift) : bits<32>;
+    let ah = trunc(ah) : bits<1>;
+    let preserve_nan = binop and(preserve_nan, ah) : bits<1>;
+    let result = select(preserve_nan, product, result);
+    opaque () = fnmul_effects(a, b) : bits<dst_width>;
+    let clear = zext(result) : bits<128>;
+    let merge = vec_insert(parent, result, 0);
+    let shift = const 2 : bits<32>;
+    let nep = binop lshr(control, shift) : bits<32>;
+    let nep = trunc(nep) : bits<1>;
+    let full = select(nep, merge, clear);
+    write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+    finish fallthrough;
+}

@@ -1,0 +1,1112 @@
+language asem 1.0;
+module x86.privileged_misc;
+import "registers.asem";
+
+// STTILECFG is intentionally owned by x86.amx_tile.asem and is not repeated
+// here; this module must remain disjoint from existing generated Asem routes.
+
+// These instructions cross a privileged architectural-state boundary.  The
+// native x86 model keeps their decoded value edges explicit while leaving the
+// hidden descriptor/MSR/TLB/cache state and privilege-dependent fault policy
+// opaque.  Keep this contract identical to system_programs.rs::system_opaque.
+opaque intrinsic invd_state {
+    identity: "x86.invd";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic wbinvd_state {
+    identity: "x86.wbinvd";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic wbnoinvd_state {
+    identity: "x86.wbnoinvd";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic lldt_state {
+    identity: "x86.lldt";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic ltr_state {
+    identity: "x86.ltr";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic lmsw_state {
+    identity: "x86.lmsw";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic lkgs_state {
+    identity: "x86.lkgs";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Inputs, in order: the virtual address from rAX, the page count/stride from
+// ECX, and the ASID/PCID from EDX.
+opaque intrinsic invlpgb_state {
+    identity: "x86.invlpgb";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value, value, value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic tlbsync_state {
+    identity: "x86.tlbsync";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic rdpkru_state {
+    identity: "x86.rdpkru";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic wrpkru_state {
+    identity: "x86.wrpkru";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, value, value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic wrmsrns_state {
+    identity: "x86.wrmsrns";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, value, value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic prefetch_state {
+    identity: "x86.prefetch";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: prefetch;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: never;
+        }
+    };
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// FSGSBASE instructions expose the segment-base dataflow, but the enablement
+// and privilege checks remain architectural state outside this ASEM unit.
+// Keep the successful value edge explicit and retain the hidden/fault boundary
+// for consumers that need a conservative legality result.
+opaque intrinsic rdfsbase_state {
+    identity: "x86.rdfsbase";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    // The value produced *is* FS_BASE, which WRFSBASE/WRGSBASE write as a concrete
+    // register below. Declaring the read is what connects a write to a later
+    // read of the same cell; `registers: ()` broke that round trip.
+    outputs: (value unknown);
+    registers: (register(FS_BASE) : bits<64> read);
+    memory: none;
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic rdgsbase_state {
+    identity: "x86.rdgsbase";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    // The value produced *is* GS_BASE, which WRFSBASE/WRGSBASE write as a concrete
+    // register below. Declaring the read is what connects a write to a later
+    // read of the same cell; `registers: ()` broke that round trip.
+    outputs: (value unknown);
+    registers: (register(GS_BASE) : bits<64> read);
+    memory: none;
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic wrfsbase_state {
+    identity: "x86.wrfsbase";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: may {
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic wrgsbase_state {
+    identity: "x86.wrgsbase";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: may {
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#UD" trigger undefined class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+template no_operand_invd() {
+    opaque () = invd_state() : bits<1>;
+    finish fallthrough;
+}
+
+template no_operand_wbinvd() {
+    opaque () = wbinvd_state() : bits<1>;
+    finish fallthrough;
+}
+
+template no_operand_wbnoinvd() {
+    opaque () = wbnoinvd_state() : bits<1>;
+    finish fallthrough;
+}
+
+template prefetch() {
+    let address = effective_address operand 0;
+    opaque () = prefetch_state(address) : bits<1>;
+    finish fallthrough;
+}
+
+template load_lldt() {
+    let value = read operand 0 : bits<operand_width(0)>;
+    opaque () = lldt_state(value) : bits<1>;
+    finish fallthrough;
+}
+
+template load_ltr() {
+    let value = read operand 0 : bits<operand_width(0)>;
+    opaque () = ltr_state(value) : bits<1>;
+    finish fallthrough;
+}
+
+// SLDT stores the LDT *selector*, not the descriptor it names. A memory
+// destination takes exactly the 16-bit selector; a register destination takes
+// it zero-extended to the encoded register width (32 for `Sldt_r32m16`, 64 for
+// `Sldt_r64m16`), which is what `operand_width(0)` resolves to per form.
+//
+// Only the privilege policy stays outside the model: CR4.UMIP raises #GP(0) at
+// CPL > 0 and real-address mode raises #UD, neither of which is neutral machine
+// state here. The value relation itself is exact, so the route is no longer an
+// opaque environment query — see `coverage.rs::EXACT_VALUE_UNMODELED_PRIVILEGE`.
+template store_sldt() {
+    let selector = read reg LDTR : bits<16>;
+    let value = zext(selector) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+// STR stores the task-register selector under the identical width rule.
+template store_str() {
+    let selector = read reg TR : bits<16>;
+    let value = zext(selector) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template load_lmsw() {
+    let value = read operand 0 : bits<operand_width(0)>;
+    opaque () = lmsw_state(value) : bits<1>;
+    finish fallthrough;
+}
+
+// SMSW stores the low `operand_width(0)` bits of CR0: the 16-bit machine status
+// word for a memory or 16-bit destination, CR0[31:0] for `Smsw_r32m16`, and
+// CR0[63:0] for `Smsw_r64m16`. Reading the register identity at the destination
+// width is that slice, so no separate truncation step is needed.
+template store_smsw() {
+    let value = read reg CR0 : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+// `RDFSBASE r32` writes the low 32 bits of the base and zero-extends
+// into the 64-bit parent; the `r64` form writes all 64. Narrowing to the
+// operand's own width is the architecture — writing the full 64 bits at a
+// 32-bit destination is not a truncation the write performs for us.
+template read_fsbase() {
+    opaque (value) = rdfsbase_state() : bits<64>;
+    let written = trunc(value) : bits<operand_width(0)>;
+    write operand 0 <- written;
+    finish fallthrough;
+}
+
+// `RDGSBASE r32` writes the low 32 bits of the base and zero-extends
+// into the 64-bit parent; the `r64` form writes all 64. Narrowing to the
+// operand's own width is the architecture — writing the full 64 bits at a
+// 32-bit destination is not a truncation the write performs for us.
+template read_gsbase() {
+    opaque (value) = rdgsbase_state() : bits<64>;
+    let written = trunc(value) : bits<operand_width(0)>;
+    write operand 0 <- written;
+    finish fallthrough;
+}
+
+template write_fsbase() {
+    let value = read operand 0 : bits<operand_width(0)>;
+    let wide = zext(value) : bits<64>;
+    opaque () = wrfsbase_state(wide) : bits<1>;
+    write reg FS_BASE <- wide : bits<64>;
+    finish fallthrough;
+}
+
+template write_gsbase() {
+    let value = read operand 0 : bits<operand_width(0)>;
+    let wide = zext(value) : bits<64>;
+    opaque () = wrgsbase_state(wide) : bits<1>;
+    write reg GS_BASE <- wide : bits<64>;
+    finish fallthrough;
+}
+
+template load_lkgs() {
+    let value = read operand 0 : bits<operand_width(0)>;
+    opaque () = lkgs_state(value) : bits<1>;
+    finish fallthrough;
+}
+
+template read_rdpkru() {
+    let index = read reg RCX : bits<32>;
+    opaque (value) = rdpkru_state(index) : bits<32>;
+    let zero = const 0 : bits<32>;
+    write reg RAX <- value : bits<32>;
+    write reg RDX <- zero : bits<32>;
+    finish fallthrough;
+}
+
+template write_wrpkru() {
+    let index = read reg RCX : bits<32>;
+    let low = read reg RAX : bits<32>;
+    let high = read reg RDX : bits<32>;
+    opaque () = wrpkru_state(index, low, high) : bits<1>;
+    finish fallthrough;
+}
+
+template write_wrmsrns() {
+    let index = read reg RCX : bits<32>;
+    let low = read reg RAX : bits<32>;
+    let high = read reg RDX : bits<32>;
+    opaque () = wrmsrns_state(index, low, high) : bits<1>;
+    finish fallthrough;
+}
+
+// AMD APM: INVLPGB takes the virtual address (plus flags) in rAX, the *count*
+// of consecutive pages and the stride in ECX, and the ASID/PCID in EDX. The
+// roles were previously swapped, so the opaque received the ASID where it
+// declares the count and vice versa.
+template invalidate_pages() {
+    let address = read reg RAX : bits<addr_width>;
+    let count = read reg RCX : bits<32>;
+    let asid = read reg RDX : bits<32>;
+    opaque () = invlpgb_state(address, count, asid) : bits<1>;
+    finish fallthrough;
+}
+
+template tlbsync() {
+    opaque () = tlbsync_state() : bits<1>;
+    finish fallthrough;
+}
+
+program INVD route "INVD" = no_operand_invd();
+program WBINVD route "WBINVD" = no_operand_wbinvd();
+program WBNOINVD route "WBNOINVD" = no_operand_wbnoinvd();
+
+program PREFETCH route "PREFETCH" = prefetch();
+program PREFETCHW route "PREFETCHW" = prefetch();
+program PREFETCHIT0 route "PREFETCHIT0" = prefetch();
+program PREFETCHIT1 route "PREFETCHIT1" = prefetch();
+program PREFETCHT0 route "PREFETCHT0" = prefetch();
+program PREFETCHT1 route "PREFETCHT1" = prefetch();
+program PREFETCHT2 route "PREFETCHT2" = prefetch();
+program PREFETCHNTA route "PREFETCHNTA" = prefetch();
+// PREFETCHWT1 m8: a prefetch with intent to write into the T1 level.
+program PREFETCHWT1 route "PREFETCHWT1" = prefetch();
+
+program LLDT route "LLDT" = load_lldt();
+program LTR route "LTR" = load_ltr();
+program SLDT route "SLDT" = store_sldt();
+program STR route "STR" = store_str();
+program LMSW route "LMSW" = load_lmsw();
+program SMSW route "SMSW" = store_smsw();
+
+program RDFSBASE route "RDFSBASE" = read_fsbase();
+program RDGSBASE route "RDGSBASE" = read_gsbase();
+program WRFSBASE route "WRFSBASE" = write_fsbase();
+program WRGSBASE route "WRGSBASE" = write_gsbase();
+program LKGS route "LKGS" = load_lkgs();
+program RDPKRU route "RDPKRU" = read_rdpkru();
+program WRPKRU route "WRPKRU" = write_wrpkru();
+program WRMSRNS route "WRMSRNS" = write_wrmsrns();
+
+program INVLPGB route "INVLPGB" = invalidate_pages();
+program TLBSYNC route "TLBSYNC" = tlbsync();
+
+form INVD for INVD {
+    decoder "Invd";
+    family legacy;
+    modes(16, 32, 64);
+    lowering privileged_system;
+}
+form WBINVD for WBINVD {
+    decoder "Wbinvd";
+    family legacy;
+    modes(16, 32, 64);
+    lowering privileged_system;
+}
+form WBNOINVD for WBNOINVD {
+    decoder "Wbnoinvd";
+    family legacy;
+    modes(16, 32, 64);
+    features(wbnoinvd);
+    lowering privileged_system;
+}
+form RDFSBASE_R32 for RDFSBASE {
+    decoder "Rdfsbase_r32";
+    family legacy;
+    modes(64);
+    features(fsgsbase);
+    prefix lock forbidden;
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    implicit "FS_BASE" reg read system : bits<64>;
+}
+form RDFSBASE_R64 for RDFSBASE {
+    decoder "Rdfsbase_r64";
+    family legacy;
+    modes(64);
+    features(fsgsbase);
+    prefix lock forbidden;
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+}
+form RDGSBASE_R32 for RDGSBASE {
+    decoder "Rdgsbase_r32";
+    family legacy;
+    modes(64);
+    features(fsgsbase);
+    prefix lock forbidden;
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form RDGSBASE_R64 for RDGSBASE {
+    decoder "Rdgsbase_r64";
+    family legacy;
+    modes(64);
+    features(fsgsbase);
+    prefix lock forbidden;
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form WRFSBASE_R32 for WRFSBASE {
+    decoder "Wrfsbase_r32";
+    family legacy;
+    modes(64);
+    features(fsgsbase);
+    prefix lock forbidden;
+    lowering privileged_system;
+    operand 0 read reg gpr : bits<32>;
+    implicit "FS_BASE" reg write system : bits<64>;
+}
+form WRFSBASE_R64 for WRFSBASE {
+    decoder "Wrfsbase_r64";
+    family legacy;
+    modes(64);
+    features(fsgsbase);
+    prefix lock forbidden;
+    lowering privileged_system;
+    operand 0 read reg gpr : bits<64>;
+    implicit "FS_BASE" reg write system : bits<64>;
+}
+form WRGSBASE_R32 for WRGSBASE {
+    decoder "Wrgsbase_r32";
+    family legacy;
+    modes(64);
+    features(fsgsbase);
+    prefix lock forbidden;
+    lowering privileged_system;
+    operand 0 read reg gpr : bits<32>;
+    implicit "GS_BASE" reg write system : bits<64>;
+}
+form WRGSBASE_R64 for WRGSBASE {
+    decoder "Wrgsbase_r64";
+    family legacy;
+    modes(64);
+    features(fsgsbase);
+    prefix lock forbidden;
+    lowering privileged_system;
+    operand 0 read reg gpr : bits<64>;
+    implicit "GS_BASE" reg write system : bits<64>;
+}
+form RDPKRU for RDPKRU {
+    decoder "Rdpkru";
+    family legacy;
+    // Gated by CR4.PKE (the `pku` feature below), not by long mode.
+    modes(16, 32, 64);
+    features(pku);
+    lowering privileged_system;
+    implicit "RAX" reg write gpr : bits<32>;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "RDX" reg write gpr : bits<32>;
+}
+form WRPKRU for WRPKRU {
+    decoder "Wrpkru";
+    family legacy;
+    // Gated by CR4.PKE (the `pku` feature below), not by long mode.
+    modes(16, 32, 64);
+    features(pku);
+    lowering privileged_system;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+form LLDT_RM16 for LLDT {
+    decoder "Lldt_rm16";
+    family legacy;
+    // The 16-bit operand shape is the encoding, not a mode restriction. LLDT,
+    // LTR, SLDT and STR are not recognized in real-address mode (#UD).
+    modes(32, 64);
+    lowering privileged_system;
+    operand 0 read rm gpr : bits<16>;
+}
+form LTR_RM16 for LTR {
+    decoder "Ltr_rm16";
+    family legacy;
+    // The 16-bit operand shape is the encoding, not a mode restriction. LLDT,
+    // LTR, SLDT and STR are not recognized in real-address mode (#UD).
+    modes(32, 64);
+    lowering privileged_system;
+    operand 0 read rm gpr : bits<16>;
+}
+form SLDT_RM16 for SLDT {
+    decoder "Sldt_rm16";
+    family legacy;
+    // The 16-bit operand shape is the encoding, not a mode restriction. LLDT,
+    // LTR, SLDT and STR are not recognized in real-address mode (#UD).
+    modes(32, 64);
+    lowering privileged_system;
+    operand 0 write rm gpr : bits<16>;
+    implicit "LDTR" reg read system : bits<16>;
+}
+form STR_RM16 for STR {
+    decoder "Str_rm16";
+    family legacy;
+    // The 16-bit operand shape is the encoding, not a mode restriction. LLDT,
+    // LTR, SLDT and STR are not recognized in real-address mode (#UD).
+    modes(32, 64);
+    lowering privileged_system;
+    operand 0 write rm gpr : bits<16>;
+    implicit "TR" reg read system : bits<16>;
+}
+form LMSW_RM16 for LMSW {
+    decoder "Lmsw_rm16";
+    family legacy;
+    // The 16-bit operand shape is the encoding, not a mode restriction: these
+    // descriptor-table/MSW instructions are legal in 16-, 32-, and 64-bit modes.
+    modes(16, 32, 64);
+    lowering privileged_system;
+    operand 0 read rm gpr : bits<16>;
+}
+form SMSW_RM16 for SMSW {
+    decoder "Smsw_rm16";
+    family legacy;
+    // The 16-bit operand shape is the encoding, not a mode restriction: these
+    // descriptor-table/MSW instructions are legal in 16-, 32-, and 64-bit modes.
+    modes(16, 32, 64);
+    lowering privileged_system;
+    operand 0 write rm gpr : bits<16>;
+    implicit "CR0" reg read system : bits<16>;
+}
+form LLDT_R32M16 for LLDT {
+    decoder "Lldt_r32m16";
+    family legacy;
+    // Not recognized in real-address mode (#UD); see LLDT_RM16.
+    modes(32, 64);
+    lowering privileged_system;
+    operand 0 read rm gpr : bits<32>;
+    alternative operand 0 mem any : bits<16>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form LLDT_R64M16 for LLDT {
+    decoder "Lldt_r64m16";
+    family legacy;
+    modes(64);
+    lowering privileged_system;
+    operand 0 read rm gpr : bits<64>;
+    alternative operand 0 mem any : bits<16>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form LTR_R32M16 for LTR {
+    decoder "Ltr_r32m16";
+    family legacy;
+    // Not recognized in real-address mode (#UD); see LTR_RM16.
+    modes(32, 64);
+    lowering privileged_system;
+    operand 0 read rm gpr : bits<32>;
+    alternative operand 0 mem any : bits<16>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form LTR_R64M16 for LTR {
+    decoder "Ltr_r64m16";
+    family legacy;
+    modes(64);
+    lowering privileged_system;
+    operand 0 read rm gpr : bits<64>;
+    alternative operand 0 mem any : bits<16>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+// SLDT/STR/SMSW with a 32-bit register destination zero-extend the 16-bit
+// selector (or CR0 slice) into the full 64-bit GPR; a memory destination
+// receives exactly 16 bits.
+form SLDT_R32M16 for SLDT {
+    decoder "Sldt_r32m16";
+    family legacy;
+    // Not recognized in real-address mode (#UD); see SLDT_RM16.
+    modes(32, 64);
+    lowering privileged_system;
+    operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
+    alternative operand 0 mem any : bits<16>;
+    implicit "LDTR" reg read system : bits<16>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form SLDT_R64M16 for SLDT {
+    decoder "Sldt_r64m16";
+    family legacy;
+    modes(64);
+    lowering privileged_system;
+    operand 0 write rm gpr : bits<64>;
+    alternative operand 0 mem any : bits<16>;
+    implicit "LDTR" reg read system : bits<16>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form STR_R32M16 for STR {
+    decoder "Str_r32m16";
+    family legacy;
+    // Not recognized in real-address mode (#UD); see STR_RM16.
+    modes(32, 64);
+    lowering privileged_system;
+    operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
+    alternative operand 0 mem any : bits<16>;
+    implicit "TR" reg read system : bits<16>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form STR_R64M16 for STR {
+    decoder "Str_r64m16";
+    family legacy;
+    modes(64);
+    lowering privileged_system;
+    operand 0 write rm gpr : bits<64>;
+    alternative operand 0 mem any : bits<16>;
+    implicit "TR" reg read system : bits<16>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form LMSW_R32M16 for LMSW {
+    decoder "Lmsw_r32m16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering privileged_system;
+    operand 0 read rm gpr : bits<32>;
+    alternative operand 0 mem any : bits<16>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form LMSW_R64M16 for LMSW {
+    decoder "Lmsw_r64m16";
+    family legacy;
+    modes(64);
+    lowering privileged_system;
+    operand 0 read rm gpr : bits<64>;
+    alternative operand 0 mem any : bits<16>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form SMSW_R32M16 for SMSW {
+    decoder "Smsw_r32m16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering privileged_system;
+    operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
+    alternative operand 0 mem any : bits<16>;
+    implicit "CR0" reg read system : bits<32>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form SMSW_R64M16 for SMSW {
+    decoder "Smsw_r64m16";
+    family legacy;
+    modes(64);
+    lowering privileged_system;
+    operand 0 write rm gpr : bits<64>;
+    alternative operand 0 mem any : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form LKGS_RM16 for LKGS {
+    decoder "Lkgs_rm16";
+    family legacy;
+    modes(64);
+    features(lkgs);
+    lowering privileged_system;
+    operand 0 read rm gpr : bits<16>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form LKGS_R32M16 for LKGS {
+    decoder "Lkgs_r32m16";
+    family legacy;
+    modes(64);
+    features(lkgs);
+    lowering privileged_system;
+    operand 0 read rm gpr : bits<32>;
+    alternative operand 0 mem any : bits<16>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form LKGS_R64M16 for LKGS {
+    decoder "Lkgs_r64m16";
+    family legacy;
+    modes(64);
+    features(lkgs);
+    lowering privileged_system;
+    operand 0 read rm gpr : bits<64>;
+    alternative operand 0 mem any : bits<16>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form WRMSRNS for WRMSRNS {
+    decoder "Wrmsrns";
+    family legacy;
+    modes(16, 32, 64);
+    features(wrmsrns);
+    lowering privileged_system;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+// INVLPGB variants are *address-size* variants, not mode variants: rAX is read
+// at the effective address size (16-bit only where 16 is the default or 67h
+// selects it; 32-bit in every mode; 64-bit only in long mode).
+form INVLPGB_W for INVLPGB {
+    decoder "Invlpgbw";
+    family legacy;
+    modes(16, 32);
+    features(invlpgb);
+    lowering privileged_system;
+    implicit "RAX" reg read gpr : bits<16>;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+form INVLPGB_D for INVLPGB {
+    decoder "Invlpgbd";
+    family legacy;
+    modes(16, 32, 64);
+    features(invlpgb);
+    lowering privileged_system;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+form INVLPGB_Q for INVLPGB {
+    decoder "Invlpgbq";
+    family legacy;
+    modes(64);
+    features(invlpgb);
+    lowering privileged_system;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+form TLBSYNC for TLBSYNC {
+    decoder "Tlbsync";
+    family legacy;
+    modes(16, 32, 64);
+    features(invlpgb);
+    lowering privileged_system;
+}
+// Prefetch hints only compute an effective address; they never access or
+// fault on memory, so the operand is an address, not a read.
+form PREFETCH_M8 for PREFETCH {
+    decoder "Prefetch_m8";
+    family legacy;
+    modes(16, 32, 64);
+    features(prefetchw);
+    operand 0 address mem any : bits<8>;
+}
+form PREFETCHW_M8 for PREFETCHW {
+    decoder "Prefetchw_m8";
+    family legacy;
+    modes(16, 32, 64);
+    features(prefetchw);
+    operand 0 address mem any : bits<8>;
+}
+form PREFETCHWT1_M8 for PREFETCHWT1 {
+    decoder "Prefetchwt1_m8";
+    family legacy;
+    modes(16, 32, 64);
+    features(prefetchwt1);
+    operand 0 address mem any : bits<8>;
+}
+// 0F 0D /3../7 are reserved encodings AMD documents as aliases of PREFETCH
+// (/4-/7) and PREFETCHW (/3).
+form PREFETCHW_M8_RESERVED3 for PREFETCHW {
+    decoder "Prefetchreserved3_m8";
+    family legacy;
+    modes(16, 32, 64);
+    features(prefetchw);
+    operand 0 address mem any : bits<8>;
+}
+form PREFETCH_M8_RESERVED4 for PREFETCH {
+    decoder "Prefetchreserved4_m8";
+    family legacy;
+    modes(16, 32, 64);
+    features(prefetchw);
+    operand 0 address mem any : bits<8>;
+}
+form PREFETCH_M8_RESERVED5 for PREFETCH {
+    decoder "Prefetchreserved5_m8";
+    family legacy;
+    modes(16, 32, 64);
+    features(prefetchw);
+    operand 0 address mem any : bits<8>;
+}
+form PREFETCH_M8_RESERVED6 for PREFETCH {
+    decoder "Prefetchreserved6_m8";
+    family legacy;
+    modes(16, 32, 64);
+    features(prefetchw);
+    operand 0 address mem any : bits<8>;
+}
+form PREFETCH_M8_RESERVED7 for PREFETCH {
+    decoder "Prefetchreserved7_m8";
+    family legacy;
+    modes(16, 32, 64);
+    features(prefetchw);
+    operand 0 address mem any : bits<8>;
+}
+form PREFETCHNTA_M8 for PREFETCHNTA {
+    decoder "Prefetchnta_m8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    operand 0 address mem any : bits<8>;
+}
+form PREFETCHT0_M8 for PREFETCHT0 {
+    decoder "Prefetcht0_m8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    operand 0 address mem any : bits<8>;
+}
+form PREFETCHT1_M8 for PREFETCHT1 {
+    decoder "Prefetcht1_m8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    operand 0 address mem any : bits<8>;
+}
+form PREFETCHT2_M8 for PREFETCHT2 {
+    decoder "Prefetcht2_m8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse);
+    operand 0 address mem any : bits<8>;
+}
+form PREFETCHIT0_M8 for PREFETCHIT0 {
+    decoder "Prefetchit0_m8";
+    family legacy;
+    modes(16, 32, 64);
+    features(prefetchiti);
+    operand 0 address mem any : bits<8>;
+}
+form PREFETCHIT1_M8 for PREFETCHIT1 {
+    decoder "Prefetchit1_m8";
+    family legacy;
+    modes(16, 32, 64);
+    features(prefetchiti);
+    operand 0 address mem any : bits<8>;
+}

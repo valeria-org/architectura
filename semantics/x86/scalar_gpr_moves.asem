@@ -1,0 +1,495 @@
+language asem 1.0;
+module x86.scalar_gpr_moves;
+
+// Scalar GPR move/address/exchange semantics migrated from the shared
+// Pattern::LoadExtend, Pattern::Unary, Pattern::Lea, Pattern::Xchg, and
+// Pattern::CondSet routes.  None of these rows writes a status flag.
+
+// MOVZX/MOVSX/MOVSXD.
+//
+// The extension *target* is operand 0's width, never `dst_width`: on a memory
+// source `dst_width` reports the SOURCE width, which would silently turn
+// `MOVSX r32, byte ptr [..]` into a no-op extension.  The source is read at
+// operand 1's own width; the x86 rows never set `entry.narrow_bits` (that field
+// carries AArch64's `LDRB`-style implicit narrowing, and on x86 only CBW/CWDE/
+// CDQE use it), so the shared template's `entry.has_narrow` arm is unreachable
+// here and is not reproduced.
+template move_extend_zero() {
+    let source = read operand 1 : bits<operand_width(1)>;
+    let widened = zext(source) : bits<operand_width(0)>;
+    write operand 0 <- widened;
+    finish fallthrough;
+}
+
+template move_extend_sign() {
+    let source = read operand 1 : bits<operand_width(1)>;
+    let widened = sext(source) : bits<operand_width(0)>;
+    write operand 0 <- widened;
+    finish fallthrough;
+}
+
+// BSWAP reverses the destination's bytes in place and writes no flags. With a
+// 16-bit operand the SDM leaves the result undefined ("use XCHG on the bytes
+// instead"), so that encoding writes an unspecified 16-bit value.
+template bswap() {
+    static if operand_width(0) >= 32 {
+        let source = read operand 0 : bits<dst_width>;
+        let reversed = unop bswap(source) : bits<dst_width>;
+        write operand 0 <- reversed;
+    } else {
+        let undefined_result = choose unspecified : bits<16>;
+        write operand 0 <- undefined_result;
+    }
+    finish fallthrough;
+}
+
+// LEA computes the addressing expression without ever accessing memory.
+//
+// The result is the operand's *offset*: the effective address formed at the
+// address size, with no segment base. A segment prefix (`64 48 8D 00`) does not
+// add the FS/GS base the flat model folds into `effective_address`; the SDM
+// says LEA ignores segment overrides. The offset is `addr_width` wide (the
+// address size zero-extended to the mode's width, so a 32-bit `67` address in
+// 16-bit code stays 32 bits) and the destination is `dst_width`; `67`/`66`
+// select them separately, so every pairing occurs. The SDM makes the result the
+// address *truncated or zero-extended to the operand size*, which is a cast
+// whose direction is not known until the widths are, so `zext`/`trunc` cannot
+// spell it — `vec_resize` can, and a single lane is the scalar case.
+template lea() {
+    let address = effective_offset operand 1;
+    let result = vec_resize unsigned(address) from(addr_width) lanes(dst_width, 1);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// XCHG swaps the two operands.  Both reads happen before either write, so the
+// exchange is well defined even when the operands name the same register.
+template xchg() {
+    let first = read operand 0 : bits<dst_width>;
+    let second = read operand 1 : bits<dst_width>;
+    write operand 0 <- second;
+    write operand 1 <- first;
+    finish fallthrough;
+}
+
+// SETcc materializes its condition as an 8-bit 0 or 1.  The shared template
+// reached this through the entry-driven `extend`, whose x86 rows carry
+// `OpKind::None` and therefore zero-extend; that is spelled out explicitly here.
+template setcc() {
+    let condition = eval_cond insn_predicate;
+    let widened = zext(condition) : bits<dst_width>;
+    write operand 0 <- widened;
+    finish fallthrough;
+}
+
+program MOVZX  route "MOVZX"  = move_extend_zero();
+program MOVSX  route "MOVSX"  = move_extend_sign();
+program MOVSXD route "MOVSXD" = move_extend_sign();
+program BSWAP  route "BSWAP"  = bswap();
+program LEA    route "LEA"    = lea();
+program XCHG   route "XCHG"   = xchg();
+program SETCC  route "SETcc"  = setcc();
+
+// ── MOVZX / MOVSX: r16|r32|r64 from r/m8 or r/m16 ────────────────────────────
+form MOVZX_R16_RM8 for MOVZX {
+    decoder "Movzx_r16_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering zero_extend;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<8> value zero_extend to bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form MOVZX_R32_RM8 for MOVZX {
+    decoder "Movzx_r32_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering zero_extend;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<8> value zero_extend to bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form MOVZX_R64_RM8 for MOVZX {
+    decoder "Movzx_r64_rm8";
+    family legacy;
+    modes(64);
+    lowering zero_extend;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<8> value zero_extend to bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form MOVZX_R16_RM16 for MOVZX {
+    decoder "Movzx_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering zero_extend;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form MOVZX_R32_RM16 for MOVZX {
+    decoder "Movzx_r32_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering zero_extend;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<16> value zero_extend to bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form MOVZX_R64_RM16 for MOVZX {
+    decoder "Movzx_r64_rm16";
+    family legacy;
+    modes(64);
+    lowering zero_extend;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<16> value zero_extend to bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form MOVSX_R16_RM8 for MOVSX {
+    decoder "Movsx_r16_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering sign_extend;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<8> value sign_extend to bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form MOVSX_R32_RM8 for MOVSX {
+    decoder "Movsx_r32_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering sign_extend;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<8> value sign_extend to bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form MOVSX_R64_RM8 for MOVSX {
+    decoder "Movsx_r64_rm8";
+    family legacy;
+    modes(64);
+    lowering sign_extend;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<8> value sign_extend to bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form MOVSX_R16_RM16 for MOVSX {
+    decoder "Movsx_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering sign_extend;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form MOVSX_R32_RM16 for MOVSX {
+    decoder "Movsx_r32_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering sign_extend;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<16> value sign_extend to bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form MOVSX_R64_RM16 for MOVSX {
+    decoder "Movsx_r64_rm16";
+    family legacy;
+    modes(64);
+    lowering sign_extend;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<16> value sign_extend to bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+// ── MOVSXD: 64-bit-mode-only sign-extending moves ────────────────────────────
+// `Movsxd_r16_rm16` and `Movsxd_r32_rm32` are the same-width degenerate
+// encodings, which copy rather than widen.
+form MOVSXD_R64_RM32 for MOVSXD {
+    decoder "Movsxd_r64_rm32";
+    family legacy;
+    modes(64);
+    lowering sign_extend;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<32> value sign_extend to bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form MOVSXD_R32_RM32 for MOVSXD {
+    decoder "Movsxd_r32_rm32";
+    family legacy;
+    modes(64);
+    lowering sign_extend;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form MOVSXD_R16_RM16 for MOVSXD {
+    decoder "Movsxd_r16_rm16";
+    family legacy;
+    modes(64);
+    lowering sign_extend;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+// ── BSWAP ────────────────────────────────────────────────────────────────────
+// `Bswap_r16`'s result is architecturally undefined: the program writes an
+// unspecified value and reads nothing, so its operand is write-only.
+form BSWAP_R16 for BSWAP {
+    decoder "Bswap_r16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering bit_manip;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+}
+form BSWAP_R32 for BSWAP {
+    decoder "Bswap_r32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering bit_manip;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+}
+form BSWAP_R64 for BSWAP {
+    decoder "Bswap_r64";
+    family legacy;
+    modes(64);
+    lowering bit_manip;
+    operand 0 read_write reg gpr : bits<64>;
+}
+
+// ── LEA: the memory operand is an address computation, never an access ───────
+form LEA_R16_M for LEA {
+    decoder "Lea_r16_m";
+    family legacy;
+    modes(16, 32, 64);
+    lowering address_compute;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 address mem any : bits<16>;
+}
+form LEA_R32_M for LEA {
+    decoder "Lea_r32_m";
+    family legacy;
+    modes(16, 32, 64);
+    lowering address_compute;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 address mem any : bits<32>;
+}
+form LEA_R64_M for LEA {
+    decoder "Lea_r64_m";
+    family legacy;
+    modes(64);
+    lowering address_compute;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 address mem any : bits<64>;
+}
+
+// ── XCHG ─────────────────────────────────────────────────────────────────────
+// A memory destination is *implicitly* locked, so the memory forms are owned by
+// `atomic_xchg.asem`; only the register-to-register encodings live here.
+form XCHG_RM8_R8 for XCHG {
+    decoder "Xchg_rm8_r8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering exchange;
+    operand 0 read_write reg gpr : bits<8> parent bits<64> preserve;
+    operand 1 read_write reg gpr : bits<8> parent bits<64> preserve;
+}
+form XCHG_RM16_R16 for XCHG {
+    decoder "Xchg_rm16_r16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering exchange;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read_write reg gpr : bits<16> parent bits<64> preserve;
+}
+form XCHG_RM32_R32 for XCHG {
+    decoder "Xchg_rm32_r32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering exchange;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+}
+form XCHG_RM64_R64 for XCHG {
+    decoder "Xchg_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering exchange;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+}
+form XCHG_R16_AX for XCHG {
+    decoder "Xchg_r16_AX";
+    family legacy;
+    modes(16, 32, 64);
+    lowering exchange;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read_write reg gpr : bits<16> parent bits<64> preserve;
+    fixed operand 1 "AX";
+}
+form XCHG_R32_EAX for XCHG {
+    decoder "Xchg_r32_EAX";
+    family legacy;
+    modes(16, 32, 64);
+    lowering exchange;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    fixed operand 1 "EAX";
+}
+form XCHG_R64_RAX for XCHG {
+    decoder "Xchg_r64_RAX";
+    family legacy;
+    modes(64);
+    lowering exchange;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    fixed operand 1 "RAX";
+}
+
+// ── SETcc: one program for all sixteen conditions ──────────────────────────
+// The condition itself comes from the decoded instruction predicate, so every
+// form below shares one semantic program and differs only in its encoding.
+// The 8-bit destination leaves the rest of its 64-bit parent untouched.
+form SETO_RM8 for SETCC {
+    decoder "Seto_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering conditional_set;
+    // OF=1
+    operand 0 write rm gpr : bits<8> parent bits<64> preserve;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form SETNO_RM8 for SETCC {
+    decoder "Setno_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering conditional_set;
+    // OF=0
+    operand 0 write rm gpr : bits<8> parent bits<64> preserve;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form SETB_RM8 for SETCC {
+    decoder "Setb_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering conditional_set;
+    // CF=1
+    operand 0 write rm gpr : bits<8> parent bits<64> preserve;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form SETAE_RM8 for SETCC {
+    decoder "Setae_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering conditional_set;
+    // CF=0
+    operand 0 write rm gpr : bits<8> parent bits<64> preserve;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form SETE_RM8 for SETCC {
+    decoder "Sete_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering conditional_set;
+    // ZF=1
+    operand 0 write rm gpr : bits<8> parent bits<64> preserve;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form SETNE_RM8 for SETCC {
+    decoder "Setne_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering conditional_set;
+    // ZF=0
+    operand 0 write rm gpr : bits<8> parent bits<64> preserve;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form SETBE_RM8 for SETCC {
+    decoder "Setbe_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering conditional_set;
+    // CF=1 or ZF=1
+    operand 0 write rm gpr : bits<8> parent bits<64> preserve;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form SETA_RM8 for SETCC {
+    decoder "Seta_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering conditional_set;
+    // CF=0 and ZF=0
+    operand 0 write rm gpr : bits<8> parent bits<64> preserve;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form SETS_RM8 for SETCC {
+    decoder "Sets_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering conditional_set;
+    // SF=1
+    operand 0 write rm gpr : bits<8> parent bits<64> preserve;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form SETNS_RM8 for SETCC {
+    decoder "Setns_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering conditional_set;
+    // SF=0
+    operand 0 write rm gpr : bits<8> parent bits<64> preserve;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form SETP_RM8 for SETCC {
+    decoder "Setp_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering conditional_set;
+    // PF=1
+    operand 0 write rm gpr : bits<8> parent bits<64> preserve;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form SETNP_RM8 for SETCC {
+    decoder "Setnp_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering conditional_set;
+    // PF=0
+    operand 0 write rm gpr : bits<8> parent bits<64> preserve;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form SETL_RM8 for SETCC {
+    decoder "Setl_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering conditional_set;
+    // SF!=OF
+    operand 0 write rm gpr : bits<8> parent bits<64> preserve;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form SETGE_RM8 for SETCC {
+    decoder "Setge_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering conditional_set;
+    // SF=OF
+    operand 0 write rm gpr : bits<8> parent bits<64> preserve;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form SETLE_RM8 for SETCC {
+    decoder "Setle_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering conditional_set;
+    // ZF=1 or SF!=OF
+    operand 0 write rm gpr : bits<8> parent bits<64> preserve;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+form SETG_RM8 for SETCC {
+    decoder "Setg_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering conditional_set;
+    // ZF=0 and SF=OF
+    operand 0 write rm gpr : bits<8> parent bits<64> preserve;
+    memory operand 0 write may_fault may_alias nonatomic;
+}

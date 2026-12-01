@@ -1,0 +1,73 @@
+{
+  "schema": "archsem-performance-baseline",
+  "schema_major": 1,
+  "workload_revision": 2,
+  "stages": [
+    {
+      "name": "decode_lift",
+      "expected_items": 384,
+      "min_work_units": 4896,
+      "max_work_units": 9792,
+      "min_output_units": 4608,
+      "max_output_units": 9216,
+      "expected_checksum": "dc75fc2014463ba5",
+      "max_allocation_calls": 225000,
+      "max_allocated_bytes": 100663296
+    },
+    {
+      "name": "vm_interpret",
+      "expected_items": 32,
+      "min_work_units": 6264,
+      "max_work_units": 12528,
+      "min_output_units": 4632,
+      "max_output_units": 9264,
+      "expected_checksum": "cfdb5ac4c7631525",
+      "max_allocation_calls": 150000,
+      "max_allocated_bytes": 83886080
+    },
+    {
+      "name": "rtl_build",
+      "expected_items": 256,
+      "min_work_units": 2304,
+      "max_work_units": 4608,
+      "min_output_units": 2304,
+      "max_output_units": 4609,
+      "expected_checksum": "1244690def7029c4",
+      "max_allocation_calls": 15000,
+      "max_allocated_bytes": 16777216
+    },
+    {
+      "name": "optimize",
+      "expected_items": 256,
+      "min_work_units": 2496,
+      "max_work_units": 6656,
+      "min_output_units": 256,
+      "max_output_units": 1024,
+      "expected_checksum": "8ee16e5f9bc121ff",
+      "max_allocation_calls": 325000,
+      "max_allocated_bytes": 100663296
+    },
+    {
+      "name": "replay",
+      "expected_items": 32,
+      "min_work_units": 12288,
+      "max_work_units": 24576,
+      "min_output_units": 6168,
+      "max_output_units": 12336,
+      "expected_checksum": "17a6046c68ac9a65",
+      "max_allocation_calls": 150000,
+      "max_allocated_bytes": 201326592
+    },
+    {
+      "name": "bounded_symex",
+      "expected_items": 8,
+      "min_work_units": 186,
+      "max_work_units": 496,
+      "min_output_units": 48,
+      "max_output_units": 96,
+      "expected_checksum": "83759e6c4191d725",
+      "max_allocation_calls": 150000,
+      "max_allocated_bytes": 33554432
+    }
+  ]
+}

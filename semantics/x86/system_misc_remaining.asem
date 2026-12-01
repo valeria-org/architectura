@@ -1,0 +1,207 @@
+language asem 1.0;
+module x86.system_misc_remaining;
+import "registers.asem";
+
+// CPUID is a volatile environment query.  The leaf in EAX and subleaf in ECX
+// are explicit inputs; the four correlated 32-bit results are explicit opaque
+// outputs and are then committed to EAX/EBX/ECX/EDX.
+//
+// The identity is `x86.cpuid`, in the same architecture namespace as every
+// other x86 intrinsic (`x86.rdpmc` below, `x86.syscall`, `x86.rdmsr`, …).  It
+// was the bare `cpuid` — an architecture-neutral-looking name for something
+// architecture-specific.  The revision stays 0: renaming produces a *new*
+// identity rather than changing what an existing one means, and a revision
+// bump would falsely imply an earlier `x86.cpuid` with different behavior.
+opaque intrinsic cpuid_state {
+    identity: "x86.cpuid";
+    revision: 0;
+    reason: external_environment;
+    // The leaf (EAX) and subleaf (ECX), in that order. The invocation has always
+    // passed both; declaring `inputs: ()` left the descriptor claiming the
+    // results depend on nothing.
+    inputs: (value, value);
+    outputs: (value unknown, value unknown, value unknown, value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// RDPMC observes an implementation-selected performance-monitoring counter.
+// The selector is ECX[31:0], and the 64-bit result is architecturally exposed
+// as EDX:EAX.  Privilege/counter availability faults remain an opaque system
+// boundary, matching the handwritten system_opaque descriptor.
+opaque intrinsic rdpmc_state {
+    identity: "x86.rdpmc";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+template cpuid() {
+    let leaf = read reg RAX : bits<32>;
+    let subleaf = read reg RCX : bits<32>;
+    opaque (eax, ebx, ecx, edx) = cpuid_state(leaf, subleaf) : bits<32>;
+    write reg RAX <- eax : bits<32>;
+    write reg RBX <- ebx : bits<32>;
+    write reg RCX <- ecx : bits<32>;
+    write reg RDX <- edx : bits<32>;
+    finish fallthrough;
+}
+
+template rdpmc() {
+    let index = read reg RCX : bits<32>;
+    opaque (value) = rdpmc_state(index) : bits<64>;
+    let low = trunc(value) : bits<32>;
+    let shift = const 32 : bits<64>;
+    let shifted = binop lshr(value, shift) : bits<64>;
+    let high = trunc(shifted) : bits<32>;
+    write reg RAX <- low : bits<32>;
+    write reg RDX <- high : bits<32>;
+    finish fallthrough;
+}
+
+// PEXT and PDEP are BMI2 bit-by-bit transforms.  The running packed bit
+// position is a runtime value, so it is kept in a persistent slot while the
+// destination-width static loop emits one copy per architectural bit.
+template pext() {
+    let source = read operand 1 : bits<dst_width>;
+    let mask = read operand 2 : bits<dst_width>;
+    let result = const 0 : bits<dst_width>;
+    let outpos = const 0 : bits<dst_width>;
+    static for bit in 0 .. dst_width {
+        let index = const bit : bits<dst_width>;
+        let shifted_mask = binop lshr(mask, index) : bits<dst_width>;
+        let one = const 1 : bits<dst_width>;
+        let mask_bit = binop and(shifted_mask, one) : bits<dst_width>;
+        let shifted_source = binop lshr(source, index) : bits<dst_width>;
+        let source_bit = binop and(shifted_source, one) : bits<dst_width>;
+        let positioned = binop shl(source_bit, outpos) : bits<dst_width>;
+        let select_mask = unop neg(mask_bit) : bits<dst_width>;
+        let contribution = binop and(positioned, select_mask) : bits<dst_width>;
+        let result = binop or(result, contribution) : bits<dst_width>;
+        let outpos = binop add(outpos, mask_bit) : bits<dst_width>;
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template pdep() {
+    let source = read operand 1 : bits<dst_width>;
+    let mask = read operand 2 : bits<dst_width>;
+    let result = const 0 : bits<dst_width>;
+    let inpos = const 0 : bits<dst_width>;
+    static for bit in 0 .. dst_width {
+        let index = const bit : bits<dst_width>;
+        let shifted_mask = binop lshr(mask, index) : bits<dst_width>;
+        let one = const 1 : bits<dst_width>;
+        let mask_bit = binop and(shifted_mask, one) : bits<dst_width>;
+        let shifted_source = binop lshr(source, inpos) : bits<dst_width>;
+        let source_bit = binop and(shifted_source, one) : bits<dst_width>;
+        let positioned = binop shl(source_bit, index) : bits<dst_width>;
+        let select_mask = unop neg(mask_bit) : bits<dst_width>;
+        let contribution = binop and(positioned, select_mask) : bits<dst_width>;
+        let result = binop or(result, contribution) : bits<dst_width>;
+        let inpos = binop add(inpos, mask_bit) : bits<dst_width>;
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program CPUID route "CPUID" = cpuid();
+program RDPMC route "RDPMC" = rdpmc();
+program PEXT route "PEXT" = pext();
+program PDEP route "PDEP" = pdep();
+
+form CPUID for CPUID {
+    decoder "Cpuid";
+    family legacy;
+    modes(16, 32, 64);
+    lowering system_query;
+    // Implicit GPRs are listed in architectural order; `access` carries the
+    // direction.  Ordering by dataflow instead would have no answer for EAX and
+    // ECX, which are the leaf and subleaf on the way in and results on the way
+    // out.  EBX and EDX are results only.
+    implicit "RAX" reg read_write gpr : bits<32>;
+    implicit "RBX" reg write gpr : bits<32>;
+    implicit "RCX" reg read_write gpr : bits<32>;
+    implicit "RDX" reg write gpr : bits<32>;
+}
+form RDPMC for RDPMC {
+    decoder "Rdpmc";
+    family legacy;
+    modes(16, 32, 64);
+    lowering system_query;
+    // Architectural order, as for CPUID above: ECX selects the counter and
+    // EDX:EAX returns the reading.
+    implicit "RAX" reg write gpr : bits<32>;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "RDX" reg write gpr : bits<32>;
+}
+form PEXT_R32_R32_RM32 for PEXT {
+    decoder "VEX_Pext_r32_r32_rm32";
+    family vex;
+    modes(32, 64);
+    features(bmi2);
+    lowering bit_extract;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg gpr : bits<32>;
+    operand 2 read rm gpr : bits<32>;
+}
+form PEXT_R64_R64_RM64 for PEXT {
+    decoder "VEX_Pext_r64_r64_rm64";
+    family vex;
+    modes(64);
+    features(bmi2);
+    lowering bit_extract;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    operand 2 read rm gpr : bits<64>;
+}
+form PDEP_R32_R32_RM32 for PDEP {
+    decoder "VEX_Pdep_r32_r32_rm32";
+    family vex;
+    modes(32, 64);
+    features(bmi2);
+    lowering bit_deposit;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg gpr : bits<32>;
+    operand 2 read rm gpr : bits<32>;
+}
+form PDEP_R64_R64_RM64 for PDEP {
+    decoder "VEX_Pdep_r64_r64_rm64";
+    family vex;
+    modes(64);
+    features(bmi2);
+    lowering bit_deposit;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    operand 2 read rm gpr : bits<64>;
+}

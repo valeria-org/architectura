@@ -1,0 +1,119 @@
+language asem 1.0;
+module x86.mulx_adx;
+import "registers.asem";
+
+// BMI2 MULX: the unsigned RDX*source product is split into low/high halves;
+// the destination writes intentionally occur in operand 1 then operand 0 order.
+template mulx() {
+    let multiplicand = read reg RDX : bits<dst_width>;
+    let source = read operand 2 : bits<dst_width>;
+    let product = binop mul_wide_u(multiplicand, source) : bits<dst_width>;
+    let low = trunc(product) : bits<dst_width>;
+    let shift = const dst_width : bits<dst_width_x2>;
+    let shifted = binop lshr(product, shift) : bits<dst_width_x2>;
+    let high = trunc(shifted) : bits<dst_width>;
+    write operand 1 <- low;
+    write operand 0 <- high;
+    finish fallthrough;
+}
+
+program MULX route "MULX" = mulx();
+
+template adcx() {
+    let destination = read operand 0 : bits<dst_width>;
+    let source = read operand 1 : bits<dst_width>;
+    let carry_in = read flag carry;
+    let carry_wide = zext(carry_in) : bits<dst_width>;
+    let partial = binop add(destination, source) : bits<dst_width>;
+    let result = binop add(partial, carry_wide) : bits<dst_width>;
+    let carry_partial = cmp ult(partial, destination);
+    let carry_in_result = cmp ult(result, partial);
+    let carry_out = binop or(carry_partial, carry_in_result) : bits<1>;
+    flags {
+        carry <- carry_out;
+        rest  <- preserve;
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program ADCX route "ADCX" = adcx();
+
+template adox() {
+    let destination = read operand 0 : bits<dst_width>;
+    let source = read operand 1 : bits<dst_width>;
+    let overflow_in = read flag overflow;
+    let overflow_wide = zext(overflow_in) : bits<dst_width>;
+    let partial = binop add(destination, source) : bits<dst_width>;
+    let result = binop add(partial, overflow_wide) : bits<dst_width>;
+    let carry_partial = cmp ult(partial, destination);
+    let carry_in_result = cmp ult(result, partial);
+    let overflow_out = binop or(carry_partial, carry_in_result) : bits<1>;
+    flags {
+        overflow <- overflow_out;
+        rest     <- preserve;
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program ADOX route "ADOX" = adox();
+
+form MULX_R32_R32_RM32 for MULX {
+    decoder "VEX_Mulx_r32_r32_rm32";
+    family vex;
+    modes(32, 64);
+    features(bmi2);
+    lowering wide_multiply;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read rm gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+}
+form MULX_R64_R64_RM64 for MULX {
+    decoder "VEX_Mulx_r64_r64_rm64";
+    family vex;
+    modes(64);
+    features(bmi2);
+    lowering wide_multiply;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 write reg gpr : bits<64>;
+    operand 2 read rm gpr : bits<64>;
+    implicit "RDX" reg read gpr : bits<64>;
+}
+form ADCX_R32_RM32 for ADCX {
+    decoder "Adcx_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(adx);
+    lowering add_with_carry;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+}
+form ADCX_R64_RM64 for ADCX {
+    decoder "Adcx_r64_rm64";
+    family legacy;
+    modes(64);
+    features(adx);
+    lowering add_with_carry;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+}
+form ADOX_R32_RM32 for ADOX {
+    decoder "Adox_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(adx);
+    lowering add_with_carry;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+}
+form ADOX_R64_RM64 for ADOX {
+    decoder "Adox_r64_rm64";
+    family legacy;
+    modes(64);
+    features(adx);
+    lowering add_with_carry;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+}

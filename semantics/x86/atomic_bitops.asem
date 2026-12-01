@@ -1,0 +1,623 @@
+language asem 1.0;
+module x86.atomic_bitops;
+import "atomic_alu.asem";
+
+// Locked x86 BTS/BTR/BTC memory forms use one access-wide, indivisible
+// sequentially-consistent event.  The register-index forms first derive the
+// signed word displacement at the operand width, sign-extend (or truncate) it
+// to the address size and add it there, then select the bit in that
+// operand-sized word.  The immediate forms stay within the decoded word.
+
+// The bit offset is a signed index into a bit string (SDM BT, Table 3-2): the
+// word is at `EA + (opsize/8) * (offset SAR log2(opsize))`. The displacement is
+// formed at the operand width, where the signed offset lives, and only then
+// resized to the instruction's address size (16/32/64, including a 67h
+// override), so the add wraps at the address size rather than the mode width.
+// The add runs on the segment offset; a flat-model FS/GS base is added back.
+// Narrowing is as real as widening — `BTS r/m32, r32` in real mode pairs a
+// 32-bit operand with a 16-bit address — so the cast picks its direction from
+// the widths rather than fixing one.
+template locked_bts() {
+    static if operand_is_register(1) {
+        static if dst_width_eq(16) {
+            let address = effective_address operand 0;
+            let index = read operand 1 : bits<dst_width>;
+            let word_shift = const 4 : bits<dst_width>;
+            let word_index = binop ashr(index, word_shift) : bits<dst_width>;
+            let byte_shift = const 1 : bits<dst_width>;
+            let byte_offset = binop shl(word_index, byte_shift) : bits<dst_width>;
+            let address_offset = vec_resize signed(byte_offset) from(dst_width) lanes(address_size, 1);
+            let offset = effective_offset operand 0;
+            let segment_base = binop sub(address, offset) : bits<addr_width>;
+            let offset_narrow = vec_resize unsigned(offset) from(addr_width) lanes(address_size, 1);
+            let moved = binop add(offset_narrow, address_offset) : bits<address_size>;
+            let moved_wide = vec_resize unsigned(moved) from(address_size) lanes(addr_width, 1);
+            let word_address = binop add(moved_wide, segment_base) : bits<addr_width>;
+            let bit_width_mask = const sub(dst_width, 1) : bits<dst_width>;
+            let bit_index = binop and(index, bit_width_mask) : bits<dst_width>;
+            let one = const 1 : bits<dst_width>;
+            let bit_mask = binop shl(one, bit_index) : bits<dst_width>;
+            let update_mask = const 0 : bits<dst_width>;
+            let update = snapshot(bit_mask) : bits<dst_width>;
+            let old = atomic_rmw or(word_address, update) using x86_atomic_event : bits<dst_width>;
+            let shifted_old = binop lshr(old, bit_index) : bits<dst_width>;
+            let selected = binop and(shifted_old, one) : bits<dst_width>;
+            let zero = const 0 : bits<dst_width>;
+            let carry_bit = cmp ne(selected, zero);
+            flags {
+                carry     <- carry_bit;
+                zero      <- preserve;
+                sign      <- undefined;
+                overflow  <- undefined;
+                aux_carry <- undefined;
+                parity    <- undefined;
+            }
+            finish fallthrough;
+        } else {
+            static if dst_width_eq(32) {
+                let address = effective_address operand 0;
+                let index = read operand 1 : bits<dst_width>;
+                let word_shift = const 5 : bits<dst_width>;
+                let word_index = binop ashr(index, word_shift) : bits<dst_width>;
+                let byte_shift = const 2 : bits<dst_width>;
+                let byte_offset = binop shl(word_index, byte_shift) : bits<dst_width>;
+                let address_offset = vec_resize signed(byte_offset) from(dst_width) lanes(address_size, 1);
+                let offset = effective_offset operand 0;
+                let segment_base = binop sub(address, offset) : bits<addr_width>;
+                let offset_narrow = vec_resize unsigned(offset) from(addr_width) lanes(address_size, 1);
+                let moved = binop add(offset_narrow, address_offset) : bits<address_size>;
+                let moved_wide = vec_resize unsigned(moved) from(address_size) lanes(addr_width, 1);
+                let word_address = binop add(moved_wide, segment_base) : bits<addr_width>;
+                let bit_width_mask = const sub(dst_width, 1) : bits<dst_width>;
+                let bit_index = binop and(index, bit_width_mask) : bits<dst_width>;
+                let one = const 1 : bits<dst_width>;
+                let bit_mask = binop shl(one, bit_index) : bits<dst_width>;
+                let update_mask = const 0 : bits<dst_width>;
+                let update = snapshot(bit_mask) : bits<dst_width>;
+                let old = atomic_rmw or(word_address, update) using x86_atomic_event : bits<dst_width>;
+                let shifted_old = binop lshr(old, bit_index) : bits<dst_width>;
+                let selected = binop and(shifted_old, one) : bits<dst_width>;
+                let zero = const 0 : bits<dst_width>;
+                let carry_bit = cmp ne(selected, zero);
+                flags {
+                    carry     <- carry_bit;
+                    zero      <- preserve;
+                    sign      <- undefined;
+                    overflow  <- undefined;
+                    aux_carry <- undefined;
+                    parity    <- undefined;
+                }
+                finish fallthrough;
+            } else {
+                let address = effective_address operand 0;
+                let index = read operand 1 : bits<dst_width>;
+                let word_shift = const 6 : bits<dst_width>;
+                let word_index = binop ashr(index, word_shift) : bits<dst_width>;
+                let byte_shift = const 3 : bits<dst_width>;
+                let byte_offset = binop shl(word_index, byte_shift) : bits<dst_width>;
+                let address_offset = vec_resize signed(byte_offset) from(dst_width) lanes(address_size, 1);
+                let offset = effective_offset operand 0;
+                let segment_base = binop sub(address, offset) : bits<addr_width>;
+                let offset_narrow = vec_resize unsigned(offset) from(addr_width) lanes(address_size, 1);
+                let moved = binop add(offset_narrow, address_offset) : bits<address_size>;
+                let moved_wide = vec_resize unsigned(moved) from(address_size) lanes(addr_width, 1);
+                let word_address = binop add(moved_wide, segment_base) : bits<addr_width>;
+                let bit_width_mask = const sub(dst_width, 1) : bits<dst_width>;
+                let bit_index = binop and(index, bit_width_mask) : bits<dst_width>;
+                let one = const 1 : bits<dst_width>;
+                let bit_mask = binop shl(one, bit_index) : bits<dst_width>;
+                let update_mask = const 0 : bits<dst_width>;
+                let update = snapshot(bit_mask) : bits<dst_width>;
+                let old = atomic_rmw or(word_address, update) using x86_atomic_event : bits<dst_width>;
+                let shifted_old = binop lshr(old, bit_index) : bits<dst_width>;
+                let selected = binop and(shifted_old, one) : bits<dst_width>;
+                let zero = const 0 : bits<dst_width>;
+                let carry_bit = cmp ne(selected, zero);
+                flags {
+                    carry     <- carry_bit;
+                    zero      <- preserve;
+                    sign      <- undefined;
+                    overflow  <- undefined;
+                    aux_carry <- undefined;
+                    parity    <- undefined;
+                }
+                finish fallthrough;
+            }
+        }
+    } else {
+        let address = effective_address operand 0;
+        let index = read operand 1 : bits<dst_width>;
+        let bit_width_mask = const sub(dst_width, 1) : bits<dst_width>;
+        let bit_index = binop and(index, bit_width_mask) : bits<dst_width>;
+        let one = const 1 : bits<dst_width>;
+        let bit_mask = binop shl(one, bit_index) : bits<dst_width>;
+        let update_mask = const 0 : bits<dst_width>;
+        let update = snapshot(bit_mask) : bits<dst_width>;
+        let old = atomic_rmw or(address, update) using x86_atomic_event : bits<dst_width>;
+        let shifted_old = binop lshr(old, bit_index) : bits<dst_width>;
+        let selected = binop and(shifted_old, one) : bits<dst_width>;
+        let zero = const 0 : bits<dst_width>;
+        let carry_bit = cmp ne(selected, zero);
+        flags {
+            carry     <- carry_bit;
+            zero      <- preserve;
+            sign      <- undefined;
+            overflow  <- undefined;
+            aux_carry <- undefined;
+            parity    <- undefined;
+        }
+        finish fallthrough;
+    }
+}
+
+template locked_btr() {
+    static if operand_is_register(1) {
+        static if dst_width_eq(16) {
+            let address = effective_address operand 0;
+            let index = read operand 1 : bits<dst_width>;
+            let word_shift = const 4 : bits<dst_width>;
+            let word_index = binop ashr(index, word_shift) : bits<dst_width>;
+            let byte_shift = const 1 : bits<dst_width>;
+            let byte_offset = binop shl(word_index, byte_shift) : bits<dst_width>;
+            let address_offset = vec_resize signed(byte_offset) from(dst_width) lanes(address_size, 1);
+            let offset = effective_offset operand 0;
+            let segment_base = binop sub(address, offset) : bits<addr_width>;
+            let offset_narrow = vec_resize unsigned(offset) from(addr_width) lanes(address_size, 1);
+            let moved = binop add(offset_narrow, address_offset) : bits<address_size>;
+            let moved_wide = vec_resize unsigned(moved) from(address_size) lanes(addr_width, 1);
+            let word_address = binop add(moved_wide, segment_base) : bits<addr_width>;
+            let bit_width_mask = const sub(dst_width, 1) : bits<dst_width>;
+            let bit_index = binop and(index, bit_width_mask) : bits<dst_width>;
+            let one = const 1 : bits<dst_width>;
+            let bit_mask = binop shl(one, bit_index) : bits<dst_width>;
+            let update_mask = const -1 : bits<dst_width>;
+            let update = binop xor(bit_mask, update_mask) : bits<dst_width>;
+            let old = atomic_rmw and(word_address, update) using x86_atomic_event : bits<dst_width>;
+            let shifted_old = binop lshr(old, bit_index) : bits<dst_width>;
+            let selected = binop and(shifted_old, one) : bits<dst_width>;
+            let zero = const 0 : bits<dst_width>;
+            let carry_bit = cmp ne(selected, zero);
+            flags {
+                carry     <- carry_bit;
+                zero      <- preserve;
+                sign      <- undefined;
+                overflow  <- undefined;
+                aux_carry <- undefined;
+                parity    <- undefined;
+            }
+            finish fallthrough;
+        } else {
+            static if dst_width_eq(32) {
+                let address = effective_address operand 0;
+                let index = read operand 1 : bits<dst_width>;
+                let word_shift = const 5 : bits<dst_width>;
+                let word_index = binop ashr(index, word_shift) : bits<dst_width>;
+                let byte_shift = const 2 : bits<dst_width>;
+                let byte_offset = binop shl(word_index, byte_shift) : bits<dst_width>;
+                let address_offset = vec_resize signed(byte_offset) from(dst_width) lanes(address_size, 1);
+                let offset = effective_offset operand 0;
+                let segment_base = binop sub(address, offset) : bits<addr_width>;
+                let offset_narrow = vec_resize unsigned(offset) from(addr_width) lanes(address_size, 1);
+                let moved = binop add(offset_narrow, address_offset) : bits<address_size>;
+                let moved_wide = vec_resize unsigned(moved) from(address_size) lanes(addr_width, 1);
+                let word_address = binop add(moved_wide, segment_base) : bits<addr_width>;
+                let bit_width_mask = const sub(dst_width, 1) : bits<dst_width>;
+                let bit_index = binop and(index, bit_width_mask) : bits<dst_width>;
+                let one = const 1 : bits<dst_width>;
+                let bit_mask = binop shl(one, bit_index) : bits<dst_width>;
+                let update_mask = const -1 : bits<dst_width>;
+                let update = binop xor(bit_mask, update_mask) : bits<dst_width>;
+                let old = atomic_rmw and(word_address, update) using x86_atomic_event : bits<dst_width>;
+                let shifted_old = binop lshr(old, bit_index) : bits<dst_width>;
+                let selected = binop and(shifted_old, one) : bits<dst_width>;
+                let zero = const 0 : bits<dst_width>;
+                let carry_bit = cmp ne(selected, zero);
+                flags {
+                    carry     <- carry_bit;
+                    zero      <- preserve;
+                    sign      <- undefined;
+                    overflow  <- undefined;
+                    aux_carry <- undefined;
+                    parity    <- undefined;
+                }
+                finish fallthrough;
+            } else {
+                let address = effective_address operand 0;
+                let index = read operand 1 : bits<dst_width>;
+                let word_shift = const 6 : bits<dst_width>;
+                let word_index = binop ashr(index, word_shift) : bits<dst_width>;
+                let byte_shift = const 3 : bits<dst_width>;
+                let byte_offset = binop shl(word_index, byte_shift) : bits<dst_width>;
+                let address_offset = vec_resize signed(byte_offset) from(dst_width) lanes(address_size, 1);
+                let offset = effective_offset operand 0;
+                let segment_base = binop sub(address, offset) : bits<addr_width>;
+                let offset_narrow = vec_resize unsigned(offset) from(addr_width) lanes(address_size, 1);
+                let moved = binop add(offset_narrow, address_offset) : bits<address_size>;
+                let moved_wide = vec_resize unsigned(moved) from(address_size) lanes(addr_width, 1);
+                let word_address = binop add(moved_wide, segment_base) : bits<addr_width>;
+                let bit_width_mask = const sub(dst_width, 1) : bits<dst_width>;
+                let bit_index = binop and(index, bit_width_mask) : bits<dst_width>;
+                let one = const 1 : bits<dst_width>;
+                let bit_mask = binop shl(one, bit_index) : bits<dst_width>;
+                let update_mask = const -1 : bits<dst_width>;
+                let update = binop xor(bit_mask, update_mask) : bits<dst_width>;
+                let old = atomic_rmw and(word_address, update) using x86_atomic_event : bits<dst_width>;
+                let shifted_old = binop lshr(old, bit_index) : bits<dst_width>;
+                let selected = binop and(shifted_old, one) : bits<dst_width>;
+                let zero = const 0 : bits<dst_width>;
+                let carry_bit = cmp ne(selected, zero);
+                flags {
+                    carry     <- carry_bit;
+                    zero      <- preserve;
+                    sign      <- undefined;
+                    overflow  <- undefined;
+                    aux_carry <- undefined;
+                    parity    <- undefined;
+                }
+                finish fallthrough;
+            }
+        }
+    } else {
+        let address = effective_address operand 0;
+        let index = read operand 1 : bits<dst_width>;
+        let bit_width_mask = const sub(dst_width, 1) : bits<dst_width>;
+        let bit_index = binop and(index, bit_width_mask) : bits<dst_width>;
+        let one = const 1 : bits<dst_width>;
+        let bit_mask = binop shl(one, bit_index) : bits<dst_width>;
+        let update_mask = const -1 : bits<dst_width>;
+        let update = binop xor(bit_mask, update_mask) : bits<dst_width>;
+        let old = atomic_rmw and(address, update) using x86_atomic_event : bits<dst_width>;
+        let shifted_old = binop lshr(old, bit_index) : bits<dst_width>;
+        let selected = binop and(shifted_old, one) : bits<dst_width>;
+        let zero = const 0 : bits<dst_width>;
+        let carry_bit = cmp ne(selected, zero);
+        flags {
+            carry     <- carry_bit;
+            zero      <- preserve;
+            sign      <- undefined;
+            overflow  <- undefined;
+            aux_carry <- undefined;
+            parity    <- undefined;
+        }
+        finish fallthrough;
+    }
+}
+
+template locked_btc() {
+    static if operand_is_register(1) {
+        static if dst_width_eq(16) {
+            let address = effective_address operand 0;
+            let index = read operand 1 : bits<dst_width>;
+            let word_shift = const 4 : bits<dst_width>;
+            let word_index = binop ashr(index, word_shift) : bits<dst_width>;
+            let byte_shift = const 1 : bits<dst_width>;
+            let byte_offset = binop shl(word_index, byte_shift) : bits<dst_width>;
+            let address_offset = vec_resize signed(byte_offset) from(dst_width) lanes(address_size, 1);
+            let offset = effective_offset operand 0;
+            let segment_base = binop sub(address, offset) : bits<addr_width>;
+            let offset_narrow = vec_resize unsigned(offset) from(addr_width) lanes(address_size, 1);
+            let moved = binop add(offset_narrow, address_offset) : bits<address_size>;
+            let moved_wide = vec_resize unsigned(moved) from(address_size) lanes(addr_width, 1);
+            let word_address = binop add(moved_wide, segment_base) : bits<addr_width>;
+            let bit_width_mask = const sub(dst_width, 1) : bits<dst_width>;
+            let bit_index = binop and(index, bit_width_mask) : bits<dst_width>;
+            let one = const 1 : bits<dst_width>;
+            let bit_mask = binop shl(one, bit_index) : bits<dst_width>;
+            let update_mask = const 0 : bits<dst_width>;
+            let update = snapshot(bit_mask) : bits<dst_width>;
+            let old = atomic_rmw xor(word_address, update) using x86_atomic_event : bits<dst_width>;
+            let shifted_old = binop lshr(old, bit_index) : bits<dst_width>;
+            let selected = binop and(shifted_old, one) : bits<dst_width>;
+            let zero = const 0 : bits<dst_width>;
+            let carry_bit = cmp ne(selected, zero);
+            flags {
+                carry     <- carry_bit;
+                zero      <- preserve;
+                sign      <- undefined;
+                overflow  <- undefined;
+                aux_carry <- undefined;
+                parity    <- undefined;
+            }
+            finish fallthrough;
+        } else {
+            static if dst_width_eq(32) {
+                let address = effective_address operand 0;
+                let index = read operand 1 : bits<dst_width>;
+                let word_shift = const 5 : bits<dst_width>;
+                let word_index = binop ashr(index, word_shift) : bits<dst_width>;
+                let byte_shift = const 2 : bits<dst_width>;
+                let byte_offset = binop shl(word_index, byte_shift) : bits<dst_width>;
+                let address_offset = vec_resize signed(byte_offset) from(dst_width) lanes(address_size, 1);
+                let offset = effective_offset operand 0;
+                let segment_base = binop sub(address, offset) : bits<addr_width>;
+                let offset_narrow = vec_resize unsigned(offset) from(addr_width) lanes(address_size, 1);
+                let moved = binop add(offset_narrow, address_offset) : bits<address_size>;
+                let moved_wide = vec_resize unsigned(moved) from(address_size) lanes(addr_width, 1);
+                let word_address = binop add(moved_wide, segment_base) : bits<addr_width>;
+                let bit_width_mask = const sub(dst_width, 1) : bits<dst_width>;
+                let bit_index = binop and(index, bit_width_mask) : bits<dst_width>;
+                let one = const 1 : bits<dst_width>;
+                let bit_mask = binop shl(one, bit_index) : bits<dst_width>;
+                let update_mask = const 0 : bits<dst_width>;
+                let update = snapshot(bit_mask) : bits<dst_width>;
+                let old = atomic_rmw xor(word_address, update) using x86_atomic_event : bits<dst_width>;
+                let shifted_old = binop lshr(old, bit_index) : bits<dst_width>;
+                let selected = binop and(shifted_old, one) : bits<dst_width>;
+                let zero = const 0 : bits<dst_width>;
+                let carry_bit = cmp ne(selected, zero);
+                flags {
+                    carry     <- carry_bit;
+                    zero      <- preserve;
+                    sign      <- undefined;
+                    overflow  <- undefined;
+                    aux_carry <- undefined;
+                    parity    <- undefined;
+                }
+                finish fallthrough;
+            } else {
+                let address = effective_address operand 0;
+                let index = read operand 1 : bits<dst_width>;
+                let word_shift = const 6 : bits<dst_width>;
+                let word_index = binop ashr(index, word_shift) : bits<dst_width>;
+                let byte_shift = const 3 : bits<dst_width>;
+                let byte_offset = binop shl(word_index, byte_shift) : bits<dst_width>;
+                let address_offset = vec_resize signed(byte_offset) from(dst_width) lanes(address_size, 1);
+                let offset = effective_offset operand 0;
+                let segment_base = binop sub(address, offset) : bits<addr_width>;
+                let offset_narrow = vec_resize unsigned(offset) from(addr_width) lanes(address_size, 1);
+                let moved = binop add(offset_narrow, address_offset) : bits<address_size>;
+                let moved_wide = vec_resize unsigned(moved) from(address_size) lanes(addr_width, 1);
+                let word_address = binop add(moved_wide, segment_base) : bits<addr_width>;
+                let bit_width_mask = const sub(dst_width, 1) : bits<dst_width>;
+                let bit_index = binop and(index, bit_width_mask) : bits<dst_width>;
+                let one = const 1 : bits<dst_width>;
+                let bit_mask = binop shl(one, bit_index) : bits<dst_width>;
+                let update_mask = const 0 : bits<dst_width>;
+                let update = snapshot(bit_mask) : bits<dst_width>;
+                let old = atomic_rmw xor(word_address, update) using x86_atomic_event : bits<dst_width>;
+                let shifted_old = binop lshr(old, bit_index) : bits<dst_width>;
+                let selected = binop and(shifted_old, one) : bits<dst_width>;
+                let zero = const 0 : bits<dst_width>;
+                let carry_bit = cmp ne(selected, zero);
+                flags {
+                    carry     <- carry_bit;
+                    zero      <- preserve;
+                    sign      <- undefined;
+                    overflow  <- undefined;
+                    aux_carry <- undefined;
+                    parity    <- undefined;
+                }
+                finish fallthrough;
+            }
+        }
+    } else {
+        let address = effective_address operand 0;
+        let index = read operand 1 : bits<dst_width>;
+        let bit_width_mask = const sub(dst_width, 1) : bits<dst_width>;
+        let bit_index = binop and(index, bit_width_mask) : bits<dst_width>;
+        let one = const 1 : bits<dst_width>;
+        let bit_mask = binop shl(one, bit_index) : bits<dst_width>;
+        let update_mask = const 0 : bits<dst_width>;
+        let update = snapshot(bit_mask) : bits<dst_width>;
+        let old = atomic_rmw xor(address, update) using x86_atomic_event : bits<dst_width>;
+        let shifted_old = binop lshr(old, bit_index) : bits<dst_width>;
+        let selected = binop and(shifted_old, one) : bits<dst_width>;
+        let zero = const 0 : bits<dst_width>;
+        let carry_bit = cmp ne(selected, zero);
+        flags {
+            carry     <- carry_bit;
+            zero      <- preserve;
+            sign      <- undefined;
+            overflow  <- undefined;
+            aux_carry <- undefined;
+            parity    <- undefined;
+        }
+        finish fallthrough;
+    }
+}
+
+program ATOMIC_BTS atomic route "BTS" = locked_bts();
+program ATOMIC_BTR atomic route "BTR" = locked_btr();
+program ATOMIC_BTC atomic route "BTC" = locked_btc();
+
+// These forms are the LOCK realizations only, and say so three ways that used
+// to disagree with each other:
+//
+//   * `prefix lock required`, not `optional`. The templates above compute an
+//     effective address and issue an indivisible RMW unconditionally, and the
+//     memory contract below is `locked`; pairing that with `optional` handed the
+//     plain non-LOCK encoding an atomic program it does not have.
+//   * `mem`, not `rm`. `LOCK BTS/BTR/BTC` with a register destination is #UD, so
+//     no register destination can reach this realization. The non-LOCK register
+//     and memory realizations are the ordinary BTS/BTR/BTC programs, which is
+//     also where a register destination's operand-size bit-offset masking lives.
+//   * `modes(64)` on the 64-bit forms: a 64-bit operand size needs REX.W.
+form ATOMIC_BTS_REG_16 for ATOMIC_BTS {
+    decoder "Bts_rm16_r16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering atomic_bitop;
+    operand 0 read_write mem any : bits<16>;
+    operand 1 read reg gpr : bits<16>;
+    prefix lock required;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form ATOMIC_BTS_IMM_16 for ATOMIC_BTS {
+    decoder "Bts_rm16_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering atomic_bitop;
+    operand 0 read_write mem any : bits<16>;
+    operand 1 read imm any : bits<8> value zero_extend to bits<16>;
+    immediate operand 1 unsigned priority 0;
+    prefix lock required;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form ATOMIC_BTS_REG_32 for ATOMIC_BTS {
+    decoder "Bts_rm32_r32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering atomic_bitop;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+    prefix lock required;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form ATOMIC_BTS_IMM_32 for ATOMIC_BTS {
+    decoder "Bts_rm32_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering atomic_bitop;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read imm any : bits<8> value zero_extend to bits<32>;
+    immediate operand 1 unsigned priority 0;
+    prefix lock required;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form ATOMIC_BTS_REG_64 for ATOMIC_BTS {
+    decoder "Bts_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering atomic_bitop;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    prefix lock required;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form ATOMIC_BTS_IMM_64 for ATOMIC_BTS {
+    decoder "Bts_rm64_imm8";
+    family legacy;
+    modes(64);
+    lowering atomic_bitop;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read imm any : bits<8> value zero_extend to bits<64>;
+    immediate operand 1 unsigned priority 0;
+    prefix lock required;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form ATOMIC_BTR_REG_16 for ATOMIC_BTR {
+    decoder "Btr_rm16_r16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering atomic_bitop;
+    operand 0 read_write mem any : bits<16>;
+    operand 1 read reg gpr : bits<16>;
+    prefix lock required;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form ATOMIC_BTR_IMM_16 for ATOMIC_BTR {
+    decoder "Btr_rm16_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering atomic_bitop;
+    operand 0 read_write mem any : bits<16>;
+    operand 1 read imm any : bits<8> value zero_extend to bits<16>;
+    immediate operand 1 unsigned priority 0;
+    prefix lock required;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form ATOMIC_BTR_REG_32 for ATOMIC_BTR {
+    decoder "Btr_rm32_r32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering atomic_bitop;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+    prefix lock required;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form ATOMIC_BTR_IMM_32 for ATOMIC_BTR {
+    decoder "Btr_rm32_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering atomic_bitop;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read imm any : bits<8> value zero_extend to bits<32>;
+    immediate operand 1 unsigned priority 0;
+    prefix lock required;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form ATOMIC_BTR_REG_64 for ATOMIC_BTR {
+    decoder "Btr_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering atomic_bitop;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    prefix lock required;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form ATOMIC_BTR_IMM_64 for ATOMIC_BTR {
+    decoder "Btr_rm64_imm8";
+    family legacy;
+    modes(64);
+    lowering atomic_bitop;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read imm any : bits<8> value zero_extend to bits<64>;
+    immediate operand 1 unsigned priority 0;
+    prefix lock required;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form ATOMIC_BTC_REG_16 for ATOMIC_BTC {
+    decoder "Btc_rm16_r16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering atomic_bitop;
+    operand 0 read_write mem any : bits<16>;
+    operand 1 read reg gpr : bits<16>;
+    prefix lock required;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form ATOMIC_BTC_IMM_16 for ATOMIC_BTC {
+    decoder "Btc_rm16_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering atomic_bitop;
+    operand 0 read_write mem any : bits<16>;
+    operand 1 read imm any : bits<8> value zero_extend to bits<16>;
+    immediate operand 1 unsigned priority 0;
+    prefix lock required;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form ATOMIC_BTC_REG_32 for ATOMIC_BTC {
+    decoder "Btc_rm32_r32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering atomic_bitop;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+    prefix lock required;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form ATOMIC_BTC_IMM_32 for ATOMIC_BTC {
+    decoder "Btc_rm32_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering atomic_bitop;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read imm any : bits<8> value zero_extend to bits<32>;
+    immediate operand 1 unsigned priority 0;
+    prefix lock required;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form ATOMIC_BTC_REG_64 for ATOMIC_BTC {
+    decoder "Btc_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering atomic_bitop;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    prefix lock required;
+    memory operand 0 read_write may_fault may_alias locked;
+}
+form ATOMIC_BTC_IMM_64 for ATOMIC_BTC {
+    decoder "Btc_rm64_imm8";
+    family legacy;
+    modes(64);
+    lowering atomic_bitop;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read imm any : bits<8> value zero_extend to bits<64>;
+    immediate operand 1 unsigned priority 0;
+    prefix lock required;
+    memory operand 0 read_write may_fault may_alias locked;
+}

@@ -1,0 +1,106 @@
+language asem 1.0;
+module arm64.multiply_scalar;
+
+// MADD Xd, Xn, Xm, Xa = Xa + Xn*Xm; MSUB = Xa - Xn*Xm.
+template madd<Acc: binop>() {
+    let n = read operand 1 : bits<dst_width>;
+    let m = read operand 2 : bits<dst_width>;
+    let a = read operand 3 : bits<dst_width>;
+    let product = binop mul(n, m) : bits<dst_width>;
+    let result = binop Acc(a, product) : bits<dst_width>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program MADD route "MADD" = madd<add>();
+program MSUB route "MSUB" = madd<sub>();
+
+// MNEG Xd, Xn, Xm = -(Xn*Xm).
+template mneg() {
+    let n = read operand 1 : bits<dst_width>;
+    let m = read operand 2 : bits<dst_width>;
+    let product = binop mul(n, m) : bits<dst_width>;
+    let zero = const 0 : bits<dst_width>;
+    let result = binop sub(zero, product) : bits<dst_width>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program MNEG route "MNEG" = mneg();
+
+// SMADDL/UMADDL Xd, Wn, Wm, Xa - widening multiply-accumulate: Xa + Wn*Wm
+// with the 32-bit sources sign-extended to 64 (signed variant shown; the
+// unsigned variant below is identical but zero-extends).
+template smaddl_long<Acc: binop>() {
+    let n = read operand 1 : bits<operand_width(1)>;
+    let n_ext = sext(n) : bits<dst_width>;
+    let m = read operand 2 : bits<operand_width(2)>;
+    let m_ext = sext(m) : bits<dst_width>;
+    let product = binop mul(n_ext, m_ext) : bits<dst_width>;
+    let a = read operand 3 : bits<dst_width>;
+    let result = binop Acc(a, product) : bits<dst_width>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template umaddl_long<Acc: binop>() {
+    let n = read operand 1 : bits<operand_width(1)>;
+    let n_ext = zext(n) : bits<dst_width>;
+    let m = read operand 2 : bits<operand_width(2)>;
+    let m_ext = zext(m) : bits<dst_width>;
+    let product = binop mul(n_ext, m_ext) : bits<dst_width>;
+    let a = read operand 3 : bits<dst_width>;
+    let result = binop Acc(a, product) : bits<dst_width>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program SMADDL route "SMADDL" = smaddl_long<add>();
+program UMADDL route "UMADDL" = umaddl_long<add>();
+program SMSUBL route "SMSUBL" = smaddl_long<sub>();
+program UMSUBL route "UMSUBL" = umaddl_long<sub>();
+
+// SMNEGL/UMNEGL Xd, Wn, Wm are the zero-accumulator aliases of the long
+// multiply-subtract forms.
+template smneg_long() {
+    let n = read operand 1 : bits<operand_width(1)>;
+    let n_ext = sext(n) : bits<dst_width>;
+    let m = read operand 2 : bits<operand_width(2)>;
+    let m_ext = sext(m) : bits<dst_width>;
+    let product = binop mul(n_ext, m_ext) : bits<dst_width>;
+    let zero = const 0 : bits<dst_width>;
+    let result = binop sub(zero, product) : bits<dst_width>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template umneg_long() {
+    let n = read operand 1 : bits<operand_width(1)>;
+    let n_ext = zext(n) : bits<dst_width>;
+    let m = read operand 2 : bits<operand_width(2)>;
+    let m_ext = zext(m) : bits<dst_width>;
+    let product = binop mul(n_ext, m_ext) : bits<dst_width>;
+    let zero = const 0 : bits<dst_width>;
+    let result = binop sub(zero, product) : bits<dst_width>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program SMNEGL route "SMNEGL" = smneg_long();
+program UMNEGL route "UMNEGL" = umneg_long();
+
+// SMULH/UMULH Xd, Xn, Xm - the high 64 bits of the 128-bit product (widening
+// multiply, then >> 64).
+template mul_high<Op: binop>() {
+    let n = read operand 1 : bits<dst_width>;
+    let m = read operand 2 : bits<dst_width>;
+    let product = binop Op(n, m) : bits<dst_width>;
+    let shift = const dst_width : bits<dst_width_x2>;
+    let shifted = binop lshr(product, shift) : bits<dst_width_x2>;
+    let high = trunc(shifted) : bits<dst_width>;
+    write operand 0 <- high;
+    finish fallthrough;
+}
+
+program SMULH route "SMULH" = mul_high<mul_wide_s>();
+program UMULH route "UMULH" = mul_high<mul_wide_u>();

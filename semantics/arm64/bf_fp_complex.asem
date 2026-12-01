@@ -1,0 +1,221 @@
+language asem 1.0;
+module arm64.bf_fp_complex;
+import "sve_common.asem";
+import "fp_common.asem";
+
+// Complex FP add and fused multiply-accumulate with rotation: AdvSIMD
+// FCADD/FCMLA (vector and indexed) and SVE FCADD/FCMLA (predicated and
+// indexed). The rotation selects scalar components explicitly; FPNeg observes
+// the effective FPCR.AH; per-element ARM status records reach the guest
+// exception boundary before the destination commit.
+
+// Inputs: operation (0 add, 1 FMA), active vector bits, element width, Pg, the
+// original sources and destination, rotation, and the ARM status records.
+// Returns an FPSR mask or delivers the guest access/FP exception before commit.
+opaque intrinsic complex_effects {
+    identity: "aarch64.fp.complex.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, registers, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Element `index` of a 128-bit V value; the index is clamped to the register.
+fragment fixed_element(source: value, index: value, element_bits: const) -> (element) {
+    let bound = const lit(sub(div(128, element_bits), 1)) : bits<16>;
+    let offset = binop umin(index, bound) : bits<16>;
+    let bound = const element_bits : bits<16>;
+    let offset = binop mul(offset, bound) : bits<16>;
+    let offset = zext(offset) : bits<128>;
+    let shifted = binop lshr(source, offset) : bits<128>;
+    let element = trunc(shifted) : bits<element_bits>;
+}
+
+// FPNeg(value): flip the sign, except that under FPCR.AH a NaN keeps its sign.
+fragment fp_negate(value: value, ah: value) {
+    let magnitude_mask = const mask(sub(elem_bits, 1)) : bits<elem_bits>;
+    let magnitude = binop and(value, magnitude_mask) : bits<elem_bits>;
+    static if elem_bits_eq(16) {
+        let is_nan = const 31744 : bits<elem_bits>;
+    } else {
+        static if elem_bits_eq(32) {
+            let is_nan = const 2139095040 : bits<elem_bits>;
+        } else {
+            let is_nan = const 9218868437227405312 : bits<elem_bits>;
+        }
+    }
+    let is_nan = cmp ugt(magnitude, is_nan);
+    let is_nan = binop and(is_nan, ah) : bits<1>;
+    let magnitude_mask = const shl(1, sub(elem_bits, 1)) : bits<elem_bits>;
+    let magnitude = binop xor(value, magnitude_mask) : bits<elem_bits>;
+    let value = select(is_nan, value, magnitude);
+}
+
+// scalable: SVE forms (Z registers, VL from the guest); accumulate: FCMLA;
+// predicated: governing predicate at operand 1; indexed: the second source
+// is an indexed pair; ebits: element width of a fixed form (the SVE forms
+// read the decoded element width); fixed_bits: active bits of a fixed form;
+// storage: register storage width (128-bit V or 2048-bit Z).
+template complex(scalable: width, accumulate: width, predicated: width, indexed: width,
+                 ebits: width, fixed_bits: width, storage: width) @identity("aarch64.fp.complex") @no_hoist {
+    static if scalable {
+        let access = const 0 : bits<8>;
+        expand sve_vl_query(access) -> (vl);
+    } else {
+        let vl = const fixed_bits : bits<16>;
+    }
+    // A governing predicate, when present, is operand 1.
+    let dest = read operand 0 : bits<storage>;
+    let first = read operand add(1, predicated) : bits<storage>;
+    let second = read operand add(2, predicated) : bits<storage>;
+    let rotation = read operand add(3, predicated) : bits<16>;
+    // rotation / 90: bit 0 selects the imaginary product (FCMLA) or the
+    // operand swap (FCADD); bit 1 (180 or 270) negates.
+    let quarter = const 90 : bits<16>;
+    let quarter = binop udiv(rotation, quarter) : bits<16>;
+    let swap = const 1 : bits<16>;
+    let swap = binop and(quarter, swap) : bits<16>;
+    let swap = trunc(swap) : bits<1>;
+    let negate_half = const 1 : bits<16>;
+    let negate_half = binop lshr(quarter, negate_half) : bits<16>;
+    let negate_half = trunc(negate_half) : bits<1>;
+    let elements = const ebits : bits<16>;
+    let elements = binop udiv(vl, elements) : bits<16>;
+    let trace = const 0 : bits<4096>;
+    let zero_element = const 0 : bits<ebits>;
+    let fpcr = read reg FPCR : bits<32>;
+    opaque (fpcr) = compare_controls(fpcr) : bits<32>;
+    let ah = vec_extract(fpcr, 1) : bits<1>;
+    let result = const 0 : bits<storage>;
+    static if predicated {
+        let governing = read operand 1 : bits<256>;
+    } else {
+        let governing = const -1 : bits<256>;
+    }
+    static if scalable {
+        let result = snapshot(dest) : bits<2048>;
+        let zero_upper = choose constrained_unpredictable scope instruction_execution key 0x5356_455a_4552_4f55 : bits<1>;
+    }
+    static for lane in 0 .. lit(div(storage, ebits)) {
+        let index = const lane : bits<16>;
+        let in_vl = cmp ult(index, elements);
+        let active = vec_extract(governing, mul(lane, div(elem_bits, 8))) : bits<1>;
+        let active = binop and(in_vl, active) : bits<1>;
+        let element = const 1 : bits<16>;
+        let imaginary = binop and(index, element) : bits<16>;
+        let imaginary = trunc(imaginary) : bits<1>;
+        let negate = const 1 : bits<1>;
+        let negate = binop xor(imaginary, negate) : bits<1>;
+        let negate = binop and(negate, swap) : bits<1>;
+        let negate = binop xor(negate, negate_half) : bits<1>;
+        let negated = snapshot(negate) : bits<1>;
+        // FCMLA multiplies the real (even rotation) or imaginary (odd)
+        // component of the first source; FCADD adds element by element.
+        static if accumulate {
+            let pair = const -2 : bits<16>;
+            let pair = binop and(index, pair) : bits<16>;
+            let element = zext(swap) : bits<16>;
+            let pair = binop add(pair, element) : bits<16>;
+        } else {
+            let pair = snapshot(index) : bits<16>;
+        }
+        static if scalable {
+            expand sve_dynamic_element_compact(first, pair, elem_bits) -> (multiplicand);
+        } else {
+            expand fixed_element(first, pair, ebits) -> (multiplicand);
+        }
+        // Odd rotations swap the second operand's real/imaginary parts.
+        let element = zext(swap) : bits<16>;
+        let pair = binop xor(index, element) : bits<16>;
+        static if indexed {
+            let element = const 1 : bits<16>;
+            let pair = binop and(pair, element) : bits<16>;
+            let element = const mul(operand_lane(add(2, predicated)), 2) : bits<16>;
+            let pair = binop add(pair, element) : bits<16>;
+            static if scalable {
+                let element = const mul(div(lane, div(128, elem_bits)), div(128, elem_bits)) : bits<16>;
+                let pair = binop add(pair, element) : bits<16>;
+            }
+        }
+        static if scalable {
+            expand sve_dynamic_element_compact(second, pair, elem_bits) -> (addend);
+        } else {
+            expand fixed_element(second, pair, ebits) -> (addend);
+        }
+        let original = snapshot(addend) : bits<elem_bits>;
+        expand fp_negate(addend, ah);
+        let addend = select(negated, addend, original);
+        let accumulator = vec_extract(dest, lane) : bits<elem_bits>;
+        static if accumulate {
+            let sum = fp_fma_ex(multiplicand, addend, accumulator) : bits<elem_bits> round(control_reg FPCR) status(status);
+        } else {
+            let sum = fp_binop_ex add(multiplicand, addend) : bits<elem_bits> round(control_reg FPCR) status(status);
+        }
+        // Pack the IEEE status into the ARM cumulative layout (IDC to bit 7).
+        let field = const 31 : bits<32>;
+        let record = binop and(status, field) : bits<32>;
+        let field = const 32 : bits<32>;
+        let denormal = binop and(status, field) : bits<32>;
+        let field = const 2 : bits<32>;
+        let denormal = binop shl(denormal, field) : bits<32>;
+        let record = binop or(record, denormal) : bits<32>;
+        let field = const 0 : bits<32>;
+        let record = select(active, record, field);
+        let trace = vec_insert(trace, record, lane);
+        // Inactive elements merge; SVE elements beyond VL are zero or kept.
+        static if scalable {
+            let inactive = select(zero_upper, zero_element, accumulator);
+            let inactive = select(in_vl, accumulator, inactive);
+        } else {
+            let inactive = snapshot(zero_element) : bits<elem_bits>;
+        }
+        let sum = select(active, sum, inactive);
+        let result = vec_insert(result, sum, lane);
+    }
+    let operation = const accumulate : bits<8>;
+    let size = const ebits : bits<16>;
+    opaque (exceptions) = complex_effects(operation, vl, size, governing, first, second, dest, rotation, trace) : bits<32>;
+    let fpsr = read reg FPSR : bits<32>;
+    let fpsr = binop or(fpsr, exceptions) : bits<32>;
+    write reg FPSR <- fpsr : bits<32>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program FCADD_4H route "FCADD.4h" = complex(0, 0, 0, 0, 16, 64, 128);
+program FCADD_8H route "FCADD.8h" = complex(0, 0, 0, 0, 16, 128, 128);
+program FCADD_2S route "FCADD.2s" = complex(0, 0, 0, 0, 32, 64, 128);
+program FCADD_4S route "FCADD.4s" = complex(0, 0, 0, 0, 32, 128, 128);
+program FCADD_2D route "FCADD.2d" = complex(0, 0, 0, 0, 64, 128, 128);
+program FCMLA_4H route "FCMLA.4h" = complex(0, 1, 0, 0, 16, 64, 128);
+program FCMLA_8H route "FCMLA.8h" = complex(0, 1, 0, 0, 16, 128, 128);
+program FCMLA_2S route "FCMLA.2s" = complex(0, 1, 0, 0, 32, 64, 128);
+program FCMLA_4S route "FCMLA.4s" = complex(0, 1, 0, 0, 32, 128, 128);
+program FCMLA_2D route "FCMLA.2d" = complex(0, 1, 0, 0, 64, 128, 128);
+program FCMLA_4H_IDX route "FCMLA.4h.idx" = complex(0, 1, 0, 1, 16, 64, 128);
+program FCMLA_8H_IDX route "FCMLA.8h.idx" = complex(0, 1, 0, 1, 16, 128, 128);
+program FCMLA_4S_IDX route "FCMLA.4s.idx" = complex(0, 1, 0, 1, 32, 128, 128);
+program FCADD_SVE_H route "FCADD.sve.h" = complex(1, 0, 1, 0, 16, 0, 2048);
+program FCADD_SVE_S route "FCADD.sve.s" = complex(1, 0, 1, 0, 32, 0, 2048);
+program FCADD_SVE_D route "FCADD.sve.d" = complex(1, 0, 1, 0, 64, 0, 2048);
+program FCMLA_SVE_H route "FCMLA.sve.h" = complex(1, 1, 1, 0, 16, 0, 2048);
+program FCMLA_SVE_S route "FCMLA.sve.s" = complex(1, 1, 1, 0, 32, 0, 2048);
+program FCMLA_SVE_D route "FCMLA.sve.d" = complex(1, 1, 1, 0, 64, 0, 2048);
+program FCMLA_SVE_H_IDX route "FCMLA.sve.h.idx" = complex(1, 1, 0, 1, 16, 0, 2048);
+program FCMLA_SVE_S_IDX route "FCMLA.sve.s.idx" = complex(1, 1, 0, 1, 32, 0, 2048);

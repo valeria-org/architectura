@@ -1,0 +1,1200 @@
+language asem 1.0;
+module x86.knc_convert;
+import "mxcsr.asem";
+import "knc_common.asem";
+
+// Knights Corner (Intel Xeon Phi x100) MVEX conversion and transcendental
+// estimate instructions. Reference: Intel Xeon Phi Coprocessor Instruction
+// Set Architecture Reference Manual, 327364-001 (cited as "KNC ISA"), the
+// instruction pages of chapter 6 and Appendix C (Table C.1 exception summary,
+// Table C.2 conversion exceptions, Table C.3 denormal behaviour and
+// float-to-integer valid ranges).
+//
+// Conventions shared by every program here (KNC ISA §2.1.2, §2.3, Table
+// 2.15):
+// - The write mask is a 16-bit `k` register (bit n predicates element n;
+//   eight-element forms use the low 8 bits); `k0` selects no masking and
+//   masked-off destination elements keep their previous value.
+// - Only write-mask-enabled elements compute, so only they raise MXCSR status
+//   flags. KNC forces MXCSR.DUE=1: SIMD floating-point exceptions never trap,
+//   they only set the sticky flags, which `accumulate_mxcsr_status` folds.
+// - `MVEX.EH=1` on a register source selects SSS[2] = SAE (suppress every
+//   status flag: `mvex_sae`) and, where the page allows it, SSS[1:0] = a
+//   static rounding mode (`round(embedded)`). An immediate rounding field
+//   takes precedence over both the static and the MXCSR.RC mode (§2.3).
+// - Treat-input-denormals-as-zero and flush-tiny-results-to-zero follow each
+//   page's "Denormal Handling" entry (Table C.3): `MXCSR.DAZ`/`MXCSR.FZ`
+//   entries read MXCSR, "YES" entries flush unconditionally. DAZ replaces a
+//   denormal input by a zero of the same sign and suppresses the Denormal
+//   flag; FZ replaces a tiny result by a zero of the same sign and raises
+//   Underflow and Precision.
+
+// Reserved encodings the decoder admits but the pages define as #UD: imm8
+// bit 7 of the VCVTFXPNT* exponent-adjustment field ("reserved *must UD*")
+// and the {sint8} SwizzUpConv of an Sf32 load-op source (Table 2.4, SSS=101
+// "reserved").
+fault KNC_RESERVED_ENCODING = "#UD" trigger undefined class fault;
+
+// ── Shared KNC conversion stage ──────────────────────────────────────────
+// The stages every `knc_*.asem` unit shares are in `knc_common.asem`; this
+// unit's own follow.
+
+// Sf32(zmm/m) of operand 1 into `src` (KNC ISA §2.2.1 Tables 2.2 and 2.4):
+// sixteen float32 elements. Register sources swizzle; memory sources are
+// full, {1to16}, {4to16}, or up-converted exactly from float16, uint8,
+// uint16 or sint16. float16 -> float32 is exact but raises Invalid on an
+// sNaN (Table C.2), and only for write-mask-enabled elements; the caller
+// declares `mask` first and folds the resulting `src_raised` into its
+// status. {sint8} (SSS=101) is reserved for load-op Sf32 (Table 2.4) and
+// raises #UD.
+fragment knc_sf32_op1(mask: value) -> (src_raised, src) {
+    let src_raised = const 0 : bits<32>;
+    static if operand_is_memory(1) {
+        static if mvex_broadcast_1 {
+            let src_b1 = read operand 1 : bits<32>;
+            let src = vec_broadcast(src_b1) lanes(32, 16);
+        } else {
+            static if mvex_broadcast_4 {
+                let src_b4 = read operand 1 : bits<128>;
+                let src = vec_broadcast(src_b4) lanes(128, 4);
+            } else {
+                static if mvex_float16 {
+                    let src_f16 = read operand 1 : bits<256>;
+                    let src = const 0 : bits<512>;
+                    static for lane in 0 .. 16 {
+                        // Status slots bound below, declared first so each binding owns its slot.
+                        let conv_step = const 0 : bits<32>;
+                        let half = vec_extract(src_f16, lane) : bits<16>;
+                        let widened = fp_convert(half) from bits<16> to bits<32> status(conv_step);
+                        let src = vec_insert(src, widened, lane);
+                        let conv_lane_index = const lane : bits<64>;
+                        let conv_lane_bits = binop lshr(mask, conv_lane_index) : bits<64>;
+                        let conv_active = trunc(conv_lane_bits) : bits<1>;
+                        let conv_invalid_mask = const 1 : bits<32>;
+                        let conv_invalid = binop and(conv_step, conv_invalid_mask) : bits<32>;
+                        let conv_none = const 0 : bits<32>;
+                        let conv_kept = select(conv_active, conv_invalid, conv_none);
+                        let src_raised = binop or(src_raised, conv_kept) : bits<32>;
+                    }
+                } else {
+                    static if mvex_uint8 {
+                        let src_u8 = read operand 1 : bits<128>;
+                        let src_u8_wide = vec_resize unsigned(src_u8) from(8) lanes(32, 16);
+                        let src = vec_int_to_fp unsigned(src_u8_wide) lanes(32, 16);
+                    } else {
+                        static if mvex_sint8 {
+                            let reserved_sint8 = const 1 : bits<1>;
+                            fault KNC_RESERVED_ENCODING when reserved_sint8;
+                            let src = const 0 : bits<512>;
+                        } else {
+                            static if mvex_uint16 {
+                                let src_u16 = read operand 1 : bits<256>;
+                                let src_u16_wide = vec_resize unsigned(src_u16) from(16) lanes(32, 16);
+                                let src = vec_int_to_fp unsigned(src_u16_wide) lanes(32, 16);
+                            } else {
+                                static if mvex_sint16 {
+                                    let src_s16 = read operand 1 : bits<256>;
+                                    let src_s16_wide = vec_resize signed(src_s16) from(16) lanes(32, 16);
+                                    let src = vec_int_to_fp signed(src_s16_wide) lanes(32, 16);
+                                } else {
+                                    let src = read operand 1 : bits<512>;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        static if mvex_eviction_hint {
+            let evict_address = effective_address operand 1;
+            opaque () = knc_eviction_hint(evict_address) : bits<1>;
+        }
+    } else {
+        let src_reg = read operand 1 : bits<512>;
+        let src = knc_swizzle32(src_reg);
+    }
+}
+
+// The half-size 32-bit source of VCVTDQ2PD/VCVTUDQ2PD/VCVTPS2PD (pp.154,
+// 184, 187): eight 32-bit elements in the low lanes of `src`. A register
+// source is swizzled whole and its lower half used; memory is the 256-bit
+// {8to8} block, {1to8} (one element) or {4to8} (one 128-bit block). The
+// pages admit no data conversion (the decoder rejects every other
+// selector). The upper eight lanes of `src` are never read.
+fragment knc_s32_half_op1() -> (src) {
+    static if operand_is_memory(1) {
+        static if mvex_broadcast_1 {
+            let src_b1 = read operand 1 : bits<32>;
+            let src = vec_broadcast(src_b1) lanes(32, 16);
+        } else {
+            static if mvex_broadcast_4 {
+                let src_b4 = read operand 1 : bits<128>;
+                let src = vec_broadcast(src_b4) lanes(128, 4);
+            } else {
+                let src_half = read operand 1 : bits<256>;
+                let src = zext(src_half) : bits<512>;
+            }
+        }
+        static if mvex_eviction_hint {
+            let evict_address = effective_address operand 1;
+            opaque () = knc_eviction_hint(evict_address) : bits<1>;
+        }
+    } else {
+        let src_reg = read operand 1 : bits<512>;
+        let src = knc_swizzle32(src_reg);
+    }
+}
+
+// ── Per-lane helpers ─────────────────────────────────────────────────────
+
+// The lane's neutral status `lane_flags` when the lane is write-mask enabled,
+// else nothing (KNC ISA §2.1.2: masked-off elements raise nothing); the
+// caller ORs `kept_flags` into `raised`.
+fragment knc_gate_flags(active: value, lane_flags: value) -> (kept_flags) {
+    let no_flags = const 0 : bits<32>;
+    let kept_flags = select(active, lane_flags, no_flags);
+}
+
+// MXCSR.DAZ (bit 6) and MXCSR.FZ (bit 15) as one-bit values.
+fragment knc_mxcsr_controls() -> (daz, fz) {
+    let mxcsr_control = read reg MXCSR : bits<32>;
+    let daz_position = const 6 : bits<32>;
+    let daz_word = binop lshr(mxcsr_control, daz_position) : bits<32>;
+    let daz = trunc(daz_word) : bits<1>;
+    let fz_position = const 15 : bits<32>;
+    let fz_word = binop lshr(mxcsr_control, fz_position) : bits<32>;
+    let fz = trunc(fz_word) : bits<1>;
+}
+
+// MXCSR.DAZ on the float32 `lane_input` into `element`: a denormal (exponent field zero)
+// becomes a zero of the same sign. Zeros are unchanged by the same rule.
+fragment knc_daz32(lane_input: value, daz: value) -> (element) {
+    let daz32_exp_mask = const 2139095040 : bits<32>;
+    let daz32_exp = binop and(lane_input, daz32_exp_mask) : bits<32>;
+    let daz32_zero = const 0 : bits<32>;
+    let daz32_tiny = cmp eq(daz32_exp, daz32_zero);
+    let daz32_flush = binop and(daz32_tiny, daz) : bits<1>;
+    let daz32_sign_mask = const 2147483648 : bits<32>;
+    let daz32_signed_zero = binop and(lane_input, daz32_sign_mask) : bits<32>;
+    let element = select(daz32_flush, daz32_signed_zero, lane_input);
+}
+
+// MXCSR.DAZ on the float64 `lane_input` into `element`.
+fragment knc_daz64(lane_input: value, daz: value) -> (element) {
+    let daz64_exp_mask = const 9218868437227405312 : bits<64>;
+    let daz64_exp = binop and(lane_input, daz64_exp_mask) : bits<64>;
+    let daz64_zero = const 0 : bits<64>;
+    let daz64_tiny = cmp eq(daz64_exp, daz64_zero);
+    let daz64_flush = binop and(daz64_tiny, daz) : bits<1>;
+    let daz64_sign_position = const 63 : bits<64>;
+    let daz64_signed_zero = binop lshr(lane_input, daz64_sign_position) : bits<64>;
+    let daz64_signed_zero = binop shl(daz64_signed_zero, daz64_sign_position) : bits<64>;
+    let element = select(daz64_flush, daz64_signed_zero, lane_input);
+}
+
+// MXCSR.FZ on the float32 `rounded` with neutral status `step` into
+// `converted`/`lane_flags`: a tiny result (the operation reported Underflow,
+// or the result is denormal) becomes a zero of the same sign and raises
+// Underflow and Precision (KNC ISA §2.4 MXCSR.FZ; IEEE 754-2008 §7.5).
+fragment knc_ftz32_status(step: value, rounded: value, fz: value) -> (converted, lane_flags) {
+    let ftz_zero = const 0 : bits<32>;
+    let ftz_underflow_mask = const 8 : bits<32>;
+    let ftz_underflow = binop and(step, ftz_underflow_mask) : bits<32>;
+    let ftz_underflowed = cmp ne(ftz_underflow, ftz_zero);
+    let ftz_exp_mask = const 2139095040 : bits<32>;
+    let ftz_exp = binop and(rounded, ftz_exp_mask) : bits<32>;
+    let ftz_exp_zero = cmp eq(ftz_exp, ftz_zero);
+    let ftz_magnitude_mask = const 2147483647 : bits<32>;
+    let ftz_magnitude = binop and(rounded, ftz_magnitude_mask) : bits<32>;
+    let ftz_nonzero = cmp ne(ftz_magnitude, ftz_zero);
+    let ftz_denormal = binop and(ftz_exp_zero, ftz_nonzero) : bits<1>;
+    let ftz_tiny = binop or(ftz_underflowed, ftz_denormal) : bits<1>;
+    let ftz_apply = binop and(ftz_tiny, fz) : bits<1>;
+    let ftz_sign_mask = const 2147483648 : bits<32>;
+    let ftz_signed_zero = binop and(rounded, ftz_sign_mask) : bits<32>;
+    let converted = select(ftz_apply, ftz_signed_zero, rounded);
+    let ftz_flags = const 24 : bits<32>;
+    let ftz_raised = binop or(step, ftz_flags) : bits<32>;
+    let lane_flags = select(ftz_apply, ftz_raised, step);
+}
+
+// The VCVTFXPNTPS2DQ/PS2UDQ exponent adjustment EXPADJ_TABLE[imm8[6:4]]
+// (pp.169-170, 173-174) as the float32 `scale` = 2^k for k = 0, 4, 5, 8,
+// 16, 24, 31, 32 (fixed-point formats 32.0, 28.4, 27.5, 24.8, 16.16, 8.24,
+// 1.31, 0.32).
+fragment knc_expadj_up() -> (scale) {
+    static if operand_imm_bit(2, 6) {
+        static if operand_imm_bit(2, 5) {
+            static if operand_imm_bit(2, 4) {
+                let scale = const 1333788672 : bits<32>;
+            } else {
+                let scale = const 1325400064 : bits<32>;
+            }
+        } else {
+            static if operand_imm_bit(2, 4) {
+                let scale = const 1266679808 : bits<32>;
+            } else {
+                let scale = const 1199570944 : bits<32>;
+            }
+        }
+    } else {
+        static if operand_imm_bit(2, 5) {
+            static if operand_imm_bit(2, 4) {
+                let scale = const 1132462080 : bits<32>;
+            } else {
+                let scale = const 1107296256 : bits<32>;
+            }
+        } else {
+            static if operand_imm_bit(2, 4) {
+                let scale = const 1098907648 : bits<32>;
+            } else {
+                let scale = const 1065353216 : bits<32>;
+            }
+        }
+    }
+}
+
+// The VCVTFXPNTDQ2PS/UDQ2PS divisor EXPADJ_TABLE[imm8[6:4]] (pp.157, 177)
+// as its float32 reciprocal `scale` = 2^-k for the same k.
+fragment knc_expadj_down() -> (scale) {
+    static if operand_imm_bit(2, 6) {
+        static if operand_imm_bit(2, 5) {
+            static if operand_imm_bit(2, 4) {
+                let scale = const 796917760 : bits<32>;
+            } else {
+                let scale = const 805306368 : bits<32>;
+            }
+        } else {
+            static if operand_imm_bit(2, 4) {
+                let scale = const 864026624 : bits<32>;
+            } else {
+                let scale = const 931135488 : bits<32>;
+            }
+        }
+    } else {
+        static if operand_imm_bit(2, 5) {
+            static if operand_imm_bit(2, 4) {
+                let scale = const 998244352 : bits<32>;
+            } else {
+                let scale = const 1023410176 : bits<32>;
+            }
+        } else {
+            static if operand_imm_bit(2, 4) {
+                let scale = const 1031798784 : bits<32>;
+            } else {
+                let scale = const 1065353216 : bits<32>;
+            }
+        }
+    }
+}
+
+// imm8 bit 7 of the VCVTFXPNT* exponent-adjustment field is "reserved
+// *must UD*".
+fragment knc_expadj_reserved() {
+    static if operand_imm_bit(2, 7) {
+        let reserved_expadj = const 1 : bits<1>;
+        fault KNC_RESERVED_ENCODING when reserved_expadj;
+    }
+}
+
+// Saturating result of a float -> int32/uint32 VCVTFXPNT conversion (pp.161,
+// 165, 169, 173; Tables 6.5-6.8, C.2, C.3). The conversion reported Invalid
+// exactly when the input is NaN or its rounded value lies outside the
+// destination range (Table C.3 lists those ranges per rounding mode). Then
+// "out-of-range values are converted to the nearest representable value and
+// NaNs convert to 0": a NaN gives 0, a negative input the range minimum
+// (INT_MIN, or 0 for uint32), a positive one the maximum (INT_MAX, or
+// 0xFFFFFFFF), and the lane raises Invalid only. Otherwise it raises
+// Precision exactly when the rounded value differs from the input. Needs
+// `converted`, `step`, `is_nan`, `is_negative`, `low_saturation`,
+// `high_saturation`; produces `value`, `lane_flags`.
+fragment knc_fxpnt_saturate(step: value, is_negative: value, low_saturation: value, high_saturation: value, is_nan: value, converted: value) -> (value, lane_flags) {
+    let sat_zero = const 0 : bits<32>;
+    let sat_invalid_mask = const 1 : bits<32>;
+    let sat_invalid_bit = binop and(step, sat_invalid_mask) : bits<32>;
+    let sat_invalid = cmp ne(sat_invalid_bit, sat_zero);
+    let saturated = select(is_negative, low_saturation, high_saturation);
+    let saturated = select(is_nan, sat_zero, saturated);
+    let value = select(sat_invalid, saturated, converted);
+    let sat_inexact_mask = const 16 : bits<32>;
+    let sat_inexact = binop and(step, sat_inexact_mask) : bits<32>;
+    let lane_flags = select(sat_invalid, sat_invalid_mask, sat_inexact);
+}
+
+// ── Fixed-point conversions (VCVTFXPNT*) ─────────────────────────────────
+
+// VCVTFXPNTPS2DQ (p.169) / VCVTFXPNTPS2UDQ (p.173):
+//   zmm1{k1} <- CvtFloat32ToInt32/Uint32(Sf32(zmm2/mt) * EXPADJ_TABLE[imm8[6:4]],
+//                                        RoundingMode = imm8[1:0])
+// Rounding comes from imm8[1:0] only (rn/rd/ru/rz), which takes precedence
+// over an EH=1 static mode and MXCSR.RC (§2.3). DAZ = MXCSR.DAZ; no Denormal
+// flag (Table C.1: Invalid, Precision only). The scaling multiplies by a
+// power of two 2^k, k >= 0: exact unless it overflows, and an overflowed
+// product (|x| * 2^k >= 2^128) is out of range for every rounding mode, so
+// the saturated result and the lone Invalid flag are unchanged; the scaling
+// step's own status is therefore not architectural and is dropped.
+template knc_fxpnt_ps2int(is_unsigned: width) {
+    expand knc_expadj_reserved();
+    let mask = read write_mask : bits<64>;
+    let (src_raised, src) = knc_sf32_op1(mask);
+    let raised = snapshot(src_raised) : bits<32>;
+    let (daz, fz) = knc_mxcsr_controls();
+    let scale = knc_expadj_up();
+    static if is_unsigned {
+        let low_saturation = const 0 : bits<32>;
+        let high_saturation = const 4294967295 : bits<32>;
+    } else {
+        let low_saturation = const 2147483648 : bits<32>;
+        let high_saturation = const 2147483647 : bits<32>;
+    }
+    let result = const 0 : bits<512>;
+    static for lane in 0 .. 16 {
+        // Status slots bound below, declared first so each binding owns its slot.
+        let step = const 0 : bits<32>;
+        let scale_step = const 0 : bits<32>;
+        let lane_input = vec_extract(src, lane) : bits<32>;
+        let element = knc_daz32(lane_input, daz);
+        let nan_magnitude_mask = const 2147483647 : bits<32>;
+        let nan_magnitude = binop and(element, nan_magnitude_mask) : bits<32>;
+        let nan_infinity = const 2139095040 : bits<32>;
+        let is_nan = cmp ugt(nan_magnitude, nan_infinity);
+        let sign_position = const 31 : bits<32>;
+        let sign_word = binop lshr(element, sign_position) : bits<32>;
+        let is_negative = trunc(sign_word) : bits<1>;
+        let scaled = fp_binop_ex mul(element, scale) : bits<32> round(static nearest) status(scale_step);
+        static if is_unsigned {
+            static if operand_imm_bit(2, 1) {
+                static if operand_imm_bit(2, 0) {
+                    let converted = fp_to_int_ex unsigned(scaled) : bits<32> round(static zero) status(step);
+                } else {
+                    let converted = fp_to_int_ex unsigned(scaled) : bits<32> round(static up) status(step);
+                }
+            } else {
+                static if operand_imm_bit(2, 0) {
+                    let converted = fp_to_int_ex unsigned(scaled) : bits<32> round(static down) status(step);
+                } else {
+                    let converted = fp_to_int_ex unsigned(scaled) : bits<32> round(static nearest) status(step);
+                }
+            }
+        } else {
+            static if operand_imm_bit(2, 1) {
+                static if operand_imm_bit(2, 0) {
+                    let converted = fp_to_int_ex signed(scaled) : bits<32> round(static zero) status(step);
+                } else {
+                    let converted = fp_to_int_ex signed(scaled) : bits<32> round(static up) status(step);
+                }
+            } else {
+                static if operand_imm_bit(2, 0) {
+                    let converted = fp_to_int_ex signed(scaled) : bits<32> round(static down) status(step);
+                } else {
+                    let converted = fp_to_int_ex signed(scaled) : bits<32> round(static nearest) status(step);
+                }
+            }
+        }
+        let (value, lane_flags) = knc_fxpnt_saturate(step, is_negative, low_saturation, high_saturation, is_nan, converted);
+        let active = knc_lane_active(mask);
+        let result = vec_insert(result, value, lane);
+        let kept_flags = knc_gate_flags(active, lane_flags);
+        let raised = binop or(raised, kept_flags) : bits<32>;
+    }
+    write masked operand 0 <- result lanes(32, 16);
+    static if mvex_sae {
+    } else {
+        expand accumulate_mxcsr_status(raised);
+    }
+    finish fallthrough;
+}
+
+// VCVTFXPNTPD2DQ (p.161) / VCVTFXPNTPD2UDQ (p.165):
+//   zmm1[255:0]{k1} <- CvtFloat64ToInt32/Uint32(Sf64(zmm2/mt), imm8[1:0]);
+//   zmm1[511:256] <- 0
+// Eight results in the low half under the low 8 mask bits; the upper half is
+// zeroed regardless of the mask. DAZ = MXCSR.DAZ; Invalid, Precision only.
+template knc_fxpnt_pd2int(is_unsigned: width) {
+    let mask = read write_mask : bits<64>;
+    let raised = const 0 : bits<32>;
+    let src = knc_s64_op1();
+    let (daz, fz) = knc_mxcsr_controls();
+    static if is_unsigned {
+        let low_saturation = const 0 : bits<32>;
+        let high_saturation = const 4294967295 : bits<32>;
+    } else {
+        let low_saturation = const 2147483648 : bits<32>;
+        let high_saturation = const 2147483647 : bits<32>;
+    }
+    let previous = read operand 0 : bits<512>;
+    let result = const 0 : bits<512>;
+    static for lane in 0 .. 8 {
+        // Status slots bound below, declared first so each binding owns its slot.
+        let step = const 0 : bits<32>;
+        let lane_input = vec_extract(src, lane) : bits<64>;
+        let element = knc_daz64(lane_input, daz);
+        let nan_magnitude_mask = const 9223372036854775807 : bits<64>;
+        let nan_magnitude = binop and(element, nan_magnitude_mask) : bits<64>;
+        let nan_infinity = const 9218868437227405312 : bits<64>;
+        let is_nan = cmp ugt(nan_magnitude, nan_infinity);
+        let sign_position = const 63 : bits<64>;
+        let sign_word = binop lshr(element, sign_position) : bits<64>;
+        let is_negative = trunc(sign_word) : bits<1>;
+        static if is_unsigned {
+            static if operand_imm_bit(2, 1) {
+                static if operand_imm_bit(2, 0) {
+                    let converted = fp_to_int_ex unsigned(element) : bits<32> round(static zero) status(step);
+                } else {
+                    let converted = fp_to_int_ex unsigned(element) : bits<32> round(static up) status(step);
+                }
+            } else {
+                static if operand_imm_bit(2, 0) {
+                    let converted = fp_to_int_ex unsigned(element) : bits<32> round(static down) status(step);
+                } else {
+                    let converted = fp_to_int_ex unsigned(element) : bits<32> round(static nearest) status(step);
+                }
+            }
+        } else {
+            static if operand_imm_bit(2, 1) {
+                static if operand_imm_bit(2, 0) {
+                    let converted = fp_to_int_ex signed(element) : bits<32> round(static zero) status(step);
+                } else {
+                    let converted = fp_to_int_ex signed(element) : bits<32> round(static up) status(step);
+                }
+            } else {
+                static if operand_imm_bit(2, 0) {
+                    let converted = fp_to_int_ex signed(element) : bits<32> round(static down) status(step);
+                } else {
+                    let converted = fp_to_int_ex signed(element) : bits<32> round(static nearest) status(step);
+                }
+            }
+        }
+        let (value, lane_flags) = knc_fxpnt_saturate(step, is_negative, low_saturation, high_saturation, is_nan, converted);
+        let active = knc_lane_active(mask);
+        let kept = vec_extract(previous, lane) : bits<32>;
+        let merged = select(active, value, kept);
+        let result = vec_insert(result, merged, lane);
+        let kept_flags = knc_gate_flags(active, lane_flags);
+        let raised = binop or(raised, kept_flags) : bits<32>;
+    }
+    write operand 0 <- result;
+    static if mvex_sae {
+    } else {
+        expand accumulate_mxcsr_status(raised);
+    }
+    finish fallthrough;
+}
+
+// VCVTFXPNTDQ2PS (p.157) / VCVTFXPNTUDQ2PS (p.177):
+//   zmm1{k1} <- CvtInt32/Uint32ToFloat32(Si32(zmm2/mt), RoundingMode)
+//               / EXPADJ_TABLE[imm8[6:4]]
+// RoundingMode is SSS[1:0] of an EH=1 register form, else MXCSR.RC. The
+// conversion rounds first; dividing the rounded value (0 or of magnitude
+// >= 1) by 2^k (k <= 32) is exact and stays normal, so it is a multiply by
+// the exact reciprocal whose status is not architectural. Precision is the
+// only flag (Table C.2); DAZ/FZ are not applicable.
+template knc_fxpnt_int2ps(is_unsigned: width) {
+    expand knc_expadj_reserved();
+    let mask = read write_mask : bits<64>;
+    let raised = const 0 : bits<32>;
+    let src = knc_si32_op1();
+    let scale = knc_expadj_down();
+    let result = const 0 : bits<512>;
+    static for lane in 0 .. 16 {
+        // Status slots bound below, declared first so each binding owns its slot.
+        let step = const 0 : bits<32>;
+        let scale_step = const 0 : bits<32>;
+        let element = vec_extract(src, lane) : bits<32>;
+        static if is_unsigned {
+            static if has_embedded_rounding {
+                let converted = int_to_fp_ex unsigned(element) : bits<32> round(embedded) status(step);
+            } else {
+                let converted = int_to_fp_ex unsigned(element) : bits<32> round(control_reg MXCSR) status(step);
+            }
+        } else {
+            static if has_embedded_rounding {
+                let converted = int_to_fp_ex signed(element) : bits<32> round(embedded) status(step);
+            } else {
+                let converted = int_to_fp_ex signed(element) : bits<32> round(control_reg MXCSR) status(step);
+            }
+        }
+        let value = fp_binop_ex mul(converted, scale) : bits<32> round(static nearest) status(scale_step);
+        let inexact_mask = const 16 : bits<32>;
+        let lane_flags = binop and(step, inexact_mask) : bits<32>;
+        let active = knc_lane_active(mask);
+        let result = vec_insert(result, value, lane);
+        let kept_flags = knc_gate_flags(active, lane_flags);
+        let raised = binop or(raised, kept_flags) : bits<32>;
+    }
+    write masked operand 0 <- result lanes(32, 16);
+    static if mvex_sae {
+    } else {
+        expand accumulate_mxcsr_status(raised);
+    }
+    finish fallthrough;
+}
+
+// ── Width conversions ────────────────────────────────────────────────────
+
+// VCVTPD2PS (p.180): zmm1[255:0]{k1} <- CvtFloat64ToFloat32(Sf64(zmm2/mt),
+// RoundingMode); zmm1[511:256] <- 0. RoundingMode is the EH=1 register
+// static mode, else MXCSR.RC. NaNs quieten keeping the leading significand
+// bits (Table 6.9). Overflow, Underflow, Invalid, Precision, Denormal; DAZ =
+// MXCSR.DAZ, FZ = MXCSR.FZ (Table C.3); the Table C.4 overflow thresholds
+// are the IEEE rounding of each mode.
+template knc_vcvtpd2ps() {
+    let mask = read write_mask : bits<64>;
+    let raised = const 0 : bits<32>;
+    let src = knc_s64_op1();
+    let (daz, fz) = knc_mxcsr_controls();
+    let previous = read operand 0 : bits<512>;
+    let result = const 0 : bits<512>;
+    static for lane in 0 .. 8 {
+        // Status slots bound below, declared first so each binding owns its slot.
+        let step = const 0 : bits<32>;
+        let lane_input = vec_extract(src, lane) : bits<64>;
+        let element = knc_daz64(lane_input, daz);
+        static if has_embedded_rounding {
+            let rounded = fp_convert_ex(element) from bits<64> to bits<32> round(embedded) status(step);
+        } else {
+            let rounded = fp_convert_ex(element) from bits<64> to bits<32> round(control_reg MXCSR) status(step);
+        }
+        let (converted, lane_flags) = knc_ftz32_status(step, rounded, fz);
+        let active = knc_lane_active(mask);
+        let kept = vec_extract(previous, lane) : bits<32>;
+        let merged = select(active, converted, kept);
+        let result = vec_insert(result, merged, lane);
+        let kept_flags = knc_gate_flags(active, lane_flags);
+        let raised = binop or(raised, kept_flags) : bits<32>;
+    }
+    write operand 0 <- result;
+    static if mvex_sae {
+    } else {
+        expand accumulate_mxcsr_status(raised);
+    }
+    finish fallthrough;
+}
+
+// VCVTPS2PD (p.184): zmm1{k1} <- CvtFloat32ToFloat64(Sf32(zmm2/mt)[255:0]).
+// Exact; Invalid on sNaN (quietened), Denormal on a denormal input unless
+// MXCSR.DAZ zeroes it (Tables C.2, C.3).
+template knc_vcvtps2pd() {
+    let mask = read write_mask : bits<64>;
+    let raised = const 0 : bits<32>;
+    let src = knc_s32_half_op1();
+    let (daz, fz) = knc_mxcsr_controls();
+    let result = const 0 : bits<512>;
+    static for lane in 0 .. 8 {
+        // Status slots bound below, declared first so each binding owns its slot.
+        let step = const 0 : bits<32>;
+        let lane_input = vec_extract(src, lane) : bits<32>;
+        let element = knc_daz32(lane_input, daz);
+        let widened = fp_convert(element) from bits<32> to bits<64> status(step);
+        let widen_none = const 0 : bits<32>;
+        let lane_flags = binop or(step, widen_none) : bits<32>;
+        let active = knc_lane_active(mask);
+        let result = vec_insert(result, widened, lane);
+        let kept_flags = knc_gate_flags(active, lane_flags);
+        let raised = binop or(raised, kept_flags) : bits<32>;
+    }
+    write masked operand 0 <- result lanes(64, 8);
+    static if mvex_sae {
+    } else {
+        expand accumulate_mxcsr_status(raised);
+    }
+    finish fallthrough;
+}
+
+// VCVTDQ2PD (p.154) / VCVTUDQ2PD (p.187): zmm1{k1} <-
+// CvtInt32/Uint32ToFloat64(Si32(zmm2/mt)[255:0]). Exact, raises nothing
+// (Table C.2), DAZ/FZ not applicable.
+template knc_int2pd(is_unsigned: width) {
+    let src = knc_s32_half_op1();
+    let result = const 0 : bits<512>;
+    static for lane in 0 .. 8 {
+        let element = vec_extract(src, lane) : bits<32>;
+        static if is_unsigned {
+            let widened = int_to_fp unsigned(element) : bits<64>;
+        } else {
+            let widened = int_to_fp signed(element) : bits<64>;
+        }
+        let result = vec_insert(result, widened, lane);
+    }
+    write masked operand 0 <- result lanes(64, 8);
+    finish fallthrough;
+}
+
+// ── Accuracy-specified estimates ─────────────────────────────────────────
+// VEXP223PS, VLOG2PS, VRCP23PS and VRSQRT23PS specify only an error bound for
+// ordinary inputs, not a bit-exact algorithm, so each ordinary result is a
+// typed opaque estimate over the whole source vector: lane i of the output is
+// the implementation's estimate for source lane i. Everything the pages do
+// specify exactly is modeled around it: the special-value tables, exact
+// power-of-two results, unconditional DAZ ("Treat Input Denormals As Zeros:
+// YES") and FTZ ("Flush Tiny Results To Zero: YES" — an estimate whose
+// exponent field is zero becomes a zero of its sign), every status flag
+// (each listed exception is raised only by a special-value case, so the
+// estimate itself raises none), SAE, and the write-mask merge. No swizzle,
+// broadcast or conversion is allowed (the decoder rejects them).
+//
+// Why no exact program: the only bit-exact references Intel has published for
+// approximation instructions are RECIP14.c/RECIP28EXP2.c (article 671685),
+// which cover the AVX-512 VRCP14/VRSQRT14/VRCP28/VRSQRT28/VEXP2 forms (exact in
+// `avx512_fp_special.asem`/`avx512_knights.asem`). The Xeon Phi Coprocessor
+// ISA reference gives VRCP23PS/VRSQRT23PS/VEXP223PS/VLOG2PS only as ULP bounds,
+// cites no reference implementation, and does not state that any of them
+// computes the same bits as an AVX512ER routine (VEXP223PS even takes a
+// fixed-point operand), so their ordinary results remain implementation-
+// defined.
+
+// exp2 of a signed 8.24 fixed-point int32, 0.99 ULP relative error (p.190).
+opaque intrinsic knc_vexp223ps_estimate {
+    identity: "x86.knc.vexp223ps";
+    revision: 0;
+    reason: implementation_defined;
+    inputs: (value);
+    outputs: (value unknown);
+    // No MXCSR dependence: the page flushes denormal inputs and tiny results
+    // unconditionally ("YES", Table C.3) and names no rounding mode.
+    registers: ();
+    memory: none;
+    // Overflow only for MAX_INT, which is modeled outside the estimate.
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: implementation_defined;
+        choice_kinds: (implementation_defined);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, implementation_defined_result, approximate_numeric_result);
+    };
+}
+
+// log2 of a float32: 4 ULP relative error on (0, 0.5) and (2, inf], absolute error < 2^-21 on [0.5, 2] (p.373).
+opaque intrinsic knc_vlog2ps_estimate {
+    identity: "x86.knc.vlog2ps";
+    revision: 0;
+    reason: implementation_defined;
+    inputs: (value);
+    outputs: (value unknown);
+    // No MXCSR dependence: the page flushes denormal inputs and tiny results
+    // unconditionally ("YES", Table C.3) and names no rounding mode.
+    registers: ();
+    memory: none;
+    // Invalid and Zero only for special inputs, modeled outside the estimate.
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: implementation_defined;
+        choice_kinds: (implementation_defined);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, implementation_defined_result, approximate_numeric_result);
+    };
+}
+
+// Reciprocal of a float32, 0.912 ULP relative error (p.577).
+opaque intrinsic knc_vrcp23ps_estimate {
+    identity: "x86.knc.vrcp23ps";
+    revision: 0;
+    reason: implementation_defined;
+    inputs: (value);
+    outputs: (value unknown);
+    // No MXCSR dependence: the page flushes denormal inputs and tiny results
+    // unconditionally ("YES", Table C.3) and names no rounding mode.
+    registers: ();
+    memory: none;
+    // Invalid and Zero only for special inputs, modeled outside the estimate.
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: implementation_defined;
+        choice_kinds: (implementation_defined);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, implementation_defined_result, approximate_numeric_result);
+    };
+}
+
+// Reciprocal square root of a float32, 0.775 ULP relative error (p.588).
+opaque intrinsic knc_vrsqrt23ps_estimate {
+    identity: "x86.knc.vrsqrt23ps";
+    revision: 0;
+    reason: implementation_defined;
+    inputs: (value);
+    outputs: (value unknown);
+    // No MXCSR dependence: the page flushes denormal inputs and tiny results
+    // unconditionally ("YES", Table C.3) and names no rounding mode.
+    registers: ();
+    memory: none;
+    // Invalid and Zero only for special inputs, modeled outside the estimate.
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: implementation_defined;
+        choice_kinds: (implementation_defined);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, implementation_defined_result, approximate_numeric_result);
+    };
+}
+
+// Classify the float32 `element` with denormals treated as zeros.
+fragment knc_f32_classify(element: value) -> (zero32, sign_bits, is_negative, inf_bits, is_nan, is_inf, quiet_nan, is_snan, mantissa_bits, exp_field, is_zero, is_pow2, invalid_flag, zero_divide_flag, canonical_nan) {
+    let zero32 = const 0 : bits<32>;
+    let sign_mask = const 2147483648 : bits<32>;
+    let sign_bits = binop and(element, sign_mask) : bits<32>;
+    let is_negative = cmp ne(sign_bits, zero32);
+    let magnitude_mask = const 2147483647 : bits<32>;
+    let magnitude = binop and(element, magnitude_mask) : bits<32>;
+    let inf_bits = const 2139095040 : bits<32>;
+    let is_nan = cmp ugt(magnitude, inf_bits);
+    let is_inf = cmp eq(magnitude, inf_bits);
+    let quiet_bit = const 4194304 : bits<32>;
+    let quiet_nan = binop or(element, quiet_bit) : bits<32>;
+    let quiet_field = binop and(element, quiet_bit) : bits<32>;
+    let quiet_clear = cmp eq(quiet_field, zero32);
+    let is_snan = binop and(is_nan, quiet_clear) : bits<1>;
+    let mantissa_bits = const 23 : bits<32>;
+    let exp_field = binop lshr(magnitude, mantissa_bits) : bits<32>;
+    let is_zero = cmp eq(exp_field, zero32);
+    let mantissa_mask = const 8388607 : bits<32>;
+    let mantissa = binop and(element, mantissa_mask) : bits<32>;
+    let mantissa_zero = cmp eq(mantissa, zero32);
+    let exp_all_ones = const 255 : bits<32>;
+    let exp_finite = cmp ne(exp_field, exp_all_ones);
+    let exp_nonzero = cmp ne(exp_field, zero32);
+    let is_pow2 = binop and(mantissa_zero, exp_finite) : bits<1>;
+    let is_pow2 = binop and(is_pow2, exp_nonzero) : bits<1>;
+    let invalid_flag = const 1 : bits<32>;
+    let zero_divide_flag = const 2 : bits<32>;
+    let canonical_nan = const 4290772992 : bits<32>;
+}
+
+// Unconditional FTZ on the estimate lane `estimate_lane` into `approx`.
+fragment knc_flush_estimate(estimate_lane: value) -> (approx) {
+    let approx_magnitude_mask = const 2147483647 : bits<32>;
+    let approx_magnitude = binop and(estimate_lane, approx_magnitude_mask) : bits<32>;
+    let approx_exp_mask = const 2139095040 : bits<32>;
+    let approx_exp = binop and(approx_magnitude, approx_exp_mask) : bits<32>;
+    let approx_zero = const 0 : bits<32>;
+    let approx_tiny = cmp eq(approx_exp, approx_zero);
+    let approx_sign_mask = const 2147483648 : bits<32>;
+    let approx_signed_zero = binop and(estimate_lane, approx_sign_mask) : bits<32>;
+    let approx = select(approx_tiny, approx_signed_zero, estimate_lane);
+}
+
+// Shared epilogue of the estimates: masked merge, MXCSR fold unless SAE.
+fragment knc_estimate_writeback(result: value, raised: value) {
+    write masked operand 0 <- result lanes(32, 16);
+    static if mvex_sae {
+    } else {
+        expand accumulate_mxcsr_status(raised);
+    }
+}
+
+// VEXP223PS (p.190, Table 6.10): the int32 source is 8.24 fixed point.
+// MIN_INT -> +0; MAX_INT -> +inf raising Overflow (its only flag, Table
+// C.1); an integral input n (low 24 bits zero) -> 2^n exactly, flushed to +0
+// when 2^n is tiny (n < -126, FTZ "YES"); anything else is the estimate.
+template knc_vexp223ps() {
+    let mask = read write_mask : bits<64>;
+    let raised = const 0 : bits<32>;
+    let src = knc_plain_op1();
+    opaque (estimate) = knc_vexp223ps_estimate(src) : bits<512>;
+    let result = const 0 : bits<512>;
+    static for lane in 0 .. 16 {
+        let element = vec_extract(src, lane) : bits<32>;
+        let estimate_lane = vec_extract(estimate, lane) : bits<32>;
+        let approx = knc_flush_estimate(estimate_lane);
+        let zero32 = const 0 : bits<32>;
+        let max_int = const 2147483647 : bits<32>;
+        let is_max = cmp eq(element, max_int);
+        let fraction_mask = const 16777215 : bits<32>;
+        let fraction = binop and(element, fraction_mask) : bits<32>;
+        let is_integral = cmp eq(fraction, zero32);
+        let integer_position = const 24 : bits<32>;
+        let integer_part = binop ashr(element, integer_position) : bits<32>;
+        let bias = const 127 : bits<32>;
+        let biased = binop add(integer_part, bias) : bits<32>;
+        let is_normal = cmp sgt(biased, zero32);
+        let mantissa_bits = const 23 : bits<32>;
+        let power = binop shl(biased, mantissa_bits) : bits<32>;
+        let power = select(is_normal, power, zero32);
+        let value = select(is_integral, power, approx);
+        let inf_bits = const 2139095040 : bits<32>;
+        let value = select(is_max, inf_bits, value);
+        let overflow_flag = const 4 : bits<32>;
+        let lane_flags = select(is_max, overflow_flag, zero32);
+        let active = knc_lane_active(mask);
+        let result = vec_insert(result, value, lane);
+        let kept_flags = knc_gate_flags(active, lane_flags);
+        let raised = binop or(raised, kept_flags) : bits<32>;
+    }
+    expand knc_estimate_writeback(result, raised);
+    finish fallthrough;
+}
+
+// VLOG2PS (p.373, Table 6.25), denormals as zeros: NaN -> the quietened
+// input (Invalid if sNaN); +inf -> +inf; +-0 and denormals -> -inf raising
+// Zero; other negatives including -inf -> the canonical NaN raising Invalid;
+// 2^n -> n exactly; anything else is the estimate.
+template knc_vlog2ps() {
+    let mask = read write_mask : bits<64>;
+    let raised = const 0 : bits<32>;
+    let src = knc_plain_op1();
+    opaque (estimate) = knc_vlog2ps_estimate(src) : bits<512>;
+    let result = const 0 : bits<512>;
+    static for lane in 0 .. 16 {
+        let element = vec_extract(src, lane) : bits<32>;
+        let estimate_lane = vec_extract(estimate, lane) : bits<32>;
+        let approx = knc_flush_estimate(estimate_lane);
+        expand knc_f32_classify(element) -> (zero32, sign_bits, is_negative, inf_bits, is_nan, is_inf, quiet_nan, is_snan, mantissa_bits, exp_field, is_zero, is_pow2, invalid_flag, zero_divide_flag, canonical_nan);
+        let bias = const 127 : bits<32>;
+        let exponent = binop sub(exp_field, bias) : bits<32>;
+        let exponent_byte = trunc(exponent) : bits<8>;
+        let exact_log = int_to_fp signed(exponent_byte) : bits<32>;
+        let value = select(is_pow2, exact_log, approx);
+        let value = select(is_inf, element, value);
+        let value = select(is_negative, canonical_nan, value);
+        let negative_infinity = const 4286578688 : bits<32>;
+        let value = select(is_zero, negative_infinity, value);
+        let value = select(is_nan, quiet_nan, value);
+        let lane_flags = select(is_negative, invalid_flag, zero32);
+        let lane_flags = select(is_zero, zero_divide_flag, lane_flags);
+        let nan_flags = select(is_snan, invalid_flag, zero32);
+        let lane_flags = select(is_nan, nan_flags, lane_flags);
+        let active = knc_lane_active(mask);
+        let result = vec_insert(result, value, lane);
+        let kept_flags = knc_gate_flags(active, lane_flags);
+        let raised = binop or(raised, kept_flags) : bits<32>;
+    }
+    expand knc_estimate_writeback(result, raised);
+    finish fallthrough;
+}
+
+// VRCP23PS (p.577, Table 6.26), denormals as zeros: NaN -> the quietened
+// input (Invalid if sNaN); +-inf -> +-0; +-0 and denormals -> +-inf raising
+// Zero; 2^n -> 2^-n exactly, flushed to a signed zero when tiny (n = 127,
+// FTZ "YES"); anything else is the estimate.
+template knc_vrcp23ps() {
+    let mask = read write_mask : bits<64>;
+    let raised = const 0 : bits<32>;
+    let src = knc_plain_op1();
+    opaque (estimate) = knc_vrcp23ps_estimate(src) : bits<512>;
+    let result = const 0 : bits<512>;
+    static for lane in 0 .. 16 {
+        let element = vec_extract(src, lane) : bits<32>;
+        let estimate_lane = vec_extract(estimate, lane) : bits<32>;
+        let approx = knc_flush_estimate(estimate_lane);
+        expand knc_f32_classify(element) -> (zero32, sign_bits, is_negative, inf_bits, is_nan, is_inf, quiet_nan, is_snan, mantissa_bits, exp_field, is_zero, is_pow2, invalid_flag, zero_divide_flag, canonical_nan);
+        let reciprocal_base = const 254 : bits<32>;
+        let reciprocal_exp = binop sub(reciprocal_base, exp_field) : bits<32>;
+        let reciprocal_power = binop shl(reciprocal_exp, mantissa_bits) : bits<32>;
+        let reciprocal_power = binop or(reciprocal_power, sign_bits) : bits<32>;
+        let max_normal_input = const 253 : bits<32>;
+        let reciprocal_normal = cmp ule(exp_field, max_normal_input);
+        let reciprocal_power = select(reciprocal_normal, reciprocal_power, sign_bits);
+        let value = select(is_pow2, reciprocal_power, approx);
+        let value = select(is_inf, sign_bits, value);
+        let signed_infinity = binop or(sign_bits, inf_bits) : bits<32>;
+        let value = select(is_zero, signed_infinity, value);
+        let value = select(is_nan, quiet_nan, value);
+        let lane_flags = select(is_zero, zero_divide_flag, zero32);
+        let nan_flags = select(is_snan, invalid_flag, zero32);
+        let lane_flags = select(is_nan, nan_flags, lane_flags);
+        let active = knc_lane_active(mask);
+        let result = vec_insert(result, value, lane);
+        let kept_flags = knc_gate_flags(active, lane_flags);
+        let raised = binop or(raised, kept_flags) : bits<32>;
+    }
+    expand knc_estimate_writeback(result, raised);
+    finish fallthrough;
+}
+
+// VRSQRT23PS (p.588, Table 6.29), denormals as zeros: NaN -> the quietened
+// input (Invalid if sNaN); +inf -> +0; +0 -> +inf and -0 (and negative
+// denormals) -> -inf raising Zero; other negatives including -inf -> the
+// canonical NaN raising Invalid; 2^2n -> 2^-n exactly; anything else is the
+// estimate. The description's "+/-0 returns -inf" sentence is copied from
+// VLOG2PS; Table 6.29, which defines rsqrt_1ulp(), gives +0 -> +inf.
+template knc_vrsqrt23ps() {
+    let mask = read write_mask : bits<64>;
+    let raised = const 0 : bits<32>;
+    let src = knc_plain_op1();
+    opaque (estimate) = knc_vrsqrt23ps_estimate(src) : bits<512>;
+    let result = const 0 : bits<512>;
+    static for lane in 0 .. 16 {
+        let element = vec_extract(src, lane) : bits<32>;
+        let estimate_lane = vec_extract(estimate, lane) : bits<32>;
+        let approx = knc_flush_estimate(estimate_lane);
+        expand knc_f32_classify(element) -> (zero32, sign_bits, is_negative, inf_bits, is_nan, is_inf, quiet_nan, is_snan, mantissa_bits, exp_field, is_zero, is_pow2, invalid_flag, zero_divide_flag, canonical_nan);
+        // Biased exponent e is odd exactly when e - 127 is even; then
+        // 2^-((e - 127) / 2) has biased exponent (381 - e) / 2.
+        let exp_parity_mask = const 1 : bits<32>;
+        let exp_parity = binop and(exp_field, exp_parity_mask) : bits<32>;
+        let even_power = cmp ne(exp_parity, zero32);
+        let even_power = binop and(even_power, is_pow2) : bits<1>;
+        let root_base = const 381 : bits<32>;
+        let root_exp = binop sub(root_base, exp_field) : bits<32>;
+        let root_exp = binop lshr(root_exp, exp_parity_mask) : bits<32>;
+        let root_power = binop shl(root_exp, mantissa_bits) : bits<32>;
+        let value = select(even_power, root_power, approx);
+        let value = select(is_inf, zero32, value);
+        let value = select(is_negative, canonical_nan, value);
+        let signed_infinity = binop or(sign_bits, inf_bits) : bits<32>;
+        let value = select(is_zero, signed_infinity, value);
+        let value = select(is_nan, quiet_nan, value);
+        let lane_flags = select(is_negative, invalid_flag, zero32);
+        let lane_flags = select(is_zero, zero_divide_flag, lane_flags);
+        let nan_flags = select(is_snan, invalid_flag, zero32);
+        let lane_flags = select(is_nan, nan_flags, lane_flags);
+        let active = knc_lane_active(mask);
+        let result = vec_insert(result, value, lane);
+        let kept_flags = knc_gate_flags(active, lane_flags);
+        let raised = binop or(raised, kept_flags) : bits<32>;
+    }
+    expand knc_estimate_writeback(result, raised);
+    finish fallthrough;
+}
+
+// ── Programs ─────────────────────────────────────────────────────────────
+
+program KNC_VCVTPS2PD route "KNC_VCVTPS2PD" = knc_vcvtps2pd();
+program KNC_VCVTPD2PS route "KNC_VCVTPD2PS" = knc_vcvtpd2ps();
+program KNC_VCVTDQ2PD route "KNC_VCVTDQ2PD" = knc_int2pd(0);
+program KNC_VCVTUDQ2PD route "KNC_VCVTUDQ2PD" = knc_int2pd(1);
+program KNC_VCVTFXPNTDQ2PS route "KNC_VCVTFXPNTDQ2PS" = knc_fxpnt_int2ps(0);
+program KNC_VCVTFXPNTUDQ2PS route "KNC_VCVTFXPNTUDQ2PS" = knc_fxpnt_int2ps(1);
+program KNC_VCVTFXPNTPS2DQ route "KNC_VCVTFXPNTPS2DQ" = knc_fxpnt_ps2int(0);
+program KNC_VCVTFXPNTPS2UDQ route "KNC_VCVTFXPNTPS2UDQ" = knc_fxpnt_ps2int(1);
+program KNC_VCVTFXPNTPD2DQ route "KNC_VCVTFXPNTPD2DQ" = knc_fxpnt_pd2int(0);
+program KNC_VCVTFXPNTPD2UDQ route "KNC_VCVTFXPNTPD2UDQ" = knc_fxpnt_pd2int(1);
+program KNC_VEXP223PS route "KNC_VEXP223PS" = knc_vexp223ps();
+program KNC_VLOG2PS route "KNC_VLOG2PS" = knc_vlog2ps();
+program KNC_VRCP23PS route "KNC_VRCP23PS" = knc_vrcp23ps();
+program KNC_VRSQRT23PS route "KNC_VRSQRT23PS" = knc_vrsqrt23ps();
+
+// ── Machine-code forms (KNC; 64-bit only, 16-bit k write masks, no {z}) ──
+// Each form's `mvex` fields list the MVEX.SSS memory conversions it admits
+// (with the width of the memory access each performs), its register
+// swizzles, and what MVEX.EH means on memory (KNC ISA reference, MVEX
+// SSS/EH tables); the programs select the transform from the decoded
+// instruction.
+
+form VCVTPS2PD_ZMM_K1_ZMMMT for KNC_VCVTPS2PD {
+    decoder "MVEX_Vcvtps2pd_zmm_k1_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    alternative operand 1 mem any : bits<256>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 1 convert(none bits<256>, broadcast_1 bits<32>, broadcast_4 bits<128>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VCVTPD2PS_ZMM_K1_ZMMMT for KNC_VCVTPD2PS {
+    decoder "MVEX_Vcvtpd2ps_zmm_k1_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 1 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VCVTUDQ2PD_ZMM_K1_ZMMMT for KNC_VCVTUDQ2PD {
+    decoder "MVEX_Vcvtudq2pd_zmm_k1_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    alternative operand 1 mem any : bits<256>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    mvex operand 1 convert(none bits<256>, broadcast_1 bits<32>, broadcast_4 bits<128>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VCVTDQ2PD_ZMM_K1_ZMMMT for KNC_VCVTDQ2PD {
+    decoder "MVEX_Vcvtdq2pd_zmm_k1_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    alternative operand 1 mem any : bits<256>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    mvex operand 1 convert(none bits<256>, broadcast_1 bits<32>, broadcast_4 bits<128>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VEXP223PS_ZMM_K1_ZMMMT for KNC_VEXP223PS {
+    decoder "MVEX_Vexp223ps_zmm_k1_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 1 convert(none bits<512>) swizzle(dcba);
+    mvex eviction_hint optional;
+}
+form VLOG2PS_ZMM_K1_ZMMMT for KNC_VLOG2PS {
+    decoder "MVEX_Vlog2ps_zmm_k1_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 1 convert(none bits<512>) swizzle(dcba);
+    mvex eviction_hint optional;
+}
+form VRCP23PS_ZMM_K1_ZMMMT for KNC_VRCP23PS {
+    decoder "MVEX_Vrcp23ps_zmm_k1_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 1 convert(none bits<512>) swizzle(dcba);
+    mvex eviction_hint optional;
+}
+form VRSQRT23PS_ZMM_K1_ZMMMT for KNC_VRSQRT23PS {
+    decoder "MVEX_Vrsqrt23ps_zmm_k1_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 1 convert(none bits<512>) swizzle(dcba);
+    mvex eviction_hint optional;
+}
+form VCVTFXPNTUDQ2PS_ZMM_K1_ZMMMT_IMM8 for KNC_VCVTFXPNTUDQ2PS {
+    decoder "MVEX_Vcvtfxpntudq2ps_zmm_k1_zmmmt_imm8";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 1 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VCVTFXPNTPS2UDQ_ZMM_K1_ZMMMT_IMM8 for KNC_VCVTFXPNTPS2UDQ {
+    decoder "MVEX_Vcvtfxpntps2udq_zmm_k1_zmmmt_imm8";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 1 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VCVTFXPNTPD2UDQ_ZMM_K1_ZMMMT_IMM8 for KNC_VCVTFXPNTPD2UDQ {
+    decoder "MVEX_Vcvtfxpntpd2udq_zmm_k1_zmmmt_imm8";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 1 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VCVTFXPNTDQ2PS_ZMM_K1_ZMMMT_IMM8 for KNC_VCVTFXPNTDQ2PS {
+    decoder "MVEX_Vcvtfxpntdq2ps_zmm_k1_zmmmt_imm8";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 1 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VCVTFXPNTPS2DQ_ZMM_K1_ZMMMT_IMM8 for KNC_VCVTFXPNTPS2DQ {
+    decoder "MVEX_Vcvtfxpntps2dq_zmm_k1_zmmmt_imm8";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 1 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VCVTFXPNTPD2DQ_ZMM_K1_ZMMMT_IMM8 for KNC_VCVTFXPNTPD2DQ {
+    decoder "MVEX_Vcvtfxpntpd2dq_zmm_k1_zmmmt_imm8";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 1 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}

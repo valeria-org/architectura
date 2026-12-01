@@ -1,0 +1,692 @@
+language asem 1.0;
+module lua.object;
+
+opaque intrinsic concat {
+    identity: "lua.runtime.concat";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, value, address, value);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+opaque intrinsic concat_finish {
+    identity: "lua.runtime.concat.finish";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, value);
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+template concat_() {
+    let frame = read operand 1 : bits<64>;
+    let prototype = read operand 2 : bits<64>;
+    let source = effective_address operand 3;
+    let count = read operand 4 : bits<64>;
+    opaque (result) = concat(frame, prototype, source, count) : bits<128>;
+    write operand 0 <- result;
+    opaque () = concat_finish(frame, prototype) : bits<1>;
+    finish fallthrough;
+}
+program OBJECT_CONCAT route "OBJECT_CONCAT" = concat_();
+
+opaque intrinsic length {
+    identity: "lua.runtime.length";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+template length_guard_() {
+    let source = read operand 0 : bits<128>;
+    let shift = const 64 : bits<128>;
+    let tag = binop lshr(source, shift) : bits<128>;
+    let maximum = const 8 : bits<128>;
+    let known = cmp ule(tag, maximum);
+    let selector = zext(known) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(1));
+        default to direct(imm_of_operand(2));
+    }
+}
+template length_() {
+    let source = read operand 1 : bits<128>;
+    opaque (result) = length(source) : bits<128>;
+    write operand 0 <- result;
+    jump direct(imm_of_operand(2));
+}
+program OBJECT_LENGTH_GUARD route "OBJECT_LENGTH_GUARD" = length_guard_();
+program OBJECT_LENGTH route "OBJECT_LENGTH" = length_();
+
+opaque intrinsic duplicate_table {
+    identity: "lua.runtime.table.duplicate";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+template duplicate_table_() {
+    let prototype = read operand 1 : bits<64>;
+    let index = read operand 2 : bits<64>;
+    opaque (table) = duplicate_table(prototype, index) : bits<128>;
+    write operand 0 <- table;
+    finish fallthrough;
+}
+program OBJECT_DUPLICATE_TABLE route "OBJECT_DUPLICATE_TABLE" = duplicate_table_();
+
+// Object services own the heap. Instructions retain explicit operand reads,
+// destination writes and ordering; these are not whole-opcode summaries.
+opaque intrinsic constant {
+    identity: "lua.runtime.constant";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic new_table {
+    identity: "lua.runtime.table.new";
+    revision: 1;
+    reason: missing_semantic_model;
+    inputs: (value, value);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic get_table {
+    identity: "lua.runtime.table.get";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic raw_get_table {
+    identity: "lua.runtime.table.raw_get";
+    revision: 1;
+    reason: missing_semantic_model;
+    inputs: (value, value, value);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic set_table {
+    identity: "lua.runtime.table.set";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value, value);
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic raw_set_table {
+    identity: "lua.runtime.table.raw_set";
+    revision: 1;
+    reason: missing_semantic_model;
+    inputs: (value, value, value, value);
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic get_global {
+    identity: "lua.runtime.global.get";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, value);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic set_global {
+    identity: "lua.runtime.global.set";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, value, value);
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+fragment key_value {
+    let prototype = read operand 4 : bits<64>;
+    let key_source = read operand 2 : bits<128>;
+    static if operand_imm_bit(5, 0) {
+        let key_index = trunc(key_source) : bits<64>;
+        opaque (key) = constant(prototype, key_index) : bits<128>;
+    } else {
+        let key_zero = const 0 : bits<128>;
+        let key = binop or(key_source, key_zero) : bits<128>;
+    }
+}
+fragment data_value {
+    let data_source = read operand 3 : bits<128>;
+    static if operand_imm_bit(6, 0) {
+        let data_index = trunc(data_source) : bits<64>;
+        opaque (data) = constant(prototype, data_index) : bits<128>;
+    } else {
+        let data_zero = const 0 : bits<128>;
+        let data = binop or(data_source, data_zero) : bits<128>;
+    }
+}
+template constant_() {
+    let prototype = read operand 1 : bits<64>;
+    let index = read operand 2 : bits<64>;
+    opaque (result) = constant(prototype, index) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+template new_table_() {
+    let array_slots = read operand 1 : bits<64>;
+    let hash_slots = read operand 2 : bits<64>;
+    opaque (result) = new_table(array_slots, hash_slots) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+template get_table_() {
+    let receiver = read operand 1 : bits<128>;
+    expand key_value;
+    opaque (result) = get_table(receiver, key) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// Numeric raw accesses are LuaJIT's signed-32 cvttsd2si operation. Classify
+// IEEE bits before shifting: invalid/non-number values map to INT32_MIN, and
+// subunit magnitudes truncate to zero. The original source also reaches the
+// runtime service so a bound target FP environment can observe the conversion.
+fragment raw_integer_key {
+    let source = read operand 2 : bits<128>;
+    let tag_shift = const 64 : bits<128>;
+    let source_tag = binop lshr(source, tag_shift) : bits<128>;
+    let number_tag = const 3 : bits<128>;
+    let number = cmp eq(source_tag, number_tag);
+    let payload = trunc(source) : bits<64>;
+    let zero = const 0 : bits<64>;
+    let exp_shift = const 52 : bits<64>;
+    let exp_mask = const 2047 : bits<64>;
+    let exp_wide = binop lshr(payload, exp_shift) : bits<64>;
+    let exponent = binop and(exp_wide, exp_mask) : bits<64>;
+    let bias = const 1023 : bits<64>;
+    let limit = const 1054 : bits<64>;
+    let integral_exponent = const 1075 : bits<64>;
+    let fraction_mask = const 4503599627370495 : bits<64>;
+    let hidden = const 4503599627370496 : bits<64>;
+    let fraction = binop and(payload, fraction_mask) : bits<64>;
+    let significand = binop or(fraction, hidden) : bits<64>;
+    let unmasked_count = binop sub(integral_exponent, exponent) : bits<64>;
+    let count_mask = const 63 : bits<64>;
+    let count = binop and(unmasked_count, count_mask) : bits<64>;
+    let magnitude = binop lshr(significand, count) : bits<64>;
+    let negative = cmp slt(payload, zero);
+    let negated = binop sub(zero, magnitude) : bits<64>;
+    let signed_value = select(negative, negated, magnitude);
+    let small = cmp ult(exponent, bias);
+    let truncated = select(small, zero, signed_value);
+    let in_range = cmp ult(exponent, limit);
+    let valid = binop and(number, in_range) : bits<1>;
+    let indefinite = const -2147483648 : bits<64>;
+    let converted = select(valid, truncated, indefinite);
+    let key_payload = zext(converted) : bits<128>;
+    let integer_tag_value = const 2 : bits<128>;
+    let integer_tag = binop shl(integer_tag_value, tag_shift) : bits<128>;
+    let key = binop or(key_payload, integer_tag) : bits<128>;
+}
+
+template raw_table_guard_() {
+    let receiver = read operand 0 : bits<128>;
+    let shift = const 64 : bits<128>;
+    let tag = binop lshr(receiver, shift) : bits<128>;
+    let table_tag = const 5 : bits<128>;
+    let is_table = cmp eq(tag, table_tag);
+    let selector = zext(is_table) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(1));
+        default to direct(imm_of_operand(2));
+    }
+}
+
+template raw_get_table_() {
+    let receiver = read operand 1 : bits<128>;
+    expand raw_integer_key;
+    opaque (result) = raw_get_table(receiver, key, source) : bits<128>;
+    write operand 0 <- result;
+    jump direct(imm_of_operand(9));
+}
+template self_() {
+    let receiver = read operand 1 : bits<128>;
+    // The copy precedes key evaluation, including an overlapping key register.
+    write operand 7 <- receiver;
+    expand key_value;
+    opaque (result) = get_table(receiver, key) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+template set_table_() {
+    let receiver = read operand 1 : bits<128>;
+    expand key_value;
+    expand data_value;
+    opaque () = set_table(receiver, key, data) : bits<1>;
+    finish fallthrough;
+}
+
+template raw_set_table_() {
+    let receiver = read operand 1 : bits<128>;
+    expand raw_integer_key;
+    let data = read operand 3 : bits<128>;
+    opaque () = raw_set_table(receiver, key, data, source) : bits<1>;
+    jump direct(imm_of_operand(9));
+}
+template get_global_() {
+    expand key_value;
+    let frame = read operand 8 : bits<64>;
+    opaque (result) = get_global(frame, key) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+template set_global_() {
+    expand key_value;
+    expand data_value;
+    let frame = read operand 8 : bits<64>;
+    opaque () = set_global(frame, key, data) : bits<1>;
+    finish fallthrough;
+}
+program OBJECT_CONSTANT route "OBJECT_CONSTANT" = constant_();
+program OBJECT_NEW_TABLE route "OBJECT_NEW_TABLE" = new_table_();
+program OBJECT_GET_TABLE route "OBJECT_GET_TABLE" = get_table_();
+program OBJECT_SET_TABLE route "OBJECT_SET_TABLE" = set_table_();
+program OBJECT_RAW_TABLE_GUARD route "OBJECT_RAW_TABLE_GUARD" = raw_table_guard_();
+program OBJECT_SELF route "OBJECT_SELF" = self_();
+program OBJECT_GET_GLOBAL route "OBJECT_GET_GLOBAL" = get_global_();
+program OBJECT_SET_GLOBAL route "OBJECT_SET_GLOBAL" = set_global_();
+
+program OBJECT_RAW_GET_TABLE route "OBJECT_RAW_GET_TABLE" = raw_get_table_();
+program OBJECT_RAW_SET_TABLE route "OBJECT_RAW_SET_TABLE" = raw_set_table_();
+
+opaque intrinsic get_upvalue {
+    identity: "lua.runtime.upvalue.get";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, value, value);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic set_upvalue {
+    identity: "lua.runtime.upvalue.set";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, value, value, value);
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic close_upvalues {
+    identity: "lua.runtime.upvalue.close";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, value, value);
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic new_closure {
+    identity: "lua.runtime.closure.new";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, value, value, address);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Captures are cell references, not snapshots of frame values.
+template get_upvalue_() {
+    let frame = read operand 1 : bits<64>;
+    let prototype = read operand 2 : bits<64>;
+    let index = read operand 3 : bits<64>;
+    opaque (result) = get_upvalue(frame, prototype, index) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+template set_upvalue_() {
+    let frame = read operand 0 : bits<64>;
+    let prototype = read operand 1 : bits<64>;
+    let index = read operand 2 : bits<64>;
+    let source = read operand 3 : bits<128>;
+    static if operand_imm_bit(4, 0) {
+        let constant_index = trunc(source) : bits<64>;
+        opaque (data) = constant(prototype, constant_index) : bits<128>;
+    } else {
+        let zero = const 0 : bits<128>;
+        let data = binop or(source, zero) : bits<128>;
+    }
+    opaque () = set_upvalue(frame, prototype, index, data) : bits<1>;
+    finish fallthrough;
+}
+fragment upvalue_receiver {
+    let up_frame = read operand 8 : bits<64>;
+    let up_prototype = read operand 4 : bits<64>;
+    let up_index = read operand 1 : bits<64>;
+    opaque (receiver) = get_upvalue(up_frame, up_prototype, up_index) : bits<128>;
+}
+template get_up_table_() {
+    expand upvalue_receiver;
+    expand key_value;
+    opaque (result) = get_table(receiver, key) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+template set_up_table_() {
+    expand upvalue_receiver;
+    expand key_value;
+    expand data_value;
+    opaque () = set_table(receiver, key, data) : bits<1>;
+    finish fallthrough;
+}
+template new_closure_() {
+    let frame = read operand 1 : bits<64>;
+    let parent = read operand 2 : bits<64>;
+    let child = read operand 3 : bits<64>;
+    let site = read operand 4 : bits<64>;
+    opaque (result) = new_closure(frame, parent, child, site) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+template close_upvalues_(jumping: width) {
+    let frame = read operand 0 : bits<64>;
+    let prototype = read operand 1 : bits<64>;
+    let first = read operand 2 : bits<64>;
+    opaque () = close_upvalues(frame, prototype, first) : bits<1>;
+    static if jumping { jump direct(imm_of_operand(3)); }
+    else { finish fallthrough; }
+}
+program OBJECT_GET_UPVALUE route "OBJECT_GET_UPVALUE" = get_upvalue_();
+program OBJECT_SET_UPVALUE route "OBJECT_SET_UPVALUE" = set_upvalue_();
+program OBJECT_GET_UP_TABLE route "OBJECT_GET_UP_TABLE" = get_up_table_();
+program OBJECT_SET_UP_TABLE route "OBJECT_SET_UP_TABLE" = set_up_table_();
+program OBJECT_CLOSURE route "OBJECT_CLOSURE" = new_closure_();
+program OBJECT_CLOSE_UPVALUES route "OBJECT_CLOSE_UPVALUES" = close_upvalues_(0);
+program OBJECT_CLOSE_JUMP route "OBJECT_CLOSE_JUMP" = close_upvalues_(1);
+
+opaque intrinsic mark_close {
+    identity: "lua.runtime.scope.mark";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, value, value);
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+opaque intrinsic close_scope {
+    identity: "lua.runtime.scope.close";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, value, value);
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+template scope_close_(marking: width, jumping: width) {
+    let frame = read operand 0 : bits<64>;
+    let prototype = read operand 1 : bits<64>;
+    let first = read operand 2 : bits<64>;
+    static if marking { opaque () = mark_close(frame, prototype, first) : bits<1>; }
+    else { opaque () = close_scope(frame, prototype, first) : bits<1>; }
+    static if jumping { jump direct(imm_of_operand(3)); }
+    else { finish fallthrough; }
+}
+program OBJECT_MARK_CLOSE route "OBJECT_MARK_CLOSE" = scope_close_(1, 0);
+program OBJECT_CLOSE_SCOPE route "OBJECT_CLOSE_SCOPE" = scope_close_(0, 0);
+program OBJECT_ITERATOR_PREP54 route "OBJECT_ITERATOR_PREP54" = scope_close_(1, 1);

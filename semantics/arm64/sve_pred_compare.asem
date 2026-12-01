@@ -1,0 +1,249 @@
+language asem 1.0;
+module arm64.sve_pred_compare;
+import "sve_common.asem";
+// Arm 2026-03 pseudocode: SVE integer compares CMP<cc> (vectors, wide
+// 64-bit second operand, immediate), MATCH/NMATCH, WHILERW/WHILEWR and
+// WHILE<cc>: https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+// Every form produces one predicate bit per active `elem_bits` element,
+// sets NZCV by PredTest and writes Pd; predicate bits beyond VL are
+// preserved or zeroed (constrained unpredictable).
+
+// Current VL (`access` selects the scalable access kind), its element
+// count, the active predicate-bit mask and an empty result.
+fragment predicate_setup(access_kind: const) -> (vl, old, elements, active_mask, result, clear) {
+    let access = const access_kind : bits<8>;
+    expand sve_vl_query(access) -> (vl);
+    let old = read operand 0 : bits<256>;
+    let element_size = const elem_bits : bits<16>;
+    let elements = binop udiv(vl, element_size) : bits<16>;
+    let byte_shift = const 3 : bits<16>;
+    let pl = binop lshr(vl, byte_shift) : bits<16>;
+    let active_mask = const 0 : bits<256>;
+    let result = const 0 : bits<256>;
+    let clear = const 0 : bits<1>;
+    static for bit in 0 .. 256 {
+        let index = const bit : bits<16>;
+        let in_pl = cmp ult(index, pl);
+        let active_mask = vec_insert(active_mask, in_pl, bit);
+    }
+}
+
+// Store one element's predicate bit when it is below VL and governed by Pg.
+fragment governed_element_bit(value: bits<1>, pg: bits<256>, elements: bits<16>, result: inout bits<256>) {
+    let index = const element : bits<16>;
+    let in_vl = cmp ult(index, elements);
+    let governed = vec_extract(pg, mul(element, div(elem_bits, 8))) : bits<1>;
+    let bit = binop and(value, in_vl) : bits<1>;
+    let bit = binop and(bit, governed) : bits<1>;
+    let result = vec_insert(result, bit, mul(element, div(elem_bits, 8)));
+}
+
+// PredTest(pg, result) over `elem_bits` elements: N = first active bit,
+// Z = no active bit set, C = not last active bit, V = 0; then write Pd.
+fragment finish_predicate(old: bits<256>, pg: bits<256>, active_mask: bits<256>, result: bits<256>, clear: bits<1>) {
+    let first = const 0 : bits<1>;
+    let last = const 0 : bits<1>;
+    let seen = const 0 : bits<1>;
+    let any = const 0 : bits<1>;
+    static for element in 0 .. div(2048, elem_bits) {
+        let in_vl = vec_extract(active_mask, mul(element, div(elem_bits, 8))) : bits<1>;
+        let governed = vec_extract(pg, mul(element, div(elem_bits, 8))) : bits<1>;
+        let active = binop and(in_vl, governed) : bits<1>;
+        let bit = vec_extract(result, mul(element, div(elem_bits, 8))) : bits<1>;
+        let unseen = unop not(seen) : bits<1>;
+        let is_first = binop and(active, unseen) : bits<1>;
+        let first = select(is_first, bit, first);
+        let last = select(active, bit, last);
+        let seen = binop or(seen, active) : bits<1>;
+        let active_bit = binop and(active, bit) : bits<1>;
+        let any = binop or(any, active_bit) : bits<1>;
+    }
+    let none = unop not(any) : bits<1>;
+    let not_last = unop not(last) : bits<1>;
+    write flag sign <- first;
+    write flag zero <- none;
+    write flag carry <- not_last;
+    write flag overflow <- clear;
+    let inactive = unop not(active_mask) : bits<256>;
+    let old_upper = binop and(old, inactive) : bits<256>;
+    let preserved = binop or(result, old_upper) : bits<256>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    let written = select(zero_upper, result, preserved);
+    write operand 0 <- written;
+}
+
+// CMP<cc> Pd.T, Pg/Z, Zn.T, (Zm.T | Zm.D wide | #imm). Wide forms compare
+// each element, extended by its signedness, against the 64-bit element of
+// the same 64-bit container of Zm.
+template compare<Cond: cmp>(wide: width, immediate: width, signed: width) @no_hoist {
+    expand predicate_setup(0) -> (vl, old, elements, active_mask, result, clear);
+    let pg = read operand 1 : bits<256>;
+    let first = read operand 2 : bits<2048>;
+    static if immediate {
+        let second = read operand 3 : bits<elem_bits>;
+    } else {
+        let second = read operand 3 : bits<2048>;
+    }
+    static for element in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(first, element) : bits<elem_bits>;
+        static if immediate {
+            let b = snapshot(second) : bits<elem_bits>;
+        } else {
+            static if wide {
+                let b = vec_extract(second, div(element, div(64, elem_bits))) : bits<64>;
+                static if signed {
+                    let a = sext(a) : bits<64>;
+                } else {
+                    let a = zext(a) : bits<64>;
+                }
+            } else {
+                let b = vec_extract(second, element) : bits<elem_bits>;
+            }
+        }
+        let holds = cmp Cond(a, b);
+        expand governed_element_bit(holds, pg, elements, inout result);
+    }
+    expand finish_predicate(old, pg, active_mask, result, clear);
+    finish fallthrough;
+}
+
+// MATCH/NMATCH: does element i of Zn equal any element of the same 128-bit
+// segment of Zm.
+template match(invert: width) @no_hoist {
+    expand predicate_setup(1) -> (vl, old, elements, active_mask, result, clear);
+    let pg = read operand 1 : bits<256>;
+    let first = read operand 2 : bits<2048>;
+    let second = read operand 3 : bits<2048>;
+    static for element in 0 .. div(2048, elem_bits) {
+        let a = vec_extract(first, element) : bits<elem_bits>;
+        let segment = vec_extract(second, div(element, div(128, elem_bits))) : bits<128>;
+        let found = const 0 : bits<1>;
+        static for candidate in 0 .. div(128, elem_bits) {
+            let b = vec_extract(segment, candidate) : bits<elem_bits>;
+            let equal = cmp eq(a, b);
+            let found = binop or(found, equal) : bits<1>;
+        }
+        static if invert {
+            let found = unop not(found) : bits<1>;
+        }
+        expand governed_element_bit(found, pg, elements, inout result);
+    }
+    expand finish_predicate(old, pg, active_mask, result, clear);
+    finish fallthrough;
+}
+
+// WHILERW/WHILEWR: the first |b - a| / esize elements are free of address
+// conflicts (all elements when the distance is zero, and for WHILEWR also
+// when b <= a).
+template conflict(read_write: width) @no_hoist {
+    expand predicate_setup(0) -> (vl, old, elements, active_mask, result, clear);
+    let pg = const -1 : bits<256>;
+    let a = read operand 1 : bits<64>;
+    let b = read operand 2 : bits<64>;
+    let high = binop umax(a, b) : bits<64>;
+    let low = binop umin(a, b) : bits<64>;
+    let distance = binop sub(high, low) : bits<64>;
+    let element_bytes = const div(elem_bits, 8) : bits<64>;
+    let limit = binop udiv(distance, element_bytes) : bits<64>;
+    let zero = const 0 : bits<64>;
+    let unlimited = cmp eq(limit, zero);
+    let ordered = cmp ule(b, a);
+    static if read_write {
+    } else {
+        let unlimited = binop or(unlimited, ordered) : bits<1>;
+    }
+    static for element in 0 .. div(2048, elem_bits) {
+        let index = const element : bits<64>;
+        let free = cmp ult(index, limit);
+        let free = binop or(free, unlimited) : bits<1>;
+        let index = trunc(index) : bits<16>;
+        let in_vl = cmp ult(index, elements);
+        let bit = binop and(free, in_vl) : bits<1>;
+        let result = vec_insert(result, bit, mul(element, div(elem_bits, 8)));
+    }
+    expand finish_predicate(old, pg, active_mask, result, clear);
+    finish fallthrough;
+}
+
+// WHILE<cc>: count the true prefix of `a Cond b` while stepping `a` (up
+// for the ascending forms, down for WHILEGE/GT/HI/HS); once false it stays
+// false across wrap. Descending forms place the prefix at the high end.
+template while_prefix<Cond: cmp, Step: binop>(descending: width) @no_hoist {
+    expand predicate_setup(0) -> (vl, old, elements, active_mask, result, clear);
+    let pg = const -1 : bits<256>;
+    let a = read operand 1 : bits<operand_width(1)>;
+    let b = read operand 2 : bits<operand_width(1)>;
+    let holding = const 1 : bits<1>;
+    let count = const 0 : bits<16>;
+    let step = const 1 : bits<operand_width(1)>;
+    static for element in 0 .. div(2048, elem_bits) {
+        let holds = cmp Cond(a, b);
+        let holding = binop and(holding, holds) : bits<1>;
+        let index = const element : bits<16>;
+        let in_vl = cmp ult(index, elements);
+        let counted = binop and(holding, in_vl) : bits<1>;
+        let counted = zext(counted) : bits<16>;
+        let count = binop add(count, counted) : bits<16>;
+        let a = binop Step(a, step) : bits<operand_width(1)>;
+    }
+    let start = binop sub(elements, count) : bits<16>;
+    static for element in 0 .. div(2048, elem_bits) {
+        let index = const element : bits<16>;
+        static if descending {
+            let set = cmp uge(index, start);
+        } else {
+            let set = cmp ult(index, count);
+        }
+        let in_vl = cmp ult(index, elements);
+        let bit = binop and(set, in_vl) : bits<1>;
+        let result = vec_insert(result, bit, mul(element, div(elem_bits, 8)));
+    }
+    expand finish_predicate(old, pg, active_mask, result, clear);
+    finish fallthrough;
+}
+
+program MATCH @identity("aarch64.sve.match") route "MATCH" = match(0);
+program NMATCH @identity("aarch64.sve.nmatch") route "NMATCH" = match(1);
+program WHILERW @identity("aarch64.sve.whilerw") route "WHILERW" = conflict(1);
+program WHILEWR @identity("aarch64.sve.whilewr") route "WHILEWR" = conflict(0);
+
+program CMPEQ @identity("aarch64.sve.compare.vector") route "CMPEQ" = compare<eq>(0, 0, 1);
+program CMPEQ_WIDE @identity("aarch64.sve.compare.wide") route "CMPEQ.wide" = compare<eq>(1, 0, 1);
+program CMPEQ_IMM @identity("aarch64.sve.compare.immediate") route "CMPEQ.imm" = compare<eq>(0, 1, 1);
+program CMPNE @identity("aarch64.sve.compare.vector") route "CMPNE" = compare<ne>(0, 0, 1);
+program CMPNE_WIDE @identity("aarch64.sve.compare.wide") route "CMPNE.wide" = compare<ne>(1, 0, 1);
+program CMPNE_IMM @identity("aarch64.sve.compare.immediate") route "CMPNE.imm" = compare<ne>(0, 1, 1);
+program CMPGE @identity("aarch64.sve.compare.vector") route "CMPGE" = compare<sge>(0, 0, 1);
+program CMPGE_WIDE @identity("aarch64.sve.compare.wide") route "CMPGE.wide" = compare<sge>(1, 0, 1);
+program CMPGE_IMM @identity("aarch64.sve.compare.immediate") route "CMPGE.imm" = compare<sge>(0, 1, 1);
+program CMPGT @identity("aarch64.sve.compare.vector") route "CMPGT" = compare<sgt>(0, 0, 1);
+program CMPGT_WIDE @identity("aarch64.sve.compare.wide") route "CMPGT.wide" = compare<sgt>(1, 0, 1);
+program CMPGT_IMM @identity("aarch64.sve.compare.immediate") route "CMPGT.imm" = compare<sgt>(0, 1, 1);
+program CMPLE @identity("aarch64.sve.compare.vector") route "CMPLE" = compare<sle>(0, 0, 1);
+program CMPLE_WIDE @identity("aarch64.sve.compare.wide") route "CMPLE.wide" = compare<sle>(1, 0, 1);
+program CMPLE_IMM @identity("aarch64.sve.compare.immediate") route "CMPLE.imm" = compare<sle>(0, 1, 1);
+program CMPLT @identity("aarch64.sve.compare.vector") route "CMPLT" = compare<slt>(0, 0, 1);
+program CMPLT_WIDE @identity("aarch64.sve.compare.wide") route "CMPLT.wide" = compare<slt>(1, 0, 1);
+program CMPLT_IMM @identity("aarch64.sve.compare.immediate") route "CMPLT.imm" = compare<slt>(0, 1, 1);
+program CMPHS @identity("aarch64.sve.compare.vector") route "CMPHS" = compare<uge>(0, 0, 0);
+program CMPHS_WIDE @identity("aarch64.sve.compare.wide") route "CMPHS.wide" = compare<uge>(1, 0, 0);
+program CMPHS_IMM @identity("aarch64.sve.compare.immediate") route "CMPHS.imm" = compare<uge>(0, 1, 0);
+program CMPHI @identity("aarch64.sve.compare.vector") route "CMPHI" = compare<ugt>(0, 0, 0);
+program CMPHI_WIDE @identity("aarch64.sve.compare.wide") route "CMPHI.wide" = compare<ugt>(1, 0, 0);
+program CMPHI_IMM @identity("aarch64.sve.compare.immediate") route "CMPHI.imm" = compare<ugt>(0, 1, 0);
+program CMPLO @identity("aarch64.sve.compare.vector") route "CMPLO" = compare<ult>(0, 0, 0);
+program CMPLO_WIDE @identity("aarch64.sve.compare.wide") route "CMPLO.wide" = compare<ult>(1, 0, 0);
+program CMPLO_IMM @identity("aarch64.sve.compare.immediate") route "CMPLO.imm" = compare<ult>(0, 1, 0);
+program CMPLS @identity("aarch64.sve.compare.vector") route "CMPLS" = compare<ule>(0, 0, 0);
+program CMPLS_WIDE @identity("aarch64.sve.compare.wide") route "CMPLS.wide" = compare<ule>(1, 0, 0);
+program CMPLS_IMM @identity("aarch64.sve.compare.immediate") route "CMPLS.imm" = compare<ule>(0, 1, 0);
+program WHILEEQ @identity("aarch64.sve.while.ascending") route "WHILEEQ" = while_prefix<eq, add>(0);
+program WHILENE @identity("aarch64.sve.while.ascending") route "WHILENE" = while_prefix<ne, add>(0);
+program WHILEGE @identity("aarch64.sve.while.descending") route "WHILEGE" = while_prefix<sge, sub>(1);
+program WHILEGT @identity("aarch64.sve.while.descending") route "WHILEGT" = while_prefix<sgt, sub>(1);
+program WHILELE @identity("aarch64.sve.while.ascending") route "WHILELE" = while_prefix<sle, add>(0);
+program WHILELT @identity("aarch64.sve.while.ascending") route "WHILELT" = while_prefix<slt, add>(0);
+program WHILEHS @identity("aarch64.sve.while.descending") route "WHILEHS" = while_prefix<uge, sub>(1);
+program WHILEHI @identity("aarch64.sve.while.descending") route "WHILEHI" = while_prefix<ugt, sub>(1);
+program WHILELO @identity("aarch64.sve.while.ascending") route "WHILELO" = while_prefix<ult, add>(0);
+program WHILELS @identity("aarch64.sve.while.ascending") route "WHILELS" = while_prefix<ule, add>(0);

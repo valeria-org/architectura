@@ -1,0 +1,30 @@
+language asem 1.0;
+module arm64.neon_pairwise_minmax;
+
+// Fixed-width SMAXP/UMAXP/SMINP/UMINP. Read both sources before writing the
+// destination, concatenate their adjacent-pair reductions, and initialize the
+// full destination so Q=0 clears its high half. Scalable forms are profile-gated.
+// Reduce the adjacent pairs of `src` into destination lanes `base ..`.
+fragment pairwise_half(src: value, acc: value, base: const, op: binop) {
+    static for lane in 0 .. shr(lane_count, 1) {
+        let a = vec_extract(src, shl(lane, 1)) : bits<elem_bits>;
+        let b = vec_extract(src, add(shl(lane, 1), 1)) : bits<elem_bits>;
+        let selected = binop op(a, b) : bits<elem_bits>;
+        let acc = vec_insert(acc, selected, add(lane, base));
+    }
+}
+
+template pairwise_minmax<Op: binop>() {
+    let vn = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let vm = read operand 2 : bits<mul(elem_bits, lane_count)>;
+    let acc = const 0 : bits<operand_width(0)>;
+    expand pairwise_half(vn, acc, 0, Op);
+    expand pairwise_half(vm, acc, shr(lane_count, 1), Op);
+    write operand 0 <- acc;
+    finish fallthrough;
+}
+
+program SMAXP route "SMAXP" = pairwise_minmax<smax>();
+program UMAXP route "UMAXP" = pairwise_minmax<umax>();
+program SMINP route "SMINP" = pairwise_minmax<smin>();
+program UMINP route "UMINP" = pairwise_minmax<umin>();

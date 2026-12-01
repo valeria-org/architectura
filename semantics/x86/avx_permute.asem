@@ -1,0 +1,178 @@
+language asem 1.0;
+module x86.avx_permute;
+
+// AVX cross-lane permutes migrated from the explicit `vperm2src!` and
+// `vpermbw!` streams in archsem-x86/src/programs.rs.  The source-table
+// selection deliberately uses the index lane's table bit, while the low
+// index bits select an element within either full-width source vector.
+
+template avx_permute_t2(elem_bits: width, log2_lanes: width) {
+    let table_a = read operand 0 : bits<operand_width(0)>;
+    let table_b = read vector operand 2 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    let index = read operand 1 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+        let index_lane = vec_extract(index, lane) : bits<elem_bits>;
+        let lane_mask = const sub(shr(operand_width(0), log2_lanes), 1) : bits<elem_bits>;
+        let element_index = binop and(index_lane, lane_mask) : bits<elem_bits>;
+        let widened_index = zext(element_index) : bits<operand_width(0)>;
+        let shift_bits = const log2_lanes : bits<operand_width(0)>;
+        let shift = binop shl(widened_index, shift_bits) : bits<operand_width(0)>;
+        let table_a_shifted = binop lshr(table_a, shift) : bits<operand_width(0)>;
+        let table_a_element = trunc(table_a_shifted) : bits<elem_bits>;
+        let table_b_shifted = binop lshr(table_b, shift) : bits<operand_width(0)>;
+        let table_b_element = trunc(table_b_shifted) : bits<elem_bits>;
+        let table_bit = const shr(operand_width(0), log2_lanes) : bits<elem_bits>;
+        let selected_table = binop and(index_lane, table_bit) : bits<elem_bits>;
+        let zero = const 0 : bits<elem_bits>;
+        let use_table_a = cmp eq(selected_table, zero);
+        let element = select(use_table_a, table_a_element, table_b_element);
+        let result = vec_insert(result, element, lane);
+    }
+    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    finish fallthrough;
+}
+
+template avx_permute_i2(elem_bits: width, log2_lanes: width) {
+    let table_a = read operand 1 : bits<operand_width(0)>;
+    let table_b = read vector operand 2 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    let index = read operand 0 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+        let index_lane = vec_extract(index, lane) : bits<elem_bits>;
+        let lane_mask = const sub(shr(operand_width(0), log2_lanes), 1) : bits<elem_bits>;
+        let element_index = binop and(index_lane, lane_mask) : bits<elem_bits>;
+        let widened_index = zext(element_index) : bits<operand_width(0)>;
+        let shift_bits = const log2_lanes : bits<operand_width(0)>;
+        let shift = binop shl(widened_index, shift_bits) : bits<operand_width(0)>;
+        let table_a_shifted = binop lshr(table_a, shift) : bits<operand_width(0)>;
+        let table_a_element = trunc(table_a_shifted) : bits<elem_bits>;
+        let table_b_shifted = binop lshr(table_b, shift) : bits<operand_width(0)>;
+        let table_b_element = trunc(table_b_shifted) : bits<elem_bits>;
+        let table_bit = const shr(operand_width(0), log2_lanes) : bits<elem_bits>;
+        let selected_table = binop and(index_lane, table_bit) : bits<elem_bits>;
+        let zero = const 0 : bits<elem_bits>;
+        let use_table_a = cmp eq(selected_table, zero);
+        let element = select(use_table_a, table_a_element, table_b_element);
+        let result = vec_insert(result, element, lane);
+    }
+    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    finish fallthrough;
+}
+
+template avx_permute_single(elem_bits: width, log2_lanes: width) {
+    let source = read operand 2 : bits<operand_width(0)>;
+    let index = read operand 1 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+        let index_lane = vec_extract(index, lane) : bits<elem_bits>;
+        let lane_mask = const sub(shr(operand_width(0), log2_lanes), 1) : bits<elem_bits>;
+        let element_index = binop and(index_lane, lane_mask) : bits<elem_bits>;
+        let widened_index = zext(element_index) : bits<operand_width(0)>;
+        let shift_bits = const log2_lanes : bits<operand_width(0)>;
+        let shift = binop shl(widened_index, shift_bits) : bits<operand_width(0)>;
+        let shifted = binop lshr(source, shift) : bits<operand_width(0)>;
+        let element = trunc(shifted) : bits<elem_bits>;
+        let result = vec_insert(result, element, lane);
+    }
+    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    finish fallthrough;
+}
+
+program VPERMT2B route "VPERMT2B" = avx_permute_t2(8, 3);
+program VPERMT2W route "VPERMT2W" = avx_permute_t2(16, 4);
+program VPERMT2D route "VPERMT2D" = avx_permute_t2(32, 5);
+program VPERMT2Q route "VPERMT2Q" = avx_permute_t2(64, 6);
+program VPERMT2PS route "VPERMT2PS" = avx_permute_t2(32, 5);
+program VPERMT2PD route "VPERMT2PD" = avx_permute_t2(64, 6);
+
+program VPERMI2B route "VPERMI2B" = avx_permute_i2(8, 3);
+program VPERMI2W route "VPERMI2W" = avx_permute_i2(16, 4);
+program VPERMI2D route "VPERMI2D" = avx_permute_i2(32, 5);
+program VPERMI2Q route "VPERMI2Q" = avx_permute_i2(64, 6);
+program VPERMI2PS route "VPERMI2PS" = avx_permute_i2(32, 5);
+program VPERMI2PD route "VPERMI2PD" = avx_permute_i2(64, 6);
+
+program VPERMB route "VPERMB" = avx_permute_single(8, 3);
+program VPERMW route "VPERMW" = avx_permute_single(16, 4);
+static for (prog, dec, feat) in [
+    (VPERMT2B, Vpermt2b, avx512vbmi),
+    (VPERMT2W, Vpermt2w, avx512bw),
+    (VPERMI2B, Vpermi2b, avx512vbmi),
+    (VPERMI2W, Vpermi2w, avx512bw),
+] {
+    static for (reg_up, reg_lo, vl) in [(XMM, xmm, 128), (YMM, ymm, 256), (ZMM, zmm, 512)] {
+        form ${prog}_${reg_up} for ${prog} {
+            decoder "EVEX_${dec}_${reg_lo}_k1z_${reg_lo}_${reg_lo}m${vl}";
+            family evex;
+            modes(32, 64);
+            static if lt(vl, 512) {
+                features(${feat}, avx512vl);
+            } else {
+                features(${feat});
+            }
+            lowering vector_permute;
+            operand 0 read_write reg vector : bits<vl>;
+            operand 1 read reg vector : bits<vl>;
+            operand 2 read rm vector : bits<vl>;
+            mask operand 0 : bits<64> zeroing optional;
+            memory operand 2 read may_fault may_alias nonatomic;
+        }
+    }
+}
+
+static for (prog, dec, feat) in [
+    (VPERMB, Vpermb, avx512vbmi),
+    (VPERMW, Vpermw, avx512bw),
+] {
+    static for (reg_up, reg_lo, vl) in [(XMM, xmm, 128), (YMM, ymm, 256), (ZMM, zmm, 512)] {
+        form ${prog}_${reg_up} for ${prog} {
+            decoder "EVEX_${dec}_${reg_lo}_k1z_${reg_lo}_${reg_lo}m${vl}";
+            family evex;
+            modes(32, 64);
+            static if lt(vl, 512) {
+                features(avx512vl, ${feat});
+            } else {
+                features(${feat});
+            }
+            lowering vector_permute;
+            operand 0 write reg vector : bits<vl>;
+            operand 1 read reg vector : bits<vl>;
+            operand 2 read rm vector : bits<vl>;
+            mask operand 0 : bits<64> zeroing optional;
+            memory operand 2 read may_fault may_alias nonatomic;
+        }
+    }
+}
+
+static for (prog, dec, bcst) in [
+    (VPERMT2D, Vpermt2d, 32),
+    (VPERMT2Q, Vpermt2q, 64),
+    (VPERMT2PS, Vpermt2ps, 32),
+    (VPERMT2PD, Vpermt2pd, 64),
+    (VPERMI2D, Vpermi2d, 32),
+    (VPERMI2Q, Vpermi2q, 64),
+    (VPERMI2PS, Vpermi2ps, 32),
+    (VPERMI2PD, Vpermi2pd, 64),
+] {
+    static for (reg_up, reg_lo, vl) in [(XMM, xmm, 128), (YMM, ymm, 256), (ZMM, zmm, 512)] {
+        form ${prog}_${reg_up} for ${prog} {
+            decoder "EVEX_${dec}_${reg_lo}_k1z_${reg_lo}_${reg_lo}m${vl}b${bcst}";
+            family evex;
+            modes(32, 64);
+            static if lt(vl, 512) {
+                features(avx512f, avx512vl);
+            } else {
+                features(avx512f);
+            }
+            lowering vector_permute;
+            operand 0 read_write reg vector : bits<vl>;
+            operand 1 read reg vector : bits<vl>;
+            operand 2 read rm vector : bits<vl>;
+            alternative operand 2 mem any : bits<bcst>;
+            evex_b broadcast operand 2 bits<bcst> optional;
+            mask operand 0 : bits<64> zeroing optional;
+            memory operand 2 read may_fault may_alias nonatomic;
+        }
+    }
+}

@@ -1,0 +1,79 @@
+<?xml version="1.0"?>
+<root date="2025-01-02">
+  <extension name="SYNTHETIC">
+    <instruction asm="ADD" category="BINARY" cpl="3" eosz="3" extension="BASE" iclass="ADD" iform="SYN_ADD_MEM" isa-set="SYNTHETIC" opcode="03" string="ADD (R64, M64)">
+      <operand idx="1" name="REG0" r="1" type="reg" w="1" width="64"/>
+      <operand idx="2" name="MEM0" r="1" type="mem" width="64"/>
+      <operand flag_AF="w" flag_CF="w" flag_OF="w" flag_PF="w" flag_SF="w" flag_ZF="w" idx="3" name="REG1" suppressed="1" type="flags" w="1"/>
+      <architecture name="HSW">
+        <measurement TP_loop="0.50" TP_loop_indexed="0.67" TP_ports="0.50" TP_ports_indexed="1.00" TP_unrolled="0.67" TP_unrolled_indexed="1.00" available_simple_decoders="3" complex_decoder="1" div_cycles="8" macro_fusible="JZ (Rel8)" ports="1*p0156+1*p23" ports_indexed="1*p0156+1*p23" uops="2" uops_MITE="1" uops_MITE_indexed="2" uops_MS="0" uops_retire_slots="1" uops_retire_slots_indexed="2">
+          <latency cycles="1" start_op="1" target_op="1"/>
+          <latency cycles="1" start_op="1" target_op="3"/>
+          <latency cycles_addr="6" cycles_addr_index="7" cycles_mem="5" cycles_mem_is_upper_bound="1" start_op="2" target_op="1"/>
+          <latency cycles_addr="6" cycles_addr_index="7" cycles_mem="5" cycles_mem_is_upper_bound="1" start_op="2" target_op="3"/>
+        </measurement>
+        <doc TP="0.50" latency="6.0" ports="1*p0156+1*p23" uops="1-2"/>
+        <IACA TP="0.50" TP_indexed="1.00" TP_ports="0.50" TP_ports_indexed="1.00" fusion_occurred="1" latency="6" ports="1*p0156+1*p23" ports_indexed="1*p0156+1*p23" uops="2" uops_indexed="3" version="3.0"/>
+      </architecture>
+    </instruction>
+    <instruction asm="ADD" category="BINARY" cpl="3" eosz="3" extension="BASE" iclass="ADD" iform="SYN_ADD_REG" isa-set="SYNTHETIC" opcode="03" string="ADD (R64, R64)">
+      <operand idx="1" name="REG0" r="1" type="reg" w="1" width="64"/>
+      <operand idx="2" name="REG1" r="1" type="reg" width="64"/>
+      <operand flag_CF="w" flag_ZF="w" idx="3" name="REG2" suppressed="1" type="flags" w="1"/>
+      <architecture name="HSW">
+        <measurement TP_loop="0.25" TP_ports="0.25" TP_unrolled="0.25" ports="1*p0156" uops="1" uops_MITE="1" uops_MS="0" uops_retire_slots="1">
+          <latency cycles="1" cycles_same_reg="0" start_op="1" target_op="1"/>
+          <latency cycles="1" start_op="1" target_op="3"/>
+        </measurement>
+      </architecture>
+    </instruction>
+    <instruction asm="SUB" category="BINARY" cpl="3" eosz="3" extension="BASE" iclass="SUB" iform="SYN_QUERY" isa-set="SYNTHETIC" opcode="2B" prefix="none" string="SUB (R64, M64)">
+      <operand fixed="0" idx="1" name="REG0" r="1" type="reg" value="dynamic" w="1" width="64"/>
+      <operand flag_CF="w" flag_ZF="w" idx="2" implicit="1" name="REG1" suppressed="1" type="flags" w="1"/>
+      <operand idx="3" name="MEM0" r="1" type="mem"/>
+      <architecture name="QUERY">
+        <measurement TP_loop="1.25" ports="1*p23" uops="1" uops_retire_slots="1">
+          <latency cycles="5" start_op="3" target_op="1"/>
+        </measurement>
+      </architecture>
+    </instruction>
+    <instruction asm="ADC" category="BINARY" cpl="3" eosz="3" extension="BASE" iclass="ADC" iform="SYN_FLAG_MIX" isa-set="SYNTHETIC" opcode="13" string="ADC MIXED FLAGS">
+      <operand idx="1" name="REG0" r="1" type="reg" w="1" width="64"/>
+      <operand idx="2" name="REG1" r="1" type="reg" width="64"/>
+      <operand flag_CF="r" flag_ZF="w" idx="3" name="REG2" r="1" suppressed="1" type="flags" w="1"/>
+      <architecture name="FLAGS">
+        <measurement TP_loop="1.00" ports="1*p06" uops="1" uops_retire_slots="1">
+          <latency cycles="1" start_op="3" target_op="1"/>
+          <latency cycles="1" start_op="1" target_op="3"/>
+        </measurement>
+      </architecture>
+    </instruction>
+    <instruction asm="ADD" category="BINARY" cpl="3" eosz="3" extension="BASE" iclass="ADD" iform="SYN_REPEAT" isa-set="SYNTHETIC" opcode="03" string="REPEATED REGISTER VARIANT">
+      <operand idx="1" name="REG0" r="1" type="reg" w="1" width="64"/>
+      <operand idx="2" name="REG1" r="1" type="reg" width="64"/>
+      <architecture name="REPEAT"><measurement TP_loop="0.25" ports="1*p0156" uops="1" uops_retire_slots="1"/></architecture>
+    </instruction>
+    <instruction asm="ADD" category="BINARY" cpl="3" eosz="3" extension="BASE" iclass="ADD" iform="SYN_REPEAT" isa-set="SYNTHETIC" opcode="03" string="REPEATED MEMORY VARIANT">
+      <operand idx="1" name="REG0" r="1" type="reg" w="1" width="64"/>
+      <operand idx="2" name="MEM0" r="1" type="mem" width="64"/>
+      <architecture name="REPEAT"><measurement TP_loop="0.50" ports="1*p23" uops="1" uops_retire_slots="1"/></architecture>
+    </instruction>
+    <instruction asm="OR" category="BINARY" cpl="3" eosz="3" extension="BASE" iclass="OR" iform="SYN_REPEAT_COLLAPSE" isa-set="SYNTHETIC" opcode="0B" string="COLLAPSE VARIANT A">
+      <operand fixed="A" idx="1" name="REG0" r="1" type="reg" w="1" width="64"/>
+      <operand idx="2" name="REG1" r="1" type="reg" width="64"/>
+      <architecture name="COLLAPSE"><measurement TP_loop="1.00" ports="1*p0" uops="1" uops_retire_slots="1"/></architecture>
+    </instruction>
+    <instruction asm="OR" category="BINARY" cpl="3" eosz="3" extension="BASE" iclass="OR" iform="SYN_REPEAT_COLLAPSE" isa-set="SYNTHETIC" opcode="0B" string="COLLAPSE VARIANT B">
+      <operand fixed="B" idx="1" name="REG0" r="1" type="reg" w="1" width="64"/>
+      <operand idx="2" name="REG1" r="1" type="reg" width="64"/>
+      <architecture name="COLLAPSE"><measurement TP_loop="2.00" ports="1*p1" uops="2" uops_retire_slots="2"/></architecture>
+    </instruction>
+    <instruction asm="ADD" category="BINARY" cpl="3" extension="BASE" iclass="ADD" iform="SYN_AMBIG" isa-set="SYNTHETIC" opcode="01" string="AMBIGUOUS FORM">
+      <architecture name="HSW"><measurement TP_loop="1.00"/></architecture>
+    </instruction>
+    <instruction asm="NOP" category="NOP" cpl="3" extension="BASE" iclass="NOP" iform="SYN_UNMATCHED" isa-set="SYNTHETIC" opcode="90" string="UNMATCHED FORM">
+      <operand idx="1" name="MASK" opmask="1" type="reg"/>
+      <architecture name="HSW"><measurement TP_loop="1.00"/></architecture>
+    </instruction>
+  </extension>
+</root>

@@ -1,0 +1,1686 @@
+language asem 1.0;
+module lua.scalar;
+register LUA_MOD_TEMP = system 3 arch 7;
+register LUA_POWER_TEMP = system 4 arch 7;
+register LUA_COMPARE_TEMP = system 5 arch 7;
+register LUA_COMPARE_ROUND = system 6 arch 7;
+
+opaque intrinsic arithmetic_coerce {
+    identity: "lua.runtime.arithmetic.coerce";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value, value);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+template number_to_float_() {
+    let value = read operand 1 : bits<128>;
+    let integer = trunc(value) : bits<64>;
+    let converted = int_to_fp signed(integer) : bits<64>;
+    let payload = zext(converted) : bits<128>;
+    let three = const 3 : bits<128>;
+    let shift = const 64 : bits<128>;
+    let tag = binop shl(three, shift) : bits<128>;
+    let result = binop or(payload, tag) : bits<128>;
+    write operand 0 <- result;
+    jump direct(imm_of_operand(3));
+}
+program NUMBER_TO_FLOAT route "NUMBER_TO_FLOAT" = number_to_float_();
+
+opaque intrinsic arithmetic_method {
+    identity: "lua.runtime.arithmetic.method";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value, value);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+template arithmetic_method_guard_() {
+    let shift = const 64 : bits<128>;
+    static if operand_imm_bit(7, 0) {
+        let left_tag = const 4 : bits<128>;
+    } else {
+        let left = read operand 1 : bits<128>;
+        let left_tag = binop lshr(left, shift) : bits<128>;
+    }
+    static if operand_imm_bit(7, 1) {
+        let right_tag = const 4 : bits<128>;
+    } else {
+        let right = read operand 2 : bits<128>;
+        let right_tag = binop lshr(right, shift) : bits<128>;
+    }
+    let maximum = const 8 : bits<128>;
+    let left_known = cmp ule(left_tag, maximum);
+    let right_known = cmp ule(right_tag, maximum);
+    let known = binop and(left_known, right_known) : bits<1>;
+    let two = const 2 : bits<128>;
+    let four = const 4 : bits<128>;
+    let left_at_least_number = cmp uge(left_tag, two);
+    let right_at_least_number = cmp uge(right_tag, two);
+    let left_at_most_string = cmp ule(left_tag, four);
+    let right_at_most_string = cmp ule(right_tag, four);
+    let left_convertible = binop and(left_at_least_number, left_at_most_string) : bits<1>;
+    let right_convertible = binop and(right_at_least_number, right_at_most_string) : bits<1>;
+    let both_convertible = binop and(left_convertible, right_convertible) : bits<1>;
+    let cannot_coerce = unop not(both_convertible) : bits<1>;
+    let left_string = cmp eq(left_tag, four);
+    let right_string = cmp eq(right_tag, four);
+    let a_string = binop or(left_string, right_string) : bits<1>;
+    let no_strings = unop not(a_string) : bits<1>;
+    let mode = read operand 5 : bits<64>;
+    let zero = const 0 : bits<64>;
+    let one = const 1 : bits<64>;
+    let modern = cmp eq(mode, zero);
+    let bitwise = cmp eq(mode, one);
+    let legacy_arithmetic = binop and(no_strings, cannot_coerce) : bits<1>;
+    let legacy_ok = select(bitwise, no_strings, legacy_arithmetic);
+    let eligible = binop or(modern, legacy_ok) : bits<1>;
+    let use_method = binop and(known, eligible) : bits<1>;
+    let three = const 3 : bits<64>;
+    let jit_bitwise = cmp eq(mode, three);
+    let bad_jit_number = binop and(jit_bitwise, cannot_coerce) : bits<1>;
+    let integral_mode = const 4 : bits<64>;
+    let integral = cmp eq(mode, integral_mode);
+    let integral_coerce = binop and(integral, both_convertible) : bits<1>;
+    let ordinary_conversion = binop or(a_string, bad_jit_number) : bits<1>;
+    let needs_conversion = binop or(ordinary_conversion, integral_coerce) : bits<1>;
+    let legacy = unop not(modern) : bits<1>;
+    let legacy_known = binop and(legacy, known) : bits<1>;
+    let use_coerce = binop and(legacy_known, needs_conversion) : bits<1>;
+    let method_selector = zext(use_method) : bits<8>;
+    let coerce_selector = const 2 : bits<8>;
+    let selector = select(use_coerce, coerce_selector, method_selector);
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(3));
+        case 2 to direct(imm_of_operand(8));
+        default to direct(imm_of_operand(4));
+    }
+}
+fragment arithmetic_arguments {
+    let prototype = read operand 5 : bits<64>;
+    let left_source = read operand 1 : bits<128>;
+    static if operand_imm_bit(6, 0) {
+        let left_index = trunc(left_source) : bits<64>;
+        opaque (left) = comparison_constant(prototype, left_index) : bits<128>;
+    } else {
+        let left = binop or(left_source, left_source) : bits<128>;
+    }
+    let right_source = read operand 2 : bits<128>;
+    static if operand_imm_bit(6, 1) {
+        let right_index = trunc(right_source) : bits<64>;
+        opaque (right) = comparison_constant(prototype, right_index) : bits<128>;
+    } else {
+        let right = binop or(right_source, right_source) : bits<128>;
+    }
+    let event = read operand 3 : bits<64>;
+}
+template arithmetic_method_() {
+    expand arithmetic_arguments;
+    opaque (result) = arithmetic_method(event, left, right) : bits<128>;
+    write operand 0 <- result;
+    jump direct(imm_of_operand(4));
+}
+template arithmetic_coerce_() {
+    expand arithmetic_arguments;
+    opaque (result) = arithmetic_coerce(event, left, right) : bits<128>;
+    write operand 0 <- result;
+    jump direct(imm_of_operand(4));
+}
+program ARITHMETIC_METHOD_GUARD route "ARITHMETIC_METHOD_GUARD" = arithmetic_method_guard_();
+program ARITHMETIC_METHOD route "ARITHMETIC_METHOD" = arithmetic_method_();
+program ARITHMETIC_COERCE route "ARITHMETIC_COERCE" = arithmetic_coerce_();
+
+// A target library operation, distinct from the neutral IEEE binary primitives.
+// The backend receives/returns binary64 bits; ASEM owns conversion and boxing.
+opaque intrinsic number_power {
+    identity: "lua.runtime.number.pow";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value);
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_fault_detail);
+    };
+}
+opaque intrinsic number_power32 {
+    identity: "lua.runtime.number.pow32";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value);
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_fault_detail);
+    };
+}
+
+fragment power_dispatch {
+    let base_wide = zext(lhs) : bits<128>;
+    let exponent_wide = zext(rhs) : bits<128>;
+    let power_shift = const 64 : bits<128>;
+    let high = binop shl(exponent_wide, power_shift) : bits<128>;
+    let saved = binop or(base_wide, high) : bits<128>;
+    write reg LUA_POWER_TEMP <- saved : bits<128>;
+    let two = const 4611686018427387904 : bits<64>;
+    let square = fp_compare oeq(rhs, two) : bits<64>;
+    let selector = zext(square) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(5));
+        default to direct(imm_of_operand(6));
+    }
+}
+fragment power_saved {
+    let saved = read reg LUA_POWER_TEMP : bits<128>;
+    let lhs = trunc(saved) : bits<64>;
+    let power_shift = const 64 : bits<128>;
+    let high = binop lshr(saved, power_shift) : bits<128>;
+    let rhs = trunc(high) : bits<64>;
+}
+template power_square() {
+    expand power_saved;
+    let result = fp_binop mul(lhs, lhs) : bits<64>;
+    expand box_float;
+}
+template power_library() {
+    expand power_saved;
+    opaque (result) = number_power(lhs, rhs) : bits<64>;
+    expand box_float;
+}
+program POWER_SQUARE route "POWER_SQUARE" = power_square();
+program POWER_LIBRARY route "POWER_LIBRARY" = power_library();
+template float_power() {
+    expand unpack;
+    static if operand_imm_bit(7, 0) { expand power_dispatch; }
+    else {
+        opaque (result) = number_power(lhs, rhs) : bits<64>;
+        expand box_float;
+    }
+}
+template mixed_power() {
+    expand mixed_unpack;
+    static if operand_imm_bit(7, 0) { expand power_dispatch; }
+    else {
+        opaque (result) = number_power(lhs, rhs) : bits<64>;
+        expand box_float;
+    }
+}
+
+program FLOAT_POW route "FLOAT_POW" = float_power();
+program MIXED_POW route "MIXED_POW" = mixed_power();
+
+fault LUA_INTEGER_DIVIDE_BY_ZERO = "LUA_INTEGER_DIVIDE_BY_ZERO" trigger software class trap;
+
+// These paths execute only after the normalizer's tag dispatch. Other tags,
+// string coercions and metamethods go to the runtime fallback.
+fragment numeric_tags {
+    let lhs = read operand 1 : bits<128>;
+    let rhs = read operand 2 : bits<128>;
+    let shift = const 64 : bits<128>;
+    let lhs_wide = binop lshr(lhs, shift) : bits<128>;
+    let rhs_wide = binop lshr(rhs, shift) : bits<128>;
+    let lhs_tag = trunc(lhs_wide) : bits<64>;
+    let rhs_tag = trunc(rhs_wide) : bits<64>;
+    let int_tag = const 2 : bits<64>;
+    let float_tag = const 3 : bits<64>;
+    let lhs_int = cmp eq(lhs_tag, int_tag);
+    let rhs_int = cmp eq(rhs_tag, int_tag);
+    let lhs_float = cmp eq(lhs_tag, float_tag);
+    let rhs_float = cmp eq(rhs_tag, float_tag);
+    let int_allowed = read operand 6 : bits<1>;
+    let float_allowed = read operand 7 : bits<1>;
+    let ints = binop and(lhs_int, rhs_int) : bits<1>;
+    let floats = binop and(lhs_float, rhs_float) : bits<1>;
+    let use_int = binop and(ints, int_allowed) : bits<1>;
+    let use_float = binop and(floats, float_allowed) : bits<1>;
+    let lhs_number = binop or(lhs_int, lhs_float) : bits<1>;
+    let rhs_number = binop or(rhs_int, rhs_float) : bits<1>;
+    let numbers = binop and(lhs_number, rhs_number) : bits<1>;
+    let mixed_allowed = read operand 9 : bits<1>;
+    let mixed_numbers = binop and(numbers, mixed_allowed) : bits<1>;
+}
+fragment numeric_selector {
+    let zero = const 0 : bits<8>;
+    let one = const 1 : bits<8>;
+    let two = const 2 : bits<8>;
+    let three = const 3 : bits<8>;
+    let mixed_route = select(use_mixed, three, zero);
+    let float_route = select(use_float, two, mixed_route);
+    let selector = select(use_int, one, float_route);
+}
+fragment numeric_routes {
+    expand numeric_selector;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(3));
+        case 2 to direct(imm_of_operand(4));
+        case 3 to direct(imm_of_operand(8));
+        default to direct(imm_of_operand(5));
+    }
+}
+template numeric_guard() {
+    expand numeric_tags;
+    let use_mixed = binop and(mixed_numbers, mixed_numbers) : bits<1>;
+    expand numeric_routes;
+}
+program NUMERIC_GUARD route "NUMERIC_GUARD" = numeric_guard();
+
+program COMPARE_GUARD route "COMPARE_GUARD" = numeric_guard();
+
+template equality_guard() {
+    expand numeric_tags;
+    let use_mixed = binop and(mixed_numbers, mixed_numbers) : bits<1>;
+    expand numeric_selector;
+    let object_tag = const 4 : bits<64>;
+    let lhs_scalar = cmp ult(lhs_tag, object_tag);
+    let rhs_scalar = cmp ult(rhs_tag, object_tag);
+    let scalars = binop and(lhs_scalar, rhs_scalar) : bits<1>;
+    let not_numbers = unop not(numbers) : bits<1>;
+    let primitives = binop and(scalars, not_numbers) : bits<1>;
+    // PUC object identity implies equality. LuaJIT cdata needs its own rules,
+    // including numeric equality of floating cdata containing NaN.
+    let lhs_object = cmp uge(lhs_tag, object_tag);
+    let same = cmp eq(lhs, rhs);
+    let identity_allowed = read operand 11 : bits<1>;
+    let identical_object = binop and(lhs_object, same) : bits<1>;
+    let identity = binop and(identical_object, identity_allowed) : bits<1>;
+    let use_raw = binop or(primitives, identity) : bits<1>;
+    let four = const 4 : bits<8>;
+    let eq_selector = select(use_raw, four, selector);
+    switch eq_selector : bits<8> {
+        case 1 to direct(imm_of_operand(3));
+        case 2 to direct(imm_of_operand(4));
+        case 3 to direct(imm_of_operand(8));
+        case 4 to direct(imm_of_operand(10));
+        default to direct(imm_of_operand(5));
+    }
+}
+program EQUALITY_GUARD route "EQUALITY_GUARD" = equality_guard();
+
+fragment unpack {
+    let boxed_lhs = read operand 1 : bits<128>;
+    let boxed_rhs = read operand 2 : bits<128>;
+    let lhs = trunc(boxed_lhs) : bits<64>;
+    let rhs = trunc(boxed_rhs) : bits<64>;
+}
+template mixed_numeric_guard() {
+    let a = read operand 1 : bits<128>;
+    let b = read operand 2 : bits<128>;
+    let shift = const 64 : bits<128>;
+    let ak = binop lshr(a, shift) : bits<128>;
+    let bk = binop lshr(b, shift) : bits<128>;
+    let integer = const 2 : bits<128>;
+    let ai = cmp eq(ak, integer);
+    let bi = cmp eq(bk, integer);
+    let av = zext(ai) : bits<8>;
+    let bv = zext(bi) : bits<8>;
+    let one = const 1 : bits<8>;
+    let b2 = binop shl(bv, one) : bits<8>;
+    let mask = binop or(av, b2) : bits<8>;
+    switch mask : bits<8> {
+        case 1 to direct(imm_of_operand(4));
+        case 2 to direct(imm_of_operand(5));
+        case 3 to direct(imm_of_operand(6));
+        default to direct(imm_of_operand(3));
+    }
+}
+program MIXED_NUMERIC_GUARD route "MIXED_NUMERIC_GUARD" = mixed_numeric_guard();
+fragment mixed_unpack {
+    let boxed_lhs = read operand 1 : bits<128>;
+    let boxed_rhs = read operand 2 : bits<128>;
+    let lhs_payload = trunc(boxed_lhs) : bits<64>;
+    let rhs_payload = trunc(boxed_rhs) : bits<64>;
+    static if operand_imm_bit(4, 0) { let lhs = int_to_fp signed(lhs_payload) : bits<64>; }
+    else { let lhs = binop or(lhs_payload, lhs_payload) : bits<64>; }
+    static if operand_imm_bit(4, 1) { let rhs = int_to_fp signed(rhs_payload) : bits<64>; }
+    else { let rhs = binop or(rhs_payload, rhs_payload) : bits<64>; }
+}
+
+fragment compare_continue {
+    let expected = read operand 3 : bits<1>;
+    let skip = cmp ne(result, expected);
+    let selector = zext(skip) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(4));
+        default to direct(imm_of_operand(5));
+    }
+}
+
+// No guest writes occur while comparing. Save the operands once so FP
+// continuations never reload them or fabricate conversions on skipped paths.
+fragment mixed_comparison_dispatch {
+    let lhs = read operand 1 : bits<128>;
+    let rhs = read operand 2 : bits<128>;
+    let shift = const 64 : bits<128>;
+    let lhs_tag = binop lshr(lhs, shift) : bits<128>;
+    let two = const 2 : bits<128>;
+    let lhs_int = cmp eq(lhs_tag, two);
+    let lp = trunc(lhs) : bits<64>;
+    let rp = trunc(rhs) : bits<64>;
+    let integer = select(lhs_int, lp, rp);
+    let number = select(lhs_int, rp, lp);
+    let low = zext(integer) : bits<128>;
+    let wide_number = zext(number) : bits<128>;
+    let high = binop shl(wide_number, shift) : bits<128>;
+    let saved = binop or(low, high) : bits<128>;
+    write reg LUA_COMPARE_TEMP <- saved : bits<128>;
+    let selector = zext(lhs_int) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(6));
+        default to direct(imm_of_operand(7));
+    }
+}
+fragment comparison_saved {
+    let saved = read reg LUA_COMPARE_TEMP : bits<128>;
+    let integer = trunc(saved) : bits<64>;
+    let comparison_shift = const 64 : bits<128>;
+    let high = binop lshr(saved, comparison_shift) : bits<128>;
+    let number = trunc(high) : bits<64>;
+}
+// Helper operands retain the comparison's original 0..5 contract. Operand 6
+// is the static profile selected by the normalizer. Operands 7..17 are direct
+// fast/NaN53/upper53/lower53/cast53/round/adjust/lower/upper/cast/fallback
+// continuations; 18 and 19 resolve true and false at the original JMP boundary.
+fragment comparison_fits {
+    let min_exact = const -9007199254740992 : bits<64>;
+    let max_exact = const 9007199254740992 : bits<64>;
+    let lower = cmp sge(integer, min_exact);
+    let upper = cmp sle(integer, max_exact);
+    let fits = binop and(lower, upper) : bits<1>;
+}
+template comparison_prepare() {
+    static if operand_imm_bit(6, 0) {
+        static if operand_imm_bit(6, 7) { jump direct(imm_of_operand(7)); }
+        else { jump direct(imm_of_operand(12)); }
+    } else {
+        static if operand_imm_bit(6, 3) {
+            static if operand_imm_bit(6, 2) {
+                expand comparison_saved;
+                expand comparison_fits;
+                let selector = zext(fits) : bits<8>;
+                switch selector : bits<8> {
+                    case 1 to direct(imm_of_operand(7));
+                    default to direct(imm_of_operand(9));
+                }
+            } else { jump direct(imm_of_operand(8)); }
+        } else {
+            expand comparison_saved;
+            expand comparison_fits;
+            let selector = zext(fits) : bits<8>;
+            switch selector : bits<8> {
+                case 1 to direct(imm_of_operand(7));
+                default to direct(imm_of_operand(12));
+            }
+        }
+    }
+}
+template comparison_fast() {
+    expand comparison_saved;
+    let converted = int_to_fp signed(integer) : bits<64>;
+    static if operand_imm_bit(6, 3) {
+        static if operand_imm_bit(6, 6) { let base = fp_compare ole(converted, number) : bits<64>; }
+        else { let base = fp_compare olt(converted, number) : bits<64>; }
+        static if operand_imm_bit(6, 2) { let result = binop and(base, base) : bits<1>; }
+        else { let result = unop not(base) : bits<1>; }
+    } else {
+        static if operand_imm_bit(6, 5) {
+            // Lua 5.4 GTI/GEI retain their source predicate and operand order.
+            static if operand_imm_bit(6, 2) { let left = binop or(number, number) : bits<64>; let right = binop or(converted, converted) : bits<64>; }
+            else { let left = binop or(converted, converted) : bits<64>; let right = binop or(number, number) : bits<64>; }
+            static if operand_imm_bit(6, 1) { let result = fp_compare oge(left, right) : bits<64>; }
+            else { let result = fp_compare ogt(left, right) : bits<64>; }
+        } else {
+            static if operand_imm_bit(6, 2) { let left = binop or(converted, converted) : bits<64>; let right = binop or(number, number) : bits<64>; }
+            else { let left = binop or(number, number) : bits<64>; let right = binop or(converted, converted) : bits<64>; }
+            static if operand_imm_bit(6, 0) { let result = fp_compare oeq(left, right) : bits<64>; }
+            else { static if operand_imm_bit(6, 1) { let result = fp_compare ole(left, right) : bits<64>; }
+                else { let result = fp_compare olt(left, right) : bits<64>; } }
+        }
+    }
+    expand compare_continue;
+}
+template comparison_nan53() {
+    expand comparison_saved;
+    let ordered = fp_compare oeq(number, number) : bits<64>;
+    expand comparison_fits;
+    let zero = const 0 : bits<8>;
+    let one = const 1 : bits<8>;
+    let two = const 2 : bits<8>;
+    let non_nan = select(fits, one, two);
+    let selector = select(ordered, non_nan, zero);
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(7));
+        case 2 to direct(imm_of_operand(9));
+        default to direct(imm_of_operand(19));
+    }
+}
+template comparison_upper53() {
+    expand comparison_saved;
+    let upper = const 4890909195324358656 : bits<64>;
+    let above = fp_compare oge(number, upper) : bits<64>;
+    let selector = zext(above) : bits<8>;
+    static if operand_imm_bit(6, 2) {
+        switch selector : bits<8> { case 1 to direct(imm_of_operand(18)); default to direct(imm_of_operand(10)); }
+    } else {
+        switch selector : bits<8> { case 1 to direct(imm_of_operand(19)); default to direct(imm_of_operand(10)); }
+    }
+}
+template comparison_lower53() {
+    expand comparison_saved;
+    let lower = const -4332462841530417152 : bits<64>;
+    static if operand_imm_bit(6, 6) { let inside = fp_compare oge(number, lower) : bits<64>; }
+    else { let inside = fp_compare ogt(number, lower) : bits<64>; }
+    let selector = zext(inside) : bits<8>;
+    static if operand_imm_bit(6, 2) {
+        switch selector : bits<8> { case 1 to direct(imm_of_operand(11)); default to direct(imm_of_operand(19)); }
+    } else {
+        switch selector : bits<8> { case 1 to direct(imm_of_operand(11)); default to direct(imm_of_operand(18)); }
+    }
+}
+template comparison_cast53() {
+    expand comparison_saved;
+    let converted = fp_to_int_ex signed(number) : bits<64> round(static zero);
+    static if operand_imm_bit(6, 6) { let base = cmp sle(integer, converted); }
+    else { let base = cmp slt(integer, converted); }
+    static if operand_imm_bit(6, 2) { let result = binop and(base, base) : bits<1>; }
+    else { let result = unop not(base) : bits<1>; }
+    expand compare_continue;
+}
+template comparison_round() {
+    expand comparison_saved;
+    let rounded = fp_unop_ex round(number) : bits<64> round(static down);
+    write reg LUA_COMPARE_ROUND <- rounded : bits<64>;
+    let equal = fp_compare oeq(number, rounded) : bits<64>;
+    let selector = zext(equal) : bits<8>;
+    static if operand_imm_bit(6, 0) {
+        switch selector : bits<8> { case 1 to direct(imm_of_operand(14)); default to direct(imm_of_operand(19)); }
+    } else {
+        static if operand_imm_bit(6, 4) {
+            switch selector : bits<8> { case 1 to direct(imm_of_operand(14)); default to direct(imm_of_operand(13)); }
+        } else { jump direct(imm_of_operand(14)); }
+    }
+}
+template comparison_adjust() {
+    let rounded = read reg LUA_COMPARE_ROUND : bits<64>;
+    let one = const 4607182418800017408 : bits<64>;
+    let adjusted = fp_binop add(rounded, one) : bits<64>;
+    write reg LUA_COMPARE_ROUND <- adjusted : bits<64>;
+    jump direct(imm_of_operand(14));
+}
+template comparison_lower() {
+    let rounded = read reg LUA_COMPARE_ROUND : bits<64>;
+    let lower = const -4332462841530417152 : bits<64>;
+    let above = fp_compare oge(rounded, lower) : bits<64>;
+    let selector = zext(above) : bits<8>;
+    switch selector : bits<8> { case 1 to direct(imm_of_operand(15)); default to direct(imm_of_operand(17)); }
+}
+template comparison_upper() {
+    let rounded = read reg LUA_COMPARE_ROUND : bits<64>;
+    let upper = const 4890909195324358656 : bits<64>;
+    let below = fp_compare olt(rounded, upper) : bits<64>;
+    let selector = zext(below) : bits<8>;
+    switch selector : bits<8> { case 1 to direct(imm_of_operand(16)); default to direct(imm_of_operand(17)); }
+}
+template comparison_cast() {
+    expand comparison_saved;
+    let rounded = read reg LUA_COMPARE_ROUND : bits<64>;
+    let converted = fp_to_int_ex signed(rounded) : bits<64> round(static zero);
+    static if operand_imm_bit(6, 0) { let result = cmp eq(integer, converted); }
+    else {
+        static if operand_imm_bit(6, 2) { let left = binop or(integer, integer) : bits<64>; let right = binop or(converted, converted) : bits<64>; }
+        else { let left = binop or(converted, converted) : bits<64>; let right = binop or(integer, integer) : bits<64>; }
+        static if operand_imm_bit(6, 1) { let result = cmp sle(left, right); }
+        else { let result = cmp slt(left, right); }
+    }
+    expand compare_continue;
+}
+template comparison_fallback() {
+    static if operand_imm_bit(6, 0) { jump direct(imm_of_operand(19)); }
+    else {
+        expand comparison_saved;
+        let zero = const 0 : bits<64>;
+        static if operand_imm_bit(6, 2) { let result = fp_compare ogt(number, zero) : bits<64>; }
+        else { let result = fp_compare olt(number, zero) : bits<64>; }
+        expand compare_continue;
+    }
+}
+template comparison_constant(value: width) { let result = const value : bits<1>; expand compare_continue; }
+program COMPARE_PREPARE route "COMPARE_PREPARE" = comparison_prepare();
+program COMPARE_FAST route "COMPARE_FAST" = comparison_fast();
+program COMPARE_NAN53 route "COMPARE_NAN53" = comparison_nan53();
+program COMPARE_UPPER53 route "COMPARE_UPPER53" = comparison_upper53();
+program COMPARE_LOWER53 route "COMPARE_LOWER53" = comparison_lower53();
+program COMPARE_CAST53 route "COMPARE_CAST53" = comparison_cast53();
+program COMPARE_ROUND route "COMPARE_ROUND" = comparison_round();
+program COMPARE_ADJUST route "COMPARE_ADJUST" = comparison_adjust();
+program COMPARE_LOWER route "COMPARE_LOWER" = comparison_lower();
+program COMPARE_UPPER route "COMPARE_UPPER" = comparison_upper();
+program COMPARE_CAST route "COMPARE_CAST" = comparison_cast();
+program COMPARE_FALLBACK route "COMPARE_FALLBACK" = comparison_fallback();
+program COMPARE_TRUE route "COMPARE_TRUE" = comparison_constant(1);
+program COMPARE_FALSE route "COMPARE_FALSE" = comparison_constant(0);
+
+fragment box_integer {
+    let payload = zext(result) : bits<128>;
+    let tag = const 2 : bits<128>;
+    let shift = const 64 : bits<128>;
+    let wide_tag = binop shl(tag, shift) : bits<128>;
+    let boxed = binop or(payload, wide_tag) : bits<128>;
+    write operand 0 <- boxed;
+    jump direct(imm_of_operand(3));
+}
+fragment box_float {
+    let payload = zext(result) : bits<128>;
+    let tag = const 3 : bits<128>;
+    let shift = const 64 : bits<128>;
+    let wide_tag = binop shl(tag, shift) : bits<128>;
+    let boxed = binop or(payload, wide_tag) : bits<128>;
+    write operand 0 <- boxed;
+    jump direct(imm_of_operand(3));
+}
+template integer_binary<Op: binop>() {
+    expand unpack;
+    let result = binop Op(lhs, rhs) : bits<64>;
+    expand box_integer;
+}
+// The neutral representation uses the integer tag for integral lua_Number.
+// Chunk width fixes wrapping add/sub/mul/neg; target arithmetic macros,
+// scanner, and C overflow policy remain separate build-time choices.
+template integral_binary<Op: binop>() {
+    expand unpack;
+    static if operand_imm_bit(5, 0) {
+        let lhs32 = trunc(lhs) : bits<32>;
+        let rhs32 = trunc(rhs) : bits<32>;
+        let result32 = binop Op(lhs32, rhs32) : bits<32>;
+        let result = sext(result32) : bits<64>;
+    } else {
+        let result = binop Op(lhs, rhs) : bits<64>;
+    }
+    expand box_integer;
+}
+template integral_neg() {
+    expand unpack;
+    static if operand_imm_bit(5, 0) {
+        let lhs32 = trunc(lhs) : bits<32>;
+        let zero32 = const 0 : bits<32>;
+        let result32 = binop sub(zero32, lhs32) : bits<32>;
+        let result = sext(result32) : bits<64>;
+    } else {
+        let zero = const 0 : bits<64>;
+        let result = binop sub(zero, lhs) : bits<64>;
+    }
+    expand box_integer;
+}
+program INTEGRAL_ADD route "INTEGRAL_ADD" = integral_binary<add>();
+program INTEGRAL_SUB route "INTEGRAL_SUB" = integral_binary<sub>();
+program INTEGRAL_MUL route "INTEGRAL_MUL" = integral_binary<mul>();
+program INTEGRAL_NEG route "INTEGRAL_NEG" = integral_neg();
+template float_add() {
+    expand unpack;
+    let result = fp_binop add(lhs, rhs) : bits<64>;
+    expand box_float;
+}
+template float_sub() {
+    expand unpack;
+    let result = fp_binop sub(lhs, rhs) : bits<64>;
+    expand box_float;
+}
+template float_mul() {
+    expand unpack;
+    let result = fp_binop mul(lhs, rhs) : bits<64>;
+    expand box_float;
+}
+template float_div() {
+    expand unpack;
+    let result = fp_binop div(lhs, rhs) : bits<64>;
+    expand box_float;
+}
+
+fragment float32_unpack {
+    let boxed_lhs = read operand 1 : bits<128>;
+    let boxed_rhs = read operand 2 : bits<128>;
+    let wide_lhs = trunc(boxed_lhs) : bits<64>;
+    let wide_rhs = trunc(boxed_rhs) : bits<64>;
+    let lhs = fp_convert(wide_lhs) from bits<64> to bits<32>;
+    let rhs = fp_convert(wide_rhs) from bits<64> to bits<32>;
+}
+fragment float32_box {
+    let result = fp_convert(narrow) from bits<32> to bits<64>;
+    expand box_float;
+}
+template float32_add() {
+    expand float32_unpack;
+    let narrow = fp_binop add(lhs, rhs) : bits<32>;
+    expand float32_box;
+}
+template float32_sub() {
+    expand float32_unpack;
+    let narrow = fp_binop sub(lhs, rhs) : bits<32>;
+    expand float32_box;
+}
+template float32_mul() {
+    expand float32_unpack;
+    let narrow = fp_binop mul(lhs, rhs) : bits<32>;
+    expand float32_box;
+}
+template float32_div() {
+    expand float32_unpack;
+    let narrow = fp_binop div(lhs, rhs) : bits<32>;
+    expand float32_box;
+}
+template float32_power() {
+    expand float32_unpack;
+    let power_lhs = fp_convert(lhs) from bits<32> to bits<64>;
+    let power_rhs = fp_convert(rhs) from bits<32> to bits<64>;
+    opaque (power_result) = number_power(power_lhs, power_rhs) : bits<64>;
+    let narrow = fp_convert(power_result) from bits<64> to bits<32>;
+    expand float32_box;
+}
+template float32_neg() {
+    let boxed_lhs = read operand 1 : bits<128>;
+    let wide_lhs = trunc(boxed_lhs) : bits<64>;
+    let lhs = fp_convert(wide_lhs) from bits<64> to bits<32>;
+    let sign = const 2147483648 : bits<32>;
+    let narrow = binop xor(lhs, sign) : bits<32>;
+    expand float32_box;
+}
+program FLOAT32_ADD route "FLOAT32_ADD" = float32_add();
+program FLOAT32_SUB route "FLOAT32_SUB" = float32_sub();
+program FLOAT32_MUL route "FLOAT32_MUL" = float32_mul();
+program FLOAT32_DIV route "FLOAT32_DIV" = float32_div();
+program FLOAT32_POW route "FLOAT32_POW" = float32_power();
+program FLOAT32_NEG route "FLOAT32_NEG" = float32_neg();
+
+fragment float_floor_division {
+    let quotient = fp_binop div(lhs, rhs) : bits<64>;
+    let result = fp_unop_ex round(quotient) : bits<64> round(static down);
+}
+template float_floor_div() {
+    expand unpack;
+    expand float_floor_division;
+    expand box_float;
+}
+template mixed_floor_div() {
+    expand mixed_unpack;
+    expand float_floor_division;
+    expand box_float;
+}
+fragment float_modulo {
+    let remainder = fp_binop rem(lhs, rhs) : bits<64>;
+    let low = zext(remainder) : bits<128>;
+    let high = zext(rhs) : bits<128>;
+    let shift = const 64 : bits<128>;
+    let shifted = binop shl(high, shift) : bits<128>;
+    let saved = binop or(low, shifted) : bits<128>;
+    write reg LUA_MOD_TEMP <- saved : bits<128>;
+    let zero = const 0 : bits<64>;
+    static if operand_imm_bit(10, 0) {
+        let positive = fp_compare ogt(remainder, zero) : bits<64>;
+        let selector = zext(positive) : bits<8>;
+        switch selector : bits<8> {
+            case 1 to direct(imm_of_operand(6));
+            default to direct(imm_of_operand(5));
+        }
+    } else {
+        // Lua 5.3's product can underflow to zero: retain that behavior.
+        let product = fp_binop mul(remainder, rhs) : bits<64>;
+        let adjust = fp_compare olt(product, zero) : bits<64>;
+        let selector = zext(adjust) : bits<8>;
+        switch selector : bits<8> {
+            case 1 to direct(imm_of_operand(8));
+            default to direct(imm_of_operand(9));
+        }
+    }
+}
+fragment modulo_saved {
+    let saved = read reg LUA_MOD_TEMP : bits<128>;
+    let remainder = trunc(saved) : bits<64>;
+    let saved_shift = const 64 : bits<128>;
+    let high = binop lshr(saved, saved_shift) : bits<128>;
+    let rhs = trunc(high) : bits<64>;
+    let zero = const 0 : bits<64>;
+}
+template modulo_negative() {
+    expand modulo_saved;
+    let negative = fp_compare olt(remainder, zero) : bits<64>;
+    let selector = zext(negative) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(7));
+        default to direct(imm_of_operand(9));
+    }
+}
+template modulo_divisor(positive: width) {
+    expand modulo_saved;
+    static if positive { let adjust = fp_compare ogt(rhs, zero) : bits<64>; }
+    else { let adjust = fp_compare olt(rhs, zero) : bits<64>; }
+    let selector = zext(adjust) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(8));
+        default to direct(imm_of_operand(9));
+    }
+}
+template modulo_finish(adjust: width) {
+    expand modulo_saved;
+    static if adjust { let result = fp_binop add(remainder, rhs) : bits<64>; }
+    else { let result = binop or(remainder, remainder) : bits<64>; }
+    expand box_float;
+}
+program MOD_NEGATIVE route "MOD_NEGATIVE" = modulo_negative();
+program MOD_DIVISOR_NEGATIVE route "MOD_DIVISOR_NEGATIVE" = modulo_divisor(0);
+program MOD_DIVISOR_POSITIVE route "MOD_DIVISOR_POSITIVE" = modulo_divisor(1);
+program MOD_ADJUST route "MOD_ADJUST" = modulo_finish(1);
+program MOD_FINISH route "MOD_FINISH" = modulo_finish(0);
+template float_mod() {
+    expand unpack;
+    expand float_modulo;
+}
+template mixed_mod() {
+    expand mixed_unpack;
+    expand float_modulo;
+}
+
+template float_legacy_mod() {
+    // Lua 5.1/5.2 and lua-rs/LuaJIT retain a - floor(a / b) * b,
+    // including its different signed-zero, infinity and overflow behavior.
+    expand unpack;
+    let quotient = fp_binop div(lhs, rhs) : bits<64>;
+    let floored = fp_unop_ex round(quotient) : bits<64> round(static down);
+    let product = fp_binop mul(floored, rhs) : bits<64>;
+    let result = fp_binop sub(lhs, product) : bits<64>;
+    expand box_float;
+}
+template float32_legacy_mod() {
+    // The quotient is lua_Number; floor returns a double with the default
+    // Lua 5.1/5.2 math macros, promoting the remaining expression to double.
+    expand float32_unpack;
+    let quotient = fp_binop div(lhs, rhs) : bits<32>;
+    let wide_quotient = fp_convert(quotient) from bits<32> to bits<64>;
+    let floored = fp_unop_ex round(wide_quotient) : bits<64> round(static down);
+    let mod_lhs = fp_convert(lhs) from bits<32> to bits<64>;
+    let mod_rhs = fp_convert(rhs) from bits<32> to bits<64>;
+    let product = fp_binop mul(floored, mod_rhs) : bits<64>;
+    let mod_result = fp_binop sub(mod_lhs, product) : bits<64>;
+    let narrow = fp_convert(mod_result) from bits<64> to bits<32>;
+    expand float32_box;
+}
+program FLOAT_FLOOR_DIV route "FLOAT_FLOOR_DIV" = float_floor_div();
+program MIXED_FLOOR_DIV route "MIXED_FLOOR_DIV" = mixed_floor_div();
+program FLOAT_MOD route "FLOAT_MOD" = float_mod();
+program MIXED_MOD route "MIXED_MOD" = mixed_mod();
+program FLOAT_LEGACY_MOD route "FLOAT_LEGACY_MOD" = float_legacy_mod();
+program FLOAT32_LEGACY_MOD route "FLOAT32_LEGACY_MOD" = float32_legacy_mod();
+
+// In a binary32 build, fmodf and the correction both operate on lua_Number.
+// Lua 5.3 tests the product's sign; Lua 5.4 tests the signs separately.
+fragment float32_modulo {
+    let remainder = fp_binop rem(lhs, rhs) : bits<32>;
+    let low = zext(remainder) : bits<128>;
+    let high = zext(rhs) : bits<128>;
+    let shift = const 64 : bits<128>;
+    let shifted = binop shl(high, shift) : bits<128>;
+    let saved = binop or(low, shifted) : bits<128>;
+    write reg LUA_MOD_TEMP <- saved : bits<128>;
+    let zero = const 0 : bits<32>;
+    static if operand_imm_bit(10, 0) {
+        let positive = fp_compare ogt(remainder, zero) : bits<32>;
+        let selector = zext(positive) : bits<8>;
+        switch selector : bits<8> {
+            case 1 to direct(imm_of_operand(6));
+            default to direct(imm_of_operand(5));
+        }
+    } else {
+        let product = fp_binop mul(remainder, rhs) : bits<32>;
+        let adjust = fp_compare olt(product, zero) : bits<32>;
+        let selector = zext(adjust) : bits<8>;
+        switch selector : bits<8> {
+            case 1 to direct(imm_of_operand(8));
+            default to direct(imm_of_operand(9));
+        }
+    }
+}
+fragment modulo_saved32 {
+    let saved = read reg LUA_MOD_TEMP : bits<128>;
+    let remainder = trunc(saved) : bits<32>;
+    let saved_shift = const 64 : bits<128>;
+    let high = binop lshr(saved, saved_shift) : bits<128>;
+    let rhs = trunc(high) : bits<32>;
+    let zero = const 0 : bits<32>;
+}
+template modulo_negative32() {
+    expand modulo_saved32;
+    let negative = fp_compare olt(remainder, zero) : bits<32>;
+    let selector = zext(negative) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(7));
+        default to direct(imm_of_operand(9));
+    }
+}
+template modulo_divisor32(positive: width) {
+    expand modulo_saved32;
+    static if positive { let adjust = fp_compare ogt(rhs, zero) : bits<32>; }
+    else { let adjust = fp_compare olt(rhs, zero) : bits<32>; }
+    let selector = zext(adjust) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(8));
+        default to direct(imm_of_operand(9));
+    }
+}
+template modulo_finish32(adjust: width) {
+    expand modulo_saved32;
+    static if adjust { let narrow = fp_binop add(remainder, rhs) : bits<32>; }
+    else { let narrow = binop or(remainder, remainder) : bits<32>; }
+    expand float32_box;
+}
+program MOD32_NEGATIVE route "MOD32_NEGATIVE" = modulo_negative32();
+program MOD32_DIVISOR_NEGATIVE route "MOD32_DIVISOR_NEGATIVE" = modulo_divisor32(0);
+program MOD32_DIVISOR_POSITIVE route "MOD32_DIVISOR_POSITIVE" = modulo_divisor32(1);
+program MOD32_ADJUST route "MOD32_ADJUST" = modulo_finish32(1);
+program MOD32_FINISH route "MOD32_FINISH" = modulo_finish32(0);
+template float32_mod() {
+    expand float32_unpack;
+    expand float32_modulo;
+}
+template float32_floor_div() {
+    expand float32_unpack;
+    let quotient = fp_binop div(lhs, rhs) : bits<32>;
+    let narrow = fp_unop_ex round(quotient) : bits<32> round(static down);
+    expand float32_box;
+}
+program FLOAT32_MOD route "FLOAT32_MOD" = float32_mod();
+program FLOAT32_FLOOR_DIV route "FLOAT32_FLOOR_DIV" = float32_floor_div();
+template integer_neg() {
+    expand unpack;
+    let zero = const 0 : bits<64>;
+    let result = binop sub(zero, lhs) : bits<64>;
+    expand box_integer;
+}
+template integer_not() {
+    expand unpack;
+    let mask = const -1 : bits<64>;
+    let result = binop xor(lhs, mask) : bits<64>;
+    expand box_integer;
+}
+template float_neg() {
+    expand unpack;
+    let one = const 1 : bits<64>;
+    let sign_shift = const 63 : bits<64>;
+    let sign = binop shl(one, sign_shift) : bits<64>;
+    let result = binop xor(lhs, sign) : bits<64>;
+    expand box_float;
+}
+fragment floor_division {
+    expand unpack;
+    let zero = const 0 : bits<64>;
+    let one = const 1 : bits<64>;
+    let minus_one = const -1 : bits<64>;
+    let by_zero = cmp eq(rhs, zero);
+    fault LUA_INTEGER_DIVIDE_BY_ZERO when by_zero;
+    let negative_one = cmp eq(rhs, minus_one);
+    // MIN/-1 must wrap, not invoke the neutral VM's partial signed division.
+    let nonzero = select(by_zero, one, rhs);
+    let divisor = select(negative_one, one, nonzero);
+    let quotient = binop sdiv(lhs, divisor) : bits<64>;
+    let remainder = binop srem(lhs, divisor) : bits<64>;
+    let rem_nonzero = cmp ne(remainder, zero);
+    let lhs_negative = cmp slt(lhs, zero);
+    let rhs_negative = cmp slt(rhs, zero);
+    let unlike_signs = binop xor(lhs_negative, rhs_negative) : bits<1>;
+    let round_down = binop and(unlike_signs, rem_nonzero) : bits<1>;
+    let adjusted_q = binop sub(quotient, one) : bits<64>;
+    let adjusted_r = binop add(remainder, rhs) : bits<64>;
+    let floor_q = select(round_down, adjusted_q, quotient);
+    let floor_r = select(round_down, adjusted_r, remainder);
+    let negated = binop sub(zero, lhs) : bits<64>;
+}
+template integer_floor_div() {
+    expand floor_division;
+    let result = select(negative_one, negated, floor_q);
+    expand box_integer;
+}
+template integer_mod() {
+    expand floor_division;
+    let result = select(negative_one, zero, floor_r);
+    expand box_integer;
+}
+fragment integer_shift_body {
+    let zero = const 0 : bits<64>;
+    let sixty_four = const 64 : bits<64>;
+    let mask = const 63 : bits<64>;
+    let negative = cmp slt(rhs, zero);
+    let negated = binop sub(zero, rhs) : bits<64>;
+    let magnitude = select(negative, negated, rhs);
+    let in_range = cmp ult(magnitude, sixty_four);
+    let count = binop and(magnitude, mask) : bits<64>;
+    let shifted_forward = binop Forward(lhs, count) : bits<64>;
+    let shifted_reverse = binop Reverse(lhs, count) : bits<64>;
+    let shifted = select(negative, shifted_reverse, shifted_forward);
+    let result = select(in_range, shifted, zero);
+}
+template integer_shift<Forward: binop, Reverse: binop>() {
+    expand unpack;
+    expand integer_shift_body;
+    expand box_integer;
+}
+
+program INT_ADD route "INT_ADD" = integer_binary<add>();
+program INT_SUB route "INT_SUB" = integer_binary<sub>();
+program INT_MUL route "INT_MUL" = integer_binary<mul>();
+program INT_AND route "INT_AND" = integer_binary<and>();
+program INT_OR route "INT_OR" = integer_binary<or>();
+program INT_XOR route "INT_XOR" = integer_binary<xor>();
+program INT_NEG route "INT_NEG" = integer_neg();
+program INT_NOT route "INT_NOT" = integer_not();
+program INT_FLOOR_DIV route "INT_FLOOR_DIV" = integer_floor_div();
+program INT_MOD route "INT_MOD" = integer_mod();
+program INT_SHL route "INT_SHL" = integer_shift<shl, lshr>();
+program INT_SHR route "INT_SHR" = integer_shift<lshr, shl>();
+
+// Lua's narrow lua_Integer profile wraps at 32 bits, then sign-extends the
+// observable value in the neutral 64-bit boxed payload.
+fragment box_integer32 {
+    let result = sext(result32) : bits<64>;
+    expand box_integer;
+}
+template integer32_binary<Op: binop>() {
+    expand unpack;
+    let lhs32 = trunc(lhs) : bits<32>;
+    let rhs32 = trunc(rhs) : bits<32>;
+    let result32 = binop Op(lhs32, rhs32) : bits<32>;
+    expand box_integer32;
+}
+template integer32_neg() {
+    expand unpack;
+    let lhs32 = trunc(lhs) : bits<32>;
+    let zero32 = const 0 : bits<32>;
+    let result32 = binop sub(zero32, lhs32) : bits<32>;
+    expand box_integer32;
+}
+template integer32_not() {
+    expand unpack;
+    let lhs32 = trunc(lhs) : bits<32>;
+    let mask32 = const -1 : bits<32>;
+    let result32 = binop xor(lhs32, mask32) : bits<32>;
+    expand box_integer32;
+}
+template integer32_floor_div() {
+    expand floor_division;
+    let result64 = select(negative_one, negated, floor_q);
+    let result32 = trunc(result64) : bits<32>;
+    expand box_integer32;
+}
+template integer32_mod() {
+    expand floor_division;
+    let result64 = select(negative_one, zero, floor_r);
+    let result32 = trunc(result64) : bits<32>;
+    expand box_integer32;
+}
+template integer32_shift<Forward: binop, Reverse: binop>() {
+    expand unpack;
+    let lhs32 = trunc(lhs) : bits<32>;
+    let rhs32 = trunc(rhs) : bits<32>;
+    let zero32 = const 0 : bits<32>;
+    let thirty_two = const 32 : bits<32>;
+    let mask31 = const 31 : bits<32>;
+    let negative = cmp slt(rhs32, zero32);
+    let negated = binop sub(zero32, rhs32) : bits<32>;
+    let magnitude = select(negative, negated, rhs32);
+    let in_range = cmp ult(magnitude, thirty_two);
+    let count = binop and(magnitude, mask31) : bits<32>;
+    let forward = binop Forward(lhs32, count) : bits<32>;
+    let reverse = binop Reverse(lhs32, count) : bits<32>;
+    let shifted = select(negative, reverse, forward);
+    let result32 = select(in_range, shifted, zero32);
+    expand box_integer32;
+}
+program INT32_ADD route "INT32_ADD" = integer32_binary<add>();
+program INT32_SUB route "INT32_SUB" = integer32_binary<sub>();
+program INT32_MUL route "INT32_MUL" = integer32_binary<mul>();
+program INT32_AND route "INT32_AND" = integer32_binary<and>();
+program INT32_OR route "INT32_OR" = integer32_binary<or>();
+program INT32_XOR route "INT32_XOR" = integer32_binary<xor>();
+program INT32_NEG route "INT32_NEG" = integer32_neg();
+program INT32_NOT route "INT32_NOT" = integer32_not();
+program INT32_FLOOR_DIV route "INT32_FLOOR_DIV" = integer32_floor_div();
+program INT32_MOD route "INT32_MOD" = integer32_mod();
+program INT32_SHL route "INT32_SHL" = integer32_shift<shl, lshr>();
+program INT32_SHR route "INT32_SHR" = integer32_shift<lshr, shl>();
+
+program FLOAT_ADD route "FLOAT_ADD" = float_add();
+program FLOAT_SUB route "FLOAT_SUB" = float_sub();
+program FLOAT_MUL route "FLOAT_MUL" = float_mul();
+program FLOAT_DIV route "FLOAT_DIV" = float_div();
+program FLOAT_NEG route "FLOAT_NEG" = float_neg();
+
+// Exact conversion for Lua 5.3/5.4 bit operations. All speculative shifts are
+// masked; range and fractional-bit checks determine admission independently.
+fragment coerce_l {
+    let coerce_l_boxed = read operand 1 : bits<128>;
+    let coerce_l_payload = trunc(coerce_l_boxed) : bits<64>;
+    let coerce_l_tag_shift = const 64 : bits<128>;
+    let coerce_l_tag_wide = binop lshr(coerce_l_boxed, coerce_l_tag_shift) : bits<128>;
+    let coerce_l_tag = trunc(coerce_l_tag_wide) : bits<64>;
+    let coerce_l_int_tag = const 2 : bits<64>;
+    let coerce_l_float_tag = const 3 : bits<64>;
+    let coerce_l_int = cmp eq(coerce_l_tag, coerce_l_int_tag);
+    let coerce_l_float = cmp eq(coerce_l_tag, coerce_l_float_tag);
+    let coerce_l_zero = const 0 : bits<64>;
+    let coerce_l_one = const 1 : bits<64>;
+    let coerce_l_mask = const 63 : bits<64>;
+    let coerce_l_fraction_mask = const 4503599627370495 : bits<64>;
+    let coerce_l_hidden = const 4503599627370496 : bits<64>;
+    let coerce_l_exp_mask = const 2047 : bits<64>;
+    let coerce_l_exp_shift = const 52 : bits<64>;
+    let coerce_l_bias = const 1023 : bits<64>;
+    let coerce_l_integral_exp = const 1075 : bits<64>;
+    let coerce_l_limit_exp = const 1086 : bits<64>;
+    let coerce_l_abs_mask = const 9223372036854775807 : bits<64>;
+    let coerce_l_fraction = binop and(coerce_l_payload, coerce_l_fraction_mask) : bits<64>;
+    let coerce_l_exp_wide = binop lshr(coerce_l_payload, coerce_l_exp_shift) : bits<64>;
+    let coerce_l_exp = binop and(coerce_l_exp_wide, coerce_l_exp_mask) : bits<64>;
+    let coerce_l_significand = binop or(coerce_l_fraction, coerce_l_hidden) : bits<64>;
+    let coerce_l_left_amount = binop sub(coerce_l_exp, coerce_l_integral_exp) : bits<64>;
+    let coerce_l_right_amount = binop sub(coerce_l_integral_exp, coerce_l_exp) : bits<64>;
+    let coerce_l_left_count = binop and(coerce_l_left_amount, coerce_l_mask) : bits<64>;
+    let coerce_l_right_count = binop and(coerce_l_right_amount, coerce_l_mask) : bits<64>;
+    let coerce_l_left = binop shl(coerce_l_significand, coerce_l_left_count) : bits<64>;
+    let coerce_l_right = binop lshr(coerce_l_significand, coerce_l_right_count) : bits<64>;
+    let coerce_l_use_right = cmp ult(coerce_l_exp, coerce_l_integral_exp);
+    let coerce_l_magnitude = select(coerce_l_use_right, coerce_l_right, coerce_l_left);
+    let coerce_l_negative = cmp slt(coerce_l_payload, coerce_l_zero);
+    let coerce_l_negated = binop sub(coerce_l_zero, coerce_l_magnitude) : bits<64>;
+    let coerce_l_signed = select(coerce_l_negative, coerce_l_negated, coerce_l_magnitude);
+    let coerce_l_mask_top = binop shl(coerce_l_one, coerce_l_right_count) : bits<64>;
+    let coerce_l_discard_mask = binop sub(coerce_l_mask_top, coerce_l_one) : bits<64>;
+    let coerce_l_discarded = binop and(coerce_l_significand, coerce_l_discard_mask) : bits<64>;
+    let coerce_l_no_fraction = cmp eq(coerce_l_discarded, coerce_l_zero);
+    let coerce_l_integral = select(coerce_l_use_right, coerce_l_no_fraction, coerce_l_float);
+    let coerce_l_above = cmp uge(coerce_l_exp, coerce_l_bias);
+    let coerce_l_below = cmp ult(coerce_l_exp, coerce_l_limit_exp);
+    let coerce_l_range = binop and(coerce_l_above, coerce_l_below) : bits<1>;
+    let coerce_l_ordinary = binop and(coerce_l_range, coerce_l_integral) : bits<1>;
+    let coerce_l_at_limit = cmp eq(coerce_l_exp, coerce_l_limit_exp);
+    let coerce_l_fraction_zero = cmp eq(coerce_l_fraction, coerce_l_zero);
+    let coerce_l_limit_integral = binop and(coerce_l_at_limit, coerce_l_fraction_zero) : bits<1>;
+    let coerce_l_minimum = binop and(coerce_l_limit_integral, coerce_l_negative) : bits<1>;
+    let coerce_l_absolute = binop and(coerce_l_payload, coerce_l_abs_mask) : bits<64>;
+    let coerce_l_is_zero = cmp eq(coerce_l_absolute, coerce_l_zero);
+    let coerce_l_special = binop or(coerce_l_minimum, coerce_l_is_zero) : bits<1>;
+    let coerce_l_valid_float = binop or(coerce_l_ordinary, coerce_l_special) : bits<1>;
+    let coerce_l_float_ok = binop and(coerce_l_float, coerce_l_valid_float) : bits<1>;
+    let coerce_l_ok = binop or(coerce_l_int, coerce_l_float_ok) : bits<1>;
+    let coerce_l_float_value = select(coerce_l_is_zero, coerce_l_zero, coerce_l_signed);
+    let lhs = select(coerce_l_int, coerce_l_payload, coerce_l_float_value);
+}
+fragment coerce_r {
+    let coerce_r_boxed = read operand 2 : bits<128>;
+    let coerce_r_payload = trunc(coerce_r_boxed) : bits<64>;
+    let coerce_r_tag_shift = const 64 : bits<128>;
+    let coerce_r_tag_wide = binop lshr(coerce_r_boxed, coerce_r_tag_shift) : bits<128>;
+    let coerce_r_tag = trunc(coerce_r_tag_wide) : bits<64>;
+    let coerce_r_int_tag = const 2 : bits<64>;
+    let coerce_r_float_tag = const 3 : bits<64>;
+    let coerce_r_int = cmp eq(coerce_r_tag, coerce_r_int_tag);
+    let coerce_r_float = cmp eq(coerce_r_tag, coerce_r_float_tag);
+    let coerce_r_zero = const 0 : bits<64>;
+    let coerce_r_one = const 1 : bits<64>;
+    let coerce_r_mask = const 63 : bits<64>;
+    let coerce_r_fraction_mask = const 4503599627370495 : bits<64>;
+    let coerce_r_hidden = const 4503599627370496 : bits<64>;
+    let coerce_r_exp_mask = const 2047 : bits<64>;
+    let coerce_r_exp_shift = const 52 : bits<64>;
+    let coerce_r_bias = const 1023 : bits<64>;
+    let coerce_r_integral_exp = const 1075 : bits<64>;
+    let coerce_r_limit_exp = const 1086 : bits<64>;
+    let coerce_r_abs_mask = const 9223372036854775807 : bits<64>;
+    let coerce_r_fraction = binop and(coerce_r_payload, coerce_r_fraction_mask) : bits<64>;
+    let coerce_r_exp_wide = binop lshr(coerce_r_payload, coerce_r_exp_shift) : bits<64>;
+    let coerce_r_exp = binop and(coerce_r_exp_wide, coerce_r_exp_mask) : bits<64>;
+    let coerce_r_significand = binop or(coerce_r_fraction, coerce_r_hidden) : bits<64>;
+    let coerce_r_left_amount = binop sub(coerce_r_exp, coerce_r_integral_exp) : bits<64>;
+    let coerce_r_right_amount = binop sub(coerce_r_integral_exp, coerce_r_exp) : bits<64>;
+    let coerce_r_left_count = binop and(coerce_r_left_amount, coerce_r_mask) : bits<64>;
+    let coerce_r_right_count = binop and(coerce_r_right_amount, coerce_r_mask) : bits<64>;
+    let coerce_r_left = binop shl(coerce_r_significand, coerce_r_left_count) : bits<64>;
+    let coerce_r_right = binop lshr(coerce_r_significand, coerce_r_right_count) : bits<64>;
+    let coerce_r_use_right = cmp ult(coerce_r_exp, coerce_r_integral_exp);
+    let coerce_r_magnitude = select(coerce_r_use_right, coerce_r_right, coerce_r_left);
+    let coerce_r_negative = cmp slt(coerce_r_payload, coerce_r_zero);
+    let coerce_r_negated = binop sub(coerce_r_zero, coerce_r_magnitude) : bits<64>;
+    let coerce_r_signed = select(coerce_r_negative, coerce_r_negated, coerce_r_magnitude);
+    let coerce_r_mask_top = binop shl(coerce_r_one, coerce_r_right_count) : bits<64>;
+    let coerce_r_discard_mask = binop sub(coerce_r_mask_top, coerce_r_one) : bits<64>;
+    let coerce_r_discarded = binop and(coerce_r_significand, coerce_r_discard_mask) : bits<64>;
+    let coerce_r_no_fraction = cmp eq(coerce_r_discarded, coerce_r_zero);
+    let coerce_r_integral = select(coerce_r_use_right, coerce_r_no_fraction, coerce_r_float);
+    let coerce_r_above = cmp uge(coerce_r_exp, coerce_r_bias);
+    let coerce_r_below = cmp ult(coerce_r_exp, coerce_r_limit_exp);
+    let coerce_r_range = binop and(coerce_r_above, coerce_r_below) : bits<1>;
+    let coerce_r_ordinary = binop and(coerce_r_range, coerce_r_integral) : bits<1>;
+    let coerce_r_at_limit = cmp eq(coerce_r_exp, coerce_r_limit_exp);
+    let coerce_r_fraction_zero = cmp eq(coerce_r_fraction, coerce_r_zero);
+    let coerce_r_limit_integral = binop and(coerce_r_at_limit, coerce_r_fraction_zero) : bits<1>;
+    let coerce_r_minimum = binop and(coerce_r_limit_integral, coerce_r_negative) : bits<1>;
+    let coerce_r_absolute = binop and(coerce_r_payload, coerce_r_abs_mask) : bits<64>;
+    let coerce_r_is_zero = cmp eq(coerce_r_absolute, coerce_r_zero);
+    let coerce_r_special = binop or(coerce_r_minimum, coerce_r_is_zero) : bits<1>;
+    let coerce_r_valid_float = binop or(coerce_r_ordinary, coerce_r_special) : bits<1>;
+    let coerce_r_float_ok = binop and(coerce_r_float, coerce_r_valid_float) : bits<1>;
+    let coerce_r_ok = binop or(coerce_r_int, coerce_r_float_ok) : bits<1>;
+    let coerce_r_float_value = select(coerce_r_is_zero, coerce_r_zero, coerce_r_signed);
+    let rhs = select(coerce_r_int, coerce_r_payload, coerce_r_float_value);
+}
+fragment coerce_integers {
+    expand coerce_l;
+    expand coerce_r;
+    let valid = binop and(coerce_l_ok, coerce_r_ok) : bits<1>;
+}
+fragment coerce_integers32 {
+    expand coerce_integers;
+    let coerce_l32 = trunc(lhs) : bits<32>;
+    let coerce_r32 = trunc(rhs) : bits<32>;
+    let coerce_l_back = sext(coerce_l32) : bits<64>;
+    let coerce_r_back = sext(coerce_r32) : bits<64>;
+    let coerce_l_fits = cmp eq(lhs, coerce_l_back);
+    let coerce_r_fits = cmp eq(rhs, coerce_r_back);
+    let both_fit = binop and(coerce_l_fits, coerce_r_fits) : bits<1>;
+    let valid32 = binop and(valid, both_fit) : bits<1>;
+}
+template integer_coerce_guard() {
+    expand coerce_integers;
+    let selector = zext(valid) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(3));
+        default to direct(imm_of_operand(4));
+    }
+}
+program INTEGER_COERCE_GUARD route "INTEGER_COERCE_GUARD" = integer_coerce_guard();
+template integer32_coerce_guard() {
+    expand coerce_integers32;
+    let selector = zext(valid32) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(3));
+        default to direct(imm_of_operand(4));
+    }
+}
+program INTEGER32_COERCE_GUARD route "INTEGER32_COERCE_GUARD" = integer32_coerce_guard();
+template coerced_binary<Op: binop>() {
+    expand coerce_integers;
+    let result = binop Op(lhs, rhs) : bits<64>;
+    expand box_integer;
+}
+template coerced_not() {
+    expand coerce_integers;
+    let mask = const -1 : bits<64>;
+    let result = binop xor(lhs, mask) : bits<64>;
+    expand box_integer;
+}
+template coerced_shift<Forward: binop, Reverse: binop>() {
+    expand coerce_integers;
+    expand integer_shift_body;
+    expand box_integer;
+}
+program COERCED_AND route "COERCED_AND" = coerced_binary<and>();
+program COERCED_OR route "COERCED_OR" = coerced_binary<or>();
+program COERCED_XOR route "COERCED_XOR" = coerced_binary<xor>();
+program COERCED_SHL route "COERCED_SHL" = coerced_shift<shl, lshr>();
+program COERCED_SHR route "COERCED_SHR" = coerced_shift<lshr, shl>();
+program COERCED_NOT route "COERCED_NOT" = coerced_not();
+template coerced32_binary<Op: binop>() {
+    expand coerce_integers32;
+    let result32 = binop Op(coerce_l32, coerce_r32) : bits<32>;
+    expand box_integer32;
+}
+template coerced32_not() {
+    expand coerce_integers32;
+    let mask32 = const -1 : bits<32>;
+    let result32 = binop xor(coerce_l32, mask32) : bits<32>;
+    expand box_integer32;
+}
+template coerced32_shift<Forward: binop, Reverse: binop>() {
+    expand coerce_integers32;
+    let lhs32 = trunc(lhs) : bits<32>;
+    let rhs32 = trunc(rhs) : bits<32>;
+    let zero32 = const 0 : bits<32>;
+    let thirty_two = const 32 : bits<32>;
+    let mask31 = const 31 : bits<32>;
+    let negative = cmp slt(rhs32, zero32);
+    let negated = binop sub(zero32, rhs32) : bits<32>;
+    let magnitude = select(negative, negated, rhs32);
+    let in_range = cmp ult(magnitude, thirty_two);
+    let count = binop and(magnitude, mask31) : bits<32>;
+    let forward = binop Forward(lhs32, count) : bits<32>;
+    let reverse = binop Reverse(lhs32, count) : bits<32>;
+    let shifted = select(negative, reverse, forward);
+    let result32 = select(in_range, shifted, zero32);
+    expand box_integer32;
+}
+program COERCED32_AND route "COERCED32_AND" = coerced32_binary<and>();
+program COERCED32_OR route "COERCED32_OR" = coerced32_binary<or>();
+program COERCED32_XOR route "COERCED32_XOR" = coerced32_binary<xor>();
+program COERCED32_SHL route "COERCED32_SHL" = coerced32_shift<shl, lshr>();
+program COERCED32_SHR route "COERCED32_SHR" = coerced32_shift<lshr, shl>();
+program COERCED32_NOT route "COERCED32_NOT" = coerced32_not();
+
+// lua-rs/LuaJIT's num2bit is the low word of (number + 2^52 + 2^51).
+// This is intentionally different from PUC's exact signed i64 conversion.
+fragment jit_bit_unpack {
+    expand unpack;
+    let bit_bias = const 4843621399236968448 : bits<64>;
+    let biased_lhs = fp_binop_ex add(lhs, bit_bias) : bits<64> round(static nearest);
+    let biased_rhs = fp_binop_ex add(rhs, bit_bias) : bits<64> round(static nearest);
+    let lhs32 = trunc(biased_lhs) : bits<32>;
+    let rhs32 = trunc(biased_rhs) : bits<32>;
+}
+fragment jit_bit_result {
+    let integer64 = sext(result32) : bits<64>;
+    let result = int_to_fp signed(integer64) : bits<64>;
+    expand box_float;
+}
+template jit_bit_binary<Op: binop>() {
+    expand jit_bit_unpack;
+    let result32 = binop Op(lhs32, rhs32) : bits<32>;
+    expand jit_bit_result;
+}
+template jit_bit_shift<Op: binop>() {
+    expand jit_bit_unpack;
+    let count_mask = const 31 : bits<32>;
+    let count32 = binop and(rhs32, count_mask) : bits<32>;
+    let result32 = binop Op(lhs32, count32) : bits<32>;
+    expand jit_bit_result;
+}
+template jit_bit_not() {
+    expand unpack;
+    let bit_bias = const 4843621399236968448 : bits<64>;
+    let biased_lhs = fp_binop_ex add(lhs, bit_bias) : bits<64> round(static nearest);
+    let lhs32 = trunc(biased_lhs) : bits<32>;
+    let mask32 = const -1 : bits<32>;
+    let result32 = binop xor(lhs32, mask32) : bits<32>;
+    expand jit_bit_result;
+}
+program JIT_AND route "JIT_AND" = jit_bit_binary<and>();
+program JIT_OR route "JIT_OR" = jit_bit_binary<or>();
+program JIT_XOR route "JIT_XOR" = jit_bit_binary<xor>();
+program JIT_SHL route "JIT_SHL" = jit_bit_shift<shl>();
+program JIT_SHR route "JIT_SHR" = jit_bit_shift<lshr>();
+program JIT_SAR route "JIT_SAR" = jit_bit_shift<ashr>();
+program JIT_NOT route "JIT_NOT" = jit_bit_not();
+
+template mixed_add() {
+    expand mixed_unpack;
+    let result = fp_binop add(lhs, rhs) : bits<64>;
+    expand box_float;
+}
+program MIXED_ADD route "MIXED_ADD" = mixed_add();
+template mixed_sub() {
+    expand mixed_unpack;
+    let result = fp_binop sub(lhs, rhs) : bits<64>;
+    expand box_float;
+}
+program MIXED_SUB route "MIXED_SUB" = mixed_sub();
+template mixed_mul() {
+    expand mixed_unpack;
+    let result = fp_binop mul(lhs, rhs) : bits<64>;
+    expand box_float;
+}
+program MIXED_MUL route "MIXED_MUL" = mixed_mul();
+template mixed_div() {
+    expand mixed_unpack;
+    let result = fp_binop div(lhs, rhs) : bits<64>;
+    expand box_float;
+}
+program MIXED_DIV route "MIXED_DIV" = mixed_div();
+
+// A modern binary32 lua_Number converts integer operands directly to float.
+// Converting through binary64 first can double-round an i64 near a midpoint.
+fragment mixed32_unpack {
+    let boxed_lhs = read operand 1 : bits<128>;
+    let boxed_rhs = read operand 2 : bits<128>;
+    let lhs_payload = trunc(boxed_lhs) : bits<64>;
+    let rhs_payload = trunc(boxed_rhs) : bits<64>;
+    static if operand_imm_bit(4, 0) { let lhs = int_to_fp signed(lhs_payload) : bits<32>; }
+    else { let lhs = fp_convert(lhs_payload) from bits<64> to bits<32>; }
+    static if operand_imm_bit(4, 1) { let rhs = int_to_fp signed(rhs_payload) : bits<32>; }
+    else { let rhs = fp_convert(rhs_payload) from bits<64> to bits<32>; }
+}
+template mixed32_add() {
+    expand mixed32_unpack;
+    let narrow = fp_binop add(lhs, rhs) : bits<32>;
+    expand float32_box;
+}
+template mixed32_sub() {
+    expand mixed32_unpack;
+    let narrow = fp_binop sub(lhs, rhs) : bits<32>;
+    expand float32_box;
+}
+template mixed32_mul() {
+    expand mixed32_unpack;
+    let narrow = fp_binop mul(lhs, rhs) : bits<32>;
+    expand float32_box;
+}
+template mixed32_div() {
+    expand mixed32_unpack;
+    let narrow = fp_binop div(lhs, rhs) : bits<32>;
+    expand float32_box;
+}
+program MIXED32_ADD route "MIXED32_ADD" = mixed32_add();
+program MIXED32_SUB route "MIXED32_SUB" = mixed32_sub();
+program MIXED32_MUL route "MIXED32_MUL" = mixed32_mul();
+program MIXED32_DIV route "MIXED32_DIV" = mixed32_div();
+template mixed32_mod() {
+    expand mixed32_unpack;
+    expand float32_modulo;
+}
+template mixed32_floor_div() {
+    expand mixed32_unpack;
+    let quotient = fp_binop div(lhs, rhs) : bits<32>;
+    let narrow = fp_unop_ex round(quotient) : bits<32> round(static down);
+    expand float32_box;
+}
+program MIXED32_MOD route "MIXED32_MOD" = mixed32_mod();
+program MIXED32_FLOOR_DIV route "MIXED32_FLOOR_DIV" = mixed32_floor_div();
+fragment power_dispatch32 {
+    let base_wide = zext(lhs) : bits<128>;
+    let exponent_wide = zext(rhs) : bits<128>;
+    let power_shift = const 64 : bits<128>;
+    let high = binop shl(exponent_wide, power_shift) : bits<128>;
+    let saved = binop or(base_wide, high) : bits<128>;
+    write reg LUA_POWER_TEMP <- saved : bits<128>;
+    let two = const 1073741824 : bits<32>;
+    let square = fp_compare oeq(rhs, two) : bits<32>;
+    let selector = zext(square) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(5));
+        default to direct(imm_of_operand(6));
+    }
+}
+fragment power_saved32 {
+    let saved = read reg LUA_POWER_TEMP : bits<128>;
+    let lhs = trunc(saved) : bits<32>;
+    let power_shift = const 64 : bits<128>;
+    let high = binop lshr(saved, power_shift) : bits<128>;
+    let rhs = trunc(high) : bits<32>;
+}
+template power_square32() {
+    expand power_saved32;
+    let narrow = fp_binop mul(lhs, lhs) : bits<32>;
+    expand float32_box;
+}
+template power_library32() {
+    expand power_saved32;
+    opaque (narrow) = number_power32(lhs, rhs) : bits<32>;
+    expand float32_box;
+}
+template float32_modern_power() {
+    expand float32_unpack;
+    static if operand_imm_bit(7, 0) { expand power_dispatch32; }
+    else {
+        opaque (narrow) = number_power32(lhs, rhs) : bits<32>;
+        expand float32_box;
+    }
+}
+template mixed32_modern_power() {
+    expand mixed32_unpack;
+    static if operand_imm_bit(7, 0) { expand power_dispatch32; }
+    else {
+        opaque (narrow) = number_power32(lhs, rhs) : bits<32>;
+        expand float32_box;
+    }
+}
+program POWER_SQUARE32 route "POWER_SQUARE32" = power_square32();
+program POWER_LIBRARY32 route "POWER_LIBRARY32" = power_library32();
+program FLOAT32_MODERN_POW route "FLOAT32_MODERN_POW" = float32_modern_power();
+program MIXED32_MODERN_POW route "MIXED32_MODERN_POW" = mixed32_modern_power();
+template int_eq() {
+    expand unpack;
+    let result = cmp eq(lhs, rhs);
+    expand compare_continue;
+}
+program INT_EQ route "INT_EQ" = int_eq();
+
+template raw_eq() {
+    let lhs = read operand 1 : bits<128>;
+    let rhs = read operand 2 : bits<128>;
+    let result = cmp eq(lhs, rhs);
+    expand compare_continue;
+}
+program RAW_EQ route "RAW_EQ" = raw_eq();
+
+opaque intrinsic compare_object {
+    identity: "lua.runtime.compare";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value, value);
+    outputs: (predicate unknown);
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+opaque intrinsic comparison_constant {
+    identity: "lua.runtime.constant";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+template object_compare_guard() {
+    expand unpack;
+    let tag_shift = const 64 : bits<128>;
+    let lhs_tag = binop lshr(boxed_lhs, tag_shift) : bits<128>;
+    let rhs_tag = binop lshr(boxed_rhs, tag_shift) : bits<128>;
+    let last_tag = const 8 : bits<128>;
+    let lhs_known = cmp ule(lhs_tag, last_tag);
+    let rhs_known = cmp ule(rhs_tag, last_tag);
+    let int_tag = const 2 : bits<128>;
+    let float_tag = const 3 : bits<128>;
+    let lhs_int = cmp eq(lhs_tag, int_tag);
+    let rhs_int = cmp eq(rhs_tag, int_tag);
+    let lhs_float = cmp eq(lhs_tag, float_tag);
+    let rhs_float = cmp eq(rhs_tag, float_tag);
+    let lhs_number = binop or(lhs_int, lhs_float) : bits<1>;
+    let rhs_number = binop or(rhs_int, rhs_float) : bits<1>;
+    let both_number = binop and(lhs_number, rhs_number) : bits<1>;
+    let not_numbers = unop not(both_number) : bits<1>;
+    let known = binop and(lhs_known, rhs_known) : bits<1>;
+    let supported = binop and(known, not_numbers) : bits<1>;
+    let selector = zext(supported) : bits<8>;
+    switch selector : bits<8> {
+        case 1 to direct(imm_of_operand(3));
+        default to direct(imm_of_operand(4));
+    }
+}
+program OBJECT_COMPARE_GUARD route "OBJECT_COMPARE_GUARD" = object_compare_guard();
+template object_comparison(op: width) {
+    let prototype = read operand 6 : bits<64>;
+    let left_source = read operand 1 : bits<128>;
+    static if operand_imm_bit(7, 0) {
+        let left_index = trunc(left_source) : bits<64>;
+        opaque (lhs) = comparison_constant(prototype, left_index) : bits<128>;
+    } else {
+        let lhs = binop or(left_source, left_source) : bits<128>;
+    }
+    let right_source = read operand 2 : bits<128>;
+    static if operand_imm_bit(7, 1) {
+        let right_index = trunc(right_source) : bits<64>;
+        opaque (rhs) = comparison_constant(prototype, right_index) : bits<128>;
+    } else {
+        let rhs = binop or(right_source, right_source) : bits<128>;
+    }
+    let operation = const op : bits<64>;
+    opaque (result) = compare_object(operation, lhs, rhs) : bits<1>;
+    expand compare_continue;
+}
+program OBJECT_EQ route "OBJECT_EQ" = object_comparison(0);
+program OBJECT_LT route "OBJECT_LT" = object_comparison(1);
+program OBJECT_LE route "OBJECT_LE" = object_comparison(2);
+program OBJECT_GT route "OBJECT_GT" = object_comparison(3);
+program OBJECT_GE route "OBJECT_GE" = object_comparison(4);
+template float_eq() {
+    expand unpack;
+    let result = fp_compare oeq(lhs, rhs) : bits<64>;
+    expand compare_continue;
+}
+program FLOAT_EQ route "FLOAT_EQ" = float_eq();
+template float32_eq() {
+    expand float32_unpack;
+    let result = fp_compare oeq(lhs, rhs) : bits<32>;
+    expand compare_continue;
+}
+program FLOAT32_EQ route "FLOAT32_EQ" = float32_eq();
+template mixed_eq() { expand mixed_comparison_dispatch; }
+program MIXED_EQ route "MIXED_EQ" = mixed_eq();
+template int_lt() {
+    expand unpack;
+    let result = cmp slt(lhs, rhs);
+    expand compare_continue;
+}
+program INT_LT route "INT_LT" = int_lt();
+template float_lt() {
+    expand unpack;
+    let result = fp_compare olt(lhs, rhs) : bits<64>;
+    expand compare_continue;
+}
+program FLOAT_LT route "FLOAT_LT" = float_lt();
+template float32_lt() {
+    expand float32_unpack;
+    let result = fp_compare olt(lhs, rhs) : bits<32>;
+    expand compare_continue;
+}
+program FLOAT32_LT route "FLOAT32_LT" = float32_lt();
+template mixed_lt() { expand mixed_comparison_dispatch; }
+program MIXED_LT route "MIXED_LT" = mixed_lt();
+template int_le() {
+    expand unpack;
+    let result = cmp sle(lhs, rhs);
+    expand compare_continue;
+}
+program INT_LE route "INT_LE" = int_le();
+template float_le() {
+    expand unpack;
+    let result = fp_compare ole(lhs, rhs) : bits<64>;
+    expand compare_continue;
+}
+program FLOAT_LE route "FLOAT_LE" = float_le();
+template float32_le() {
+    expand float32_unpack;
+    let result = fp_compare ole(lhs, rhs) : bits<32>;
+    expand compare_continue;
+}
+program FLOAT32_LE route "FLOAT32_LE" = float32_le();
+template float32_gt() {
+    expand float32_unpack;
+    let result = fp_compare ogt(lhs, rhs) : bits<32>;
+    expand compare_continue;
+}
+program FLOAT32_GT route "FLOAT32_GT" = float32_gt();
+template float32_ge() {
+    expand float32_unpack;
+    let result = fp_compare oge(lhs, rhs) : bits<32>;
+    expand compare_continue;
+}
+program FLOAT32_GE route "FLOAT32_GE" = float32_ge();
+template mixed_le() { expand mixed_comparison_dispatch; }
+program MIXED_LE route "MIXED_LE" = mixed_le();
+template int_gt() {
+    expand unpack;
+    let result = cmp sgt(lhs, rhs);
+    expand compare_continue;
+}
+program INT_GT route "INT_GT" = int_gt();
+template float_gt() {
+    expand unpack;
+    let result = fp_compare ogt(lhs, rhs) : bits<64>;
+    expand compare_continue;
+}
+program FLOAT_GT route "FLOAT_GT" = float_gt();
+template mixed_gt() { expand mixed_comparison_dispatch; }
+program MIXED_GT route "MIXED_GT" = mixed_gt();
+template int_ge() {
+    expand unpack;
+    let result = cmp sge(lhs, rhs);
+    expand compare_continue;
+}
+program INT_GE route "INT_GE" = int_ge();
+template float_ge() {
+    expand unpack;
+    let result = fp_compare oge(lhs, rhs) : bits<64>;
+    expand compare_continue;
+}
+program FLOAT_GE route "FLOAT_GE" = float_ge();
+template mixed_ge() { expand mixed_comparison_dispatch; }
+program MIXED_GE route "MIXED_GE" = mixed_ge();

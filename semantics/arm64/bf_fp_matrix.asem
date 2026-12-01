@@ -1,0 +1,339 @@
+language asem 1.0;
+module arm64.bf_fp_matrix;
+import "sve_common.asem";
+import "fp_common.asem";
+
+// Dense FP matrix multiply-accumulate (AdvSIMD FMMLA F16/F16F32, SVE FMMLA
+// F16/F16F32/F32/F64, SVE BFMMLA with BF16 accumulation) and AdvSIMD FDOT
+// (FP16 to FP32, vector and indexed), with explicit rounding stages.
+// Half-to-single uses FPDot per pair before the final additions; ordinary
+// matrices multiply both products separately. Whole matrix segments
+// determine the active extent, including zero partial tails at
+// non-power-of-two vector lengths.
+
+// Source width, destination width, kind (0 fixed, 1 SVE, 2 fixed F16F32DOT,
+// 3 non-streaming SVE_B16MM) and PSTATE.SM. Returns VL in bits after the
+// FP/AdvSIMD or CheckNonStreamingSVEEnabled access check and the
+// F16MM/F16F32MM/F32MM/F64MM optional-feature checks; may deliver access traps.
+opaque intrinsic matrix_access {
+    identity: "aarch64.fp.matrix.access";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// FPCR and two packed FP16 pairs (u32) -> u64 (FP32 result, ARM status).
+// Exact FPDot with isbfloat16=false: clear AHP, apply the FP16 input controls,
+// classify all four inputs in FPDot order and round the fused pair once.
+// Pure and non-trapping; its status is delivered at the architectural boundary.
+opaque intrinsic half_dot {
+    identity: "aarch64.fp.half.dot";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+// VL, source/destination width, effective FPCR, the raw old destination and
+// sources, then four 4096-bit stage traces (product/dot0, product/dot1,
+// add(product0, product1), add(accumulator, sum)). Only complete segments
+// contribute. Delivers guest exceptions in element/stage order before commit.
+opaque intrinsic matrix_effects {
+    identity: "aarch64.fp.matrix.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, registers, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// As matrix_effects, for FDOT (FP16 pairs to FP32).
+opaque intrinsic half_dot_effects {
+    identity: "aarch64.fp.half.dot.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, registers, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// As matrix_effects, for BFMMLA with BF16 accumulation.
+opaque intrinsic bfloat_matrix_effects {
+    identity: "aarch64.bfloat.matrix.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, registers, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// One BF16 operation (`selector`: 0 BFAdd, 2 BFMul) of `lhs` and `rhs`.
+fragment bfloat_step(selector: const, lhs: value, rhs: value, accumulator: value, fpcr: value) -> (result, status) {
+    let operation = const selector : bits<8>;
+    let flags = const 0 : bits<16>;
+    let a = snapshot(lhs) : bits<16>;
+    let b = snapshot(rhs) : bits<16>;
+    opaque (packed) = bfloat_operation(operation, flags, fpcr, accumulator, a, b) : bits<64>;
+    let value = trunc(packed) : bits<16>;
+    let status = vec_extract(packed, 1) : bits<32>;
+    let result = snapshot(value) : bits<16>;
+}
+
+// One product stage: FPDot of two packed FP16 pairs (widening), a BF16
+// multiply (BFMMLA) or an IEEE multiply rounded under FPCR.
+fragment product(a: value, b: value, accumulator: value, fpcr: value) -> (out, status) {
+    static if widening {
+        opaque (packed) = half_dot(fpcr, a, b) : bits<64>;
+        let out = trunc(packed) : bits<32>;
+        let status = vec_extract(packed, 1) : bits<32>;
+    } else {
+        static if bfloat {
+            expand bfloat_step(2, a, b, accumulator, fpcr) -> (out, status);
+        } else {
+            let out = fp_binop_ex mul(a, b) : bits<elem_bits> round(control_reg FPCR) status(status);
+        }
+    }
+}
+
+// Record one stage's status for an element of a complete segment. IEEE
+// status from an `_ex` operation is repacked into the ARM layout (IDC to bit
+// 7); `arm` statuses from a primitive are already in it.
+fragment stage_trace(status: value, in_segment: value, trace: value, arm: const) {
+    static if arm {
+        let record = snapshot(status) : bits<32>;
+    } else {
+        let field = const 31 : bits<32>;
+        let record = binop and(status, field) : bits<32>;
+        let field = const 32 : bits<32>;
+        let denormal = binop and(status, field) : bits<32>;
+        let field = const 2 : bits<32>;
+        let denormal = binop shl(denormal, field) : bits<32>;
+        let record = binop or(record, denormal) : bits<32>;
+    }
+    let field = const 0 : bits<32>;
+    let record = select(in_segment, record, field);
+    let trace = vec_insert(trace, record, lane);
+}
+
+// ebits/source_bits: destination/source element widths; fixed: an AdvSIMD form
+// (128-bit V registers, fixed_bits active); storage: register storage width
+// (128 or 2048); kind: the access-check kind;
+// group: elements per matrix segment (1 for FDOT); pick_bits: the width an
+// operand element is extracted at (a packed FP16 pair is 32 bits); widening:
+// FP16 products accumulated into FP32 through FPDot; bfloat: BFMMLA;
+// dot: FDOT; indexed: FDOT by element (operand 2's decoded lane).
+template fmmla(ebits: width, source_bits: width, fixed: width, fixed_bits: width, storage: width, kind: width,
+               group: width, pick_bits: width, widening: width, bfloat: width,
+               dot: width, indexed: width)
+               @identity("aarch64.fp.matrix") @no_hoist {
+    let size = const source_bits : bits<16>;
+    let dest_size = const ebits : bits<16>;
+    let access = const kind : bits<8>;
+    let streaming = read reg SM : bits<1>;
+    opaque (vl) = matrix_access(size, dest_size, access, streaming) : bits<16>;
+    static if fixed {
+        let vl = const fixed_bits : bits<16>;
+    } else {
+        let size = const 128 : bits<16>;
+        let vl = binop umax(vl, size) : bits<16>;
+        let size = const 2048 : bits<16>;
+        let vl = binop umin(vl, size) : bits<16>;
+    }
+    // A vector length shorter than one matrix segment is UNDEFINED.
+    let size = const lit(mul(ebits, group)) : bits<16>;
+    let short = cmp ult(vl, size);
+    fault UNDEFINED when short;
+    let segment_elements = binop udiv(vl, size) : bits<16>;
+    let size = const group : bits<16>;
+    let segment_elements = binop mul(segment_elements, size) : bits<16>;
+    let size = const ebits : bits<16>;
+    let elements = binop udiv(vl, size) : bits<16>;
+    let raw_fpcr = read reg FPCR : bits<32>;
+    opaque (raw_fpcr) = bfloat_controls(raw_fpcr) : bits<32>;
+    let first = read operand 1 : bits<storage>;
+    let second = read operand 2 : bits<storage>;
+    let dest = read operand 0 : bits<storage>;
+    let result = snapshot(dest) : bits<storage>;
+    let zero_element = const 0 : bits<ebits>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 0x5356_455a_4552_4f55 : bits<1>;
+    let product0_trace = const 0 : bits<4096>;
+    let product1_trace = const 0 : bits<4096>;
+    let sum_trace = const 0 : bits<4096>;
+    let accumulate_trace = const 0 : bits<4096>;
+    // Element extraction always works on 2048-bit storage.
+    static if fixed {
+        let wide = const 0 : bits<2048>;
+        let wide = vec_insert(wide, first, 0);
+        let first = snapshot(wide) : bits<2048>;
+        let wide = const 0 : bits<2048>;
+        let wide = vec_insert(wide, second, 0);
+        let second = snapshot(wide) : bits<2048>;
+    }
+    static for lane in 0 .. lit(div(storage, ebits)) {
+        let index = const lane : bits<16>;
+        let in_vl = cmp ult(index, elements);
+        let in_segment = cmp ult(index, segment_elements);
+        let accumulator = vec_extract(dest, lane) : bits<elem_bits>;
+        // Row i of the first source times column j of the second (both
+        // stored row-major as 2x2 segments), pair 0 then pair 1.
+        static if dot {
+            let position = const lane : bits<16>;
+            expand sve_dynamic_element_compact(first, position, pick_bits) -> (a);
+            static if indexed {
+                let position = const operand_lane(2) : bits<16>;
+                expand sve_dynamic_element_compact(second, position, pick_bits) -> (b);
+            } else {
+                let position = const lane : bits<16>;
+                expand sve_dynamic_element_compact(second, position, pick_bits) -> (b);
+            }
+            expand product(a, b, accumulator, raw_fpcr) -> (product0, status);
+            expand stage_trace(status, in_segment, product0_trace, 1);
+        } else {
+            let position = const add(add(mul(div(lane, 4), 4), mul(and(div(lane, 2), 1), 2)), 0) : bits<16>;
+            expand sve_dynamic_element_compact(first, position, pick_bits) -> (a);
+            let position = const add(add(mul(div(lane, 4), 4), mul(and(lane, 1), 2)), 0) : bits<16>;
+            expand sve_dynamic_element_compact(second, position, pick_bits) -> (b);
+            expand product(a, b, accumulator, raw_fpcr) -> (product0, status);
+            expand stage_trace(status, in_segment, product0_trace, lit(add(widening, bfloat)));
+            let position = const add(add(mul(div(lane, 4), 4), mul(and(div(lane, 2), 1), 2)), 1) : bits<16>;
+            expand sve_dynamic_element_compact(first, position, pick_bits) -> (a);
+            let position = const add(add(mul(div(lane, 4), 4), mul(and(lane, 1), 2)), 1) : bits<16>;
+            expand sve_dynamic_element_compact(second, position, pick_bits) -> (b);
+            expand product(a, b, accumulator, raw_fpcr) -> (product1, status);
+            expand stage_trace(status, in_segment, product1_trace, lit(add(widening, bfloat)));
+            static if bfloat {
+                expand bfloat_step(0, product0, product1, accumulator, raw_fpcr) -> (sum, status);
+            } else {
+                let sum = fp_binop_ex add(product0, product1) : bits<elem_bits> round(control_reg FPCR) status(status);
+            }
+            expand stage_trace(status, in_segment, sum_trace, bfloat);
+        }
+        static if bfloat {
+            expand bfloat_step(0, accumulator, sum, accumulator, raw_fpcr) -> (total, status);
+        } else {
+            static if dot {
+                let total = fp_binop_ex add(accumulator, product0) : bits<elem_bits> round(control_reg FPCR) status(status);
+            } else {
+                let total = fp_binop_ex add(accumulator, sum) : bits<elem_bits> round(control_reg FPCR) status(status);
+            }
+        }
+        expand stage_trace(status, in_segment, accumulate_trace, bfloat);
+        // Elements beyond the last complete segment are zero; SVE elements
+        // beyond VL are zero or kept; fixed forms zero the upper V bits.
+        let total = select(in_segment, total, zero_element);
+        let beyond = vec_extract(dest, lane) : bits<elem_bits>;
+        static if fixed {
+            let beyond = const 0 : bits<ebits>;
+        } else {
+            let beyond = select(zero_upper, zero_element, beyond);
+        }
+        let total = select(in_vl, total, beyond);
+        let result = vec_insert(result, total, lane);
+    }
+    let size = const source_bits : bits<16>;
+    let dest_size = const ebits : bits<16>;
+    static if dot {
+        opaque (exceptions) = half_dot_effects(vl, size, dest_size, raw_fpcr, dest, first, second, product0_trace, product1_trace, sum_trace, accumulate_trace) : bits<32>;
+    } else {
+        static if bfloat {
+            opaque (exceptions) = bfloat_matrix_effects(vl, size, dest_size, raw_fpcr, dest, first, second, product0_trace, product1_trace, sum_trace, accumulate_trace) : bits<32>;
+        } else {
+            opaque (exceptions) = matrix_effects(vl, size, dest_size, raw_fpcr, dest, first, second, product0_trace, product1_trace, sum_trace, accumulate_trace) : bits<32>;
+        }
+    }
+    let fpsr = read reg FPSR : bits<32>;
+    let fpsr = binop or(fpsr, exceptions) : bits<32>;
+    write reg FPSR <- fpsr : bits<32>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program FMMLA_8H route "FMMLA.8h" = fmmla(16, 16, 1, 128, 128, 0, 4, 16, 0, 0, 0, 0);
+program FMMLA_4S_H route "FMMLA.4s.h" = fmmla(32, 16, 1, 128, 128, 0, 4, 32, 1, 0, 0, 0);
+program FMMLA_SVE_H route "FMMLA.sve.h" = fmmla(16, 16, 0, 0, 2048, 1, 4, 16, 0, 0, 0, 0);
+program FMMLA_SVE_S_H route "FMMLA.sve.s.h" = fmmla(32, 16, 0, 0, 2048, 1, 4, 32, 1, 0, 0, 0);
+program FMMLA_SVE_S route "FMMLA.sve.s" = fmmla(32, 32, 0, 0, 2048, 1, 4, 32, 0, 0, 0, 0);
+program FMMLA_SVE_D route "FMMLA.sve.d" = fmmla(64, 64, 0, 0, 2048, 1, 4, 64, 0, 0, 0, 0);
+program BFMMLA_SVE_H route "BFMMLA.sve.h" = fmmla(16, 16, 0, 0, 2048, 3, 4, 16, 0, 1, 0, 0);
+program FDOT_2S route "FDOT.2s" = fmmla(32, 16, 1, 64, 128, 2, 1, 32, 1, 0, 1, 0);
+program FDOT_2S_IDX route "FDOT.2s.idx" = fmmla(32, 16, 1, 64, 128, 2, 1, 32, 1, 0, 1, 1);
+program FDOT_4S route "FDOT.4s" = fmmla(32, 16, 1, 128, 128, 2, 1, 32, 1, 0, 1, 0);
+program FDOT_4S_IDX route "FDOT.4s.idx" = fmmla(32, 16, 1, 128, 128, 2, 1, 32, 1, 0, 1, 1);

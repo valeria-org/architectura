@@ -1,0 +1,351 @@
+language asem 1.0;
+module x86.padlock_rng;
+import "registers.asem";
+import "choices.asem";
+
+// VIA PadLock / Zhaoxin random number generator: XSTORE, REP XSTORE
+// (`0F A7 C0`, iced `Xstore_16/_32/_64`), and Zhaoxin REP XRNG2
+// (`F3 0F A7 F8`, iced `Xstore_alt_16/_32/_64`).
+//
+// Sources: VIA PadLock Programming Guide rev 1.66 (2005), chapter 2; Zhaoxin
+// "Padlock Instruction Set Reference" (binutils, 2024), section 1.
+//
+// The random bytes themselves are an `entropy` choice and whether the RNG
+// hardware has a full 8-byte accumulation buffer is an `environment` choice,
+// exactly as RDRAND's availability is. Everything the instruction does with
+// them -- which bytes are stored where, the byte count, the pointer and count
+// updates -- is modelled exactly:
+//
+//   * VIA XSTORE: when fewer than 8 bytes are available nothing is stored and
+//     the count is 0; otherwise EDX[1:0] = 0/1/2/3 performs one 8-byte (as two
+//     4-byte stores) or one 4-byte store holding 8/4/2/1 random bytes, the
+//     remaining bytes of a 4-byte store being zero. The random bytes occupy
+//     the low addresses: the guide's REP XSTORE concatenates successive stores
+//     by advancing EDI by the random-byte count, which is only a contiguous
+//     string if the zero padding is above them. EAX[31:5] is a copy of MSR
+//     0x110B[31:5] (an environment value: it is RNG configuration and its
+//     reserved bits are "undefined and unpredictable") and EAX[4:0] the count.
+//     EDI advances by the count (DF has no effect). EDX is not modified.
+//   * VIA REP XSTORE: an internal loop of XSTOREs until ECX bytes are stored;
+//     ECX/EDI advance by the random bytes each internal XSTORE contributes,
+//     so the last store may write up to seven bytes beyond the request, as
+//     the guide warns. EAX holds the status word with BCNT undefined
+//     (`unspecified`). With ECX = 0 no internal XSTORE runs and the guide
+//     states nothing about EAX, so it is `unspecified` too.
+//   * Zhaoxin: XSTORE stores up to 16 random bytes and returns their count in
+//     EAX; REP XSTORE and REP XRNG2 store exactly ECX random bytes; all three
+//     leave EDX[1:0] and clear EDX[31:2]; EDI advances by the bytes stored and
+//     REP forms clear ECX. The reference does not list EAX as an output of the
+//     REP forms, so it is unchanged. The store granularity is not documented,
+//     so the model stores byte by byte; only the fault granularity of a store
+//     that straddles a page can differ from hardware.
+//
+// The two vendors document different XSTORE contracts for the same encoding,
+// so which one the processor implements is an `implementation_defined`
+// machine-profile choice (key 9393). REP XRNG2 exists only on Zhaoxin.
+//
+// RNG absent/disabled (CPUID C000_0001 EDX[2]/[3], MSR 0x110B bit 6, or
+// CR4.OSFXSR clear) raises #UD. That configuration is not neutral machine
+// state here, so it is an environment choice guarding the fault.
+
+fault RNG_UNAVAILABLE = "#UD" trigger undefined class fault;
+
+// One internal XSTORE of the REP loop (both vendors), clamped to the bytes
+// still requested.
+subprogram XSTORE_REP_BODY {
+    let zhaoxin = choose PADLOCK_ZHAOXIN_VARIANT;
+    let via = unop not(zhaoxin) : bits<1>;
+    let rdi = read reg RDI : bits<addr_width>;
+    let rcx = read reg RCX : bits<addr_width>;
+    let rdx = read reg RDX : bits<32>;
+    let quality_mask = const 3 : bits<32>;
+    let quality = binop and(rdx, quality_mask) : bits<32>;
+    let zero32 = const 0 : bits<32>;
+    let one32 = const 1 : bits<32>;
+    let two32 = const 2 : bits<32>;
+    let q0 = cmp eq(quality, zero32);
+    let q1 = cmp eq(quality, one32);
+    let q2 = cmp eq(quality, two32);
+    let available = choose environment : bits<1>;
+    let entropy = choose entropy : bits<64>;
+    let low_word = trunc(entropy) : bits<32>;
+    let shift32 = const 32 : bits<64>;
+    let high_wide = binop lshr(entropy, shift32) : bits<64>;
+    let high_word = trunc(high_wide) : bits<32>;
+    let two_byte_mask = const 65535 : bits<32>;
+    let one_byte_mask = const 255 : bits<32>;
+    let two_bytes = binop and(low_word, two_byte_mask) : bits<32>;
+    let one_byte = binop and(low_word, one_byte_mask) : bits<32>;
+    let narrow_word = select(q2, two_bytes, one_byte);
+    let wide_quality = binop or(q0, q1) : bits<1>;
+    let first_word = select(wide_quality, low_word, narrow_word);
+    let via_store = binop and(via, available) : bits<1>;
+    store_cond(rdi, first_word, via_store);
+    let second_store = binop and(via_store, q0) : bits<1>;
+    let four = const 4 : bits<addr_width>;
+    let second_address = binop add(rdi, four) : bits<addr_width>;
+    store_cond(second_address, high_word, second_store);
+    let rate8 = const 8 : bits<addr_width>;
+    let rate4 = const 4 : bits<addr_width>;
+    let rate2 = const 2 : bits<addr_width>;
+    let rate1 = const 1 : bits<addr_width>;
+    let rate_low = select(q2, rate2, rate1);
+    let rate_mid = select(q1, rate4, rate_low);
+    let rate = select(q0, rate8, rate_mid);
+    let none = const 0 : bits<addr_width>;
+    let via_count = select(available, rate, none);
+    let random_byte = trunc(entropy) : bits<8>;
+    store_cond(rdi, random_byte, zhaoxin);
+    let produced = select(zhaoxin, rate1, via_count);
+    let taken = binop umin(produced, rcx) : bits<addr_width>;
+    let next_rdi = binop add(rdi, taken) : bits<addr_width>;
+    write reg RDI <- next_rdi : bits<addr_width>;
+    let next_rcx = binop sub(rcx, taken) : bits<addr_width>;
+    write reg RCX <- next_rcx : bits<addr_width>;
+    finish fallthrough;
+}
+
+subprogram RNG_COUNT_LATCH {
+    let count = read reg RCX : bits<addr_width>;
+    let zero = const 0 : bits<addr_width>;
+    let nonzero = cmp ne(count, zero);
+    finish loop_latch nonzero;
+}
+
+// One byte of REP XRNG2.
+subprogram XRNG2_BODY {
+    let rdi = read reg RDI : bits<addr_width>;
+    let rcx = read reg RCX : bits<addr_width>;
+    let random_byte = choose entropy : bits<8>;
+    store(rdi, random_byte);
+    let one = const 1 : bits<addr_width>;
+    let next_rdi = binop add(rdi, one) : bits<addr_width>;
+    write reg RDI <- next_rdi : bits<addr_width>;
+    let next_rcx = binop sub(rcx, one) : bits<addr_width>;
+    write reg RCX <- next_rcx : bits<addr_width>;
+    finish fallthrough;
+}
+
+template xstore() {
+    let unavailable = choose environment : bits<1>;
+    fault RNG_UNAVAILABLE when unavailable;
+    let zhaoxin = choose PADLOCK_ZHAOXIN_VARIANT;
+    let rdx = read reg RDX : bits<32>;
+    let quality_mask = const 3 : bits<32>;
+    let quality = binop and(rdx, quality_mask) : bits<32>;
+    // Zhaoxin clears EDX[31:2]; VIA leaves EDX alone.
+    let next_rdx = select(zhaoxin, quality, rdx);
+    let rax = read reg RAX : bits<32>;
+    let msr_status = choose environment : bits<32>;
+    let status_mask = const 4294967264 : bits<32>;
+    let status_high = binop and(msr_status, status_mask) : bits<32>;
+    static if has_rep_prefix {
+        let rcx = read reg RCX : bits<addr_width>;
+        let zero = const 0 : bits<addr_width>;
+        let nonzero = cmp ne(rcx, zero);
+        let undefined_count = choose unspecified : bits<32>;
+        let count_mask = const 31 : bits<32>;
+        let undefined_bcnt = binop and(undefined_count, count_mask) : bits<32>;
+        let rep_status = binop or(status_high, undefined_bcnt) : bits<32>;
+        let empty_status = choose unspecified : bits<32>;
+        let via_eax = select(nonzero, rep_status, empty_status);
+        let next_rax = select(zhaoxin, rax, via_eax);
+        write reg RDX <- next_rdx : bits<32>;
+        write reg RAX <- next_rax : bits<32>;
+        finish rep nonzero body XSTORE_REP_BODY latch RNG_COUNT_LATCH;
+    } else {
+        let rdi = read reg RDI : bits<addr_width>;
+        let via = unop not(zhaoxin) : bits<1>;
+        // VIA: one XSTORE.
+        let zero32 = const 0 : bits<32>;
+        let one32 = const 1 : bits<32>;
+        let two32 = const 2 : bits<32>;
+        let q0 = cmp eq(quality, zero32);
+        let q1 = cmp eq(quality, one32);
+        let q2 = cmp eq(quality, two32);
+        let available = choose environment : bits<1>;
+        let entropy = choose entropy : bits<128>;
+        let low_word = trunc(entropy) : bits<32>;
+        let high_word = vec_extract(entropy, 1) : bits<32>;
+        let two_byte_mask = const 65535 : bits<32>;
+        let one_byte_mask = const 255 : bits<32>;
+        let two_bytes = binop and(low_word, two_byte_mask) : bits<32>;
+        let one_byte = binop and(low_word, one_byte_mask) : bits<32>;
+        let narrow_word = select(q2, two_bytes, one_byte);
+        let wide_quality = binop or(q0, q1) : bits<1>;
+        let first_word = select(wide_quality, low_word, narrow_word);
+        let via_store = binop and(via, available) : bits<1>;
+        store_cond(rdi, first_word, via_store);
+        let second_store = binop and(via_store, q0) : bits<1>;
+        let four = const 4 : bits<addr_width>;
+        let second_address = binop add(rdi, four) : bits<addr_width>;
+        store_cond(second_address, high_word, second_store);
+        let rate8 = const 8 : bits<32>;
+        let rate4 = const 4 : bits<32>;
+        let rate2 = const 2 : bits<32>;
+        let rate1 = const 1 : bits<32>;
+        let rate_low = select(q2, rate2, rate1);
+        let rate_mid = select(q1, rate4, rate_low);
+        let rate = select(q0, rate8, rate_mid);
+        let via_count = select(available, rate, zero32);
+        let via_eax = binop or(status_high, via_count) : bits<32>;
+        // Zhaoxin: up to 16 random bytes, count returned in EAX.
+        let requested = choose environment : bits<32>;
+        let sixteen = const 16 : bits<32>;
+        let zx_count = binop umin(requested, sixteen) : bits<32>;
+        static for lane in 0 .. 16 {
+            let lane_index = const lane : bits<32>;
+            let in_count = cmp ult(lane_index, zx_count);
+            let lane_store = binop and(zhaoxin, in_count) : bits<1>;
+            let lane_offset = const lane : bits<addr_width>;
+            let lane_address = binop add(rdi, lane_offset) : bits<addr_width>;
+            let lane_byte = vec_extract(entropy, lane) : bits<8>;
+            store_cond(lane_address, lane_byte, lane_store);
+        }
+        let count = select(zhaoxin, zx_count, via_count);
+        let next_rax = select(zhaoxin, zx_count, via_eax);
+        write reg RDX <- next_rdx : bits<32>;
+        write reg RAX <- next_rax : bits<32>;
+        let advance = vec_resize unsigned(count) from(32) lanes(addr_width, 1);
+        let next_rdi = binop add(rdi, advance) : bits<addr_width>;
+        write reg RDI <- next_rdi : bits<addr_width>;
+        finish fallthrough;
+    }
+}
+
+template xrng2() {
+    let unavailable = choose environment : bits<1>;
+    fault RNG_UNAVAILABLE when unavailable;
+    let rdx = read reg RDX : bits<32>;
+    let quality_mask = const 3 : bits<32>;
+    let quality = binop and(rdx, quality_mask) : bits<32>;
+    write reg RDX <- quality : bits<32>;
+    let rcx = read reg RCX : bits<addr_width>;
+    let zero = const 0 : bits<addr_width>;
+    let nonzero = cmp ne(rcx, zero);
+    finish rep nonzero body XRNG2_BODY latch RNG_COUNT_LATCH;
+}
+
+program XSTORE route "XSTORE" = xstore();
+program XSTORE_ALT route "XSTORE_ALT" = xrng2();
+
+form XSTORE_16 for XSTORE {
+    decoder "Xstore_16";
+    family legacy;
+    modes(16, 32);
+    lowering entropy_read;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DEST" memory write;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form XSTORE_16_REP for XSTORE {
+    decoder "Xstore_16";
+    family legacy;
+    modes(16, 32);
+    lowering entropy_read;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DEST" memory write;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XSTORE_32 for XSTORE {
+    decoder "Xstore_32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering entropy_read;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DEST" memory write;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form XSTORE_32_REP for XSTORE {
+    decoder "Xstore_32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering entropy_read;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DEST" memory write;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XSTORE_64 for XSTORE {
+    decoder "Xstore_64";
+    family legacy;
+    modes(64);
+    lowering entropy_read;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DEST" memory write;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form XSTORE_64_REP for XSTORE {
+    decoder "Xstore_64";
+    family legacy;
+    modes(64);
+    lowering entropy_read;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DEST" memory write;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XSTORE_ALT_16 for XSTORE_ALT {
+    decoder "Xstore_alt_16";
+    family legacy;
+    modes(16, 32);
+    lowering entropy_read;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DEST" memory write;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XSTORE_ALT_32 for XSTORE_ALT {
+    decoder "Xstore_alt_32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering entropy_read;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DEST" memory write;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form XSTORE_ALT_64 for XSTORE_ALT {
+    decoder "Xstore_alt_64";
+    family legacy;
+    modes(64);
+    lowering entropy_read;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DEST" memory write;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep required;
+    prefix repne forbidden;
+}

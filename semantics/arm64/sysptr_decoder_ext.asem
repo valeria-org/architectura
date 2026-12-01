@@ -1,0 +1,262 @@
+language asem 1.0;
+module arm64.sysptr_decoder_ext;
+import "registers.asem";
+
+// Exact published forms the pinned decoder does not know, keyed by raw word:
+// SME2 `LDR`/`STR ZT0, [Xn|SP]` and FEAT_LRCPC3 `LDAP1`/`STL1 {Vt.D}[lane],
+// [Xn|SP]`. Operands are the encoding word, the base register and the
+// transferred register (ZT0 or Vt).
+//
+// `prepare` checks the access first (ZT0: SME2/ZT0 enablement from the
+// streaming and ZA state, then SP and 16-byte alignment when alignment is
+// enforced; lanes: AdvSIMD, LRCPC3 and FP access, then SP alignment) and
+// returns the checked base; it writes no register or memory. Each transfer
+// then names the exact byte offset from the base: ZT0 moves 64 single-byte,
+// little-endian accesses (a load commits ZT0 only after every byte has
+// succeeded; a store keeps its permitted partial visibility), a lane moves one
+// 64-bit ASIMDAcqRel access (acquire for the load, release for the store).
+// Address increment, permissions/PAN/tags, translation and endianness policy
+// stay with the guest. `archsem_arm64::decoder_extensions` selects the route.
+
+opaque intrinsic prepare {
+    identity: "aarch64.decoder_extension.memory.prepare";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic zt_byte_load {
+    identity: "aarch64.decoder_extension.memory.load";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: events {
+        event read {
+            address: none;
+            data: ();
+            result: output(0);
+            address_space: data;
+            address_width: exact(64);
+            data_width: exact(8);
+            endian: little;
+            class: normal_data;
+            volatility: non_volatile;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic zt_byte_store {
+    identity: "aarch64.decoder_extension.memory.store";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: none;
+            data: (input(3));
+            result: none;
+            address_space: data;
+            address_width: exact(64);
+            data_width: exact(8);
+            endian: little;
+            class: normal_data;
+            volatility: non_volatile;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic lane_acquire_load {
+    identity: "aarch64.decoder_extension.memory.load";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: events {
+        event read {
+            address: none;
+            data: ();
+            result: output(0);
+            address_space: data;
+            address_width: exact(64);
+            data_width: exact(64);
+            endian: unknown;
+            class: normal_data;
+            volatility: non_volatile;
+            ordering: acquire_per_location;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic lane_release_store {
+    identity: "aarch64.decoder_extension.memory.store";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: none;
+            data: (input(3));
+            result: none;
+            address_space: data;
+            address_width: exact(64);
+            data_width: exact(64);
+            endian: unknown;
+            class: normal_data;
+            volatility: non_volatile;
+            ordering: release;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// Word, base and the streaming/ZA state go to `prepare`; the base is replaced
+// by the checked base it returns.
+fragment checked_base {
+    let word = read operand 0 : bits<32>;
+    let base = read operand 1 : bits<64>;
+    let streaming = read reg SM : bits<1>;
+    let za_enabled = read reg ZA_EN : bits<1>;
+    opaque (base) = prepare(word, base, streaming, za_enabled) : bits<64>;
+}
+
+// `LDR ZT0, [Xn|SP]`: 64 byte loads at offsets 0..63 into ZT0 byte lanes.
+template ldr_zt0() @identity("ArmLdrZt") {
+    expand checked_base;
+    let table = const 0 : bits<512>;
+    static for n in {0 .. 64} {
+        let offset = const n : bits<64>;
+        let byte = const 0 : bits<8>;
+        opaque (byte) = zt_byte_load(word, base, offset, byte) : bits<8>;
+        let table = vec_insert(table, byte, n);
+    }
+    write operand 2 <- table;
+    finish fallthrough;
+}
+
+// `STR ZT0, [Xn|SP]`: 64 byte stores of the ZT0 byte lanes; the stores may
+// become visible as a permitted subset if one of them faults.
+template str_zt0() @identity("ArmStrZt") {
+    transaction permitted_memory_subset;
+    expand checked_base;
+    let table = read operand 2 : bits<512>;
+    static for n in {0 .. 64} {
+        let offset = const n : bits<64>;
+        let byte = vec_extract(table, n) : bits<8>;
+        opaque () = zt_byte_store(word, base, offset, byte) : bits<8>;
+    }
+    finish fallthrough;
+}
+
+// `LDAP1 {Vt.D}[lane], [Xn|SP]`: one acquire load merged into lane `lane`.
+template ldap1(lane: width) @identity("ArmLdap1Lane") {
+    expand checked_base;
+    let vector = read operand 2 : bits<128>;
+    let offset = const 0 : bits<64>;
+    let element = const 0 : bits<64>;
+    opaque (element) = lane_acquire_load(word, base, offset, element) : bits<64>;
+    let vector = vec_insert(vector, element, lane);
+    write operand 2 <- vector;
+    finish fallthrough;
+}
+
+// `STL1 {Vt.D}[lane], [Xn|SP]`: one release store of lane `lane`.
+template stl1(lane: width) @identity("ArmStl1Lane") {
+    transaction permitted_memory_subset;
+    expand checked_base;
+    let vector = read operand 2 : bits<128>;
+    let offset = const 0 : bits<64>;
+    let element = vec_extract(vector, lane) : bits<64>;
+    opaque () = lane_release_store(word, base, offset, element) : bits<64>;
+    finish fallthrough;
+}
+
+program LDR_ZT0 @slots(7) route "LDR.zt0" = ldr_zt0();
+program STR_ZT0 @slots(7) route "STR.zt0" = str_zt0();
+program LDAP1_LANE0 @slots(7) route "LDAP1.lane0" = ldap1(0);
+program LDAP1_LANE1 @slots(7) route "LDAP1.lane1" = ldap1(1);
+program STL1_LANE0 @slots(7) route "STL1.lane0" = stl1(0);
+program STL1_LANE1 @slots(7) route "STL1.lane1" = stl1(1);

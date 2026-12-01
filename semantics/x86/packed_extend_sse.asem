@@ -1,0 +1,147 @@
+language asem 1.0;
+module x86.packed_extend_sse;
+
+// SSE packed narrow-to-wide extension family. These explicit programs
+// reproduce the pmovsx_sse!/pmovzx_sse! streams from archsem-x86/src/programs.rs.
+// AVX VPMOV* routes retain their masking/broadcast-aware programs — the lane
+// count here is a literal, which only holds for the 128-bit SSE encodings, so a
+// `V`-prefixed route must not land in this module. `VPMOVZXBW` did, and its
+// 256-bit form wrote 128 bits into a `ymm`; it now lives with its siblings in
+// `avx_extend.asem`, where the lane count comes from the operand width.
+
+template packed_sign_extend(in_eb: width, out_eb: width, lane_count: width) {
+    let src = read operand 1 : bits<128>;
+    let result = vec_resize signed(src) from(in_eb) lanes(out_eb, lane_count);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template packed_zero_extend(in_eb: width, out_eb: width, lane_count: width) {
+    let src = read operand 1 : bits<128>;
+    let result = vec_resize unsigned(src) from(in_eb) lanes(out_eb, lane_count);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program PMOVSXBW route "PMOVSXBW" = packed_sign_extend(8, 16, 8);
+program PMOVSXBD route "PMOVSXBD" = packed_sign_extend(8, 32, 4);
+program PMOVSXBQ route "PMOVSXBQ" = packed_sign_extend(8, 64, 2);
+program PMOVSXWD route "PMOVSXWD" = packed_sign_extend(16, 32, 4);
+program PMOVSXWQ route "PMOVSXWQ" = packed_sign_extend(16, 64, 2);
+program PMOVSXDQ route "PMOVSXDQ" = packed_sign_extend(32, 64, 2);
+
+program PMOVZXBD route "PMOVZXBD" = packed_zero_extend(8, 32, 4);
+program PMOVZXBW route "PMOVZXBW" = packed_zero_extend(8, 16, 8);
+program PMOVZXBQ route "PMOVZXBQ" = packed_zero_extend(8, 64, 2);
+program PMOVZXWD route "PMOVZXWD" = packed_zero_extend(16, 32, 4);
+program PMOVZXWQ route "PMOVZXWQ" = packed_zero_extend(16, 64, 2);
+program PMOVZXDQ route "PMOVZXDQ" = packed_zero_extend(32, 64, 2);
+
+form PMOVSXBW_XMM_XMMM64 for PMOVSXBW {
+    decoder "Pmovsxbw_xmm_xmmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering packed_extend;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<64>;
+}
+form PMOVSXBD_XMM_XMMM32 for PMOVSXBD {
+    decoder "Pmovsxbd_xmm_xmmm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering packed_extend;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<32>;
+}
+form PMOVSXBQ_XMM_XMMM16 for PMOVSXBQ {
+    decoder "Pmovsxbq_xmm_xmmm16";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering packed_extend;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<16>;
+}
+form PMOVSXWD_XMM_XMMM64 for PMOVSXWD {
+    decoder "Pmovsxwd_xmm_xmmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering packed_extend;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<64>;
+}
+form PMOVSXWQ_XMM_XMMM32 for PMOVSXWQ {
+    decoder "Pmovsxwq_xmm_xmmm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering packed_extend;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<32>;
+}
+form PMOVSXDQ_XMM_XMMM64 for PMOVSXDQ {
+    decoder "Pmovsxdq_xmm_xmmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering packed_extend;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<64>;
+}
+form PMOVZXBW_XMM_XMMM64 for PMOVZXBW {
+    decoder "Pmovzxbw_xmm_xmmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering packed_extend;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<64>;
+}
+form PMOVZXBD_XMM_XMMM32 for PMOVZXBD {
+    decoder "Pmovzxbd_xmm_xmmm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering packed_extend;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<32>;
+}
+form PMOVZXBQ_XMM_XMMM16 for PMOVZXBQ {
+    decoder "Pmovzxbq_xmm_xmmm16";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering packed_extend;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<16>;
+}
+form PMOVZXWD_XMM_XMMM64 for PMOVZXWD {
+    decoder "Pmovzxwd_xmm_xmmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering packed_extend;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<64>;
+}
+form PMOVZXWQ_XMM_XMMM32 for PMOVZXWQ {
+    decoder "Pmovzxwq_xmm_xmmm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering packed_extend;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<32>;
+}
+form PMOVZXDQ_XMM_XMMM64 for PMOVZXDQ {
+    decoder "Pmovzxdq_xmm_xmmm64";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering packed_extend;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<64>;
+}

@@ -1,0 +1,162 @@
+language asem 1.0;
+module arm64.sme_mem_group;
+import "sve_pred_counter.asem";
+// SME2 multi-vector contiguous LD1/LDNT1/ST1/STNT1 (B/H/W/D) to two or four
+// consecutive Z registers, governed by a predicate-as-counter PN register.
+// Arm 2026-03 pseudocode (CounterToPredicate, multi-vector LD1*/ST1*):
+// https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+// https://www.scs.stanford.edu/~zyedidia/arm64/shared_pseudocode.html
+// Registers are transferred in architectural register-major element order:
+// register r covers memory element indices r*elements .. (r+1)*elements-1, and
+// its active elements are the counter bits at those indices.
+
+// CounterToPredicate field decode of PN<15:0>: the element size in bytes is
+// the lowest set bit of PN<3:0> (`esize`, clamped to 1 when PN<3:0> is zero,
+// which is the all-false `valid = 0` encoding); the element count is
+// PN<14:0> >> (log2(esize) + 1) restricted to the bits below
+// log2(VL bytes); PN<15> inverts the predicate.
+
+// Register `reg` of the group starts reg * VL bytes after the base, and its
+// active elements are the counter bits from reg * VL bytes on.
+fragment register_start(base: value, vl_bytes: value, vl_bytes64: value, reg: const) -> (register_base, first_bit) {
+    let register_base = const reg : bits<64>;
+    let register_base = binop mul(register_base, vl_bytes64) : bits<64>;
+    let register_base = binop add(base, register_base) : bits<64>;
+    let first_bit = const reg : bits<16>;
+    let first_bit = binop mul(first_bit, vl_bytes) : bits<16>;
+}
+
+// Element `lane` of a group register: inside VL, active per counter bit
+// first_bit + lane * stride, at register_base + lane * stride.
+fragment group_element(register_base: value, first_bit: value, elements: value, esize: value, count: value, invert: value, valid: value) -> (in_vl, active, address) {
+    let bit = const lane : bits<16>;
+    let in_vl = cmp ult(bit, elements);
+    let bit = const mul(lane, stride) : bits<16>;
+    let bit = binop add(bit, first_bit) : bits<16>;
+    expand counter_bit(bit, esize, count, invert, valid) -> (active);
+    let active = binop and(active, in_vl) : bits<1>;
+    let element_offset = const mul(lane, stride) : bits<64>;
+    let address = binop add(register_base, element_offset) : bits<64>;
+}
+
+// Load one register: elements above VL are zeroed or preserved (SVEZEROUPPER).
+fragment load_register(old: value, new: value, base: value, vl_bytes: value, vl_bytes64: value, elements: value, esize: value, count: value, invert: value, valid: value, zero: value, zero_upper: value, reg: const) -> () {
+    expand register_start(base, vl_bytes, vl_bytes64, reg) -> (register_base, first_bit);
+    static for lane in 0 .. lanes {
+        expand group_element(register_base, first_bit, elements, esize, count, invert, valid) -> (in_vl, active, address);
+        let loaded = load_cond(address, active) : bits<bits>;
+        let prior = vec_extract(old, lane) : bits<bits>;
+        let upper = select(zero_upper, zero, prior);
+        let merged = select(in_vl, loaded, upper);
+        let new = vec_insert(new, merged, lane);
+    }
+}
+
+fragment store_register(old: value, base: value, vl_bytes: value, vl_bytes64: value, elements: value, esize: value, count: value, invert: value, valid: value, reg: const) -> () {
+    expand register_start(base, vl_bytes, vl_bytes64, reg) -> (register_base, first_bit);
+    static for lane in 0 .. lanes {
+        expand group_element(register_base, first_bit, elements, esize, count, invert, valid) -> (in_vl, active, address);
+        let element = vec_extract(old, lane) : bits<bits>;
+        store_cond(address, element, active);
+    }
+}
+
+// load; bits (element size); stride (bits / 8); lanes (2048 / bits); regs
+// (2 or 4 registers) and four (regs == 4); scaled_vl (scalar + imm MUL VL, else
+// scalar + LSL-scaled scalar).
+template sme_group(load: width, bits: width, stride: width, lanes: width, regs: width, four: width, scaled_vl: width) @no_hoist @identity("aarch64.scalable.memory.group") {
+    static if load {
+    } else {
+        // Any subset of the element stores may be performed on an exceptional exit.
+        transaction permitted_memory_subset;
+    }
+    let access = const 5 : bits<8>;
+    expand sve_vl_query(access) -> (vl);
+    // PN is operand `regs`, the address operand `regs + 1`.
+    let pn = read operand regs : bits<256>;
+    let base = memory_base operand add(regs, 1);
+    let index = memory_index operand add(regs, 1);
+    let elements = const bits : bits<16>;
+    let elements = binop udiv(vl, elements) : bits<16>;
+    let zero = const 0 : bits<bits>;
+    expand decode_counter(pn, vl) -> (esize, count, invert, vl_bytes, valid);
+    let vl_bytes64 = zext(vl_bytes) : bits<64>;
+    static if scaled_vl {
+        let offset = const mem_disp(add(regs, 1)) : bits<64>;
+        let offset = binop mul(offset, vl_bytes64) : bits<64>;
+    } else {
+        let offset = const mem_scale(add(regs, 1)) : bits<64>;
+        let offset = binop mul(offset, index) : bits<64>;
+    }
+    let base = binop add(base, offset) : bits<64>;
+    let old0 = read operand 0 : bits<2048>;
+    let new0 = snapshot(old0) : bits<2048>;
+    let old1 = read operand 1 : bits<2048>;
+    let new1 = snapshot(old1) : bits<2048>;
+    static if four {
+        let old2 = read operand 2 : bits<2048>;
+        let new2 = snapshot(old2) : bits<2048>;
+        let old3 = read operand 3 : bits<2048>;
+        let new3 = snapshot(old3) : bits<2048>;
+    }
+    static if load {
+        // Elements above VL are zeroed or preserved (SVEZEROUPPER).
+        let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    }
+    static if load {
+        expand load_register(old0, new0, base, vl_bytes, vl_bytes64, elements, esize, count, invert, valid, zero, zero_upper, 0) -> ();
+        expand load_register(old1, new1, base, vl_bytes, vl_bytes64, elements, esize, count, invert, valid, zero, zero_upper, 1) -> ();
+        static if four {
+            expand load_register(old2, new2, base, vl_bytes, vl_bytes64, elements, esize, count, invert, valid, zero, zero_upper, 2) -> ();
+            expand load_register(old3, new3, base, vl_bytes, vl_bytes64, elements, esize, count, invert, valid, zero, zero_upper, 3) -> ();
+        }
+        write operand 0 <- new0;
+        write operand 1 <- new1;
+        static if four {
+            write operand 2 <- new2;
+            write operand 3 <- new3;
+        }
+    } else {
+        expand store_register(old0, base, vl_bytes, vl_bytes64, elements, esize, count, invert, valid, 0) -> ();
+        expand store_register(old1, base, vl_bytes, vl_bytes64, elements, esize, count, invert, valid, 1) -> ();
+        static if four {
+            expand store_register(old2, base, vl_bytes, vl_bytes64, elements, esize, count, invert, valid, 2) -> ();
+            expand store_register(old3, base, vl_bytes, vl_bytes64, elements, esize, count, invert, valid, 3) -> ();
+        }
+    }
+    finish fallthrough;
+}
+
+// load, bits, stride (bits / 8), lanes (2048 / bits), regs, four, scaled_vl.
+program LD1B_X2_VL route "LD1B.x2.vl" = sme_group(1, 8, 1, 256, 2, 0, 1);
+program LD1B_X2_SS route "LD1B.x2.ss" = sme_group(1, 8, 1, 256, 2, 0, 0);
+program LD1B_X4_VL route "LD1B.x4.vl" = sme_group(1, 8, 1, 256, 4, 1, 1);
+program LD1B_X4_SS route "LD1B.x4.ss" = sme_group(1, 8, 1, 256, 4, 1, 0);
+program LD1H_X2_VL route "LD1H.x2.vl" = sme_group(1, 16, 2, 128, 2, 0, 1);
+program LD1H_X2_SS route "LD1H.x2.ss" = sme_group(1, 16, 2, 128, 2, 0, 0);
+program LD1H_X4_VL route "LD1H.x4.vl" = sme_group(1, 16, 2, 128, 4, 1, 1);
+program LD1H_X4_SS route "LD1H.x4.ss" = sme_group(1, 16, 2, 128, 4, 1, 0);
+program LD1W_X2_VL route "LD1W.x2.vl" = sme_group(1, 32, 4, 64, 2, 0, 1);
+program LD1W_X2_SS route "LD1W.x2.ss" = sme_group(1, 32, 4, 64, 2, 0, 0);
+program LD1W_X4_VL route "LD1W.x4.vl" = sme_group(1, 32, 4, 64, 4, 1, 1);
+program LD1W_X4_SS route "LD1W.x4.ss" = sme_group(1, 32, 4, 64, 4, 1, 0);
+program LD1D_X2_VL route "LD1D.x2.vl" = sme_group(1, 64, 8, 32, 2, 0, 1);
+program LD1D_X2_SS route "LD1D.x2.ss" = sme_group(1, 64, 8, 32, 2, 0, 0);
+program LD1D_X4_VL route "LD1D.x4.vl" = sme_group(1, 64, 8, 32, 4, 1, 1);
+program LD1D_X4_SS route "LD1D.x4.ss" = sme_group(1, 64, 8, 32, 4, 1, 0);
+program ST1B_X2_VL route "ST1B.x2.vl" = sme_group(0, 8, 1, 256, 2, 0, 1);
+program ST1B_X2_SS route "ST1B.x2.ss" = sme_group(0, 8, 1, 256, 2, 0, 0);
+program ST1B_X4_VL route "ST1B.x4.vl" = sme_group(0, 8, 1, 256, 4, 1, 1);
+program ST1B_X4_SS route "ST1B.x4.ss" = sme_group(0, 8, 1, 256, 4, 1, 0);
+program ST1H_X2_VL route "ST1H.x2.vl" = sme_group(0, 16, 2, 128, 2, 0, 1);
+program ST1H_X2_SS route "ST1H.x2.ss" = sme_group(0, 16, 2, 128, 2, 0, 0);
+program ST1H_X4_VL route "ST1H.x4.vl" = sme_group(0, 16, 2, 128, 4, 1, 1);
+program ST1H_X4_SS route "ST1H.x4.ss" = sme_group(0, 16, 2, 128, 4, 1, 0);
+program ST1W_X2_VL route "ST1W.x2.vl" = sme_group(0, 32, 4, 64, 2, 0, 1);
+program ST1W_X2_SS route "ST1W.x2.ss" = sme_group(0, 32, 4, 64, 2, 0, 0);
+program ST1W_X4_VL route "ST1W.x4.vl" = sme_group(0, 32, 4, 64, 4, 1, 1);
+program ST1W_X4_SS route "ST1W.x4.ss" = sme_group(0, 32, 4, 64, 4, 1, 0);
+program ST1D_X2_VL route "ST1D.x2.vl" = sme_group(0, 64, 8, 32, 2, 0, 1);
+program ST1D_X2_SS route "ST1D.x2.ss" = sme_group(0, 64, 8, 32, 2, 0, 0);
+program ST1D_X4_VL route "ST1D.x4.vl" = sme_group(0, 64, 8, 32, 4, 1, 1);
+program ST1D_X4_SS route "ST1D.x4.ss" = sme_group(0, 64, 8, 32, 4, 1, 0);

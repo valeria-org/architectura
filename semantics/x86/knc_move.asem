@@ -1,0 +1,2569 @@
+language asem 1.0;
+module x86.knc_move;
+import "mxcsr.asem";
+import "knc_common.asem";
+
+// Knights Corner (Intel Xeon Phi x100) MVEX vector moves: aligned
+// load/store with up/down-conversion, the No-Read and non-globally-ordered
+// stores, the 1- and 4-element broadcasts, and the unaligned stream pairs
+// VLOADUNPACKL*/H* and VPACKSTOREL*/H*. Reference: Intel Xeon Phi Coprocessor
+// Instruction Set Architecture Reference Manual, 327364-001 (cited as "KNC
+// ISA §n"; per-instruction pages are in Chapter 6).
+//
+// Every program here is routed only from MVEX encodings (`KNC_<MNEMONIC>`
+// rows). The write mask is a 16-bit `k` register (bit n predicates element
+// n; 64-bit-element forms use the low 8 bits) and `k0` selects no masking
+// (KNC ISA §2.1.2). Memory alignment (#GP(0) unless aligned to the bytes the
+// operand accesses, element-wise for the stream forms) is the
+// decoder-supplied `memory_alignment` requirement checked before the first
+// op; the decoder also rejects every reserved SSS selector of these pages.
+//
+// Loads (KNC ISA §2.2.2, Tables 2.8-2.11): the pseudo-code reads the whole
+// up-converted operand (`tmpSrc2 = UpConvLoad(mt)`) and then writes only the
+// write-mask-enabled elements, which merge. The element count comes from the
+// mnemonic (16 / 4 / 1 elements, replicated); the conversion from SSS. Integer
+// up-conversions and integer->float32 are exact and raise nothing (Table
+// C.2); float16->float32 is exact, ignores DAZ, never signals Denormal
+// (§4.2.1.1) and raises Invalid on an sNaN only. A register source with
+// MVEX.EH = 0 is swizzled (Tables 2.2/2.3); with EH = 1 it is copied
+// unchanged (`tmpSrc2 = zmm2`), which is the decoder's identity transform.
+//
+// Stores (KNC ISA §2.2.3, Tables 2.12/2.13): `MemStore` per write-mask-enabled
+// element at its down-converted size, so masked-off bytes are never written,
+// read or faulted on (§2.1.2, §4.5.4): every store is a per-element
+// `store_cond`. All float down-conversions round with MXCSR.RC (Table 2.12),
+// honour MXCSR.DAZ (Appendix C.3 footnote, §4.2.1.2) and ignore MXCSR.FZ:
+// - float32->float16: Invalid (sNaN), Overflow, Underflow, Precision and
+//   Denormal (only without DAZ), quieted NaN (Table 4.1).
+// - float32->uint8/sint8/uint16/sint16: the value rounds per MXCSR.RC; it is
+//   valid exactly when the rounded integer lies in the target range (the
+//   Table C.3 RN bounds are this rule for round-to-nearest). Invalid on a NaN
+//   or out-of-range value, Precision only for an in-range non-integer, never
+//   Denormal (Table C.2, §4.2.1.2). The manual gives no stored value for an
+//   invalid element, so it is an `unspecified` choice.
+// - uint32->uint8/uint16, sint32->sint8/sint16 (Di32): the manual names the
+//   conversion but defines no out-of-range result; an in-range value is
+//   stored exactly and an out-of-range one is an `unspecified` choice.
+// Status flags come only from enabled (and, for the stream forms, actually
+// stored or loaded) elements and fold into MXCSR's sticky bits.
+//
+// Stream forms (VLOADUNPACK*, VPACKSTORE*): the mask selects which elements
+// join a packed element stream starting at mt (L) or mt - 64 (H); element k
+// of the stream sits at stream base + k * element size. L transfers the
+// stream elements before the first 64-byte boundary after mt, H those at or
+// after the first 64-byte boundary after mt - 64 (the `break` /
+// `foundNext64BytesBoundary` walks of the pseudo-code). VLOADUNPACK* always
+// reads the 64-byte line containing mt (§4.5.2), except that H with a 64-byte
+// aligned mt accesses nothing ("will not produce any ... #PF fault if the
+// address is aligned to a 64-byte boundary"); its elements are extracted
+// from that line. VPACKSTORE* stores each selected stream element
+// individually.
+
+// ── Shared KNC conversion stage ──────────────────────────────────────────
+// The stages every `knc_*.asem` unit shares are in `knc_common.asem`; this
+// unit's own follow.
+
+// VMOVNRAP*/VMOVNRNGOAP* No-Read hint (KNC ISA pages "Store Aligned ... With
+// No-Read Hint"): on a cache miss the line's previous contents need not be
+// read when the whole vector is overwritten. "The No-Read directive is
+// intended as a performance hint and could be ignored by a given processor
+// implementation", so like the eviction hint it carries no data, never
+// faults, and is a cache-policy event on the destination address. The data
+// effect is the ordinary per-element store.
+opaque intrinsic knc_no_read_hint {
+    identity: "x86.knc.no_read_hint";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: prefetch;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: never;
+        }
+    };
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// VMOVNRNGOAP* (KNC ISA "Non-globally Ordered Store Aligned ..."): the
+// stores use "a weakly-ordered memory consistency model (i.e. stores
+// performed with these instructions are not globally ordered, and subsequent
+// stores from the same thread can be observed before them)"; a fence is
+// needed before another thread may rely on them. The neutral store
+// vocabulary cannot say "weakly ordered" (see `non_temporal.asem`), so the
+// exact per-element stores are accompanied by this boundary, which declares
+// that this instruction's stores to the destination line are unordered with
+// respect to later stores. Its only opaque facet is that ordering relation.
+opaque intrinsic knc_non_globally_ordered_store {
+    identity: "x86.knc.non_globally_ordered_store";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (address);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event opaque {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: never;
+        }
+    };
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, memory, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_ordering_detail);
+    };
+}
+
+// The eviction hint of a memory operand 0 / operand 1.
+fragment knc_hint_op0() {
+    static if mvex_eviction_hint {
+        let evict_address = effective_address operand 0;
+        opaque () = knc_eviction_hint(evict_address) : bits<1>;
+    }
+}
+
+fragment knc_hint_op1() {
+    static if mvex_eviction_hint {
+        let evict_address = effective_address operand 1;
+        opaque () = knc_eviction_hint(evict_address) : bits<1>;
+    }
+}
+
+// ── Stream geometry ──────────────────────────────────────────────────────
+
+// The memory operand `mt` split for the stream forms: `line` is the 64-byte
+// line containing it, `mt_low` its offset in that line, and `stream_base`
+// the address of stream element 0 (mt for L, mt - 64 for H; mt for every
+// non-stream form, whose element k lives at mt + k * size).
+fragment knc_stream_geometry(mt: value) -> (line_bytes, line, mt_low, stream_base) {
+    let line_bytes = const 64 : bits<addr_width>;
+    let line_low = const 63 : bits<addr_width>;
+    let line = binop andnot(mt, line_low) : bits<addr_width>;
+    let mt_low = binop and(mt, line_low) : bits<addr_width>;
+    static if high {
+        let stream_base = binop sub(mt, line_bytes) : bits<addr_width>;
+    } else {
+        let stream_base = snapshot(mt) : bits<addr_width>;
+    }
+}
+
+// Per element `lane` (the inline prelude of every element loop) with stream
+// element size `elem_size` (bytes):
+// `lane_active` (mask bit), `lane_ok` (the element is transferred) and
+// `lane_address`. Non-stream forms transfer element `lane` at
+// mt + lane * size when its mask bit is set. Stream forms give the n-th
+// selected element stream slot k = popcount(mask & ((1 << n) - 1)) (the
+// pseudo-code's loadOffset/storeOffset). L transfers it while it lies before
+// the first 64-byte boundary after mt (mt_low + k * size < 64: the `break`
+// after the element ending on the boundary), H once it lies at or after that
+// boundary measured from mt - 64 (mt_low + k * size >= 64: an earlier
+// selected element ended exactly on it, `foundNext64BytesBoundary`).
+
+// The 64-byte line a VLOADUNPACK* reads (§4.5.2): always for L; for H only
+// when mt is not 64-byte aligned (an aligned H accesses nothing).
+fragment knc_stream_line(mt_low: value, line: value) -> (line_bits) {
+    static if high {
+        let line_zero = const 0 : bits<addr_width>;
+        let line_used = cmp ne(mt_low, line_zero);
+        let line_bits = load_cond(line, line_used) : bits<512>;
+    } else {
+        let line_bits = load(line) : bits<512>;
+    }
+}
+
+// Element loops bind, per element `lane`, the line bits starting at
+// `lane_address` (a VLOADUNPACK* element lies in the line whenever
+// `lane_ok`; other lanes' values are discarded). The loops are set
+// expansions with their per-element text inline, so every IEEE status
+// binding stays visible to the verifier inside the runtime SSS arms.
+
+// The 32-bit-element move family. `float` selects the Uf32/Df32 tables
+// (else Ui32/Di32); `bcast1`/`bcast4` the {1to16}/{4to16} element count of a
+// broadcast load; `stream`/`high` the VLOADUNPACK*/VPACKSTORE* L/H walk;
+// `nr`/`ngo` the No-Read and non-globally-ordered stores; `can_load` /
+// `can_store` which directions the mnemonic encodes (a store has a memory
+// operand 0).
+template knc_move32(float: width, bcast1: width, bcast4: width, stream: width, high: width, nr: width, ngo: width, can_load: width, can_store: width) {
+    let mask = read write_mask : bits<addr_width>;
+    let raised = const 0 : bits<32>;
+    static if operand_is_memory(0) {
+        static if can_store {
+            let mt = effective_address operand 0;
+            let (line_bytes, line, mt_low, stream_base) = knc_stream_geometry(mt);
+            let source = read operand 1 : bits<512>;
+            static if ngo {
+                opaque () = knc_non_globally_ordered_store(mt) : bits<1>;
+            }
+            let down_none = const 0 : bits<32>;
+            let down_invalid_bit = const 1 : bits<32>;
+            let down_inexact_bit = const 16 : bits<32>;
+            static if float {
+                static if mvex_float16 {
+                    // float32 -> float16. Di32 has no {float16} (the decoder rejects it).
+                    let elem_size = const 2 : bits<addr_width>;
+                    static for lane in { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } {
+                        let lane_index = const lane : bits<addr_width>;
+                        let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                        let lane_active = trunc(lane_bits) : bits<1>;
+                        static if stream {
+                            let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                            let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                            let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                        } else {
+                            let lane_slot = const lane : bits<addr_width>;
+                        }
+                        let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                        static if stream {
+                            let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                            static if high {
+                                let lane_in = cmp uge(lane_pos, line_bytes);
+                            } else {
+                                let lane_in = cmp ult(lane_pos, line_bytes);
+                            }
+                            let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                        } else {
+                            let lane_ok = snapshot(lane_active) : bits<1>;
+                        }
+                        let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                        let element = vec_extract(source, lane) : bits<32>;
+                        let down_value = fp_convert_ex(element) from bits<32> to bits<16> round(control_reg MXCSR) status(down_step);
+                        store_cond(lane_address, down_value, lane_ok);
+                        let down_kept = select(lane_ok, down_step, down_none);
+                        let raised = binop or(raised, down_kept) : bits<32>;
+                    }
+                    expand accumulate_mxcsr_status(raised);
+                } else {
+                    static if mvex_uint8 {
+                        // {float32 | int32} -> uint8.
+                        let down_lo = const 0 : bits<32>;
+                        let down_hi = const 255 : bits<32>;
+                        static if float {
+                            let elem_size = const 1 : bits<addr_width>;
+                            static for lane in { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } {
+                                let lane_index = const lane : bits<addr_width>;
+                                let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                                let lane_active = trunc(lane_bits) : bits<1>;
+                                static if stream {
+                                    let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                    let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                    let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                                } else {
+                                    let lane_slot = const lane : bits<addr_width>;
+                                }
+                                let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                                static if stream {
+                                    let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                    static if high {
+                                        let lane_in = cmp uge(lane_pos, line_bytes);
+                                    } else {
+                                        let lane_in = cmp ult(lane_pos, line_bytes);
+                                    }
+                                    let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                                } else {
+                                    let lane_ok = snapshot(lane_active) : bits<1>;
+                                }
+                                let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                                let element = vec_extract(source, lane) : bits<32>;
+                                static if float {
+                                    let down_int = fp_to_int_ex signed(element) : bits<32> round(control_reg MXCSR) status(down_step);
+                                } else {
+                                    let down_int = snapshot(element) : bits<32>;
+                                }
+                                let down_ge = cmp sge(down_int, down_lo);
+                                let down_le = cmp sle(down_int, down_hi);
+                                let down_valid = binop and(down_ge, down_le) : bits<1>;
+                                let down_exact = trunc(down_int) : bits<8>;
+                                let down_free = choose unspecified : bits<8>;
+                                let down_value = select(down_valid, down_exact, down_free);
+                                store_cond(lane_address, down_value, lane_ok);
+                                static if float {
+                                    let down_precise = binop and(down_step, down_inexact_bit) : bits<32>;
+                                    let down_lane = select(down_valid, down_precise, down_invalid_bit);
+                                    let down_kept = select(lane_ok, down_lane, down_none);
+                                    let raised = binop or(raised, down_kept) : bits<32>;
+                                }
+                            }
+                            expand accumulate_mxcsr_status(raised);
+                        } else {
+                            let elem_size = const 1 : bits<addr_width>;
+                            static for lane in 0 .. 16 {
+                                let lane_index = const lane : bits<addr_width>;
+                                let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                                let lane_active = trunc(lane_bits) : bits<1>;
+                                static if stream {
+                                    let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                    let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                    let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                                } else {
+                                    let lane_slot = const lane : bits<addr_width>;
+                                }
+                                let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                                static if stream {
+                                    let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                    static if high {
+                                        let lane_in = cmp uge(lane_pos, line_bytes);
+                                    } else {
+                                        let lane_in = cmp ult(lane_pos, line_bytes);
+                                    }
+                                    let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                                } else {
+                                    let lane_ok = snapshot(lane_active) : bits<1>;
+                                }
+                                let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                                let element = vec_extract(source, lane) : bits<32>;
+                                static if float {
+                                    let down_int = fp_to_int_ex signed(element) : bits<32> round(control_reg MXCSR) status(down_step);
+                                } else {
+                                    let down_int = snapshot(element) : bits<32>;
+                                }
+                                let down_ge = cmp sge(down_int, down_lo);
+                                let down_le = cmp sle(down_int, down_hi);
+                                let down_valid = binop and(down_ge, down_le) : bits<1>;
+                                let down_exact = trunc(down_int) : bits<8>;
+                                let down_free = choose unspecified : bits<8>;
+                                let down_value = select(down_valid, down_exact, down_free);
+                                store_cond(lane_address, down_value, lane_ok);
+                                static if float {
+                                    let down_precise = binop and(down_step, down_inexact_bit) : bits<32>;
+                                    let down_lane = select(down_valid, down_precise, down_invalid_bit);
+                                    let down_kept = select(lane_ok, down_lane, down_none);
+                                    let raised = binop or(raised, down_kept) : bits<32>;
+                                }
+                            }
+                        }
+                    } else {
+                        static if mvex_sint8 {
+                            // {float32 | int32} -> sint8.
+                            let down_lo = const 4294967168 : bits<32>;
+                            let down_hi = const 127 : bits<32>;
+                            static if float {
+                                let elem_size = const 1 : bits<addr_width>;
+                                static for lane in { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } {
+                                    let lane_index = const lane : bits<addr_width>;
+                                    let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                                    let lane_active = trunc(lane_bits) : bits<1>;
+                                    static if stream {
+                                        let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                        let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                        let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                                    } else {
+                                        let lane_slot = const lane : bits<addr_width>;
+                                    }
+                                    let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                                    static if stream {
+                                        let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                        static if high {
+                                            let lane_in = cmp uge(lane_pos, line_bytes);
+                                        } else {
+                                            let lane_in = cmp ult(lane_pos, line_bytes);
+                                        }
+                                        let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                                    } else {
+                                        let lane_ok = snapshot(lane_active) : bits<1>;
+                                    }
+                                    let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                                    let element = vec_extract(source, lane) : bits<32>;
+                                    static if float {
+                                        let down_int = fp_to_int_ex signed(element) : bits<32> round(control_reg MXCSR) status(down_step);
+                                    } else {
+                                        let down_int = snapshot(element) : bits<32>;
+                                    }
+                                    let down_ge = cmp sge(down_int, down_lo);
+                                    let down_le = cmp sle(down_int, down_hi);
+                                    let down_valid = binop and(down_ge, down_le) : bits<1>;
+                                    let down_exact = trunc(down_int) : bits<8>;
+                                    let down_free = choose unspecified : bits<8>;
+                                    let down_value = select(down_valid, down_exact, down_free);
+                                    store_cond(lane_address, down_value, lane_ok);
+                                    static if float {
+                                        let down_precise = binop and(down_step, down_inexact_bit) : bits<32>;
+                                        let down_lane = select(down_valid, down_precise, down_invalid_bit);
+                                        let down_kept = select(lane_ok, down_lane, down_none);
+                                        let raised = binop or(raised, down_kept) : bits<32>;
+                                    }
+                                }
+                                expand accumulate_mxcsr_status(raised);
+                            } else {
+                                let elem_size = const 1 : bits<addr_width>;
+                                static for lane in 0 .. 16 {
+                                    let lane_index = const lane : bits<addr_width>;
+                                    let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                                    let lane_active = trunc(lane_bits) : bits<1>;
+                                    static if stream {
+                                        let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                        let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                        let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                                    } else {
+                                        let lane_slot = const lane : bits<addr_width>;
+                                    }
+                                    let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                                    static if stream {
+                                        let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                        static if high {
+                                            let lane_in = cmp uge(lane_pos, line_bytes);
+                                        } else {
+                                            let lane_in = cmp ult(lane_pos, line_bytes);
+                                        }
+                                        let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                                    } else {
+                                        let lane_ok = snapshot(lane_active) : bits<1>;
+                                    }
+                                    let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                                    let element = vec_extract(source, lane) : bits<32>;
+                                    static if float {
+                                        let down_int = fp_to_int_ex signed(element) : bits<32> round(control_reg MXCSR) status(down_step);
+                                    } else {
+                                        let down_int = snapshot(element) : bits<32>;
+                                    }
+                                    let down_ge = cmp sge(down_int, down_lo);
+                                    let down_le = cmp sle(down_int, down_hi);
+                                    let down_valid = binop and(down_ge, down_le) : bits<1>;
+                                    let down_exact = trunc(down_int) : bits<8>;
+                                    let down_free = choose unspecified : bits<8>;
+                                    let down_value = select(down_valid, down_exact, down_free);
+                                    store_cond(lane_address, down_value, lane_ok);
+                                    static if float {
+                                        let down_precise = binop and(down_step, down_inexact_bit) : bits<32>;
+                                        let down_lane = select(down_valid, down_precise, down_invalid_bit);
+                                        let down_kept = select(lane_ok, down_lane, down_none);
+                                        let raised = binop or(raised, down_kept) : bits<32>;
+                                    }
+                                }
+                            }
+                        } else {
+                            static if mvex_uint16 {
+                                // {float32 | int32} -> uint16.
+                                let down_lo = const 0 : bits<32>;
+                                let down_hi = const 65535 : bits<32>;
+                                static if float {
+                                    let elem_size = const 2 : bits<addr_width>;
+                                    static for lane in { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } {
+                                        let lane_index = const lane : bits<addr_width>;
+                                        let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                                        let lane_active = trunc(lane_bits) : bits<1>;
+                                        static if stream {
+                                            let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                            let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                            let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                                        } else {
+                                            let lane_slot = const lane : bits<addr_width>;
+                                        }
+                                        let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                                        static if stream {
+                                            let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                            static if high {
+                                                let lane_in = cmp uge(lane_pos, line_bytes);
+                                            } else {
+                                                let lane_in = cmp ult(lane_pos, line_bytes);
+                                            }
+                                            let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                                        } else {
+                                            let lane_ok = snapshot(lane_active) : bits<1>;
+                                        }
+                                        let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                                        let element = vec_extract(source, lane) : bits<32>;
+                                        static if float {
+                                            let down_int = fp_to_int_ex signed(element) : bits<32> round(control_reg MXCSR) status(down_step);
+                                        } else {
+                                            let down_int = snapshot(element) : bits<32>;
+                                        }
+                                        let down_ge = cmp sge(down_int, down_lo);
+                                        let down_le = cmp sle(down_int, down_hi);
+                                        let down_valid = binop and(down_ge, down_le) : bits<1>;
+                                        let down_exact = trunc(down_int) : bits<16>;
+                                        let down_free = choose unspecified : bits<16>;
+                                        let down_value = select(down_valid, down_exact, down_free);
+                                        store_cond(lane_address, down_value, lane_ok);
+                                        static if float {
+                                            let down_precise = binop and(down_step, down_inexact_bit) : bits<32>;
+                                            let down_lane = select(down_valid, down_precise, down_invalid_bit);
+                                            let down_kept = select(lane_ok, down_lane, down_none);
+                                            let raised = binop or(raised, down_kept) : bits<32>;
+                                        }
+                                    }
+                                    expand accumulate_mxcsr_status(raised);
+                                } else {
+                                    let elem_size = const 2 : bits<addr_width>;
+                                    static for lane in 0 .. 16 {
+                                        let lane_index = const lane : bits<addr_width>;
+                                        let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                                        let lane_active = trunc(lane_bits) : bits<1>;
+                                        static if stream {
+                                            let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                            let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                            let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                                        } else {
+                                            let lane_slot = const lane : bits<addr_width>;
+                                        }
+                                        let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                                        static if stream {
+                                            let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                            static if high {
+                                                let lane_in = cmp uge(lane_pos, line_bytes);
+                                            } else {
+                                                let lane_in = cmp ult(lane_pos, line_bytes);
+                                            }
+                                            let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                                        } else {
+                                            let lane_ok = snapshot(lane_active) : bits<1>;
+                                        }
+                                        let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                                        let element = vec_extract(source, lane) : bits<32>;
+                                        static if float {
+                                            let down_int = fp_to_int_ex signed(element) : bits<32> round(control_reg MXCSR) status(down_step);
+                                        } else {
+                                            let down_int = snapshot(element) : bits<32>;
+                                        }
+                                        let down_ge = cmp sge(down_int, down_lo);
+                                        let down_le = cmp sle(down_int, down_hi);
+                                        let down_valid = binop and(down_ge, down_le) : bits<1>;
+                                        let down_exact = trunc(down_int) : bits<16>;
+                                        let down_free = choose unspecified : bits<16>;
+                                        let down_value = select(down_valid, down_exact, down_free);
+                                        store_cond(lane_address, down_value, lane_ok);
+                                        static if float {
+                                            let down_precise = binop and(down_step, down_inexact_bit) : bits<32>;
+                                            let down_lane = select(down_valid, down_precise, down_invalid_bit);
+                                            let down_kept = select(lane_ok, down_lane, down_none);
+                                            let raised = binop or(raised, down_kept) : bits<32>;
+                                        }
+                                    }
+                                }
+                            } else {
+                                static if mvex_sint16 {
+                                    // {float32 | int32} -> sint16.
+                                    let down_lo = const 4294934528 : bits<32>;
+                                    let down_hi = const 32767 : bits<32>;
+                                    static if float {
+                                        let elem_size = const 2 : bits<addr_width>;
+                                        static for lane in { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } {
+                                            let lane_index = const lane : bits<addr_width>;
+                                            let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                                            let lane_active = trunc(lane_bits) : bits<1>;
+                                            static if stream {
+                                                let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                                let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                                let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                                            } else {
+                                                let lane_slot = const lane : bits<addr_width>;
+                                            }
+                                            let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                                            static if stream {
+                                                let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                                static if high {
+                                                    let lane_in = cmp uge(lane_pos, line_bytes);
+                                                } else {
+                                                    let lane_in = cmp ult(lane_pos, line_bytes);
+                                                }
+                                                let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                                            } else {
+                                                let lane_ok = snapshot(lane_active) : bits<1>;
+                                            }
+                                            let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                                            let element = vec_extract(source, lane) : bits<32>;
+                                            static if float {
+                                                let down_int = fp_to_int_ex signed(element) : bits<32> round(control_reg MXCSR) status(down_step);
+                                            } else {
+                                                let down_int = snapshot(element) : bits<32>;
+                                            }
+                                            let down_ge = cmp sge(down_int, down_lo);
+                                            let down_le = cmp sle(down_int, down_hi);
+                                            let down_valid = binop and(down_ge, down_le) : bits<1>;
+                                            let down_exact = trunc(down_int) : bits<16>;
+                                            let down_free = choose unspecified : bits<16>;
+                                            let down_value = select(down_valid, down_exact, down_free);
+                                            store_cond(lane_address, down_value, lane_ok);
+                                            static if float {
+                                                let down_precise = binop and(down_step, down_inexact_bit) : bits<32>;
+                                                let down_lane = select(down_valid, down_precise, down_invalid_bit);
+                                                let down_kept = select(lane_ok, down_lane, down_none);
+                                                let raised = binop or(raised, down_kept) : bits<32>;
+                                            }
+                                        }
+                                        expand accumulate_mxcsr_status(raised);
+                                    } else {
+                                        let elem_size = const 2 : bits<addr_width>;
+                                        static for lane in 0 .. 16 {
+                                            let lane_index = const lane : bits<addr_width>;
+                                            let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                                            let lane_active = trunc(lane_bits) : bits<1>;
+                                            static if stream {
+                                                let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                                let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                                let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                                            } else {
+                                                let lane_slot = const lane : bits<addr_width>;
+                                            }
+                                            let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                                            static if stream {
+                                                let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                                static if high {
+                                                    let lane_in = cmp uge(lane_pos, line_bytes);
+                                                } else {
+                                                    let lane_in = cmp ult(lane_pos, line_bytes);
+                                                }
+                                                let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                                            } else {
+                                                let lane_ok = snapshot(lane_active) : bits<1>;
+                                            }
+                                            let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                                            let element = vec_extract(source, lane) : bits<32>;
+                                            static if float {
+                                                let down_int = fp_to_int_ex signed(element) : bits<32> round(control_reg MXCSR) status(down_step);
+                                            } else {
+                                                let down_int = snapshot(element) : bits<32>;
+                                            }
+                                            let down_ge = cmp sge(down_int, down_lo);
+                                            let down_le = cmp sle(down_int, down_hi);
+                                            let down_valid = binop and(down_ge, down_le) : bits<1>;
+                                            let down_exact = trunc(down_int) : bits<16>;
+                                            let down_free = choose unspecified : bits<16>;
+                                            let down_value = select(down_valid, down_exact, down_free);
+                                            store_cond(lane_address, down_value, lane_ok);
+                                            static if float {
+                                                let down_precise = binop and(down_step, down_inexact_bit) : bits<32>;
+                                                let down_lane = select(down_valid, down_precise, down_invalid_bit);
+                                                let down_kept = select(lane_ok, down_lane, down_none);
+                                                let raised = binop or(raised, down_kept) : bits<32>;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    let elem_size = const 4 : bits<addr_width>;
+                                    static for lane in 0 .. 16 {
+                                        let lane_index = const lane : bits<addr_width>;
+                                        let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                                        let lane_active = trunc(lane_bits) : bits<1>;
+                                        static if stream {
+                                            let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                            let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                            let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                                        } else {
+                                            let lane_slot = const lane : bits<addr_width>;
+                                        }
+                                        let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                                        static if stream {
+                                            let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                            static if high {
+                                                let lane_in = cmp uge(lane_pos, line_bytes);
+                                            } else {
+                                                let lane_in = cmp ult(lane_pos, line_bytes);
+                                            }
+                                            let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                                        } else {
+                                            let lane_ok = snapshot(lane_active) : bits<1>;
+                                        }
+                                        let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                                        let element = vec_extract(source, lane) : bits<32>;
+                                        let down_value = snapshot(element) : bits<32>;
+                                        store_cond(lane_address, down_value, lane_ok);
+
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                static if mvex_uint8 {
+                    // {float32 | int32} -> uint8.
+                    let down_lo = const 0 : bits<32>;
+                    let down_hi = const 255 : bits<32>;
+                    static if float {
+                        let elem_size = const 1 : bits<addr_width>;
+                        static for lane in { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } {
+                            let lane_index = const lane : bits<addr_width>;
+                            let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                            let lane_active = trunc(lane_bits) : bits<1>;
+                            static if stream {
+                                let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                            } else {
+                                let lane_slot = const lane : bits<addr_width>;
+                            }
+                            let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                            static if stream {
+                                let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                static if high {
+                                    let lane_in = cmp uge(lane_pos, line_bytes);
+                                } else {
+                                    let lane_in = cmp ult(lane_pos, line_bytes);
+                                }
+                                let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                            } else {
+                                let lane_ok = snapshot(lane_active) : bits<1>;
+                            }
+                            let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                            let element = vec_extract(source, lane) : bits<32>;
+                            static if float {
+                                let down_int = fp_to_int_ex signed(element) : bits<32> round(control_reg MXCSR) status(down_step);
+                            } else {
+                                let down_int = snapshot(element) : bits<32>;
+                            }
+                            let down_ge = cmp sge(down_int, down_lo);
+                            let down_le = cmp sle(down_int, down_hi);
+                            let down_valid = binop and(down_ge, down_le) : bits<1>;
+                            let down_exact = trunc(down_int) : bits<8>;
+                            let down_free = choose unspecified : bits<8>;
+                            let down_value = select(down_valid, down_exact, down_free);
+                            store_cond(lane_address, down_value, lane_ok);
+                            static if float {
+                                let down_precise = binop and(down_step, down_inexact_bit) : bits<32>;
+                                let down_lane = select(down_valid, down_precise, down_invalid_bit);
+                                let down_kept = select(lane_ok, down_lane, down_none);
+                                let raised = binop or(raised, down_kept) : bits<32>;
+                            }
+                        }
+                        expand accumulate_mxcsr_status(raised);
+                    } else {
+                        let elem_size = const 1 : bits<addr_width>;
+                        static for lane in 0 .. 16 {
+                            let lane_index = const lane : bits<addr_width>;
+                            let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                            let lane_active = trunc(lane_bits) : bits<1>;
+                            static if stream {
+                                let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                            } else {
+                                let lane_slot = const lane : bits<addr_width>;
+                            }
+                            let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                            static if stream {
+                                let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                static if high {
+                                    let lane_in = cmp uge(lane_pos, line_bytes);
+                                } else {
+                                    let lane_in = cmp ult(lane_pos, line_bytes);
+                                }
+                                let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                            } else {
+                                let lane_ok = snapshot(lane_active) : bits<1>;
+                            }
+                            let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                            let element = vec_extract(source, lane) : bits<32>;
+                            static if float {
+                                let down_int = fp_to_int_ex signed(element) : bits<32> round(control_reg MXCSR) status(down_step);
+                            } else {
+                                let down_int = snapshot(element) : bits<32>;
+                            }
+                            let down_ge = cmp sge(down_int, down_lo);
+                            let down_le = cmp sle(down_int, down_hi);
+                            let down_valid = binop and(down_ge, down_le) : bits<1>;
+                            let down_exact = trunc(down_int) : bits<8>;
+                            let down_free = choose unspecified : bits<8>;
+                            let down_value = select(down_valid, down_exact, down_free);
+                            store_cond(lane_address, down_value, lane_ok);
+                            static if float {
+                                let down_precise = binop and(down_step, down_inexact_bit) : bits<32>;
+                                let down_lane = select(down_valid, down_precise, down_invalid_bit);
+                                let down_kept = select(lane_ok, down_lane, down_none);
+                                let raised = binop or(raised, down_kept) : bits<32>;
+                            }
+                        }
+                    }
+                } else {
+                    static if mvex_sint8 {
+                        // {float32 | int32} -> sint8.
+                        let down_lo = const 4294967168 : bits<32>;
+                        let down_hi = const 127 : bits<32>;
+                        static if float {
+                            let elem_size = const 1 : bits<addr_width>;
+                            static for lane in { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } {
+                                let lane_index = const lane : bits<addr_width>;
+                                let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                                let lane_active = trunc(lane_bits) : bits<1>;
+                                static if stream {
+                                    let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                    let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                    let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                                } else {
+                                    let lane_slot = const lane : bits<addr_width>;
+                                }
+                                let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                                static if stream {
+                                    let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                    static if high {
+                                        let lane_in = cmp uge(lane_pos, line_bytes);
+                                    } else {
+                                        let lane_in = cmp ult(lane_pos, line_bytes);
+                                    }
+                                    let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                                } else {
+                                    let lane_ok = snapshot(lane_active) : bits<1>;
+                                }
+                                let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                                let element = vec_extract(source, lane) : bits<32>;
+                                static if float {
+                                    let down_int = fp_to_int_ex signed(element) : bits<32> round(control_reg MXCSR) status(down_step);
+                                } else {
+                                    let down_int = snapshot(element) : bits<32>;
+                                }
+                                let down_ge = cmp sge(down_int, down_lo);
+                                let down_le = cmp sle(down_int, down_hi);
+                                let down_valid = binop and(down_ge, down_le) : bits<1>;
+                                let down_exact = trunc(down_int) : bits<8>;
+                                let down_free = choose unspecified : bits<8>;
+                                let down_value = select(down_valid, down_exact, down_free);
+                                store_cond(lane_address, down_value, lane_ok);
+                                static if float {
+                                    let down_precise = binop and(down_step, down_inexact_bit) : bits<32>;
+                                    let down_lane = select(down_valid, down_precise, down_invalid_bit);
+                                    let down_kept = select(lane_ok, down_lane, down_none);
+                                    let raised = binop or(raised, down_kept) : bits<32>;
+                                }
+                            }
+                            expand accumulate_mxcsr_status(raised);
+                        } else {
+                            let elem_size = const 1 : bits<addr_width>;
+                            static for lane in 0 .. 16 {
+                                let lane_index = const lane : bits<addr_width>;
+                                let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                                let lane_active = trunc(lane_bits) : bits<1>;
+                                static if stream {
+                                    let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                    let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                    let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                                } else {
+                                    let lane_slot = const lane : bits<addr_width>;
+                                }
+                                let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                                static if stream {
+                                    let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                    static if high {
+                                        let lane_in = cmp uge(lane_pos, line_bytes);
+                                    } else {
+                                        let lane_in = cmp ult(lane_pos, line_bytes);
+                                    }
+                                    let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                                } else {
+                                    let lane_ok = snapshot(lane_active) : bits<1>;
+                                }
+                                let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                                let element = vec_extract(source, lane) : bits<32>;
+                                static if float {
+                                    let down_int = fp_to_int_ex signed(element) : bits<32> round(control_reg MXCSR) status(down_step);
+                                } else {
+                                    let down_int = snapshot(element) : bits<32>;
+                                }
+                                let down_ge = cmp sge(down_int, down_lo);
+                                let down_le = cmp sle(down_int, down_hi);
+                                let down_valid = binop and(down_ge, down_le) : bits<1>;
+                                let down_exact = trunc(down_int) : bits<8>;
+                                let down_free = choose unspecified : bits<8>;
+                                let down_value = select(down_valid, down_exact, down_free);
+                                store_cond(lane_address, down_value, lane_ok);
+                                static if float {
+                                    let down_precise = binop and(down_step, down_inexact_bit) : bits<32>;
+                                    let down_lane = select(down_valid, down_precise, down_invalid_bit);
+                                    let down_kept = select(lane_ok, down_lane, down_none);
+                                    let raised = binop or(raised, down_kept) : bits<32>;
+                                }
+                            }
+                        }
+                    } else {
+                        static if mvex_uint16 {
+                            // {float32 | int32} -> uint16.
+                            let down_lo = const 0 : bits<32>;
+                            let down_hi = const 65535 : bits<32>;
+                            static if float {
+                                let elem_size = const 2 : bits<addr_width>;
+                                static for lane in { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } {
+                                    let lane_index = const lane : bits<addr_width>;
+                                    let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                                    let lane_active = trunc(lane_bits) : bits<1>;
+                                    static if stream {
+                                        let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                        let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                        let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                                    } else {
+                                        let lane_slot = const lane : bits<addr_width>;
+                                    }
+                                    let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                                    static if stream {
+                                        let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                        static if high {
+                                            let lane_in = cmp uge(lane_pos, line_bytes);
+                                        } else {
+                                            let lane_in = cmp ult(lane_pos, line_bytes);
+                                        }
+                                        let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                                    } else {
+                                        let lane_ok = snapshot(lane_active) : bits<1>;
+                                    }
+                                    let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                                    let element = vec_extract(source, lane) : bits<32>;
+                                    static if float {
+                                        let down_int = fp_to_int_ex signed(element) : bits<32> round(control_reg MXCSR) status(down_step);
+                                    } else {
+                                        let down_int = snapshot(element) : bits<32>;
+                                    }
+                                    let down_ge = cmp sge(down_int, down_lo);
+                                    let down_le = cmp sle(down_int, down_hi);
+                                    let down_valid = binop and(down_ge, down_le) : bits<1>;
+                                    let down_exact = trunc(down_int) : bits<16>;
+                                    let down_free = choose unspecified : bits<16>;
+                                    let down_value = select(down_valid, down_exact, down_free);
+                                    store_cond(lane_address, down_value, lane_ok);
+                                    static if float {
+                                        let down_precise = binop and(down_step, down_inexact_bit) : bits<32>;
+                                        let down_lane = select(down_valid, down_precise, down_invalid_bit);
+                                        let down_kept = select(lane_ok, down_lane, down_none);
+                                        let raised = binop or(raised, down_kept) : bits<32>;
+                                    }
+                                }
+                                expand accumulate_mxcsr_status(raised);
+                            } else {
+                                let elem_size = const 2 : bits<addr_width>;
+                                static for lane in 0 .. 16 {
+                                    let lane_index = const lane : bits<addr_width>;
+                                    let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                                    let lane_active = trunc(lane_bits) : bits<1>;
+                                    static if stream {
+                                        let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                        let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                        let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                                    } else {
+                                        let lane_slot = const lane : bits<addr_width>;
+                                    }
+                                    let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                                    static if stream {
+                                        let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                        static if high {
+                                            let lane_in = cmp uge(lane_pos, line_bytes);
+                                        } else {
+                                            let lane_in = cmp ult(lane_pos, line_bytes);
+                                        }
+                                        let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                                    } else {
+                                        let lane_ok = snapshot(lane_active) : bits<1>;
+                                    }
+                                    let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                                    let element = vec_extract(source, lane) : bits<32>;
+                                    static if float {
+                                        let down_int = fp_to_int_ex signed(element) : bits<32> round(control_reg MXCSR) status(down_step);
+                                    } else {
+                                        let down_int = snapshot(element) : bits<32>;
+                                    }
+                                    let down_ge = cmp sge(down_int, down_lo);
+                                    let down_le = cmp sle(down_int, down_hi);
+                                    let down_valid = binop and(down_ge, down_le) : bits<1>;
+                                    let down_exact = trunc(down_int) : bits<16>;
+                                    let down_free = choose unspecified : bits<16>;
+                                    let down_value = select(down_valid, down_exact, down_free);
+                                    store_cond(lane_address, down_value, lane_ok);
+                                    static if float {
+                                        let down_precise = binop and(down_step, down_inexact_bit) : bits<32>;
+                                        let down_lane = select(down_valid, down_precise, down_invalid_bit);
+                                        let down_kept = select(lane_ok, down_lane, down_none);
+                                        let raised = binop or(raised, down_kept) : bits<32>;
+                                    }
+                                }
+                            }
+                        } else {
+                            static if mvex_sint16 {
+                                // {float32 | int32} -> sint16.
+                                let down_lo = const 4294934528 : bits<32>;
+                                let down_hi = const 32767 : bits<32>;
+                                static if float {
+                                    let elem_size = const 2 : bits<addr_width>;
+                                    static for lane in { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } {
+                                        let lane_index = const lane : bits<addr_width>;
+                                        let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                                        let lane_active = trunc(lane_bits) : bits<1>;
+                                        static if stream {
+                                            let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                            let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                            let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                                        } else {
+                                            let lane_slot = const lane : bits<addr_width>;
+                                        }
+                                        let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                                        static if stream {
+                                            let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                            static if high {
+                                                let lane_in = cmp uge(lane_pos, line_bytes);
+                                            } else {
+                                                let lane_in = cmp ult(lane_pos, line_bytes);
+                                            }
+                                            let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                                        } else {
+                                            let lane_ok = snapshot(lane_active) : bits<1>;
+                                        }
+                                        let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                                        let element = vec_extract(source, lane) : bits<32>;
+                                        static if float {
+                                            let down_int = fp_to_int_ex signed(element) : bits<32> round(control_reg MXCSR) status(down_step);
+                                        } else {
+                                            let down_int = snapshot(element) : bits<32>;
+                                        }
+                                        let down_ge = cmp sge(down_int, down_lo);
+                                        let down_le = cmp sle(down_int, down_hi);
+                                        let down_valid = binop and(down_ge, down_le) : bits<1>;
+                                        let down_exact = trunc(down_int) : bits<16>;
+                                        let down_free = choose unspecified : bits<16>;
+                                        let down_value = select(down_valid, down_exact, down_free);
+                                        store_cond(lane_address, down_value, lane_ok);
+                                        static if float {
+                                            let down_precise = binop and(down_step, down_inexact_bit) : bits<32>;
+                                            let down_lane = select(down_valid, down_precise, down_invalid_bit);
+                                            let down_kept = select(lane_ok, down_lane, down_none);
+                                            let raised = binop or(raised, down_kept) : bits<32>;
+                                        }
+                                    }
+                                    expand accumulate_mxcsr_status(raised);
+                                } else {
+                                    let elem_size = const 2 : bits<addr_width>;
+                                    static for lane in 0 .. 16 {
+                                        let lane_index = const lane : bits<addr_width>;
+                                        let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                                        let lane_active = trunc(lane_bits) : bits<1>;
+                                        static if stream {
+                                            let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                            let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                            let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                                        } else {
+                                            let lane_slot = const lane : bits<addr_width>;
+                                        }
+                                        let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                                        static if stream {
+                                            let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                            static if high {
+                                                let lane_in = cmp uge(lane_pos, line_bytes);
+                                            } else {
+                                                let lane_in = cmp ult(lane_pos, line_bytes);
+                                            }
+                                            let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                                        } else {
+                                            let lane_ok = snapshot(lane_active) : bits<1>;
+                                        }
+                                        let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                                        let element = vec_extract(source, lane) : bits<32>;
+                                        static if float {
+                                            let down_int = fp_to_int_ex signed(element) : bits<32> round(control_reg MXCSR) status(down_step);
+                                        } else {
+                                            let down_int = snapshot(element) : bits<32>;
+                                        }
+                                        let down_ge = cmp sge(down_int, down_lo);
+                                        let down_le = cmp sle(down_int, down_hi);
+                                        let down_valid = binop and(down_ge, down_le) : bits<1>;
+                                        let down_exact = trunc(down_int) : bits<16>;
+                                        let down_free = choose unspecified : bits<16>;
+                                        let down_value = select(down_valid, down_exact, down_free);
+                                        store_cond(lane_address, down_value, lane_ok);
+                                        static if float {
+                                            let down_precise = binop and(down_step, down_inexact_bit) : bits<32>;
+                                            let down_lane = select(down_valid, down_precise, down_invalid_bit);
+                                            let down_kept = select(lane_ok, down_lane, down_none);
+                                            let raised = binop or(raised, down_kept) : bits<32>;
+                                        }
+                                    }
+                                }
+                            } else {
+                                let elem_size = const 4 : bits<addr_width>;
+                                static for lane in 0 .. 16 {
+                                    let lane_index = const lane : bits<addr_width>;
+                                    let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                                    let lane_active = trunc(lane_bits) : bits<1>;
+                                    static if stream {
+                                        let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                        let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                        let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                                    } else {
+                                        let lane_slot = const lane : bits<addr_width>;
+                                    }
+                                    let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                                    static if stream {
+                                        let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                        static if high {
+                                            let lane_in = cmp uge(lane_pos, line_bytes);
+                                        } else {
+                                            let lane_in = cmp ult(lane_pos, line_bytes);
+                                        }
+                                        let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                                    } else {
+                                        let lane_ok = snapshot(lane_active) : bits<1>;
+                                    }
+                                    let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                                    let element = vec_extract(source, lane) : bits<32>;
+                                    let down_value = snapshot(element) : bits<32>;
+                                    store_cond(lane_address, down_value, lane_ok);
+
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            static if nr {
+                opaque () = knc_no_read_hint(mt) : bits<1>;
+            } else {
+                expand knc_hint_op0();
+            }
+        }
+    } else {
+        static if can_load {
+            static if operand_is_memory(1) {
+                let mt = effective_address operand 1;
+                let (line_bytes, line, mt_low, stream_base) = knc_stream_geometry(mt);
+                static if stream {
+                    let old = read operand 0 : bits<512>;
+                    let line_bits = knc_stream_line(mt_low, line);
+                }
+                static if float {
+                    static if mvex_float16 {
+                        // float16 -> float32: exact, Invalid on an sNaN element only
+                        // (Table C.2). Ui32 has no {float16} (the decoder rejects it).
+                        let up_invalid_bit = const 1 : bits<32>;
+                        let up_none = const 0 : bits<32>;
+                        static if stream {
+                        } else {
+                            static if bcast1 {
+                                let up_src = read operand 1 : bits<16>;
+                                let up_wide = vec_broadcast(up_src) lanes(16, 16);
+                            } else {
+                                static if bcast4 {
+                                    let up_src = read operand 1 : bits<64>;
+                                    let up_wide = vec_broadcast(up_src) lanes(64, 4);
+                                } else {
+                                    let up_wide = read operand 1 : bits<256>;
+                                }
+                            }
+                        }
+                        let elem_size = const 2 : bits<addr_width>;
+                        let src = const 0 : bits<512>;
+                        static for lane in { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } {
+                            let lane_index = const lane : bits<addr_width>;
+                            let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                            let lane_active = trunc(lane_bits) : bits<1>;
+                            static if stream {
+                                let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                            } else {
+                                let lane_slot = const lane : bits<addr_width>;
+                            }
+                            let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                            static if stream {
+                                let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                static if high {
+                                    let lane_in = cmp uge(lane_pos, line_bytes);
+                                } else {
+                                    let lane_in = cmp ult(lane_pos, line_bytes);
+                                }
+                                let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                            } else {
+                                let lane_ok = snapshot(lane_active) : bits<1>;
+                            }
+                            let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                            static if stream {
+                                let raw_offset = binop sub(lane_address, line) : bits<addr_width>;
+                                let raw_three = const 3 : bits<addr_width>;
+                                let raw_bit = binop shl(raw_offset, raw_three) : bits<addr_width>;
+                                let raw_shift = zext(raw_bit) : bits<512>;
+                                // Only an in-line element (offset < 64) is kept, so the bit
+                                // offset is below 512 wherever it matters; clamp it for the rest.
+                                let raw_limit = const 512 : bits<512>;
+                                let raw_zero = const 0 : bits<512>;
+                                let raw_fits = cmp ult(raw_shift, raw_limit);
+                                let raw_safe = select(raw_fits, raw_shift, raw_zero);
+                                let raw_line = binop lshr(line_bits, raw_safe) : bits<512>;
+                                let up_raw = trunc(raw_line) : bits<16>;
+                            } else {
+                                let up_raw = vec_extract(up_wide, lane) : bits<16>;
+                            }
+                            let up_elem = fp_convert(up_raw) from bits<16> to bits<32> status(up_step);
+                            let up_invalid = binop and(up_step, up_invalid_bit) : bits<32>;
+                            let up_kept = select(lane_ok, up_invalid, up_none);
+                            let raised = binop or(raised, up_kept) : bits<32>;
+                            static if stream {
+                                let up_old = vec_extract(old, lane) : bits<32>;
+                                let up_pick = select(lane_ok, up_elem, up_old);
+                                let src = vec_insert(src, up_pick, lane);
+                            } else {
+                                let src = vec_insert(src, up_elem, lane);
+                            }
+                        }
+                        expand accumulate_mxcsr_status(raised);
+                    } else {
+                        static if mvex_uint8 {
+                            // uint8 -> {float32 | int32}: exact, raises nothing (Table C.2).
+                            static if stream {
+                            } else {
+                                static if bcast1 {
+                                    let up_src = read operand 1 : bits<8>;
+                                    let up_wide = vec_broadcast(up_src) lanes(8, 16);
+                                } else {
+                                    static if bcast4 {
+                                        let up_src = read operand 1 : bits<32>;
+                                        let up_wide = vec_broadcast(up_src) lanes(32, 4);
+                                    } else {
+                                        let up_wide = read operand 1 : bits<128>;
+                                    }
+                                }
+                            }
+                            let elem_size = const 1 : bits<addr_width>;
+                            let src = const 0 : bits<512>;
+                            static for lane in 0 .. 16 {
+                                let lane_index = const lane : bits<addr_width>;
+                                let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                                let lane_active = trunc(lane_bits) : bits<1>;
+                                static if stream {
+                                    let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                    let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                    let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                                } else {
+                                    let lane_slot = const lane : bits<addr_width>;
+                                }
+                                let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                                static if stream {
+                                    let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                    static if high {
+                                        let lane_in = cmp uge(lane_pos, line_bytes);
+                                    } else {
+                                        let lane_in = cmp ult(lane_pos, line_bytes);
+                                    }
+                                    let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                                } else {
+                                    let lane_ok = snapshot(lane_active) : bits<1>;
+                                }
+                                let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                                static if stream {
+                                    let raw_offset = binop sub(lane_address, line) : bits<addr_width>;
+                                    let raw_three = const 3 : bits<addr_width>;
+                                    let raw_bit = binop shl(raw_offset, raw_three) : bits<addr_width>;
+                                    let raw_shift = zext(raw_bit) : bits<512>;
+                                    // Only an in-line element (offset < 64) is kept, so the bit
+                                    // offset is below 512 wherever it matters; clamp it for the rest.
+                                    let raw_limit = const 512 : bits<512>;
+                                    let raw_zero = const 0 : bits<512>;
+                                    let raw_fits = cmp ult(raw_shift, raw_limit);
+                                    let raw_safe = select(raw_fits, raw_shift, raw_zero);
+                                    let raw_line = binop lshr(line_bits, raw_safe) : bits<512>;
+                                    let up_raw = trunc(raw_line) : bits<8>;
+                                } else {
+                                    let up_raw = vec_extract(up_wide, lane) : bits<8>;
+                                }
+                                static if float {
+                                    let up_elem = int_to_fp unsigned(up_raw) : bits<32>;
+                                } else {
+                                    let up_elem = zext(up_raw) : bits<32>;
+                                }
+                                static if stream {
+                                    let up_old = vec_extract(old, lane) : bits<32>;
+                                    let up_pick = select(lane_ok, up_elem, up_old);
+                                    let src = vec_insert(src, up_pick, lane);
+                                } else {
+                                    let src = vec_insert(src, up_elem, lane);
+                                }
+                            }
+                        } else {
+                            static if mvex_sint8 {
+                                // sint8 -> {float32 | int32}: exact, raises nothing (Table C.2).
+                                static if stream {
+                                } else {
+                                    static if bcast1 {
+                                        let up_src = read operand 1 : bits<8>;
+                                        let up_wide = vec_broadcast(up_src) lanes(8, 16);
+                                    } else {
+                                        static if bcast4 {
+                                            let up_src = read operand 1 : bits<32>;
+                                            let up_wide = vec_broadcast(up_src) lanes(32, 4);
+                                        } else {
+                                            let up_wide = read operand 1 : bits<128>;
+                                        }
+                                    }
+                                }
+                                let elem_size = const 1 : bits<addr_width>;
+                                let src = const 0 : bits<512>;
+                                static for lane in 0 .. 16 {
+                                    let lane_index = const lane : bits<addr_width>;
+                                    let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                                    let lane_active = trunc(lane_bits) : bits<1>;
+                                    static if stream {
+                                        let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                        let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                        let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                                    } else {
+                                        let lane_slot = const lane : bits<addr_width>;
+                                    }
+                                    let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                                    static if stream {
+                                        let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                        static if high {
+                                            let lane_in = cmp uge(lane_pos, line_bytes);
+                                        } else {
+                                            let lane_in = cmp ult(lane_pos, line_bytes);
+                                        }
+                                        let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                                    } else {
+                                        let lane_ok = snapshot(lane_active) : bits<1>;
+                                    }
+                                    let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                                    static if stream {
+                                        let raw_offset = binop sub(lane_address, line) : bits<addr_width>;
+                                        let raw_three = const 3 : bits<addr_width>;
+                                        let raw_bit = binop shl(raw_offset, raw_three) : bits<addr_width>;
+                                        let raw_shift = zext(raw_bit) : bits<512>;
+                                        // Only an in-line element (offset < 64) is kept, so the bit
+                                        // offset is below 512 wherever it matters; clamp it for the rest.
+                                        let raw_limit = const 512 : bits<512>;
+                                        let raw_zero = const 0 : bits<512>;
+                                        let raw_fits = cmp ult(raw_shift, raw_limit);
+                                        let raw_safe = select(raw_fits, raw_shift, raw_zero);
+                                        let raw_line = binop lshr(line_bits, raw_safe) : bits<512>;
+                                        let up_raw = trunc(raw_line) : bits<8>;
+                                    } else {
+                                        let up_raw = vec_extract(up_wide, lane) : bits<8>;
+                                    }
+                                    static if float {
+                                        let up_elem = int_to_fp signed(up_raw) : bits<32>;
+                                    } else {
+                                        let up_elem = sext(up_raw) : bits<32>;
+                                    }
+                                    static if stream {
+                                        let up_old = vec_extract(old, lane) : bits<32>;
+                                        let up_pick = select(lane_ok, up_elem, up_old);
+                                        let src = vec_insert(src, up_pick, lane);
+                                    } else {
+                                        let src = vec_insert(src, up_elem, lane);
+                                    }
+                                }
+                            } else {
+                                static if mvex_uint16 {
+                                    // uint16 -> {float32 | int32}: exact, raises nothing (Table C.2).
+                                    static if stream {
+                                    } else {
+                                        static if bcast1 {
+                                            let up_src = read operand 1 : bits<16>;
+                                            let up_wide = vec_broadcast(up_src) lanes(16, 16);
+                                        } else {
+                                            static if bcast4 {
+                                                let up_src = read operand 1 : bits<64>;
+                                                let up_wide = vec_broadcast(up_src) lanes(64, 4);
+                                            } else {
+                                                let up_wide = read operand 1 : bits<256>;
+                                            }
+                                        }
+                                    }
+                                    let elem_size = const 2 : bits<addr_width>;
+                                    let src = const 0 : bits<512>;
+                                    static for lane in 0 .. 16 {
+                                        let lane_index = const lane : bits<addr_width>;
+                                        let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                                        let lane_active = trunc(lane_bits) : bits<1>;
+                                        static if stream {
+                                            let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                            let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                            let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                                        } else {
+                                            let lane_slot = const lane : bits<addr_width>;
+                                        }
+                                        let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                                        static if stream {
+                                            let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                            static if high {
+                                                let lane_in = cmp uge(lane_pos, line_bytes);
+                                            } else {
+                                                let lane_in = cmp ult(lane_pos, line_bytes);
+                                            }
+                                            let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                                        } else {
+                                            let lane_ok = snapshot(lane_active) : bits<1>;
+                                        }
+                                        let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                                        static if stream {
+                                            let raw_offset = binop sub(lane_address, line) : bits<addr_width>;
+                                            let raw_three = const 3 : bits<addr_width>;
+                                            let raw_bit = binop shl(raw_offset, raw_three) : bits<addr_width>;
+                                            let raw_shift = zext(raw_bit) : bits<512>;
+                                            // Only an in-line element (offset < 64) is kept, so the bit
+                                            // offset is below 512 wherever it matters; clamp it for the rest.
+                                            let raw_limit = const 512 : bits<512>;
+                                            let raw_zero = const 0 : bits<512>;
+                                            let raw_fits = cmp ult(raw_shift, raw_limit);
+                                            let raw_safe = select(raw_fits, raw_shift, raw_zero);
+                                            let raw_line = binop lshr(line_bits, raw_safe) : bits<512>;
+                                            let up_raw = trunc(raw_line) : bits<16>;
+                                        } else {
+                                            let up_raw = vec_extract(up_wide, lane) : bits<16>;
+                                        }
+                                        static if float {
+                                            let up_elem = int_to_fp unsigned(up_raw) : bits<32>;
+                                        } else {
+                                            let up_elem = zext(up_raw) : bits<32>;
+                                        }
+                                        static if stream {
+                                            let up_old = vec_extract(old, lane) : bits<32>;
+                                            let up_pick = select(lane_ok, up_elem, up_old);
+                                            let src = vec_insert(src, up_pick, lane);
+                                        } else {
+                                            let src = vec_insert(src, up_elem, lane);
+                                        }
+                                    }
+                                } else {
+                                    static if mvex_sint16 {
+                                        // sint16 -> {float32 | int32}: exact, raises nothing (Table C.2).
+                                        static if stream {
+                                        } else {
+                                            static if bcast1 {
+                                                let up_src = read operand 1 : bits<16>;
+                                                let up_wide = vec_broadcast(up_src) lanes(16, 16);
+                                            } else {
+                                                static if bcast4 {
+                                                    let up_src = read operand 1 : bits<64>;
+                                                    let up_wide = vec_broadcast(up_src) lanes(64, 4);
+                                                } else {
+                                                    let up_wide = read operand 1 : bits<256>;
+                                                }
+                                            }
+                                        }
+                                        let elem_size = const 2 : bits<addr_width>;
+                                        let src = const 0 : bits<512>;
+                                        static for lane in 0 .. 16 {
+                                            let lane_index = const lane : bits<addr_width>;
+                                            let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                                            let lane_active = trunc(lane_bits) : bits<1>;
+                                            static if stream {
+                                                let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                                let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                                let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                                            } else {
+                                                let lane_slot = const lane : bits<addr_width>;
+                                            }
+                                            let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                                            static if stream {
+                                                let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                                static if high {
+                                                    let lane_in = cmp uge(lane_pos, line_bytes);
+                                                } else {
+                                                    let lane_in = cmp ult(lane_pos, line_bytes);
+                                                }
+                                                let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                                            } else {
+                                                let lane_ok = snapshot(lane_active) : bits<1>;
+                                            }
+                                            let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                                            static if stream {
+                                                let raw_offset = binop sub(lane_address, line) : bits<addr_width>;
+                                                let raw_three = const 3 : bits<addr_width>;
+                                                let raw_bit = binop shl(raw_offset, raw_three) : bits<addr_width>;
+                                                let raw_shift = zext(raw_bit) : bits<512>;
+                                                // Only an in-line element (offset < 64) is kept, so the bit
+                                                // offset is below 512 wherever it matters; clamp it for the rest.
+                                                let raw_limit = const 512 : bits<512>;
+                                                let raw_zero = const 0 : bits<512>;
+                                                let raw_fits = cmp ult(raw_shift, raw_limit);
+                                                let raw_safe = select(raw_fits, raw_shift, raw_zero);
+                                                let raw_line = binop lshr(line_bits, raw_safe) : bits<512>;
+                                                let up_raw = trunc(raw_line) : bits<16>;
+                                            } else {
+                                                let up_raw = vec_extract(up_wide, lane) : bits<16>;
+                                            }
+                                            static if float {
+                                                let up_elem = int_to_fp signed(up_raw) : bits<32>;
+                                            } else {
+                                                let up_elem = sext(up_raw) : bits<32>;
+                                            }
+                                            static if stream {
+                                                let up_old = vec_extract(old, lane) : bits<32>;
+                                                let up_pick = select(lane_ok, up_elem, up_old);
+                                                let src = vec_insert(src, up_pick, lane);
+                                            } else {
+                                                let src = vec_insert(src, up_elem, lane);
+                                            }
+                                        }
+                                    } else {
+                                        static if stream {
+                                        } else {
+                                            static if bcast1 {
+                                                let up_src = read operand 1 : bits<32>;
+                                                let up_wide = vec_broadcast(up_src) lanes(32, 16);
+                                            } else {
+                                                static if bcast4 {
+                                                    let up_src = read operand 1 : bits<128>;
+                                                    let up_wide = vec_broadcast(up_src) lanes(128, 4);
+                                                } else {
+                                                    let up_wide = read operand 1 : bits<512>;
+                                                }
+                                            }
+                                        }
+                                        let elem_size = const 4 : bits<addr_width>;
+                                        let src = const 0 : bits<512>;
+                                        static for lane in 0 .. 16 {
+                                            let lane_index = const lane : bits<addr_width>;
+                                            let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                                            let lane_active = trunc(lane_bits) : bits<1>;
+                                            static if stream {
+                                                let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                                let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                                let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                                            } else {
+                                                let lane_slot = const lane : bits<addr_width>;
+                                            }
+                                            let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                                            static if stream {
+                                                let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                                static if high {
+                                                    let lane_in = cmp uge(lane_pos, line_bytes);
+                                                } else {
+                                                    let lane_in = cmp ult(lane_pos, line_bytes);
+                                                }
+                                                let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                                            } else {
+                                                let lane_ok = snapshot(lane_active) : bits<1>;
+                                            }
+                                            let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                                            static if stream {
+                                                let raw_offset = binop sub(lane_address, line) : bits<addr_width>;
+                                                let raw_three = const 3 : bits<addr_width>;
+                                                let raw_bit = binop shl(raw_offset, raw_three) : bits<addr_width>;
+                                                let raw_shift = zext(raw_bit) : bits<512>;
+                                                // Only an in-line element (offset < 64) is kept, so the bit
+                                                // offset is below 512 wherever it matters; clamp it for the rest.
+                                                let raw_limit = const 512 : bits<512>;
+                                                let raw_zero = const 0 : bits<512>;
+                                                let raw_fits = cmp ult(raw_shift, raw_limit);
+                                                let raw_safe = select(raw_fits, raw_shift, raw_zero);
+                                                let raw_line = binop lshr(line_bits, raw_safe) : bits<512>;
+                                                let up_raw = trunc(raw_line) : bits<32>;
+                                            } else {
+                                                let up_raw = vec_extract(up_wide, lane) : bits<32>;
+                                            }
+                                            let up_elem = snapshot(up_raw) : bits<32>;
+                                            static if stream {
+                                                let up_old = vec_extract(old, lane) : bits<32>;
+                                                let up_pick = select(lane_ok, up_elem, up_old);
+                                                let src = vec_insert(src, up_pick, lane);
+                                            } else {
+                                                let src = vec_insert(src, up_elem, lane);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    static if mvex_uint8 {
+                        // uint8 -> {float32 | int32}: exact, raises nothing (Table C.2).
+                        static if stream {
+                        } else {
+                            static if bcast1 {
+                                let up_src = read operand 1 : bits<8>;
+                                let up_wide = vec_broadcast(up_src) lanes(8, 16);
+                            } else {
+                                static if bcast4 {
+                                    let up_src = read operand 1 : bits<32>;
+                                    let up_wide = vec_broadcast(up_src) lanes(32, 4);
+                                } else {
+                                    let up_wide = read operand 1 : bits<128>;
+                                }
+                            }
+                        }
+                        let elem_size = const 1 : bits<addr_width>;
+                        let src = const 0 : bits<512>;
+                        static for lane in 0 .. 16 {
+                            let lane_index = const lane : bits<addr_width>;
+                            let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                            let lane_active = trunc(lane_bits) : bits<1>;
+                            static if stream {
+                                let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                            } else {
+                                let lane_slot = const lane : bits<addr_width>;
+                            }
+                            let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                            static if stream {
+                                let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                static if high {
+                                    let lane_in = cmp uge(lane_pos, line_bytes);
+                                } else {
+                                    let lane_in = cmp ult(lane_pos, line_bytes);
+                                }
+                                let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                            } else {
+                                let lane_ok = snapshot(lane_active) : bits<1>;
+                            }
+                            let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                            static if stream {
+                                let raw_offset = binop sub(lane_address, line) : bits<addr_width>;
+                                let raw_three = const 3 : bits<addr_width>;
+                                let raw_bit = binop shl(raw_offset, raw_three) : bits<addr_width>;
+                                let raw_shift = zext(raw_bit) : bits<512>;
+                                // Only an in-line element (offset < 64) is kept, so the bit
+                                // offset is below 512 wherever it matters; clamp it for the rest.
+                                let raw_limit = const 512 : bits<512>;
+                                let raw_zero = const 0 : bits<512>;
+                                let raw_fits = cmp ult(raw_shift, raw_limit);
+                                let raw_safe = select(raw_fits, raw_shift, raw_zero);
+                                let raw_line = binop lshr(line_bits, raw_safe) : bits<512>;
+                                let up_raw = trunc(raw_line) : bits<8>;
+                            } else {
+                                let up_raw = vec_extract(up_wide, lane) : bits<8>;
+                            }
+                            static if float {
+                                let up_elem = int_to_fp unsigned(up_raw) : bits<32>;
+                            } else {
+                                let up_elem = zext(up_raw) : bits<32>;
+                            }
+                            static if stream {
+                                let up_old = vec_extract(old, lane) : bits<32>;
+                                let up_pick = select(lane_ok, up_elem, up_old);
+                                let src = vec_insert(src, up_pick, lane);
+                            } else {
+                                let src = vec_insert(src, up_elem, lane);
+                            }
+                        }
+                    } else {
+                        static if mvex_sint8 {
+                            // sint8 -> {float32 | int32}: exact, raises nothing (Table C.2).
+                            static if stream {
+                            } else {
+                                static if bcast1 {
+                                    let up_src = read operand 1 : bits<8>;
+                                    let up_wide = vec_broadcast(up_src) lanes(8, 16);
+                                } else {
+                                    static if bcast4 {
+                                        let up_src = read operand 1 : bits<32>;
+                                        let up_wide = vec_broadcast(up_src) lanes(32, 4);
+                                    } else {
+                                        let up_wide = read operand 1 : bits<128>;
+                                    }
+                                }
+                            }
+                            let elem_size = const 1 : bits<addr_width>;
+                            let src = const 0 : bits<512>;
+                            static for lane in 0 .. 16 {
+                                let lane_index = const lane : bits<addr_width>;
+                                let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                                let lane_active = trunc(lane_bits) : bits<1>;
+                                static if stream {
+                                    let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                    let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                    let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                                } else {
+                                    let lane_slot = const lane : bits<addr_width>;
+                                }
+                                let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                                static if stream {
+                                    let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                    static if high {
+                                        let lane_in = cmp uge(lane_pos, line_bytes);
+                                    } else {
+                                        let lane_in = cmp ult(lane_pos, line_bytes);
+                                    }
+                                    let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                                } else {
+                                    let lane_ok = snapshot(lane_active) : bits<1>;
+                                }
+                                let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                                static if stream {
+                                    let raw_offset = binop sub(lane_address, line) : bits<addr_width>;
+                                    let raw_three = const 3 : bits<addr_width>;
+                                    let raw_bit = binop shl(raw_offset, raw_three) : bits<addr_width>;
+                                    let raw_shift = zext(raw_bit) : bits<512>;
+                                    // Only an in-line element (offset < 64) is kept, so the bit
+                                    // offset is below 512 wherever it matters; clamp it for the rest.
+                                    let raw_limit = const 512 : bits<512>;
+                                    let raw_zero = const 0 : bits<512>;
+                                    let raw_fits = cmp ult(raw_shift, raw_limit);
+                                    let raw_safe = select(raw_fits, raw_shift, raw_zero);
+                                    let raw_line = binop lshr(line_bits, raw_safe) : bits<512>;
+                                    let up_raw = trunc(raw_line) : bits<8>;
+                                } else {
+                                    let up_raw = vec_extract(up_wide, lane) : bits<8>;
+                                }
+                                static if float {
+                                    let up_elem = int_to_fp signed(up_raw) : bits<32>;
+                                } else {
+                                    let up_elem = sext(up_raw) : bits<32>;
+                                }
+                                static if stream {
+                                    let up_old = vec_extract(old, lane) : bits<32>;
+                                    let up_pick = select(lane_ok, up_elem, up_old);
+                                    let src = vec_insert(src, up_pick, lane);
+                                } else {
+                                    let src = vec_insert(src, up_elem, lane);
+                                }
+                            }
+                        } else {
+                            static if mvex_uint16 {
+                                // uint16 -> {float32 | int32}: exact, raises nothing (Table C.2).
+                                static if stream {
+                                } else {
+                                    static if bcast1 {
+                                        let up_src = read operand 1 : bits<16>;
+                                        let up_wide = vec_broadcast(up_src) lanes(16, 16);
+                                    } else {
+                                        static if bcast4 {
+                                            let up_src = read operand 1 : bits<64>;
+                                            let up_wide = vec_broadcast(up_src) lanes(64, 4);
+                                        } else {
+                                            let up_wide = read operand 1 : bits<256>;
+                                        }
+                                    }
+                                }
+                                let elem_size = const 2 : bits<addr_width>;
+                                let src = const 0 : bits<512>;
+                                static for lane in 0 .. 16 {
+                                    let lane_index = const lane : bits<addr_width>;
+                                    let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                                    let lane_active = trunc(lane_bits) : bits<1>;
+                                    static if stream {
+                                        let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                        let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                        let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                                    } else {
+                                        let lane_slot = const lane : bits<addr_width>;
+                                    }
+                                    let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                                    static if stream {
+                                        let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                        static if high {
+                                            let lane_in = cmp uge(lane_pos, line_bytes);
+                                        } else {
+                                            let lane_in = cmp ult(lane_pos, line_bytes);
+                                        }
+                                        let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                                    } else {
+                                        let lane_ok = snapshot(lane_active) : bits<1>;
+                                    }
+                                    let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                                    static if stream {
+                                        let raw_offset = binop sub(lane_address, line) : bits<addr_width>;
+                                        let raw_three = const 3 : bits<addr_width>;
+                                        let raw_bit = binop shl(raw_offset, raw_three) : bits<addr_width>;
+                                        let raw_shift = zext(raw_bit) : bits<512>;
+                                        // Only an in-line element (offset < 64) is kept, so the bit
+                                        // offset is below 512 wherever it matters; clamp it for the rest.
+                                        let raw_limit = const 512 : bits<512>;
+                                        let raw_zero = const 0 : bits<512>;
+                                        let raw_fits = cmp ult(raw_shift, raw_limit);
+                                        let raw_safe = select(raw_fits, raw_shift, raw_zero);
+                                        let raw_line = binop lshr(line_bits, raw_safe) : bits<512>;
+                                        let up_raw = trunc(raw_line) : bits<16>;
+                                    } else {
+                                        let up_raw = vec_extract(up_wide, lane) : bits<16>;
+                                    }
+                                    static if float {
+                                        let up_elem = int_to_fp unsigned(up_raw) : bits<32>;
+                                    } else {
+                                        let up_elem = zext(up_raw) : bits<32>;
+                                    }
+                                    static if stream {
+                                        let up_old = vec_extract(old, lane) : bits<32>;
+                                        let up_pick = select(lane_ok, up_elem, up_old);
+                                        let src = vec_insert(src, up_pick, lane);
+                                    } else {
+                                        let src = vec_insert(src, up_elem, lane);
+                                    }
+                                }
+                            } else {
+                                static if mvex_sint16 {
+                                    // sint16 -> {float32 | int32}: exact, raises nothing (Table C.2).
+                                    static if stream {
+                                    } else {
+                                        static if bcast1 {
+                                            let up_src = read operand 1 : bits<16>;
+                                            let up_wide = vec_broadcast(up_src) lanes(16, 16);
+                                        } else {
+                                            static if bcast4 {
+                                                let up_src = read operand 1 : bits<64>;
+                                                let up_wide = vec_broadcast(up_src) lanes(64, 4);
+                                            } else {
+                                                let up_wide = read operand 1 : bits<256>;
+                                            }
+                                        }
+                                    }
+                                    let elem_size = const 2 : bits<addr_width>;
+                                    let src = const 0 : bits<512>;
+                                    static for lane in 0 .. 16 {
+                                        let lane_index = const lane : bits<addr_width>;
+                                        let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                                        let lane_active = trunc(lane_bits) : bits<1>;
+                                        static if stream {
+                                            let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                            let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                            let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                                        } else {
+                                            let lane_slot = const lane : bits<addr_width>;
+                                        }
+                                        let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                                        static if stream {
+                                            let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                            static if high {
+                                                let lane_in = cmp uge(lane_pos, line_bytes);
+                                            } else {
+                                                let lane_in = cmp ult(lane_pos, line_bytes);
+                                            }
+                                            let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                                        } else {
+                                            let lane_ok = snapshot(lane_active) : bits<1>;
+                                        }
+                                        let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                                        static if stream {
+                                            let raw_offset = binop sub(lane_address, line) : bits<addr_width>;
+                                            let raw_three = const 3 : bits<addr_width>;
+                                            let raw_bit = binop shl(raw_offset, raw_three) : bits<addr_width>;
+                                            let raw_shift = zext(raw_bit) : bits<512>;
+                                            // Only an in-line element (offset < 64) is kept, so the bit
+                                            // offset is below 512 wherever it matters; clamp it for the rest.
+                                            let raw_limit = const 512 : bits<512>;
+                                            let raw_zero = const 0 : bits<512>;
+                                            let raw_fits = cmp ult(raw_shift, raw_limit);
+                                            let raw_safe = select(raw_fits, raw_shift, raw_zero);
+                                            let raw_line = binop lshr(line_bits, raw_safe) : bits<512>;
+                                            let up_raw = trunc(raw_line) : bits<16>;
+                                        } else {
+                                            let up_raw = vec_extract(up_wide, lane) : bits<16>;
+                                        }
+                                        static if float {
+                                            let up_elem = int_to_fp signed(up_raw) : bits<32>;
+                                        } else {
+                                            let up_elem = sext(up_raw) : bits<32>;
+                                        }
+                                        static if stream {
+                                            let up_old = vec_extract(old, lane) : bits<32>;
+                                            let up_pick = select(lane_ok, up_elem, up_old);
+                                            let src = vec_insert(src, up_pick, lane);
+                                        } else {
+                                            let src = vec_insert(src, up_elem, lane);
+                                        }
+                                    }
+                                } else {
+                                    static if stream {
+                                    } else {
+                                        static if bcast1 {
+                                            let up_src = read operand 1 : bits<32>;
+                                            let up_wide = vec_broadcast(up_src) lanes(32, 16);
+                                        } else {
+                                            static if bcast4 {
+                                                let up_src = read operand 1 : bits<128>;
+                                                let up_wide = vec_broadcast(up_src) lanes(128, 4);
+                                            } else {
+                                                let up_wide = read operand 1 : bits<512>;
+                                            }
+                                        }
+                                    }
+                                    let elem_size = const 4 : bits<addr_width>;
+                                    let src = const 0 : bits<512>;
+                                    static for lane in 0 .. 16 {
+                                        let lane_index = const lane : bits<addr_width>;
+                                        let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                                        let lane_active = trunc(lane_bits) : bits<1>;
+                                        static if stream {
+                                            let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                                            let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                                            let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                                        } else {
+                                            let lane_slot = const lane : bits<addr_width>;
+                                        }
+                                        let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                                        static if stream {
+                                            let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                                            static if high {
+                                                let lane_in = cmp uge(lane_pos, line_bytes);
+                                            } else {
+                                                let lane_in = cmp ult(lane_pos, line_bytes);
+                                            }
+                                            let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                                        } else {
+                                            let lane_ok = snapshot(lane_active) : bits<1>;
+                                        }
+                                        let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                                        static if stream {
+                                            let raw_offset = binop sub(lane_address, line) : bits<addr_width>;
+                                            let raw_three = const 3 : bits<addr_width>;
+                                            let raw_bit = binop shl(raw_offset, raw_three) : bits<addr_width>;
+                                            let raw_shift = zext(raw_bit) : bits<512>;
+                                            // Only an in-line element (offset < 64) is kept, so the bit
+                                            // offset is below 512 wherever it matters; clamp it for the rest.
+                                            let raw_limit = const 512 : bits<512>;
+                                            let raw_zero = const 0 : bits<512>;
+                                            let raw_fits = cmp ult(raw_shift, raw_limit);
+                                            let raw_safe = select(raw_fits, raw_shift, raw_zero);
+                                            let raw_line = binop lshr(line_bits, raw_safe) : bits<512>;
+                                            let up_raw = trunc(raw_line) : bits<32>;
+                                        } else {
+                                            let up_raw = vec_extract(up_wide, lane) : bits<32>;
+                                        }
+                                        let up_elem = snapshot(up_raw) : bits<32>;
+                                        static if stream {
+                                            let up_old = vec_extract(old, lane) : bits<32>;
+                                            let up_pick = select(lane_ok, up_elem, up_old);
+                                            let src = vec_insert(src, up_pick, lane);
+                                        } else {
+                                            let src = vec_insert(src, up_elem, lane);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                expand knc_hint_op1();
+            } else {
+                let src_reg = read operand 1 : bits<512>;
+                let src = knc_swizzle32(src_reg);
+            }
+            static if stream {
+                write operand 0 <- src;
+            } else {
+                write masked operand 0 <- src lanes(32, 16);
+            }
+        }
+    }
+    finish fallthrough;
+}
+
+// The 64-bit-element move family (Uf64/Ui64/Df64/Di64: no conversions,
+// Tables 2.11/2.13); parameters as for `knc_move32`.
+template knc_move64(bcast1: width, bcast4: width, stream: width, high: width, nr: width, ngo: width, can_load: width, can_store: width) {
+    let mask = read write_mask : bits<addr_width>;
+    static if operand_is_memory(0) {
+        static if can_store {
+            let mt = effective_address operand 0;
+            let (line_bytes, line, mt_low, stream_base) = knc_stream_geometry(mt);
+            let source = read operand 1 : bits<512>;
+            static if ngo {
+                opaque () = knc_non_globally_ordered_store(mt) : bits<1>;
+            }
+            let elem_size = const 8 : bits<addr_width>;
+            static for lane in 0 .. 8 {
+                let lane_index = const lane : bits<addr_width>;
+                let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                let lane_active = trunc(lane_bits) : bits<1>;
+                static if stream {
+                    let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                    let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                    let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                } else {
+                    let lane_slot = const lane : bits<addr_width>;
+                }
+                let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                static if stream {
+                    let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                    static if high {
+                        let lane_in = cmp uge(lane_pos, line_bytes);
+                    } else {
+                        let lane_in = cmp ult(lane_pos, line_bytes);
+                    }
+                    let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                } else {
+                    let lane_ok = snapshot(lane_active) : bits<1>;
+                }
+                let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                let element = vec_extract(source, lane) : bits<64>;
+                store_cond(lane_address, element, lane_ok);
+            }
+            static if nr {
+                opaque () = knc_no_read_hint(mt) : bits<1>;
+            } else {
+                expand knc_hint_op0();
+            }
+        }
+    } else {
+        static if can_load {
+            static if operand_is_memory(1) {
+                let mt = effective_address operand 1;
+                let (line_bytes, line, mt_low, stream_base) = knc_stream_geometry(mt);
+                let elem_size = const 8 : bits<addr_width>;
+                static if stream {
+                    let old = read operand 0 : bits<512>;
+                    let line_bits = knc_stream_line(mt_low, line);
+                    let src = const 0 : bits<512>;
+                    static for lane in 0 .. 8 {
+                        let lane_index = const lane : bits<addr_width>;
+                        let lane_bits = binop lshr(mask, lane_index) : bits<addr_width>;
+                        let lane_active = trunc(lane_bits) : bits<1>;
+                        static if stream {
+                            let lane_below = const sub(shl(1, lane), 1) : bits<addr_width>;
+                            let lane_prior = binop and(mask, lane_below) : bits<addr_width>;
+                            let lane_slot = unop popcnt(lane_prior) : bits<addr_width>;
+                        } else {
+                            let lane_slot = const lane : bits<addr_width>;
+                        }
+                        let lane_offset = binop mul(lane_slot, elem_size) : bits<addr_width>;
+                        static if stream {
+                            let lane_pos = binop add(mt_low, lane_offset) : bits<addr_width>;
+                            static if high {
+                                let lane_in = cmp uge(lane_pos, line_bytes);
+                            } else {
+                                let lane_in = cmp ult(lane_pos, line_bytes);
+                            }
+                            let lane_ok = binop and(lane_active, lane_in) : bits<1>;
+                        } else {
+                            let lane_ok = snapshot(lane_active) : bits<1>;
+                        }
+                        let lane_address = binop add(stream_base, lane_offset) : bits<addr_width>;
+                        let raw_offset = binop sub(lane_address, line) : bits<addr_width>;
+                        let raw_three = const 3 : bits<addr_width>;
+                        let raw_bit = binop shl(raw_offset, raw_three) : bits<addr_width>;
+                        let raw_shift = zext(raw_bit) : bits<512>;
+                        // Only an in-line element (offset < 64) is kept, so the bit
+                        // offset is below 512 wherever it matters; clamp it for the rest.
+                        let raw_limit = const 512 : bits<512>;
+                        let raw_zero = const 0 : bits<512>;
+                        let raw_fits = cmp ult(raw_shift, raw_limit);
+                        let raw_safe = select(raw_fits, raw_shift, raw_zero);
+                        let raw_line = binop lshr(line_bits, raw_safe) : bits<512>;
+                        let up_raw = trunc(raw_line) : bits<64>;
+                        let up_old = vec_extract(old, lane) : bits<64>;
+                        let up_pick = select(lane_ok, up_raw, up_old);
+                        let src = vec_insert(src, up_pick, lane);
+                    }
+                } else {
+                    static if bcast1 {
+                        let up_src = read operand 1 : bits<64>;
+                        let src = vec_broadcast(up_src) lanes(64, 8);
+                    } else {
+                        static if bcast4 {
+                            let up_src = read operand 1 : bits<256>;
+                            let src = vec_broadcast(up_src) lanes(256, 2);
+                        } else {
+                            let src = read operand 1 : bits<512>;
+                        }
+                    }
+                }
+                expand knc_hint_op1();
+            } else {
+                let src_reg = read operand 1 : bits<512>;
+                let src = knc_swizzle64(src_reg);
+            }
+            static if stream {
+                write operand 0 <- src;
+            } else {
+                write masked operand 0 <- src lanes(64, 8);
+            }
+        }
+    }
+    finish fallthrough;
+}
+
+program KNC_VMOVAPS route "KNC_VMOVAPS" = knc_move32(1, 0, 0, 0, 0, 0, 0, 1, 1);
+program KNC_VMOVDQA32 route "KNC_VMOVDQA32" = knc_move32(0, 0, 0, 0, 0, 0, 0, 1, 1);
+program KNC_VMOVNRAPS route "KNC_VMOVNRAPS" = knc_move32(1, 0, 0, 0, 0, 1, 0, 0, 1);
+program KNC_VMOVNRNGOAPS route "KNC_VMOVNRNGOAPS" = knc_move32(1, 0, 0, 0, 0, 1, 1, 0, 1);
+program KNC_VBROADCASTSS route "KNC_VBROADCASTSS" = knc_move32(1, 1, 0, 0, 0, 0, 0, 1, 0);
+program KNC_VBROADCASTF32X4 route "KNC_VBROADCASTF32X4" = knc_move32(1, 0, 1, 0, 0, 0, 0, 1, 0);
+program KNC_VPBROADCASTD route "KNC_VPBROADCASTD" = knc_move32(0, 1, 0, 0, 0, 0, 0, 1, 0);
+program KNC_VBROADCASTI32X4 route "KNC_VBROADCASTI32X4" = knc_move32(0, 0, 1, 0, 0, 0, 0, 1, 0);
+program KNC_VLOADUNPACKLD route "KNC_VLOADUNPACKLD" = knc_move32(0, 0, 0, 1, 0, 0, 0, 1, 0);
+program KNC_VLOADUNPACKHD route "KNC_VLOADUNPACKHD" = knc_move32(0, 0, 0, 1, 1, 0, 0, 1, 0);
+program KNC_VLOADUNPACKLPS route "KNC_VLOADUNPACKLPS" = knc_move32(1, 0, 0, 1, 0, 0, 0, 1, 0);
+program KNC_VLOADUNPACKHPS route "KNC_VLOADUNPACKHPS" = knc_move32(1, 0, 0, 1, 1, 0, 0, 1, 0);
+program KNC_VPACKSTORELD route "KNC_VPACKSTORELD" = knc_move32(0, 0, 0, 1, 0, 0, 0, 0, 1);
+program KNC_VPACKSTOREHD route "KNC_VPACKSTOREHD" = knc_move32(0, 0, 0, 1, 1, 0, 0, 0, 1);
+program KNC_VPACKSTORELPS route "KNC_VPACKSTORELPS" = knc_move32(1, 0, 0, 1, 0, 0, 0, 0, 1);
+program KNC_VPACKSTOREHPS route "KNC_VPACKSTOREHPS" = knc_move32(1, 0, 0, 1, 1, 0, 0, 0, 1);
+
+program KNC_VMOVAPD route "KNC_VMOVAPD" = knc_move64(0, 0, 0, 0, 0, 0, 1, 1);
+program KNC_VMOVDQA64 route "KNC_VMOVDQA64" = knc_move64(0, 0, 0, 0, 0, 0, 1, 1);
+program KNC_VMOVNRAPD route "KNC_VMOVNRAPD" = knc_move64(0, 0, 0, 0, 1, 0, 0, 1);
+program KNC_VMOVNRNGOAPD route "KNC_VMOVNRNGOAPD" = knc_move64(0, 0, 0, 0, 1, 1, 0, 1);
+program KNC_VBROADCASTSD route "KNC_VBROADCASTSD" = knc_move64(1, 0, 0, 0, 0, 0, 1, 0);
+program KNC_VBROADCASTF64X4 route "KNC_VBROADCASTF64X4" = knc_move64(0, 1, 0, 0, 0, 0, 1, 0);
+program KNC_VPBROADCASTQ route "KNC_VPBROADCASTQ" = knc_move64(1, 0, 0, 0, 0, 0, 1, 0);
+program KNC_VBROADCASTI64X4 route "KNC_VBROADCASTI64X4" = knc_move64(0, 1, 0, 0, 0, 0, 1, 0);
+program KNC_VLOADUNPACKLQ route "KNC_VLOADUNPACKLQ" = knc_move64(0, 0, 1, 0, 0, 0, 1, 0);
+program KNC_VLOADUNPACKHQ route "KNC_VLOADUNPACKHQ" = knc_move64(0, 0, 1, 1, 0, 0, 1, 0);
+program KNC_VLOADUNPACKLPD route "KNC_VLOADUNPACKLPD" = knc_move64(0, 0, 1, 0, 0, 0, 1, 0);
+program KNC_VLOADUNPACKHPD route "KNC_VLOADUNPACKHPD" = knc_move64(0, 0, 1, 1, 0, 0, 1, 0);
+program KNC_VPACKSTORELQ route "KNC_VPACKSTORELQ" = knc_move64(0, 0, 1, 0, 0, 0, 0, 1);
+program KNC_VPACKSTOREHQ route "KNC_VPACKSTOREHQ" = knc_move64(0, 0, 1, 1, 0, 0, 0, 1);
+program KNC_VPACKSTORELPD route "KNC_VPACKSTORELPD" = knc_move64(0, 0, 1, 0, 0, 0, 0, 1);
+program KNC_VPACKSTOREHPD route "KNC_VPACKSTOREHPD" = knc_move64(0, 0, 1, 1, 0, 0, 0, 1);
+
+// ── Machine-code forms (KNC; 64-bit only, 16-bit k write masks, no {z}) ──
+// Each form's `mvex` fields list the MVEX.SSS memory conversions it admits
+// (with the width of the memory access each performs), its register
+// swizzles, and what MVEX.EH means on memory (KNC ISA reference, MVEX
+// SSS/EH tables); the programs select the transform from the decoded
+// instruction.
+
+form VMOVAPS_ZMM_K1_ZMMMT for KNC_VMOVAPS {
+    decoder "MVEX_Vmovaps_zmm_k1_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 1 convert(none bits<512>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VMOVAPD_ZMM_K1_ZMMMT for KNC_VMOVAPD {
+    decoder "MVEX_Vmovapd_zmm_k1_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    mvex operand 1 convert(none bits<512>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VMOVAPS_MT_K1_ZMM for KNC_VMOVAPS {
+    decoder "MVEX_Vmovaps_mt_k1_zmm";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write mem any : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 0 convert(none bits<512>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>);
+    mvex eviction_hint optional;
+}
+form VMOVAPD_MT_K1_ZMM for KNC_VMOVAPD {
+    decoder "MVEX_Vmovapd_mt_k1_zmm";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write mem any : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 0 write may_fault may_alias nonatomic;
+    mvex operand 0 convert(none bits<512>);
+    mvex eviction_hint optional;
+}
+form VMOVNRAPD_M_K1_ZMM for KNC_VMOVNRAPD {
+    decoder "MVEX_Vmovnrapd_m_k1_zmm";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write mem any : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 0 write may_fault may_alias nonatomic;
+    mvex operand 0 convert(none bits<512>);
+    mvex eviction_hint opcode 0;
+}
+form VMOVNRNGOAPD_M_K1_ZMM for KNC_VMOVNRNGOAPD {
+    decoder "MVEX_Vmovnrngoapd_m_k1_zmm";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write mem any : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 0 write may_fault may_alias nonatomic;
+    mvex operand 0 convert(none bits<512>);
+    mvex eviction_hint opcode 1;
+}
+form VMOVNRAPS_M_K1_ZMM for KNC_VMOVNRAPS {
+    decoder "MVEX_Vmovnraps_m_k1_zmm";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write mem any : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 0 convert(none bits<512>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>);
+    mvex eviction_hint opcode 0;
+}
+form VMOVNRNGOAPS_M_K1_ZMM for KNC_VMOVNRNGOAPS {
+    decoder "MVEX_Vmovnrngoaps_m_k1_zmm";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write mem any : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 0 convert(none bits<512>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>);
+    mvex eviction_hint opcode 1;
+}
+form VMOVDQA32_ZMM_K1_ZMMMT for KNC_VMOVDQA32 {
+    decoder "MVEX_Vmovdqa32_zmm_k1_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    mvex operand 1 convert(none bits<512>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VMOVDQA64_ZMM_K1_ZMMMT for KNC_VMOVDQA64 {
+    decoder "MVEX_Vmovdqa64_zmm_k1_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    mvex operand 1 convert(none bits<512>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VMOVDQA32_MT_K1_ZMM for KNC_VMOVDQA32 {
+    decoder "MVEX_Vmovdqa32_mt_k1_zmm";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write mem any : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 0 write may_fault may_alias nonatomic;
+    mvex operand 0 convert(none bits<512>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>);
+    mvex eviction_hint optional;
+}
+form VMOVDQA64_MT_K1_ZMM for KNC_VMOVDQA64 {
+    decoder "MVEX_Vmovdqa64_mt_k1_zmm";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write mem any : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 0 write may_fault may_alias nonatomic;
+    mvex operand 0 convert(none bits<512>);
+    mvex eviction_hint optional;
+}
+form VBROADCASTSS_ZMM_K1_MT for KNC_VBROADCASTSS {
+    decoder "MVEX_Vbroadcastss_zmm_k1_mt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read mem any : bits<32>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 1 convert(none bits<32>, float16 bits<16>, uint8 bits<8>, sint8 bits<8>, uint16 bits<16>, sint16 bits<16>);
+    mvex eviction_hint optional;
+}
+form VBROADCASTSD_ZMM_K1_MT for KNC_VBROADCASTSD {
+    decoder "MVEX_Vbroadcastsd_zmm_k1_mt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read mem any : bits<64>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    mvex operand 1 convert(none bits<64>);
+    mvex eviction_hint optional;
+}
+form VBROADCASTF32X4_ZMM_K1_MT for KNC_VBROADCASTF32X4 {
+    decoder "MVEX_Vbroadcastf32x4_zmm_k1_mt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read mem any : bits<128>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 1 convert(none bits<128>, float16 bits<64>, uint8 bits<32>, sint8 bits<32>, uint16 bits<64>, sint16 bits<64>);
+    mvex eviction_hint optional;
+}
+form VBROADCASTF64X4_ZMM_K1_MT for KNC_VBROADCASTF64X4 {
+    decoder "MVEX_Vbroadcastf64x4_zmm_k1_mt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read mem any : bits<256>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    mvex operand 1 convert(none bits<256>);
+    mvex eviction_hint optional;
+}
+form VPBROADCASTD_ZMM_K1_MT for KNC_VPBROADCASTD {
+    decoder "MVEX_Vpbroadcastd_zmm_k1_mt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read mem any : bits<32>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    mvex operand 1 convert(none bits<32>, uint8 bits<8>, sint8 bits<8>, uint16 bits<16>, sint16 bits<16>);
+    mvex eviction_hint optional;
+}
+form VPBROADCASTQ_ZMM_K1_MT for KNC_VPBROADCASTQ {
+    decoder "MVEX_Vpbroadcastq_zmm_k1_mt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read mem any : bits<64>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    mvex operand 1 convert(none bits<64>);
+    mvex eviction_hint optional;
+}
+form VBROADCASTI32X4_ZMM_K1_MT for KNC_VBROADCASTI32X4 {
+    decoder "MVEX_Vbroadcasti32x4_zmm_k1_mt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read mem any : bits<128>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    mvex operand 1 convert(none bits<128>, uint8 bits<32>, sint8 bits<32>, uint16 bits<64>, sint16 bits<64>);
+    mvex eviction_hint optional;
+}
+form VBROADCASTI64X4_ZMM_K1_MT for KNC_VBROADCASTI64X4 {
+    decoder "MVEX_Vbroadcasti64x4_zmm_k1_mt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read mem any : bits<256>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    mvex operand 1 convert(none bits<256>);
+    mvex eviction_hint optional;
+}
+form VLOADUNPACKLD_ZMM_K1_MT for KNC_VLOADUNPACKLD {
+    decoder "MVEX_Vloadunpackld_zmm_k1_mt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read mem any : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    mvex operand 1 convert(none bits<32>, uint8 bits<8>, sint8 bits<8>, uint16 bits<16>, sint16 bits<16>);
+    mvex eviction_hint optional;
+}
+form VLOADUNPACKLQ_ZMM_K1_MT for KNC_VLOADUNPACKLQ {
+    decoder "MVEX_Vloadunpacklq_zmm_k1_mt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read mem any : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    mvex operand 1 convert(none bits<64>);
+    mvex eviction_hint optional;
+}
+form VPACKSTORELD_MT_K1_ZMM for KNC_VPACKSTORELD {
+    decoder "MVEX_Vpackstoreld_mt_k1_zmm";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write mem any : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 0 write may_fault may_alias nonatomic;
+    mvex operand 0 convert(none bits<32>, uint8 bits<8>, sint8 bits<8>, uint16 bits<16>, sint16 bits<16>);
+    mvex eviction_hint optional;
+}
+form VPACKSTORELQ_MT_K1_ZMM for KNC_VPACKSTORELQ {
+    decoder "MVEX_Vpackstorelq_mt_k1_zmm";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write mem any : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 0 write may_fault may_alias nonatomic;
+    mvex operand 0 convert(none bits<64>);
+    mvex eviction_hint optional;
+}
+form VLOADUNPACKLPS_ZMM_K1_MT for KNC_VLOADUNPACKLPS {
+    decoder "MVEX_Vloadunpacklps_zmm_k1_mt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read mem any : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 1 convert(none bits<32>, float16 bits<16>, uint8 bits<8>, sint8 bits<8>, uint16 bits<16>, sint16 bits<16>);
+    mvex eviction_hint optional;
+}
+form VLOADUNPACKLPD_ZMM_K1_MT for KNC_VLOADUNPACKLPD {
+    decoder "MVEX_Vloadunpacklpd_zmm_k1_mt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read mem any : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    mvex operand 1 convert(none bits<64>);
+    mvex eviction_hint optional;
+}
+form VPACKSTORELPS_MT_K1_ZMM for KNC_VPACKSTORELPS {
+    decoder "MVEX_Vpackstorelps_mt_k1_zmm";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write mem any : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 0 convert(none bits<32>, float16 bits<16>, uint8 bits<8>, sint8 bits<8>, uint16 bits<16>, sint16 bits<16>);
+    mvex eviction_hint optional;
+}
+form VPACKSTORELPD_MT_K1_ZMM for KNC_VPACKSTORELPD {
+    decoder "MVEX_Vpackstorelpd_mt_k1_zmm";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write mem any : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 0 write may_fault may_alias nonatomic;
+    mvex operand 0 convert(none bits<64>);
+    mvex eviction_hint optional;
+}
+form VLOADUNPACKHD_ZMM_K1_MT for KNC_VLOADUNPACKHD {
+    decoder "MVEX_Vloadunpackhd_zmm_k1_mt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read mem any : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    mvex operand 1 convert(none bits<32>, uint8 bits<8>, sint8 bits<8>, uint16 bits<16>, sint16 bits<16>);
+    mvex eviction_hint optional;
+}
+form VLOADUNPACKHQ_ZMM_K1_MT for KNC_VLOADUNPACKHQ {
+    decoder "MVEX_Vloadunpackhq_zmm_k1_mt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read mem any : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    mvex operand 1 convert(none bits<64>);
+    mvex eviction_hint optional;
+}
+form VPACKSTOREHD_MT_K1_ZMM for KNC_VPACKSTOREHD {
+    decoder "MVEX_Vpackstorehd_mt_k1_zmm";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write mem any : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 0 write may_fault may_alias nonatomic;
+    mvex operand 0 convert(none bits<32>, uint8 bits<8>, sint8 bits<8>, uint16 bits<16>, sint16 bits<16>);
+    mvex eviction_hint optional;
+}
+form VPACKSTOREHQ_MT_K1_ZMM for KNC_VPACKSTOREHQ {
+    decoder "MVEX_Vpackstorehq_mt_k1_zmm";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write mem any : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 0 write may_fault may_alias nonatomic;
+    mvex operand 0 convert(none bits<64>);
+    mvex eviction_hint optional;
+}
+form VLOADUNPACKHPS_ZMM_K1_MT for KNC_VLOADUNPACKHPS {
+    decoder "MVEX_Vloadunpackhps_zmm_k1_mt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read mem any : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 1 convert(none bits<32>, float16 bits<16>, uint8 bits<8>, sint8 bits<8>, uint16 bits<16>, sint16 bits<16>);
+    mvex eviction_hint optional;
+}
+form VLOADUNPACKHPD_ZMM_K1_MT for KNC_VLOADUNPACKHPD {
+    decoder "MVEX_Vloadunpackhpd_zmm_k1_mt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read mem any : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 1 read may_fault may_alias nonatomic;
+    mvex operand 1 convert(none bits<64>);
+    mvex eviction_hint optional;
+}
+form VPACKSTOREHPS_MT_K1_ZMM for KNC_VPACKSTOREHPS {
+    decoder "MVEX_Vpackstorehps_mt_k1_zmm";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write mem any : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 0 convert(none bits<32>, float16 bits<16>, uint8 bits<8>, sint8 bits<8>, uint16 bits<16>, sint16 bits<16>);
+    mvex eviction_hint optional;
+}
+form VPACKSTOREHPD_MT_K1_ZMM for KNC_VPACKSTOREHPD {
+    decoder "MVEX_Vpackstorehpd_mt_k1_zmm";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write mem any : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 0 write may_fault may_alias nonatomic;
+    mvex operand 0 convert(none bits<64>);
+    mvex eviction_hint optional;
+}

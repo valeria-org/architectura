@@ -1,0 +1,126 @@
+[package]
+name = "archsem-fuzz"
+version = "0.0.0"
+description = "Fuzz targets for Architectura decoders, compilers, optimizers, and artifacts"
+license = "MIT"
+publish = false
+edition = "2021"
+rust-version = "1.88"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+archsem-arm64 = { path = "../archsem-arm64", features = ["farm64"], optional = true }
+archsem-cil = { path = "../archsem-cil", features = ["cil"], optional = true }
+archsem-evm = { path = "../archsem-evm", features = ["evm"], optional = true }
+archsem-core = { path = "../archsem-core", features = ["serde"] }
+archsem-ir = { path = "../archsem-ir" }
+archsem-simplify = { path = "../archsem-simplify" }
+archsem-symex = { path = "../archsem-symex", features = ["serde"], optional = true }
+archsem-lang = { path = "../archsem-lang" }
+archsem-x86 = { path = "../archsem-x86", features = ["iced"] }
+libfuzzer-sys = "0.4"
+ron = "0.8"
+serde_json = "1"
+
+[features]
+default = []
+aarch64-target = ["dep:archsem-arm64"]
+cil-target = ["dep:archsem-cil"]
+evm-target = ["dep:archsem-evm"]
+symex-target = ["dep:archsem-symex"]
+# Check every rewrite the optimization targets make with bitwright (see
+# `archsem_symex::check_fragment_transform`); a refuted rewrite ends the run.
+transform-check = ["dep:archsem-symex", "archsem-symex/transform-check"]
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "seed_x86_fp_corpus"
+path = "src/bin/seed_x86_fp_corpus.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "asem_compile"
+path = "fuzz_targets/asem_compile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sem_program"
+path = "fuzz_targets/sem_program.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "owned_serialization"
+path = "fuzz_targets/owned_serialization.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_table"
+path = "fuzz_targets/decode_table.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "x86_decode_lift"
+path = "fuzz_targets/x86_decode_lift.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aarch64_decode_lift"
+path = "fuzz_targets/aarch64_decode_lift.rs"
+test = false
+doc = false
+bench = false
+required-features = ["aarch64-target"]
+
+[[bin]]
+name = "rtl_optimize"
+path = "fuzz_targets/rtl_optimize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "function_passes"
+path = "fuzz_targets/function_passes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "symex_budgets"
+path = "fuzz_targets/symex_budgets.rs"
+test = false
+doc = false
+bench = false
+required-features = ["symex-target"]
+
+[[bin]]
+name = "cil_decode_lift"
+path = "fuzz_targets/cil_decode_lift.rs"
+test = false
+doc = false
+bench = false
+required-features = ["cil-target"]
+
+[[bin]]
+name = "evm_decode_lift"
+path = "fuzz_targets/evm_decode_lift.rs"
+test = false
+doc = false
+bench = false
+required-features = ["evm-target"]

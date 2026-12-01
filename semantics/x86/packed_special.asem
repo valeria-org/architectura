@@ -1,0 +1,263 @@
+language asem 1.0;
+module x86.packed_special;
+
+// PHMINPOSUW / VPHMINPOSUW: unsigned horizontal minimum over eight words.
+// Strict unsigned-less-than preserves the existing minimum on equality, so the
+// selected index is always the lowest index containing the minimum. The result
+// is zero except for bits 15:0 (the minimum) and bits 18:16 (the index).
+template phminposuw() {
+    let source = read operand 1 : bits<128>;
+    let minimum = vec_extract(source, 0) : bits<16>;
+    let index = const 0 : bits<16>;
+    static for lane in 0 .. 7 {
+        let candidate = vec_extract(source, add(lane, 1)) : bits<16>;
+        let take_candidate = cmp ult(candidate, minimum);
+        let candidate_index = const add(lane, 1) : bits<16>;
+        let minimum = select(take_candidate, candidate, minimum);
+        let index = select(take_candidate, candidate_index, index);
+    }
+    let minimum_wide = zext(minimum) : bits<128>;
+    let index_wide = zext(index) : bits<128>;
+    let index_shift = const 16 : bits<128>;
+    let shifted_index = binop shl(index_wide, index_shift) : bits<128>;
+    let result = binop or(minimum_wide, shifted_index) : bits<128>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// MPSADBW's immediate selects one four-byte source window per output word.
+// The first source uses the immediate's bit 2+3*block field; the second
+// source uses the low two bits of that field. Each result is the sum of four
+// unsigned byte absolute differences.
+template mpsad_sse() {
+    let lhs = read operand 0 : bits<128>;
+    let rhs = read operand 1 : bits<128>;
+    let result = const 0 : bits<128>;
+    static for lane in 0 .. 8 {
+        let sum = const 0 : bits<16>;
+        let a = vec_extract(lhs, add(add(add(mul(shr(lane, 3), 16), mul(and(shr(imm_of_operand(2), add(mul(shr(lane, 3), 3), 2)), 1), 4)), and(lane, 7)), 0)) : bits<8>;
+        let b = vec_extract(rhs, add(add(mul(shr(lane, 3), 16), mul(and(shr(imm_of_operand(2), mul(shr(lane, 3), 3)), 3), 4)), 0)) : bits<8>;
+        let a_minus_b = binop sub_sat_u(a, b) : bits<8>;
+        let b_minus_a = binop sub_sat_u(b, a) : bits<8>;
+        let difference = binop add(a_minus_b, b_minus_a) : bits<8>;
+        let widened = zext(difference) : bits<16>;
+        let sum = binop add(sum, widened) : bits<16>;
+        let a = vec_extract(lhs, add(add(add(mul(shr(lane, 3), 16), mul(and(shr(imm_of_operand(2), add(mul(shr(lane, 3), 3), 2)), 1), 4)), and(lane, 7)), 1)) : bits<8>;
+        let b = vec_extract(rhs, add(add(mul(shr(lane, 3), 16), mul(and(shr(imm_of_operand(2), mul(shr(lane, 3), 3)), 3), 4)), 1)) : bits<8>;
+        let a_minus_b = binop sub_sat_u(a, b) : bits<8>;
+        let b_minus_a = binop sub_sat_u(b, a) : bits<8>;
+        let difference = binop add(a_minus_b, b_minus_a) : bits<8>;
+        let widened = zext(difference) : bits<16>;
+        let sum = binop add(sum, widened) : bits<16>;
+        let a = vec_extract(lhs, add(add(add(mul(shr(lane, 3), 16), mul(and(shr(imm_of_operand(2), add(mul(shr(lane, 3), 3), 2)), 1), 4)), and(lane, 7)), 2)) : bits<8>;
+        let b = vec_extract(rhs, add(add(mul(shr(lane, 3), 16), mul(and(shr(imm_of_operand(2), mul(shr(lane, 3), 3)), 3), 4)), 2)) : bits<8>;
+        let a_minus_b = binop sub_sat_u(a, b) : bits<8>;
+        let b_minus_a = binop sub_sat_u(b, a) : bits<8>;
+        let difference = binop add(a_minus_b, b_minus_a) : bits<8>;
+        let widened = zext(difference) : bits<16>;
+        let sum = binop add(sum, widened) : bits<16>;
+        let a = vec_extract(lhs, add(add(add(mul(shr(lane, 3), 16), mul(and(shr(imm_of_operand(2), add(mul(shr(lane, 3), 3), 2)), 1), 4)), and(lane, 7)), 3)) : bits<8>;
+        let b = vec_extract(rhs, add(add(mul(shr(lane, 3), 16), mul(and(shr(imm_of_operand(2), mul(shr(lane, 3), 3)), 3), 4)), 3)) : bits<8>;
+        let a_minus_b = binop sub_sat_u(a, b) : bits<8>;
+        let b_minus_a = binop sub_sat_u(b, a) : bits<8>;
+        let difference = binop add(a_minus_b, b_minus_a) : bits<8>;
+        let widened = zext(difference) : bits<16>;
+        let sum = binop add(sum, widened) : bits<16>;
+        let result = vec_insert(result, sum, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template mpsad_avx() {
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    let rhs = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 4) {
+        let sum = const 0 : bits<16>;
+        let a = vec_extract(lhs, add(add(add(mul(shr(lane, 3), 16), mul(and(shr(imm_of_operand(3), add(mul(shr(lane, 3), 3), 2)), 1), 4)), and(lane, 7)), 0)) : bits<8>;
+        let b = vec_extract(rhs, add(add(mul(shr(lane, 3), 16), mul(and(shr(imm_of_operand(3), mul(shr(lane, 3), 3)), 3), 4)), 0)) : bits<8>;
+        let a_minus_b = binop sub_sat_u(a, b) : bits<8>;
+        let b_minus_a = binop sub_sat_u(b, a) : bits<8>;
+        let difference = binop add(a_minus_b, b_minus_a) : bits<8>;
+        let widened = zext(difference) : bits<16>;
+        let sum = binop add(sum, widened) : bits<16>;
+        let a = vec_extract(lhs, add(add(add(mul(shr(lane, 3), 16), mul(and(shr(imm_of_operand(3), add(mul(shr(lane, 3), 3), 2)), 1), 4)), and(lane, 7)), 1)) : bits<8>;
+        let b = vec_extract(rhs, add(add(mul(shr(lane, 3), 16), mul(and(shr(imm_of_operand(3), mul(shr(lane, 3), 3)), 3), 4)), 1)) : bits<8>;
+        let a_minus_b = binop sub_sat_u(a, b) : bits<8>;
+        let b_minus_a = binop sub_sat_u(b, a) : bits<8>;
+        let difference = binop add(a_minus_b, b_minus_a) : bits<8>;
+        let widened = zext(difference) : bits<16>;
+        let sum = binop add(sum, widened) : bits<16>;
+        let a = vec_extract(lhs, add(add(add(mul(shr(lane, 3), 16), mul(and(shr(imm_of_operand(3), add(mul(shr(lane, 3), 3), 2)), 1), 4)), and(lane, 7)), 2)) : bits<8>;
+        let b = vec_extract(rhs, add(add(mul(shr(lane, 3), 16), mul(and(shr(imm_of_operand(3), mul(shr(lane, 3), 3)), 3), 4)), 2)) : bits<8>;
+        let a_minus_b = binop sub_sat_u(a, b) : bits<8>;
+        let b_minus_a = binop sub_sat_u(b, a) : bits<8>;
+        let difference = binop add(a_minus_b, b_minus_a) : bits<8>;
+        let widened = zext(difference) : bits<16>;
+        let sum = binop add(sum, widened) : bits<16>;
+        let a = vec_extract(lhs, add(add(add(mul(shr(lane, 3), 16), mul(and(shr(imm_of_operand(3), add(mul(shr(lane, 3), 3), 2)), 1), 4)), and(lane, 7)), 3)) : bits<8>;
+        let b = vec_extract(rhs, add(add(mul(shr(lane, 3), 16), mul(and(shr(imm_of_operand(3), mul(shr(lane, 3), 3)), 3), 4)), 3)) : bits<8>;
+        let a_minus_b = binop sub_sat_u(a, b) : bits<8>;
+        let b_minus_a = binop sub_sat_u(b, a) : bits<8>;
+        let difference = binop add(a_minus_b, b_minus_a) : bits<8>;
+        let widened = zext(difference) : bits<16>;
+        let sum = binop add(sum, widened) : bits<16>;
+        let result = vec_insert(result, sum, lane);
+    }
+    write masked operand 0 <- result lanes(16, shr(operand_width(0), 4));
+    finish fallthrough;
+}
+
+// VDBPSADBW first builds the immediate-selected shuffled source dwords.
+// It then compares four bytes per output word. The source-window expressions
+// intentionally retain the 64-bit-superblock layout of the handwritten stream.
+template vdbpsadbw() {
+    let source1 = read operand 1 : bits<operand_width(0)>;
+    let source2 = read operand 2 : bits<operand_width(0)>;
+    let shuffled = const 0 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let a = vec_extract(
+            source2,
+            add(
+                mul(shr(lane, 2), 4),
+                and(shr(imm_of_operand(3), mul(and(lane, 3), 2)), 3)
+            )
+        ) : bits<32>;
+        let shuffled = vec_insert(shuffled, a, lane);
+    }
+    static for lane in 0 .. shr(operand_width(0), 4) {
+        let sum = const 0 : bits<16>;
+        let a = vec_extract(source1, add(mul(sub(lane, and(lane, 1)), 2), 0)) : bits<8>;
+        let b = vec_extract(shuffled, add(add(mul(sub(lane, and(lane, 3)), 2), and(lane, 3)), 0)) : bits<8>;
+        let a_minus_b = binop sub_sat_u(a, b) : bits<8>;
+        let b_minus_a = binop sub_sat_u(b, a) : bits<8>;
+        let difference = binop add(a_minus_b, b_minus_a) : bits<8>;
+        let widened = zext(difference) : bits<16>;
+        let sum = binop add(sum, widened) : bits<16>;
+        let a = vec_extract(source1, add(mul(sub(lane, and(lane, 1)), 2), 1)) : bits<8>;
+        let b = vec_extract(shuffled, add(add(mul(sub(lane, and(lane, 3)), 2), and(lane, 3)), 1)) : bits<8>;
+        let a_minus_b = binop sub_sat_u(a, b) : bits<8>;
+        let b_minus_a = binop sub_sat_u(b, a) : bits<8>;
+        let difference = binop add(a_minus_b, b_minus_a) : bits<8>;
+        let widened = zext(difference) : bits<16>;
+        let sum = binop add(sum, widened) : bits<16>;
+        let a = vec_extract(source1, add(mul(sub(lane, and(lane, 1)), 2), 2)) : bits<8>;
+        let b = vec_extract(shuffled, add(add(mul(sub(lane, and(lane, 3)), 2), and(lane, 3)), 2)) : bits<8>;
+        let a_minus_b = binop sub_sat_u(a, b) : bits<8>;
+        let b_minus_a = binop sub_sat_u(b, a) : bits<8>;
+        let difference = binop add(a_minus_b, b_minus_a) : bits<8>;
+        let widened = zext(difference) : bits<16>;
+        let sum = binop add(sum, widened) : bits<16>;
+        let a = vec_extract(source1, add(mul(sub(lane, and(lane, 1)), 2), 3)) : bits<8>;
+        let b = vec_extract(shuffled, add(add(mul(sub(lane, and(lane, 3)), 2), and(lane, 3)), 3)) : bits<8>;
+        let a_minus_b = binop sub_sat_u(a, b) : bits<8>;
+        let b_minus_a = binop sub_sat_u(b, a) : bits<8>;
+        let difference = binop add(a_minus_b, b_minus_a) : bits<8>;
+        let widened = zext(difference) : bits<16>;
+        let sum = binop add(sum, widened) : bits<16>;
+        let result = vec_insert(result, sum, lane);
+    }
+    write masked operand 0 <- result lanes(16, shr(operand_width(0), 4));
+    finish fallthrough;
+}
+
+program PHMINPOSUW route "PHMINPOSUW"  = phminposuw();
+program VPHMINPOSUW route "VPHMINPOSUW" = phminposuw();
+program MPSADBW route "MPSADBW"     = mpsad_sse();
+program VMPSADBW route "VMPSADBW"    = mpsad_avx();
+program VDBPSADBW route "VDBPSADBW"   = vdbpsadbw();
+
+form PHMINPOSUW_XMM_XMMM128 for PHMINPOSUW {
+    decoder "Phminposuw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering packed_special;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form MPSADBW_XMM_XMMM128_IMM8 for MPSADBW {
+    decoder "Mpsadbw_xmm_xmmm128_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering packed_special;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form EVEX_VDBPSADBW_XMM_K1Z_XMM_XMMM128_IMM8 for VDBPSADBW {
+    decoder "EVEX_Vdbpsadbw_xmm_k1z_xmm_xmmm128_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering packed_special;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VDBPSADBW_YMM_K1Z_YMM_YMMM256_IMM8 for VDBPSADBW {
+    decoder "EVEX_Vdbpsadbw_ymm_k1z_ymm_ymmm256_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering packed_special;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VDBPSADBW_ZMM_K1Z_ZMM_ZMMM512_IMM8 for VDBPSADBW {
+    decoder "EVEX_Vdbpsadbw_zmm_k1z_zmm_zmmm512_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering packed_special;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form VPHMINPOSUW_XMM_XMMM128 for VPHMINPOSUW {
+    decoder "VEX_Vphminposuw_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering packed_special;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form VMPSADBW_XMM_XMM_XMMM128_IMM8 for VMPSADBW {
+    decoder "VEX_Vmpsadbw_xmm_xmm_xmmm128_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering packed_special;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+}
+form VMPSADBW_YMM_YMM_YMMM256_IMM8 for VMPSADBW {
+    decoder "VEX_Vmpsadbw_ymm_ymm_ymmm256_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering packed_special;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+}

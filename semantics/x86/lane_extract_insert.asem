@@ -1,0 +1,515 @@
+language asem 1.0;
+module x86.lane_extract_insert;
+
+// Explicit lane extraction/insertion programs from the x86 `pextr!` and
+// `pinsr!`/VPINSR definitions in archsem-x86/src/programs.rs. The immediate
+// lane is masked by the element count exactly as in the hand-written streams.
+
+// The extension target is operand 0's own width, never `dst_width` — the same
+// trap `scalar_gpr_moves.asem` documents for `MOVSX`. For `PEXTRB r32, xmm,
+// imm8` the entry's `dst_width` reports the *element* width, 8, so the byte was
+// zero-extended to eight bits and then written to a 32-bit register.
+//
+// `operand_width(0)` is the right target in both destination shapes:
+// pextrb.pdf zero-extends the byte to the full register when the destination is
+// one, and writes only the byte when it is memory — where `operand_width(0)` is
+// the element width and the extension is the identity.
+template pextr(elem_bits: width, lane_mask: width) {
+    let src  = read operand 1 : bits<128>;
+    let elem = vec_extract(src, and(imm_of_operand(2), lane_mask)) : bits<elem_bits>;
+    let out  = zext(elem) : bits<operand_width(0)>;
+    write operand 0 <- out;
+    finish fallthrough;
+}
+
+template pinsr(elem_bits: width, lane_mask: width) {
+    let dst  = read operand 0 : bits<128>;
+    let elem = read operand 1 : bits<elem_bits>;
+    let out  = vec_insert(dst, elem, and(imm_of_operand(2), lane_mask));
+    write operand 0 <- out;
+    finish fallthrough;
+}
+
+template vpinsr(elem_bits: width, lane_mask: width) {
+    let dst  = read operand 1 : bits<128>;
+    let elem = read operand 2 : bits<elem_bits>;
+    let out  = vec_insert(dst, elem, and(imm_of_operand(3), lane_mask));
+    write operand 0 <- out;
+    finish fallthrough;
+}
+
+program PEXTRB route "PEXTRB" = pextr(8, 15);
+program PEXTRW route "PEXTRW" = pextr(16, 7);
+program PEXTRD route "PEXTRD" = pextr(32, 3);
+program PEXTRQ route "PEXTRQ" = pextr(64, 1);
+program VPEXTRB route "VPEXTRB" = pextr(8, 15);
+program VPEXTRW route "VPEXTRW" = pextr(16, 7);
+program VPEXTRD route "VPEXTRD" = pextr(32, 3);
+program VPEXTRQ route "VPEXTRQ" = pextr(64, 1);
+
+program PINSRB route "PINSRB" = pinsr(8, 15);
+program PINSRW route "PINSRW" = pinsr(16, 7);
+program PINSRD route "PINSRD" = pinsr(32, 3);
+program PINSRQ route "PINSRQ" = pinsr(64, 1);
+
+program VPINSRB route "VPINSRB" = vpinsr(8, 15);
+program VPINSRW route "VPINSRW" = vpinsr(16, 7);
+program VPINSRD route "VPINSRD" = vpinsr(32, 3);
+program VPINSRQ route "VPINSRQ" = vpinsr(64, 1);
+
+form PEXTRD_RM32_XMM_IMM8 for PEXTRD {
+    decoder "Pextrd_rm32_xmm_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering lane_extract;
+    operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form PEXTRQ_RM64_XMM_IMM8 for PEXTRQ {
+    decoder "Pextrq_rm64_xmm_imm8";
+    family legacy;
+    modes(64);
+    features(sse4_1);
+    lowering lane_extract;
+    operand 0 write rm gpr : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form VPEXTRD_RM32_XMM_IMM8 for VPEXTRD {
+    decoder "VEX_Vpextrd_rm32_xmm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering lane_extract;
+    operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form VPEXTRQ_RM64_XMM_IMM8 for VPEXTRQ {
+    decoder "VEX_Vpextrq_rm64_xmm_imm8";
+    family vex;
+    modes(64);
+    features(avx);
+    lowering lane_extract;
+    operand 0 write rm gpr : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form PINSRD_XMM_RM32_IMM8 for PINSRD {
+    decoder "Pinsrd_xmm_rm32_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering lane_insert;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm gpr : bits<32>;
+    operand 2 read imm any : bits<8>;
+}
+form PINSRQ_XMM_RM64_IMM8 for PINSRQ {
+    decoder "Pinsrq_xmm_rm64_imm8";
+    family legacy;
+    modes(64);
+    features(sse4_1);
+    lowering lane_insert;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm gpr : bits<64>;
+    operand 2 read imm any : bits<8>;
+}
+form VPINSRD_XMM_XMM_RM32_IMM8 for VPINSRD {
+    decoder "VEX_Vpinsrd_xmm_xmm_rm32_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering lane_insert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm gpr : bits<32>;
+    operand 3 read imm any : bits<8>;
+}
+form VPINSRQ_XMM_XMM_RM64_IMM8 for VPINSRQ {
+    decoder "VEX_Vpinsrq_xmm_xmm_rm64_imm8";
+    family vex;
+    modes(64);
+    features(avx);
+    lowering lane_insert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm gpr : bits<64>;
+    operand 3 read imm any : bits<8>;
+}
+form PINSRW_XMM_R32M16_IMM8 for PINSRW {
+    decoder "Pinsrw_xmm_r32m16_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering lane_insert;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm gpr : bits<32>;
+    alternative operand 1 mem any : bits<16>;
+    operand 2 read imm any : bits<8>;
+}
+form PINSRW_XMM_R64M16_IMM8 for PINSRW {
+    decoder "Pinsrw_xmm_r64m16_imm8";
+    family legacy;
+    modes(64);
+    features(sse2);
+    lowering lane_insert;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm gpr : bits<64>;
+    alternative operand 1 mem any : bits<16>;
+    operand 2 read imm any : bits<8>;
+}
+form VEX_VPINSRW_XMM_XMM_R32M16_IMM8 for VPINSRW {
+    decoder "VEX_Vpinsrw_xmm_xmm_r32m16_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering lane_insert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm gpr : bits<32>;
+    alternative operand 2 mem any : bits<16>;
+    operand 3 read imm any : bits<8>;
+}
+form VEX_VPINSRW_XMM_XMM_R64M16_IMM8 for VPINSRW {
+    decoder "VEX_Vpinsrw_xmm_xmm_r64m16_imm8";
+    family vex;
+    modes(64);
+    features(avx);
+    lowering lane_insert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm gpr : bits<64>;
+    alternative operand 2 mem any : bits<16>;
+    operand 3 read imm any : bits<8>;
+}
+form EVEX_VPINSRW_XMM_XMM_R32M16_IMM8 for VPINSRW {
+    decoder "EVEX_Vpinsrw_xmm_xmm_r32m16_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering lane_insert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm gpr : bits<32>;
+    alternative operand 2 mem any : bits<16>;
+    operand 3 read imm any : bits<8>;
+}
+form EVEX_VPINSRW_XMM_XMM_R64M16_IMM8 for VPINSRW {
+    decoder "EVEX_Vpinsrw_xmm_xmm_r64m16_imm8";
+    family evex;
+    modes(64);
+    features(avx512bw);
+    lowering lane_insert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm gpr : bits<64>;
+    alternative operand 2 mem any : bits<16>;
+    operand 3 read imm any : bits<8>;
+}
+form PEXTRW_R32_XMM_IMM8 for PEXTRW {
+    decoder "Pextrw_r32_xmm_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering lane_extract;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form PEXTRW_R64_XMM_IMM8 for PEXTRW {
+    decoder "Pextrw_r64_xmm_imm8";
+    family legacy;
+    modes(64);
+    features(sse2);
+    lowering lane_extract;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form VEX_VPEXTRW_R32_XMM_IMM8 for VPEXTRW {
+    decoder "VEX_Vpextrw_r32_xmm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering lane_extract;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form VEX_VPEXTRW_R64_XMM_IMM8 for VPEXTRW {
+    decoder "VEX_Vpextrw_r64_xmm_imm8";
+    family vex;
+    modes(64);
+    features(avx);
+    lowering lane_extract;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form EVEX_VPEXTRW_R32_XMM_IMM8 for VPEXTRW {
+    decoder "EVEX_Vpextrw_r32_xmm_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering lane_extract;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form EVEX_VPEXTRW_R64_XMM_IMM8 for VPEXTRW {
+    decoder "EVEX_Vpextrw_r64_xmm_imm8";
+    family evex;
+    modes(64);
+    features(avx512bw);
+    lowering lane_extract;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form PEXTRB_R32M8_XMM_IMM8 for PEXTRB {
+    decoder "Pextrb_r32m8_xmm_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering lane_extract;
+    operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
+    alternative operand 0 mem any : bits<8>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form PEXTRB_R64M8_XMM_IMM8 for PEXTRB {
+    decoder "Pextrb_r64m8_xmm_imm8";
+    family legacy;
+    modes(64);
+    features(sse4_1);
+    lowering lane_extract;
+    operand 0 write rm gpr : bits<64>;
+    alternative operand 0 mem any : bits<8>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form VEX_VPEXTRB_R32M8_XMM_IMM8 for VPEXTRB {
+    decoder "VEX_Vpextrb_r32m8_xmm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering lane_extract;
+    operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
+    alternative operand 0 mem any : bits<8>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form VEX_VPEXTRB_R64M8_XMM_IMM8 for VPEXTRB {
+    decoder "VEX_Vpextrb_r64m8_xmm_imm8";
+    family vex;
+    modes(64);
+    features(avx);
+    lowering lane_extract;
+    operand 0 write rm gpr : bits<64>;
+    alternative operand 0 mem any : bits<8>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form EVEX_VPEXTRB_R32M8_XMM_IMM8 for VPEXTRB {
+    decoder "EVEX_Vpextrb_r32m8_xmm_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering lane_extract;
+    operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
+    alternative operand 0 mem any : bits<8>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form EVEX_VPEXTRB_R64M8_XMM_IMM8 for VPEXTRB {
+    decoder "EVEX_Vpextrb_r64m8_xmm_imm8";
+    family evex;
+    modes(64);
+    features(avx512bw);
+    lowering lane_extract;
+    operand 0 write rm gpr : bits<64>;
+    alternative operand 0 mem any : bits<8>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form PEXTRW_R32M16_XMM_IMM8 for PEXTRW {
+    decoder "Pextrw_r32m16_xmm_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering lane_extract;
+    operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
+    alternative operand 0 mem any : bits<16>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form PEXTRW_R64M16_XMM_IMM8 for PEXTRW {
+    decoder "Pextrw_r64m16_xmm_imm8";
+    family legacy;
+    modes(64);
+    features(sse4_1);
+    lowering lane_extract;
+    operand 0 write rm gpr : bits<64>;
+    alternative operand 0 mem any : bits<16>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form VEX_VPEXTRW_R32M16_XMM_IMM8 for VPEXTRW {
+    decoder "VEX_Vpextrw_r32m16_xmm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering lane_extract;
+    operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
+    alternative operand 0 mem any : bits<16>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form VEX_VPEXTRW_R64M16_XMM_IMM8 for VPEXTRW {
+    decoder "VEX_Vpextrw_r64m16_xmm_imm8";
+    family vex;
+    modes(64);
+    features(avx);
+    lowering lane_extract;
+    operand 0 write rm gpr : bits<64>;
+    alternative operand 0 mem any : bits<16>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form EVEX_VPEXTRW_R32M16_XMM_IMM8 for VPEXTRW {
+    decoder "EVEX_Vpextrw_r32m16_xmm_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering lane_extract;
+    operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
+    alternative operand 0 mem any : bits<16>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form EVEX_VPEXTRW_R64M16_XMM_IMM8 for VPEXTRW {
+    decoder "EVEX_Vpextrw_r64m16_xmm_imm8";
+    family evex;
+    modes(64);
+    features(avx512bw);
+    lowering lane_extract;
+    operand 0 write rm gpr : bits<64>;
+    alternative operand 0 mem any : bits<16>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form EVEX_VPEXTRD_RM32_XMM_IMM8 for VPEXTRD {
+    decoder "EVEX_Vpextrd_rm32_xmm_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering lane_extract;
+    operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form EVEX_VPEXTRQ_RM64_XMM_IMM8 for VPEXTRQ {
+    decoder "EVEX_Vpextrq_rm64_xmm_imm8";
+    family evex;
+    modes(64);
+    features(avx512dq);
+    lowering lane_extract;
+    operand 0 write rm gpr : bits<64>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form PINSRB_XMM_R32M8_IMM8 for PINSRB {
+    decoder "Pinsrb_xmm_r32m8_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse4_1);
+    lowering lane_insert;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm gpr : bits<32>;
+    alternative operand 1 mem any : bits<8>;
+    operand 2 read imm any : bits<8>;
+}
+form PINSRB_XMM_R64M8_IMM8 for PINSRB {
+    decoder "Pinsrb_xmm_r64m8_imm8";
+    family legacy;
+    modes(64);
+    features(sse4_1);
+    lowering lane_insert;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm gpr : bits<64>;
+    alternative operand 1 mem any : bits<8>;
+    operand 2 read imm any : bits<8>;
+}
+form VEX_VPINSRB_XMM_XMM_R32M8_IMM8 for VPINSRB {
+    decoder "VEX_Vpinsrb_xmm_xmm_r32m8_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering lane_insert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm gpr : bits<32>;
+    alternative operand 2 mem any : bits<8>;
+    operand 3 read imm any : bits<8>;
+}
+form VEX_VPINSRB_XMM_XMM_R64M8_IMM8 for VPINSRB {
+    decoder "VEX_Vpinsrb_xmm_xmm_r64m8_imm8";
+    family vex;
+    modes(64);
+    features(avx);
+    lowering lane_insert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm gpr : bits<64>;
+    alternative operand 2 mem any : bits<8>;
+    operand 3 read imm any : bits<8>;
+}
+form EVEX_VPINSRB_XMM_XMM_R32M8_IMM8 for VPINSRB {
+    decoder "EVEX_Vpinsrb_xmm_xmm_r32m8_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering lane_insert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm gpr : bits<32>;
+    alternative operand 2 mem any : bits<8>;
+    operand 3 read imm any : bits<8>;
+}
+form EVEX_VPINSRB_XMM_XMM_R64M8_IMM8 for VPINSRB {
+    decoder "EVEX_Vpinsrb_xmm_xmm_r64m8_imm8";
+    family evex;
+    modes(64);
+    features(avx512bw);
+    lowering lane_insert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm gpr : bits<64>;
+    alternative operand 2 mem any : bits<8>;
+    operand 3 read imm any : bits<8>;
+}
+form EVEX_VPINSRD_XMM_XMM_RM32_IMM8 for VPINSRD {
+    decoder "EVEX_Vpinsrd_xmm_xmm_rm32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512dq);
+    lowering lane_insert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm gpr : bits<32>;
+    operand 3 read imm any : bits<8>;
+}
+form EVEX_VPINSRQ_XMM_XMM_RM64_IMM8 for VPINSRQ {
+    decoder "EVEX_Vpinsrq_xmm_xmm_rm64_imm8";
+    family evex;
+    modes(64);
+    features(avx512dq);
+    lowering lane_insert;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm gpr : bits<64>;
+    operand 3 read imm any : bits<8>;
+}

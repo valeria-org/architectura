@@ -1,0 +1,238 @@
+language asem 1.0;
+module arm64.sve_pred_extra;
+import "sve_common.asem";
+// Arm 2026-03 pseudocode: SME ADDSVL/ADDSPL, SVE CTERMEQ/CTERMNE, SME2 PSEL,
+// SVE2.1 FIRSTP/LASTP and SVE2.1 PMOV (predicate to/from vector):
+// https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+// Predicates hold one bit per vector byte in 256-bit containers; vectors use
+// 2048-bit containers. Only the first VL bits (VL/8 predicate bits) are live.
+
+// ADDSVL/ADDSPL Xd|SP, Xn|SP, #imm: Xn + imm * (streaming VL in bytes, or
+// streaming PL in bytes when `unit_shift` is 6). Access kind 2 queries the
+// streaming vector length.
+template streaming_length(unit_shift: width) @no_hoist {
+    let access = const 2 : bits<8>;
+    opaque (vl) = vector_length(access) : bits<16>;
+    let shift = const unit_shift : bits<16>;
+    let units = binop lshr(vl, shift) : bits<16>;
+    let length = zext(units) : bits<64>;
+    let immediate = read operand 2 : bits<64>;
+    let offset = binop mul(length, immediate) : bits<64>;
+    let base = read operand 1 : bits<64>;
+    let result = binop add(base, offset) : bits<64>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// CTERMEQ/CTERMNE Rn, Rm: N = terminate (Rn == Rm, or Rn != Rm),
+// V = !terminate && !C; Z and C are unchanged.
+template cterm(not_equal: width) @identity("aarch64.sve.cterm") @no_hoist {
+    let access = const 0 : bits<8>;
+    expand sve_vl_query(access) -> (vl);
+    let first = read operand 0 : bits<dst_width>;
+    let second = read operand 1 : bits<dst_width>;
+    static if not_equal {
+        let terminate = cmp ne(first, second);
+    } else {
+        let terminate = cmp eq(first, second);
+    }
+    let continued = read flag carry;
+    let continued = unop not(continued) : bits<1>;
+    let clear = const 0 : bits<1>;
+    let continued = select(terminate, clear, continued);
+    write flag sign <- terminate;
+    write flag overflow <- continued;
+    finish fallthrough;
+}
+
+// FIRSTP/LASTP Xd, Pg, Pn.T: index of the first (last) element active in
+// both Pg and Pn below VL, or -1 when there is none.
+template extent(from_end: width) @identity("aarch64.sve.predicate.extra") @no_hoist {
+    let access = const 0 : bits<8>;
+    expand sve_vl_query(access) -> (vl);
+    let governing = read operand 1 : bits<256>;
+    let source = read operand 2 : bits<256>;
+    let element_size = const elem_bits : bits<16>;
+    let elements = binop udiv(vl, element_size) : bits<16>;
+    let active = binop and(governing, source) : bits<256>;
+    expand sve_predicate_extents(active, elements) -> (any_active, first_active, last_active);
+    static if from_end {
+        let found = zext(last_active) : bits<64>;
+    } else {
+        let found = zext(first_active) : bits<64>;
+    }
+    let none = const -1 : bits<64>;
+    let found = select(any_active, found, none);
+    write operand 0 <- found;
+    finish fallthrough;
+}
+
+// PSEL Pd, Pn, Pm.T[Wv, #imm]: Pd = Pn when element (Wv + imm) mod
+// elements of Pm is active, else all false. Bits beyond VL keep their old
+// value or become zero.
+template psel() @identity("aarch64.sve.predicate.extra") @no_hoist {
+    let access = const 0 : bits<8>;
+    expand sve_vl_query(access) -> (vl);
+    let source = read operand 1 : bits<256>;
+    let selector = read operand 2 : bits<256>;
+    let element_size = const elem_bits : bits<16>;
+    let elements = binop udiv(vl, element_size) : bits<16>;
+    let index = read operand 3 : bits<32>;
+    let offset = read operand 4 : bits<32>;
+    let index = binop add(index, offset) : bits<32>;
+    let element_count = zext(elements) : bits<32>;
+    let index = binop urem(index, element_count) : bits<32>;
+    let bit_index = trunc(index) : bits<16>;
+    let element_bytes = const div(elem_bits, 8) : bits<16>;
+    let bit_index = binop mul(bit_index, element_bytes) : bits<16>;
+    let shift = zext(bit_index) : bits<256>;
+    let byte_mask = const 255 : bits<256>;
+    let shift = binop and(shift, byte_mask) : bits<256>;
+    let shifted = binop lshr(selector, shift) : bits<256>;
+    let selected = trunc(shifted) : bits<1>;
+    let predicate = read operand 0 : bits<256>;
+    let clear = const 0 : bits<1>;
+    let byte_shift = const 3 : bits<16>;
+    let pl = binop lshr(vl, byte_shift) : bits<16>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    static for bit in 0 .. 256 {
+        let position = const bit : bits<16>;
+        let in_pl = cmp ult(position, pl);
+        let taken = vec_extract(source, bit) : bits<1>;
+        let taken = select(selected, taken, clear);
+        let kept = vec_extract(predicate, bit) : bits<1>;
+        let kept = select(zero_upper, clear, kept);
+        let taken = select(in_pl, taken, kept);
+        let predicate = vec_insert(predicate, taken, bit);
+    }
+    write operand 0 <- predicate;
+    finish fallthrough;
+}
+
+// Zero the 128-bit vector granules below VL (`beyond_vl` 0), or those at
+// or above VL under the constrained-unpredictable `zero_upper` (`beyond_vl` 1).
+fragment zero_granules(destination: inout bits<2048>, vl: bits<16>, zero_upper: bits<1>, beyond_vl: const) {
+    static for granule in 0 .. 16 {
+        let start = const mul(granule, 128) : bits<16>;
+        static if beyond_vl {
+            let beyond = cmp uge(start, vl);
+            let beyond = binop and(beyond, zero_upper) : bits<1>;
+        } else {
+            let beyond = cmp ult(start, vl);
+        }
+        let old = vec_extract(destination, granule) : bits<128>;
+        let zero = const 0 : bits<128>;
+        let old = select(beyond, zero, old);
+        let destination = vec_insert(destination, old, granule);
+    }
+}
+
+// PMOV Pd.T, Zn[segment] / PMOV Zd[segment], Pn.T: move one bit per element
+// between a predicate and vector bits [segment * elements ...]. Predicate
+// elements beyond VL keep their old value or become zero; moving into
+// segment 0 first clears the vector, whose bits beyond VL are then zeroed or
+// kept (constrained unpredictable).
+template pmov(to_vector: width, segment: width, size: width) @identity("aarch64.sve.pmov") @no_hoist {
+    let access = const 0 : bits<8>;
+    expand sve_vl_query(access) -> (vl);
+    let element_size = const lit(shl(8, size)) : bits<16>;
+    let elements = binop udiv(vl, element_size) : bits<16>;
+    static if to_vector {
+        let destination = read operand 0 : bits<2048>;
+        let source = read operand 1 : bits<256>;
+    } else {
+        let destination = read operand 0 : bits<256>;
+        let source = read operand 1 : bits<2048>;
+    }
+    let clear = const 0 : bits<1>;
+    let first = const segment : bits<16>;
+    let first = binop mul(elements, first) : bits<16>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    static if to_vector {
+        static if segment {
+        } else {
+            expand zero_granules(inout destination, vl, zero_upper, 0);
+        }
+        static for element in 0 .. lit(div(2048, shl(8, size))) {
+            let position = const element : bits<16>;
+            let in_vl = cmp ult(position, elements);
+            let bit = vec_extract(source, mul(element, lit(shl(1, size)))) : bits<1>;
+            let position = binop add(position, first) : bits<16>;
+            // Insert `bit` at vector bit `position` through 512-bit blocks.
+            let block_index = const 9 : bits<16>;
+            let block_index = binop lshr(position, block_index) : bits<16>;
+            let block_offset = const 511 : bits<16>;
+            let block_offset = binop and(position, block_offset) : bits<16>;
+            let shift = zext(block_offset) : bits<512>;
+            let bit_mask = const 1 : bits<512>;
+            let bit_mask = binop shl(bit_mask, shift) : bits<512>;
+            let keep_mask = unop not(bit_mask) : bits<512>;
+            let placed = zext(bit) : bits<512>;
+            let placed = binop shl(placed, shift) : bits<512>;
+            static for block in { 0, 1, 2, 3 } {
+                let selected = const block : bits<16>;
+                let selected = cmp eq(block_index, selected);
+                let selected = binop and(selected, in_vl) : bits<1>;
+                let old_block = vec_extract(destination, block) : bits<512>;
+                let new_block = binop and(old_block, keep_mask) : bits<512>;
+                let new_block = binop or(new_block, placed) : bits<512>;
+                let new_block = select(selected, new_block, old_block);
+                let destination = vec_insert(destination, new_block, block);
+            }
+        }
+        expand zero_granules(inout destination, vl, zero_upper, 1);
+    } else {
+        static for element in 0 .. lit(div(2048, shl(8, size))) {
+            let position = const element : bits<16>;
+            let in_vl = cmp ult(position, elements);
+            let bit_index = binop add(position, first) : bits<16>;
+            expand sve_dynamic_element(source, bit_index, 1) -> (bit);
+            let bit = zext(bit) : bits<lit(shl(1, size))>;
+            let none = const 0 : bits<lit(shl(1, size))>;
+            let old = vec_extract(destination, element) : bits<lit(shl(1, size))>;
+            let old = select(zero_upper, none, old);
+            let bit = select(in_vl, bit, old);
+            let destination = vec_insert(destination, bit, element);
+        }
+    }
+    write operand 0 <- destination;
+    finish fallthrough;
+}
+
+program ADDSVL @identity("aarch64.sme.addsvl") route "ADDSVL" = streaming_length(3);
+program ADDSPL @identity("aarch64.sme.addspl") route "ADDSPL" = streaming_length(6);
+program CTERMEQ route "CTERMEQ" = cterm(0);
+program CTERMNE route "CTERMNE" = cterm(1);
+program FIRSTP route "FIRSTP" = extent(0);
+program LASTP route "LASTP" = extent(1);
+program PSEL route "PSEL" = psel();
+program PMOV_P_B_0 route "PMOV.p.b.0" = pmov(0, 0, 0);
+program PMOV_P_H_0 route "PMOV.p.h.0" = pmov(0, 0, 1);
+program PMOV_P_H_1 route "PMOV.p.h.1" = pmov(0, 1, 1);
+program PMOV_P_S_0 route "PMOV.p.s.0" = pmov(0, 0, 2);
+program PMOV_P_S_1 route "PMOV.p.s.1" = pmov(0, 1, 2);
+program PMOV_P_S_2 route "PMOV.p.s.2" = pmov(0, 2, 2);
+program PMOV_P_S_3 route "PMOV.p.s.3" = pmov(0, 3, 2);
+program PMOV_P_D_0 route "PMOV.p.d.0" = pmov(0, 0, 3);
+program PMOV_P_D_1 route "PMOV.p.d.1" = pmov(0, 1, 3);
+program PMOV_P_D_2 route "PMOV.p.d.2" = pmov(0, 2, 3);
+program PMOV_P_D_3 route "PMOV.p.d.3" = pmov(0, 3, 3);
+program PMOV_P_D_4 route "PMOV.p.d.4" = pmov(0, 4, 3);
+program PMOV_P_D_5 route "PMOV.p.d.5" = pmov(0, 5, 3);
+program PMOV_P_D_6 route "PMOV.p.d.6" = pmov(0, 6, 3);
+program PMOV_P_D_7 route "PMOV.p.d.7" = pmov(0, 7, 3);
+program PMOV_Z_B_0 route "PMOV.z.b.0" = pmov(1, 0, 0);
+program PMOV_Z_H_0 route "PMOV.z.h.0" = pmov(1, 0, 1);
+program PMOV_Z_H_1 route "PMOV.z.h.1" = pmov(1, 1, 1);
+program PMOV_Z_S_0 route "PMOV.z.s.0" = pmov(1, 0, 2);
+program PMOV_Z_S_1 route "PMOV.z.s.1" = pmov(1, 1, 2);
+program PMOV_Z_S_2 route "PMOV.z.s.2" = pmov(1, 2, 2);
+program PMOV_Z_S_3 route "PMOV.z.s.3" = pmov(1, 3, 2);
+program PMOV_Z_D_0 route "PMOV.z.d.0" = pmov(1, 0, 3);
+program PMOV_Z_D_1 route "PMOV.z.d.1" = pmov(1, 1, 3);
+program PMOV_Z_D_2 route "PMOV.z.d.2" = pmov(1, 2, 3);
+program PMOV_Z_D_3 route "PMOV.z.d.3" = pmov(1, 3, 3);
+program PMOV_Z_D_4 route "PMOV.z.d.4" = pmov(1, 4, 3);
+program PMOV_Z_D_5 route "PMOV.z.d.5" = pmov(1, 5, 3);
+program PMOV_Z_D_6 route "PMOV.z.d.6" = pmov(1, 6, 3);
+program PMOV_Z_D_7 route "PMOV.z.d.7" = pmov(1, 7, 3);

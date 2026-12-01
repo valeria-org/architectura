@@ -1,0 +1,334 @@
+language asem 1.0;
+module arm64.memext_rcw;
+
+// FEAT_THE read-check-write atomics: RCW{S}CAS{P}, RCW{S}CLR{P},
+// RCW{S}SET{P} and RCW{S}SWP{P} with their A/L/AL ordering variants (the
+// ordering lives in the guest access descriptor, so the variants share one
+// program per base form). The RCW arithmetic and the RCWCheck protection
+// checks (RCWMASK/RCWSMASK expansion, protected-bit and valid-bit rules,
+// soft RCWS checks) are exact dataflow here; the access itself is a guest
+// atomic lease: prepare and finish must belong to one indivisible
+// shareability-domain access. Executors without this capability reject both
+// bindings; fidelity is partial.
+//
+// Operands: the decoded registers (Rs[, Rs+1], Rt[, Rt+1]), [Xn|SP], word.
+
+// word:u32, address:u64 -> old value, raw RCWMASK, raw RCWSMASK, controls,
+// lease, arbitrary NZCV, arbitrary read result; every output is N bits (64 or
+// 128). Control bits: 0 commit registers; 1 numeric/finish active;
+// 2 ProtectionEnabled; 3 WRITEFAILEDRCWCAS choice; 4 overlap UNKNOWN return;
+// 6 BigEndian. Checks THE and D128 iff N = 128, pair overlap alternatives,
+// then SP alignment/translation in published order. Equal-destination NOP:
+// bits 0/1 = 0; UNDEF faults before access. Non-WB-shareable Atomic_NOP:
+// bit 0 = 1, bit 1 = 0 and arbitrary NZCV/data. Otherwise bits 0/1 = 1. The
+// normal old value is the endian-decoded atomic read; the lease holds the
+// indivisible interval through finish. Preserves read tag checks,
+// exclusives, external aborts and the original access descriptor. No
+// GPR/NZCV commit. All abort paths release/cancel leases. An overlap UNKNOWN
+// return is supplied as arbitrary data with control bit 4 set while the
+// numeric update still runs.
+opaque intrinsic rcw_prepare {
+    identity: "aarch64.rcw.prepare";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, registers, flags, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+// word:u32, lease:N, candidate:N, requirewrite:u1, numeric-active:u1,
+// NZCV:u4. A false active does nothing. For active leases it performs the
+// store-only tag checks (including the STRONLYTAGCHECKEDRCWSCAS choice),
+// conditionally PhysMemWrites the endian-transformed candidate, samples SPE
+// and releases the atomic interval. An external write abort precedes all
+// register commits. The adapter never recomputes the candidate or NZCV: these
+// are typed graph outputs.
+opaque intrinsic rcw_finish {
+    identity: "aarch64.rcw.finish";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+template rcw(w: width, pair: width, cas: width, clr: width, set: width, soft: width) @identity("aarch64.rcw") {
+    // Operands: Rs[, Rs+1], Rt[, Rt+1] (CASP: four registers), [Xn|SP], word.
+    static if pair {
+        static if cas {
+            let word = read operand 5 : bits<32>;
+            let addr = memory_base operand 4;
+            let r0 = read operand 0 : bits<64>;
+            let r1 = read operand 1 : bits<64>;
+            let r2 = read operand 2 : bits<64>;
+            let r3 = read operand 3 : bits<64>;
+        } else {
+            let word = read operand 3 : bits<32>;
+            let addr = memory_base operand 2;
+            let r0 = read operand 0 : bits<64>;
+            let r1 = read operand 1 : bits<64>;
+        }
+    } else {
+        let word = read operand 3 : bits<32>;
+        let addr = memory_base operand 2;
+        let r0 = read operand 0 : bits<64>;
+        let r1 = read operand 1 : bits<64>;
+    }
+    opaque (old, rcw_mask, rcws_mask, controls, lease, arbitrary_nzcv, arbitrary_data) = rcw_prepare(word, addr) : bits<w>;
+    let commit = vec_extract(controls, 0) : bits<1>;
+    let active = vec_extract(controls, 1) : bits<1>;
+    let protected = vec_extract(controls, 2) : bits<1>;
+    let write_fail_choice = vec_extract(controls, 3) : bits<1>;
+    let big = vec_extract(controls, 6) : bits<1>;
+    let unknown_return = vec_extract(controls, 4) : bits<1>;
+
+    // Register pairs are packed in guest memory order.
+    static if pair {
+        static if cas {
+            let first = select(big, r1, r0);
+            let second = select(big, r0, r1);
+            let compare = const 0 : bits<w>;
+            let compare = vec_insert(compare, first, 0);
+            let compare = vec_insert(compare, second, 1);
+            let first = select(big, r3, r2);
+            let second = select(big, r2, r3);
+        } else {
+            let first = select(big, r1, r0);
+            let second = select(big, r0, r1);
+        }
+        let value = const 0 : bits<w>;
+        let value = vec_insert(value, first, 0);
+        let value = vec_insert(value, second, 1);
+    } else {
+        static if cas {
+            let value = snapshot(r1) : bits<64>;
+            let compare = snapshot(r0) : bits<64>;
+        } else {
+            let value = snapshot(r0) : bits<64>;
+        }
+    }
+
+    // The RCW operation proper: CAS writes Rt only when [Xn] == Rs.
+    let compare_fail = const 0 : bits<1>;
+    static if cas {
+        let compare_fail = cmp ne(old, compare);
+        let candidate = select(compare_fail, old, value);
+    } else {
+        static if clr {
+            let candidate = unop not(value) : bits<w>;
+            let candidate = binop and(old, candidate) : bits<w>;
+        } else {
+            static if set {
+                let candidate = binop or(old, value) : bits<w>;
+            } else {
+                let candidate = snapshot(value) : bits<w>;
+            }
+        }
+    }
+
+    // RCWCheck. Z (NZCV bit 2) reports a hard failure: a protected-bit or
+    // valid-bit violation while ProtectionEnabled. C (bit 1) is cleared by a
+    // soft RCWS failure.
+    let zero = const 0 : bits<w>;
+    let changed = binop xor(old, candidate) : bits<w>;
+    static if pair {
+        let old_pbit = vec_extract(old, 114) : bits<1>;
+        let changed_pbit = vec_extract(changed, 114) : bits<1>;
+    } else {
+        let old_pbit = vec_extract(old, 52) : bits<1>;
+        let changed_pbit = vec_extract(changed, 52) : bits<1>;
+    }
+    let old_valid = vec_extract(old, 0) : bits<1>;
+    let changed_valid = vec_extract(changed, 0) : bits<1>;
+    let fail = binop and(old_pbit, changed_valid) : bits<1>;
+    let fail = binop or(fail, changed_pbit) : bits<1>;
+    let fail = binop and(fail, protected) : bits<1>;
+    static if pair {
+        // RCWCheck: replicate each mask's repeat bit over its fill field and
+        // clear the reserved bits, exactly as the published mask expansion.
+        let t = vec_extract(rcw_mask, 16) : bits<1>;
+        let t = zext(t) : bits<w>;
+        let t = binop sub(zero, t) : bits<w>;
+        let k = const 131068 : bits<64>;
+        let k = zext(k) : bits<128>;
+        let k_hi = const -7025632873579282432 : bits<64>;
+        let k = vec_insert(k, k_hi, 1);
+        let rcw_mask = binop and(rcw_mask, k) : bits<w>;
+        let k = const 72057594037796864 : bits<64>;
+        let k = zext(k) : bits<128>;
+        let k_hi = const 0 : bits<64>;
+        let k = vec_insert(k, k_hi, 1);
+        let t = binop and(t, k) : bits<w>;
+        let rcw_mask = binop or(rcw_mask, t) : bits<w>;
+        let t = vec_extract(rcws_mask, 16) : bits<1>;
+        let t = zext(t) : bits<w>;
+        let t = binop sub(zero, t) : bits<w>;
+        let k = const 131068 : bits<64>;
+        let k = zext(k) : bits<128>;
+        let k_hi = const -7025632873579282432 : bits<64>;
+        let k = vec_insert(k, k_hi, 1);
+        let rcws_mask = binop and(rcws_mask, k) : bits<w>;
+        let k = const 72057594037796864 : bits<64>;
+        let k = zext(k) : bits<128>;
+        let k_hi = const 0 : bits<64>;
+        let k = vec_insert(k, k_hi, 1);
+        let t = binop and(t, k) : bits<w>;
+        let rcws_mask = binop or(rcws_mask, t) : bits<w>;
+        let k = const -1 : bits<64>;
+        let k = zext(k) : bits<128>;
+        let k_hi = const -1125899906842625 : bits<64>;
+        let k = vec_insert(k, k_hi, 1);
+        // The protected bit is never soft-checked for 128-bit forms.
+        let t = binop and(rcws_mask, k) : bits<w>;
+        let rcws_mask = snapshot(t) : bits<w>;
+    } else {
+        // RCWCheck: replicate each mask's repeat bit over its fill field and
+        // clear the reserved bits, exactly as the published mask expansion.
+        let t = vec_extract(rcw_mask, 17) : bits<1>;
+        let t = zext(t) : bits<w>;
+        let t = binop sub(zero, t) : bits<w>;
+        let k = const -1125899906580482 : bits<64>;
+        let rcw_mask = binop and(rcw_mask, k) : bits<w>;
+        let k = const 1125899906580480 : bits<64>;
+        let t = binop and(t, k) : bits<w>;
+        let rcw_mask = binop or(rcw_mask, t) : bits<w>;
+        let t = vec_extract(rcws_mask, 17) : bits<1>;
+        let t = zext(t) : bits<w>;
+        let t = binop sub(zero, t) : bits<w>;
+        let k = const -1125899906580482 : bits<64>;
+        let rcws_mask = binop and(rcws_mask, k) : bits<w>;
+        let k = const 1125899906580480 : bits<64>;
+        let t = binop and(t, k) : bits<w>;
+        let rcws_mask = binop or(rcws_mask, t) : bits<w>;
+        let k = const -4503599627370497 : bits<64>;
+        // Without ProtectionEnabled, the protected bit is soft-checked.
+        let t = binop and(rcws_mask, k) : bits<w>;
+        let rcws_mask = select(protected, t, rcws_mask);
+    }
+    let t = unop not(rcw_mask) : bits<w>;
+    let t = binop and(changed, t) : bits<w>;
+    let t = cmp ne(t, zero);
+    let k = binop and(old_pbit, old_valid) : bits<1>;
+    let k = binop and(k, protected) : bits<1>;
+    let t = binop and(t, k) : bits<1>;
+    let fail = binop or(fail, t) : bits<1>;
+    let soft_pass = const 0 : bits<1>;
+    static if soft {
+        let t = binop and(protected, old_pbit) : bits<1>;
+        let t = unop not(t) : bits<1>;
+        let t = binop or(t, old_valid) : bits<1>;
+        let soft_pass = binop and(t, changed_valid) : bits<1>;
+        let t = unop not(rcws_mask) : bits<w>;
+        let t = binop and(changed, t) : bits<w>;
+        let t = cmp ne(t, zero);
+        let t = binop and(t, old_valid) : bits<1>;
+        let soft_pass = binop or(soft_pass, t) : bits<1>;
+    }
+    let soft_pass = unop not(soft_pass) : bits<1>;
+    let nzcv = const 0 : bits<4>;
+    let nzcv = vec_insert(nzcv, fail, 2);
+    let nzcv = vec_insert(nzcv, soft_pass, 1);
+
+    // A failed compare reports NZCV = 0b1010; Rt is written when the check
+    // passes (NZCV = 0b0010) or WRITEFAILEDRCWCAS chooses to write anyway.
+    let k4 = const 10 : bits<4>;
+    let nzcv = select(compare_fail, k4, nzcv);
+    let k4 = const 2 : bits<4>;
+    let require_write = cmp eq(nzcv, k4);
+    let require_write = binop or(require_write, write_fail_choice) : bits<1>;
+    let require_write = binop and(require_write, active) : bits<1>;
+    opaque () = rcw_finish(word, lease, candidate, require_write, active, nzcv) : bits<w>;
+
+    // An inactive (Atomic_NOP) access returns arbitrary NZCV and data; an
+    // overlap UNKNOWN return replaces the old value.
+    let arbitrary_nzcv = trunc(arbitrary_nzcv) : bits<4>;
+    let nzcv = select(active, nzcv, arbitrary_nzcv);
+    let old = select(active, old, arbitrary_data);
+    let old = select(unknown_return, arbitrary_data, old);
+    let bit = vec_extract(nzcv, 0) : bits<1>;
+    let prior = read flag overflow;
+    let bit = select(commit, bit, prior);
+    write flag overflow <- bit;
+    let bit = vec_extract(nzcv, 1) : bits<1>;
+    let prior = read flag carry;
+    let bit = select(commit, bit, prior);
+    write flag carry <- bit;
+    let bit = vec_extract(nzcv, 2) : bits<1>;
+    let prior = read flag zero;
+    let bit = select(commit, bit, prior);
+    write flag zero <- bit;
+    let bit = vec_extract(nzcv, 3) : bits<1>;
+    let prior = read flag sign;
+    let bit = select(commit, bit, prior);
+    write flag sign <- bit;
+
+    // The old value returns to Rs (CAS/pairs) or Rt.
+    static if pair {
+        let first = vec_extract(old, 0) : bits<64>;
+        let second = vec_extract(old, 1) : bits<64>;
+        let r0 = select(big, second, first);
+        let r1 = select(big, first, second);
+        when commit {
+            write decoded operand 0 <- r0 : bits<64> parent bits<64> preserve;
+            write decoded operand 1 <- r1 : bits<64> parent bits<64> preserve;
+        }
+    } else {
+        let r0 = snapshot(old) : bits<64>;
+        static if cas {
+            when commit {
+                write decoded operand 0 <- r0 : bits<64> parent bits<64> preserve;
+            }
+        } else {
+            when commit {
+                write decoded operand 1 <- r0 : bits<64> parent bits<64> preserve;
+            }
+        }
+    }
+    finish fallthrough;
+}
+
+// w, pair, cas, clr, set, soft
+program RCWCAS    @slots(62) route "RCWCAS"    = rcw(64, 0, 1, 0, 0, 0);
+program RCWCASP   @slots(62) route "RCWCASP"   = rcw(128, 1, 1, 0, 0, 0);
+program RCWCLR    @slots(62) route "RCWCLR"    = rcw(64, 0, 0, 1, 0, 0);
+program RCWCLRP   @slots(62) route "RCWCLRP"   = rcw(128, 1, 0, 1, 0, 0);
+program RCWSET    @slots(62) route "RCWSET"    = rcw(64, 0, 0, 0, 1, 0);
+program RCWSETP   @slots(62) route "RCWSETP"   = rcw(128, 1, 0, 0, 1, 0);
+program RCWSWP    @slots(62) route "RCWSWP"    = rcw(64, 0, 0, 0, 0, 0);
+program RCWSWPP   @slots(62) route "RCWSWPP"   = rcw(128, 1, 0, 0, 0, 0);
+program RCWSCAS   @slots(62) route "RCWSCAS"   = rcw(64, 0, 1, 0, 0, 1);
+program RCWSCASP  @slots(62) route "RCWSCASP"  = rcw(128, 1, 1, 0, 0, 1);
+program RCWSCLR   @slots(62) route "RCWSCLR"   = rcw(64, 0, 0, 1, 0, 1);
+program RCWSCLRP  @slots(62) route "RCWSCLRP"  = rcw(128, 1, 0, 1, 0, 1);
+program RCWSSET   @slots(62) route "RCWSSET"   = rcw(64, 0, 0, 0, 1, 1);
+program RCWSSETP  @slots(62) route "RCWSSETP"  = rcw(128, 1, 0, 0, 1, 1);
+program RCWSSWP   @slots(62) route "RCWSSWP"   = rcw(64, 0, 0, 0, 0, 1);
+program RCWSSWPP  @slots(62) route "RCWSSWPP"  = rcw(128, 1, 0, 0, 0, 1);

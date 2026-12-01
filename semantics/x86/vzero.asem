@@ -1,0 +1,131 @@
+language asem 1.0;
+module x86.vzero;
+import "registers.asem";
+
+// VEC_BASE is 0x100. VZEROUPPER and VZEROALL affect the sixteen legacy AVX
+// vector registers only; the offset declarations name each upper 384-bit
+// slice explicitly so the generated register identities remain physical.
+//
+// The SDM sets `limit := 15` in 64-bit mode and `limit := 7` otherwise, so
+// ymm8-15 are touched only in 64-bit mode — outside it those registers do not
+// exist and the architecture leaves them alone. That is an effect-set
+// difference, not a width difference, so it is exactly what `static if
+// long_mode` is for; the first eight registers are shared by both modes and
+// stay outside the branch. Dispatch could not express this as two programs:
+// `program_for(mnemonic)` is a flat mnemonic -> program map with no mode input.
+//
+// The forms keep `modes(32, 64)` and declare all sixteen implicit writes: a
+// form states which encodings are legal and the widest state the instruction
+// may touch, while the mode split that narrows it lives in the program.
+
+register VEC1_UPPER = physical 257 arch 0 offset 128;
+register VEC2_UPPER = physical 258 arch 0 offset 128;
+register VEC3_UPPER = physical 259 arch 0 offset 128;
+register VEC4_UPPER = physical 260 arch 0 offset 128;
+register VEC5_UPPER = physical 261 arch 0 offset 128;
+register VEC6_UPPER = physical 262 arch 0 offset 128;
+register VEC7_UPPER = physical 263 arch 0 offset 128;
+register VEC8_UPPER = physical 264 arch 0 offset 128;
+register VEC9_UPPER = physical 265 arch 0 offset 128;
+register VEC10_UPPER = physical 266 arch 0 offset 128;
+register VEC11_UPPER = physical 267 arch 0 offset 128;
+register VEC12_UPPER = physical 268 arch 0 offset 128;
+register VEC13_UPPER = physical 269 arch 0 offset 128;
+register VEC14_UPPER = physical 270 arch 0 offset 128;
+register VEC15_UPPER = physical 271 arch 0 offset 128;
+
+template zero_upper() {
+    let zero = const 0 : bits<384>;
+    write reg VEC0_UPPER <- zero : bits<384>;
+    write reg VEC1_UPPER <- zero : bits<384>;
+    write reg VEC2_UPPER <- zero : bits<384>;
+    write reg VEC3_UPPER <- zero : bits<384>;
+    write reg VEC4_UPPER <- zero : bits<384>;
+    write reg VEC5_UPPER <- zero : bits<384>;
+    write reg VEC6_UPPER <- zero : bits<384>;
+    write reg VEC7_UPPER <- zero : bits<384>;
+    static if long_mode {
+        write reg VEC8_UPPER <- zero : bits<384>;
+        write reg VEC9_UPPER <- zero : bits<384>;
+        write reg VEC10_UPPER <- zero : bits<384>;
+        write reg VEC11_UPPER <- zero : bits<384>;
+        write reg VEC12_UPPER <- zero : bits<384>;
+        write reg VEC13_UPPER <- zero : bits<384>;
+        write reg VEC14_UPPER <- zero : bits<384>;
+        write reg VEC15_UPPER <- zero : bits<384>;
+    }
+    finish fallthrough;
+}
+
+template zero_all() {
+    let zero = const 0 : bits<512>;
+    write reg VEC0 <- zero : bits<512>;
+    write reg VEC1 <- zero : bits<512>;
+    write reg VEC2 <- zero : bits<512>;
+    write reg VEC3 <- zero : bits<512>;
+    write reg VEC4 <- zero : bits<512>;
+    write reg VEC5 <- zero : bits<512>;
+    write reg VEC6 <- zero : bits<512>;
+    write reg VEC7 <- zero : bits<512>;
+    static if long_mode {
+        write reg VEC8 <- zero : bits<512>;
+        write reg VEC9 <- zero : bits<512>;
+        write reg VEC10 <- zero : bits<512>;
+        write reg VEC11 <- zero : bits<512>;
+        write reg VEC12 <- zero : bits<512>;
+        write reg VEC13 <- zero : bits<512>;
+        write reg VEC14 <- zero : bits<512>;
+        write reg VEC15 <- zero : bits<512>;
+    }
+    finish fallthrough;
+}
+
+program VZEROUPPER route "VZEROUPPER" = zero_upper();
+program VZEROALL route "VZEROALL" = zero_all();
+
+form VZEROUPPER for VZEROUPPER {
+    decoder "VEX_Vzeroupper";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering zero_upper;
+    implicit "VEC0_UPPER" reg write vector : bits<384>;
+    implicit "VEC1_UPPER" reg write vector : bits<384>;
+    implicit "VEC2_UPPER" reg write vector : bits<384>;
+    implicit "VEC3_UPPER" reg write vector : bits<384>;
+    implicit "VEC4_UPPER" reg write vector : bits<384>;
+    implicit "VEC5_UPPER" reg write vector : bits<384>;
+    implicit "VEC6_UPPER" reg write vector : bits<384>;
+    implicit "VEC7_UPPER" reg write vector : bits<384>;
+    implicit "VEC8_UPPER" reg write vector : bits<384>;
+    implicit "VEC9_UPPER" reg write vector : bits<384>;
+    implicit "VEC10_UPPER" reg write vector : bits<384>;
+    implicit "VEC11_UPPER" reg write vector : bits<384>;
+    implicit "VEC12_UPPER" reg write vector : bits<384>;
+    implicit "VEC13_UPPER" reg write vector : bits<384>;
+    implicit "VEC14_UPPER" reg write vector : bits<384>;
+    implicit "VEC15_UPPER" reg write vector : bits<384>;
+}
+form VZEROALL for VZEROALL {
+    decoder "VEX_Vzeroall";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering zero_all;
+    implicit "VEC0" reg write vector : bits<512>;
+    implicit "VEC1" reg write vector : bits<512>;
+    implicit "VEC2" reg write vector : bits<512>;
+    implicit "VEC3" reg write vector : bits<512>;
+    implicit "VEC4" reg write vector : bits<512>;
+    implicit "VEC5" reg write vector : bits<512>;
+    implicit "VEC6" reg write vector : bits<512>;
+    implicit "VEC7" reg write vector : bits<512>;
+    implicit "VEC8" reg write vector : bits<512>;
+    implicit "VEC9" reg write vector : bits<512>;
+    implicit "VEC10" reg write vector : bits<512>;
+    implicit "VEC11" reg write vector : bits<512>;
+    implicit "VEC12" reg write vector : bits<512>;
+    implicit "VEC13" reg write vector : bits<512>;
+    implicit "VEC14" reg write vector : bits<512>;
+    implicit "VEC15" reg write vector : bits<512>;
+}

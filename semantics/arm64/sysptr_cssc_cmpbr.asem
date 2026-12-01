@@ -1,0 +1,60 @@
+language asem 1.0;
+module arm64.sysptr_cssc_cmpbr;
+
+// Scalar FEAT_CSSC `CNT`/`CTZ` (general-register forms) and FEAT_CMPBR
+// compare-and-branch. Compare-and-branch preserves NZCV: the comparison is a
+// branch condition only, and the target is the decoder-resolved label
+// immediate (operand 2). `archsem_arm64::base_integer_extra` selects the route
+// from the decoded form: the operand width comes from the encoding (`sf` for
+// the register forms, 8 for `CBB<cc>`, 16 for `CBH<cc>`) and the condition from
+// the mnemonic suffix.
+
+// `CNT`/`CTZ Rd, Rn` at the encoded register width.
+template count<Op: unop>(w: width) @identity("aarch64.scalar.extra") {
+    let value = read operand 1 : bits<w>;
+    let result = unop Op(value) : bits<w>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program CNT_32 @slots(3) route "CNT.gpr32" = count<popcnt>(32);
+program CNT_64 @slots(3) route "CNT.gpr64" = count<popcnt>(64);
+program CTZ_32 @slots(3) route "CTZ.gpr32" = count<ctz>(32);
+program CTZ_64 @slots(3) route "CTZ.gpr64" = count<ctz>(64);
+
+// `CB<cc> Rt, Rm|#imm, label` — branch to the label when `Rt <cc> Rm` holds.
+template compare_branch<C: cmp>(w: width) @identity("aarch64.scalar.extra") {
+    let left = read operand 0 : bits<w>;
+    let right = read operand 1 : bits<w>;
+    let taken = cmp C(left, right);
+    branch taken to direct(imm_of_operand(2));
+}
+
+program CB_GT_8 @slots(3) route "CB.gt.8" = compare_branch<sgt>(8);
+program CB_GT_16 @slots(3) route "CB.gt.16" = compare_branch<sgt>(16);
+program CB_GT_32 @slots(3) route "CB.gt.32" = compare_branch<sgt>(32);
+program CB_GT_64 @slots(3) route "CB.gt.64" = compare_branch<sgt>(64);
+program CB_GE_8 @slots(3) route "CB.ge.8" = compare_branch<sge>(8);
+program CB_GE_16 @slots(3) route "CB.ge.16" = compare_branch<sge>(16);
+program CB_GE_32 @slots(3) route "CB.ge.32" = compare_branch<sge>(32);
+program CB_GE_64 @slots(3) route "CB.ge.64" = compare_branch<sge>(64);
+program CB_HI_8 @slots(3) route "CB.hi.8" = compare_branch<ugt>(8);
+program CB_HI_16 @slots(3) route "CB.hi.16" = compare_branch<ugt>(16);
+program CB_HI_32 @slots(3) route "CB.hi.32" = compare_branch<ugt>(32);
+program CB_HI_64 @slots(3) route "CB.hi.64" = compare_branch<ugt>(64);
+program CB_HS_8 @slots(3) route "CB.hs.8" = compare_branch<uge>(8);
+program CB_HS_16 @slots(3) route "CB.hs.16" = compare_branch<uge>(16);
+program CB_HS_32 @slots(3) route "CB.hs.32" = compare_branch<uge>(32);
+program CB_HS_64 @slots(3) route "CB.hs.64" = compare_branch<uge>(64);
+program CB_EQ_8 @slots(3) route "CB.eq.8" = compare_branch<eq>(8);
+program CB_EQ_16 @slots(3) route "CB.eq.16" = compare_branch<eq>(16);
+program CB_EQ_32 @slots(3) route "CB.eq.32" = compare_branch<eq>(32);
+program CB_EQ_64 @slots(3) route "CB.eq.64" = compare_branch<eq>(64);
+program CB_NE_8 @slots(3) route "CB.ne.8" = compare_branch<ne>(8);
+program CB_NE_16 @slots(3) route "CB.ne.16" = compare_branch<ne>(16);
+program CB_NE_32 @slots(3) route "CB.ne.32" = compare_branch<ne>(32);
+program CB_NE_64 @slots(3) route "CB.ne.64" = compare_branch<ne>(64);
+program CB_LT_32 @slots(3) route "CB.lt.32" = compare_branch<slt>(32);
+program CB_LT_64 @slots(3) route "CB.lt.64" = compare_branch<slt>(64);
+program CB_LO_32 @slots(3) route "CB.lo.32" = compare_branch<ult>(32);
+program CB_LO_64 @slots(3) route "CB.lo.64" = compare_branch<ult>(64);

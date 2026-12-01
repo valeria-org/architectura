@@ -1,0 +1,9 @@
+language asem 1.0;
+module test.fp_unop_ex_embedded;
+
+pattern embedded_sqrt {
+    let source = read operand 0 : bits<64>;
+    let root = fp_unop_ex sqrt(source) : bits<64> round(embedded);
+    write operand 0 <- root;
+    finish fallthrough;
+}

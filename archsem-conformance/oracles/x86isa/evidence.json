@@ -1,0 +1,49 @@
+{
+  "evidence_schema": "archsem.x86isa-execution-evidence",
+  "evidence_version": 1,
+  "captured_utc": "2026-07-14",
+  "host": "WSL2 Ubuntu-24.04 amd64",
+  "packages": {
+    "acl2": "8.5dfsg-5build3",
+    "acl2-books": "8.5dfsg-5build3",
+    "gcc_runtime_dependency": "4:13.2.0-7ubuntu1"
+  },
+  "acl2_banner": "ACL2 Version 8.5; built April 1, 2024 22:28:57",
+  "acl2_saved_image": {
+    "path": "/usr/lib/acl2-8.5dfsg/saved_acl2",
+    "sha256": "3115a9838f2f2fbbaa3c4a5a8675227956f8d05d00dc40d10f98ae557076a4e5"
+  },
+  "system_books_directory": "/usr/share/acl2-8.5dfsg/books/",
+  "entry_points": [
+    "X86ISA::INIT-X86-STATE-64",
+    "X86ISA::X86-RUN"
+  ],
+  "source_files_in_concat_digest_order": [
+    {
+      "path": "/usr/share/acl2-8.5dfsg/books/projects/x86isa/machine/instructions/move.lisp",
+      "sha256": "fbc6c82120feedc72995ab214fb9a335feb6475ae89f7b16338fb207cb7bf24d"
+    },
+    {
+      "path": "/usr/share/acl2-8.5dfsg/books/projects/x86isa/machine/inst-listing.lisp",
+      "sha256": "3d81a69e4767d79f32fb334473375ee695ca791628b5d97a422d734136f83dda"
+    },
+    {
+      "path": "/usr/share/acl2-8.5dfsg/books/projects/x86isa/machine/x86.lisp",
+      "sha256": "5f9a7f4d72487ecebf5532d4f7eb63b904f73d1c4573d8ccd02d379163d040b3"
+    },
+    {
+      "path": "/usr/share/acl2-8.5dfsg/books/projects/x86isa/tools/execution/init-state.lisp",
+      "sha256": "976ff9ffc164c064add9f54e5f289a27fdaeadfa9c66fde40832a4e773e7eddc"
+    }
+  ],
+  "concat_sha256": "cd581818d11651829aeba548cc7be140ebf8b8659f32be49e043b0a3f3e4cb51",
+  "command": "timeout 240 acl2 < archsem-conformance/oracles/x86isa/mov_rax_rbx.lsp",
+  "stdout_result_excerpt": [
+    "ARCHSEM-X86ISA-RESULT",
+    "((:RAX . 8738) (:RBX . 8738) (:RIP . 4099) (:RFLAGS . 2) (:MS) (:FAULT))",
+    ":PASSED"
+  ],
+  "certificate_note": "Ubuntu's packaged certificates emitted book-hash/write-date mismatch warnings and ACL2 loaded the source as uncertified. This is genuine execution of the packaged x86isa model, not a theorem-proof claim.",
+  "protocol_request": "fixtures/mov_rax_rbx.request.json",
+  "protocol_response": "fixtures/mov_rax_rbx.response.json"
+}

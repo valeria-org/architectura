@@ -1,0 +1,239 @@
+language asem 1.0;
+module arm64.system_barriers;
+
+// System & barriers: DMB/DSB/ISB, PRFM/PRFUM, SVC/HVC/SMC/BRK/HLT/UDF, CLREX,
+// MRS/MSR. Barriers consume the decoder-supplied fence request; the exception
+// generating instructions trap; MRS/MSR retain exact GPR dataflow around an
+// opaque system-register access keyed by the encoded selector.
+
+// `DMB`/`DSB`/`ISB`: the decoded barrier kind, scope (SY/ISH/LD/ST...) and
+// access set ride as an instruction fence; an unknown fence is the fallback
+// when that metadata is unavailable.
+template barrier() {
+    fence instruction;
+    finish fallthrough;
+}
+
+program DMB @slots(1) route "DMB" = barrier();
+program DSB @slots(1) route "DSB" = barrier();
+program ISB @slots(1) route "ISB" = barrier();
+
+// `MRS Xt, <sysreg>`: pass the exact encoded selector into a volatile
+// architecture-state read, then write its value to Xt. No privilege,
+// exception-routing or implementation state is inferred.
+opaque intrinsic arm_mrs {
+    identity: "arm.mrs";
+    revision: 0;
+    reason: external_environment;
+    default_input: architecture_state;
+    inputs: (state_selector);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+template mrs() {
+    let selector = const system_register_selector(1) : bits<operand_width(1)>;
+    opaque (value) = arm_mrs(selector) : bits<dst_width>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+program MRS @slots(2) route "MRS" = mrs();
+
+// `MSR <sysreg>, Xt` and `MSR <pstatefield>, #imm`: the two selector
+// namespaces remain distinct opaque operations; both preserve the exact
+// selector and the written value.
+opaque intrinsic arm_msr {
+    identity: "arm.msr";
+    revision: 0;
+    reason: external_environment;
+    default_input: architecture_state;
+    inputs: (state_selector, value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic arm_msr_pstate {
+    identity: "arm.msr.pstate";
+    revision: 0;
+    reason: external_environment;
+    default_input: architecture_state;
+    inputs: (state_selector, value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+template msr() {
+    static if operand_is_system_register(0) {
+        let selector = const system_register_selector(0) : bits<operand_width(0)>;
+        let value = read operand 1 : bits<operand_width(1)>;
+        opaque () = arm_msr(selector, value) : bits<operand_width(1)>;
+        finish fallthrough;
+    } else {
+        let selector = const imm_of_operand(0) : bits<operand_width(0)>;
+        let value = read operand 1 : bits<operand_width(1)>;
+        opaque () = arm_msr_pstate(selector, value) : bits<operand_width(1)>;
+        finish fallthrough;
+    }
+}
+
+program MSR @slots(2) route "MSR" = msr();
+
+// `PRFM`/`PRFUM <prfop>, address`: one cache-visible prefetch hint, neither a
+// data load nor a NOP. The implementation chooses the cache footprint, so the
+// event has no data width; base-SP forms keep the SP-alignment fault. Literal
+// PRFM carries the resolved address as an immediate; the other forms carry a
+// memory operand whose effective address is the hint's address.
+opaque intrinsic arm_prefetch {
+    identity: "arm.prefetch";
+    revision: 0;
+    reason: architecture_intrinsic;
+    default_input: address;
+    default_output: value defined;
+    inputs: (value, address);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(1);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: exact(64);
+            data_width: unknown;
+            endian: unknown;
+            class: prefetch;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, memory, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_fault_detail);
+    };
+}
+
+template prfm() {
+    let hint = read operand 0 : bits<operand_width(0)>;
+    static if operand_is_memory(1) {
+        let address @slot(1) = effective_address operand 1;
+    } else {
+        let address @slot(1) = read operand 1 : bits<addr_width>;
+    }
+    opaque () = arm_prefetch(hint, address) : bits<addr_width>;
+    finish fallthrough;
+}
+
+program PRFM @slots(2) route "PRFM" = prfm();
+program PRFUM @slots(2) route "PRFUM" = prfm();
+
+// `SVC`/`HVC`/`SMC` #imm: supervisor/hypervisor/secure-monitor calls are
+// unconditional software traps whose preferred return is the next instruction.
+fault SVC_TRAP = "SVC" trigger software class trap;
+fault HVC_TRAP = "HVC" trigger software class trap;
+fault SMC_TRAP = "SMC" trigger software class trap;
+
+template svc() {
+    trap SVC_TRAP;
+}
+
+template hvc() {
+    trap HVC_TRAP;
+}
+
+template smc() {
+    trap SMC_TRAP;
+}
+
+program SVC @slots(1) route "SVC" = svc();
+program HVC @slots(1) route "HVC" = hvc();
+program SMC @slots(1) route "SMC" = smc();
+
+// `BRK`/`HLT` #imm: debug exceptions restart at the instruction itself, so
+// they are faults rather than traps.
+fault BRK_FAULT = "BRK" trigger breakpoint class fault;
+fault HLT_FAULT = "HLT" trigger breakpoint class fault;
+
+template brk() {
+    trap BRK_FAULT;
+}
+
+template hlt() {
+    trap HLT_FAULT;
+}
+
+program BRK @slots(1) route "BRK" = brk();
+program HLT @slots(1) route "HLT" = hlt();
+
+// UDF's imm16 is ignored by hardware. Retain it in decoder metadata rather
+// than reading a value or treating it as an exception immediate/vector.
+// Guest exception routing and ESR/ELR/SPSR updates remain adapter boundaries.
+fault UNDEFINED_INSTRUCTION = "aarch64.undefined_instruction" trigger undefined class fault;
+
+template udf() {
+    trap UNDEFINED_INSTRUCTION;
+}
+
+program UDF @slots(1) route "UDF" = udf();
+
+// Clear only this execution context's local monitor. CRm is ignored, and
+// reservation 0 is shared with the ARM64 exclusive load/store contracts.
+template clrex() {
+    clear_reservation(0);
+    finish fallthrough;
+}
+
+program CLREX @slots(1) route "CLREX" = clrex();

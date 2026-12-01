@@ -1,0 +1,77 @@
+language asem 1.0;
+module x86.control_traps;
+import "registers.asem";
+
+// The vector-bearing INT, INT3, and INTO routes live in
+// `control_flow_traps.asem`, where the typed terminal payload extension is
+// exercised.  This module intentionally remains the payload-free #UD slice.
+
+template ud() {
+    trap UD;
+}
+
+program UD0 route "UD0" = ud();
+program UD1 route "UD1" = ud();
+program UD2 route "UD2" = ud();
+
+form UD2 for UD2 {
+    decoder "Ud2";
+    family legacy;
+    modes(16, 32, 64);
+    lowering trap;
+}
+
+form UD1_R16_RM16 for UD1 {
+    decoder "Ud1_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering trap;
+    operand 0 read reg gpr : bits<16>;
+    operand 1 read rm gpr : bits<16>;
+}
+form UD1_R32_RM32 for UD1 {
+    decoder "Ud1_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering trap;
+    operand 0 read reg gpr : bits<32>;
+    operand 1 read rm gpr : bits<32>;
+}
+form UD1_R64_RM64 for UD1 {
+    decoder "Ud1_r64_rm64";
+    family legacy;
+    modes(64);
+    lowering trap;
+    operand 0 read reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+}
+form UD0_R16_RM16 for UD0 {
+    decoder "Ud0_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering trap;
+    operand 0 read reg gpr : bits<16>;
+    operand 1 read rm gpr : bits<16>;
+}
+form UD0_R32_RM32 for UD0 {
+    decoder "Ud0_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering trap;
+    operand 0 read reg gpr : bits<32>;
+    operand 1 read rm gpr : bits<32>;
+}
+form UD0_R64_RM64 for UD0 {
+    decoder "Ud0_r64_rm64";
+    family legacy;
+    modes(64);
+    lowering trap;
+    operand 0 read reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+}
+form UD0 for UD0 {
+    decoder "Ud0";
+    family legacy;
+    modes(16, 32, 64);
+    lowering trap;
+}

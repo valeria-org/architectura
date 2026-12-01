@@ -1,0 +1,117 @@
+language asem 1.0;
+module arm64.sme_mode;
+import "sme_common.asem";
+// SMSTART/SMSTOP (MSR SVCRSM/SVCRZA/SVCRSMZA), Arm 2026-03 pseudocode
+// SetPSTATE_SM / SetPSTATE_ZA, ResetSVEState and CheckSMEAccess:
+// https://www.scs.stanford.edu/~zyedidia/arm64/shared_pseudocode.html
+// CheckSMEAccess differs from CheckSMEEnabled: system access does not also
+// require SIMD/FP access. The guest resolves CPACR/CPTR and exception
+// priorities inside `system_access`, which returns the FEAT_SME2 identity and
+// performs no architectural writes. Every transition effect below is explicit
+// register dataflow guarded by "the mode bit actually changes".
+register Z = physical 256 arch 1 count 32;
+register P = physical 768 arch 1 count 16;
+
+// Inputs: the new enable bit and the SM/ZA selector (bit 0 SM, bit 1 ZA).
+opaque intrinsic system_access {
+    identity: "aarch64.sme.system_access";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    default_output: value defined;
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// `enabled`: SMSTART (1) or SMSTOP (0); `streaming`/`storage`: the
+// instruction names PSTATE.SM / PSTATE.ZA.
+template mode_change(enabled: width, streaming: width, storage: width) {
+    let enable = const enabled : bits<1>;
+    let selector = const add(streaming, mul(storage, 2)) : bits<2>;
+    opaque (sme2) = system_access(enable, selector) : bits<1>;
+    let zero_vector = const 0 : bits<2048>;
+    let zero_predicate = const 0 : bits<256>;
+    // The explicit SM/ZA keyword keeps its decoder operand role; the CRm
+    // field already selected this program.
+    static if operand_count >= 1 {
+        let keyword = read operand 0 : bits<2>;
+    }
+    static if streaming {
+        // ResetSVEState on every SM change: Z, P and FFR are zeroed and FPSR
+        // takes its reset value; FPMR is zeroed.
+        let was_streaming = read reg SM : bits<1>;
+        let sm_changes = cmp ne(was_streaming, enable);
+        when sm_changes {
+            static for n in {0 .. 32} {
+                write reg Z[n] <- zero_vector : bits<2048>;
+            }
+            static for n in {0 .. 16} {
+                write reg P[n] <- zero_predicate : bits<256>;
+            }
+            write reg FFR <- zero_predicate : bits<256>;
+            let fpsr_reset = const 0x0800009f : bits<32>;
+            write reg FPSR <- fpsr_reset : bits<32>;
+            let fpmr_reset = const 0 : bits<64>;
+            write reg FPMR <- fpmr_reset : bits<64>;
+            write reg SM <- enable : bits<1>;
+        }
+    }
+    static if storage {
+        // Enabling ZA zeroes ZA and ZT0; disabling leaves both UNKNOWN.
+        // ZT0 only exists with FEAT_SME2.
+        let had_storage = read reg ZA_EN : bits<1>;
+        let za_changes = cmp ne(had_storage, enable);
+        let zt0_changes = binop and(za_changes, sme2) : bits<1>;
+        static for row in {0 .. 256} {
+            static if enabled {
+                when za_changes {
+                    write reg ZA[row] <- zero_vector : bits<2048>;
+                }
+            } else {
+                // Independent 512-bit choices span each 2048-bit row: the
+                // VM's scalar choice bound does not narrow ZA storage.
+                let unknown_row = const 0 : bits<2048>;
+                static for part in { 0, 1, 2, 3 } {
+                    let chunk = choose unspecified : bits<512>;
+                    let unknown_row = vec_insert(unknown_row, chunk, part);
+                }
+                when za_changes {
+                    write reg ZA[row] <- unknown_row : bits<2048>;
+                }
+            }
+        }
+        static if enabled {
+            let table = const 0 : bits<512>;
+        } else {
+            let table = choose unspecified : bits<512>;
+        }
+        when zt0_changes {
+            write reg ZT0 <- table : bits<512>;
+        }
+        when za_changes {
+            write reg ZA_EN <- enable : bits<1>;
+        }
+    }
+    finish fallthrough;
+}
+
+program SMSTART @identity("aarch64.smstart") route "SMSTART" = mode_change(1, 1, 1);
+program SMSTART_SM @identity("aarch64.smstart") route "SMSTART.sm" = mode_change(1, 1, 0);
+program SMSTART_ZA @identity("aarch64.smstart") route "SMSTART.za" = mode_change(1, 0, 1);
+program SMSTOP @identity("aarch64.smstop") route "SMSTOP" = mode_change(0, 1, 1);
+program SMSTOP_SM @identity("aarch64.smstop") route "SMSTOP.sm" = mode_change(0, 1, 0);
+program SMSTOP_ZA @identity("aarch64.smstop") route "SMSTOP.za" = mode_change(0, 0, 1);

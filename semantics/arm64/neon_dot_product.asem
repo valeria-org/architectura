@@ -1,0 +1,68 @@
+language asem 1.0;
+module arm64.neon_dot_product;
+
+// Snapshot all sources before writing, including when the accumulator aliases
+// either input. Four byte products accumulate modulo 2^32 in each S lane.
+fragment dot_body {
+    let old = read operand 0 : bits<mul(elem_bits, lane_count)>;
+    let first = read operand 1 : bits<operand_width(1)>;
+    let second = read operand 2 : bits<operand_width(2)>;
+    let result = zext(old) : bits<mul(elem_bits, lane_count)>;
+    static for lane in 0 .. lane_count {
+        let block_first = vec_extract(first, lane) : bits<32>;
+        static if operand_has_lane(2) {
+            let block_second = vec_extract(second, operand_lane(2)) : bits<32>;
+        } else {
+            let block_second = vec_extract(second, lane) : bits<32>;
+        }
+        let acc = vec_extract(old, lane) : bits<32>;
+        static for byte in 0 .. 4 {
+            let a = vec_extract(block_first, byte) : bits<8>;
+            let b = vec_extract(block_second, byte) : bits<8>;
+            let a = sext(a) : bits<32>;
+            let b = sext(b) : bits<32>;
+            let product = binop mul(a, b) : bits<32>;
+            let acc = binop add(acc, product) : bits<32>;
+        }
+        let result = vec_insert(result, acc, lane);
+    }
+    let full = zext(result) : bits<128>;
+    write operand 0 <- full;
+    finish fallthrough;
+}
+template signed_dot() {
+    expand dot_body;
+}
+template unsigned_dot() {
+    expand unsigned_dot_body;
+}
+// The unsigned body is kept explicit to preserve lexical fragment resolution.
+fragment unsigned_dot_body {
+    let old = read operand 0 : bits<mul(elem_bits, lane_count)>;
+    let first = read operand 1 : bits<operand_width(1)>;
+    let second = read operand 2 : bits<operand_width(2)>;
+    let result = zext(old) : bits<mul(elem_bits, lane_count)>;
+    static for lane in 0 .. lane_count {
+        let block_first = vec_extract(first, lane) : bits<32>;
+        static if operand_has_lane(2) {
+            let block_second = vec_extract(second, operand_lane(2)) : bits<32>;
+        } else {
+            let block_second = vec_extract(second, lane) : bits<32>;
+        }
+        let acc = vec_extract(old, lane) : bits<32>;
+        static for byte in 0 .. 4 {
+            let a = vec_extract(block_first, byte) : bits<8>;
+            let b = vec_extract(block_second, byte) : bits<8>;
+            let a = zext(a) : bits<32>;
+            let b = zext(b) : bits<32>;
+            let product = binop mul(a, b) : bits<32>;
+            let acc = binop add(acc, product) : bits<32>;
+        }
+        let result = vec_insert(result, acc, lane);
+    }
+    let full = zext(result) : bits<128>;
+    write operand 0 <- full;
+    finish fallthrough;
+}
+program SDOT route "SDOT" = signed_dot();
+program UDOT route "UDOT" = unsigned_dot();

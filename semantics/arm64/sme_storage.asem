@@ -1,0 +1,190 @@
+language asem 1.0;
+module arm64.sme_storage;
+import "sme_common.asem";
+// SME ZA/ZT0 storage operations: ZERO {mask}, ZERO ZA array vectors,
+// ZERO ZT0 and the MOVT ZT0 moves. Arm 2026-03 pseudocode
+// (CheckStreamingSVEAndZAEnabled, ZAvector, ZAtile, ZT0):
+// https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+// https://www.scs.stanford.edu/~zyedidia/arm64/shared_pseudocode.html
+// ZA is 256 physical 2048-bit rows; ZA row r of a 64-bit tile view belongs to
+// tile ZA(r mod 8).D. Bytes above the runtime SVL are SVEZEROUPPER storage:
+// either zeroed or preserved, one CONSTRAINED UNPREDICTABLE choice per
+// instruction.
+// Shared SME declarations (registers, storage_access, sme_access,
+// zero_upper_row) live in sme_common.asem.
+// ZERO {mask}: every row of each selected 64-bit tile; the SVL-byte prefix
+// is zeroed and the upper storage follows SVEZEROUPPER.
+template zero_tiles() @identity("aarch64.sme.storage") {
+    expand sme_access(1, 8) -> (svl);
+    let mask = read operand 0 : bits<8>;
+    let three = const 3 : bits<16>;
+    let svl_bytes = binop lshr(svl, three) : bits<16>;
+    let zero = const 0 : bits<8>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 0x534d455a45524f55 : bits<1>;
+    static for row in {0 .. 256} {
+        let index = const row : bits<16>;
+        let present = cmp ult(index, svl_bytes);
+        let selected = vec_extract(mask, and(row, 7)) : bits<1>;
+        let selected = binop and(present, selected) : bits<1>;
+        let cells = read reg ZA[row] : bits<2048>;
+        static for byte in 0 .. 256 {
+            let position = const byte : bits<16>;
+            let inside = cmp ult(position, svl_bytes);
+            let clear = binop or(inside, zero_upper) : bits<1>;
+            let old = vec_extract(cells, byte) : bits<8>;
+            let value = select(clear, zero, old);
+            let cells = vec_insert(cells, value, byte);
+        }
+        when selected {
+            write reg ZA[row] <- cells : bits<2048>;
+        }
+    }
+    finish fallthrough;
+}
+
+// ZERO ZA.D[Wv, off{, VGx<groups>}] / ZA.D[Wv, off:off+span-1{, ...}]:
+// `span` consecutive vectors in each of `groups` vector groups; the
+// encoded offset field (`field` mask of insn bits 2:0) counts spans.
+// REQUIRE_ZA | REQUIRE_STREAMING | REQUIRE_SME2.
+template zero_array(span: width, groups: width, field: width) @identity("aarch64.sme.zero.array") {
+    expand sme_access(67, 8) -> (svl);
+    let base = read operand 0 : bits<32>;
+    let offset = const mul(and(insn_word, field), span) : bits<32>;
+    let base = binop add(base, offset) : bits<32>;
+    let three = const 3 : bits<16>;
+    let svl_bytes = binop lshr(svl, three) : bits<16>;
+    let group_count = const groups : bits<16>;
+    let stride = binop udiv(svl_bytes, group_count) : bits<16>;
+    let modulus = zext(stride) : bits<32>;
+    let base = binop urem(base, modulus) : bits<32>;
+    let alignment = const span : bits<32>;
+    let misalignment = binop urem(base, alignment) : bits<32>;
+    let base = binop sub(base, misalignment) : bits<32>;
+    let first = trunc(base) : bits<16>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 0x534d455a45524f55 : bits<1>;
+    static for group in {0 .. groups} {
+        static for part in {0 .. span} {
+            let row = const group : bits<16>;
+            let row = binop mul(row, stride) : bits<16>;
+            let row = binop add(row, first) : bits<16>;
+            let member = const part : bits<16>;
+            let row = binop add(row, member) : bits<16>;
+            let row = trunc(row) : bits<8>;
+            let cells = read reg ZA[row] : bits<2048>;
+            static for segment in 0 .. 16 {
+                let first_bit = const mul(segment, 128) : bits<16>;
+                let inside = cmp ult(first_bit, svl);
+                let old = vec_extract(cells, segment) : bits<128>;
+                let value = const 0 : bits<128>;
+                let value = select(inside, value, old);
+                let cells = vec_insert(cells, value, segment);
+            }
+            expand zero_upper_row(inout cells, svl_bytes, zero_upper);
+            write reg ZA[row] <- cells : bits<2048>;
+        }
+    }
+    finish fallthrough;
+}
+
+// ZERO ZT0: REQUIRE_ZT0.
+template zero_zt0() @identity("aarch64.sme.storage") {
+    expand sme_access(4, 8) -> (svl);
+    let zero = const 0 : bits<512>;
+    write reg ZT0 <- zero : bits<512>;
+    finish fallthrough;
+}
+
+// MOVT ZT0[index], Xt: REQUIRE_ZT0 | REQUIRE_DEBUG (Debug state only).
+template zt0_insert_scalar(index: width) @identity("aarch64.sme.storage") {
+    expand sme_access(12, 8) -> (svl);
+    let value = read operand 1 : bits<64>;
+    let table = read reg ZT0 : bits<512>;
+    let table = vec_insert(table, value, index);
+    write reg ZT0 <- table : bits<512>;
+    finish fallthrough;
+}
+
+// MOVT Xt, ZT0[index]: REQUIRE_ZT0 | REQUIRE_DEBUG.
+template zt0_extract_scalar(index: width) @identity("aarch64.sme.storage") {
+    expand sme_access(12, 8) -> (svl);
+    let table = read reg ZT0 : bits<512>;
+    let value = vec_extract(table, index) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+// MOVT ZT0[index, MUL VL], Zt: REQUIRE_ZT0 | REQUIRE_STREAMING |
+// REQUIRE_LUT_V2. The low min(SVL, 512) bits of Zt are written to the
+// index-th SVL-sized chunk of ZT0 (modulo the chunk count); index 0 zeroes
+// the rest of ZT0. At most four 128-bit chunks: each destination chunk
+// selects its source chunk by the dynamic offset, with no out-of-range shift.
+template zt0_insert_vector(index: width, first: width) @identity("aarch64.sme.storage") {
+    expand sme_access(22, 8) -> (svl);
+    let length = const 512 : bits<16>;
+    let length = binop umin(svl, length) : bits<16>;
+    let seven = const 7 : bits<16>;
+    let chunks = binop lshr(length, seven) : bits<16>;
+    let four = const 4 : bits<16>;
+    let positions = binop udiv(four, chunks) : bits<16>;
+    let position = const index : bits<16>;
+    let start = binop urem(position, positions) : bits<16>;
+    let start = binop mul(start, chunks) : bits<16>;
+    let end = binop add(start, chunks) : bits<16>;
+    let source = read operand 1 : bits<2048>;
+    static if first {
+        let table = const 0 : bits<512>;
+    } else {
+        let table = read reg ZT0 : bits<512>;
+    }
+    static for dest in {0 .. 4} {
+        let dest_index = const dest : bits<16>;
+        let above = cmp uge(dest_index, start);
+        let below = cmp ult(dest_index, end);
+        let inside = binop and(above, below) : bits<1>;
+        let delta = binop sub(dest_index, start) : bits<16>;
+        let chunk = vec_extract(source, 0) : bits<128>;
+        static for src in {1 .. 4} {
+            let src_index = const src : bits<16>;
+            let matches = cmp eq(delta, src_index);
+            let candidate = vec_extract(source, src) : bits<128>;
+            let chunk = select(matches, candidate, chunk);
+        }
+        let old = vec_extract(table, dest) : bits<128>;
+        let chunk = select(inside, chunk, old);
+        let table = vec_insert(table, chunk, dest);
+    }
+    write reg ZT0 <- table : bits<512>;
+    finish fallthrough;
+}
+
+program ZERO_MASK route "ZERO.mask" = zero_tiles();
+// Selector field insn<17:15>: span, groups and the offset-field mask.
+program ZERO_ZA_0 route "ZERO.za.0" = zero_array(1, 2, 7);
+program ZERO_ZA_1 route "ZERO.za.1" = zero_array(2, 1, 7);
+program ZERO_ZA_2 route "ZERO.za.2" = zero_array(2, 2, 3);
+program ZERO_ZA_3 route "ZERO.za.3" = zero_array(2, 4, 3);
+program ZERO_ZA_4 route "ZERO.za.4" = zero_array(1, 4, 7);
+program ZERO_ZA_5 route "ZERO.za.5" = zero_array(4, 1, 3);
+program ZERO_ZA_6 route "ZERO.za.6" = zero_array(4, 2, 1);
+program ZERO_ZA_7 route "ZERO.za.7" = zero_array(4, 4, 1);
+program ZERO_ZT0 route "ZERO.zt0" = zero_zt0();
+program MOVT_ZT0_X_0 route "MOVT.zt0.x.0" = zt0_insert_scalar(0);
+program MOVT_ZT0_X_1 route "MOVT.zt0.x.1" = zt0_insert_scalar(1);
+program MOVT_ZT0_X_2 route "MOVT.zt0.x.2" = zt0_insert_scalar(2);
+program MOVT_ZT0_X_3 route "MOVT.zt0.x.3" = zt0_insert_scalar(3);
+program MOVT_ZT0_X_4 route "MOVT.zt0.x.4" = zt0_insert_scalar(4);
+program MOVT_ZT0_X_5 route "MOVT.zt0.x.5" = zt0_insert_scalar(5);
+program MOVT_ZT0_X_6 route "MOVT.zt0.x.6" = zt0_insert_scalar(6);
+program MOVT_ZT0_X_7 route "MOVT.zt0.x.7" = zt0_insert_scalar(7);
+program MOVT_X_ZT0_0 route "MOVT.x.zt0.0" = zt0_extract_scalar(0);
+program MOVT_X_ZT0_1 route "MOVT.x.zt0.1" = zt0_extract_scalar(1);
+program MOVT_X_ZT0_2 route "MOVT.x.zt0.2" = zt0_extract_scalar(2);
+program MOVT_X_ZT0_3 route "MOVT.x.zt0.3" = zt0_extract_scalar(3);
+program MOVT_X_ZT0_4 route "MOVT.x.zt0.4" = zt0_extract_scalar(4);
+program MOVT_X_ZT0_5 route "MOVT.x.zt0.5" = zt0_extract_scalar(5);
+program MOVT_X_ZT0_6 route "MOVT.x.zt0.6" = zt0_extract_scalar(6);
+program MOVT_X_ZT0_7 route "MOVT.x.zt0.7" = zt0_extract_scalar(7);
+program MOVT_ZT0_Z_0 route "MOVT.zt0.z.0" = zt0_insert_vector(0, 1);
+program MOVT_ZT0_Z_1 route "MOVT.zt0.z.1" = zt0_insert_vector(1, 0);
+program MOVT_ZT0_Z_2 route "MOVT.zt0.z.2" = zt0_insert_vector(2, 0);
+program MOVT_ZT0_Z_3 route "MOVT.zt0.z.3" = zt0_insert_vector(3, 0);

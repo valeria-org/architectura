@@ -1,0 +1,84 @@
+language asem 1.0;
+module arm64.neon_saturating_shift_narrow;
+import "registers.asem";
+
+// SQSHRN/UQSHRN/SQRSHRN/UQRSHRN/SQSHRUN/SQRSHRUN{2} Vd.<Tn>, Vn.<Tw>, #shift.
+// Each 2*elem_bits source lane is extended one bit, the optional rounding
+// constant added, shifted right, then clamped to the narrow destination range
+// before truncation; any clamped lane sets FPSR.QC (bit 27).
+//   `src_signed`: SQ* and SQ*UN read signed sources (sext, ashr, signed compares).
+//   `dst_signed`: SQ*N clamps to the signed range; UQ*N and SQ*UN to unsigned.
+// Low forms start from zero and clear the high half; `2` forms keep the low
+// half of the old Vd and fill its high half.
+fragment saturating_narrow_lanes(source: value, result: value, count: const, base: const,
+                                 src_signed: const, dst_signed: const, round: const) {
+    let saturated = const 0 : bits<1>;
+    static if dst_signed {
+        let lo = const shl(1, sub(elem_bits, 1)) : bits<elem_bits>;
+        let lower = sext(lo) : bits<add(shl(elem_bits, 1), 1)>;
+        let hi = const mask(sub(elem_bits, 1)) : bits<elem_bits>;
+        let upper = sext(hi) : bits<add(shl(elem_bits, 1), 1)>;
+    } else {
+        let lo = const 0 : bits<elem_bits>;
+        let lower = zext(lo) : bits<add(shl(elem_bits, 1), 1)>;
+        let hi = const mask(elem_bits) : bits<elem_bits>;
+        let upper = zext(hi) : bits<add(shl(elem_bits, 1), 1)>;
+    }
+    let shift = const imm_of_operand(2) : bits<add(shl(elem_bits, 1), 1)>;
+    let rounding = const mul(round, shl(1, sub(imm_of_operand(2), 1))) : bits<add(shl(elem_bits, 1), 1)>;
+    static for lane in 0 .. count {
+        let x = vec_extract(source, lane) : bits<shl(elem_bits, 1)>;
+        static if src_signed {
+            let value = sext(x) : bits<add(shl(elem_bits, 1), 1)>;
+            let rounded = binop add(value, rounding) : bits<add(shl(elem_bits, 1), 1)>;
+            let shifted = binop ashr(rounded, shift) : bits<add(shl(elem_bits, 1), 1)>;
+            let low = cmp slt(shifted, lower);
+            let high = cmp sgt(shifted, upper);
+        } else {
+            let value = zext(x) : bits<add(shl(elem_bits, 1), 1)>;
+            let rounded = binop add(value, rounding) : bits<add(shl(elem_bits, 1), 1)>;
+            let shifted = binop lshr(rounded, shift) : bits<add(shl(elem_bits, 1), 1)>;
+            let low = cmp ult(shifted, lower);
+            let high = cmp ugt(shifted, upper);
+        }
+        let clamped_low = select(low, lower, shifted);
+        let clamped = select(high, upper, clamped_low);
+        let lane_sat = binop or(low, high) : bits<1>;
+        let saturated = binop or(saturated, lane_sat) : bits<1>;
+        let out = trunc(clamped) : bits<elem_bits>;
+        let result = vec_insert(result, out, add(lane, base));
+    }
+    let old_fpsr = read reg FPSR : bits<32>;
+    let flag = zext(saturated) : bits<32>;
+    let position = const 27 : bits<32>;
+    let qc = binop shl(flag, position) : bits<32>;
+    let updated = binop or(old_fpsr, qc) : bits<32>;
+    write reg FPSR <- updated : bits<32>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template saturating_shift_narrow(src_signed: width, dst_signed: width, round: width, upper_half: width) {
+    let source = read operand 1 : bits<operand_width(1)>;
+    static if upper_half {
+        let result = read operand 0 : bits<operand_width(0)>;
+        expand saturating_narrow_lanes(source, result, shr(lane_count, 1), shr(lane_count, 1),
+                                       src_signed, dst_signed, round);
+    } else {
+        let result = const 0 : bits<operand_width(0)>;
+        expand saturating_narrow_lanes(source, result, lane_count, 0, src_signed, dst_signed, round);
+    }
+}
+
+program SQSHRN route "SQSHRN" = saturating_shift_narrow(1, 1, 0, 0);
+program SQSHRN2 route "SQSHRN2" = saturating_shift_narrow(1, 1, 0, 1);
+program UQSHRN route "UQSHRN" = saturating_shift_narrow(0, 0, 0, 0);
+program UQSHRN2 route "UQSHRN2" = saturating_shift_narrow(0, 0, 0, 1);
+program SQRSHRN route "SQRSHRN" = saturating_shift_narrow(1, 1, 1, 0);
+program SQRSHRN2 route "SQRSHRN2" = saturating_shift_narrow(1, 1, 1, 1);
+program UQRSHRN route "UQRSHRN" = saturating_shift_narrow(0, 0, 1, 0);
+program UQRSHRN2 route "UQRSHRN2" = saturating_shift_narrow(0, 0, 1, 1);
+program SQSHRUN route "SQSHRUN" = saturating_shift_narrow(1, 0, 0, 0);
+program SQSHRUN2 route "SQSHRUN2" = saturating_shift_narrow(1, 0, 0, 1);
+program SQRSHRUN route "SQRSHRUN" = saturating_shift_narrow(1, 0, 1, 0);
+program SQRSHRUN2 route "SQRSHRUN2" = saturating_shift_narrow(1, 0, 1, 1);

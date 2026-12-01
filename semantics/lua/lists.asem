@@ -1,0 +1,90 @@
+language asem 1.0;
+module lua.lists;
+
+opaque intrinsic range_count {
+    identity: "lua.runtime.frame.range_count";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, value, address, value, value);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+opaque intrinsic restore_top {
+    identity: "lua.runtime.frame.restore_top";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, value);
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+opaque intrinsic store_range {
+    identity: "lua.runtime.table.store_range";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, value, value, address, value, value, value);
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+template store_list_() {
+    let frame = read operand 0 : bits<64>;
+    let prototype = read operand 1 : bits<64>;
+    let receiver = read operand 2 : bits<128>;
+    let source = effective_address operand 3;
+    let first = read operand 4 : bits<64>;
+    let wanted = read operand 5 : bits<64>;
+    let options = read operand 6 : bits<64>;
+    let multiple = read operand 8 : bits<64>;
+    opaque (count) = range_count(frame, prototype, source, wanted, multiple) : bits<64>;
+    static if operand_imm_bit(7, 0) {
+        opaque () = restore_top(frame, prototype) : bits<1>;
+    }
+    opaque () = store_range(frame, prototype, receiver, source, first, count, options) : bits<1>;
+    static if operand_imm_bit(7, 1) {
+        opaque () = restore_top(frame, prototype) : bits<1>;
+    }
+    jump direct(imm_of_operand(9));
+}
+program OBJECT_STORE_LIST route "OBJECT_STORE_LIST" = store_list_();

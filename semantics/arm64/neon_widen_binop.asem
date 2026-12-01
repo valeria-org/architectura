@@ -1,0 +1,69 @@
+language asem 1.0;
+module arm64.neon_widen_binop;
+
+// {S,U}{ADD,SUB}L{2} Vd.<Tw>, Vn.<Tn>, Vm.<Tn>: widen both narrow source lanes
+// (sign or zero extend), then add/subtract at the wide width.
+// {S,U}{ADD,SUB}W{2} Vd.<Tw>, Vn.<Tw>, Vm.<Tn>: combine the already-wide Vn
+// lane with the widened narrow Vm lane.
+// The `2` forms read narrow lanes from the high half (`lane + lane_count`);
+// the destination lane is always `lane`.
+
+// Narrow lane of `src` (high half when `high`), widened to the element.
+fragment widened_lane(src: value, signed: const, high: const) -> (wide) {
+    static if high {
+        let narrow = vec_extract(src, add(lane, lane_count)) : bits<shr(elem_bits, 1)>;
+    } else {
+        let narrow = vec_extract(src, lane) : bits<shr(elem_bits, 1)>;
+    }
+    static if signed {
+        let wide = sext(narrow) : bits<elem_bits>;
+    } else {
+        let wide = zext(narrow) : bits<elem_bits>;
+    }
+}
+
+template widen_binop<Op: binop>(signed: width, high: width) {
+    let vn = read operand 1 : bits<operand_width(1)>;
+    let vm = read operand 2 : bits<operand_width(2)>;
+    let acc = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. lane_count {
+        expand widened_lane(vn, signed, high) -> (n_wide);
+        expand widened_lane(vm, signed, high) -> (m_wide);
+        let sum = binop Op(n_wide, m_wide) : bits<elem_bits>;
+        let acc = vec_insert(acc, sum, lane);
+    }
+    write operand 0 <- acc;
+    finish fallthrough;
+}
+
+template addsub_wide<Op: binop>(signed: width, high: width) {
+    let vn = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let vm = read operand 2 : bits<operand_width(2)>;
+    let acc = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. lane_count {
+        let n_wide = vec_extract(vn, lane) : bits<elem_bits>;
+        expand widened_lane(vm, signed, high) -> (m_wide);
+        let sum = binop Op(n_wide, m_wide) : bits<elem_bits>;
+        let acc = vec_insert(acc, sum, lane);
+    }
+    write operand 0 <- acc;
+    finish fallthrough;
+}
+
+program SADDL  route "SADDL"  = widen_binop<add>(1, 0);
+program SSUBL  route "SSUBL"  = widen_binop<sub>(1, 0);
+program UADDL  route "UADDL"  = widen_binop<add>(0, 0);
+program USUBL  route "USUBL"  = widen_binop<sub>(0, 0);
+program SADDL2 route "SADDL2" = widen_binop<add>(1, 1);
+program SSUBL2 route "SSUBL2" = widen_binop<sub>(1, 1);
+program UADDL2 route "UADDL2" = widen_binop<add>(0, 1);
+program USUBL2 route "USUBL2" = widen_binop<sub>(0, 1);
+
+program SADDW  route "SADDW"  = addsub_wide<add>(1, 0);
+program SSUBW  route "SSUBW"  = addsub_wide<sub>(1, 0);
+program UADDW  route "UADDW"  = addsub_wide<add>(0, 0);
+program USUBW  route "USUBW"  = addsub_wide<sub>(0, 0);
+program SADDW2 route "SADDW2" = addsub_wide<add>(1, 1);
+program SSUBW2 route "SSUBW2" = addsub_wide<sub>(1, 1);
+program UADDW2 route "UADDW2" = addsub_wide<add>(0, 1);
+program USUBW2 route "USUBW2" = addsub_wide<sub>(0, 1);

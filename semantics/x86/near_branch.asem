@@ -1,0 +1,801 @@
+language asem 1.0;
+module x86.near_branch;
+
+// Near JMP and Jcc. SDM Vol. 2A, JMP / Jcc:
+//
+//     tempEIP <- EIP + SignExtend(DEST)           (rel forms)
+//     tempEIP <- DEST                             (r/m forms)
+//     IF OperandSize = 16 THEN tempEIP <- tempEIP AND 0000FFFFH
+//     EIP <- tempEIP                              (Jcc: only IF condition)
+//
+// The relative target is the decoded near-branch target, which the decoder
+// already computes from the next address and truncates to the operand size
+// (`66 EB` in 32-bit mode lands at a 16-bit IP), exactly as JCXZ and LOOP
+// consume it. The r/m target is the full operand when it is 32 or 64 bits wide
+// (`66 FF /4` in 16-bit code jumps to the 32-bit EIP in r/m32, as `66 E9
+// rel32` does), and a 16-bit r/m operand is zero-extended to the PC width
+// `addr_width` (`jmp ax` in 32-bit code sets EIP = zext(AX)). The
+// architectural segmentation model checks the target against the CS limit
+// (#GP past it).
+//
+// Jcc is one condition-family row, like SETcc and CMOVcc: the decoder maps
+// all sixteen condition codes onto it and reports the condition itself,
+// which `eval_cond insn_predicate` evaluates against the flag bank. The
+// not-taken edge is the fallthrough the conditional terminal supplies.
+template jmp_near() {
+    static if operand_is_immediate(0) {
+        jump direct(imm_of_operand(0));
+    } else {
+        static if operand_width(0) >= 32 {
+            let target = read operand 0 : bits<operand_width(0)>;
+            jump indirect(target);
+        } else {
+            let target = read operand 0 : bits<addr_width>;
+            jump indirect(target);
+        }
+    }
+}
+
+template jcc() {
+    let taken = eval_cond insn_predicate;
+    branch taken to direct(imm_of_operand(0));
+}
+
+program JMP route "JMP" = jmp_near();
+program JCC route "Jcc" = jcc();
+
+// Every operand size is admitted in every mode that encodes it. The `_16`
+// rel8 and the rel16/r/m16 forms are listed for 64-bit mode too, where the
+// decoder produces them only under AMD's operand-size-honouring decode.
+form JMP_REL8_16 for JMP {
+    decoder "Jmp_rel8_16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JMP_REL8_32 for JMP {
+    decoder "Jmp_rel8_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JMP_REL8_64 for JMP {
+    decoder "Jmp_rel8_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JMP_REL16 for JMP {
+    decoder "Jmp_rel16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<16>;
+}
+form JMP_REL32_32 for JMP {
+    decoder "Jmp_rel32_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+form JMP_REL32_64 for JMP {
+    decoder "Jmp_rel32_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+form JMP_RM16 for JMP {
+    decoder "Jmp_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rm gpr : bits<16>;
+}
+form JMP_RM32 for JMP {
+    decoder "Jmp_rm32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rm gpr : bits<32>;
+}
+form JMP_RM64 for JMP {
+    decoder "Jmp_rm64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rm gpr : bits<64>;
+}
+
+// JO rel.
+form JO_REL8_16 for JCC {
+    decoder "Jo_rel8_16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JO_REL8_32 for JCC {
+    decoder "Jo_rel8_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JO_REL8_64 for JCC {
+    decoder "Jo_rel8_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JO_REL16 for JCC {
+    decoder "Jo_rel16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<16>;
+}
+form JO_REL32_32 for JCC {
+    decoder "Jo_rel32_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+form JO_REL32_64 for JCC {
+    decoder "Jo_rel32_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+// JNO rel.
+form JNO_REL8_16 for JCC {
+    decoder "Jno_rel8_16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JNO_REL8_32 for JCC {
+    decoder "Jno_rel8_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JNO_REL8_64 for JCC {
+    decoder "Jno_rel8_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JNO_REL16 for JCC {
+    decoder "Jno_rel16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<16>;
+}
+form JNO_REL32_32 for JCC {
+    decoder "Jno_rel32_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+form JNO_REL32_64 for JCC {
+    decoder "Jno_rel32_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+// JB rel.
+form JB_REL8_16 for JCC {
+    decoder "Jb_rel8_16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JB_REL8_32 for JCC {
+    decoder "Jb_rel8_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JB_REL8_64 for JCC {
+    decoder "Jb_rel8_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JB_REL16 for JCC {
+    decoder "Jb_rel16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<16>;
+}
+form JB_REL32_32 for JCC {
+    decoder "Jb_rel32_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+form JB_REL32_64 for JCC {
+    decoder "Jb_rel32_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+// JAE rel.
+form JAE_REL8_16 for JCC {
+    decoder "Jae_rel8_16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JAE_REL8_32 for JCC {
+    decoder "Jae_rel8_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JAE_REL8_64 for JCC {
+    decoder "Jae_rel8_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JAE_REL16 for JCC {
+    decoder "Jae_rel16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<16>;
+}
+form JAE_REL32_32 for JCC {
+    decoder "Jae_rel32_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+form JAE_REL32_64 for JCC {
+    decoder "Jae_rel32_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+// JE rel.
+form JE_REL8_16 for JCC {
+    decoder "Je_rel8_16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JE_REL8_32 for JCC {
+    decoder "Je_rel8_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JE_REL8_64 for JCC {
+    decoder "Je_rel8_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JE_REL16 for JCC {
+    decoder "Je_rel16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<16>;
+}
+form JE_REL32_32 for JCC {
+    decoder "Je_rel32_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+form JE_REL32_64 for JCC {
+    decoder "Je_rel32_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+// JNE rel.
+form JNE_REL8_16 for JCC {
+    decoder "Jne_rel8_16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JNE_REL8_32 for JCC {
+    decoder "Jne_rel8_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JNE_REL8_64 for JCC {
+    decoder "Jne_rel8_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JNE_REL16 for JCC {
+    decoder "Jne_rel16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<16>;
+}
+form JNE_REL32_32 for JCC {
+    decoder "Jne_rel32_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+form JNE_REL32_64 for JCC {
+    decoder "Jne_rel32_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+// JBE rel.
+form JBE_REL8_16 for JCC {
+    decoder "Jbe_rel8_16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JBE_REL8_32 for JCC {
+    decoder "Jbe_rel8_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JBE_REL8_64 for JCC {
+    decoder "Jbe_rel8_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JBE_REL16 for JCC {
+    decoder "Jbe_rel16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<16>;
+}
+form JBE_REL32_32 for JCC {
+    decoder "Jbe_rel32_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+form JBE_REL32_64 for JCC {
+    decoder "Jbe_rel32_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+// JA rel.
+form JA_REL8_16 for JCC {
+    decoder "Ja_rel8_16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JA_REL8_32 for JCC {
+    decoder "Ja_rel8_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JA_REL8_64 for JCC {
+    decoder "Ja_rel8_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JA_REL16 for JCC {
+    decoder "Ja_rel16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<16>;
+}
+form JA_REL32_32 for JCC {
+    decoder "Ja_rel32_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+form JA_REL32_64 for JCC {
+    decoder "Ja_rel32_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+// JS rel.
+form JS_REL8_16 for JCC {
+    decoder "Js_rel8_16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JS_REL8_32 for JCC {
+    decoder "Js_rel8_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JS_REL8_64 for JCC {
+    decoder "Js_rel8_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JS_REL16 for JCC {
+    decoder "Js_rel16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<16>;
+}
+form JS_REL32_32 for JCC {
+    decoder "Js_rel32_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+form JS_REL32_64 for JCC {
+    decoder "Js_rel32_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+// JNS rel.
+form JNS_REL8_16 for JCC {
+    decoder "Jns_rel8_16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JNS_REL8_32 for JCC {
+    decoder "Jns_rel8_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JNS_REL8_64 for JCC {
+    decoder "Jns_rel8_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JNS_REL16 for JCC {
+    decoder "Jns_rel16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<16>;
+}
+form JNS_REL32_32 for JCC {
+    decoder "Jns_rel32_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+form JNS_REL32_64 for JCC {
+    decoder "Jns_rel32_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+// JP rel.
+form JP_REL8_16 for JCC {
+    decoder "Jp_rel8_16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JP_REL8_32 for JCC {
+    decoder "Jp_rel8_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JP_REL8_64 for JCC {
+    decoder "Jp_rel8_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JP_REL16 for JCC {
+    decoder "Jp_rel16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<16>;
+}
+form JP_REL32_32 for JCC {
+    decoder "Jp_rel32_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+form JP_REL32_64 for JCC {
+    decoder "Jp_rel32_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+// JNP rel.
+form JNP_REL8_16 for JCC {
+    decoder "Jnp_rel8_16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JNP_REL8_32 for JCC {
+    decoder "Jnp_rel8_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JNP_REL8_64 for JCC {
+    decoder "Jnp_rel8_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JNP_REL16 for JCC {
+    decoder "Jnp_rel16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<16>;
+}
+form JNP_REL32_32 for JCC {
+    decoder "Jnp_rel32_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+form JNP_REL32_64 for JCC {
+    decoder "Jnp_rel32_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+// JL rel.
+form JL_REL8_16 for JCC {
+    decoder "Jl_rel8_16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JL_REL8_32 for JCC {
+    decoder "Jl_rel8_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JL_REL8_64 for JCC {
+    decoder "Jl_rel8_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JL_REL16 for JCC {
+    decoder "Jl_rel16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<16>;
+}
+form JL_REL32_32 for JCC {
+    decoder "Jl_rel32_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+form JL_REL32_64 for JCC {
+    decoder "Jl_rel32_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+// JGE rel.
+form JGE_REL8_16 for JCC {
+    decoder "Jge_rel8_16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JGE_REL8_32 for JCC {
+    decoder "Jge_rel8_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JGE_REL8_64 for JCC {
+    decoder "Jge_rel8_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JGE_REL16 for JCC {
+    decoder "Jge_rel16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<16>;
+}
+form JGE_REL32_32 for JCC {
+    decoder "Jge_rel32_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+form JGE_REL32_64 for JCC {
+    decoder "Jge_rel32_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+// JLE rel.
+form JLE_REL8_16 for JCC {
+    decoder "Jle_rel8_16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JLE_REL8_32 for JCC {
+    decoder "Jle_rel8_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JLE_REL8_64 for JCC {
+    decoder "Jle_rel8_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JLE_REL16 for JCC {
+    decoder "Jle_rel16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<16>;
+}
+form JLE_REL32_32 for JCC {
+    decoder "Jle_rel32_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+form JLE_REL32_64 for JCC {
+    decoder "Jle_rel32_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+// JG rel.
+form JG_REL8_16 for JCC {
+    decoder "Jg_rel8_16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JG_REL8_32 for JCC {
+    decoder "Jg_rel8_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JG_REL8_64 for JCC {
+    decoder "Jg_rel8_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+}
+form JG_REL16 for JCC {
+    decoder "Jg_rel16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<16>;
+}
+form JG_REL32_32 for JCC {
+    decoder "Jg_rel32_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}
+form JG_REL32_64 for JCC {
+    decoder "Jg_rel32_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<32>;
+}

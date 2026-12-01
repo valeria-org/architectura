@@ -1,0 +1,257 @@
+language asem 1.0;
+module x86.registers;
+// Shared x86 register and fault declarations used by more than one unit.
+// Units import this file instead of redeclaring them; it defines no programs.
+
+// General-purpose registers.
+register RAX = physical 0;
+register RCX = physical 1;
+register RDX = physical 2;
+register RBX = physical 3;
+register RSP = physical 4;
+register RBP = physical 5;
+register RSI = physical 6;
+register RDI = physical 7;
+register R11 = physical 11;
+
+// RFLAGS bits and the non-arithmetic RFLAGS state.
+register CF = flag 1;
+register PF = flag 2;
+register AF = flag 3;
+register ZF = flag 4;
+register SF = flag 5;
+register OF = flag 6;
+register DF = flag 7;
+register RFLAGS_CONTROL = system 513 : bits<64> {
+    TF: [8],
+    IF: [9],
+    IOPL: [13:12],
+    NT: [14],
+    RF: [16],
+    VM: [17],
+    AC: [18],
+    VIF: [19],
+    VIP: [20],
+    ID: [21],
+};
+
+// Control, debug and shadow-stack state.
+register CR0 = system 528 : bits<64> {
+    PE: [0],
+    MP: [1],
+    EM: [2],
+    TS: [3],
+    ET: [4],
+    NE: [5],
+    WP: [16],
+    AM: [18],
+    NW: [29],
+    CD: [30],
+    PG: [31],
+};
+register CR3 = system 531 : bits<64>;
+register CR4 = system 532 : bits<64> {
+    VME: [0],
+    PVI: [1],
+    TSD: [2],
+    DE: [3],
+    PSE: [4],
+    PAE: [5],
+    MCE: [6],
+    PGE: [7],
+    PCE: [8],
+    OSFXSR: [9],
+    OSXMMEXCPT: [10],
+    UMIP: [11],
+    FSGSBASE: [16],
+    OSXSAVE: [18],
+    CET: [23],
+};
+register DR7 = system 551;
+register SSP = system 579;
+register SHSTK_ENABLED = system 580;
+register NMI_BLOCKED = system 592;
+register A20M = system 642;
+register EFER_LMA = system 643;
+
+// Segment selectors and the hidden descriptor caches; descriptor tables.
+register ES = system 560;
+register CS = system 561;
+register SS = system 562;
+register DS = system 563;
+register FS = system 564;
+register GS = system 565;
+register LDTR = system 581;
+register TR = system 582;
+register ES_BASE = system 608;
+register CS_BASE = system 609;
+register SS_BASE = system 610;
+register DS_BASE = system 611;
+register FS_BASE = system 576;
+register GS_BASE = system 577;
+register KERNEL_GS_BASE = system 578;
+register LDTR_BASE = system 636;
+register TR_BASE = system 639;
+register ES_LIMIT = system 616;
+register CS_LIMIT = system 617;
+register SS_LIMIT = system 618;
+register DS_LIMIT = system 619;
+register FS_LIMIT = system 620;
+register GS_LIMIT = system 621;
+register LDTR_LIMIT = system 637;
+register TR_LIMIT = system 640;
+register ES_ATTR = system 624;
+register CS_ATTR = system 625;
+register SS_ATTR = system 626;
+register DS_ATTR = system 627;
+register FS_ATTR = system 628;
+register GS_ATTR = system 629;
+register LDTR_ATTR = system 638;
+register TR_ATTR = system 641;
+register GDTR_BASE = system 632;
+register GDTR_LIMIT = system 633;
+register IDTR_BASE = system 634;
+register IDTR_LIMIT = system 635;
+
+// x87 stack, control/status/tag words and the last-instruction pointers.
+register ST0 = physical 128;
+register ST1 = physical 129;
+register ST2 = physical 130;
+register ST3 = physical 131;
+register ST4 = physical 132;
+register ST5 = physical 133;
+register ST6 = physical 134;
+register ST7 = physical 135;
+register FPCW = physical 136 : bits<16> {
+    IM: [0],
+    DM: [1],
+    ZM: [2],
+    OM: [3],
+    UM: [4],
+    PM: [5],
+    PC: [9:8],
+    RC: [11:10],
+    X: [12],
+};
+register FPSW = physical 137 : bits<16> {
+    IE: [0],
+    DE: [1],
+    ZE: [2],
+    OE: [3],
+    UE: [4],
+    PE: [5],
+    SF: [6],
+    ES: [7],
+    C0: [8],
+    C1: [9],
+    C2: [10],
+    TOP: [13:11],
+    C3: [14],
+    B: [15],
+};
+register X87_TOP = physical 138;
+register FPTW = physical 139;
+register FPU_IP = system 584;
+register FPU_DP = system 585;
+register FPU_OP = system 586;
+register FPU_CS = system 587;
+register FPU_DS = system 588;
+register FPU_POINTER_BITS = system 589;
+register FPU_POINTER_KNOWN_BITS = system 593;
+
+// MXCSR.
+register MXCSR = system 512 : bits<32> {
+    IE: [0],
+    DE: [1],
+    ZE: [2],
+    OE: [3],
+    UE: [4],
+    PE: [5],
+    DAZ: [6],
+    IM: [7],
+    DM: [8],
+    ZM: [9],
+    OM: [10],
+    UM: [11],
+    PM: [12],
+    RC: [14:13],
+    FTZ: [15],
+    MM: [17],
+};
+// MXCSR_MASK is a CPU capability input, not the mask field of a restore image.
+register MXCSR_MASK = system 583;
+
+// AMX tile registers.
+register TMM0 = physical 152;
+register TMM1 = physical 153;
+register TMM2 = physical 154;
+register TMM3 = physical 155;
+register TMM4 = physical 156;
+register TMM5 = physical 157;
+register TMM6 = physical 158;
+register TMM7 = physical 159;
+
+// XMM/YMM storage.
+register VEC0 = physical 256;
+register VEC1 = physical 257;
+register VEC2 = physical 258;
+register VEC3 = physical 259;
+register VEC4 = physical 260;
+register VEC5 = physical 261;
+register VEC6 = physical 262;
+register VEC7 = physical 263;
+register VEC8 = physical 264;
+register VEC9 = physical 265;
+register VEC10 = physical 266;
+register VEC11 = physical 267;
+register VEC12 = physical 268;
+register VEC13 = physical 269;
+register VEC14 = physical 270;
+register VEC15 = physical 271;
+register VEC16 = physical 272;
+register VEC17 = physical 273;
+register VEC18 = physical 274;
+register VEC19 = physical 275;
+register VEC20 = physical 276;
+register VEC21 = physical 277;
+register VEC22 = physical 278;
+register VEC23 = physical 279;
+register VEC24 = physical 280;
+register VEC25 = physical 281;
+register VEC26 = physical 282;
+register VEC27 = physical 283;
+register VEC28 = physical 284;
+register VEC29 = physical 285;
+register VEC30 = physical 286;
+register VEC31 = physical 287;
+
+// AVX-512 opmask storage.
+register K0 = physical 144;
+register K1 = physical 145;
+register K2 = physical 146;
+register K3 = physical 147;
+register K4 = physical 148;
+register K5 = physical 149;
+register K6 = physical 150;
+register K7 = physical 151;
+// Bits 511:128 of XMM0, zeroed by the VEX.128 mask forms (see vzero.asem).
+register VEC0_UPPER = physical 256 offset 128;
+
+// PadLock ACE control word.
+register ACE_CONTROL = system 656;
+
+// Faults.
+fault DE = "#DE" trigger div_by_zero class fault;
+fault UD = "#UD" trigger undefined class fault;
+// KNC: a memory {sint8} selector (SSS = 101) on an Sf32 load-op form, which
+// KNC ISA Table 2.4 marks reserved.
+fault UD_RESERVED = "#UD" trigger undefined class fault;
+// #GP(0) for a misaligned operand the instruction requires aligned
+// (CMPXCHG16B, CMPccXADD, FXSAVE/FXRSTOR images, ...).
+fault GP_UNALIGNED = "#GP" trigger alignment class fault;
+// #GP(0) for an MXCSR value with a reserved bit set. The trigger vocabulary has
+// no dedicated general-protection kind; `undefined` is the closest available
+// sense of "the instruction's operand is architecturally invalid".
+fault GP_RESERVED_MXCSR = "#GP" trigger undefined class fault;
+// x87 floating-point error, delivered before a waiting instruction.
+fault MF = "#MF" trigger floating_point class fault;

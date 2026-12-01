@@ -1,0 +1,18 @@
+[package]
+name = "archsem-examples"
+version = "0.1.0"
+description = "Runnable target-neutral API examples for archsem"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+archsem-core = { workspace = true, features = ["serde"] }
+archsem-ir.workspace = true
+
+[dev-dependencies]
+archsem-record.workspace = true
+archsem-simplify.workspace = true
+archsem-symex = { workspace = true, features = ["serde"] }
+serde_json.workspace = true

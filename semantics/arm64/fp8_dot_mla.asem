@@ -1,0 +1,143 @@
+language asem 1.0;
+module arm64.fp8_dot_mla;
+import "fp_common.asem";
+import "sve_common.asem";
+// FP8 dot products and widening multiply-add (FEAT_FP8FMA, FEAT_FP8DOT2,
+// FEAT_FP8DOT4, FEAT_F8F16MM/F8F32MM), Advanced SIMD and SVE2 forms, Arm
+// 2026-03 pseudocode FP8MulAddFP/FP8DotAddFP/FP8MatMulAddFP. Lane, index and
+// matrix-tile selection and the commit are dataflow; each element is one call
+// of the FP8DotAddFP boundary (`aarch64.fp8.dot_add`, evaluated by the guest's
+// `fp_values::fp8_dot_add`), which decodes F8S1/F8S2 from FPMR, applies
+// LSCALE to the exact sum of products before accumulation, observes OSM,
+// forces DN/RNE, flushes nothing and suppresses every FPSR update and trap.
+// Decoder plumbing selects `<MNEMONIC>.<variant>` by Code and arrangement.
+
+// Parameters: fixed (Advanced SIMD) form, destination element width, fixed
+// vector width, product chunk bits, byte-wise (FMLAL) source and its offset,
+// indexed, matrix, the access family (0 FMA, 1 DOT2, 2 DOT4, 3/4 matrix) and
+// the storage width.
+template fp8_multiply_add(fixed: width, bits: width, vector: width, chunk: width, bytewise: width, offset: width, indexed: width, matrix: width, family: width, storage: width) @identity("aarch64.fp8.vector.arithmetic") @no_hoist {
+    // Access check, then clamp the returned VL into 128..2048.
+    let selector = const lit(add(add(family, shl(sub(1, fixed), 8)), add(shl(indexed, 10), shl(div(bits, 32), 11)))) : bits<16>;
+    let streaming = read reg SM : bits<1>;
+    opaque (vl) = fp8_access(selector, streaming) : bits<16>;
+    let selector = const 128 : bits<16>;
+    let vl = binop umax(vl, selector) : bits<16>;
+    let selector = const 2048 : bits<16>;
+    let vl = binop umin(vl, selector) : bits<16>;
+    static if fixed {
+        let vl = const vector : bits<16>;
+    }
+    let fpcr = read reg FPCR : bits<32>;
+    opaque (fpcr) = compare_controls(fpcr) : bits<32>;
+    let fpmr = read reg FPMR : bits<64>;
+    let elements = const lit(div(chunk, 8)) : bits<8>;
+    let active_elements = const bits : bits<16>;
+    let active_elements = binop udiv(vl, active_elements) : bits<16>;
+    let dest = read operand 0 : bits<storage>;
+    let source_n = read operand 1 : bits<storage>;
+    let source_m = read operand 2 : bits<storage>;
+    let next = snapshot(dest) : bits<storage>;
+    let zero_element = const 0 : bits<bits>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    static if fixed {
+        // Fixed sources are widened into zeroed scalable storage.
+        let wide = const 0 : bits<2048>;
+        let wide = vec_insert(wide, source_n, 0);
+        let source_n = snapshot(wide) : bits<2048>;
+        let wide = const 0 : bits<2048>;
+        let wide = vec_insert(wide, source_m, 0);
+        let source_m = snapshot(wide) : bits<2048>;
+    }
+    static for lane in 0 .. lit(div(storage, bits)) {
+        let acc = vec_extract(dest, lane) : bits<elem_bits>;
+        // Row operand: matrix row pair, FMLAL byte, or the dot chunk.
+        static if matrix {
+            let index = const add(mul(div(lane, 4), 2), and(div(lane, 2), 1)) : bits<16>;
+        } else {
+            static if bytewise {
+                let index = const add(mul(lane, lit(div(bits, 8))), offset) : bits<16>;
+            } else {
+                let index = const lane : bits<16>;
+            }
+        }
+        expand sve_dynamic_element(source_n, index, chunk) -> (row);
+        // Column operand: the indexed chunk, matrix column, or as the row.
+        static if indexed {
+            static if fixed {
+                let index = const operand_lane(2) : bits<16>;
+            } else {
+                let index = const add(mul(div(lane, lit(div(128, bits))), lit(div(128, chunk))), operand_lane(2)) : bits<16>;
+            }
+        } else {
+            static if matrix {
+                let index = const add(mul(div(lane, 4), 2), and(lane, 1)) : bits<16>;
+            } else {
+                static if bytewise {
+                    let index = const add(mul(lane, lit(div(bits, 8))), offset) : bits<16>;
+                } else {
+                    let index = const lane : bits<16>;
+                }
+            }
+        }
+        expand sve_dynamic_element(source_m, index, chunk) -> (column);
+        opaque (result) = fp8_dot_add(elements, fpcr, fpmr, acc, row, column) : bits<bits>;
+        // Inactive (beyond VL) elements keep the old value or are zeroed.
+        let position = const lane : bits<16>;
+        let active = cmp ult(position, active_elements);
+        let acc = vec_extract(dest, lane) : bits<elem_bits>;
+        static if fixed {
+            let acc = const 0 : bits<bits>;
+        } else {
+            let acc = select(zero_upper, zero_element, acc);
+        }
+        let result = select(active, result, acc);
+        let next = vec_insert(next, result, lane);
+    }
+    write operand 0 <- next;
+    finish fallthrough;
+}
+
+// Advanced SIMD forms: <MNEMONIC>.<arrangement>[.idx].
+program FMLALB_8H route "FMLALB.8h" = fp8_multiply_add(1, 16, 128, 8, 1, 0, 0, 0, 0, 128);
+program FMLALB_8H_IDX route "FMLALB.8h.idx" = fp8_multiply_add(1, 16, 128, 8, 1, 0, 1, 0, 0, 128);
+program FMLALT_8H route "FMLALT.8h" = fp8_multiply_add(1, 16, 128, 8, 1, 1, 0, 0, 0, 128);
+program FMLALT_8H_IDX route "FMLALT.8h.idx" = fp8_multiply_add(1, 16, 128, 8, 1, 1, 1, 0, 0, 128);
+program FMLALLBB_4S route "FMLALLBB.4s" = fp8_multiply_add(1, 32, 128, 8, 1, 0, 0, 0, 0, 128);
+program FMLALLBB_4S_IDX route "FMLALLBB.4s.idx" = fp8_multiply_add(1, 32, 128, 8, 1, 0, 1, 0, 0, 128);
+program FMLALLBT_4S route "FMLALLBT.4s" = fp8_multiply_add(1, 32, 128, 8, 1, 1, 0, 0, 0, 128);
+program FMLALLBT_4S_IDX route "FMLALLBT.4s.idx" = fp8_multiply_add(1, 32, 128, 8, 1, 1, 1, 0, 0, 128);
+program FMLALLTB_4S route "FMLALLTB.4s" = fp8_multiply_add(1, 32, 128, 8, 1, 2, 0, 0, 0, 128);
+program FMLALLTB_4S_IDX route "FMLALLTB.4s.idx" = fp8_multiply_add(1, 32, 128, 8, 1, 2, 1, 0, 0, 128);
+program FMLALLTT_4S route "FMLALLTT.4s" = fp8_multiply_add(1, 32, 128, 8, 1, 3, 0, 0, 0, 128);
+program FMLALLTT_4S_IDX route "FMLALLTT.4s.idx" = fp8_multiply_add(1, 32, 128, 8, 1, 3, 1, 0, 0, 128);
+program FDOT_4H route "FDOT.4h" = fp8_multiply_add(1, 16, 64, 16, 0, 0, 0, 0, 1, 128);
+program FDOT_4H_IDX route "FDOT.4h.idx" = fp8_multiply_add(1, 16, 64, 16, 0, 0, 1, 0, 1, 128);
+program FDOT_8H route "FDOT.8h" = fp8_multiply_add(1, 16, 128, 16, 0, 0, 0, 0, 1, 128);
+program FDOT_8H_IDX route "FDOT.8h.idx" = fp8_multiply_add(1, 16, 128, 16, 0, 0, 1, 0, 1, 128);
+program FDOT_2S route "FDOT.2s" = fp8_multiply_add(1, 32, 64, 32, 0, 0, 0, 0, 2, 128);
+program FDOT_2S_IDX route "FDOT.2s.idx" = fp8_multiply_add(1, 32, 64, 32, 0, 0, 1, 0, 2, 128);
+program FDOT_4S route "FDOT.4s" = fp8_multiply_add(1, 32, 128, 32, 0, 0, 0, 0, 2, 128);
+program FDOT_4S_IDX route "FDOT.4s.idx" = fp8_multiply_add(1, 32, 128, 32, 0, 0, 1, 0, 2, 128);
+program FMMLA_8H route "FMMLA.8h" = fp8_multiply_add(1, 16, 128, 32, 0, 0, 0, 1, 3, 128);
+program FMMLA_4S route "FMMLA.4s" = fp8_multiply_add(1, 32, 128, 64, 0, 0, 0, 1, 4, 128);
+
+// SVE2 forms: <MNEMONIC>.z[h|s][.idx].
+program FMLALB_Z route "FMLALB.z" = fp8_multiply_add(0, 16, 2048, 8, 1, 0, 0, 0, 0, 2048);
+program FMLALB_Z_IDX route "FMLALB.z.idx" = fp8_multiply_add(0, 16, 2048, 8, 1, 0, 1, 0, 0, 2048);
+program FMLALT_Z route "FMLALT.z" = fp8_multiply_add(0, 16, 2048, 8, 1, 1, 0, 0, 0, 2048);
+program FMLALT_Z_IDX route "FMLALT.z.idx" = fp8_multiply_add(0, 16, 2048, 8, 1, 1, 1, 0, 0, 2048);
+program FMLALLBB_Z route "FMLALLBB.z" = fp8_multiply_add(0, 32, 2048, 8, 1, 0, 0, 0, 0, 2048);
+program FMLALLBB_Z_IDX route "FMLALLBB.z.idx" = fp8_multiply_add(0, 32, 2048, 8, 1, 0, 1, 0, 0, 2048);
+program FMLALLBT_Z route "FMLALLBT.z" = fp8_multiply_add(0, 32, 2048, 8, 1, 1, 0, 0, 0, 2048);
+program FMLALLBT_Z_IDX route "FMLALLBT.z.idx" = fp8_multiply_add(0, 32, 2048, 8, 1, 1, 1, 0, 0, 2048);
+program FMLALLTB_Z route "FMLALLTB.z" = fp8_multiply_add(0, 32, 2048, 8, 1, 2, 0, 0, 0, 2048);
+program FMLALLTB_Z_IDX route "FMLALLTB.z.idx" = fp8_multiply_add(0, 32, 2048, 8, 1, 2, 1, 0, 0, 2048);
+program FMLALLTT_Z route "FMLALLTT.z" = fp8_multiply_add(0, 32, 2048, 8, 1, 3, 0, 0, 0, 2048);
+program FMLALLTT_Z_IDX route "FMLALLTT.z.idx" = fp8_multiply_add(0, 32, 2048, 8, 1, 3, 1, 0, 0, 2048);
+program FDOT_ZH route "FDOT.zh" = fp8_multiply_add(0, 16, 2048, 16, 0, 0, 0, 0, 1, 2048);
+program FDOT_ZH_IDX route "FDOT.zh.idx" = fp8_multiply_add(0, 16, 2048, 16, 0, 0, 1, 0, 1, 2048);
+program FDOT_ZS route "FDOT.zs" = fp8_multiply_add(0, 32, 2048, 32, 0, 0, 0, 0, 2, 2048);
+program FDOT_ZS_IDX route "FDOT.zs.idx" = fp8_multiply_add(0, 32, 2048, 32, 0, 0, 1, 0, 2, 2048);
+program FMMLA_ZH route "FMMLA.zh" = fp8_multiply_add(0, 16, 2048, 32, 0, 0, 0, 1, 3, 2048);
+program FMMLA_ZS route "FMMLA.zs" = fp8_multiply_add(0, 32, 2048, 64, 0, 0, 0, 1, 4, 2048);

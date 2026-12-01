@@ -1,0 +1,28 @@
+language asem 1.0;
+module arm64.neon_polynomial_byte;
+
+// Low eight coefficients of each GF(2) byte product; no field reduction.
+pattern PMUL {
+    let vn = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let vm = read operand 2 : bits<mul(elem_bits, lane_count)>;
+    let result = const 0 : bits<operand_width(0)>;
+    let one = const 1 : bits<8>;
+    let zero = const 0 : bits<8>;
+    static for lane in 0 .. lane_count {
+        let a = vec_extract(vn, lane) : bits<8>;
+        let b = vec_extract(vm, lane) : bits<8>;
+        let product = const 0 : bits<8>;
+        static for i in 0 .. 8 {
+            let bit_index = const i : bits<8>;
+            let term = binop shl(b, bit_index) : bits<8>;
+            let mask = binop lshr(a, bit_index) : bits<8>;
+            let mask = binop and(mask, one) : bits<8>;
+            let mask = binop sub(zero, mask) : bits<8>;
+            let term = binop and(term, mask) : bits<8>;
+            let product = binop xor(product, term) : bits<8>;
+        }
+        let result = vec_insert(result, product, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}

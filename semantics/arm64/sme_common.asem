@@ -1,0 +1,66 @@
+language asem 1.0;
+module arm64.sme_common;
+import "registers.asem";
+// Shared SME declarations: ZT0 and the ZA row bank (PSTATE.SM and PSTATE.ZA
+// are in `registers.asem`), the SME storage-access query, its clamped-SVL
+// prelude and the ZAvector upper-storage rule. Imported by the SME units; this
+// file defines no programs.
+register ZT0 = system 1280 arch 1;
+register ZA = system 1024 arch 1 count 256;
+
+// Requirement bits (sme_storage::REQUIRE_*): 1 ZA, 2 streaming, 4 ZT0,
+// 8 debug state, 16 LUTv2, 64 SME2. The guest resolves FP/SME trap
+// priorities, SMCR.EZT0 and the optional features before returning a
+// power-of-two effective SVL. It performs no architectural writes.
+opaque intrinsic storage_access {
+    identity: "aarch64.sme.storage_access";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    default_output: value defined;
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// The access check for `requirements` (a `width`-bit mask), returning the
+// effective SVL in bits, clamped to the architectural 128..2048.
+fragment sme_access(requirements: const, width: const) -> (svl) {
+    let mask = const requirements : bits<width>;
+    let streaming = read reg SM : bits<1>;
+    let za_enabled = read reg ZA_EN : bits<1>;
+    opaque (svl) = storage_access(mask, streaming, za_enabled) : bits<16>;
+    let floor = const 128 : bits<16>;
+    let svl = binop umax(svl, floor) : bits<16>;
+    let ceiling = const 2048 : bits<16>;
+    let svl = binop umin(svl, ceiling) : bits<16>;
+}
+
+// ZAvector upper storage: 128-bit segments at or above the SVL (in bytes)
+// are zeroed when the SVEZEROUPPER choice says so. SVL is a multiple of 128
+// bits, so a segment is either inside or above the architectural prefix.
+fragment zero_upper_row(row: inout bits<2048>, svl_bytes: bits<16>, zero_upper: bits<1>) {
+    static for segment in 0 .. 16 {
+        let first_byte = const mul(segment, 16) : bits<16>;
+        let above = cmp uge(first_byte, svl_bytes);
+        let clear = binop and(above, zero_upper) : bits<1>;
+        let old = vec_extract(row, segment) : bits<128>;
+        let value = const 0 : bits<128>;
+        let value = select(clear, value, old);
+        let row = vec_insert(row, value, segment);
+    }
+}
+

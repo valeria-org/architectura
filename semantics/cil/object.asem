@@ -1,0 +1,4361 @@
+language asem 1.0;
+module cil.object;
+
+// ECMA-335 (.NET CIL) memory, field, array, frame-slot, and object-model semantics.
+//
+// Generated from the route vocabulary in archsem-cil/src/route.rs by the
+// generator recorded in that crate's README; the templates are the semantic
+// source of truth, the program lines are the mechanical route matrix.
+// Operand conventions (route.rs): operand 0 is the result when the route
+// produces one, stack inputs follow deepest first, immediates come last.
+// Widths are concrete: `native int`, object references and managed pointers
+// are 32 or 64 bits by mode, and the normalizer has already picked which.
+
+fault CIL_NULL_REFERENCE = "System.NullReferenceException" trigger software class trap;
+fault CIL_INDEX_OUT_OF_RANGE = "System.IndexOutOfRangeException" trigger software class trap;
+fault CIL_INVALID_CAST = "System.InvalidCastException" trigger software class trap;
+fault CIL_ARRAY_TYPE_MISMATCH = "System.ArrayTypeMismatchException" trigger software class trap;
+fault CIL_OVERFLOW = "System.OverflowException" trigger overflow class trap;
+
+// ── layout facts the runtime fixes and the image does not ──────────────────
+//
+// An instance field's offset, a static field's storage address, an array's
+// header layout, the frame of an address-taken local: each is decided by
+// the runtime, is the same at every site that names the same token, and is
+// not a function of anything the program computes. Each is therefore a
+// deterministic opaque function of its token. A consumer that knows the
+// runtime substitutes the value; one that does not still sees that two
+// accesses through the same token reach the same place.
+
+opaque intrinsic cil_field_offset {
+    identity: "cil.field.offset";
+    revision: 0;
+    reason: implementation_defined;
+    inputs: (value);
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic cil_static_address {
+    identity: "cil.static.address";
+    revision: 0;
+    reason: implementation_defined;
+    inputs: (value);
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic cil_array_data_offset {
+    identity: "cil.array.data_offset";
+    revision: 0;
+    reason: implementation_defined;
+    inputs: (value);
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic cil_frame_base {
+    identity: "cil.frame.base";
+    revision: 0;
+    reason: implementation_defined;
+    inputs: (value);
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic cil_string_literal {
+    identity: "cil.string.literal";
+    revision: 0;
+    reason: implementation_defined;
+    inputs: (value);
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic cil_token_handle {
+    identity: "cil.token.handle";
+    revision: 0;
+    reason: implementation_defined;
+    inputs: (value);
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic cil_method_address {
+    identity: "cil.method.address";
+    revision: 0;
+    reason: implementation_defined;
+    inputs: (value);
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic cil_type_size {
+    identity: "cil.type.size";
+    revision: 0;
+    reason: implementation_defined;
+    inputs: (value);
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic cil_box_data_offset {
+    identity: "cil.box.data_offset";
+    revision: 0;
+    reason: implementation_defined;
+    inputs: (value);
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic cil_is_instance {
+    identity: "cil.is_instance";
+    revision: 0;
+    reason: implementation_defined;
+    inputs: (value, value);
+    outputs: (predicate defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic cil_array_store_check {
+    identity: "cil.array.store_check";
+    revision: 0;
+    reason: implementation_defined;
+    inputs: (value, value);
+    outputs: (predicate defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic cil_value_field {
+    identity: "cil.value.field";
+    revision: 0;
+    reason: implementation_defined;
+    inputs: (value, value);
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic cil_mkrefany {
+    identity: "cil.mkrefany";
+    revision: 0;
+    reason: implementation_defined;
+    inputs: (value, value);
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic cil_refanyval {
+    identity: "cil.refanyval";
+    revision: 0;
+    reason: implementation_defined;
+    inputs: (value, value);
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic cil_refanytype {
+    identity: "cil.refanytype";
+    revision: 0;
+    reason: implementation_defined;
+    inputs: (value);
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// ── reads and writes whose shape the neutral model cannot yet state ────────
+//
+// The length of an array is stored in its header; the fields of a value
+// type carried as an opaque handle are copied as a unit. These declare the
+// memory they touch by address and leave the width open.
+
+opaque intrinsic cil_array_length {
+    identity: "cil.array.length";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value);
+    outputs: (value defined);
+    registers: ();
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: output(0);
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: non_volatile;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic cil_value_load {
+    identity: "cil.value.load";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, value);
+    outputs: (value unknown);
+    registers: ();
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: output(0);
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: non_volatile;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic cil_virtual_method_address {
+    identity: "cil.virtual.method.address";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value);
+    outputs: (value unknown);
+    registers: ();
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: output(0);
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: non_volatile;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic cil_value_store {
+    identity: "cil.value.store";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, value, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: non_volatile;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic cil_value_init {
+    identity: "cil.value.init";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: non_volatile;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic cil_value_copy {
+    identity: "cil.value.copy";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, address, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event read {
+            address: input(1);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: non_volatile;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: non_volatile;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic cil_cpblk {
+    identity: "cil.cpblk";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, address, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event read {
+            address: input(1);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: non_volatile;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: non_volatile;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic cil_initblk {
+    identity: "cil.initblk";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (address, value, value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: little;
+            class: normal_data;
+            volatility: non_volatile;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// ── allocation ──────────────────────────────────────────────────────────────
+//
+// The managed heap allocator and `localloc` hand back fresh storage whose
+// address nothing in the program determines.
+
+opaque intrinsic cil_newarr {
+    identity: "cil.newarr";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic cil_box {
+    identity: "cil.box";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value, value);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic cil_localloc {
+    identity: "cil.localloc";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: (value);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic cil_arglist {
+    identity: "cil.arglist";
+    revision: 0;
+    reason: missing_semantic_model;
+    inputs: ();
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// ── indirect loads and stores (III.3.42, III.3.62, III.4.13, III.4.29) ──────
+//
+// Operands: load [result, address, memory]; store [memory, address, value].
+// A null address raises NullReferenceException, as the runtime does for the
+// access violation it turns into one. Narrow integers widen to `int32` by
+// their signedness; `float32` widens to `F`; stores narrow back. A value
+// type is an opaque handle on the stack and moves as a unit.
+
+template ldind_i1() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<8>;
+    let value = sext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stind_i1() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = trunc(value) : bits<8>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDIND_I1 route "LDIND_I1" = ldind_i1();
+program STIND_I1 route "STIND_I1" = stind_i1();
+
+template ldobj_i1() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<8>;
+    let value = sext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stobj_i1() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = trunc(value) : bits<8>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDOBJ_I1 route "LDOBJ_I1" = ldobj_i1();
+program STOBJ_I1 route "STOBJ_I1" = stobj_i1();
+
+template ldind_i1_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<8> volatile acquire;
+    let value = sext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stind_i1_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = trunc(value) : bits<8>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+program LDIND_I1_VOL route "LDIND_I1_VOL" = ldind_i1_vol();
+program STIND_I1_VOL route "STIND_I1_VOL" = stind_i1_vol();
+
+template ldobj_i1_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<8> volatile acquire;
+    let value = sext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stobj_i1_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = trunc(value) : bits<8>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+program LDOBJ_I1_VOL route "LDOBJ_I1_VOL" = ldobj_i1_vol();
+program STOBJ_I1_VOL route "STOBJ_I1_VOL" = stobj_i1_vol();
+
+template ldind_u1() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<8>;
+    let value = zext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stind_u1() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = trunc(value) : bits<8>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDIND_U1 route "LDIND_U1" = ldind_u1();
+program STIND_U1 route "STIND_U1" = stind_u1();
+
+template ldobj_u1() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<8>;
+    let value = zext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stobj_u1() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = trunc(value) : bits<8>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDOBJ_U1 route "LDOBJ_U1" = ldobj_u1();
+program STOBJ_U1 route "STOBJ_U1" = stobj_u1();
+
+template ldind_u1_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<8> volatile acquire;
+    let value = zext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stind_u1_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = trunc(value) : bits<8>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+program LDIND_U1_VOL route "LDIND_U1_VOL" = ldind_u1_vol();
+program STIND_U1_VOL route "STIND_U1_VOL" = stind_u1_vol();
+
+template ldobj_u1_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<8> volatile acquire;
+    let value = zext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stobj_u1_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = trunc(value) : bits<8>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+program LDOBJ_U1_VOL route "LDOBJ_U1_VOL" = ldobj_u1_vol();
+program STOBJ_U1_VOL route "STOBJ_U1_VOL" = stobj_u1_vol();
+
+template ldind_i2() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<16>;
+    let value = sext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stind_i2() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = trunc(value) : bits<16>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDIND_I2 route "LDIND_I2" = ldind_i2();
+program STIND_I2 route "STIND_I2" = stind_i2();
+
+template ldobj_i2() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<16>;
+    let value = sext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stobj_i2() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = trunc(value) : bits<16>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDOBJ_I2 route "LDOBJ_I2" = ldobj_i2();
+program STOBJ_I2 route "STOBJ_I2" = stobj_i2();
+
+template ldind_i2_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<16> volatile acquire;
+    let value = sext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stind_i2_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = trunc(value) : bits<16>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+program LDIND_I2_VOL route "LDIND_I2_VOL" = ldind_i2_vol();
+program STIND_I2_VOL route "STIND_I2_VOL" = stind_i2_vol();
+
+template ldobj_i2_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<16> volatile acquire;
+    let value = sext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stobj_i2_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = trunc(value) : bits<16>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+program LDOBJ_I2_VOL route "LDOBJ_I2_VOL" = ldobj_i2_vol();
+program STOBJ_I2_VOL route "STOBJ_I2_VOL" = stobj_i2_vol();
+
+template ldind_u2() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<16>;
+    let value = zext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stind_u2() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = trunc(value) : bits<16>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDIND_U2 route "LDIND_U2" = ldind_u2();
+program STIND_U2 route "STIND_U2" = stind_u2();
+
+template ldobj_u2() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<16>;
+    let value = zext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stobj_u2() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = trunc(value) : bits<16>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDOBJ_U2 route "LDOBJ_U2" = ldobj_u2();
+program STOBJ_U2 route "STOBJ_U2" = stobj_u2();
+
+template ldind_u2_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<16> volatile acquire;
+    let value = zext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stind_u2_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = trunc(value) : bits<16>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+program LDIND_U2_VOL route "LDIND_U2_VOL" = ldind_u2_vol();
+program STIND_U2_VOL route "STIND_U2_VOL" = stind_u2_vol();
+
+template ldobj_u2_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<16> volatile acquire;
+    let value = zext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stobj_u2_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = trunc(value) : bits<16>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+program LDOBJ_U2_VOL route "LDOBJ_U2_VOL" = ldobj_u2_vol();
+program STOBJ_U2_VOL route "STOBJ_U2_VOL" = stobj_u2_vol();
+
+template ldind_i32() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<32>;
+    let value = snapshot(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stind_i32() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = snapshot(value) : bits<32>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDIND_I32 route "LDIND_I32" = ldind_i32();
+program STIND_I32 route "STIND_I32" = stind_i32();
+
+template ldobj_i32() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<32>;
+    let value = snapshot(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stobj_i32() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = snapshot(value) : bits<32>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDOBJ_I32 route "LDOBJ_I32" = ldobj_i32();
+program STOBJ_I32 route "STOBJ_I32" = stobj_i32();
+
+template ldind_i32_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<32> volatile acquire;
+    let value = snapshot(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stind_i32_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = snapshot(value) : bits<32>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+program LDIND_I32_VOL route "LDIND_I32_VOL" = ldind_i32_vol();
+program STIND_I32_VOL route "STIND_I32_VOL" = stind_i32_vol();
+
+template ldobj_i32_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<32> volatile acquire;
+    let value = snapshot(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stobj_i32_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = snapshot(value) : bits<32>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+program LDOBJ_I32_VOL route "LDOBJ_I32_VOL" = ldobj_i32_vol();
+program STOBJ_I32_VOL route "STOBJ_I32_VOL" = stobj_i32_vol();
+
+template ldind_i64() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<64>;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stind_i64() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<64>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDIND_I64 route "LDIND_I64" = ldind_i64();
+program STIND_I64 route "STIND_I64" = stind_i64();
+
+template ldobj_i64() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<64>;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stobj_i64() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<64>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDOBJ_I64 route "LDOBJ_I64" = ldobj_i64();
+program STOBJ_I64 route "STOBJ_I64" = stobj_i64();
+
+template ldind_i64_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<64> volatile acquire;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stind_i64_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<64>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+program LDIND_I64_VOL route "LDIND_I64_VOL" = ldind_i64_vol();
+program STIND_I64_VOL route "STIND_I64_VOL" = stind_i64_vol();
+
+template ldobj_i64_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<64> volatile acquire;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stobj_i64_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<64>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+program LDOBJ_I64_VOL route "LDOBJ_I64_VOL" = ldobj_i64_vol();
+program STOBJ_I64_VOL route "STOBJ_I64_VOL" = stobj_i64_vol();
+
+template ldind_r4() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<32>;
+    let value = fp_convert(raw) from bits<32> to bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stind_r4() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<64>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = fp_convert_ex(value) from bits<64> to bits<32> round(static nearest);
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDIND_R4 route "LDIND_R4" = ldind_r4();
+program STIND_R4 route "STIND_R4" = stind_r4();
+
+template ldobj_r4() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<32>;
+    let value = fp_convert(raw) from bits<32> to bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stobj_r4() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<64>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = fp_convert_ex(value) from bits<64> to bits<32> round(static nearest);
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDOBJ_R4 route "LDOBJ_R4" = ldobj_r4();
+program STOBJ_R4 route "STOBJ_R4" = stobj_r4();
+
+template ldind_r4_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<32> volatile acquire;
+    let value = fp_convert(raw) from bits<32> to bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stind_r4_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<64>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = fp_convert_ex(value) from bits<64> to bits<32> round(static nearest);
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+program LDIND_R4_VOL route "LDIND_R4_VOL" = ldind_r4_vol();
+program STIND_R4_VOL route "STIND_R4_VOL" = stind_r4_vol();
+
+template ldobj_r4_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<32> volatile acquire;
+    let value = fp_convert(raw) from bits<32> to bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stobj_r4_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<64>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = fp_convert_ex(value) from bits<64> to bits<32> round(static nearest);
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+program LDOBJ_R4_VOL route "LDOBJ_R4_VOL" = ldobj_r4_vol();
+program STOBJ_R4_VOL route "STOBJ_R4_VOL" = stobj_r4_vol();
+
+template ldind_r8() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<64>;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stind_r8() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<64>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDIND_R8 route "LDIND_R8" = ldind_r8();
+program STIND_R8 route "STIND_R8" = stind_r8();
+
+template ldobj_r8() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<64>;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stobj_r8() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<64>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDOBJ_R8 route "LDOBJ_R8" = ldobj_r8();
+program STOBJ_R8 route "STOBJ_R8" = stobj_r8();
+
+template ldind_r8_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<64> volatile acquire;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stind_r8_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<64>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+program LDIND_R8_VOL route "LDIND_R8_VOL" = ldind_r8_vol();
+program STIND_R8_VOL route "STIND_R8_VOL" = stind_r8_vol();
+
+template ldobj_r8_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<64> volatile acquire;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stobj_r8_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<64>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+program LDOBJ_R8_VOL route "LDOBJ_R8_VOL" = ldobj_r8_vol();
+program STOBJ_R8_VOL route "STOBJ_R8_VOL" = stobj_r8_vol();
+
+template ldind_ref32() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<32>;
+    let value = snapshot(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stind_ref32() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = snapshot(value) : bits<32>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDIND_REF32 route "LDIND_REF32" = ldind_ref32();
+program STIND_REF32 route "STIND_REF32" = stind_ref32();
+
+template ldobj_ref32() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<32>;
+    let value = snapshot(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stobj_ref32() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = snapshot(value) : bits<32>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDOBJ_REF32 route "LDOBJ_REF32" = ldobj_ref32();
+program STOBJ_REF32 route "STOBJ_REF32" = stobj_ref32();
+
+template ldind_ref32_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<32> volatile acquire;
+    let value = snapshot(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stind_ref32_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = snapshot(value) : bits<32>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+program LDIND_REF32_VOL route "LDIND_REF32_VOL" = ldind_ref32_vol();
+program STIND_REF32_VOL route "STIND_REF32_VOL" = stind_ref32_vol();
+
+template ldobj_ref32_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<32> volatile acquire;
+    let value = snapshot(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stobj_ref32_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = snapshot(value) : bits<32>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+program LDOBJ_REF32_VOL route "LDOBJ_REF32_VOL" = ldobj_ref32_vol();
+program STOBJ_REF32_VOL route "STOBJ_REF32_VOL" = stobj_ref32_vol();
+
+template ldind_ref64() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<64>;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stind_ref64() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<64>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDIND_REF64 route "LDIND_REF64" = ldind_ref64();
+program STIND_REF64 route "STIND_REF64" = stind_ref64();
+
+template ldobj_ref64() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<64>;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stobj_ref64() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<64>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDOBJ_REF64 route "LDOBJ_REF64" = ldobj_ref64();
+program STOBJ_REF64 route "STOBJ_REF64" = stobj_ref64();
+
+template ldind_ref64_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<64> volatile acquire;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stind_ref64_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<64>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+program LDIND_REF64_VOL route "LDIND_REF64_VOL" = ldind_ref64_vol();
+program STIND_REF64_VOL route "STIND_REF64_VOL" = stind_ref64_vol();
+
+template ldobj_ref64_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let raw = load(address) : bits<64> volatile acquire;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stobj_ref64_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<64>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+program LDOBJ_REF64_VOL route "LDOBJ_REF64_VOL" = ldobj_ref64_vol();
+program STOBJ_REF64_VOL route "STOBJ_REF64_VOL" = stobj_ref64_vol();
+
+template ldobj_vt() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque (value) = cil_value_load(address, token) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stobj_vt() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<operand_width(2)>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque () = cil_value_store(address, value, token) : bits<1>;
+    finish fallthrough;
+}
+program LDOBJ_VT route "LDOBJ_VT" = ldobj_vt();
+program STOBJ_VT route "STOBJ_VT" = stobj_vt();
+
+template ldobj_vt_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque (value) = cil_value_load(address, token) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stobj_vt_vol() {
+    let address = read operand 1 : bits<addr_width>;
+    let value = read operand 2 : bits<operand_width(2)>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque () = cil_value_store(address, value, token) : bits<1>;
+    finish fallthrough;
+}
+program LDOBJ_VT_VOL route "LDOBJ_VT_VOL" = ldobj_vt_vol();
+program STOBJ_VT_VOL route "STOBJ_VT_VOL" = stobj_vt_vol();
+
+// `cpobj` copies one value between two addresses; `initobj` zeroes one.
+// Operands: cpobj [destination, source, token]; initobj [address, token].
+
+template cpobj_i1() {
+    let destination = read operand 0 : bits<addr_width>;
+    let source = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(destination, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let source_null = cmp eq(source, null);
+    fault CIL_NULL_REFERENCE when source_null;
+    let value = load(source) : bits<8>;
+    store(destination, value);
+    finish fallthrough;
+}
+
+template initobj_i1() {
+    let address = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let zero = const 0 : bits<8>;
+    store(address, zero);
+    finish fallthrough;
+}
+program CPOBJ_I1 route "CPOBJ_I1" = cpobj_i1();
+program INITOBJ_I1 route "INITOBJ_I1" = initobj_i1();
+
+template cpobj_u1() {
+    let destination = read operand 0 : bits<addr_width>;
+    let source = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(destination, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let source_null = cmp eq(source, null);
+    fault CIL_NULL_REFERENCE when source_null;
+    let value = load(source) : bits<8>;
+    store(destination, value);
+    finish fallthrough;
+}
+
+template initobj_u1() {
+    let address = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let zero = const 0 : bits<8>;
+    store(address, zero);
+    finish fallthrough;
+}
+program CPOBJ_U1 route "CPOBJ_U1" = cpobj_u1();
+program INITOBJ_U1 route "INITOBJ_U1" = initobj_u1();
+
+template cpobj_i2() {
+    let destination = read operand 0 : bits<addr_width>;
+    let source = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(destination, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let source_null = cmp eq(source, null);
+    fault CIL_NULL_REFERENCE when source_null;
+    let value = load(source) : bits<16>;
+    store(destination, value);
+    finish fallthrough;
+}
+
+template initobj_i2() {
+    let address = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let zero = const 0 : bits<16>;
+    store(address, zero);
+    finish fallthrough;
+}
+program CPOBJ_I2 route "CPOBJ_I2" = cpobj_i2();
+program INITOBJ_I2 route "INITOBJ_I2" = initobj_i2();
+
+template cpobj_u2() {
+    let destination = read operand 0 : bits<addr_width>;
+    let source = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(destination, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let source_null = cmp eq(source, null);
+    fault CIL_NULL_REFERENCE when source_null;
+    let value = load(source) : bits<16>;
+    store(destination, value);
+    finish fallthrough;
+}
+
+template initobj_u2() {
+    let address = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let zero = const 0 : bits<16>;
+    store(address, zero);
+    finish fallthrough;
+}
+program CPOBJ_U2 route "CPOBJ_U2" = cpobj_u2();
+program INITOBJ_U2 route "INITOBJ_U2" = initobj_u2();
+
+template cpobj_i32() {
+    let destination = read operand 0 : bits<addr_width>;
+    let source = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(destination, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let source_null = cmp eq(source, null);
+    fault CIL_NULL_REFERENCE when source_null;
+    let value = load(source) : bits<32>;
+    store(destination, value);
+    finish fallthrough;
+}
+
+template initobj_i32() {
+    let address = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let zero = const 0 : bits<32>;
+    store(address, zero);
+    finish fallthrough;
+}
+program CPOBJ_I32 route "CPOBJ_I32" = cpobj_i32();
+program INITOBJ_I32 route "INITOBJ_I32" = initobj_i32();
+
+template cpobj_i64() {
+    let destination = read operand 0 : bits<addr_width>;
+    let source = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(destination, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let source_null = cmp eq(source, null);
+    fault CIL_NULL_REFERENCE when source_null;
+    let value = load(source) : bits<64>;
+    store(destination, value);
+    finish fallthrough;
+}
+
+template initobj_i64() {
+    let address = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let zero = const 0 : bits<64>;
+    store(address, zero);
+    finish fallthrough;
+}
+program CPOBJ_I64 route "CPOBJ_I64" = cpobj_i64();
+program INITOBJ_I64 route "INITOBJ_I64" = initobj_i64();
+
+template cpobj_r4() {
+    let destination = read operand 0 : bits<addr_width>;
+    let source = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(destination, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let source_null = cmp eq(source, null);
+    fault CIL_NULL_REFERENCE when source_null;
+    let value = load(source) : bits<32>;
+    store(destination, value);
+    finish fallthrough;
+}
+
+template initobj_r4() {
+    let address = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let zero = const 0 : bits<32>;
+    store(address, zero);
+    finish fallthrough;
+}
+program CPOBJ_R4 route "CPOBJ_R4" = cpobj_r4();
+program INITOBJ_R4 route "INITOBJ_R4" = initobj_r4();
+
+template cpobj_r8() {
+    let destination = read operand 0 : bits<addr_width>;
+    let source = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(destination, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let source_null = cmp eq(source, null);
+    fault CIL_NULL_REFERENCE when source_null;
+    let value = load(source) : bits<64>;
+    store(destination, value);
+    finish fallthrough;
+}
+
+template initobj_r8() {
+    let address = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let zero = const 0 : bits<64>;
+    store(address, zero);
+    finish fallthrough;
+}
+program CPOBJ_R8 route "CPOBJ_R8" = cpobj_r8();
+program INITOBJ_R8 route "INITOBJ_R8" = initobj_r8();
+
+template cpobj_ref32() {
+    let destination = read operand 0 : bits<addr_width>;
+    let source = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(destination, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let source_null = cmp eq(source, null);
+    fault CIL_NULL_REFERENCE when source_null;
+    let value = load(source) : bits<32>;
+    store(destination, value);
+    finish fallthrough;
+}
+
+template initobj_ref32() {
+    let address = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let zero = const 0 : bits<32>;
+    store(address, zero);
+    finish fallthrough;
+}
+program CPOBJ_REF32 route "CPOBJ_REF32" = cpobj_ref32();
+program INITOBJ_REF32 route "INITOBJ_REF32" = initobj_ref32();
+
+template cpobj_ref64() {
+    let destination = read operand 0 : bits<addr_width>;
+    let source = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(destination, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let source_null = cmp eq(source, null);
+    fault CIL_NULL_REFERENCE when source_null;
+    let value = load(source) : bits<64>;
+    store(destination, value);
+    finish fallthrough;
+}
+
+template initobj_ref64() {
+    let address = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let zero = const 0 : bits<64>;
+    store(address, zero);
+    finish fallthrough;
+}
+program CPOBJ_REF64 route "CPOBJ_REF64" = cpobj_ref64();
+program INITOBJ_REF64 route "INITOBJ_REF64" = initobj_ref64();
+
+template cpobj_vt() {
+    let destination = read operand 0 : bits<addr_width>;
+    let source = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(destination, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let source_null = cmp eq(source, null);
+    fault CIL_NULL_REFERENCE when source_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque () = cil_value_copy(destination, source, token) : bits<1>;
+    finish fallthrough;
+}
+
+template initobj_vt() {
+    let address = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(address, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque () = cil_value_init(address, token) : bits<1>;
+    finish fallthrough;
+}
+program CPOBJ_VT route "CPOBJ_VT" = cpobj_vt();
+program INITOBJ_VT route "INITOBJ_VT" = initobj_vt();
+
+// ── instance and static fields (III.4.10, III.4.11, III.4.28, III.4.14, III.4.15, III.4.30) ──
+//
+// Operands: ldfld/ldflda [result, object, token]; stfld [object, value, token];
+// ldsfld/ldsflda [result, token]; stsfld [value, token]. The field lives at
+// `object + cil.field.offset(token)`; a static at `cil.static.address(token)`.
+// `LDFLDV` reads a field of a value type carried on the stack as a handle.
+// A static access may run the type's initializer; that call is not modeled.
+
+template ldfld_i1() {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let raw = load(address) : bits<8>;
+    let value = sext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stfld_i1() {
+    let object = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let value = read operand 1 : bits<32>;
+    let narrow = trunc(value) : bits<8>;
+    store(address, narrow);
+    finish fallthrough;
+}
+
+template ldsfld_i1() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let raw = load(address) : bits<8>;
+    let value = sext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stsfld_i1() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let value = read operand 0 : bits<32>;
+    let narrow = trunc(value) : bits<8>;
+    store(address, narrow);
+    finish fallthrough;
+}
+
+template ldfld_i1_vol() {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let raw = load(address) : bits<8> volatile acquire;
+    let value = sext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stfld_i1_vol() {
+    let object = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let value = read operand 1 : bits<32>;
+    let narrow = trunc(value) : bits<8>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+
+template ldsfld_i1_vol() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let raw = load(address) : bits<8> volatile acquire;
+    let value = sext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stsfld_i1_vol() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let value = read operand 0 : bits<32>;
+    let narrow = trunc(value) : bits<8>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+
+template ldfldv_i1() {
+    let handle = read operand 1 : bits<operand_width(1)>;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (value) = cil_value_field(handle, token) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program LDFLD_I1 route "LDFLD_I1" = ldfld_i1();
+program STFLD_I1 route "STFLD_I1" = stfld_i1();
+program LDSFLD_I1 route "LDSFLD_I1" = ldsfld_i1();
+program STSFLD_I1 route "STSFLD_I1" = stsfld_i1();
+program LDFLD_I1_VOL route "LDFLD_I1_VOL" = ldfld_i1_vol();
+program STFLD_I1_VOL route "STFLD_I1_VOL" = stfld_i1_vol();
+program LDSFLD_I1_VOL route "LDSFLD_I1_VOL" = ldsfld_i1_vol();
+program STSFLD_I1_VOL route "STSFLD_I1_VOL" = stsfld_i1_vol();
+program LDFLDV_I1 route "LDFLDV_I1" = ldfldv_i1();
+
+template ldfld_u1() {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let raw = load(address) : bits<8>;
+    let value = zext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stfld_u1() {
+    let object = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let value = read operand 1 : bits<32>;
+    let narrow = trunc(value) : bits<8>;
+    store(address, narrow);
+    finish fallthrough;
+}
+
+template ldsfld_u1() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let raw = load(address) : bits<8>;
+    let value = zext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stsfld_u1() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let value = read operand 0 : bits<32>;
+    let narrow = trunc(value) : bits<8>;
+    store(address, narrow);
+    finish fallthrough;
+}
+
+template ldfld_u1_vol() {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let raw = load(address) : bits<8> volatile acquire;
+    let value = zext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stfld_u1_vol() {
+    let object = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let value = read operand 1 : bits<32>;
+    let narrow = trunc(value) : bits<8>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+
+template ldsfld_u1_vol() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let raw = load(address) : bits<8> volatile acquire;
+    let value = zext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stsfld_u1_vol() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let value = read operand 0 : bits<32>;
+    let narrow = trunc(value) : bits<8>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+
+template ldfldv_u1() {
+    let handle = read operand 1 : bits<operand_width(1)>;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (value) = cil_value_field(handle, token) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program LDFLD_U1 route "LDFLD_U1" = ldfld_u1();
+program STFLD_U1 route "STFLD_U1" = stfld_u1();
+program LDSFLD_U1 route "LDSFLD_U1" = ldsfld_u1();
+program STSFLD_U1 route "STSFLD_U1" = stsfld_u1();
+program LDFLD_U1_VOL route "LDFLD_U1_VOL" = ldfld_u1_vol();
+program STFLD_U1_VOL route "STFLD_U1_VOL" = stfld_u1_vol();
+program LDSFLD_U1_VOL route "LDSFLD_U1_VOL" = ldsfld_u1_vol();
+program STSFLD_U1_VOL route "STSFLD_U1_VOL" = stsfld_u1_vol();
+program LDFLDV_U1 route "LDFLDV_U1" = ldfldv_u1();
+
+template ldfld_i2() {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let raw = load(address) : bits<16>;
+    let value = sext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stfld_i2() {
+    let object = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let value = read operand 1 : bits<32>;
+    let narrow = trunc(value) : bits<16>;
+    store(address, narrow);
+    finish fallthrough;
+}
+
+template ldsfld_i2() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let raw = load(address) : bits<16>;
+    let value = sext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stsfld_i2() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let value = read operand 0 : bits<32>;
+    let narrow = trunc(value) : bits<16>;
+    store(address, narrow);
+    finish fallthrough;
+}
+
+template ldfld_i2_vol() {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let raw = load(address) : bits<16> volatile acquire;
+    let value = sext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stfld_i2_vol() {
+    let object = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let value = read operand 1 : bits<32>;
+    let narrow = trunc(value) : bits<16>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+
+template ldsfld_i2_vol() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let raw = load(address) : bits<16> volatile acquire;
+    let value = sext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stsfld_i2_vol() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let value = read operand 0 : bits<32>;
+    let narrow = trunc(value) : bits<16>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+
+template ldfldv_i2() {
+    let handle = read operand 1 : bits<operand_width(1)>;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (value) = cil_value_field(handle, token) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program LDFLD_I2 route "LDFLD_I2" = ldfld_i2();
+program STFLD_I2 route "STFLD_I2" = stfld_i2();
+program LDSFLD_I2 route "LDSFLD_I2" = ldsfld_i2();
+program STSFLD_I2 route "STSFLD_I2" = stsfld_i2();
+program LDFLD_I2_VOL route "LDFLD_I2_VOL" = ldfld_i2_vol();
+program STFLD_I2_VOL route "STFLD_I2_VOL" = stfld_i2_vol();
+program LDSFLD_I2_VOL route "LDSFLD_I2_VOL" = ldsfld_i2_vol();
+program STSFLD_I2_VOL route "STSFLD_I2_VOL" = stsfld_i2_vol();
+program LDFLDV_I2 route "LDFLDV_I2" = ldfldv_i2();
+
+template ldfld_u2() {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let raw = load(address) : bits<16>;
+    let value = zext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stfld_u2() {
+    let object = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let value = read operand 1 : bits<32>;
+    let narrow = trunc(value) : bits<16>;
+    store(address, narrow);
+    finish fallthrough;
+}
+
+template ldsfld_u2() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let raw = load(address) : bits<16>;
+    let value = zext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stsfld_u2() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let value = read operand 0 : bits<32>;
+    let narrow = trunc(value) : bits<16>;
+    store(address, narrow);
+    finish fallthrough;
+}
+
+template ldfld_u2_vol() {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let raw = load(address) : bits<16> volatile acquire;
+    let value = zext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stfld_u2_vol() {
+    let object = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let value = read operand 1 : bits<32>;
+    let narrow = trunc(value) : bits<16>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+
+template ldsfld_u2_vol() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let raw = load(address) : bits<16> volatile acquire;
+    let value = zext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stsfld_u2_vol() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let value = read operand 0 : bits<32>;
+    let narrow = trunc(value) : bits<16>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+
+template ldfldv_u2() {
+    let handle = read operand 1 : bits<operand_width(1)>;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (value) = cil_value_field(handle, token) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program LDFLD_U2 route "LDFLD_U2" = ldfld_u2();
+program STFLD_U2 route "STFLD_U2" = stfld_u2();
+program LDSFLD_U2 route "LDSFLD_U2" = ldsfld_u2();
+program STSFLD_U2 route "STSFLD_U2" = stsfld_u2();
+program LDFLD_U2_VOL route "LDFLD_U2_VOL" = ldfld_u2_vol();
+program STFLD_U2_VOL route "STFLD_U2_VOL" = stfld_u2_vol();
+program LDSFLD_U2_VOL route "LDSFLD_U2_VOL" = ldsfld_u2_vol();
+program STSFLD_U2_VOL route "STSFLD_U2_VOL" = stsfld_u2_vol();
+program LDFLDV_U2 route "LDFLDV_U2" = ldfldv_u2();
+
+template ldfld_i32() {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let raw = load(address) : bits<32>;
+    let value = snapshot(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stfld_i32() {
+    let object = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let value = read operand 1 : bits<32>;
+    let narrow = snapshot(value) : bits<32>;
+    store(address, narrow);
+    finish fallthrough;
+}
+
+template ldsfld_i32() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let raw = load(address) : bits<32>;
+    let value = snapshot(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stsfld_i32() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let value = read operand 0 : bits<32>;
+    let narrow = snapshot(value) : bits<32>;
+    store(address, narrow);
+    finish fallthrough;
+}
+
+template ldfld_i32_vol() {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let raw = load(address) : bits<32> volatile acquire;
+    let value = snapshot(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stfld_i32_vol() {
+    let object = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let value = read operand 1 : bits<32>;
+    let narrow = snapshot(value) : bits<32>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+
+template ldsfld_i32_vol() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let raw = load(address) : bits<32> volatile acquire;
+    let value = snapshot(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stsfld_i32_vol() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let value = read operand 0 : bits<32>;
+    let narrow = snapshot(value) : bits<32>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+
+template ldfldv_i32() {
+    let handle = read operand 1 : bits<operand_width(1)>;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (value) = cil_value_field(handle, token) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program LDFLD_I32 route "LDFLD_I32" = ldfld_i32();
+program STFLD_I32 route "STFLD_I32" = stfld_i32();
+program LDSFLD_I32 route "LDSFLD_I32" = ldsfld_i32();
+program STSFLD_I32 route "STSFLD_I32" = stsfld_i32();
+program LDFLD_I32_VOL route "LDFLD_I32_VOL" = ldfld_i32_vol();
+program STFLD_I32_VOL route "STFLD_I32_VOL" = stfld_i32_vol();
+program LDSFLD_I32_VOL route "LDSFLD_I32_VOL" = ldsfld_i32_vol();
+program STSFLD_I32_VOL route "STSFLD_I32_VOL" = stsfld_i32_vol();
+program LDFLDV_I32 route "LDFLDV_I32" = ldfldv_i32();
+
+template ldfld_i64() {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let raw = load(address) : bits<64>;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stfld_i64() {
+    let object = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let value = read operand 1 : bits<64>;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow);
+    finish fallthrough;
+}
+
+template ldsfld_i64() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let raw = load(address) : bits<64>;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stsfld_i64() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let value = read operand 0 : bits<64>;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow);
+    finish fallthrough;
+}
+
+template ldfld_i64_vol() {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let raw = load(address) : bits<64> volatile acquire;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stfld_i64_vol() {
+    let object = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let value = read operand 1 : bits<64>;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+
+template ldsfld_i64_vol() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let raw = load(address) : bits<64> volatile acquire;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stsfld_i64_vol() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let value = read operand 0 : bits<64>;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+
+template ldfldv_i64() {
+    let handle = read operand 1 : bits<operand_width(1)>;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (value) = cil_value_field(handle, token) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program LDFLD_I64 route "LDFLD_I64" = ldfld_i64();
+program STFLD_I64 route "STFLD_I64" = stfld_i64();
+program LDSFLD_I64 route "LDSFLD_I64" = ldsfld_i64();
+program STSFLD_I64 route "STSFLD_I64" = stsfld_i64();
+program LDFLD_I64_VOL route "LDFLD_I64_VOL" = ldfld_i64_vol();
+program STFLD_I64_VOL route "STFLD_I64_VOL" = stfld_i64_vol();
+program LDSFLD_I64_VOL route "LDSFLD_I64_VOL" = ldsfld_i64_vol();
+program STSFLD_I64_VOL route "STSFLD_I64_VOL" = stsfld_i64_vol();
+program LDFLDV_I64 route "LDFLDV_I64" = ldfldv_i64();
+
+template ldfld_r4() {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let raw = load(address) : bits<32>;
+    let value = fp_convert(raw) from bits<32> to bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stfld_r4() {
+    let object = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let value = read operand 1 : bits<64>;
+    let narrow = fp_convert_ex(value) from bits<64> to bits<32> round(static nearest);
+    store(address, narrow);
+    finish fallthrough;
+}
+
+template ldsfld_r4() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let raw = load(address) : bits<32>;
+    let value = fp_convert(raw) from bits<32> to bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stsfld_r4() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let value = read operand 0 : bits<64>;
+    let narrow = fp_convert_ex(value) from bits<64> to bits<32> round(static nearest);
+    store(address, narrow);
+    finish fallthrough;
+}
+
+template ldfld_r4_vol() {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let raw = load(address) : bits<32> volatile acquire;
+    let value = fp_convert(raw) from bits<32> to bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stfld_r4_vol() {
+    let object = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let value = read operand 1 : bits<64>;
+    let narrow = fp_convert_ex(value) from bits<64> to bits<32> round(static nearest);
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+
+template ldsfld_r4_vol() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let raw = load(address) : bits<32> volatile acquire;
+    let value = fp_convert(raw) from bits<32> to bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stsfld_r4_vol() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let value = read operand 0 : bits<64>;
+    let narrow = fp_convert_ex(value) from bits<64> to bits<32> round(static nearest);
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+
+template ldfldv_r4() {
+    let handle = read operand 1 : bits<operand_width(1)>;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (value) = cil_value_field(handle, token) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program LDFLD_R4 route "LDFLD_R4" = ldfld_r4();
+program STFLD_R4 route "STFLD_R4" = stfld_r4();
+program LDSFLD_R4 route "LDSFLD_R4" = ldsfld_r4();
+program STSFLD_R4 route "STSFLD_R4" = stsfld_r4();
+program LDFLD_R4_VOL route "LDFLD_R4_VOL" = ldfld_r4_vol();
+program STFLD_R4_VOL route "STFLD_R4_VOL" = stfld_r4_vol();
+program LDSFLD_R4_VOL route "LDSFLD_R4_VOL" = ldsfld_r4_vol();
+program STSFLD_R4_VOL route "STSFLD_R4_VOL" = stsfld_r4_vol();
+program LDFLDV_R4 route "LDFLDV_R4" = ldfldv_r4();
+
+template ldfld_r8() {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let raw = load(address) : bits<64>;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stfld_r8() {
+    let object = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let value = read operand 1 : bits<64>;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow);
+    finish fallthrough;
+}
+
+template ldsfld_r8() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let raw = load(address) : bits<64>;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stsfld_r8() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let value = read operand 0 : bits<64>;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow);
+    finish fallthrough;
+}
+
+template ldfld_r8_vol() {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let raw = load(address) : bits<64> volatile acquire;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stfld_r8_vol() {
+    let object = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let value = read operand 1 : bits<64>;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+
+template ldsfld_r8_vol() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let raw = load(address) : bits<64> volatile acquire;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stsfld_r8_vol() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let value = read operand 0 : bits<64>;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+
+template ldfldv_r8() {
+    let handle = read operand 1 : bits<operand_width(1)>;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (value) = cil_value_field(handle, token) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program LDFLD_R8 route "LDFLD_R8" = ldfld_r8();
+program STFLD_R8 route "STFLD_R8" = stfld_r8();
+program LDSFLD_R8 route "LDSFLD_R8" = ldsfld_r8();
+program STSFLD_R8 route "STSFLD_R8" = stsfld_r8();
+program LDFLD_R8_VOL route "LDFLD_R8_VOL" = ldfld_r8_vol();
+program STFLD_R8_VOL route "STFLD_R8_VOL" = stfld_r8_vol();
+program LDSFLD_R8_VOL route "LDSFLD_R8_VOL" = ldsfld_r8_vol();
+program STSFLD_R8_VOL route "STSFLD_R8_VOL" = stsfld_r8_vol();
+program LDFLDV_R8 route "LDFLDV_R8" = ldfldv_r8();
+
+template ldfld_ref32() {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let raw = load(address) : bits<32>;
+    let value = snapshot(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stfld_ref32() {
+    let object = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let value = read operand 1 : bits<32>;
+    let narrow = snapshot(value) : bits<32>;
+    store(address, narrow);
+    finish fallthrough;
+}
+
+template ldsfld_ref32() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let raw = load(address) : bits<32>;
+    let value = snapshot(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stsfld_ref32() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let value = read operand 0 : bits<32>;
+    let narrow = snapshot(value) : bits<32>;
+    store(address, narrow);
+    finish fallthrough;
+}
+
+template ldfld_ref32_vol() {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let raw = load(address) : bits<32> volatile acquire;
+    let value = snapshot(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stfld_ref32_vol() {
+    let object = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let value = read operand 1 : bits<32>;
+    let narrow = snapshot(value) : bits<32>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+
+template ldsfld_ref32_vol() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let raw = load(address) : bits<32> volatile acquire;
+    let value = snapshot(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stsfld_ref32_vol() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let value = read operand 0 : bits<32>;
+    let narrow = snapshot(value) : bits<32>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+
+template ldfldv_ref32() {
+    let handle = read operand 1 : bits<operand_width(1)>;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (value) = cil_value_field(handle, token) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program LDFLD_REF32 route "LDFLD_REF32" = ldfld_ref32();
+program STFLD_REF32 route "STFLD_REF32" = stfld_ref32();
+program LDSFLD_REF32 route "LDSFLD_REF32" = ldsfld_ref32();
+program STSFLD_REF32 route "STSFLD_REF32" = stsfld_ref32();
+program LDFLD_REF32_VOL route "LDFLD_REF32_VOL" = ldfld_ref32_vol();
+program STFLD_REF32_VOL route "STFLD_REF32_VOL" = stfld_ref32_vol();
+program LDSFLD_REF32_VOL route "LDSFLD_REF32_VOL" = ldsfld_ref32_vol();
+program STSFLD_REF32_VOL route "STSFLD_REF32_VOL" = stsfld_ref32_vol();
+program LDFLDV_REF32 route "LDFLDV_REF32" = ldfldv_ref32();
+
+template ldfld_ref64() {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let raw = load(address) : bits<64>;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stfld_ref64() {
+    let object = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let value = read operand 1 : bits<64>;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow);
+    finish fallthrough;
+}
+
+template ldsfld_ref64() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let raw = load(address) : bits<64>;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stsfld_ref64() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let value = read operand 0 : bits<64>;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow);
+    finish fallthrough;
+}
+
+template ldfld_ref64_vol() {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let raw = load(address) : bits<64> volatile acquire;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stfld_ref64_vol() {
+    let object = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let value = read operand 1 : bits<64>;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+
+template ldsfld_ref64_vol() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let raw = load(address) : bits<64> volatile acquire;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stsfld_ref64_vol() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let value = read operand 0 : bits<64>;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow) volatile release;
+    finish fallthrough;
+}
+
+template ldfldv_ref64() {
+    let handle = read operand 1 : bits<operand_width(1)>;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (value) = cil_value_field(handle, token) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program LDFLD_REF64 route "LDFLD_REF64" = ldfld_ref64();
+program STFLD_REF64 route "STFLD_REF64" = stfld_ref64();
+program LDSFLD_REF64 route "LDSFLD_REF64" = ldsfld_ref64();
+program STSFLD_REF64 route "STSFLD_REF64" = stsfld_ref64();
+program LDFLD_REF64_VOL route "LDFLD_REF64_VOL" = ldfld_ref64_vol();
+program STFLD_REF64_VOL route "STFLD_REF64_VOL" = stfld_ref64_vol();
+program LDSFLD_REF64_VOL route "LDSFLD_REF64_VOL" = ldsfld_ref64_vol();
+program STSFLD_REF64_VOL route "STSFLD_REF64_VOL" = stsfld_ref64_vol();
+program LDFLDV_REF64 route "LDFLDV_REF64" = ldfldv_ref64();
+
+template ldfld_vt() {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    opaque (value) = cil_value_load(address, token) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stfld_vt() {
+    let object = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let value = read operand 1 : bits<operand_width(1)>;
+    opaque () = cil_value_store(address, value, token) : bits<1>;
+    finish fallthrough;
+}
+
+template ldsfld_vt() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    opaque (value) = cil_value_load(address, token) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stsfld_vt() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let value = read operand 0 : bits<operand_width(0)>;
+    opaque () = cil_value_store(address, value, token) : bits<1>;
+    finish fallthrough;
+}
+
+template ldfld_vt_vol() {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    opaque (value) = cil_value_load(address, token) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stfld_vt_vol() {
+    let object = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    let value = read operand 1 : bits<operand_width(1)>;
+    opaque () = cil_value_store(address, value, token) : bits<1>;
+    finish fallthrough;
+}
+
+template ldsfld_vt_vol() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    opaque (value) = cil_value_load(address, token) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stsfld_vt_vol() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    let value = read operand 0 : bits<operand_width(0)>;
+    opaque () = cil_value_store(address, value, token) : bits<1>;
+    finish fallthrough;
+}
+
+template ldfldv_vt() {
+    let handle = read operand 1 : bits<operand_width(1)>;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (value) = cil_value_field(handle, token) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program LDFLD_VT route "LDFLD_VT" = ldfld_vt();
+program STFLD_VT route "STFLD_VT" = stfld_vt();
+program LDSFLD_VT route "LDSFLD_VT" = ldsfld_vt();
+program STSFLD_VT route "STSFLD_VT" = stsfld_vt();
+program LDFLD_VT_VOL route "LDFLD_VT_VOL" = ldfld_vt_vol();
+program STFLD_VT_VOL route "STFLD_VT_VOL" = stfld_vt_vol();
+program LDSFLD_VT_VOL route "LDSFLD_VT_VOL" = ldsfld_vt_vol();
+program STSFLD_VT_VOL route "STSFLD_VT_VOL" = stsfld_vt_vol();
+program LDFLDV_VT route "LDFLDV_VT" = ldfldv_vt();
+
+template ldflda() {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (offset) = cil_field_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+    write operand 0 <- address;
+    finish fallthrough;
+}
+
+template ldsflda() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (address) = cil_static_address(token) : bits<addr_width>;
+    write operand 0 <- address;
+    finish fallthrough;
+}
+
+program LDFLDA route "LDFLDA" = ldflda();
+program LDSFLDA route "LDSFLDA" = ldsflda();
+
+// ── arrays (III.4.8, III.4.9, III.4.20, III.4.26, III.4.33) ─────────────────
+//
+// Operands: ldelem/ldelema [result, array, index, token];
+// stelem [array, index, value, token]; ldlen [result, array];
+// newarr [result, length, token]. An element is at
+// `array + cil.array.data_offset(token) + index * size`, after the null and
+// bounds checks the specification requires. The index may be `int32` or
+// `native int`; a negative `int32` sign-extends and fails the unsigned
+// bounds test, as it must.
+
+template ldelem_i1() {
+    let array = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(array, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let index_raw = read operand 2 : bits<operand_width(2)>;
+    let index = vec_resize signed(index_raw) from(operand_width(2)) lanes(addr_width, 1);
+    opaque (length) = cil_array_length(array) : bits<addr_width>;
+    let out_of_range = cmp uge(index, length);
+    fault CIL_INDEX_OUT_OF_RANGE when out_of_range;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque (base) = cil_array_data_offset(token) : bits<addr_width>;
+    let data = binop add(array, base) : bits<addr_width>;
+    let size = const 1 : bits<addr_width>;
+    let scaled = binop mul(index, size) : bits<addr_width>;
+    let address = binop add(data, scaled) : bits<addr_width>;
+    let raw = load(address) : bits<8>;
+    let value = sext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stelem_i1() {
+    let array = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(array, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let index_raw = read operand 1 : bits<operand_width(1)>;
+    let index = vec_resize signed(index_raw) from(operand_width(1)) lanes(addr_width, 1);
+    opaque (length) = cil_array_length(array) : bits<addr_width>;
+    let out_of_range = cmp uge(index, length);
+    fault CIL_INDEX_OUT_OF_RANGE when out_of_range;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque (base) = cil_array_data_offset(token) : bits<addr_width>;
+    let data = binop add(array, base) : bits<addr_width>;
+    let size = const 1 : bits<addr_width>;
+    let scaled = binop mul(index, size) : bits<addr_width>;
+    let address = binop add(data, scaled) : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let narrow = trunc(value) : bits<8>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDELEM_I1 route "LDELEM_I1" = ldelem_i1();
+program STELEM_I1 route "STELEM_I1" = stelem_i1();
+
+template ldelem_u1() {
+    let array = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(array, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let index_raw = read operand 2 : bits<operand_width(2)>;
+    let index = vec_resize signed(index_raw) from(operand_width(2)) lanes(addr_width, 1);
+    opaque (length) = cil_array_length(array) : bits<addr_width>;
+    let out_of_range = cmp uge(index, length);
+    fault CIL_INDEX_OUT_OF_RANGE when out_of_range;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque (base) = cil_array_data_offset(token) : bits<addr_width>;
+    let data = binop add(array, base) : bits<addr_width>;
+    let size = const 1 : bits<addr_width>;
+    let scaled = binop mul(index, size) : bits<addr_width>;
+    let address = binop add(data, scaled) : bits<addr_width>;
+    let raw = load(address) : bits<8>;
+    let value = zext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stelem_u1() {
+    let array = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(array, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let index_raw = read operand 1 : bits<operand_width(1)>;
+    let index = vec_resize signed(index_raw) from(operand_width(1)) lanes(addr_width, 1);
+    opaque (length) = cil_array_length(array) : bits<addr_width>;
+    let out_of_range = cmp uge(index, length);
+    fault CIL_INDEX_OUT_OF_RANGE when out_of_range;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque (base) = cil_array_data_offset(token) : bits<addr_width>;
+    let data = binop add(array, base) : bits<addr_width>;
+    let size = const 1 : bits<addr_width>;
+    let scaled = binop mul(index, size) : bits<addr_width>;
+    let address = binop add(data, scaled) : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let narrow = trunc(value) : bits<8>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDELEM_U1 route "LDELEM_U1" = ldelem_u1();
+program STELEM_U1 route "STELEM_U1" = stelem_u1();
+
+template ldelem_i2() {
+    let array = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(array, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let index_raw = read operand 2 : bits<operand_width(2)>;
+    let index = vec_resize signed(index_raw) from(operand_width(2)) lanes(addr_width, 1);
+    opaque (length) = cil_array_length(array) : bits<addr_width>;
+    let out_of_range = cmp uge(index, length);
+    fault CIL_INDEX_OUT_OF_RANGE when out_of_range;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque (base) = cil_array_data_offset(token) : bits<addr_width>;
+    let data = binop add(array, base) : bits<addr_width>;
+    let size = const 2 : bits<addr_width>;
+    let scaled = binop mul(index, size) : bits<addr_width>;
+    let address = binop add(data, scaled) : bits<addr_width>;
+    let raw = load(address) : bits<16>;
+    let value = sext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stelem_i2() {
+    let array = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(array, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let index_raw = read operand 1 : bits<operand_width(1)>;
+    let index = vec_resize signed(index_raw) from(operand_width(1)) lanes(addr_width, 1);
+    opaque (length) = cil_array_length(array) : bits<addr_width>;
+    let out_of_range = cmp uge(index, length);
+    fault CIL_INDEX_OUT_OF_RANGE when out_of_range;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque (base) = cil_array_data_offset(token) : bits<addr_width>;
+    let data = binop add(array, base) : bits<addr_width>;
+    let size = const 2 : bits<addr_width>;
+    let scaled = binop mul(index, size) : bits<addr_width>;
+    let address = binop add(data, scaled) : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let narrow = trunc(value) : bits<16>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDELEM_I2 route "LDELEM_I2" = ldelem_i2();
+program STELEM_I2 route "STELEM_I2" = stelem_i2();
+
+template ldelem_u2() {
+    let array = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(array, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let index_raw = read operand 2 : bits<operand_width(2)>;
+    let index = vec_resize signed(index_raw) from(operand_width(2)) lanes(addr_width, 1);
+    opaque (length) = cil_array_length(array) : bits<addr_width>;
+    let out_of_range = cmp uge(index, length);
+    fault CIL_INDEX_OUT_OF_RANGE when out_of_range;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque (base) = cil_array_data_offset(token) : bits<addr_width>;
+    let data = binop add(array, base) : bits<addr_width>;
+    let size = const 2 : bits<addr_width>;
+    let scaled = binop mul(index, size) : bits<addr_width>;
+    let address = binop add(data, scaled) : bits<addr_width>;
+    let raw = load(address) : bits<16>;
+    let value = zext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stelem_u2() {
+    let array = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(array, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let index_raw = read operand 1 : bits<operand_width(1)>;
+    let index = vec_resize signed(index_raw) from(operand_width(1)) lanes(addr_width, 1);
+    opaque (length) = cil_array_length(array) : bits<addr_width>;
+    let out_of_range = cmp uge(index, length);
+    fault CIL_INDEX_OUT_OF_RANGE when out_of_range;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque (base) = cil_array_data_offset(token) : bits<addr_width>;
+    let data = binop add(array, base) : bits<addr_width>;
+    let size = const 2 : bits<addr_width>;
+    let scaled = binop mul(index, size) : bits<addr_width>;
+    let address = binop add(data, scaled) : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let narrow = trunc(value) : bits<16>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDELEM_U2 route "LDELEM_U2" = ldelem_u2();
+program STELEM_U2 route "STELEM_U2" = stelem_u2();
+
+template ldelem_i32() {
+    let array = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(array, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let index_raw = read operand 2 : bits<operand_width(2)>;
+    let index = vec_resize signed(index_raw) from(operand_width(2)) lanes(addr_width, 1);
+    opaque (length) = cil_array_length(array) : bits<addr_width>;
+    let out_of_range = cmp uge(index, length);
+    fault CIL_INDEX_OUT_OF_RANGE when out_of_range;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque (base) = cil_array_data_offset(token) : bits<addr_width>;
+    let data = binop add(array, base) : bits<addr_width>;
+    let size = const 4 : bits<addr_width>;
+    let scaled = binop mul(index, size) : bits<addr_width>;
+    let address = binop add(data, scaled) : bits<addr_width>;
+    let raw = load(address) : bits<32>;
+    let value = snapshot(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stelem_i32() {
+    let array = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(array, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let index_raw = read operand 1 : bits<operand_width(1)>;
+    let index = vec_resize signed(index_raw) from(operand_width(1)) lanes(addr_width, 1);
+    opaque (length) = cil_array_length(array) : bits<addr_width>;
+    let out_of_range = cmp uge(index, length);
+    fault CIL_INDEX_OUT_OF_RANGE when out_of_range;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque (base) = cil_array_data_offset(token) : bits<addr_width>;
+    let data = binop add(array, base) : bits<addr_width>;
+    let size = const 4 : bits<addr_width>;
+    let scaled = binop mul(index, size) : bits<addr_width>;
+    let address = binop add(data, scaled) : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    let narrow = snapshot(value) : bits<32>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDELEM_I32 route "LDELEM_I32" = ldelem_i32();
+program STELEM_I32 route "STELEM_I32" = stelem_i32();
+
+template ldelem_i64() {
+    let array = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(array, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let index_raw = read operand 2 : bits<operand_width(2)>;
+    let index = vec_resize signed(index_raw) from(operand_width(2)) lanes(addr_width, 1);
+    opaque (length) = cil_array_length(array) : bits<addr_width>;
+    let out_of_range = cmp uge(index, length);
+    fault CIL_INDEX_OUT_OF_RANGE when out_of_range;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque (base) = cil_array_data_offset(token) : bits<addr_width>;
+    let data = binop add(array, base) : bits<addr_width>;
+    let size = const 8 : bits<addr_width>;
+    let scaled = binop mul(index, size) : bits<addr_width>;
+    let address = binop add(data, scaled) : bits<addr_width>;
+    let raw = load(address) : bits<64>;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stelem_i64() {
+    let array = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(array, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let index_raw = read operand 1 : bits<operand_width(1)>;
+    let index = vec_resize signed(index_raw) from(operand_width(1)) lanes(addr_width, 1);
+    opaque (length) = cil_array_length(array) : bits<addr_width>;
+    let out_of_range = cmp uge(index, length);
+    fault CIL_INDEX_OUT_OF_RANGE when out_of_range;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque (base) = cil_array_data_offset(token) : bits<addr_width>;
+    let data = binop add(array, base) : bits<addr_width>;
+    let size = const 8 : bits<addr_width>;
+    let scaled = binop mul(index, size) : bits<addr_width>;
+    let address = binop add(data, scaled) : bits<addr_width>;
+    let value = read operand 2 : bits<64>;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDELEM_I64 route "LDELEM_I64" = ldelem_i64();
+program STELEM_I64 route "STELEM_I64" = stelem_i64();
+
+template ldelem_r4() {
+    let array = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(array, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let index_raw = read operand 2 : bits<operand_width(2)>;
+    let index = vec_resize signed(index_raw) from(operand_width(2)) lanes(addr_width, 1);
+    opaque (length) = cil_array_length(array) : bits<addr_width>;
+    let out_of_range = cmp uge(index, length);
+    fault CIL_INDEX_OUT_OF_RANGE when out_of_range;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque (base) = cil_array_data_offset(token) : bits<addr_width>;
+    let data = binop add(array, base) : bits<addr_width>;
+    let size = const 4 : bits<addr_width>;
+    let scaled = binop mul(index, size) : bits<addr_width>;
+    let address = binop add(data, scaled) : bits<addr_width>;
+    let raw = load(address) : bits<32>;
+    let value = fp_convert(raw) from bits<32> to bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stelem_r4() {
+    let array = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(array, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let index_raw = read operand 1 : bits<operand_width(1)>;
+    let index = vec_resize signed(index_raw) from(operand_width(1)) lanes(addr_width, 1);
+    opaque (length) = cil_array_length(array) : bits<addr_width>;
+    let out_of_range = cmp uge(index, length);
+    fault CIL_INDEX_OUT_OF_RANGE when out_of_range;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque (base) = cil_array_data_offset(token) : bits<addr_width>;
+    let data = binop add(array, base) : bits<addr_width>;
+    let size = const 4 : bits<addr_width>;
+    let scaled = binop mul(index, size) : bits<addr_width>;
+    let address = binop add(data, scaled) : bits<addr_width>;
+    let value = read operand 2 : bits<64>;
+    let narrow = fp_convert_ex(value) from bits<64> to bits<32> round(static nearest);
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDELEM_R4 route "LDELEM_R4" = ldelem_r4();
+program STELEM_R4 route "STELEM_R4" = stelem_r4();
+
+template ldelem_r8() {
+    let array = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(array, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let index_raw = read operand 2 : bits<operand_width(2)>;
+    let index = vec_resize signed(index_raw) from(operand_width(2)) lanes(addr_width, 1);
+    opaque (length) = cil_array_length(array) : bits<addr_width>;
+    let out_of_range = cmp uge(index, length);
+    fault CIL_INDEX_OUT_OF_RANGE when out_of_range;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque (base) = cil_array_data_offset(token) : bits<addr_width>;
+    let data = binop add(array, base) : bits<addr_width>;
+    let size = const 8 : bits<addr_width>;
+    let scaled = binop mul(index, size) : bits<addr_width>;
+    let address = binop add(data, scaled) : bits<addr_width>;
+    let raw = load(address) : bits<64>;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stelem_r8() {
+    let array = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(array, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let index_raw = read operand 1 : bits<operand_width(1)>;
+    let index = vec_resize signed(index_raw) from(operand_width(1)) lanes(addr_width, 1);
+    opaque (length) = cil_array_length(array) : bits<addr_width>;
+    let out_of_range = cmp uge(index, length);
+    fault CIL_INDEX_OUT_OF_RANGE when out_of_range;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque (base) = cil_array_data_offset(token) : bits<addr_width>;
+    let data = binop add(array, base) : bits<addr_width>;
+    let size = const 8 : bits<addr_width>;
+    let scaled = binop mul(index, size) : bits<addr_width>;
+    let address = binop add(data, scaled) : bits<addr_width>;
+    let value = read operand 2 : bits<64>;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program LDELEM_R8 route "LDELEM_R8" = ldelem_r8();
+program STELEM_R8 route "STELEM_R8" = stelem_r8();
+
+template ldelem_ref32() {
+    let array = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(array, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let index_raw = read operand 2 : bits<operand_width(2)>;
+    let index = vec_resize signed(index_raw) from(operand_width(2)) lanes(addr_width, 1);
+    opaque (length) = cil_array_length(array) : bits<addr_width>;
+    let out_of_range = cmp uge(index, length);
+    fault CIL_INDEX_OUT_OF_RANGE when out_of_range;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque (base) = cil_array_data_offset(token) : bits<addr_width>;
+    let data = binop add(array, base) : bits<addr_width>;
+    let size = const 4 : bits<addr_width>;
+    let scaled = binop mul(index, size) : bits<addr_width>;
+    let address = binop add(data, scaled) : bits<addr_width>;
+    let raw = load(address) : bits<32>;
+    let value = snapshot(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stelem_ref32() {
+    let array = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(array, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let index_raw = read operand 1 : bits<operand_width(1)>;
+    let index = vec_resize signed(index_raw) from(operand_width(1)) lanes(addr_width, 1);
+    opaque (length) = cil_array_length(array) : bits<addr_width>;
+    let out_of_range = cmp uge(index, length);
+    fault CIL_INDEX_OUT_OF_RANGE when out_of_range;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque (base) = cil_array_data_offset(token) : bits<addr_width>;
+    let data = binop add(array, base) : bits<addr_width>;
+    let size = const 4 : bits<addr_width>;
+    let scaled = binop mul(index, size) : bits<addr_width>;
+    let address = binop add(data, scaled) : bits<addr_width>;
+    let value = read operand 2 : bits<32>;
+    opaque (compatible) = cil_array_store_check(array, value) : bits<1>;
+    let mismatch = unop not(compatible) : bits<1>;
+    fault CIL_ARRAY_TYPE_MISMATCH when mismatch;
+    store(address, value);
+    finish fallthrough;
+}
+program LDELEM_REF32 route "LDELEM_REF32" = ldelem_ref32();
+program STELEM_REF32 route "STELEM_REF32" = stelem_ref32();
+
+template ldelem_ref64() {
+    let array = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(array, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let index_raw = read operand 2 : bits<operand_width(2)>;
+    let index = vec_resize signed(index_raw) from(operand_width(2)) lanes(addr_width, 1);
+    opaque (length) = cil_array_length(array) : bits<addr_width>;
+    let out_of_range = cmp uge(index, length);
+    fault CIL_INDEX_OUT_OF_RANGE when out_of_range;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque (base) = cil_array_data_offset(token) : bits<addr_width>;
+    let data = binop add(array, base) : bits<addr_width>;
+    let size = const 8 : bits<addr_width>;
+    let scaled = binop mul(index, size) : bits<addr_width>;
+    let address = binop add(data, scaled) : bits<addr_width>;
+    let raw = load(address) : bits<64>;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stelem_ref64() {
+    let array = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(array, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let index_raw = read operand 1 : bits<operand_width(1)>;
+    let index = vec_resize signed(index_raw) from(operand_width(1)) lanes(addr_width, 1);
+    opaque (length) = cil_array_length(array) : bits<addr_width>;
+    let out_of_range = cmp uge(index, length);
+    fault CIL_INDEX_OUT_OF_RANGE when out_of_range;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque (base) = cil_array_data_offset(token) : bits<addr_width>;
+    let data = binop add(array, base) : bits<addr_width>;
+    let size = const 8 : bits<addr_width>;
+    let scaled = binop mul(index, size) : bits<addr_width>;
+    let address = binop add(data, scaled) : bits<addr_width>;
+    let value = read operand 2 : bits<64>;
+    opaque (compatible) = cil_array_store_check(array, value) : bits<1>;
+    let mismatch = unop not(compatible) : bits<1>;
+    fault CIL_ARRAY_TYPE_MISMATCH when mismatch;
+    store(address, value);
+    finish fallthrough;
+}
+program LDELEM_REF64 route "LDELEM_REF64" = ldelem_ref64();
+program STELEM_REF64 route "STELEM_REF64" = stelem_ref64();
+
+template ldelem_vt() {
+    let array = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(array, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let index_raw = read operand 2 : bits<operand_width(2)>;
+    let index = vec_resize signed(index_raw) from(operand_width(2)) lanes(addr_width, 1);
+    opaque (length) = cil_array_length(array) : bits<addr_width>;
+    let out_of_range = cmp uge(index, length);
+    fault CIL_INDEX_OUT_OF_RANGE when out_of_range;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque (base) = cil_array_data_offset(token) : bits<addr_width>;
+    let data = binop add(array, base) : bits<addr_width>;
+    opaque (size) = cil_type_size(token) : bits<addr_width>;
+    let scaled = binop mul(index, size) : bits<addr_width>;
+    let address = binop add(data, scaled) : bits<addr_width>;
+    opaque (value) = cil_value_load(address, token) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stelem_vt() {
+    let array = read operand 0 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(array, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let index_raw = read operand 1 : bits<operand_width(1)>;
+    let index = vec_resize signed(index_raw) from(operand_width(1)) lanes(addr_width, 1);
+    opaque (length) = cil_array_length(array) : bits<addr_width>;
+    let out_of_range = cmp uge(index, length);
+    fault CIL_INDEX_OUT_OF_RANGE when out_of_range;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque (base) = cil_array_data_offset(token) : bits<addr_width>;
+    let data = binop add(array, base) : bits<addr_width>;
+    opaque (size) = cil_type_size(token) : bits<addr_width>;
+    let scaled = binop mul(index, size) : bits<addr_width>;
+    let address = binop add(data, scaled) : bits<addr_width>;
+    let value = read operand 2 : bits<operand_width(2)>;
+    opaque () = cil_value_store(address, value, token) : bits<1>;
+    finish fallthrough;
+}
+program LDELEM_VT route "LDELEM_VT" = ldelem_vt();
+program STELEM_VT route "STELEM_VT" = stelem_vt();
+
+template ldelema() {
+    let array = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(array, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let index_raw = read operand 2 : bits<operand_width(2)>;
+    let index = vec_resize signed(index_raw) from(operand_width(2)) lanes(addr_width, 1);
+    opaque (length) = cil_array_length(array) : bits<addr_width>;
+    let out_of_range = cmp uge(index, length);
+    fault CIL_INDEX_OUT_OF_RANGE when out_of_range;
+    let token = const imm_of_operand(3) : bits<32>;
+    opaque (base) = cil_array_data_offset(token) : bits<addr_width>;
+    let data = binop add(array, base) : bits<addr_width>;
+    opaque (size) = cil_type_size(token) : bits<addr_width>;
+    let scaled = binop mul(index, size) : bits<addr_width>;
+    let address = binop add(data, scaled) : bits<addr_width>;
+    write operand 0 <- address;
+    finish fallthrough;
+}
+
+template ldlen() {
+    let array = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(array, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    opaque (length) = cil_array_length(array) : bits<addr_width>;
+    write operand 0 <- length;
+    finish fallthrough;
+}
+
+// A negative length is an OverflowException (III.4.20).
+template newarr() {
+    let length_raw = read operand 1 : bits<operand_width(1)>;
+    let length = vec_resize signed(length_raw) from(operand_width(1)) lanes(addr_width, 1);
+    let zero = const 0 : bits<addr_width>;
+    let negative = cmp slt(length, zero);
+    fault CIL_OVERFLOW when negative;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (array) = cil_newarr(length, token) : bits<addr_width>;
+    write operand 0 <- array;
+    finish fallthrough;
+}
+
+program LDELEMA route "LDELEMA" = ldelema();
+program LDLEN route "LDLEN" = ldlen();
+program NEWARR route "NEWARR" = newarr();
+
+// ── address-taken arguments and locals ──────────────────────────────────────
+//
+// A slot whose address is taken lives in frame memory at
+// `cil.frame.base(method) + offset`, where the decoder assigned the offset.
+// Operands: load [result, offset, method]; store [value, offset, method];
+// address [result, offset, method]. Loads and stores widen and narrow
+// exactly as the register slots do.
+
+template ldframe_32() {
+    let offset = const imm_of_operand(1) : bits<addr_width>;
+    let method = const imm_of_operand(2) : bits<32>;
+    opaque (base) = cil_frame_base(method) : bits<addr_width>;
+    let address = binop add(base, offset) : bits<addr_width>;
+    let raw = load(address) : bits<32>;
+    let value = snapshot(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program LDFRAME_32 route "LDFRAME_32" = ldframe_32();
+
+template ldframe_64() {
+    let offset = const imm_of_operand(1) : bits<addr_width>;
+    let method = const imm_of_operand(2) : bits<32>;
+    opaque (base) = cil_frame_base(method) : bits<addr_width>;
+    let address = binop add(base, offset) : bits<addr_width>;
+    let raw = load(address) : bits<64>;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program LDFRAME_64 route "LDFRAME_64" = ldframe_64();
+
+template ldframe_f() {
+    let offset = const imm_of_operand(1) : bits<addr_width>;
+    let method = const imm_of_operand(2) : bits<32>;
+    opaque (base) = cil_frame_base(method) : bits<addr_width>;
+    let address = binop add(base, offset) : bits<addr_width>;
+    let raw = load(address) : bits<64>;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program LDFRAME_F route "LDFRAME_F" = ldframe_f();
+
+template ldframe_s8() {
+    let offset = const imm_of_operand(1) : bits<addr_width>;
+    let method = const imm_of_operand(2) : bits<32>;
+    opaque (base) = cil_frame_base(method) : bits<addr_width>;
+    let address = binop add(base, offset) : bits<addr_width>;
+    let raw = load(address) : bits<8>;
+    let value = sext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program LDFRAME_S8 route "LDFRAME_S8" = ldframe_s8();
+
+template ldframe_u8() {
+    let offset = const imm_of_operand(1) : bits<addr_width>;
+    let method = const imm_of_operand(2) : bits<32>;
+    opaque (base) = cil_frame_base(method) : bits<addr_width>;
+    let address = binop add(base, offset) : bits<addr_width>;
+    let raw = load(address) : bits<8>;
+    let value = zext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program LDFRAME_U8 route "LDFRAME_U8" = ldframe_u8();
+
+template ldframe_s16() {
+    let offset = const imm_of_operand(1) : bits<addr_width>;
+    let method = const imm_of_operand(2) : bits<32>;
+    opaque (base) = cil_frame_base(method) : bits<addr_width>;
+    let address = binop add(base, offset) : bits<addr_width>;
+    let raw = load(address) : bits<16>;
+    let value = sext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program LDFRAME_S16 route "LDFRAME_S16" = ldframe_s16();
+
+template ldframe_u16() {
+    let offset = const imm_of_operand(1) : bits<addr_width>;
+    let method = const imm_of_operand(2) : bits<32>;
+    opaque (base) = cil_frame_base(method) : bits<addr_width>;
+    let address = binop add(base, offset) : bits<addr_width>;
+    let raw = load(address) : bits<16>;
+    let value = zext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program LDFRAME_U16 route "LDFRAME_U16" = ldframe_u16();
+
+template ldframe_f32() {
+    let offset = const imm_of_operand(1) : bits<addr_width>;
+    let method = const imm_of_operand(2) : bits<32>;
+    opaque (base) = cil_frame_base(method) : bits<addr_width>;
+    let address = binop add(base, offset) : bits<addr_width>;
+    let raw = load(address) : bits<32>;
+    let value = fp_convert(raw) from bits<32> to bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program LDFRAME_F32 route "LDFRAME_F32" = ldframe_f32();
+
+template stframe_32() {
+    let value = read operand 0 : bits<32>;
+    let offset = const imm_of_operand(1) : bits<addr_width>;
+    let method = const imm_of_operand(2) : bits<32>;
+    opaque (base) = cil_frame_base(method) : bits<addr_width>;
+    let address = binop add(base, offset) : bits<addr_width>;
+    let narrow = snapshot(value) : bits<32>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program STFRAME_32 route "STFRAME_32" = stframe_32();
+
+template stframe_64() {
+    let value = read operand 0 : bits<64>;
+    let offset = const imm_of_operand(1) : bits<addr_width>;
+    let method = const imm_of_operand(2) : bits<32>;
+    opaque (base) = cil_frame_base(method) : bits<addr_width>;
+    let address = binop add(base, offset) : bits<addr_width>;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program STFRAME_64 route "STFRAME_64" = stframe_64();
+
+template stframe_f() {
+    let value = read operand 0 : bits<64>;
+    let offset = const imm_of_operand(1) : bits<addr_width>;
+    let method = const imm_of_operand(2) : bits<32>;
+    opaque (base) = cil_frame_base(method) : bits<addr_width>;
+    let address = binop add(base, offset) : bits<addr_width>;
+    let narrow = snapshot(value) : bits<64>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program STFRAME_F route "STFRAME_F" = stframe_f();
+
+template stframe_8() {
+    let value = read operand 0 : bits<32>;
+    let offset = const imm_of_operand(1) : bits<addr_width>;
+    let method = const imm_of_operand(2) : bits<32>;
+    opaque (base) = cil_frame_base(method) : bits<addr_width>;
+    let address = binop add(base, offset) : bits<addr_width>;
+    let narrow = trunc(value) : bits<8>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program STFRAME_8 route "STFRAME_8" = stframe_8();
+
+template stframe_16() {
+    let value = read operand 0 : bits<32>;
+    let offset = const imm_of_operand(1) : bits<addr_width>;
+    let method = const imm_of_operand(2) : bits<32>;
+    opaque (base) = cil_frame_base(method) : bits<addr_width>;
+    let address = binop add(base, offset) : bits<addr_width>;
+    let narrow = trunc(value) : bits<16>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program STFRAME_16 route "STFRAME_16" = stframe_16();
+
+template stframe_f32() {
+    let value = read operand 0 : bits<64>;
+    let offset = const imm_of_operand(1) : bits<addr_width>;
+    let method = const imm_of_operand(2) : bits<32>;
+    opaque (base) = cil_frame_base(method) : bits<addr_width>;
+    let address = binop add(base, offset) : bits<addr_width>;
+    let narrow = fp_convert_ex(value) from bits<64> to bits<32> round(static nearest);
+    store(address, narrow);
+    finish fallthrough;
+}
+program STFRAME_F32 route "STFRAME_F32" = stframe_f32();
+
+template stframe_64_sx32() {
+    let value = read operand 0 : bits<32>;
+    let offset = const imm_of_operand(1) : bits<addr_width>;
+    let method = const imm_of_operand(2) : bits<32>;
+    opaque (base) = cil_frame_base(method) : bits<addr_width>;
+    let address = binop add(base, offset) : bits<addr_width>;
+    let narrow = sext(value) : bits<64>;
+    store(address, narrow);
+    finish fallthrough;
+}
+program STFRAME_64_SX32 route "STFRAME_64_SX32" = stframe_64_sx32();
+
+template frame_addr() {
+    let offset = const imm_of_operand(1) : bits<addr_width>;
+    let method = const imm_of_operand(2) : bits<32>;
+    opaque (base) = cil_frame_base(method) : bits<addr_width>;
+    let address = binop add(base, offset) : bits<addr_width>;
+    write operand 0 <- address;
+    finish fallthrough;
+}
+program FRAME_ADDR route "FRAME_ADDR" = frame_addr();
+
+// ── object model (III.4.1, III.4.3, III.4.6, III.4.16, III.4.17, III.4.18,
+//    III.4.19, III.4.24, III.4.25, III.4.30, III.4.31, III.4.32, III.3.31) ──
+//
+// A cast keeps the reference it tested; the runtime type of an object is
+// immutable, so the test is a pure function of the reference and the token.
+
+template ldstr() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (value) = cil_string_literal(token) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template ldtoken() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (value) = cil_token_handle(token) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+// A method in this module with IL: its code address is the operand.
+template ldftn() {
+    let value = const imm_of_operand(2) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template ldftnx() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (value) = cil_method_address(token) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template ldvirtftn() {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (value) = cil_virtual_method_address(object, token) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template box() {
+    let value = read operand 1 : bits<operand_width(1)>;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (object) = cil_box(value, token) : bits<operand_width(0)>;
+    write operand 0 <- object;
+    finish fallthrough;
+}
+
+fragment unbox_address {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    fault CIL_NULL_REFERENCE when is_null;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (compatible) = cil_is_instance(object, token) : bits<1>;
+    let incompatible = unop not(compatible) : bits<1>;
+    fault CIL_INVALID_CAST when incompatible;
+    opaque (offset) = cil_box_data_offset(token) : bits<addr_width>;
+    let address = binop add(object, offset) : bits<addr_width>;
+}
+
+template unbox() {
+    expand unbox_address;
+    write operand 0 <- address;
+    finish fallthrough;
+}
+
+fragment class_test {
+    let object = read operand 1 : bits<addr_width>;
+    let null = const 0 : bits<addr_width>;
+    let is_null = cmp eq(object, null);
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (compatible) = cil_is_instance(object, token) : bits<1>;
+}
+
+template castclass() {
+    expand class_test;
+    let passes = binop or(is_null, compatible) : bits<1>;
+    let fails = unop not(passes) : bits<1>;
+    fault CIL_INVALID_CAST when fails;
+    write operand 0 <- object;
+    finish fallthrough;
+}
+
+template isinst() {
+    expand class_test;
+    let value = select(compatible, object, null);
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template sizeof_() {
+    let token = const imm_of_operand(1) : bits<32>;
+    opaque (size) = cil_type_size(token) : bits<32>;
+    write operand 0 <- size;
+    finish fallthrough;
+}
+
+template localloc() {
+    let size = read operand 1 : bits<operand_width(1)>;
+    opaque (address) = cil_localloc(size) : bits<operand_width(0)>;
+    write operand 0 <- address;
+    finish fallthrough;
+}
+
+template mkrefany() {
+    let pointer = read operand 1 : bits<addr_width>;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (value) = cil_mkrefany(pointer, token) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template refanyval() {
+    let reference = read operand 1 : bits<operand_width(1)>;
+    let token = const imm_of_operand(2) : bits<32>;
+    opaque (value) = cil_refanyval(reference, token) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template refanytype() {
+    let reference = read operand 1 : bits<operand_width(1)>;
+    opaque (value) = cil_refanytype(reference) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template arglist() {
+    opaque (value) = cil_arglist() : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template cpblk() {
+    let destination = read operand 0 : bits<addr_width>;
+    let source = read operand 1 : bits<addr_width>;
+    let count = read operand 2 : bits<operand_width(2)>;
+    opaque () = cil_cpblk(destination, source, count) : bits<1>;
+    finish fallthrough;
+}
+
+template initblk() {
+    let destination = read operand 0 : bits<addr_width>;
+    let value = read operand 1 : bits<operand_width(1)>;
+    let count = read operand 2 : bits<operand_width(2)>;
+    opaque () = cil_initblk(destination, value, count) : bits<1>;
+    finish fallthrough;
+}
+
+program LDSTR route "LDSTR" = ldstr();
+program LDTOKEN route "LDTOKEN" = ldtoken();
+program LDFTN route "LDFTN" = ldftn();
+program LDFTNX route "LDFTNX" = ldftnx();
+program LDVIRTFTN route "LDVIRTFTN" = ldvirtftn();
+program BOX route "BOX" = box();
+program UNBOX route "UNBOX" = unbox();
+program CASTCLASS route "CASTCLASS" = castclass();
+program ISINST route "ISINST" = isinst();
+program SIZEOF route "SIZEOF" = sizeof_();
+program LOCALLOC route "LOCALLOC" = localloc();
+program MKREFANY route "MKREFANY" = mkrefany();
+program REFANYVAL route "REFANYVAL" = refanyval();
+program REFANYTYPE route "REFANYTYPE" = refanytype();
+program ARGLIST route "ARGLIST" = arglist();
+program CPBLK route "CPBLK" = cpblk();
+program CPBLK_VOL route "CPBLK_VOL" = cpblk();
+program INITBLK route "INITBLK" = initblk();
+program INITBLK_VOL route "INITBLK_VOL" = initblk();
+
+template unbox_any_i1() {
+    expand unbox_address;
+    let raw = load(address) : bits<8>;
+    let value = sext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program UNBOX_ANY_I1 route "UNBOX_ANY_I1" = unbox_any_i1();
+
+template unbox_any_u1() {
+    expand unbox_address;
+    let raw = load(address) : bits<8>;
+    let value = zext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program UNBOX_ANY_U1 route "UNBOX_ANY_U1" = unbox_any_u1();
+
+template unbox_any_i2() {
+    expand unbox_address;
+    let raw = load(address) : bits<16>;
+    let value = sext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program UNBOX_ANY_I2 route "UNBOX_ANY_I2" = unbox_any_i2();
+
+template unbox_any_u2() {
+    expand unbox_address;
+    let raw = load(address) : bits<16>;
+    let value = zext(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program UNBOX_ANY_U2 route "UNBOX_ANY_U2" = unbox_any_u2();
+
+template unbox_any_i32() {
+    expand unbox_address;
+    let raw = load(address) : bits<32>;
+    let value = snapshot(raw) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program UNBOX_ANY_I32 route "UNBOX_ANY_I32" = unbox_any_i32();
+
+template unbox_any_i64() {
+    expand unbox_address;
+    let raw = load(address) : bits<64>;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program UNBOX_ANY_I64 route "UNBOX_ANY_I64" = unbox_any_i64();
+
+template unbox_any_r4() {
+    expand unbox_address;
+    let raw = load(address) : bits<32>;
+    let value = fp_convert(raw) from bits<32> to bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program UNBOX_ANY_R4 route "UNBOX_ANY_R4" = unbox_any_r4();
+
+template unbox_any_r8() {
+    expand unbox_address;
+    let raw = load(address) : bits<64>;
+    let value = snapshot(raw) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program UNBOX_ANY_R8 route "UNBOX_ANY_R8" = unbox_any_r8();
+
+template unbox_any_ref32() {
+    expand class_test;
+    let passes = binop or(is_null, compatible) : bits<1>;
+    let fails = unop not(passes) : bits<1>;
+    fault CIL_INVALID_CAST when fails;
+    write operand 0 <- object;
+    finish fallthrough;
+}
+program UNBOX_ANY_REF32 route "UNBOX_ANY_REF32" = unbox_any_ref32();
+
+template unbox_any_ref64() {
+    expand class_test;
+    let passes = binop or(is_null, compatible) : bits<1>;
+    let fails = unop not(passes) : bits<1>;
+    fault CIL_INVALID_CAST when fails;
+    write operand 0 <- object;
+    finish fallthrough;
+}
+program UNBOX_ANY_REF64 route "UNBOX_ANY_REF64" = unbox_any_ref64();
+
+template unbox_any_vt() {
+    expand unbox_address;
+    opaque (value) = cil_value_load(address, token) : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program UNBOX_ANY_VT route "UNBOX_ANY_VT" = unbox_any_vt();

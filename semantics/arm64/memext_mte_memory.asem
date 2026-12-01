@@ -1,0 +1,414 @@
+language asem 1.0;
+module arm64.memext_mte_memory;
+
+// FEAT_MTE allocation-tag memory and data/tag store sequences: LDG, STG, STZG,
+// ST2G, STZ2G, STGP (offset/pre/post) and the block forms LDGM, STGM, STZGM.
+// The graph exposes addresses, tag insertion, nibble ordering, data packing
+// and writeback; guest bindings retain MTE access descriptors and fault
+// detail.
+//
+// Operands: 0 = Xt, [1 = Xt2 (STGP)], [Xn|SP], Xn (writeback base), word.
+
+// Inputs exact word:u32, captured base:u64, displacement:u64. Checks
+// FEAT_MTE, EL0 restrictions for *GM and SP alignment before any memory.
+// Creates the exact LDGSTG access descriptor and applies the AddressAdd/
+// AddressIncrement policy. Outputs (u64 each): first address (LDG/GM aligned
+// as specified), descriptor token (bit 0 guest big-endian), count, final
+// writeback address. Count is 1/2 or the GMID/DCZID block geometry; a
+// descriptor token is local to execution. This operation performs no tag or
+// data memory access.
+opaque intrinsic mte_setup {
+    identity: "aarch64.mte.memory.setup";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, registers, flags, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// AddressIncrement with the captured descriptor, rather than a TBI guess.
+opaque intrinsic mte_address_increment {
+    identity: "aarch64.mte.address_increment";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    default_output: value defined;
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive);
+    };
+}
+
+// Each guarded access receives active:u1, virtual address:u64, descriptor:u64
+// and (for stores) the exact tag:u4 or data:u128/u256. False active has no
+// access, validation, memory progress or status effect; a false tag read
+// returns zero. Tag reads return MemTag's u4, including disabled-MTE/
+// translation/tag access rules. Writes retain permission, alignment,
+// asynchronous-tag state and faults from the original descriptor.
+opaque intrinsic mte_tag_read {
+    identity: "aarch64.mte.tag.read";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: events {
+        event read {
+            address: input(1);
+            data: ();
+            result: output(0);
+            address_space: data;
+            address_width: exact(64);
+            data_width: exact(4);
+            endian: unknown;
+            class: tag;
+            volatility: volatile;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic mte_tag_write {
+    identity: "aarch64.mte.tag.write";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(1);
+            data: (input(3));
+            result: none;
+            address_space: data;
+            address_width: exact(64);
+            data_width: exact(4);
+            endian: unknown;
+            class: tag;
+            volatility: volatile;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic mte_data_write128 {
+    identity: "aarch64.mte.data.write128";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(1);
+            data: (input(3));
+            result: none;
+            address_space: data;
+            address_width: exact(64);
+            data_width: exact(128);
+            endian: unknown;
+            class: normal_data;
+            volatility: volatile;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic mte_data_write256 {
+    identity: "aarch64.mte.data.write256";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(1);
+            data: (input(3));
+            result: none;
+            address_space: data;
+            address_width: exact(64);
+            data_width: exact(256);
+            endian: unknown;
+            class: normal_data;
+            volatility: volatile;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+// Shared operand capture and LDGSTG setup. `pair` (STGP) moves [Xn] to
+// operand 2 and scales a 7-bit imm7 at word[21:15]; the other forms scale the
+// 9-bit imm9 at word[20:12]. `block` (*GM) forms take no offset. The count is
+// clamped to [1, count_max] granules.
+fragment mte_setup_prefix {
+    let xt = read operand 0 : bits<64>;
+    static if pair {
+        let base = read operand 3 : bits<64>;
+        let word = read operand 4 : bits<32>;
+        // Preserve encoded post-index offsets even when the decoded memory
+        // displacement names the unmodified access address.
+        let imm = const 15 : bits<32>;
+        let imm = binop lshr(word, imm) : bits<32>;
+        let imm = trunc(imm) : bits<7>;
+    } else {
+        let base = read operand 2 : bits<64>;
+        let word = read operand 3 : bits<32>;
+        let imm = const 12 : bits<32>;
+        let imm = binop lshr(word, imm) : bits<32>;
+        let imm = trunc(imm) : bits<9>;
+    }
+    let imm = sext(imm) : bits<64>;
+    let aux = const 4 : bits<64>;
+    let imm = binop shl(imm, aux) : bits<64>;
+    static if block {
+        let imm = const 0 : bits<64>;
+    }
+    opaque (address, descriptor, count, writeback) = mte_setup(word, base, imm) : bits<64>;
+    let count = trunc(count) : bits<16>;
+    let imm = const count_max : bits<16>;
+    let count = binop umin(count, imm) : bits<16>;
+    let imm = const 1 : bits<16>;
+    let count = binop umax(count, imm) : bits<16>;
+    let aux = const 1 : bits<1>;
+}
+
+// The group tag index is address[7:4], after block alignment.
+fragment mte_group_index {
+    let group = const 4 : bits<64>;
+    let group = binop lshr(address, group) : bits<64>;
+    let nibble = const 15 : bits<64>;
+    let group = binop and(group, nibble) : bits<64>;
+    let group = trunc(group) : bits<16>;
+}
+
+// Granule `lane` of the access: whether it is within the count, and its
+// address by AddressIncrement with the captured descriptor (not a TBI guess).
+fragment mte_granule {
+    let index = const lane : bits<16>;
+    let live = cmp ult(index, count);
+    let granule = zext(index) : bits<64>;
+    let step = const 16 : bits<64>;
+    let granule = binop mul(granule, step) : bits<64>;
+    opaque (granule) = mte_address_increment(address, granule, descriptor) : bits<64>;
+}
+
+// LDG: load the allocation tag of [Xn|SP] into Xt[59:56].
+template ldg(pair: width, block: width, count_max: width) @no_hoist @identity("aarch64.mte.tag.memory") {
+    expand mte_setup_prefix;
+    opaque (tag) = mte_tag_read(aux, address, descriptor) : bits<4>;
+    let result = const -1080863910568919041 : bits<64>;
+    let result = binop and(xt, result) : bits<64>;
+    let tag = zext(tag) : bits<64>;
+    let imm = const 56 : bits<64>;
+    let tag = binop shl(tag, imm) : bits<64>;
+    let result = binop or(result, tag) : bits<64>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// STG/STZG/ST2G/STZ2G/STGP: store the tag Xt[59:56] (STGP: [Xn][59:56]) to
+// `granules` granules; `zero` first stores `data_bits` of zeroes, STGP the
+// register pair in guest memory order. `wb` commits the pre/post-index base.
+template store_tags(pair: width, block: width, count_max: width, zero: width, wide: width, granules: width, wb: width) @no_hoist @identity("aarch64.mte.tag.memory") {
+    transaction permitted_memory_subset;
+    expand mte_setup_prefix;
+    static if pair {
+        // The second register and its endian select share temporaries with
+        // the group-index computation below.
+        let tmp = read operand 1 : bits<64>;
+        let sel = vec_extract(descriptor, 0) : bits<1>;
+        let first = select(sel, tmp, xt);
+        let second = select(sel, xt, tmp);
+        let data = const 0 : bits<128>;
+        let data = vec_insert(data, first, 0);
+        let data = vec_insert(data, second, 1);
+        let tag = vec_extract(address, 14) : bits<4>;
+    } else {
+        static if wide {
+            let data = const 0 : bits<256>;
+        } else {
+            let data = const 0 : bits<128>;
+        }
+        let tag = vec_extract(xt, 14) : bits<4>;
+    }
+    static if zero {
+        static if wide {
+            opaque () = mte_data_write256(aux, address, descriptor, data) : bits<1>;
+        } else {
+            opaque () = mte_data_write128(aux, address, descriptor, data) : bits<1>;
+        }
+    }
+    // The group index (address[7:4]) is computed for every form; these
+    // per-granule stores do not use it.
+    let tmp = const 4 : bits<64>;
+    let tmp = binop lshr(address, tmp) : bits<64>;
+    let sel = const 15 : bits<64>;
+    let tmp = binop and(tmp, sel) : bits<64>;
+    let tmp = trunc(tmp) : bits<16>;
+    static for i in 0 .. granules {
+        expand mte_granule;
+        opaque () = mte_tag_write(live, granule, descriptor, tag) : bits<1>;
+    }
+    static if wb {
+        static if pair {
+            write operand 3 <- writeback;
+        } else {
+            write operand 2 <- writeback;
+        }
+    }
+    finish fallthrough;
+}
+
+// LDGM/STGM/STZGM: transfer a block of tags; tag `i` of the block is the
+// nibble 4 * ((group + i) % 16) of Xt. STZGM zeroes and tags a DCZID block.
+template tag_block(pair: width, block: width, count_max: width, load: width, zero: width, granules: width) @no_hoist @identity("aarch64.mte.tag.memory") {
+    static if load {
+    } else {
+        transaction permitted_memory_subset;
+    }
+    expand mte_setup_prefix;
+    let data = const 0 : bits<128>;
+    static if zero {
+        let tag = vec_extract(xt, 0) : bits<4>;
+    } else {
+        let tag = vec_extract(xt, 14) : bits<4>;
+    }
+    static if load {
+        let xt = const 0 : bits<64>;
+    }
+    expand mte_group_index;
+    static for i in 0 .. granules {
+        expand mte_granule;
+        static if zero {
+            opaque () = mte_tag_write(live, granule, descriptor, tag) : bits<1>;
+            opaque () = mte_data_write128(live, granule, descriptor, data) : bits<1>;
+        } else {
+            // Nibble position of this granule's tag: 4 * ((group + i) % 16).
+            let step = binop add(group, index) : bits<16>;
+            let k = const 15 : bits<16>;
+            let step = binop and(step, k) : bits<16>;
+            let k = const 4 : bits<16>;
+            let step = binop mul(step, k) : bits<16>;
+            let step = zext(step) : bits<64>;
+            static if load {
+                opaque (tag) = mte_tag_read(live, granule, descriptor) : bits<4>;
+                let tag = zext(tag) : bits<64>;
+                let tag = binop shl(tag, step) : bits<64>;
+                let xt = binop or(xt, tag) : bits<64>;
+            } else {
+                let k = binop lshr(xt, step) : bits<64>;
+                let tag = trunc(k) : bits<4>;
+                opaque () = mte_tag_write(live, granule, descriptor, tag) : bits<1>;
+            }
+        }
+    }
+    static if load {
+        write operand 0 <- xt;
+    }
+    finish fallthrough;
+}
+
+// pair, block, count_max, ...
+program LDG      @slots(25) route "LDG"      = ldg(0, 0, 16);
+// pair, block, count_max, zero, wide, granules, wb
+program STG      @slots(25) route "STG"      = store_tags(0, 0, 16, 0, 0, 1, 0);
+program STG_WB   @slots(25) route "STG_WB"   = store_tags(0, 0, 16, 0, 0, 1, 1);
+program STZG     @slots(25) route "STZG"     = store_tags(0, 0, 16, 1, 0, 1, 0);
+program STZG_WB  @slots(25) route "STZG_WB"  = store_tags(0, 0, 16, 1, 0, 1, 1);
+program ST2G     @slots(25) route "ST2G"     = store_tags(0, 0, 16, 0, 0, 2, 0);
+program ST2G_WB  @slots(25) route "ST2G_WB"  = store_tags(0, 0, 16, 0, 0, 2, 1);
+program STZ2G    @slots(25) route "STZ2G"    = store_tags(0, 0, 16, 1, 1, 2, 0);
+program STZ2G_WB @slots(25) route "STZ2G_WB" = store_tags(0, 0, 16, 1, 1, 2, 1);
+program STGP     @slots(25) route "STGP"     = store_tags(1, 0, 16, 1, 0, 1, 0);
+program STGP_WB  @slots(25) route "STGP_WB"  = store_tags(1, 0, 16, 1, 0, 1, 1);
+// pair, block, count_max, load, zero, granules
+program LDGM     @slots(25) route "LDGM"     = tag_block(0, 1, 16, 1, 0, 16);
+program STGM     @slots(25) route "STGM"     = tag_block(0, 1, 16, 0, 0, 16);
+program STZGM    @slots(25) route "STZGM"    = tag_block(0, 1, 512, 0, 1, 512);

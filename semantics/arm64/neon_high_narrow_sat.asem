@@ -1,0 +1,106 @@
+language asem 1.0;
+module arm64.neon_high_narrow_sat;
+import "registers.asem";
+
+// AArch64 NEON high-narrow add/subtract ({R}{ADD,SUB}HN{2}) and saturating
+// narrow (SQXTN/UQXTN/SQXTUN{2}).
+//
+// The destination arrangement supplies the narrow `elem_bits`; sources are
+// `2 * elem_bits` wide. For the `...2` forms the decoded destination is the
+// full arrangement, so they iterate `lane_count / 2` source lanes and insert
+// into the upper half, after reading Vd so its low half survives. Low forms
+// start from zero, clearing the upper half.
+
+// Destination lane for source lane `lane`.
+fragment narrow_insert(acc: value, narrow: value, high: const) {
+    static if high {
+        let acc = vec_insert(acc, narrow, add(lane, shr(lane_count, 1)));
+    } else {
+        let acc = vec_insert(acc, narrow, lane);
+    }
+}
+
+// {R}{ADD,SUB}HN{2}: the high half of the wide `Vn Op Vm`, plus
+// `1 << (elem_bits - 1)` first for the rounding forms.
+template high_narrow<Op: binop>(rounding: width, high: width) {
+    let vn = read operand 1 : bits<operand_width(1)>;
+    let vm = read operand 2 : bits<operand_width(2)>;
+    static if high {
+        let acc = read operand 0 : bits<operand_width(0)>;
+    } else {
+        let acc = const 0 : bits<operand_width(0)>;
+    }
+    static if rounding {
+        let round = const shl(1, sub(elem_bits, 1)) : bits<shl(elem_bits, 1)>;
+    } else {
+        let round = const 0 : bits<shl(elem_bits, 1)>;
+    }
+    let shamt = const elem_bits : bits<shl(elem_bits, 1)>;
+    static for lane in 0 .. shr(lane_count, high) {
+        let a = vec_extract(vn, lane) : bits<shl(elem_bits, 1)>;
+        let b = vec_extract(vm, lane) : bits<shl(elem_bits, 1)>;
+        let sum = binop Op(a, b) : bits<shl(elem_bits, 1)>;
+        let rounded = binop add(sum, round) : bits<shl(elem_bits, 1)>;
+        let shifted = binop lshr(rounded, shamt) : bits<shl(elem_bits, 1)>;
+        let narrow = trunc(shifted) : bits<elem_bits>;
+        expand narrow_insert(acc, narrow, high);
+    }
+    write operand 0 <- acc;
+    finish fallthrough;
+}
+
+// SQXTN/UQXTN/SQXTUN{2}: clamp each wide lane to the narrow range (signed
+// `[-2^(e-1), 2^(e-1) - 1]` when `signed_range`, else `[0, 2^e - 1]`),
+// comparing with `Below`/`Above` in the source's signedness, then truncate.
+// Any clamp ORs into the sticky FPSR.QC bit (bit 27).
+template saturating_narrow<Below: cmp, Above: cmp>(signed_range: width, high: width) {
+    let vn = read operand 1 : bits<operand_width(1)>;
+    static if high {
+        let acc = read operand 0 : bits<operand_width(0)>;
+    } else {
+        let acc = const 0 : bits<operand_width(0)>;
+    }
+    let sticky = const 0 : bits<1>;
+    static if signed_range {
+        let lower = const sub(0, shl(1, sub(elem_bits, 1))) : bits<shl(elem_bits, 1)>;
+        let upper = const mask(sub(elem_bits, 1)) : bits<shl(elem_bits, 1)>;
+    } else {
+        let lower = const 0 : bits<shl(elem_bits, 1)>;
+        let upper = const mask(elem_bits) : bits<shl(elem_bits, 1)>;
+    }
+    static for lane in 0 .. shr(lane_count, high) {
+        let elem = vec_extract(vn, lane) : bits<shl(elem_bits, 1)>;
+        let below = cmp Below(elem, lower);
+        let above = cmp Above(elem, upper);
+        let clamped_lo = select(below, lower, elem);
+        let clamped = select(above, upper, clamped_lo);
+        let lane_sat = binop or(below, above) : bits<1>;
+        let sticky = binop or(sticky, lane_sat) : bits<1>;
+        let narrow = trunc(clamped) : bits<elem_bits>;
+        expand narrow_insert(acc, narrow, high);
+    }
+    let fpsr_old = read reg FPSR : bits<32>;
+    let sticky_32 = zext(sticky) : bits<32>;
+    let shift_amt = const 27 : bits<32>;
+    let shifted = binop shl(sticky_32, shift_amt) : bits<32>;
+    let fpsr_new = binop or(fpsr_old, shifted) : bits<32>;
+    write reg FPSR <- fpsr_new : bits<32>;
+    write operand 0 <- acc;
+    finish fallthrough;
+}
+
+program ADDHN   route "ADDHN"   = high_narrow<add>(0, 0);
+program SUBHN   route "SUBHN"   = high_narrow<sub>(0, 0);
+program RADDHN  route "RADDHN"  = high_narrow<add>(1, 0);
+program RSUBHN  route "RSUBHN"  = high_narrow<sub>(1, 0);
+program ADDHN2  route "ADDHN2"  = high_narrow<add>(0, 1);
+program SUBHN2  route "SUBHN2"  = high_narrow<sub>(0, 1);
+program RADDHN2 route "RADDHN2" = high_narrow<add>(1, 1);
+program RSUBHN2 route "RSUBHN2" = high_narrow<sub>(1, 1);
+
+program SQXTN   route "SQXTN"   = saturating_narrow<slt, sgt>(1, 0);
+program UQXTN   route "UQXTN"   = saturating_narrow<ult, ugt>(0, 0);
+program SQXTUN  route "SQXTUN"  = saturating_narrow<slt, sgt>(0, 0);
+program SQXTN2  route "SQXTN2"  = saturating_narrow<slt, sgt>(1, 1);
+program UQXTN2  route "UQXTN2"  = saturating_narrow<ult, ugt>(0, 1);
+program SQXTUN2 route "SQXTUN2" = saturating_narrow<slt, sgt>(0, 1);

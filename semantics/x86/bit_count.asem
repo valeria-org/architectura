@@ -1,0 +1,137 @@
+language asem 1.0;
+module x86.bit_count;
+
+// Scalar TZCNT/LZCNT count operations. CF reports a property of the *source*
+// (was it zero?), not of the result, so it is a value-level arm; ZF comes from
+// the role-derived `zf` primitive since it does equal `result == 0`. OF/SF/PF/AF
+// each receive an independent unspecified produced value.
+template count_with_unspecified_flags<Op: unop>() {
+    let source = read operand 1 : bits<dst_width>;
+    let result = unop Op(source) : bits<dst_width>;
+    write operand 0 <- result;
+    let zero = const 0 : bits<dst_width>;
+    let source_zero = cmp eq(source, zero);
+    flags over(result: result, a: source, b: zero) : bits<dst_width> {
+        carry     <- source_zero;
+        zero      <- zf;
+        overflow  <- undefined;
+        sign      <- undefined;
+        parity    <- undefined;
+        aux_carry <- undefined;
+    }
+    finish fallthrough;
+}
+
+// POPCNT clears the five non-ZF arithmetic flags with one shared constant. ZF
+// tracks the *source* being zero (equivalently the result, since POPCNT(0) is
+// the only zero-result input), so it is a value-level arm rather than `zf`.
+template popcnt() {
+    let source = read operand 1 : bits<dst_width>;
+    let result = unop popcnt(source) : bits<dst_width>;
+    write operand 0 <- result;
+    let zero = const 0 : bits<dst_width>;
+    let source_zero = cmp eq(source, zero);
+    flags {
+        zero      <- source_zero;
+        carry     <- 0;
+        overflow  <- 0;
+        sign      <- 0;
+        aux_carry <- 0;
+        parity    <- 0;
+    }
+    finish fallthrough;
+}
+
+program TZCNT route "TZCNT" = count_with_unspecified_flags<ctz>();
+program LZCNT route "LZCNT" = count_with_unspecified_flags<clz>();
+program POPCNT route "POPCNT" = popcnt();
+
+form TZCNT_R16_RM16 for TZCNT {
+    decoder "Tzcnt_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    features(bmi1);
+    lowering bit_count;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+}
+
+form TZCNT_R32_RM32 for TZCNT {
+    decoder "Tzcnt_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(bmi1);
+    lowering bit_count;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+}
+
+form TZCNT_R64_RM64 for TZCNT {
+    decoder "Tzcnt_r64_rm64";
+    family legacy;
+    modes(64);
+    features(bmi1);
+    lowering bit_count;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+}
+
+form LZCNT_R16_RM16 for LZCNT {
+    decoder "Lzcnt_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    features(lzcnt);
+    lowering bit_count;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+}
+
+form LZCNT_R32_RM32 for LZCNT {
+    decoder "Lzcnt_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(lzcnt);
+    lowering bit_count;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+}
+
+form LZCNT_R64_RM64 for LZCNT {
+    decoder "Lzcnt_r64_rm64";
+    family legacy;
+    modes(64);
+    features(lzcnt);
+    lowering bit_count;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+}
+
+form POPCNT_R16_RM16 for POPCNT {
+    decoder "Popcnt_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    features(popcnt);
+    lowering bit_count;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+}
+
+form POPCNT_R32_RM32 for POPCNT {
+    decoder "Popcnt_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(popcnt);
+    lowering bit_count;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+}
+
+form POPCNT_R64_RM64 for POPCNT {
+    decoder "Popcnt_r64_rm64";
+    family legacy;
+    modes(64);
+    features(popcnt);
+    lowering bit_count;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+}

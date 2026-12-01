@@ -1,0 +1,97 @@
+{
+  "input_sha256": "09887653abe61856e24ac73ba2685304b5f43a371976e973f3f1815fa25db929",
+  "dataset_version": "synthetic-v1",
+  "dataset_date": "2025-01-02",
+  "matched_forms": [
+    {
+      "xed_iform": "SYN_ADD_MEM",
+      "mode": 64,
+      "iced_symbolic_code": "Add_r64_rm64",
+      "architectura_form": "architectura.x86.form.v1/64/Add_r64_rm64",
+      "generated_records": 5
+    },
+    {
+      "xed_iform": "SYN_ADD_REG",
+      "mode": 64,
+      "iced_symbolic_code": "Add_r64_rm64",
+      "architectura_form": "architectura.x86.form.v1/64/Add_r64_rm64",
+      "generated_records": 2
+    },
+    {
+      "xed_iform": "SYN_FLAG_MIX",
+      "mode": 64,
+      "iced_symbolic_code": "Adc_r64_rm64",
+      "architectura_form": "architectura.x86.form.v1/64/Adc_r64_rm64",
+      "generated_records": 1
+    },
+    {
+      "xed_iform": "SYN_QUERY",
+      "mode": 64,
+      "iced_symbolic_code": "Sub_r64_rm64",
+      "architectura_form": "architectura.x86.form.v1/64/Sub_r64_rm64",
+      "generated_records": 1
+    },
+    {
+      "xed_iform": "SYN_REPEAT",
+      "mode": 64,
+      "iced_symbolic_code": "Add_r64_rm64",
+      "architectura_form": "architectura.x86.form.v1/64/Add_r64_rm64",
+      "generated_records": 2
+    }
+  ],
+  "ambiguous_mappings": [
+    {
+      "xed_iform": "SYN_AMBIG",
+      "mode": 64,
+      "candidates": [
+        "line 8: Add_rm64_r64 (mode 64)",
+        "line 9: Sub_rm64_r64 (mode 64)"
+      ],
+      "reason": "duplicate or conflicting crosswalk rows for one XED iform and mode"
+    },
+    {
+      "xed_iform": "SYN_INVALID",
+      "mode": 64,
+      "candidates": [
+        "line 10: NOT_AN_ICED_CODE (mode 64)"
+      ],
+      "reason": "exact iced Code validation failed: \"NOT_AN_ICED_CODE\" is not an exact iced Code spelling"
+    },
+    {
+      "xed_iform": "SYN_REPEAT_COLLAPSE",
+      "mode": 64,
+      "candidates": [
+        "COLLAPSE VARIANT A",
+        "COLLAPSE VARIANT B"
+      ],
+      "reason": "distinct XML instruction variants collapse to the same Architectura form, target, source kind, and scenario but carry different performance payloads"
+    }
+  ],
+  "unmatched_architectura_form_count": 13025,
+  "unmatched_uops_forms": [
+    "SYN_AMBIG",
+    "SYN_REPEAT_COLLAPSE",
+    "SYN_UNMATCHED"
+  ],
+  "unsupported_fields_or_predicates": [
+    "IACA@fusion_occurred: IACA@fusion_occurred (preserved raw; no relational fusion rule generated)",
+    "instruction@asm: instruction attribute is source metadata or an unrepresented predicate",
+    "instruction@category: instruction attribute is source metadata or an unrepresented predicate",
+    "instruction@cpl: instruction attribute is source metadata or an unrepresented predicate",
+    "instruction@eosz: instruction attribute is source metadata or an unrepresented predicate",
+    "instruction@extension: instruction attribute is source metadata or an unrepresented predicate",
+    "instruction@iclass: instruction attribute is source metadata or an unrepresented predicate",
+    "instruction@isa-set: instruction attribute is source metadata or an unrepresented predicate",
+    "instruction@opcode: instruction attribute is source metadata or an unrepresented predicate",
+    "instruction@prefix: instruction prefix predicate is not mapped to decoded semantic-prefix facts",
+    "instruction@string: instruction attribute is source metadata or an unrepresented predicate",
+    "measurement@available_simple_decoders: measurement decoder-availability fields (preserved raw)",
+    "measurement@complex_decoder: measurement decoder-availability fields (preserved raw)",
+    "measurement@macro_fusible: measurement@macro_fusible (preserved raw; no relational fusion rule generated)",
+    "operand@fixed: fixed/value operand predicate is retained only by the XML variant fingerprint",
+    "operand@name: operand attribute is source metadata or an unrepresented predicate",
+    "operand@opmask: opmask decorator operand is excluded from iced explicit-operand numbering; no concrete mask predicate is inferred",
+    "operand@value: fixed/value operand predicate is retained only by the XML variant fingerprint",
+    "same-register source predicate does not identify the operand pair"
+  ]
+}

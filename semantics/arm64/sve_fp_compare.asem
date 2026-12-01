@@ -1,0 +1,275 @@
+language asem 1.0;
+module arm64.sve_fp_compare;
+import "sve_common.asem";
+import "fp_common.asem";
+// SVE FCMEQ/FCMNE/FCMGE/FCMGT/FCMLE/FCMLT/FCMUO/FACGE/FACGT (vectors and #0.0)
+// into a predicate. Arm 2026-03 pseudocode: FPCompareEQ/GE/GT/UN, FPAbs,
+// FPProcessDenorm, and SVE ElemP/PredTest-free predicate writes:
+// https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+// The comparisons are integer sign/magnitude graphs over the raw encodings;
+// IEEE status is one 32-bit ARM record per lane. Effective AFP controls and
+// enabled-exception delivery remain guest bindings.
+
+// Inputs: comparison selector (bit 7: compare with #0.0), VL, element width,
+// Pg, raw Zn, raw Zm and 128 lane-ordered 32-bit ARM status records. Returns
+// the cumulative FPSR mask; FPSR is preserved until the graph commits it when
+// no enabled exception is taken.
+opaque intrinsic compare_effects {
+    identity: "aarch64.sve.fp.compare.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// One FPCR control bit as a one-bit flag; `scratch` holds the bit index.
+fragment control_bit(fpcr: bits<32>, bit: const) -> (scratch, flag) {
+    let scratch = const bit : bits<32>;
+    let flag = binop lshr(fpcr, scratch) : bits<32>;
+    let flag = trunc(flag) : bits<1>;
+}
+
+// IEEE format constants for the element width.
+fragment format_constants() -> (exponent_mask, quiet_bit, magnitude_mask, zero, sign_bit, min_normal) {
+    static if elem_bits_eq(16) {
+        let exponent_mask = const 0x7c00 : bits<elem_bits>;
+        let quiet_bit = const 0x200 : bits<elem_bits>;
+        let magnitude_mask = const 0x7fff : bits<elem_bits>;
+        let zero = const 0 : bits<elem_bits>;
+        let sign_bit = const 0x8000 : bits<elem_bits>;
+        let min_normal = const 0x400 : bits<elem_bits>;
+    } else {
+        static if elem_bits_eq(32) {
+            let exponent_mask = const 0x7f800000 : bits<elem_bits>;
+            let quiet_bit = const 0x400000 : bits<elem_bits>;
+            let magnitude_mask = const 0x7fffffff : bits<elem_bits>;
+            let zero = const 0 : bits<elem_bits>;
+            let sign_bit = const 0x80000000 : bits<elem_bits>;
+            let min_normal = const 0x800000 : bits<elem_bits>;
+        } else {
+            let exponent_mask = const 0x7ff0000000000000 : bits<elem_bits>;
+            let quiet_bit = const 0x8000000000000 : bits<elem_bits>;
+            let magnitude_mask = const 0x7fffffffffffffff : bits<elem_bits>;
+            let zero = const 0 : bits<elem_bits>;
+            let sign_bit = const -9223372036854775808 : bits<elem_bits>;
+            let min_normal = const 0x10000000000000 : bits<elem_bits>;
+        }
+    }
+}
+
+// Classify one raw element: magnitude, NaN, signaling NaN, subnormal and
+// sign. Under input flushing (`flush`) a subnormal becomes a signed zero;
+// the original NaN and subnormal classes are kept for exception sequencing.
+fragment classify(input: bits<elem_bits>, scratch: value, exponent_mask: value, quiet_bit: value,
+                  magnitude_mask: value, zero: value, sign_bit: value, min_normal: value,
+                  flush: bits<1>) -> (magnitude, nan, snan, subnormal, sign, value) {
+    let magnitude = binop and(input, magnitude_mask) : bits<elem_bits>;
+    let nan = cmp ugt(magnitude, exponent_mask);
+    let scratch = binop and(magnitude, quiet_bit) : bits<elem_bits>;
+    let snan = cmp eq(scratch, zero);
+    let snan = binop and(snan, nan) : bits<1>;
+    let subnormal = cmp ult(magnitude, min_normal);
+    let scratch = cmp ne(magnitude, zero);
+    let subnormal = binop and(subnormal, scratch) : bits<1>;
+    let sign = binop and(input, sign_bit) : bits<elem_bits>;
+    let scratch = binop and(subnormal, flush) : bits<1>;
+    let value = select(scratch, sign, input);
+    let magnitude = select(scratch, zero, magnitude);
+}
+
+// Pd: the new predicate over the VL prefix, the old value above it unless
+// the constrained-unpredictable choice zeroes the upper bits. The four
+// temporaries reuse caller storage.
+fragment write_predicate(old: bits<256>, vl_mask: bits<256>, result: bits<256>,
+                         upper_mask: value, upper: value, preserved: value,
+                         zero_upper: value) -> (full) {
+    let upper_mask = unop not(vl_mask) : bits<256>;
+    let upper = binop and(old, upper_mask) : bits<256>;
+    let preserved = binop or(result, upper) : bits<256>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    let full = select(zero_upper, result, preserved);
+    write operand 0 <- full;
+}
+
+// selector: the effects-binding comparison code (bit 7 set for #0.0).
+// zero_operand: compare with #0.0.
+// absolute: FACGE/FACGT compare magnitudes. swapped: LE/LT compare (Zm, Zn).
+// The result kind is one of eq, ne, or_equal (GE/LE), strict (GT/LT) and
+// unordered. Ordered comparisons raise Invalid for any NaN (signaling);
+// EQ/NE/UO raise it only for a signaling NaN.
+template sve_fp_compare(selector: width, zero_operand: width, absolute: width, swapped: width,
+                        eq: width, ne: width, or_equal: width, strict: width, unordered: width,
+                        signaling: width) @identity("aarch64.sve.fp.compare") @no_hoist {
+    let access = const 0 : bits<8>;
+    expand sve_vl_query(access) -> (vl);
+    let old = read operand 0 : bits<256>;
+    let zn = read operand 2 : bits<2048>;
+    static if zero_operand {
+        let zm = const 0 : bits<2048>;
+    } else {
+        let zm = read operand 3 : bits<2048>;
+    }
+    let pg = read operand 1 : bits<256>;
+    let vl_mask = const 0 : bits<256>;
+    let result = const 0 : bits<256>;
+    let reserved = const 0 : bits<1>;
+    let trace = const 0 : bits<4096>;
+    let fpcr = read reg FPCR : bits<32>;
+    opaque (fpcr) = compare_controls(fpcr) : bits<32>;
+    let esize = const elem_bits : bits<16>;
+    let elements = binop udiv(vl, esize) : bits<16>;
+    expand format_constants() -> (exponent_mask, quiet_bit, magnitude_mask, zero, sign_bit, min_normal);
+    expand control_bit(fpcr, 1) -> (scratch, ah);
+    expand control_bit(fpcr, 0) -> (scratch, fiz);
+    expand control_bit(fpcr, 24) -> (scratch, fz);
+    // FZ flushes inputs only without AH; FIZ flushes them regardless.
+    let scratch = unop not(ah) : bits<1>;
+    let fz = binop and(fz, scratch) : bits<1>;
+    let flush = binop or(fz, fiz) : bits<1>;
+    // Half precision flushes under FZ16 and never reports input denormals.
+    static if elem_bits_eq(16) {
+        expand control_bit(fpcr, 19) -> (scratch, flush);
+    }
+    static if elem_bits_eq(16) {
+        let fz = const 0 : bits<1>;
+        let ah = const 0 : bits<1>;
+    }
+    let scratch = const 3 : bits<16>;
+    let pl = binop lshr(vl, scratch) : bits<16>;
+    static for lane in 0 .. 256 {
+        let a = const lane : bits<16>;
+        let b = cmp ult(a, pl);
+        let vl_mask = vec_insert(vl_mask, b, lane);
+    }
+    static for lane in 0 .. div(2048, elem_bits) {
+        let index = const lane : bits<16>;
+        let in_vl = cmp ult(index, elements);
+        let governing = vec_extract(pg, mul(lane, div(elem_bits, 8))) : bits<1>;
+        let active = binop and(in_vl, governing) : bits<1>;
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        expand classify(a, scratch, exponent_mask, quiet_bit, magnitude_mask, zero, sign_bit,
+                        min_normal, flush) -> (magnitude_a, nan_a, snan_a, subnormal_a, sign_a, value_a);
+        expand classify(b, scratch, exponent_mask, quiet_bit, magnitude_mask, zero, sign_bit,
+                        min_normal, flush) -> (magnitude_b, nan_b, snan_b, subnormal_b, sign_b, value_b);
+        static if absolute {
+            let value_a = snapshot(magnitude_a) : bits<elem_bits>;
+            let value_b = snapshot(magnitude_b) : bits<elem_bits>;
+            let sign_a = const 0 : bits<elem_bits>;
+            let sign_b = const 0 : bits<elem_bits>;
+        }
+        // Equal: same sign and magnitude, or both zero.
+        let equal = cmp eq(magnitude_a, magnitude_b);
+        let same_sign = cmp eq(sign_a, sign_b);
+        let equal = binop and(equal, same_sign) : bits<1>;
+        let both_zero = cmp eq(magnitude_a, zero);
+        let greater = cmp eq(magnitude_b, zero);
+        let both_zero = binop and(both_zero, greater) : bits<1>;
+        let equal = binop or(equal, both_zero) : bits<1>;
+        // Greater (of the first operand): by magnitude, inverted when both
+        // are negative, or by sign when the signs differ; never for two zeros.
+        static if swapped {
+            let greater = cmp ugt(magnitude_b, magnitude_a);
+            let less = cmp ult(magnitude_b, magnitude_a);
+            let negative = cmp ne(sign_b, zero);
+        } else {
+            let greater = cmp ugt(magnitude_a, magnitude_b);
+            let less = cmp ult(magnitude_a, magnitude_b);
+            let negative = cmp ne(sign_a, zero);
+        }
+        let greater = select(negative, less, greater);
+        static if swapped {
+            let less = cmp ult(sign_b, sign_a);
+        } else {
+            let less = cmp ult(sign_a, sign_b);
+        }
+        let greater = select(same_sign, greater, less);
+        let both_zero = unop not(both_zero) : bits<1>;
+        let greater = binop and(greater, both_zero) : bits<1>;
+        let any_nan = binop or(nan_a, nan_b) : bits<1>;
+        let any_snan = binop or(snan_a, snan_b) : bits<1>;
+        let ordered = unop not(any_nan) : bits<1>;
+        static if eq {
+            let holds = snapshot(equal) : bits<1>;
+        }
+        static if ne {
+            let holds = unop not(equal) : bits<1>;
+        }
+        static if or_equal {
+            let holds = binop or(greater, equal) : bits<1>;
+        }
+        static if strict {
+            let holds = snapshot(greater) : bits<1>;
+        }
+        static if unordered {
+            let holds = snapshot(any_nan) : bits<1>;
+        }
+        static if ne {
+            let holds = binop or(holds, any_nan) : bits<1>;
+        } else {
+            static if unordered {
+            } else {
+                let holds = binop and(holds, ordered) : bits<1>;
+            }
+        }
+        let holds = binop and(holds, active) : bits<1>;
+        let result = vec_insert(result, holds, mul(lane, div(elem_bits, 8)));
+        // Status record: IOC for the comparison's NaN class, IDC for a
+        // flushed subnormal input (FZ), or for an unflushed one under AH.
+        static if signaling {
+            let status = zext(any_nan) : bits<32>;
+        } else {
+            let status = zext(any_snan) : bits<32>;
+        }
+        let any_subnormal = binop or(subnormal_a, subnormal_b) : bits<1>;
+        let denormal = binop and(any_subnormal, fz) : bits<1>;
+        let scratch = unop not(flush) : bits<1>;
+        let any_subnormal = binop and(any_subnormal, scratch) : bits<1>;
+        let any_subnormal = binop and(any_subnormal, ah) : bits<1>;
+        let any_subnormal = binop and(any_subnormal, ordered) : bits<1>;
+        let denormal = binop or(denormal, any_subnormal) : bits<1>;
+        let scratch = const 128 : bits<32>;
+        let pl = const 0 : bits<32>;
+        let scratch = select(denormal, scratch, pl);
+        let status = binop or(status, scratch) : bits<32>;
+        let status = select(active, status, pl);
+        let trace = vec_insert(trace, status, lane);
+    }
+    let code = const selector : bits<8>;
+    opaque (cumulative) = compare_effects(code, vl, esize, pg, zn, zm, trace) : bits<32>;
+    let fpsr = read reg FPSR : bits<32>;
+    let fpsr = binop or(fpsr, cumulative) : bits<32>;
+    write reg FPSR <- fpsr : bits<32>;
+    expand write_predicate(old, vl_mask, result, sign_a, sign_b, value_a, value_b) -> (predicate);
+    finish fallthrough;
+}
+
+program FCMEQ_ZZ @slots(96) route "FCMEQ.zz" = sve_fp_compare(0, 0, 0, 0, 1, 0, 0, 0, 0, 0);
+program FCMNE_ZZ @slots(96) route "FCMNE.zz" = sve_fp_compare(1, 0, 0, 0, 0, 1, 0, 0, 0, 0);
+program FCMGE_ZZ @slots(96) route "FCMGE.zz" = sve_fp_compare(2, 0, 0, 0, 0, 0, 1, 0, 0, 1);
+program FCMGT_ZZ @slots(96) route "FCMGT.zz" = sve_fp_compare(3, 0, 0, 0, 0, 0, 0, 1, 0, 1);
+program FCMUO_ZZ @slots(96) route "FCMUO.zz" = sve_fp_compare(6, 0, 0, 0, 0, 0, 0, 0, 1, 0);
+program FACGE_ZZ @slots(96) route "FACGE.zz" = sve_fp_compare(7, 0, 1, 0, 0, 0, 1, 0, 0, 1);
+program FACGT_ZZ @slots(96) route "FACGT.zz" = sve_fp_compare(8, 0, 1, 0, 0, 0, 0, 1, 0, 1);
+program FCMEQ_Z0 @slots(96) route "FCMEQ.z0" = sve_fp_compare(128, 1, 0, 0, 1, 0, 0, 0, 0, 0);
+program FCMNE_Z0 @slots(96) route "FCMNE.z0" = sve_fp_compare(129, 1, 0, 0, 0, 1, 0, 0, 0, 0);
+program FCMGE_Z0 @slots(96) route "FCMGE.z0" = sve_fp_compare(130, 1, 0, 0, 0, 0, 1, 0, 0, 1);
+program FCMGT_Z0 @slots(96) route "FCMGT.z0" = sve_fp_compare(131, 1, 0, 0, 0, 0, 0, 1, 0, 1);
+program FCMLE_Z0 @slots(96) route "FCMLE.z0" = sve_fp_compare(132, 1, 0, 1, 0, 0, 1, 0, 0, 1);
+program FCMLT_Z0 @slots(96) route "FCMLT.z0" = sve_fp_compare(133, 1, 0, 1, 0, 0, 0, 1, 0, 1);

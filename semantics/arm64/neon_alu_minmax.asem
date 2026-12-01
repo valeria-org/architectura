@@ -1,0 +1,72 @@
+language asem 1.0;
+module arm64.neon_alu_minmax;
+
+// AArch64 NEON per-lane multiply-accumulate, absolute value and min/max.
+// `elem_bits`/`lane_count` come from the decoded arrangement, so one program
+// covers every `<T>`.
+
+// MLA/MLS Vd.<T>, Vn.<T>, Vm.<T> = Vd +/- Vn*Vm, per lane. The by-element form
+// (`Vm.<Ts>[i]`, operand 2 carries a lane) broadcasts the selected Vm lane
+// before the same multiply-accumulate.
+template vec_mac<Acc: binop>() {
+    static if operand_has_lane(2) {
+        let vn = read operand 1 : bits<mul(elem_bits, lane_count)>;
+        let vm_reg = read operand 2 : bits<operand_width(2)>;
+        let vm_elem = vec_extract(vm_reg, operand_lane(2)) : bits<elem_bits>;
+        let vm = vec_broadcast(vm_elem) lanes(elem_bits, lane_count);
+        let vd = read operand 0 : bits<mul(elem_bits, lane_count)>;
+        let product = vec_binop mul(vn, vm) lanes(elem_bits, lane_count);
+        let acc = vec_binop Acc(vd, product) lanes(elem_bits, lane_count);
+        let result = zext(acc) : bits<operand_width(0)>;
+        write operand 0 <- result;
+        finish fallthrough;
+    } else {
+        let vn = read operand 1 : bits<mul(elem_bits, lane_count)>;
+        let vm = read operand 2 : bits<mul(elem_bits, lane_count)>;
+        let vd = read operand 0 : bits<mul(elem_bits, lane_count)>;
+        let product = vec_binop mul(vn, vm) lanes(elem_bits, lane_count);
+        let acc = vec_binop Acc(vd, product) lanes(elem_bits, lane_count);
+        let result = zext(acc) : bits<operand_width(0)>;
+        write operand 0 <- result;
+        finish fallthrough;
+    }
+}
+
+program MLA route "MLA" = vec_mac<add>();
+program MLS route "MLS" = vec_mac<sub>();
+
+// ABS Vd.<T>, Vn.<T> (and the scalar `ABS Dd, Dn`) -- signed absolute value
+// modulo the lane width, per lane. The most-negative lane remains itself
+// (only SQABS saturates that case), so this is a plain negate-if-negative
+// select with no saturation check.
+template abs() {
+    let src = read operand 1 : bits<operand_width(1)>;
+    let acc @slot(1) = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. lane_count {
+        let elem = vec_extract(src, lane) : bits<elem_bits>;
+        let zero = const 0 : bits<elem_bits>;
+        let is_neg = cmp slt(elem, zero);
+        let negated = unop neg(elem) : bits<elem_bits>;
+        let selected = select(is_neg, negated, elem);
+        let acc = vec_insert(acc, selected, lane);
+    }
+    write operand 0 <- acc;
+    finish fallthrough;
+}
+
+program ABS route "ABS" = abs();
+
+// SMAX/UMAX/SMIN/UMIN Vd.<T>, Vn.<T>, Vm.<T> -- signed/unsigned maximum or
+// minimum independently in every lane (no indexed-element form exists).
+template vec_minmax<Op: binop>() {
+    let vn = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let vm = read operand 2 : bits<mul(elem_bits, lane_count)>;
+    let result = vec_binop Op(vn, vm) lanes(elem_bits, lane_count);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program SMAX route "SMAX" = vec_minmax<smax>();
+program UMAX route "UMAX" = vec_minmax<umax>();
+program SMIN route "SMIN" = vec_minmax<smin>();
+program UMIN route "UMIN" = vec_minmax<umin>();

@@ -1,0 +1,1219 @@
+language asem 1.0;
+module x86.knc_fp;
+import "mxcsr.asem";
+import "knc_common.asem";
+
+// Knights Corner (Intel Xeon Phi x100) MVEX floating-point arithmetic,
+// fused multiply-add, blend, and compare. Reference: Intel Xeon Phi
+// Coprocessor Instruction Set Architecture Reference Manual, 327364-001
+// (cited as "KNC ISA §n"; per-instruction pages are in Chapter 6).
+//
+// Every program here is routed only from MVEX encodings (`KNC_<MNEMONIC>`
+// rows). The write mask is a 16-bit `k` register (bit n predicates element n;
+// 64-bit-element forms use the low 8 bits), `k0` selects no masking, and
+// masked-off destination elements merge (KNC ISA §2.1.2).
+//
+// Floating-point environment (KNC ISA §4.6, Appendix C):
+// - Rounding: a register source with MVEX.EH = 1 selects a static rounding
+//   mode (SSS[1:0], `round(embedded)`), otherwise MXCSR.RC (§4.6.1.1).
+//   SSS[2] (`mvex_sae`) additionally suppresses every exception flag; a
+//   static rounding mode without it still raises and updates MXCSR, so every
+//   FP operation binds its IEEE status on both rounding arms.
+// - Exceptions are always masked on KNC (§4.6.1.2: no arithmetic traps); the
+//   MXCSR sticky flags are set only from write-mask-enabled elements
+//   (§2.1.2), from the operation and from the {float16} up-conversion
+//   (Table C.2: Invalid on an sNaN only).
+// - DAZ/FZ come from MXCSR for every arithmetic and compare page here.
+// - NaN results (§4.6.1.2, Tables 4.3 and 4.4): "one of the input NaNs,
+//   quieted if it is an SNaN ... the first NaN encountered when scanning the
+//   operands from left to right, as presented in the instruction
+//   descriptions", and QNaN Indefinite for an invalid operation on non-NaN
+//   operands. Where a page applies a sign flip to an operand or product
+//   (VADDN*, VSUBR*, VFMSUB*, VFNMADD*, VFNMSUB*) and for every fused form,
+//   the propagated NaN is selected explicitly from the *source* operands in
+//   the page's order, so a negation never alters a NaN result and the choice
+//   does not depend on the operation's own operand order.
+
+// VADDSETSPS (KNC ISA Chapter 6, 64-bit mode exceptions): "#UD ... If no
+// write mask is provided or selected write-mask is k0."
+fault KNC_NO_WRITE_MASK = "#UD" trigger undefined class fault;
+
+// ── Shared KNC conversion stage ──────────────────────────────────────────
+// The stages every `knc_*.asem` unit shares are in `knc_common.asem`; this
+// unit's own follow.
+
+// Sf32(zmm/m) of operand 2 (KNC ISA §2.2.1 Tables 2.2 and 2.4) into `src`,
+// sixteen float32 elements. A register source is swizzled within each
+// 128-bit block; a memory source is either full, broadcast ({1to16}: one
+// element, {4to16}: one 128-bit block), or up-converted: {float16} exactly,
+// raising Invalid on an sNaN element only (Table C.2), and {uint8},
+// {uint16}, {sint16} exactly and silently (every such integer is a float32).
+// {sint8} is reserved in Table 2.4 and raises #UD. The fragment binds
+// `raised`, holding the {float16} Invalid of element n only when bit n of
+// `mask` is set; other per-instruction reserved selectors are rejected by
+// the decoder.
+fragment knc_sf32_op2(mask: value) -> (raised, src) {
+    let raised = const 0 : bits<32>;
+    static if operand_is_memory(2) {
+        static if mvex_sint8 {
+            fault UD_RESERVED;
+        }
+        static if mvex_broadcast_1 {
+            let src_b1 = read operand 2 : bits<32>;
+            let src = vec_broadcast(src_b1) lanes(32, 16);
+        } else {
+            static if mvex_broadcast_4 {
+                let src_b4 = read operand 2 : bits<128>;
+                let src = vec_broadcast(src_b4) lanes(128, 4);
+            } else {
+                static if mvex_float16 {
+                    let src_f16 = read operand 2 : bits<256>;
+                    let src = const 0 : bits<512>;
+                    let conv_invalid_bit = const 1 : bits<32>;
+                    let conv_none = const 0 : bits<32>;
+                    // A set expansion rather than a range loop: the status
+                    // binding must stay visible to the verifier inside this
+                    // runtime `static if` arm.
+                    static for lane in { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } {
+                        let conv_half = vec_extract(src_f16, lane) : bits<16>;
+                        let conv_single = fp_convert(conv_half) from bits<16> to bits<32> status(conv_step);
+                        let src = vec_insert(src, conv_single, lane);
+                        let conv_index = const lane : bits<64>;
+                        let conv_bits = binop lshr(mask, conv_index) : bits<64>;
+                        let conv_active = trunc(conv_bits) : bits<1>;
+                        let conv_invalid = binop and(conv_step, conv_invalid_bit) : bits<32>;
+                        let conv_kept = select(conv_active, conv_invalid, conv_none);
+                        let raised = binop or(raised, conv_kept) : bits<32>;
+                    }
+                } else {
+                    static if mvex_uint8 {
+                        let src_u8 = read operand 2 : bits<128>;
+                        let src_wide = vec_resize unsigned(src_u8) from(8) lanes(32, 16);
+                        let src = vec_int_to_fp unsigned(src_wide) lanes(32, 16);
+                    } else {
+                        static if mvex_uint16 {
+                            let src_u16 = read operand 2 : bits<256>;
+                            let src_wide = vec_resize unsigned(src_u16) from(16) lanes(32, 16);
+                            let src = vec_int_to_fp unsigned(src_wide) lanes(32, 16);
+                        } else {
+                            static if mvex_sint16 {
+                                let src_s16 = read operand 2 : bits<256>;
+                                let src_wide = vec_resize signed(src_s16) from(16) lanes(32, 16);
+                                let src = vec_int_to_fp signed(src_wide) lanes(32, 16);
+                            } else {
+                                let src = read operand 2 : bits<512>;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        static if mvex_eviction_hint {
+            let evict_address = effective_address operand 2;
+            opaque () = knc_eviction_hint(evict_address) : bits<1>;
+        }
+    } else {
+        let src_reg = read operand 2 : bits<512>;
+        let src = knc_swizzle32(src_reg);
+    }
+}
+
+// ── Element constants and helpers ────────────────────────────────────────
+
+// IEEE field masks for one `e`-bit element: `magnitude` (all but the sign),
+// `infinity` (exponent all ones), `quiet_bit` (first fraction bit), `sign`.
+fragment knc_fp_constants() -> (magnitude, infinity, quiet_bit, sign) {
+    static if f64 {
+        let magnitude = const 9223372036854775807 : bits<64>;
+        let infinity  = const 9218868437227405312 : bits<64>;
+        let quiet_bit = const 2251799813685248 : bits<64>;
+    } else {
+        let magnitude = const 2147483647 : bits<32>;
+        let infinity  = const 2139095040 : bits<32>;
+        let quiet_bit = const 4194304 : bits<32>;
+    }
+    let sign = unop not(magnitude) : bits<e>;
+}
+
+// Element `lane` of the write mask as `active`, and the lane's IEEE status
+// `step` kept only for an active lane (KNC ISA §2.1.2) and ORed into `raised`.
+fragment knc_gate_status(mask: value, step: value, no_status: value) -> (lane_index, kept) {
+    let lane_index = const lane : bits<64>;
+    let lane_bits = binop lshr(mask, lane_index) : bits<64>;
+    let active = trunc(lane_bits) : bits<1>;
+    let kept = select(active, step, no_status);
+}
+
+// ── Binary arithmetic ────────────────────────────────────────────────────
+
+// dst{k1} <- zmm2 OP Sf(zmm3/m) per element (KNC ISA VADDPS/VADDPD,
+// VSUBPS/VSUBPD, VMULPS/VMULPD, VSUBRPS/VSUBRPD, VADDNPS/VADDNPD), rounded
+// once in the static or MXCSR mode:
+// - `fsub` subtracts, `fmul` multiplies, otherwise adds;
+// - `reverse` (VSUBR*: "-zmm2 + tmpSrc3") computes tmpSrc3 - zmm2, the same
+//   IEEE value, sign of zero, and status as the negate-then-add;
+// - `negate` (VADDN*: "(-zmm2) + (-tmpSrc3)", "all the operations must be
+//   performed before rounding", Tables 6.1/6.2) flips both operand signs
+//   exactly and adds them, so an exact zero sum takes the rounding mode's
+//   sign rule on the negated operands.
+// The NaN result is selected explicitly from the sources in page order
+// (zmm2, then tmpSrc3; KNC ISA §4.6.1.2, Table 4.3), so a sign flip never
+// alters it and it does not depend on the operation's own operand order.
+template knc_fp_binary(e: width, n: width, f64: width, fsub: width, fmul: width, reverse: width, negate: width) {
+    let mask = read write_mask : bits<64>;
+    let no_status = const 0 : bits<32>;
+    let lhs = read operand 1 : bits<512>;
+    static if f64 {
+        let raised = const 0 : bits<32>;
+        let src = knc_s64_op2();
+    } else {
+        let (raised, src) = knc_sf32_op2(mask);
+    }
+    let (magnitude, infinity, quiet_bit, sign) = knc_fp_constants();
+    let result = const 0 : bits<512>;
+    static for lane in 0 .. n {
+        let a = vec_extract(lhs, lane) : bits<e>;
+        let b = vec_extract(src, lane) : bits<e>;
+        static if reverse {
+            let x = snapshot(b) : bits<e>;
+            let y = snapshot(a) : bits<e>;
+        } else {
+            static if negate {
+                let x = binop xor(a, sign) : bits<e>;
+                let y = binop xor(b, sign) : bits<e>;
+            } else {
+                let x = snapshot(a) : bits<e>;
+                let y = snapshot(b) : bits<e>;
+            }
+        }
+        static if has_embedded_rounding {
+            static if fmul {
+                let r = fp_binop_ex mul(x, y) : bits<e> round(embedded) status(step);
+            } else {
+                static if fsub {
+                    let r = fp_binop_ex sub(x, y) : bits<e> round(embedded) status(step);
+                } else {
+                    let r = fp_binop_ex add(x, y) : bits<e> round(embedded) status(step);
+                }
+            }
+        } else {
+            static if fmul {
+                let r = fp_binop_ex mul(x, y) : bits<e> round(control_reg MXCSR) status(step);
+            } else {
+                static if fsub {
+                    let r = fp_binop_ex sub(x, y) : bits<e> round(control_reg MXCSR) status(step);
+                } else {
+                    let r = fp_binop_ex add(x, y) : bits<e> round(control_reg MXCSR) status(step);
+                }
+            }
+        }
+        let (a_is_nan, a_quiet, b_is_nan, b_quiet) = knc_nan_sources2(a, magnitude, infinity, quiet_bit, b);
+        let r = select(b_is_nan, b_quiet, r);
+        let r = select(a_is_nan, a_quiet, r);
+        let result = vec_insert(result, r, lane);
+        let (lane_index, kept) = knc_gate_status(mask, step, no_status);
+        let raised = binop or(raised, kept) : bits<32>;
+    }
+    write masked operand 0 <- result lanes(e, n);
+    static if mvex_sae { } else { expand accumulate_mxcsr_status(raised); }
+    finish fallthrough;
+}
+
+// NaN classification of the sources `a` and `b` (and `c`, below): `*_is_nan`
+// and the quieted encoding `*_quiet`. Callers select the first NaN source in
+// page order (KNC ISA §4.6.1.2: "one of the input NaNs, quieted if it is an
+// SNaN ... the first NaN encountered when scanning the operands from left to
+// right"; Tables 4.3 and 4.4).
+fragment knc_nan_sources2(a: value, magnitude: value, infinity: value, quiet_bit: value, b: value) -> (a_is_nan, a_quiet, b_is_nan, b_quiet) {
+    let a_magnitude = binop and(a, magnitude) : bits<e>;
+    let a_is_nan = cmp ugt(a_magnitude, infinity);
+    let a_quiet = binop or(a, quiet_bit) : bits<e>;
+    let b_magnitude = binop and(b, magnitude) : bits<e>;
+    let b_is_nan = cmp ugt(b_magnitude, infinity);
+    let b_quiet = binop or(b, quiet_bit) : bits<e>;
+}
+
+fragment knc_nan_source_c(c: value, magnitude: value, infinity: value, quiet_bit: value) -> (c_is_nan, c_quiet) {
+    let c_magnitude = binop and(c, magnitude) : bits<e>;
+    let c_is_nan = cmp ugt(c_magnitude, infinity);
+    let c_quiet = binop or(c, quiet_bit) : bits<e>;
+}
+
+// VADDSETSPS (KNC ISA Chapter 6): zmm1{k1} <- zmm2 + Sf32(zmm3/m), and
+// k1[n] <- the sign bit of the rounded sum for each enabled element n
+// ("the sign bit of the final result ... as opposed to the result of
+// comparison with zero"); disabled elements of zmm1 and k1 keep their value,
+// and a disabled k1 bit is 0 by definition. The k1 result is the 16-bit mask
+// zero-extended into the 64-bit k cell. Without a write mask (k0) the
+// instruction is #UD.
+template knc_fp_addsets() {
+    static if has_write_mask {
+        let mask = read write_mask : bits<64>;
+        let no_status = const 0 : bits<32>;
+        let lhs = read operand 1 : bits<512>;
+        let (raised, src) = knc_sf32_op2(mask);
+        let result = const 0 : bits<512>;
+        let signs = const 0 : bits<64>;
+        let sign_shift = const 31 : bits<32>;
+        static for lane in 0 .. 16 {
+            let a = vec_extract(lhs, lane) : bits<32>;
+            let b = vec_extract(src, lane) : bits<32>;
+            static if has_embedded_rounding {
+                let r = fp_binop_ex add(a, b) : bits<32> round(embedded) status(step);
+            } else {
+                let r = fp_binop_ex add(a, b) : bits<32> round(control_reg MXCSR) status(step);
+            }
+            let result = vec_insert(result, r, lane);
+            let (lane_index, kept) = knc_gate_status(mask, step, no_status);
+            let raised = binop or(raised, kept) : bits<32>;
+            let r_sign = binop lshr(r, sign_shift) : bits<32>;
+            let r_sign = zext(r_sign) : bits<64>;
+            let r_sign = binop shl(r_sign, lane_index) : bits<64>;
+            let signs = binop or(signs, r_sign) : bits<64>;
+        }
+        write masked operand 0 <- result lanes(32, 16);
+        let low_mask = const 65535 : bits<64>;
+        let live = binop and(mask, low_mask) : bits<64>;
+        let signs = binop and(signs, live) : bits<64>;
+        write write_mask <- signs : bits<64>;
+        static if mvex_sae { } else { expand accumulate_mxcsr_status(raised); }
+        finish fallthrough;
+    } else {
+        fault KNC_NO_WRITE_MASK;
+    }
+}
+
+// ── Fused multiply-add ───────────────────────────────────────────────────
+
+// dst{k1} <- ±(a × b) ± c per element with one rounding (KNC ISA
+// VFMADD/VFMSUB/VFNMADD/VFNMSUB{132,213,231}PS/PD: "Intermediate values are
+// calculated to infinite precision", §4.6.1.3). The operand roles follow the
+// page: 132 = zmm1 × Sf(zmm3/m) + zmm2, 213 = zmm2 × zmm1 + Sf(zmm3/m),
+// 231 = zmm2 × Sf(zmm3/m) + zmm1. `nprod` negates the product (VFNM*) by
+// flipping the multiplicand's sign, `nadd` negates the addend (V*SUB*);
+// both are exact sign flips inside the single rounding, so the §4.6.1.3
+// exact-zero sign rule applies to ±(a × b) ± c as written.
+template knc_fp_fma(e: width, n: width, f64: width, o132: width, o213: width, nprod: width, nadd: width) {
+    let mask = read write_mask : bits<64>;
+    let no_status = const 0 : bits<32>;
+    let dst = read operand 0 : bits<512>;
+    let lhs = read operand 1 : bits<512>;
+    static if f64 {
+        let raised = const 0 : bits<32>;
+        let src = knc_s64_op2();
+    } else {
+        let (raised, src) = knc_sf32_op2(mask);
+    }
+    let (magnitude, infinity, quiet_bit, sign) = knc_fp_constants();
+    let result = const 0 : bits<512>;
+    static for lane in 0 .. n {
+        static if o132 {
+            let a = vec_extract(dst, lane) : bits<e>;
+            let b = vec_extract(src, lane) : bits<e>;
+            let c = vec_extract(lhs, lane) : bits<e>;
+        } else {
+            static if o213 {
+                let a = vec_extract(lhs, lane) : bits<e>;
+                let b = vec_extract(dst, lane) : bits<e>;
+                let c = vec_extract(src, lane) : bits<e>;
+            } else {
+                let a = vec_extract(lhs, lane) : bits<e>;
+                let b = vec_extract(src, lane) : bits<e>;
+                let c = vec_extract(dst, lane) : bits<e>;
+            }
+        }
+        static if nprod {
+            let x = binop xor(a, sign) : bits<e>;
+        } else {
+            let x = snapshot(a) : bits<e>;
+        }
+        static if nadd {
+            let z = binop xor(c, sign) : bits<e>;
+        } else {
+            let z = snapshot(c) : bits<e>;
+        }
+        static if has_embedded_rounding {
+            let r = fp_fma_ex(x, b, z) : bits<e> round(embedded) status(step);
+        } else {
+            let r = fp_fma_ex(x, b, z) : bits<e> round(control_reg MXCSR) status(step);
+        }
+        let (a_is_nan, a_quiet, b_is_nan, b_quiet) = knc_nan_sources2(a, magnitude, infinity, quiet_bit, b);
+        let (c_is_nan, c_quiet) = knc_nan_source_c(c, magnitude, infinity, quiet_bit);
+        let r = select(c_is_nan, c_quiet, r);
+        let r = select(b_is_nan, b_quiet, r);
+        let r = select(a_is_nan, a_quiet, r);
+        let result = vec_insert(result, r, lane);
+        let (lane_index, kept) = knc_gate_status(mask, step, no_status);
+        let raised = binop or(raised, kept) : bits<32>;
+    }
+    write masked operand 0 <- result lanes(e, n);
+    static if mvex_sae { } else { expand accumulate_mxcsr_status(raised); }
+    finish fallthrough;
+}
+
+// VFMADD233PS (KNC ISA Chapter 6): for element n of block base = n & ~3,
+// zmm1[n] <- zmm2[n] × t3[base + 1] + t3[base] with one rounding, where t3 is
+// zmm3 (no swizzle), or memory full or {4to16} (no other broadcast or
+// conversion; the decoder rejects the reserved selectors). Table 4.4 note a:
+// the NaN order is zmm2, the scale t3[base + 1], then the bias t3[base].
+template knc_fp_fma233() {
+    let mask = read write_mask : bits<64>;
+    let raised = const 0 : bits<32>;
+    let no_status = const 0 : bits<32>;
+    let lhs = read operand 1 : bits<512>;
+    static if operand_is_memory(2) {
+        static if mvex_broadcast_4 {
+            let src_b4 = read operand 2 : bits<128>;
+            let src = vec_broadcast(src_b4) lanes(128, 4);
+        } else {
+            let src = read operand 2 : bits<512>;
+        }
+        static if mvex_eviction_hint {
+            let evict_address = effective_address operand 2;
+            opaque () = knc_eviction_hint(evict_address) : bits<1>;
+        }
+    } else {
+        let src = read operand 2 : bits<512>;
+    }
+    let magnitude = const 2147483647 : bits<32>;
+    let infinity  = const 2139095040 : bits<32>;
+    let quiet_bit = const 4194304 : bits<32>;
+    let result = const 0 : bits<512>;
+    static for lane in 0 .. 16 {
+        let a = vec_extract(lhs, lane) : bits<32>;
+        let b = vec_extract(src, add(sub(lane, and(lane, 3)), 1)) : bits<32>;
+        let c = vec_extract(src, sub(lane, and(lane, 3))) : bits<32>;
+        static if has_embedded_rounding {
+            let r = fp_fma_ex(a, b, c) : bits<32> round(embedded) status(step);
+        } else {
+            let r = fp_fma_ex(a, b, c) : bits<32> round(control_reg MXCSR) status(step);
+        }
+        let c_magnitude = binop and(c, magnitude) : bits<32>;
+        let c_is_nan = cmp ugt(c_magnitude, infinity);
+        let c_quiet = binop or(c, quiet_bit) : bits<32>;
+        let r = select(c_is_nan, c_quiet, r);
+        let b_magnitude = binop and(b, magnitude) : bits<32>;
+        let b_is_nan = cmp ugt(b_magnitude, infinity);
+        let b_quiet = binop or(b, quiet_bit) : bits<32>;
+        let r = select(b_is_nan, b_quiet, r);
+        let a_magnitude = binop and(a, magnitude) : bits<32>;
+        let a_is_nan = cmp ugt(a_magnitude, infinity);
+        let a_quiet = binop or(a, quiet_bit) : bits<32>;
+        let r = select(a_is_nan, a_quiet, r);
+        let result = vec_insert(result, r, lane);
+        let (lane_index, kept) = knc_gate_status(mask, step, no_status);
+        let raised = binop or(raised, kept) : bits<32>;
+    }
+    write masked operand 0 <- result lanes(32, 16);
+    static if mvex_sae { } else { expand accumulate_mxcsr_status(raised); }
+    finish fallthrough;
+}
+
+// ── Blend ────────────────────────────────────────────────────────────────
+
+// VBLENDMPS/VBLENDMPD (KNC ISA Chapter 6): k1 is an element selector, not a
+// write mask: zmm1[n] <- k1[n] ? Sf(zmm3/m)[n] : zmm2[n] for every element,
+// all of Sf(zmm3/m) when k1 is k0 ("or *no write-mask*"). The operation
+// raises nothing; the source up-conversion runs on the whole operand before
+// the selection, so a {float16} sNaN in any element raises Invalid (Table
+// C.3: vblendmps #I Yconv; Table C.2), and only that path touches MXCSR.
+template knc_fp_blend(e: width, n: width, f64: width) {
+    let selector = read write_mask : bits<64>;
+    let lhs = read operand 1 : bits<512>;
+    static if f64 {
+        let src = knc_s64_op2();
+    } else {
+        let mask = const 0 : bits<64>;
+        let mask = unop not(mask) : bits<64>;
+        let (raised, src) = knc_sf32_op2(mask);
+    }
+    let result = const 0 : bits<512>;
+    static for lane in 0 .. n {
+        let a = vec_extract(lhs, lane) : bits<e>;
+        let b = vec_extract(src, lane) : bits<e>;
+        let lane_index = const lane : bits<64>;
+        let lane_bits = binop lshr(selector, lane_index) : bits<64>;
+        let take_source = trunc(lane_bits) : bits<1>;
+        let r = select(take_source, b, a);
+        let result = vec_insert(result, r, lane);
+    }
+    write operand 0 <- result;
+    static if f64 { } else {
+        static if mvex_float16 {
+            expand accumulate_mxcsr_status(raised);
+        }
+    }
+    finish fallthrough;
+}
+
+// ── Compare ──────────────────────────────────────────────────────────────
+
+// VCMPPS/VCMPPD (KNC ISA Chapter 6, Table 6.3 and "Immediate Format"):
+// k2[n] <- k1[n] ? (zmm1[n] OP Sf(zmm2/m)[n]) : 0 for n < N, k2 bits N..15
+// zero, OP selected by IMM8[2:0] (higher immediate bits are not read): eq,
+// lt, le, unord, neq, nlt, nle, ord. A NaN operand makes eq/lt/le/ord false
+// and unord/neq/nlt/nle true. lt/le/nlt/nle signal Invalid on a QNaN as well
+// as an SNaN; eq/unord/neq/ord signal it on an SNaN only. Denormal is raised
+// by the comparison (Table C.3: #I Yboth, #D Yoper) unless DAZ. A disabled
+// element neither compares nor raises. {sae} (register MVEX.EH = 1,
+// SSS[2] = 1) suppresses every flag.
+template knc_fp_cmp(e: width, n: width, f64: width) {
+    let mask = read write_mask : bits<64>;
+    let no_status = const 0 : bits<32>;
+    let lhs = read operand 1 : bits<512>;
+    static if f64 {
+        let raised = const 0 : bits<32>;
+        let src = knc_s64_op2();
+    } else {
+        let (raised, src) = knc_sf32_op2(mask);
+    }
+    let result = const 0 : bits<64>;
+    static for lane in 0 .. n {
+        let a = vec_extract(lhs, lane) : bits<e>;
+        let b = vec_extract(src, lane) : bits<e>;
+        static if operand_imm_bit(3, 2) {
+            static if operand_imm_bit(3, 1) {
+                static if operand_imm_bit(3, 0) {
+                    let predicate = fp_compare ord(a, b) : bits<e> status(step);
+                } else {
+                    let predicate = fp_compare ole(a, b) : bits<e> status(step);
+                    let unordered = fp_compare uno(a, b) : bits<e> status(step_uno);
+                    let step = binop or(step, step_uno) : bits<32>;
+                    let any_nan = zext(unordered) : bits<32>;
+                    let step = binop or(step, any_nan) : bits<32>;
+                    let predicate = unop not(predicate) : bits<1>;
+                }
+            } else {
+                static if operand_imm_bit(3, 0) {
+                    let predicate = fp_compare olt(a, b) : bits<e> status(step);
+                    let unordered = fp_compare uno(a, b) : bits<e> status(step_uno);
+                    let step = binop or(step, step_uno) : bits<32>;
+                    let any_nan = zext(unordered) : bits<32>;
+                    let step = binop or(step, any_nan) : bits<32>;
+                    let predicate = unop not(predicate) : bits<1>;
+                } else {
+                    let predicate = fp_compare une(a, b) : bits<e> status(step);
+                }
+            }
+        } else {
+            static if operand_imm_bit(3, 1) {
+                static if operand_imm_bit(3, 0) {
+                    let predicate = fp_compare uno(a, b) : bits<e> status(step);
+                } else {
+                    let predicate = fp_compare ole(a, b) : bits<e> status(step);
+                    let unordered = fp_compare uno(a, b) : bits<e> status(step_uno);
+                    let step = binop or(step, step_uno) : bits<32>;
+                    let any_nan = zext(unordered) : bits<32>;
+                    let step = binop or(step, any_nan) : bits<32>;
+                }
+            } else {
+                static if operand_imm_bit(3, 0) {
+                    let predicate = fp_compare olt(a, b) : bits<e> status(step);
+                    let unordered = fp_compare uno(a, b) : bits<e> status(step_uno);
+                    let step = binop or(step, step_uno) : bits<32>;
+                    let any_nan = zext(unordered) : bits<32>;
+                    let step = binop or(step, any_nan) : bits<32>;
+                } else {
+                    let predicate = fp_compare oeq(a, b) : bits<e> status(step);
+                }
+            }
+        }
+        let (lane_index, kept) = knc_gate_status(mask, step, no_status);
+        let raised = binop or(raised, kept) : bits<32>;
+        let bit = zext(predicate) : bits<64>;
+        let bit = binop shl(bit, lane_index) : bits<64>;
+        let result = binop or(result, bit) : bits<64>;
+    }
+    // Disabled elements write 0 (the k1 = k0 form reads all ones).
+    let result = binop and(result, mask) : bits<64>;
+    write operand 0 <- result;
+    static if mvex_sae { } else { expand accumulate_mxcsr_status(raised); }
+    finish fallthrough;
+}
+
+program KNC_VADDPS route "KNC_VADDPS" = knc_fp_binary(32, 16, 0, 0, 0, 0, 0);
+program KNC_VADDPD route "KNC_VADDPD" = knc_fp_binary(64, 8, 1, 0, 0, 0, 0);
+program KNC_VSUBPS route "KNC_VSUBPS" = knc_fp_binary(32, 16, 0, 1, 0, 0, 0);
+program KNC_VSUBPD route "KNC_VSUBPD" = knc_fp_binary(64, 8, 1, 1, 0, 0, 0);
+program KNC_VSUBRPS route "KNC_VSUBRPS" = knc_fp_binary(32, 16, 0, 1, 0, 1, 0);
+program KNC_VSUBRPD route "KNC_VSUBRPD" = knc_fp_binary(64, 8, 1, 1, 0, 1, 0);
+program KNC_VMULPS route "KNC_VMULPS" = knc_fp_binary(32, 16, 0, 0, 1, 0, 0);
+program KNC_VMULPD route "KNC_VMULPD" = knc_fp_binary(64, 8, 1, 0, 1, 0, 0);
+program KNC_VADDNPS route "KNC_VADDNPS" = knc_fp_binary(32, 16, 0, 0, 0, 0, 1);
+program KNC_VADDNPD route "KNC_VADDNPD" = knc_fp_binary(64, 8, 1, 0, 0, 0, 1);
+program KNC_VADDSETSPS route "KNC_VADDSETSPS" = knc_fp_addsets();
+
+program KNC_VFMADD132PS route "KNC_VFMADD132PS" = knc_fp_fma(32, 16, 0, 1, 0, 0, 0);
+program KNC_VFMADD132PD route "KNC_VFMADD132PD" = knc_fp_fma(64, 8, 1, 1, 0, 0, 0);
+program KNC_VFMADD213PS route "KNC_VFMADD213PS" = knc_fp_fma(32, 16, 0, 0, 1, 0, 0);
+program KNC_VFMADD213PD route "KNC_VFMADD213PD" = knc_fp_fma(64, 8, 1, 0, 1, 0, 0);
+program KNC_VFMADD231PS route "KNC_VFMADD231PS" = knc_fp_fma(32, 16, 0, 0, 0, 0, 0);
+program KNC_VFMADD231PD route "KNC_VFMADD231PD" = knc_fp_fma(64, 8, 1, 0, 0, 0, 0);
+program KNC_VFMSUB132PS route "KNC_VFMSUB132PS" = knc_fp_fma(32, 16, 0, 1, 0, 0, 1);
+program KNC_VFMSUB132PD route "KNC_VFMSUB132PD" = knc_fp_fma(64, 8, 1, 1, 0, 0, 1);
+program KNC_VFMSUB213PS route "KNC_VFMSUB213PS" = knc_fp_fma(32, 16, 0, 0, 1, 0, 1);
+program KNC_VFMSUB213PD route "KNC_VFMSUB213PD" = knc_fp_fma(64, 8, 1, 0, 1, 0, 1);
+program KNC_VFMSUB231PS route "KNC_VFMSUB231PS" = knc_fp_fma(32, 16, 0, 0, 0, 0, 1);
+program KNC_VFMSUB231PD route "KNC_VFMSUB231PD" = knc_fp_fma(64, 8, 1, 0, 0, 0, 1);
+program KNC_VFNMADD132PS route "KNC_VFNMADD132PS" = knc_fp_fma(32, 16, 0, 1, 0, 1, 0);
+program KNC_VFNMADD132PD route "KNC_VFNMADD132PD" = knc_fp_fma(64, 8, 1, 1, 0, 1, 0);
+program KNC_VFNMADD213PS route "KNC_VFNMADD213PS" = knc_fp_fma(32, 16, 0, 0, 1, 1, 0);
+program KNC_VFNMADD213PD route "KNC_VFNMADD213PD" = knc_fp_fma(64, 8, 1, 0, 1, 1, 0);
+program KNC_VFNMADD231PS route "KNC_VFNMADD231PS" = knc_fp_fma(32, 16, 0, 0, 0, 1, 0);
+program KNC_VFNMADD231PD route "KNC_VFNMADD231PD" = knc_fp_fma(64, 8, 1, 0, 0, 1, 0);
+program KNC_VFNMSUB132PS route "KNC_VFNMSUB132PS" = knc_fp_fma(32, 16, 0, 1, 0, 1, 1);
+program KNC_VFNMSUB132PD route "KNC_VFNMSUB132PD" = knc_fp_fma(64, 8, 1, 1, 0, 1, 1);
+program KNC_VFNMSUB213PS route "KNC_VFNMSUB213PS" = knc_fp_fma(32, 16, 0, 0, 1, 1, 1);
+program KNC_VFNMSUB213PD route "KNC_VFNMSUB213PD" = knc_fp_fma(64, 8, 1, 0, 1, 1, 1);
+program KNC_VFNMSUB231PS route "KNC_VFNMSUB231PS" = knc_fp_fma(32, 16, 0, 0, 0, 1, 1);
+program KNC_VFNMSUB231PD route "KNC_VFNMSUB231PD" = knc_fp_fma(64, 8, 1, 0, 0, 1, 1);
+program KNC_VFMADD233PS route "KNC_VFMADD233PS" = knc_fp_fma233();
+
+program KNC_VBLENDMPS route "KNC_VBLENDMPS" = knc_fp_blend(32, 16, 0);
+program KNC_VBLENDMPD route "KNC_VBLENDMPD" = knc_fp_blend(64, 8, 1);
+
+program KNC_VCMPPS route "KNC_VCMPPS" = knc_fp_cmp(32, 16, 0);
+program KNC_VCMPPD route "KNC_VCMPPD" = knc_fp_cmp(64, 8, 1);
+
+// ── Machine-code forms (KNC; 64-bit only, 16-bit k write masks, no {z}) ──
+// Each form's `mvex` fields list the MVEX.SSS memory conversions it admits
+// (with the width of the memory access each performs), its register
+// swizzles, and what MVEX.EH means on memory (KNC ISA reference, MVEX
+// SSS/EH tables); the programs select the transform from the decoded
+// instruction.
+
+form VADDPS_ZMM_K1_ZMM_ZMMMT for KNC_VADDPS {
+    decoder "MVEX_Vaddps_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VADDPD_ZMM_K1_ZMM_ZMMMT for KNC_VADDPD {
+    decoder "MVEX_Vaddpd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VMULPS_ZMM_K1_ZMM_ZMMMT for KNC_VMULPS {
+    decoder "MVEX_Vmulps_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VMULPD_ZMM_K1_ZMM_ZMMMT for KNC_VMULPD {
+    decoder "MVEX_Vmulpd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VSUBPS_ZMM_K1_ZMM_ZMMMT for KNC_VSUBPS {
+    decoder "MVEX_Vsubps_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VSUBPD_ZMM_K1_ZMM_ZMMMT for KNC_VSUBPD {
+    decoder "MVEX_Vsubpd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VCMPPS_KR_K1_ZMM_ZMMMT_IMM8 for KNC_VCMPPS {
+    decoder "MVEX_Vcmpps_kr_k1_zmm_zmmmt_imm8";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg mask : bits<16>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VCMPPD_KR_K1_ZMM_ZMMMT_IMM8 for KNC_VCMPPD {
+    decoder "MVEX_Vcmppd_kr_k1_zmm_zmmmt_imm8";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg mask : bits<16>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    operand 3 read imm any : bits<8>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VADDNPS_ZMM_K1_ZMM_ZMMMT for KNC_VADDNPS {
+    decoder "MVEX_Vaddnps_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VADDNPD_ZMM_K1_ZMM_ZMMMT for KNC_VADDNPD {
+    decoder "MVEX_Vaddnpd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VBLENDMPS_ZMM_K1_ZMM_ZMMMT for KNC_VBLENDMPS {
+    decoder "MVEX_Vblendmps_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VBLENDMPD_ZMM_K1_ZMM_ZMMMT for KNC_VBLENDMPD {
+    decoder "MVEX_Vblendmpd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    memory operand 2 read may_fault may_alias nonatomic;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VSUBRPS_ZMM_K1_ZMM_ZMMMT for KNC_VSUBRPS {
+    decoder "MVEX_Vsubrps_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VSUBRPD_ZMM_K1_ZMM_ZMMMT for KNC_VSUBRPD {
+    decoder "MVEX_Vsubrpd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VFMADD132PS_ZMM_K1_ZMM_ZMMMT for KNC_VFMADD132PS {
+    decoder "MVEX_Vfmadd132ps_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VFMADD132PD_ZMM_K1_ZMM_ZMMMT for KNC_VFMADD132PD {
+    decoder "MVEX_Vfmadd132pd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VFMSUB132PS_ZMM_K1_ZMM_ZMMMT for KNC_VFMSUB132PS {
+    decoder "MVEX_Vfmsub132ps_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VFMSUB132PD_ZMM_K1_ZMM_ZMMMT for KNC_VFMSUB132PD {
+    decoder "MVEX_Vfmsub132pd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VFNMADD132PS_ZMM_K1_ZMM_ZMMMT for KNC_VFNMADD132PS {
+    decoder "MVEX_Vfnmadd132ps_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VFNMADD132PD_ZMM_K1_ZMM_ZMMMT for KNC_VFNMADD132PD {
+    decoder "MVEX_Vfnmadd132pd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VFNMSUB132PS_ZMM_K1_ZMM_ZMMMT for KNC_VFNMSUB132PS {
+    decoder "MVEX_Vfnmsub132ps_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VFNMSUB132PD_ZMM_K1_ZMM_ZMMMT for KNC_VFNMSUB132PD {
+    decoder "MVEX_Vfnmsub132pd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VFMADD233PS_ZMM_K1_ZMM_ZMMMT for KNC_VFMADD233PS {
+    decoder "MVEX_Vfmadd233ps_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_4 bits<128>) swizzle(dcba);
+    mvex eviction_hint optional;
+}
+form VFMADD213PS_ZMM_K1_ZMM_ZMMMT for KNC_VFMADD213PS {
+    decoder "MVEX_Vfmadd213ps_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VFMADD213PD_ZMM_K1_ZMM_ZMMMT for KNC_VFMADD213PD {
+    decoder "MVEX_Vfmadd213pd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VFMSUB213PS_ZMM_K1_ZMM_ZMMMT for KNC_VFMSUB213PS {
+    decoder "MVEX_Vfmsub213ps_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VFMSUB213PD_ZMM_K1_ZMM_ZMMMT for KNC_VFMSUB213PD {
+    decoder "MVEX_Vfmsub213pd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VFNMADD213PS_ZMM_K1_ZMM_ZMMMT for KNC_VFNMADD213PS {
+    decoder "MVEX_Vfnmadd213ps_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VFNMADD213PD_ZMM_K1_ZMM_ZMMMT for KNC_VFNMADD213PD {
+    decoder "MVEX_Vfnmadd213pd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VFNMSUB213PS_ZMM_K1_ZMM_ZMMMT for KNC_VFNMSUB213PS {
+    decoder "MVEX_Vfnmsub213ps_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VFNMSUB213PD_ZMM_K1_ZMM_ZMMMT for KNC_VFNMSUB213PD {
+    decoder "MVEX_Vfnmsub213pd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VFMADD231PS_ZMM_K1_ZMM_ZMMMT for KNC_VFMADD231PS {
+    decoder "MVEX_Vfmadd231ps_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VFMADD231PD_ZMM_K1_ZMM_ZMMMT for KNC_VFMADD231PD {
+    decoder "MVEX_Vfmadd231pd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VFMSUB231PS_ZMM_K1_ZMM_ZMMMT for KNC_VFMSUB231PS {
+    decoder "MVEX_Vfmsub231ps_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VFMSUB231PD_ZMM_K1_ZMM_ZMMMT for KNC_VFMSUB231PD {
+    decoder "MVEX_Vfmsub231pd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VFNMADD231PS_ZMM_K1_ZMM_ZMMMT for KNC_VFNMADD231PS {
+    decoder "MVEX_Vfnmadd231ps_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VFNMADD231PD_ZMM_K1_ZMM_ZMMMT for KNC_VFNMADD231PD {
+    decoder "MVEX_Vfnmadd231pd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VFNMSUB231PS_ZMM_K1_ZMM_ZMMMT for KNC_VFNMSUB231PS {
+    decoder "MVEX_Vfnmsub231ps_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VFNMSUB231PD_ZMM_K1_ZMM_ZMMMT for KNC_VFNMSUB231PD {
+    decoder "MVEX_Vfnmsub231pd_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<64>, broadcast_4 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}
+form VADDSETSPS_ZMM_K1_ZMM_ZMMMT for KNC_VADDSETSPS {
+    decoder "MVEX_Vaddsetsps_zmm_k1_zmm_zmmmt";
+    family mvex;
+    modes(64);
+    features(knc);
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<16> optional zeroing forbidden;
+    sae optional;
+    rounding(nearest, down, up, zero);
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read_write system : bits<32>;
+    mvex operand 2 convert(none bits<512>, broadcast_1 bits<32>, broadcast_4 bits<128>, float16 bits<256>, uint8 bits<128>, sint8 bits<128>, uint16 bits<256>, sint16 bits<256>) swizzle(dcba, cdab, badc, dacb, aaaa, bbbb, cccc, dddd);
+    mvex eviction_hint optional;
+}

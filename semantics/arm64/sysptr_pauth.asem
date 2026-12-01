@@ -1,0 +1,714 @@
+language asem 1.0;
+module arm64.sysptr_pauth;
+import "registers.asem";
+
+// Pointer authentication (FEAT_PAuth/PAuth2/FPAC/PAuth_LR): PAC*/AUT*/XPAC*,
+// PACGA, PACM, the authenticated branches BRA*/BLRA*/RETA*, ERETA* and the
+// authenticated loads LDRAA/LDRAB.
+//
+// The cryptographic value is ComputePAC as plain integer dataflow over both
+// QARMA5 and QARMA3; the guest selects the implemented algorithm (or the
+// implementation-defined PACIMP primitive). Guest state supplies the keys, the
+// exact address-range masks and the control policy through one context
+// binding; it never returns a PAC, an authenticated pointer or a complete
+// instruction value.
+//
+// Operands (built by `archsem_arm64::pauth::operands`): pointer, modifier,
+// encoding word, secondary input (X15/X16 for the 1716/LR-modifier forms);
+// PACGA prepends Xd, LDRA* prepends Xt and appends the memory operand.
+// `archsem_arm64::pauth` selects the route from the decoded form.
+
+register PACM = system 1283 arch 1;
+
+// ---------------------------------------------------------------- QARMA
+
+// QARMA-64 S-boxes (sigma1 and its inverse for QARMA5; the involutory
+// sigma2 for QARMA3), the cell shuffle tau and its inverse, the tweak cell
+// permutation h and its inverse, and the tweak cells the omega LFSR updates.
+table qarma5_sbox : bits<4> = { 11, 6, 8, 15, 12, 0, 9, 14, 3, 7, 4, 5, 13, 2, 1, 10 };
+table qarma5_sbox_inverse : bits<4> = { 5, 14, 13, 8, 10, 11, 1, 9, 2, 6, 15, 0, 4, 12, 7, 3 };
+table qarma3_sbox : bits<4> = { 10, 13, 14, 6, 15, 7, 3, 5, 9, 8, 0, 12, 11, 1, 2, 4 };
+table cell_shuffle : bits<4> = { 13, 6, 11, 0, 7, 12, 1, 10, 8, 3, 14, 5, 2, 9, 4, 15 };
+table cell_shuffle_inverse : bits<4> = { 3, 6, 12, 9, 14, 11, 1, 4, 8, 13, 7, 2, 5, 0, 10, 15 };
+table tweak_shuffle : bits<4> = { 4, 5, 6, 7, 11, 2, 3, 8, 12, 13, 14, 15, 0, 1, 10, 9 };
+table tweak_shuffle_inverse : bits<4> = { 12, 13, 5, 6, 0, 1, 2, 3, 7, 15, 14, 4, 8, 9, 10, 11 };
+table tweak_lfsr_cells : bits<1> = { 0, 0, 1, 0, 1, 0, 0, 1, 0, 0, 0, 1, 1, 0, 1, 1 };
+table tweak_lfsr_inverse_cells : bits<1> = { 1, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1, 1, 0, 0, 0, 1 };
+
+// omega: (b3 b2 b1 b0) -> (b0^b1 b3 b2 b1).
+fragment tweak_lfsr(cell: inout bits<4>) {
+    let one = const 1 : bits<4>;
+    let shifted = binop lshr(cell, one) : bits<4>;
+    let feedback = binop xor(cell, shifted) : bits<4>;
+    let feedback = binop and(feedback, one) : bits<4>;
+    let three = const 3 : bits<4>;
+    let feedback = binop shl(feedback, three) : bits<4>;
+    let cell = binop or(shifted, feedback) : bits<4>;
+}
+
+// omega^-1: (b3 b2 b1 b0) -> (b2 b1 b0 b3^b0).
+fragment tweak_lfsr_inverse(cell: inout bits<4>) {
+    let one = const 1 : bits<4>;
+    let shifted = binop shl(cell, one) : bits<4>;
+    let three = const 3 : bits<4>;
+    let feedback = binop lshr(cell, three) : bits<4>;
+    let feedback = binop xor(cell, feedback) : bits<4>;
+    let one = const 1 : bits<4>;
+    let feedback = binop and(feedback, one) : bits<4>;
+    let cell = binop or(shifted, feedback) : bits<4>;
+}
+
+// Cell `to` of `dst` takes cell `from` of `src`, optionally through an LFSR.
+fragment move_cell(dst: inout bits<64>, src: bits<64>, from: const, to: const, lfsr: const, inverse: const) {
+    let cell = vec_extract(src, from) : bits<4>;
+    static if lfsr {
+        static if inverse {
+            expand tweak_lfsr_inverse(inout cell);
+        } else {
+            expand tweak_lfsr(inout cell);
+        }
+    }
+    let dst = vec_insert(dst, cell, to);
+}
+
+// tau / tau^-1 on the state.
+fragment shuffle_cells(state: inout bits<64>) {
+    let shuffled = const 0 : bits<64>;
+    static for to in {0 .. 16} {
+        expand move_cell(inout shuffled, state, table_at(cell_shuffle, to), to, 0, 0);
+    }
+    let state = snapshot(shuffled) : bits<64>;
+}
+
+fragment unshuffle_cells(state: inout bits<64>) {
+    let shuffled = const 0 : bits<64>;
+    static for to in {0 .. 16} {
+        expand move_cell(inout shuffled, state, table_at(cell_shuffle_inverse, to), to, 0, 0);
+    }
+    let state = snapshot(shuffled) : bits<64>;
+}
+
+// Tweak update: h, then omega on cells 2, 4, 7, 11, 12, 14 and 15.
+fragment update_tweak(tweak: inout bits<64>) {
+    let shuffled = const 0 : bits<64>;
+    static for to in {0 .. 16} {
+        expand move_cell(inout shuffled, tweak, table_at(tweak_shuffle, to), to, table_at(tweak_lfsr_cells, to), 0);
+    }
+    let tweak = snapshot(shuffled) : bits<64>;
+}
+
+// Inverse tweak update: h^-1, then omega^-1 on cells 0, 6, 8, 9, 10, 11, 15.
+fragment revert_tweak(tweak: inout bits<64>) {
+    let shuffled = const 0 : bits<64>;
+    static for to in {0 .. 16} {
+        expand move_cell(inout shuffled, tweak, table_at(tweak_shuffle_inverse, to), to, table_at(tweak_lfsr_inverse_cells, to), 1);
+    }
+    let tweak = snapshot(shuffled) : bits<64>;
+}
+
+// MixColumns with the circulant matrix (0, rho, rho^2, rho): each output cell
+// XORs three rotated cells of its column.
+fragment mix_term(sum: inout bits<4>, state: bits<64>, lane: const, rotation: const) {
+    let cell = vec_extract(state, lane) : bits<4>;
+    let amount = const rotation : bits<4>;
+    let cell = binop rol(cell, amount) : bits<4>;
+    let sum = binop xor(sum, cell) : bits<4>;
+}
+
+fragment mix_cell(mixed: inout bits<64>, state: bits<64>, to: const, l0: const, r0: const, l1: const, r1: const, l2: const, r2: const) {
+    let sum = const 0 : bits<4>;
+    expand mix_term(inout sum, state, l0, r0);
+    expand mix_term(inout sum, state, l1, r1);
+    expand mix_term(inout sum, state, l2, r2);
+    let mixed = vec_insert(mixed, sum, to);
+}
+
+fragment mix_columns(state: inout bits<64>) {
+    let mixed = const 0 : bits<64>;
+    expand mix_cell(inout mixed, state, 0, 12, 1, 8, 2, 4, 1);
+    expand mix_cell(inout mixed, state, 4, 12, 2, 8, 1, 0, 1);
+    expand mix_cell(inout mixed, state, 8, 12, 1, 4, 1, 0, 2);
+    expand mix_cell(inout mixed, state, 12, 8, 1, 4, 2, 0, 1);
+    expand mix_cell(inout mixed, state, 1, 13, 1, 9, 2, 5, 1);
+    expand mix_cell(inout mixed, state, 5, 13, 2, 9, 1, 1, 1);
+    expand mix_cell(inout mixed, state, 9, 13, 1, 5, 1, 1, 2);
+    expand mix_cell(inout mixed, state, 13, 9, 1, 5, 2, 1, 1);
+    expand mix_cell(inout mixed, state, 2, 14, 1, 10, 2, 6, 1);
+    expand mix_cell(inout mixed, state, 6, 14, 2, 10, 1, 2, 1);
+    expand mix_cell(inout mixed, state, 10, 14, 1, 6, 1, 2, 2);
+    expand mix_cell(inout mixed, state, 14, 10, 1, 6, 2, 2, 1);
+    expand mix_cell(inout mixed, state, 3, 15, 1, 11, 2, 7, 1);
+    expand mix_cell(inout mixed, state, 7, 15, 2, 11, 1, 3, 1);
+    expand mix_cell(inout mixed, state, 11, 15, 1, 7, 1, 3, 2);
+    expand mix_cell(inout mixed, state, 15, 11, 1, 7, 2, 3, 1);
+    let state = snapshot(mixed) : bits<64>;
+}
+
+// The S-box layer: sigma1 (or its inverse) for QARMA5, sigma2 for QARMA3.
+fragment substitute_cells(state: inout bits<64>, three: const, inverse: const) {
+    let substituted = const 0 : bits<64>;
+    static for cell in 0 .. 16 {
+        let nibble = vec_extract(state, cell) : bits<4>;
+        static if three {
+            let nibble = lut qarma3_sbox(nibble) : bits<4>;
+        } else {
+            static if inverse {
+                let nibble = lut qarma5_sbox_inverse(nibble) : bits<4>;
+            } else {
+                let nibble = lut qarma5_sbox(nibble) : bits<4>;
+            }
+        }
+        let substituted = vec_insert(substituted, nibble, cell);
+    }
+    let state = snapshot(substituted) : bits<64>;
+}
+
+// Forward round i: add the round tweakey (key1 ^ tweak) and constant c_i,
+// then (except for round 0) shuffle and mix, substitute, and update the tweak.
+fragment forward_round(state: inout bits<64>, tweak: inout bits<64>, key1: bits<64>, constant: const, mix: const, three: const) {
+    let round_key = binop xor(key1, tweak) : bits<64>;
+    let state = binop xor(state, round_key) : bits<64>;
+    let round_key = const constant : bits<64>;
+    let state = binop xor(state, round_key) : bits<64>;
+    static if mix {
+        expand shuffle_cells(inout state);
+        expand mix_columns(inout state);
+    }
+    expand substitute_cells(inout state, three, 0);
+    expand update_tweak(inout tweak);
+}
+
+// Backward round: inverse substitute, (except for the last) mix and
+// unshuffle, revert the tweak, then add c_i ^ alpha and the round tweakey.
+fragment backward_round(state: inout bits<64>, tweak: inout bits<64>, key1: bits<64>, constant: const, mix: const, three: const) {
+    expand substitute_cells(inout state, three, 1);
+    static if mix {
+        expand mix_columns(inout state);
+        expand unshuffle_cells(inout state);
+    }
+    expand revert_tweak(inout tweak);
+    let round_key = binop xor(key1, tweak) : bits<64>;
+    let round_constant = const constant : bits<64>;
+    let state = binop xor(state, round_constant) : bits<64>;
+    let state = binop xor(state, round_key) : bits<64>;
+    let round_constant = const 0xc0ac29b7c97c50dd : bits<64>;
+    let state = binop xor(state, round_constant) : bits<64>;
+}
+
+// ComputePAC(data, modifier, key0, key1) with QARMA5 (r = 4) or QARMA3 (r = 2).
+fragment compute_pac(data: bits<64>, modifier: bits<64>, key0: bits<64>, key1: bits<64>, three: const) -> (state) {
+    let amount = const 1 : bits<64>;
+    let whitening = binop ror(key0, amount) : bits<64>;
+    let amount = const 63 : bits<64>;
+    let top = binop lshr(key0, amount) : bits<64>;
+    let whitening = binop xor(whitening, top) : bits<64>;
+    let tweak = snapshot(modifier) : bits<64>;
+    let state = binop xor(data, key0) : bits<64>;
+    static if three {
+        expand forward_round(inout state, inout tweak, key1, 0, 0, three);
+        expand forward_round(inout state, inout tweak, key1, 0x13198a2e03707344, 1, three);
+        expand forward_round(inout state, inout tweak, key1, 0xa4093822299f31d0, 1, three);
+    } else {
+        expand forward_round(inout state, inout tweak, key1, 0, 0, three);
+        expand forward_round(inout state, inout tweak, key1, 0x13198a2e03707344, 1, three);
+        expand forward_round(inout state, inout tweak, key1, 0xa4093822299f31d0, 1, three);
+        expand forward_round(inout state, inout tweak, key1, 0x082efa98ec4e6c89, 1, three);
+        expand forward_round(inout state, inout tweak, key1, 0x452821e638d01377, 1, three);
+    }
+    let round_key = binop xor(whitening, tweak) : bits<64>;
+    let state = binop xor(state, round_key) : bits<64>;
+    expand shuffle_cells(inout state);
+    expand mix_columns(inout state);
+    expand substitute_cells(inout state, three, 0);
+    expand shuffle_cells(inout state);
+    expand mix_columns(inout state);
+    let state = binop xor(key1, state) : bits<64>;
+    expand unshuffle_cells(inout state);
+    expand substitute_cells(inout state, three, 1);
+    expand mix_columns(inout state);
+    expand unshuffle_cells(inout state);
+    let state = binop xor(state, key0) : bits<64>;
+    let state = binop xor(state, tweak) : bits<64>;
+    static if three {
+        expand backward_round(inout state, inout tweak, key1, 0xa4093822299f31d0, 1, three);
+        expand backward_round(inout state, inout tweak, key1, 0x13198a2e03707344, 1, three);
+        expand backward_round(inout state, inout tweak, key1, 0, 0, three);
+    } else {
+        expand backward_round(inout state, inout tweak, key1, 0x452821e638d01377, 1, three);
+        expand backward_round(inout state, inout tweak, key1, 0x082efa98ec4e6c89, 1, three);
+        expand backward_round(inout state, inout tweak, key1, 0xa4093822299f31d0, 1, three);
+        expand backward_round(inout state, inout tweak, key1, 0x13198a2e03707344, 1, three);
+        expand backward_round(inout state, inout tweak, key1, 0, 0, three);
+    }
+    let state = binop xor(state, whitening) : bits<64>;
+}
+
+// ---------------------------------------------------------- guest bindings
+
+// Context inputs: word, pointer, modifier, PC, secondary input and the
+// overlap class (4 ordinary; for an overlapping pre-indexed LDRA*: 0 suppress
+// writeback, 1 unknown writeback, 2 UNDEFINED, 3 NOP, the last two resolved
+// before key access). It validates features, key access and the hint-NOP
+// policy, implicit BTI compatibility, trap routing, and the PACM and LR
+// modifiers, and returns 13 values: key0, key1, the canonical extension
+// mask and bits, the PAC insertion mask, flags, the pre-PAuth2
+// canonical-check mask and corruption flip mask, the assigned bit-55 value
+// and mask, the authentication error mask and bits, and modifier2. Flags: 0
+// enabled, 1 PAuth2, 3:2 algorithm (0 QARMA5, 1 QARMA3, 2 PACIMP), 4 use
+// modifier2, 6 FPAC/FPACCOMBINE failure enabled for this form; for loads 7
+// NOP, 8 suppressed writeback, 9 unknown writeback, 10 writeback. Masks
+// derive only from the translation-regime controls and the range-select bit,
+// keeping TBI/TBID, MTX, LVA3, VA56 and CONSTPACFIELD.
+
+opaque intrinsic pauth_context {
+    identity: "aarch64.pauth.context";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// ERETA*: validates EL0 UNDEFINED and the ERET trap policy before reading,
+// then snapshots ELR_ELx, the current SP and SPSR_ELx. No return yet.
+
+opaque intrinsic exception_return_inputs {
+    identity: "aarch64.pauth.exception_return.inputs";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// AArch64_ExceptionReturn from the captured SPSR, keeping illegal-return,
+// GCS and synchronization/fault ordering. ELR is not rewritten; the driver
+// resolves the returned dynamic mode.
+
+opaque intrinsic exception_return_state {
+    identity: "aarch64.pauth.exception_return.state";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, faults, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// FPAC: an enabled authentication failure raises the exception.
+
+opaque intrinsic authentication_failure {
+    identity: "aarch64.pauth.failure";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Branch-target and GCS state of an authenticated transfer.
+
+opaque intrinsic transfer_state {
+    identity: "aarch64.pauth.transfer.state";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, faults, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// LDRA* access: SP alignment follows AuthDA/DB, then AddressAdd and
+// CreateAccDescGPR keep the current EL, nontemporal=false and
+// tagchecked=(writeback || base != SP). An inactive access yields zero
+// outputs and no validation. Outputs: address, access descriptor.
+
+opaque intrinsic load_access {
+    identity: "aarch64.pauth.load.access";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// The LDRA* 64-bit data read at the checked address.
+opaque intrinsic load_memory {
+    identity: "aarch64.pauth.load.memory";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: events {
+        event read {
+            address: input(1);
+            data: ();
+            result: output(0);
+            address_space: data;
+            address_width: exact(64);
+            data_width: exact(64);
+            endian: unknown;
+            class: normal_data;
+            volatility: non_volatile;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// PACIMP: the implementation-defined PAC algorithm, a pure function of the
+// enable, pointer, modifier, modifier2, keys and modifier2 selection.
+opaque intrinsic pac_impdef {
+    identity: "aarch64.pauth.compute.impdef";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+// PACM: bit 0 FEAT_PAuth_LR implemented, bit 1 IsPACMEnabled().
+opaque intrinsic pacm_controls {
+    identity: "aarch64.pauth.pacm.controls";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read);
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// ---------------------------------------------------------------- programs
+
+// One body for every PAC/AUT shape. `base` is the pointer's operand index
+// (1 for PACGA and LDRA*, whose destination comes first). At most one of
+// `sign`, `authenticate`, `generic` is set, none for XPAC (`computes` is
+// clear only for XPAC); at most one of `branch`, `link`, `ret`, `load`,
+// `eret`, `data` (the result goes to Xd); `writeback` for pre-indexed LDRA*.
+template pointer_auth(base: width, sign: width, authenticate: width, computes: width, generic: width, branch: width, link: width, ret: width, load: width, writeback: width, eret: width, data: width) @identity("aarch64.pauth") {
+    let pointer = read operand base : bits<64>;
+    let modifier = read operand add(base, 1) : bits<64>;
+    let word = read operand add(base, 2) : bits<32>;
+    let secondary = read operand add(base, 3) : bits<64>;
+    let pc = const insn_addr : bits<64>;
+    static if eret {
+        // ELR_ELx is the pointer, the current SP the modifier, SPSR_ELx the
+        // secondary input.
+        let overlap = const 4 : bits<3>;
+        opaque (pointer, modifier, secondary) = exception_return_inputs(word, pc) : bits<64>;
+    }
+    let original_pointer = snapshot(pointer) : bits<64>;
+    let original_modifier = snapshot(modifier) : bits<64>;
+    static if eret {
+    } else {
+        let overlap = const 4 : bits<3>;
+        static if writeback {
+            // A pre-indexed LDRA* whose base is its destination is
+            // CONSTRAINED UNPREDICTABLE among the four overlap behaviours.
+            static if operands_same_register(0, 1) {
+                let overlap = choose constrained_unpredictable scope instruction_execution key 0x50414357424f564c : bits<2>;
+                let overlap = zext(overlap) : bits<3>;
+            }
+        }
+    }
+    opaque (key0, key1, extension_mask, extension_bits, insertion_mask, flags, canonical_mask, flip_mask, bit55_value, bit55_mask, error_mask, error_bits, modifier2) = pauth_context(word, pointer, modifier, pc, secondary, overlap) : bits<64>;
+    let enabled = vec_extract(flags, 0) : bits<1>;
+    let pauth2 = vec_extract(flags, 1) : bits<1>;
+    let use_modifier2 = vec_extract(flags, 4) : bits<1>;
+    // Give the pointer its canonical extension bits.
+    let keep = unop not(extension_mask) : bits<64>;
+    let pointer = binop and(pointer, keep) : bits<64>;
+    let extension_bits = binop and(extension_bits, extension_mask) : bits<64>;
+    let pointer = binop or(pointer, extension_bits) : bits<64>;
+
+    static if computes {
+        static if generic {
+            // PACGA signs the original Xn.
+            let pointer = snapshot(original_pointer) : bits<64>;
+        }
+        // With modifier2 (PACM / LR forms) the modifier is
+        // modifier<35:4> : modifier2<36:5>.
+        let combined = const 4 : bits<64>;
+        let combined = binop lshr(modifier, combined) : bits<64>;
+        let low_word = const 0xffffffff : bits<64>;
+        let combined = binop and(combined, low_word) : bits<64>;
+        let upper = const 5 : bits<64>;
+        let upper = binop lshr(modifier2, upper) : bits<64>;
+        let high_word = const 0xffffffff : bits<64>;
+        let upper = binop and(upper, high_word) : bits<64>;
+        let high_word = const 32 : bits<64>;
+        let upper = binop shl(upper, high_word) : bits<64>;
+        let combined = binop or(combined, upper) : bits<64>;
+        let modifier = select(use_modifier2, combined, modifier);
+        expand compute_pac(pointer, modifier, key0, key1, 0) -> (code);
+        let qarma5_code = snapshot(code) : bits<64>;
+        expand compute_pac(pointer, modifier, key0, key1, 1) -> (code);
+        let qarma3_code = snapshot(code) : bits<64>;
+        // Algorithm flags<3:2>: 0 QARMA5, 1 QARMA3, 2 PACIMP.
+        let algorithm = const 2 : bits<64>;
+        let algorithm = binop lshr(flags, algorithm) : bits<64>;
+        let algorithm = trunc(algorithm) : bits<2>;
+        let selector = const 1 : bits<2>;
+        let selector = cmp eq(algorithm, selector);
+        let code = select(selector, qarma3_code, qarma5_code);
+        let selector = const 2 : bits<2>;
+        let impdef = cmp eq(algorithm, selector);
+        let impdef = binop and(impdef, enabled) : bits<1>;
+        opaque (impdef_code) = pac_impdef(impdef, pointer, original_modifier, modifier2, key0, key1, use_modifier2) : bits<64>;
+        let code = select(impdef, impdef_code, code);
+    }
+
+    static if sign {
+        // AddPAC. Before PAuth2 a pointer with a non-canonical PAC field gets
+        // a corrupted PAC; PAuth2 XORs the PAC into the field instead of
+        // inserting it. Bit 55 then takes its assigned value.
+        let field = binop and(original_pointer, canonical_mask) : bits<64>;
+        let zero = const 0 : bits<64>;
+        let noncanonical = cmp ne(field, zero);
+        let not_all_ones = cmp ne(field, canonical_mask);
+        let noncanonical = binop and(noncanonical, not_all_ones) : bits<1>;
+        let before_pauth2 = unop not(pauth2) : bits<1>;
+        let noncanonical = binop and(noncanonical, before_pauth2) : bits<1>;
+        let corrupted = binop xor(code, flip_mask) : bits<64>;
+        let code = select(noncanonical, corrupted, code);
+        let code = binop and(code, insertion_mask) : bits<64>;
+        let outside = unop not(insertion_mask) : bits<64>;
+        let inserted = binop and(original_pointer, outside) : bits<64>;
+        let inserted = binop or(inserted, code) : bits<64>;
+        let combined = binop xor(original_pointer, code) : bits<64>;
+        let result = select(pauth2, combined, inserted);
+        let keep = unop not(bit55_mask) : bits<64>;
+        let result = binop and(result, keep) : bits<64>;
+        let bit55_value = binop and(bit55_value, bit55_mask) : bits<64>;
+        let result = binop or(result, bit55_value) : bits<64>;
+    }
+    static if authenticate {
+        // Auth. Before PAuth2 a mismatching PAC leaves the canonical pointer
+        // with the error code inserted; PAuth2 XORs the PAC back out. With
+        // FPAC an enabled failure (non-canonical result) traps.
+        let mismatch = binop xor(code, original_pointer) : bits<64>;
+        let mismatch = binop and(mismatch, insertion_mask) : bits<64>;
+        let zero = const 0 : bits<64>;
+        let mismatched = cmp ne(mismatch, zero);
+        let keep = unop not(error_mask) : bits<64>;
+        let poisoned = binop and(pointer, keep) : bits<64>;
+        let error_bits = binop and(error_bits, error_mask) : bits<64>;
+        let poisoned = binop or(poisoned, error_bits) : bits<64>;
+        let poisoned = select(mismatched, poisoned, pointer);
+        let code = binop and(code, insertion_mask) : bits<64>;
+        let stripped = binop xor(original_pointer, code) : bits<64>;
+        let result = select(pauth2, stripped, poisoned);
+        let check = binop and(result, extension_mask) : bits<64>;
+        let failed = cmp ne(check, extension_bits);
+        let fpac = vec_extract(flags, 6) : bits<1>;
+        let failed = binop and(failed, fpac) : bits<1>;
+        let failed = binop and(failed, pauth2) : bits<1>;
+        let failed = binop and(failed, enabled) : bits<1>;
+        opaque () = authentication_failure(failed, word, pc) : bits<1>;
+    }
+    static if computes {
+    } else {
+        // XPAC: the canonical pointer.
+        let result = snapshot(pointer) : bits<64>;
+    }
+    static if generic {
+        // PACGA: the PAC's top half, in Xd<63:32>.
+        let high_half = const 0xffffffff00000000 : bits<64>;
+        let result = binop and(code, high_half) : bits<64>;
+    }
+    // Disabled: the instruction leaves the pointer unchanged.
+    let result = select(enabled, result, original_pointer);
+
+    static if eret {
+        opaque () = exception_return_state(word, result, secondary, pc) : bits<1>;
+        return result mode dynamic;
+    }
+    static if load {
+        // flags<7> marks the load as a NOP.
+        let active = vec_extract(flags, 7) : bits<1>;
+        let active = unop not(active) : bits<1>;
+        opaque (address, descriptor) = load_access(active, word, original_pointer, result) : bits<64>;
+        opaque (value) = load_memory(active, address, descriptor) : bits<64>;
+        when active { write decoded operand 0 <- value : bits<64> parent bits<64> preserve; }
+        static if writeback {
+            // flags<8> suppresses, flags<9> makes UNKNOWN, flags<10> enables
+            // the base writeback.
+            let commit = vec_extract(flags, 8) : bits<1>;
+            let commit = unop not(commit) : bits<1>;
+            let commit = binop and(commit, active) : bits<1>;
+            let writeback_enabled = vec_extract(flags, 10) : bits<1>;
+            let commit = binop and(commit, writeback_enabled) : bits<1>;
+            let unknown_writeback = vec_extract(flags, 9) : bits<1>;
+            let unknown_address = choose unspecified : bits<64>;
+            let address = select(unknown_writeback, unknown_address, address);
+            when commit { write decoded operand 1 <- address : bits<64> parent bits<64> preserve; }
+        }
+        finish fallthrough;
+    }
+    static if branch {
+        opaque () = transfer_state(word, result, pc) : bits<1>;
+        jump indirect(result);
+    }
+    static if link {
+        opaque () = transfer_state(word, result, pc) : bits<1>;
+        let return_address = const next_addr : bits<64>;
+        write reg LR <- return_address : bits<64>;
+        call indirect(result) link return_address timing before_transfer;
+    }
+    static if ret {
+        opaque () = transfer_state(word, result, pc) : bits<1>;
+        return result;
+    }
+    static if data {
+        write operand 0 <- result;
+        finish fallthrough;
+    }
+}
+
+// `PACM`: when FEAT_PAuth_LR is implemented, PSTATE.PACM = IsPACMEnabled().
+template pacm() @identity("aarch64.pauth.pacm") {
+    let word = read operand 0 : bits<32>;
+    opaque (controls) = pacm_controls(word) : bits<2>;
+    let implemented = vec_extract(controls, 0) : bits<1>;
+    let pacm_enabled = vec_extract(controls, 1) : bits<1>;
+    when implemented { write reg PACM <- pacm_enabled : bits<1>; }
+    finish fallthrough;
+}
+
+//                                          base    sign aut computes generic branch link ret load wb eret data
+program PAC route "PAC" = pointer_auth(           0, 1,   0,  1,       0,      0,     0,   0,  0,   0, 0, 1);
+program AUT route "AUT" = pointer_auth(           0, 0,   1,  1,       0,      0,     0,   0,  0,   0, 0, 1);
+program XPAC route "XPAC" = pointer_auth(         0, 0,   0,  0,       0,      0,     0,   0,  0,   0, 0, 1);
+program PACGA route "PACGA" = pointer_auth(       1, 0,   0,  1,       1,      0,     0,   0,  0,   0, 0, 1);
+program BRA route "BRA" = pointer_auth(           0, 0,   1,  1,       0,      1,     0,   0,  0,   0, 0, 0);
+program BLRA route "BLRA" = pointer_auth(         0, 0,   1,  1,       0,      0,     1,   0,  0,   0, 0, 0);
+program RETA route "RETA" = pointer_auth(         0, 0,   1,  1,       0,      0,     0,   1,  0,   0, 0, 0);
+program LDRA @identity("aarch64.pauth.load") route "LDRA" = pointer_auth(1, 0, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0);
+program LDRA_PRE @identity("aarch64.pauth.load") route "LDRA.pre" = pointer_auth(1, 0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0);
+program ERETA @identity("aarch64.pauth.exception_return") route "ERETA" = pointer_auth(0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0);
+program PACM route "PACM" = pacm();

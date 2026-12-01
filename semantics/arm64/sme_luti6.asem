@@ -1,0 +1,157 @@
+language asem 1.0;
+module arm64.sme_luti6;
+// Arm 2026.06 SME2p3 six-bit table lookups (LUTI6): four halfword results
+// from a two-register table, and one or four byte results from ZT0.
+// https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+//
+// Each result element's 6-bit index is a packed bitstream over the index
+// registers: element i of destination r uses bits (r * elements + i) * 6 +
+// part * VL/2 of the concatenated sources. Those bits cross byte boundaries
+// and CurrentVL register boundaries, so physical upper storage is never
+// treated as the next source vector: every input is captured before any
+// destination is written. Elements at or above VL take the SVEZEROUPPER rule.
+import "sme_arith_common.asem";
+
+// Word:u32, SM:u1, ZA:u1 -> valid power-of-two SVL:u16. Resolves SME2p3,
+// streaming/FP access and the ZT0 enable/ZA checks for the table forms.
+// Halfword forms additionally require MaxImplementedSVL and CurrentVL >= 512.
+opaque intrinsic luti6_access {
+    identity: "aarch64.sme.luti6.access";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    default_output: value defined;
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// The zero-extended byte at global byte position `position` of the
+// concatenated index registers `z_index[0 .. sources]`; each register
+// contributes VL/8 bytes.
+fragment packed_byte(position: value, vl_bytes: value, z_index: array, sources: const) -> (byte) {
+    let register = binop udiv(position, vl_bytes) : bits<16>;
+    let within = binop urem(position, vl_bytes) : bits<16>;
+    let source = snapshot(z_index[0]) : bits<2048>;
+    static for k in {1 .. sources} {
+        let number = const k : bits<16>;
+        let is_number = cmp eq(register, number);
+        let source = select(is_number, z_index[k], source);
+    }
+    expand storage_element(source, within, 8, 4) -> (value);
+    let byte = zext(value) : bits<16>;
+}
+
+// `bits`: result element width; `count` destinations and `sources` index
+// registers follow the table operands; `zt` reads the 512-bit ZT0 table
+// (else a two-register table, 32 entries per register); `part` selects the
+// upper half of the index stream.
+template luti6(bits: width, count: width, sources: width, zt: width, part: width) @identity("aarch64.sme.luti6") @no_hoist {
+    let word = const insn_word : bits<32>;
+    let streaming = read reg SM : bits<1>;
+    let storage = read reg ZA_EN : bits<1>;
+    opaque (vl) = luti6_access(word, streaming, storage) : bits<16>;
+    let bound = const 128 : bits<16>;
+    let vl = binop umax(vl, bound) : bits<16>;
+    let bound = const 2048 : bits<16>;
+    let vl = binop umin(vl, bound) : bits<16>;
+    static if zt {
+    } else {
+        let minimum = const 512 : bits<16>;
+        let too_short = cmp ult(vl, minimum);
+        fault UNDEFINED when too_short;
+    }
+    // The selected half of the index stream starts part * VL/2 bits in.
+    let stream_start = const 2 : bits<16>;
+    let stream_start = binop udiv(vl, stream_start) : bits<16>;
+    let part_number = const part : bits<16>;
+    let stream_start = binop mul(stream_start, part_number) : bits<16>;
+    let vl_bytes = const 8 : bits<16>;
+    let vl_bytes = binop udiv(vl, vl_bytes) : bits<16>;
+    let elements = const bits : bits<16>;
+    let elements = binop udiv(vl, elements) : bits<16>;
+    let zero = const 0 : bits<bits>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 0x5356455a45524f55 : bits<1>;
+    static for r in {0 .. count} {
+        let old[r] = read operand r : bits<2048>;
+        let result[r] = snapshot(old[r]) : bits<2048>;
+    }
+    static if zt {
+        let table[0] = read operand count : bits<512>;
+    } else {
+        let table[0] = read operand count : bits<2048>;
+        let table[1] = read operand add(count, 1) : bits<2048>;
+    }
+    static for k in {0 .. sources} {
+        let z_index[k] = read operand add(add(count, sub(2, zt)), k) : bits<2048>;
+    }
+    static for r in {0 .. count} {
+        static for lane in 0 .. div(2048, bits) {
+            let lane_number = const lane : bits<16>;
+            // Bit position of this element's 6-bit index in the stream.
+            let position = const r : bits<16>;
+            let position = binop mul(position, elements) : bits<16>;
+            let position = binop add(position, lane_number) : bits<16>;
+            let six = const 6 : bits<16>;
+            let position = binop mul(position, six) : bits<16>;
+            let position = binop add(position, stream_start) : bits<16>;
+            let byte_shift = const 3 : bits<16>;
+            let byte_position = binop lshr(position, byte_shift) : bits<16>;
+            let bit_in_byte = const 7 : bits<16>;
+            let bit_in_byte = binop and(position, bit_in_byte) : bits<16>;
+            expand packed_byte(byte_position, vl_bytes, z_index, sources) -> (low);
+            let one = const 1 : bits<16>;
+            let byte_position = binop add(byte_position, one) : bits<16>;
+            expand packed_byte(byte_position, vl_bytes, z_index, sources) -> (high);
+            let high_shift = const 8 : bits<16>;
+            let high_shift = binop sub(high_shift, bit_in_byte) : bits<16>;
+            let low = binop lshr(low, bit_in_byte) : bits<16>;
+            let high = binop shl(high, high_shift) : bits<16>;
+            let index = binop or(low, high) : bits<16>;
+            let six_bits = const 63 : bits<16>;
+            let index = binop and(index, six_bits) : bits<16>;
+            static if zt {
+                let entries = snapshot(table[0]) : bits<512>;
+                expand storage_element(entries, index, bits, 1) -> (looked_up);
+            } else {
+                // Indexes 32..63 select the second table register.
+                let second_half = const 32 : bits<16>;
+                let in_second = cmp uge(index, second_half);
+                let entries = select(in_second, table[1], table[0]);
+                let entry_mask = const 31 : bits<16>;
+                let index = binop and(index, entry_mask) : bits<16>;
+                expand storage_element(entries, index, bits, 4) -> (looked_up);
+            }
+            let active = cmp ult(lane_number, elements);
+            let upper = vec_extract(old[r], lane) : bits<bits>;
+            let upper = select(zero_upper, zero, upper);
+            let looked_up = select(active, looked_up, upper);
+            let result[r] = vec_insert(result[r], looked_up, lane);
+        }
+    }
+    static for r in {0 .. count} {
+        write operand r <- result[r];
+    }
+    finish fallthrough;
+}
+
+// Halfword results from a two-register table (`part` = bit 22).
+program LUTI6_H_P0 route "LUTI6.h.p0" = luti6(16, 4, 2, 0, 0);
+program LUTI6_H_P1 route "LUTI6.h.p1" = luti6(16, 4, 2, 0, 1);
+// Byte results from ZT0: one destination from one index register, or four
+// from three.
+program LUTI6_ZT_X1 route "LUTI6.zt.x1" = luti6(8, 1, 1, 1, 0);
+program LUTI6_ZT_X4 route "LUTI6.zt.x4" = luti6(8, 4, 3, 1, 0);

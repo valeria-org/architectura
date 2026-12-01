@@ -1,0 +1,142 @@
+language asem 1.0;
+module arm64.sve_misc_narrow;
+import "sve_common.asem";
+// SVE2 bottom/top saturating extract narrow (SQXTN/UQXTN/SQXTUN{B,T}),
+// shift-right narrow (SHRN/RSHRN/SQ(R)SHR(U)N/UQ(R)SHRN{B,T}) and
+// add/subtract high narrow (ADDHN/RADDHN/SUBHN/RSUBHN{B,T}).
+// Arm 2026-03 pseudocode: https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+// Every double-width source pair produces one narrow element. Bottom forms
+// write the even element and zero the odd one; top forms keep the even element
+// and write the odd one. Elements beyond the runtime VL take the SVE
+// upper-storage choice (zeroed or preserved).
+
+// shift: SHRN family (operand 2 is the immediate shift, 1..2*esize).
+// high: ADDHN/SUBHN family (operand 2 is the second wide source).
+// Otherwise the extract-narrow family. `saturate` clamps signed (or, with
+// `unsigned_sat`, unsigned) to the narrow range in a 4*esize work width.
+template narrow(shift: width, high: width, subtract: width, top: width, signed: width, saturate: width, unsigned_sat: width, rounding: width) @no_hoist {
+    let access @slot(0) = const 0 : bits<8>;
+    expand sve_vl_query(access) -> (vl @slot(1));
+    let dst @slot(2) = read operand 0 : bits<2048>;
+    let src @slot(3) = read operand 1 : bits<2048>;
+    let pairs @slot(6) = const mul(elem_bits, 2) : bits<16>;
+    let pairs = binop udiv(vl, pairs) : bits<16>;
+    let zero @slot(7) = const 0 : bits<elem_bits>;
+    let zero_upper @slot(8) = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    static if shift {
+        let operand2 @slot(4) = read operand 2 : bits<mul(elem_bits, 4)>;
+    }
+    static if high {
+        let operand2 @slot(4) = read operand 2 : bits<2048>;
+    }
+    static for pair in 0 .. div(2048, mul(elem_bits, 2)) {
+        let wide @slot(10) = vec_extract(src, pair) : bits<mul(elem_bits, 2)>;
+        static if high {
+            let scratch @slot(11) = vec_extract(operand2, pair) : bits<mul(elem_bits, 2)>;
+            static if subtract {
+                let wide = binop sub(wide, scratch) : bits<mul(elem_bits, 2)>;
+            } else {
+                let wide = binop add(wide, scratch) : bits<mul(elem_bits, 2)>;
+            }
+            static if rounding {
+                let scratch = const 1 : bits<mul(elem_bits, 2)>;
+                let scratch2 @slot(12) = const sub(elem_bits, 1) : bits<mul(elem_bits, 2)>;
+                let scratch = binop shl(scratch, scratch2) : bits<mul(elem_bits, 2)>;
+                let wide = binop add(wide, scratch) : bits<mul(elem_bits, 2)>;
+            }
+            let scratch = const elem_bits : bits<mul(elem_bits, 2)>;
+            let wide = binop lshr(wide, scratch) : bits<mul(elem_bits, 2)>;
+            let narrow @slot(15) = trunc(wide) : bits<elem_bits>;
+        } else {
+            static if signed {
+                let wide = sext(wide) : bits<mul(elem_bits, 4)>;
+            } else {
+                let wide = zext(wide) : bits<mul(elem_bits, 4)>;
+            }
+            static if shift {
+                let scratch @slot(11) = const 1 : bits<mul(elem_bits, 4)>;
+                let operand2 = binop umax(operand2, scratch) : bits<mul(elem_bits, 4)>;
+                let scratch = const mul(elem_bits, 2) : bits<mul(elem_bits, 4)>;
+                let operand2 = binop umin(operand2, scratch) : bits<mul(elem_bits, 4)>;
+                static if rounding {
+                    let scratch = const 1 : bits<mul(elem_bits, 4)>;
+                    let scratch2 @slot(12) = binop sub(operand2, scratch) : bits<mul(elem_bits, 4)>;
+                    let scratch = binop shl(scratch, scratch2) : bits<mul(elem_bits, 4)>;
+                    let wide = binop add(wide, scratch) : bits<mul(elem_bits, 4)>;
+                }
+                static if signed {
+                    let wide = binop ashr(wide, operand2) : bits<mul(elem_bits, 4)>;
+                } else {
+                    let wide = binop lshr(wide, operand2) : bits<mul(elem_bits, 4)>;
+                }
+            }
+            static if saturate {
+                let scratch @slot(11) = const 1 : bits<mul(elem_bits, 4)>;
+                static if unsigned_sat {
+                    let scratch2 @slot(12) = const elem_bits : bits<mul(elem_bits, 4)>;
+                } else {
+                    let scratch2 @slot(12) = const sub(elem_bits, 1) : bits<mul(elem_bits, 4)>;
+                }
+                let low @slot(13) = binop shl(scratch, scratch2) : bits<mul(elem_bits, 4)>;
+                let high_limit @slot(14) = binop sub(low, scratch) : bits<mul(elem_bits, 4)>;
+                static if unsigned_sat {
+                    let low = const 0 : bits<mul(elem_bits, 4)>;
+                } else {
+                    let low = unop neg(low) : bits<mul(elem_bits, 4)>;
+                }
+                let wide = binop smax(wide, low) : bits<mul(elem_bits, 4)>;
+                let wide = binop smin(wide, high_limit) : bits<mul(elem_bits, 4)>;
+            }
+            let narrow @slot(15) = trunc(wide) : bits<elem_bits>;
+        }
+        let index @slot(16) = const pair : bits<16>;
+        let active @slot(17) = cmp ult(index, pairs);
+        let even @slot(18) = vec_extract(dst, mul(pair, 2)) : bits<elem_bits>;
+        let odd @slot(19) = vec_extract(dst, add(mul(pair, 2), 1)) : bits<elem_bits>;
+        let even_upper @slot(20) = select(zero_upper, zero, even);
+        let odd_upper @slot(21) = select(zero_upper, zero, odd);
+        static if top {
+            let even = select(active, even, even_upper);
+            let odd = select(active, narrow, odd_upper);
+        } else {
+            let even = select(active, narrow, even_upper);
+            let odd = select(active, zero, odd_upper);
+        }
+        let dst = vec_insert(dst, even, mul(pair, 2));
+        let dst = vec_insert(dst, odd, add(mul(pair, 2), 1));
+    }
+    write operand 0 <- dst;
+    finish fallthrough;
+}
+
+// narrow(shift, high, subtract, top, signed, saturate, unsigned_sat, rounding)
+program SQXTNB @identity("aarch64.sve.sqxtnb") route "SQXTNB" = narrow(0, 0, 0, 0, 1, 1, 0, 0);
+program SQXTNT @identity("aarch64.sve.sqxtnt") route "SQXTNT" = narrow(0, 0, 0, 1, 1, 1, 0, 0);
+program UQXTNB @identity("aarch64.sve.uqxtnb") route "UQXTNB" = narrow(0, 0, 0, 0, 0, 1, 1, 0);
+program UQXTNT @identity("aarch64.sve.uqxtnt") route "UQXTNT" = narrow(0, 0, 0, 1, 0, 1, 1, 0);
+program SQXTUNB @identity("aarch64.sve.sqxtunb") route "SQXTUNB" = narrow(0, 0, 0, 0, 1, 1, 1, 0);
+program SQXTUNT @identity("aarch64.sve.sqxtunt") route "SQXTUNT" = narrow(0, 0, 0, 1, 1, 1, 1, 0);
+program SHRNB @identity("aarch64.sve.shrnb") route "SHRNB" = narrow(1, 0, 0, 0, 0, 0, 0, 0);
+program SHRNT @identity("aarch64.sve.shrnt") route "SHRNT" = narrow(1, 0, 0, 1, 0, 0, 0, 0);
+program RSHRNB @identity("aarch64.sve.rshrnb") route "RSHRNB" = narrow(1, 0, 0, 0, 0, 0, 0, 1);
+program RSHRNT @identity("aarch64.sve.rshrnt") route "RSHRNT" = narrow(1, 0, 0, 1, 0, 0, 0, 1);
+program SQSHRNB @identity("aarch64.sve.sqshrnb") route "SQSHRNB" = narrow(1, 0, 0, 0, 1, 1, 0, 0);
+program SQSHRNT @identity("aarch64.sve.sqshrnt") route "SQSHRNT" = narrow(1, 0, 0, 1, 1, 1, 0, 0);
+program SQRSHRNB @identity("aarch64.sve.sqrshrnb") route "SQRSHRNB" = narrow(1, 0, 0, 0, 1, 1, 0, 1);
+program SQRSHRNT @identity("aarch64.sve.sqrshrnt") route "SQRSHRNT" = narrow(1, 0, 0, 1, 1, 1, 0, 1);
+program UQSHRNB @identity("aarch64.sve.uqshrnb") route "UQSHRNB" = narrow(1, 0, 0, 0, 0, 1, 1, 0);
+program UQSHRNT @identity("aarch64.sve.uqshrnt") route "UQSHRNT" = narrow(1, 0, 0, 1, 0, 1, 1, 0);
+program UQRSHRNB @identity("aarch64.sve.uqrshrnb") route "UQRSHRNB" = narrow(1, 0, 0, 0, 0, 1, 1, 1);
+program UQRSHRNT @identity("aarch64.sve.uqrshrnt") route "UQRSHRNT" = narrow(1, 0, 0, 1, 0, 1, 1, 1);
+program SQSHRUNB @identity("aarch64.sve.sqshrunb") route "SQSHRUNB" = narrow(1, 0, 0, 0, 1, 1, 1, 0);
+program SQSHRUNT @identity("aarch64.sve.sqshrunt") route "SQSHRUNT" = narrow(1, 0, 0, 1, 1, 1, 1, 0);
+program SQRSHRUNB @identity("aarch64.sve.sqrshrunb") route "SQRSHRUNB" = narrow(1, 0, 0, 0, 1, 1, 1, 1);
+program SQRSHRUNT @identity("aarch64.sve.sqrshrunt") route "SQRSHRUNT" = narrow(1, 0, 0, 1, 1, 1, 1, 1);
+program ADDHNB @identity("aarch64.sve.addhnb") route "ADDHNB" = narrow(0, 1, 0, 0, 0, 0, 0, 0);
+program ADDHNT @identity("aarch64.sve.addhnt") route "ADDHNT" = narrow(0, 1, 0, 1, 0, 0, 0, 0);
+program RADDHNB @identity("aarch64.sve.raddhnb") route "RADDHNB" = narrow(0, 1, 0, 0, 0, 0, 0, 1);
+program RADDHNT @identity("aarch64.sve.raddhnt") route "RADDHNT" = narrow(0, 1, 0, 1, 0, 0, 0, 1);
+program SUBHNB @identity("aarch64.sve.subhnb") route "SUBHNB" = narrow(0, 1, 1, 0, 0, 0, 0, 0);
+program SUBHNT @identity("aarch64.sve.subhnt") route "SUBHNT" = narrow(0, 1, 1, 1, 0, 0, 0, 0);
+program RSUBHNB @identity("aarch64.sve.rsubhnb") route "RSUBHNB" = narrow(0, 1, 1, 0, 0, 0, 0, 1);
+program RSUBHNT @identity("aarch64.sve.rsubhnt") route "RSUBHNT" = narrow(0, 1, 1, 1, 0, 0, 0, 1);

@@ -1,0 +1,84 @@
+language asem 1.0;
+module x86.execution_hints;
+
+// HLT stops instruction execution and places the processor in the HALT state
+// until an enabled interrupt, NMI, SMI, INIT or reset resumes it (Intel SDM
+// Vol. 2A, HLT). Nothing it does is architectural dataflow: the halt itself is
+// a volatile effect on the environment, and the instruction's control edge is
+// a stop. The descriptor is the conservative legacy effect contract the route
+// always carried (unknown memory and fault behaviour, no register effects).
+opaque intrinsic halt_effect {
+    identity: "x86.hlt";
+    revision: 0;
+    reason: legacy_adapter;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, legacy_fallback);
+    };
+}
+
+pattern HLT {
+    opaque () = halt_effect() : bits<1>;
+    stop halt;
+}
+
+form HLT for HLT {
+    decoder "Hlt";
+    family legacy;
+    modes(16, 32, 64);
+    lowering system;
+}
+
+// PAUSE is a spin-loop hint (Intel SDM Vol. 2B, PAUSE): architecturally it
+// behaves like NOP, but a source-form-preserving recompiler must retain the
+// hint rather than lower it to an ordinary NOP. `@preserve_form` makes the row
+// a form-preservation boundary: an adapter that cannot keep the decoded form
+// rejects it. The descriptor is the conservative generic opaque contract
+// (`pattern_opaque("PAUSE")`) the row has always lifted to.
+opaque intrinsic pause_form {
+    identity: "PAUSE";
+    revision: 0;
+    reason: pattern_opaque;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: ();
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, memory, faults, ordering, registers, flags);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, unsupported_form, missing_architectural_state);
+    };
+}
+
+pattern PAUSE @preserve_form {
+    opaque () = pause_form() : bits<1>;
+    finish fallthrough;
+}
+
+form PAUSE for PAUSE {
+    decoder "Pause";
+    family legacy;
+    modes(16, 32, 64);
+    lowering system;
+}

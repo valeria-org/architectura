@@ -1,0 +1,48 @@
+language asem 1.0;
+module arm64.sme_arith_common;
+// Shared declarations of the SME arithmetic units (integer and FP outer
+// products, quarter-tile outer products, multi-vector multiply-add,
+// conversions and LUTI6): the FP/FP8/BF16 control and primitive
+// boundaries, the forced default NaN and the chunked dynamic element
+// extraction. This file defines no programs.
+import "sme_common.asem";
+import "fp_common.asem";
+
+// IEEE fraction/exponent field widths, indexed by bits / 16.
+table fraction_bits : bits<8> = { 0, 10, 23, 0, 52 };
+table exponent_bits : bits<8> = { 0, 5, 8, 0, 11 };
+
+// ZA arithmetic forces the default NaN: a NaN `value` becomes `nan`.
+fragment default_nan(value: value, nan: value, bits: const) {
+    let k = const lit(mask(fraction_bits[div(bits, 16)])) : bits<bits>;
+    let fraction = binop and(value, k) : bits<bits>;
+    let k = const 0 : bits<bits>;
+    let is_nan = cmp ne(fraction, k);
+    let k = const lit(shl(mask(exponent_bits[div(bits, 16)]), fraction_bits[div(bits, 16)])) : bits<bits>;
+    let exponent = binop and(value, k) : bits<bits>;
+    let all_ones = cmp eq(exponent, k);
+    let is_nan = binop and(is_nan, all_ones) : bits<1>;
+    let value = select(is_nan, nan, value);
+}
+
+// Element `index` (`element_bits` wide, aligned) of `chunks` x 512-bit
+// storage, extracted through typed 512-bit chunks.
+fragment storage_element(source: value, index: value, element_bits: const, chunks: const) -> (element) {
+    let size = const element_bits : bits<16>;
+    let offset = binop mul(index, size) : bits<16>;
+    let shift = const 9 : bits<16>;
+    let chunk = binop lshr(offset, shift) : bits<16>;
+    let within_mask = const 511 : bits<16>;
+    let within = binop and(offset, within_mask) : bits<16>;
+    let within = zext(within) : bits<512>;
+    let selected = vec_extract(source, 0) : bits<512>;
+    static for part in {1 .. chunks} {
+        let which = const part : bits<16>;
+        let hit = cmp eq(chunk, which);
+        let candidate = vec_extract(source, part) : bits<512>;
+        let selected = select(hit, candidate, selected);
+    }
+    let selected = binop lshr(selected, within) : bits<512>;
+    let element = trunc(selected) : bits<element_bits>;
+}
+

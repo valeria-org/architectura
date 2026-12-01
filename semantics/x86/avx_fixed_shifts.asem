@@ -1,0 +1,1358 @@
+language asem 1.0;
+module x86.avx_fixed_shifts;
+
+// Exact translations of the explicit AVX/EVEX packed fixed-shift streams in
+// archsem-x86/src/programs.rs.  The count path deliberately keeps both the
+// immediate and vector-count forms: the latter is the decoded source shape
+// used by the existing handwritten stream.  Arithmetic shifts use the sign
+// fill candidate for out-of-range counts; logical shifts use zero.
+
+template avx_packed_shift<Op: binop>(elem_bits: width, log2_lanes: width, sign_shift: width) {
+    static if has_broadcast {
+        let scalar = read operand 1 : bits<elem_bits>;
+        let source = vec_broadcast(scalar)
+            lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    } else {
+        let source = read operand 1 : bits<operand_width(0)>;
+    }
+    let count_source = read operand 2 : bits<128>;
+    let result = const 0 : bits<operand_width(0)>;
+    static if operand_is_immediate(2) {
+        let count = const imm_of_operand(2) : bits<elem_bits>;
+        let count_wide = const imm_of_operand(2) : bits<64>;
+    } else {
+        let count = vec_extract(count_source, 0) : bits<elem_bits>;
+        let count_wide = vec_extract(count_source, 0) : bits<64>;
+    }
+    // The SDM range check reads the whole low quadword of the count operand, not
+    // just its low element, so `active` is the quadword predicate and decides
+    // each lane's result. `masked_count` needs its own element-width compare so
+    // the verifier can still discharge `ShiftCountBelowWidth`; when `active`
+    // holds the two agree, and when it does not the shifted value is discarded.
+    let width = const elem_bits : bits<64>;
+    let active = cmp ult(count_wide, width);
+    let zero = const 0 : bits<elem_bits>;
+    let width_low = const elem_bits : bits<elem_bits>;
+    let count_ok = cmp ult(count, width_low);
+    let masked_count = select(count_ok, count, zero);
+    let sign_shift = const sign_shift : bits<elem_bits>;
+    static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+        let value = vec_extract(source, lane) : bits<elem_bits>;
+        let shifted = binop Op(value, masked_count) : bits<elem_bits>;
+        let sign_fill = binop ashr(value, sign_shift) : bits<elem_bits>;
+        let selected = select(active, shifted, zero);
+        let result = vec_insert(result, selected, lane);
+    }
+    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    finish fallthrough;
+}
+
+template avx_packed_shift_arithmetic(elem_bits: width, log2_lanes: width, sign_shift: width) {
+    static if has_broadcast {
+        let scalar = read operand 1 : bits<elem_bits>;
+        let source = vec_broadcast(scalar)
+            lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    } else {
+        let source = read operand 1 : bits<operand_width(0)>;
+    }
+    let count_source = read operand 2 : bits<128>;
+    let result = const 0 : bits<operand_width(0)>;
+    static if operand_is_immediate(2) {
+        let count = const imm_of_operand(2) : bits<elem_bits>;
+        let count_wide = const imm_of_operand(2) : bits<64>;
+    } else {
+        let count = vec_extract(count_source, 0) : bits<elem_bits>;
+        let count_wide = vec_extract(count_source, 0) : bits<64>;
+    }
+    // The SDM range check reads the whole low quadword of the count operand, not
+    // just its low element, so `active` is the quadword predicate and decides
+    // each lane's result. `masked_count` needs its own element-width compare so
+    // the verifier can still discharge `ShiftCountBelowWidth`; when `active`
+    // holds the two agree, and when it does not the shifted value is discarded.
+    let width = const elem_bits : bits<64>;
+    let active = cmp ult(count_wide, width);
+    let zero = const 0 : bits<elem_bits>;
+    let width_low = const elem_bits : bits<elem_bits>;
+    let count_ok = cmp ult(count, width_low);
+    let masked_count = select(count_ok, count, zero);
+    let sign_shift = const sign_shift : bits<elem_bits>;
+    static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+        let value = vec_extract(source, lane) : bits<elem_bits>;
+        let shifted = binop ashr(value, masked_count) : bits<elem_bits>;
+        let sign_fill = binop ashr(value, sign_shift) : bits<elem_bits>;
+        let selected = select(active, shifted, sign_fill);
+        let result = vec_insert(result, selected, lane);
+    }
+    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    finish fallthrough;
+}
+
+template avx_byte_shift_dq<Op: binop>() {
+    let source = read operand 1 : bits<operand_width(0)>;
+    let shift_bits = const mul(imm_of_operand(2), 8) : bits<128>;
+    let lane_width = const 128 : bits<128>;
+    let active = cmp ult(shift_bits, lane_width);
+    let zero = const 0 : bits<128>;
+    let masked_shift = select(active, shift_bits, zero);
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 7) {
+        let source_lane = vec_extract(source, lane) : bits<128>;
+        let shifted = binop Op(source_lane, masked_shift) : bits<128>;
+        let selected = select(active, shifted, zero);
+        let result = vec_insert(result, selected, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program VPSLLW route "VPSLLW" = avx_packed_shift<shl>(16, 4, 15);
+program VPSLLD route "VPSLLD" = avx_packed_shift<shl>(32, 5, 31);
+program VPSLLQ route "VPSLLQ" = avx_packed_shift<shl>(64, 6, 63);
+program VPSRLW route "VPSRLW" = avx_packed_shift<lshr>(16, 4, 15);
+program VPSRLD route "VPSRLD" = avx_packed_shift<lshr>(32, 5, 31);
+program VPSRLQ route "VPSRLQ" = avx_packed_shift<lshr>(64, 6, 63);
+program VPSRAW route "VPSRAW" = avx_packed_shift_arithmetic(16, 4, 15);
+program VPSRAD route "VPSRAD" = avx_packed_shift_arithmetic(32, 5, 31);
+program VPSRAQ route "VPSRAQ" = avx_packed_shift_arithmetic(64, 6, 63);
+program VPSLLDQ route "VPSLLDQ" = avx_byte_shift_dq<shl>();
+program VPSRLDQ route "VPSRLDQ" = avx_byte_shift_dq<lshr>();
+
+form VPSLLW_XMM_XMM_IMM8 for VPSLLW {
+    decoder "VEX_Vpsllw_xmm_xmm_imm8";
+    family vex;
+    modes(32, 64);
+    // VEX.128 fixed shifts are AVX; only the 256-bit forms need AVX2.
+    features(avx);
+    lowering shift_left;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+
+form VPSLLW_YMM_YMM_IMM8 for VPSLLW {
+    decoder "VEX_Vpsllw_ymm_ymm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering shift_left;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+}
+
+form VPSRLW_XMM_XMM_IMM8 for VPSRLW {
+    decoder "VEX_Vpsrlw_xmm_xmm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+
+form VPSRLW_YMM_YMM_IMM8 for VPSRLW {
+    decoder "VEX_Vpsrlw_ymm_ymm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+}
+
+form EVEX_VPSRLW_XMM_K1Z_XMMM128_IMM8 for VPSRLW {
+    decoder "EVEX_Vpsrlw_xmm_k1z_xmmm128_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRLW_YMM_K1Z_YMMM256_IMM8 for VPSRLW {
+    decoder "EVEX_Vpsrlw_ymm_k1z_ymmm256_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRLW_ZMM_K1Z_ZMMM512_IMM8 for VPSRLW {
+    decoder "EVEX_Vpsrlw_zmm_k1z_zmmm512_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPSRAW_XMM_XMM_IMM8 for VPSRAW {
+    decoder "VEX_Vpsraw_xmm_xmm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+
+form VPSRAW_YMM_YMM_IMM8 for VPSRAW {
+    decoder "VEX_Vpsraw_ymm_ymm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+}
+
+form EVEX_VPSRAW_XMM_K1Z_XMMM128_IMM8 for VPSRAW {
+    decoder "EVEX_Vpsraw_xmm_k1z_xmmm128_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRAW_YMM_K1Z_YMMM256_IMM8 for VPSRAW {
+    decoder "EVEX_Vpsraw_ymm_k1z_ymmm256_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRAW_ZMM_K1Z_ZMMM512_IMM8 for VPSRAW {
+    decoder "EVEX_Vpsraw_zmm_k1z_zmmm512_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSLLW_XMM_K1Z_XMMM128_IMM8 for VPSLLW {
+    decoder "EVEX_Vpsllw_xmm_k1z_xmmm128_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering shift_left;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSLLW_YMM_K1Z_YMMM256_IMM8 for VPSLLW {
+    decoder "EVEX_Vpsllw_ymm_k1z_ymmm256_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering shift_left;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSLLW_ZMM_K1Z_ZMMM512_IMM8 for VPSLLW {
+    decoder "EVEX_Vpsllw_zmm_k1z_zmmm512_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering shift_left;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPSRLD_XMM_XMM_IMM8 for VPSRLD {
+    decoder "VEX_Vpsrld_xmm_xmm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+
+form VPSRLD_YMM_YMM_IMM8 for VPSRLD {
+    decoder "VEX_Vpsrld_ymm_ymm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+}
+
+form EVEX_VPSRLD_XMM_K1Z_XMMM128B32_IMM8 for VPSRLD {
+    decoder "EVEX_Vpsrld_xmm_k1z_xmmm128b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    alternative operand 1 mem any : bits<32>;
+    evex_b broadcast operand 1 bits<32> optional;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRLD_YMM_K1Z_YMMM256B32_IMM8 for VPSRLD {
+    decoder "EVEX_Vpsrld_ymm_k1z_ymmm256b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+    alternative operand 1 mem any : bits<32>;
+    evex_b broadcast operand 1 bits<32> optional;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRLD_ZMM_K1Z_ZMMM512B32_IMM8 for VPSRLD {
+    decoder "EVEX_Vpsrld_zmm_k1z_zmmm512b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    alternative operand 1 mem any : bits<32>;
+    evex_b broadcast operand 1 bits<32> optional;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPSRAD_XMM_XMM_IMM8 for VPSRAD {
+    decoder "VEX_Vpsrad_xmm_xmm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+
+form VPSRAD_YMM_YMM_IMM8 for VPSRAD {
+    decoder "VEX_Vpsrad_ymm_ymm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+}
+
+form EVEX_VPSRAD_XMM_K1Z_XMMM128B32_IMM8 for VPSRAD {
+    decoder "EVEX_Vpsrad_xmm_k1z_xmmm128b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    alternative operand 1 mem any : bits<32>;
+    evex_b broadcast operand 1 bits<32> optional;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRAD_YMM_K1Z_YMMM256B32_IMM8 for VPSRAD {
+    decoder "EVEX_Vpsrad_ymm_k1z_ymmm256b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+    alternative operand 1 mem any : bits<32>;
+    evex_b broadcast operand 1 bits<32> optional;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRAD_ZMM_K1Z_ZMMM512B32_IMM8 for VPSRAD {
+    decoder "EVEX_Vpsrad_zmm_k1z_zmmm512b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    alternative operand 1 mem any : bits<32>;
+    evex_b broadcast operand 1 bits<32> optional;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRAQ_XMM_K1Z_XMMM128B64_IMM8 for VPSRAQ {
+    decoder "EVEX_Vpsraq_xmm_k1z_xmmm128b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    alternative operand 1 mem any : bits<64>;
+    evex_b broadcast operand 1 bits<64> optional;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRAQ_YMM_K1Z_YMMM256B64_IMM8 for VPSRAQ {
+    decoder "EVEX_Vpsraq_ymm_k1z_ymmm256b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+    alternative operand 1 mem any : bits<64>;
+    evex_b broadcast operand 1 bits<64> optional;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRAQ_ZMM_K1Z_ZMMM512B64_IMM8 for VPSRAQ {
+    decoder "EVEX_Vpsraq_zmm_k1z_zmmm512b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    alternative operand 1 mem any : bits<64>;
+    evex_b broadcast operand 1 bits<64> optional;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPSLLD_XMM_XMM_IMM8 for VPSLLD {
+    decoder "VEX_Vpslld_xmm_xmm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering shift_left;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+
+form VPSLLD_YMM_YMM_IMM8 for VPSLLD {
+    decoder "VEX_Vpslld_ymm_ymm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering shift_left;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+}
+
+form EVEX_VPSLLD_XMM_K1Z_XMMM128B32_IMM8 for VPSLLD {
+    decoder "EVEX_Vpslld_xmm_k1z_xmmm128b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering shift_left;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    alternative operand 1 mem any : bits<32>;
+    evex_b broadcast operand 1 bits<32> optional;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSLLD_YMM_K1Z_YMMM256B32_IMM8 for VPSLLD {
+    decoder "EVEX_Vpslld_ymm_k1z_ymmm256b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering shift_left;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+    alternative operand 1 mem any : bits<32>;
+    evex_b broadcast operand 1 bits<32> optional;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSLLD_ZMM_K1Z_ZMMM512B32_IMM8 for VPSLLD {
+    decoder "EVEX_Vpslld_zmm_k1z_zmmm512b32_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering shift_left;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    alternative operand 1 mem any : bits<32>;
+    evex_b broadcast operand 1 bits<32> optional;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPSRLQ_XMM_XMM_IMM8 for VPSRLQ {
+    decoder "VEX_Vpsrlq_xmm_xmm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+
+form VPSRLQ_YMM_YMM_IMM8 for VPSRLQ {
+    decoder "VEX_Vpsrlq_ymm_ymm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+}
+
+form EVEX_VPSRLQ_XMM_K1Z_XMMM128B64_IMM8 for VPSRLQ {
+    decoder "EVEX_Vpsrlq_xmm_k1z_xmmm128b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    alternative operand 1 mem any : bits<64>;
+    evex_b broadcast operand 1 bits<64> optional;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRLQ_YMM_K1Z_YMMM256B64_IMM8 for VPSRLQ {
+    decoder "EVEX_Vpsrlq_ymm_k1z_ymmm256b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+    alternative operand 1 mem any : bits<64>;
+    evex_b broadcast operand 1 bits<64> optional;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRLQ_ZMM_K1Z_ZMMM512B64_IMM8 for VPSRLQ {
+    decoder "EVEX_Vpsrlq_zmm_k1z_zmmm512b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    alternative operand 1 mem any : bits<64>;
+    evex_b broadcast operand 1 bits<64> optional;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPSRLDQ_XMM_XMM_IMM8 for VPSRLDQ {
+    decoder "VEX_Vpsrldq_xmm_xmm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+
+form VPSRLDQ_YMM_YMM_IMM8 for VPSRLDQ {
+    decoder "VEX_Vpsrldq_ymm_ymm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+}
+
+form EVEX_VPSRLDQ_XMM_XMMM128_IMM8 for VPSRLDQ {
+    decoder "EVEX_Vpsrldq_xmm_xmmm128_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRLDQ_YMM_YMMM256_IMM8 for VPSRLDQ {
+    decoder "EVEX_Vpsrldq_ymm_ymmm256_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRLDQ_ZMM_ZMMM512_IMM8 for VPSRLDQ {
+    decoder "EVEX_Vpsrldq_zmm_zmmm512_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPSLLQ_XMM_XMM_IMM8 for VPSLLQ {
+    decoder "VEX_Vpsllq_xmm_xmm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering shift_left;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+
+form VPSLLQ_YMM_YMM_IMM8 for VPSLLQ {
+    decoder "VEX_Vpsllq_ymm_ymm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering shift_left;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+}
+
+form EVEX_VPSLLQ_XMM_K1Z_XMMM128B64_IMM8 for VPSLLQ {
+    decoder "EVEX_Vpsllq_xmm_k1z_xmmm128b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering shift_left;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    alternative operand 1 mem any : bits<64>;
+    evex_b broadcast operand 1 bits<64> optional;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSLLQ_YMM_K1Z_YMMM256B64_IMM8 for VPSLLQ {
+    decoder "EVEX_Vpsllq_ymm_k1z_ymmm256b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering shift_left;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+    alternative operand 1 mem any : bits<64>;
+    evex_b broadcast operand 1 bits<64> optional;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSLLQ_ZMM_K1Z_ZMMM512B64_IMM8 for VPSLLQ {
+    decoder "EVEX_Vpsllq_zmm_k1z_zmmm512b64_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering shift_left;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    alternative operand 1 mem any : bits<64>;
+    evex_b broadcast operand 1 bits<64> optional;
+    immediate operand 2 unsigned priority 0;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPSLLDQ_XMM_XMM_IMM8 for VPSLLDQ {
+    decoder "VEX_Vpslldq_xmm_xmm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering shift_left;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+
+form VPSLLDQ_YMM_YMM_IMM8 for VPSLLDQ {
+    decoder "VEX_Vpslldq_ymm_ymm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering shift_left;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+}
+
+form EVEX_VPSLLDQ_XMM_XMMM128_IMM8 for VPSLLDQ {
+    decoder "EVEX_Vpslldq_xmm_xmmm128_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering shift_left;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSLLDQ_YMM_YMMM256_IMM8 for VPSLLDQ {
+    decoder "EVEX_Vpslldq_ymm_ymmm256_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering shift_left;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSLLDQ_ZMM_ZMMM512_IMM8 for VPSLLDQ {
+    decoder "EVEX_Vpslldq_zmm_zmmm512_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering shift_left;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<512>;
+    operand 2 read imm any : bits<8>;
+    immediate operand 2 unsigned priority 0;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form VPSRLW_XMM_XMM_XMMM128 for VPSRLW {
+    decoder "VEX_Vpsrlw_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+
+form VPSRLW_YMM_YMM_XMMM128 for VPSRLW {
+    decoder "VEX_Vpsrlw_ymm_ymm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<128>;
+}
+
+form EVEX_VPSRLW_XMM_K1Z_XMM_XMMM128 for VPSRLW {
+    decoder "EVEX_Vpsrlw_xmm_k1z_xmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRLW_YMM_K1Z_YMM_XMMM128 for VPSRLW {
+    decoder "EVEX_Vpsrlw_ymm_k1z_ymm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRLW_ZMM_K1Z_ZMM_XMMM128 for VPSRLW {
+    decoder "EVEX_Vpsrlw_zmm_k1z_zmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPSRLD_XMM_XMM_XMMM128 for VPSRLD {
+    decoder "VEX_Vpsrld_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+
+form VPSRLD_YMM_YMM_XMMM128 for VPSRLD {
+    decoder "VEX_Vpsrld_ymm_ymm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<128>;
+}
+
+form EVEX_VPSRLD_XMM_K1Z_XMM_XMMM128 for VPSRLD {
+    decoder "EVEX_Vpsrld_xmm_k1z_xmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRLD_YMM_K1Z_YMM_XMMM128 for VPSRLD {
+    decoder "EVEX_Vpsrld_ymm_k1z_ymm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRLD_ZMM_K1Z_ZMM_XMMM128 for VPSRLD {
+    decoder "EVEX_Vpsrld_zmm_k1z_zmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPSRLQ_XMM_XMM_XMMM128 for VPSRLQ {
+    decoder "VEX_Vpsrlq_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+
+form VPSRLQ_YMM_YMM_XMMM128 for VPSRLQ {
+    decoder "VEX_Vpsrlq_ymm_ymm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<128>;
+}
+
+form EVEX_VPSRLQ_XMM_K1Z_XMM_XMMM128 for VPSRLQ {
+    decoder "EVEX_Vpsrlq_xmm_k1z_xmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRLQ_YMM_K1Z_YMM_XMMM128 for VPSRLQ {
+    decoder "EVEX_Vpsrlq_ymm_k1z_ymm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRLQ_ZMM_K1Z_ZMM_XMMM128 for VPSRLQ {
+    decoder "EVEX_Vpsrlq_zmm_k1z_zmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPSRAW_XMM_XMM_XMMM128 for VPSRAW {
+    decoder "VEX_Vpsraw_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+
+form VPSRAW_YMM_YMM_XMMM128 for VPSRAW {
+    decoder "VEX_Vpsraw_ymm_ymm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<128>;
+}
+
+form EVEX_VPSRAW_XMM_K1Z_XMM_XMMM128 for VPSRAW {
+    decoder "EVEX_Vpsraw_xmm_k1z_xmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRAW_YMM_K1Z_YMM_XMMM128 for VPSRAW {
+    decoder "EVEX_Vpsraw_ymm_k1z_ymm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRAW_ZMM_K1Z_ZMM_XMMM128 for VPSRAW {
+    decoder "EVEX_Vpsraw_zmm_k1z_zmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPSRAD_XMM_XMM_XMMM128 for VPSRAD {
+    decoder "VEX_Vpsrad_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+
+form VPSRAD_YMM_YMM_XMMM128 for VPSRAD {
+    decoder "VEX_Vpsrad_ymm_ymm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<128>;
+}
+
+form EVEX_VPSRAD_XMM_K1Z_XMM_XMMM128 for VPSRAD {
+    decoder "EVEX_Vpsrad_xmm_k1z_xmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRAD_YMM_K1Z_YMM_XMMM128 for VPSRAD {
+    decoder "EVEX_Vpsrad_ymm_k1z_ymm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRAD_ZMM_K1Z_ZMM_XMMM128 for VPSRAD {
+    decoder "EVEX_Vpsrad_zmm_k1z_zmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRAQ_XMM_K1Z_XMM_XMMM128 for VPSRAQ {
+    decoder "EVEX_Vpsraq_xmm_k1z_xmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRAQ_YMM_K1Z_YMM_XMMM128 for VPSRAQ {
+    decoder "EVEX_Vpsraq_ymm_k1z_ymm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSRAQ_ZMM_K1Z_ZMM_XMMM128 for VPSRAQ {
+    decoder "EVEX_Vpsraq_zmm_k1z_zmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_shift;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPSLLW_XMM_XMM_XMMM128 for VPSLLW {
+    decoder "VEX_Vpsllw_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering shift_left;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+
+form VPSLLW_YMM_YMM_XMMM128 for VPSLLW {
+    decoder "VEX_Vpsllw_ymm_ymm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering shift_left;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<128>;
+}
+
+form EVEX_VPSLLW_XMM_K1Z_XMM_XMMM128 for VPSLLW {
+    decoder "EVEX_Vpsllw_xmm_k1z_xmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering shift_left;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSLLW_YMM_K1Z_YMM_XMMM128 for VPSLLW {
+    decoder "EVEX_Vpsllw_ymm_k1z_ymm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering shift_left;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSLLW_ZMM_K1Z_ZMM_XMMM128 for VPSLLW {
+    decoder "EVEX_Vpsllw_zmm_k1z_zmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering shift_left;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPSLLD_XMM_XMM_XMMM128 for VPSLLD {
+    decoder "VEX_Vpslld_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering shift_left;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+
+form VPSLLD_YMM_YMM_XMMM128 for VPSLLD {
+    decoder "VEX_Vpslld_ymm_ymm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering shift_left;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<128>;
+}
+
+form EVEX_VPSLLD_XMM_K1Z_XMM_XMMM128 for VPSLLD {
+    decoder "EVEX_Vpslld_xmm_k1z_xmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering shift_left;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSLLD_YMM_K1Z_YMM_XMMM128 for VPSLLD {
+    decoder "EVEX_Vpslld_ymm_k1z_ymm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering shift_left;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSLLD_ZMM_K1Z_ZMM_XMMM128 for VPSLLD {
+    decoder "EVEX_Vpslld_zmm_k1z_zmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering shift_left;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form VPSLLQ_XMM_XMM_XMMM128 for VPSLLQ {
+    decoder "VEX_Vpsllq_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering shift_left;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+
+form VPSLLQ_YMM_YMM_XMMM128 for VPSLLQ {
+    decoder "VEX_Vpsllq_ymm_ymm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering shift_left;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<128>;
+}
+
+form EVEX_VPSLLQ_XMM_K1Z_XMM_XMMM128 for VPSLLQ {
+    decoder "EVEX_Vpsllq_xmm_k1z_xmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering shift_left;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSLLQ_YMM_K1Z_YMM_XMMM128 for VPSLLQ {
+    decoder "EVEX_Vpsllq_ymm_k1z_ymm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering shift_left;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+
+form EVEX_VPSLLQ_ZMM_K1Z_ZMM_XMMM128 for VPSLLQ {
+    decoder "EVEX_Vpsllq_zmm_k1z_zmm_xmmm128";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering shift_left;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    memory operand 2 read may_fault may_alias nonatomic;
+}

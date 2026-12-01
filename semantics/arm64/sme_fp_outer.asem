@@ -1,0 +1,268 @@
+language asem 1.0;
+module arm64.sme_fp_outer;
+// SME floating-point and BF16 sum-of-outer-products into a ZA tile: FMOPA/
+// FMOPS (FP16, FP32, FP64 and the widening FP16 -> FP32 forms), BFMOPA/
+// BFMOPS (BF16 and BF16 -> FP32) and the FP8 FMOPA (FP8 -> FP16/FP32).
+// Arm 2026-03 pseudocode (FMOPA, BFMOPA, FPDotAdd_ZA, ZAtile):
+// https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+//
+// ZA arithmetic forces default NaNs and suppresses floating-point exceptions:
+// FPSR is never written. The widening FP16 forms compute two exact
+// single-precision products, round their sum once, then add the
+// accumulator (FPDotAdd_ZA). Each tile row is read, accumulated and
+// committed in turn; rows are distinct ZA vectors and every source and
+// predicate is read first. A product pair is inactive when either predicate
+// bit is clear; an element with no active pair keeps its value. Elements at
+// or above SVL/bits keep their value, and storage above SVL follows the
+// ZAvector upper-storage rule (one CONSTRAINED UNPREDICTABLE choice).
+import "sme_arith_common.asem";
+
+// Exact IEEE half -> single, ignoring AHP as FPDot requires. FPCR.FZ16
+// (`fpcr` bit 19) flushes half denormals to a signed zero.
+fragment half_to_single(value: value, fpcr: value) {
+    let half = zext(value) : bits<32>;
+    let k = const 1023 : bits<32>;
+    let fraction = binop and(half, k) : bits<32>;
+    let k = const 0x7c00 : bits<32>;
+    let exponent = binop and(half, k) : bits<32>;
+    let k = const 0x8000 : bits<32>;
+    let sign = binop and(half, k) : bits<32>;
+    let k = const 16 : bits<32>;
+    let sign = binop shl(sign, k) : bits<32>;
+    // Normal: rebias the exponent by 112 and widen the fraction.
+    let k = const 0x7fff : bits<32>;
+    let normal = binop and(half, k) : bits<32>;
+    let k = const 13 : bits<32>;
+    let normal = binop shl(normal, k) : bits<32>;
+    let k = const 0x38000000 : bits<32>;
+    let normal = binop add(normal, k) : bits<32>;
+    let normal = binop or(normal, sign) : bits<32>;
+    // Infinity and NaN keep their fraction under an all-ones exponent.
+    let k = const 0x7c00 : bits<32>;
+    let special = cmp eq(exponent, k);
+    let k = const 13 : bits<32>;
+    let infinite = binop shl(fraction, k) : bits<32>;
+    let k = const 0x7f800000 : bits<32>;
+    let infinite = binop or(infinite, k) : bits<32>;
+    let infinite = binop or(infinite, sign) : bits<32>;
+    let normal = select(special, infinite, normal);
+    // Denormal: normalize the fraction by its leading one.
+    let top = unop clz(fraction) : bits<32>;
+    let k = const 31 : bits<32>;
+    let top = binop umin(top, k) : bits<32>;
+    let top = binop sub(k, top) : bits<32>;
+    let k = const 23 : bits<32>;
+    let shift = binop sub(k, top) : bits<32>;
+    let k = const 31 : bits<32>;
+    let shift = binop and(shift, k) : bits<32>;
+    let mantissa = binop shl(fraction, shift) : bits<32>;
+    let k = const 0x7fffff : bits<32>;
+    let mantissa = binop and(mantissa, k) : bits<32>;
+    let k = const 103 : bits<32>;
+    let denormal = binop add(top, k) : bits<32>;
+    let k = const 23 : bits<32>;
+    let denormal = binop shl(denormal, k) : bits<32>;
+    let denormal = binop or(denormal, mantissa) : bits<32>;
+    let denormal = binop or(denormal, sign) : bits<32>;
+    let k = const 0 : bits<32>;
+    let flush = cmp eq(fraction, k);
+    let fz16 = vec_extract(fpcr, 19) : bits<1>;
+    let flush = binop or(flush, fz16) : bits<1>;
+    let denormal = select(flush, sign, denormal);
+    let tiny = cmp eq(exponent, k);
+    let value = select(tiny, denormal, normal);
+}
+
+// `bits`/`source_bits`: tile and source element widths; a tile element sums
+// `bits / source_bits` products. `half` is the widening FP16 FMOPA (sources
+// converted to FP32 up front), `bfloat` and `fp8` the BF16/FP8 primitives
+// (other forms use fused FP arithmetic). `subtract` negates the products.
+// `requirements` is the `request_bits`-wide access mask.
+template fp_outer_product(bits: width, source_bits: width, half: width, bfloat: width, fp8: width, subtract: width, requirements: width, request_bits: width) @identity("aarch64.sme.floating_outer_product") @no_hoist {
+    static if fp8 {
+        // FP8 access: family 1 (FP16 dot) or 2 (FP32 dot), mode 2 (SME ZA),
+        // bit 11 for a 32-bit destination.
+        let request = const lit(add(add(div(bits, 16), 512), shl(div(bits, 32), 11))) : bits<16>;
+        let streaming = read reg SM : bits<1>;
+        opaque (fp8_svl) = fp8_access(request, streaming) : bits<16>;
+        let bound = const 128 : bits<16>;
+        let fp8_svl = binop umax(fp8_svl, bound) : bits<16>;
+        let bound = const 2048 : bits<16>;
+        let fp8_svl = binop umin(fp8_svl, bound) : bits<16>;
+    }
+    expand sme_access(requirements, request_bits) -> (svl);
+    let tile = read operand 0 : bits<8>;
+    let zn = read operand 3 : bits<2048>;
+    let zm = read operand 4 : bits<2048>;
+    let pn = read operand 1 : bits<256>;
+    let pm = read operand 2 : bits<256>;
+    let dim = const bits : bits<16>;
+    let dim = binop udiv(svl, dim) : bits<16>;
+    let zero = const 0 : bits<bits>;
+    let three = const 3 : bits<16>;
+    let svl_bytes = binop lshr(svl, three) : bits<16>;
+    // The default NaN's sign follows the effective FPCR.AH.
+    let fpcr = read reg FPCR : bits<32>;
+    opaque (fpcr) = compare_controls(fpcr) : bits<32>;
+    let nan = vec_extract(fpcr, 1) : bits<1>;
+    let nan = zext(nan) : bits<bits>;
+    let k = const lit(sub(bits, 1)) : bits<bits>;
+    let nan = binop shl(nan, k) : bits<bits>;
+    let k = const lit(add(shl(mask(exponent_bits[div(bits, 16)]), fraction_bits[div(bits, 16)]), shl(1, sub(fraction_bits[div(bits, 16)], 1)))) : bits<bits>;
+    let nan = binop or(nan, k) : bits<bits>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 0x534d455a45524f55 : bits<1>;
+    static if half {
+        let zn_wide = const 0 : bits<4096>;
+        static for lane in 0 .. 128 {
+            let element = vec_extract(zn, lane) : bits<16>;
+            expand half_to_single(element, fpcr);
+            let zn_wide = vec_insert(zn_wide, element, lane);
+        }
+        let zm_wide = const 0 : bits<4096>;
+        static for lane in 0 .. 128 {
+            let element = vec_extract(zm, lane) : bits<16>;
+            expand half_to_single(element, fpcr);
+            let zm_wide = vec_insert(zm_wide, element, lane);
+        }
+    }
+    static if bfloat {
+        // BFMulAdd for BF16 tiles, BFDotAdd for BF16 pairs into FP32.
+        let bf_fpcr = read reg FPCR : bits<32>;
+        opaque (bf_fpcr) = bfloat_arithmetic_controls(bf_fpcr) : bits<32>;
+        let operation = const lit(add(3, mul(5, div(sub(bits, source_bits), 16)))) : bits<8>;
+        let flags = const lit(add(1, shl(subtract, 1))) : bits<16>;
+        let inactive = const 0 : bits<16>;
+    }
+    static if fp8 {
+        let fp8_fpcr = read reg FPCR : bits<32>;
+        opaque (fp8_fpcr) = compare_controls(fp8_fpcr) : bits<32>;
+        let fpmr = read reg FPMR : bits<64>;
+        let products = const div(bits, source_bits) : bits<8>;
+        let inactive = const 0 : bits<source_bits>;
+    }
+    static for row in 0 .. div(2048, bits) {
+        // Tile row `row` is ZA array vector tile + row * (bits / 8).
+        let index = const mul(row, div(bits, 8)) : bits<8>;
+        let index = binop add(index, tile) : bits<8>;
+        let acc_row = read reg ZA[index] : bits<2048>;
+        let row_number = const row : bits<16>;
+        let row_active = cmp ult(row_number, dim);
+        static for col in 0 .. div(2048, bits) {
+            let acc = vec_extract(acc_row, col) : bits<bits>;
+            let any_active = const 0 : bits<1>;
+            static if fp8 {
+                let packed_a = const 0 : bits<bits>;
+                let packed_b = const 0 : bits<bits>;
+            }
+            static if bfloat {
+                static if lit(sub(bits, source_bits)) {
+                    let packed_a = const 0 : bits<bits>;
+                    let packed_b = const 0 : bits<bits>;
+                }
+            }
+            static for part in {0 .. div(bits, source_bits)} {
+                static if half {
+                    let a = vec_extract(zn_wide, add(mul(row, 2), part)) : bits<bits>;
+                    let position = const add(mul(col, 2), part) : bits<16>;
+                    expand storage_element(zm_wide, position, bits, 8) -> (b);
+                } else {
+                    let a = vec_extract(zn, add(mul(row, div(bits, source_bits)), part)) : bits<source_bits>;
+                    let b = vec_extract(zm, add(mul(col, div(bits, source_bits)), part)) : bits<source_bits>;
+                }
+                let a_active = vec_extract(pn, mul(add(mul(row, div(bits, source_bits)), part), div(source_bits, 8))) : bits<1>;
+                let b_active = vec_extract(pm, mul(add(mul(col, div(bits, source_bits)), part), div(source_bits, 8))) : bits<1>;
+                let active = binop and(a_active, b_active) : bits<1>;
+                let any_active = binop or(any_active, active) : bits<1>;
+                static if lit(sub(bits, source_bits)) {
+                    static if half {
+                        let a = select(a_active, a, zero);
+                        let b = select(b_active, b, zero);
+                    } else {
+                        let a = select(a_active, a, inactive);
+                        let b = select(b_active, b, inactive);
+                    }
+                }
+                static if fp8 {
+                    let packed_a = vec_insert(packed_a, a, part);
+                    let packed_b = vec_insert(packed_b, b, part);
+                } else {
+                    static if bfloat {
+                        static if lit(sub(bits, source_bits)) {
+                            let packed_a = vec_insert(packed_a, a, part);
+                            let packed_b = vec_insert(packed_b, b, part);
+                        } else {
+                            opaque (packed) = bfloat_operation(operation, flags, bf_fpcr, acc, a, b) : bits<64>;
+                            let sum = trunc(packed) : bits<bits>;
+                        }
+                    } else {
+                        static if subtract {
+                            let sign = const 1 : bits<bits>;
+                            let k = const lit(sub(bits, 1)) : bits<bits>;
+                            let sign = binop shl(sign, k) : bits<bits>;
+                            let a = binop xor(a, sign) : bits<bits>;
+                        }
+                        static if half {
+                            static if lit(part) {
+                                let second_product = fp_binop_ex mul(a, b) : bits<bits> round(control_reg FPCR);
+                            } else {
+                                let first_product = fp_binop_ex mul(a, b) : bits<bits> round(control_reg FPCR);
+                            }
+                        } else {
+                            let sum = fp_fma_ex(a, b, acc) : bits<bits> round(control_reg FPCR);
+                        }
+                    }
+                }
+            }
+            static if fp8 {
+                opaque (sum) = fp8_dot_add(products, fp8_fpcr, fpmr, acc, packed_a, packed_b) : bits<bits>;
+            }
+            static if bfloat {
+                static if lit(sub(bits, source_bits)) {
+                    opaque (packed) = bfloat_operation(operation, flags, bf_fpcr, acc, packed_a, packed_b) : bits<64>;
+                    let sum = trunc(packed) : bits<bits>;
+                }
+            }
+            static if half {
+                let sum = fp_binop_ex add(first_product, second_product) : bits<bits> round(control_reg FPCR);
+                expand default_nan(sum, nan, bits);
+                let sum = fp_binop_ex add(acc, sum) : bits<bits> round(control_reg FPCR);
+            }
+            static if fp8 {
+            } else {
+                static if bfloat {
+                } else {
+                    expand default_nan(sum, nan, bits);
+                }
+            }
+            let sum = select(any_active, sum, acc);
+            let col_number = const col : bits<16>;
+            let col_active = cmp ult(col_number, dim);
+            let sum = select(col_active, sum, acc);
+            let acc_row = vec_insert(acc_row, sum, col);
+        }
+        expand zero_upper_row(inout acc_row, svl_bytes, zero_upper);
+        when row_active {
+            write reg ZA[index] <- acc_row : bits<2048>;
+        }
+    }
+    finish fallthrough;
+}
+
+// Requirement masks: 3 = streaming|ZA, +256 F16F16, +512 F64F64, +1024
+// B16B16, +4096 F8F16, +8192 BF16, +131072 F8F32.
+program FMOPA_S route "FMOPA.s" = fp_outer_product(32, 32, 0, 0, 0, 0, 3, 8);
+program FMOPS_S route "FMOPS.s" = fp_outer_product(32, 32, 0, 0, 0, 1, 3, 8);
+program FMOPA_D route "FMOPA.d" = fp_outer_product(64, 64, 0, 0, 0, 0, 515, 16);
+program FMOPS_D route "FMOPS.d" = fp_outer_product(64, 64, 0, 0, 0, 1, 515, 16);
+program FMOPA_HH route "FMOPA.hh" = fp_outer_product(16, 16, 0, 0, 0, 0, 259, 16);
+program FMOPS_HH route "FMOPS.hh" = fp_outer_product(16, 16, 0, 0, 0, 1, 259, 16);
+// Widening FP16 -> FP32.
+program FMOPA_HS route "FMOPA.hs" = fp_outer_product(32, 16, 1, 0, 0, 0, 3, 8);
+program FMOPS_HS route "FMOPS.hs" = fp_outer_product(32, 16, 1, 0, 0, 1, 3, 8);
+program BFMOPA_S route "BFMOPA.s" = fp_outer_product(32, 16, 0, 1, 0, 0, 8195, 16);
+program BFMOPS_S route "BFMOPS.s" = fp_outer_product(32, 16, 0, 1, 0, 1, 8195, 16);
+program BFMOPA_HH route "BFMOPA.hh" = fp_outer_product(16, 16, 0, 1, 0, 0, 1027, 16);
+program BFMOPS_HH route "BFMOPS.hh" = fp_outer_product(16, 16, 0, 1, 0, 1, 1027, 16);
+// FP8 into FP32 (4-way) and FP16 (2-way) tiles.
+program FMOPA_BS route "FMOPA.bs" = fp_outer_product(32, 8, 0, 0, 1, 0, 131075, 32);
+program FMOPA_BH route "FMOPA.bh" = fp_outer_product(16, 8, 0, 0, 1, 0, 4099, 16);

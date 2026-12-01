@@ -1,0 +1,60 @@
+[package]
+name = "archsem-lua"
+version = "0.1.0"
+description = "Lua and LuaJIT bytecode chunk decoding and ASEM-backed lifting for archsem"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/archsem-lua"
+autoexamples = false
+exclude = ["examples/**", "tools/**", "COVERAGE.md"]
+
+[features]
+default = ["lua"]
+lua = ["dep:archsem-core", "dep:archsem-ir", "dep:flua"]
+runtime = ["lua", "dep:archsem-ref"]
+
+[dependencies]
+archsem-core = { workspace = true, optional = true }
+archsem-ir = { workspace = true, optional = true }
+flua = { workspace = true, optional = true }
+archsem-ref = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+archsem-record = { workspace = true, features = ["serde"] }
+archsem-ref.workspace = true
+archsem-lang = { path = "../archsem-lang" }
+
+[[test]]
+name = "lua_support"
+required-features = ["lua"]
+
+[[test]]
+name = "asem_parity"
+required-features = ["lua"]
+
+[[test]]
+name = "scalar_semantics"
+required-features = ["lua"]
+
+[[test]]
+name = "verification"
+required-features = ["lua"]
+
+[[test]]
+name = "runtime"
+required-features = ["runtime"]
+
+[[test]]
+name = "calls"
+required-features = ["runtime"]
+
+[package.metadata.docs.rs]
+features = ["runtime"]

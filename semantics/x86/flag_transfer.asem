@@ -1,0 +1,125 @@
+language asem 1.0;
+module x86.flag_transfer;
+
+register AH = physical 0 arch 0 offset 8;
+
+template store_ah_into_flags() {
+    let ah = read reg AH : bits<8>;
+
+    let cf_shift = const 0 : bits<8>;
+    let cf_shifted = binop lshr(ah, cf_shift) : bits<8>;
+    let cf = trunc(cf_shifted) : bits<1>;
+
+    let pf_shift = const 2 : bits<8>;
+    let pf_shifted = binop lshr(ah, pf_shift) : bits<8>;
+    // Named `pf_bit`, not `pf`: `pf` is the reserved parity-of-result primitive
+    // and would shadow this plain bit extracted from AH.
+    let pf_bit = trunc(pf_shifted) : bits<1>;
+
+    let af_shift = const 4 : bits<8>;
+    let af_shifted = binop lshr(ah, af_shift) : bits<8>;
+    let af = trunc(af_shifted) : bits<1>;
+
+    let zf_shift = const 6 : bits<8>;
+    let zf_shifted = binop lshr(ah, zf_shift) : bits<8>;
+    // Named `zf_bit`, not `zf`: same collision as `pf_bit` above, with the
+    // zero-of-result primitive.
+    let zf_bit = trunc(zf_shifted) : bits<1>;
+
+    let sf_shift = const 7 : bits<8>;
+    let sf_shifted = binop lshr(ah, sf_shift) : bits<8>;
+    // Named `sf_bit`, not `sf`: same collision as above, with the
+    // sign-of-result primitive.
+    let sf_bit = trunc(sf_shifted) : bits<1>;
+
+    // SAHF loads CF/PF/AF/ZF/SF straight from AH's fixed bit positions; OF has
+    // no slot in AH and is architecturally left untouched.
+    flags {
+        carry     <- cf;
+        parity    <- pf_bit;
+        aux_carry <- af;
+        zero      <- zf_bit;
+        sign      <- sf_bit;
+        overflow  <- preserve;
+    }
+
+    finish fallthrough;
+}
+
+template load_flags_into_ah() {
+    let acc = const 2 : bits<8>;
+
+    let cf = read flag carry;
+    let cf8 = zext(cf) : bits<8>;
+    let cf_shift = const 0 : bits<8>;
+    let cf_placed = binop shl(cf8, cf_shift) : bits<8>;
+    let acc_cf = binop or(acc, cf_placed) : bits<8>;
+
+    let pf = read flag parity;
+    let pf8 = zext(pf) : bits<8>;
+    let pf_shift = const 2 : bits<8>;
+    let pf_placed = binop shl(pf8, pf_shift) : bits<8>;
+    let acc_pf = binop or(acc_cf, pf_placed) : bits<8>;
+
+    let af = read flag aux_carry;
+    let af8 = zext(af) : bits<8>;
+    let af_shift = const 4 : bits<8>;
+    let af_placed = binop shl(af8, af_shift) : bits<8>;
+    let acc_af = binop or(acc_pf, af_placed) : bits<8>;
+
+    let zf = read flag zero;
+    let zf8 = zext(zf) : bits<8>;
+    let zf_shift = const 6 : bits<8>;
+    let zf_placed = binop shl(zf8, zf_shift) : bits<8>;
+    let acc_zf = binop or(acc_af, zf_placed) : bits<8>;
+
+    let sf = read flag sign;
+    let sf8 = zext(sf) : bits<8>;
+    let sf_shift = const 7 : bits<8>;
+    let sf_placed = binop shl(sf8, sf_shift) : bits<8>;
+    let result = binop or(acc_zf, sf_placed) : bits<8>;
+
+    write reg AH <- result : bits<8>;
+    finish fallthrough;
+}
+
+program SAHF route "SAHF" = store_ah_into_flags();
+program LAHF route "LAHF" = load_flags_into_ah();
+
+// LAHF/SAHF are unconditionally present outside 64-bit mode, but in 64-bit mode
+// they exist only when CPUID.80000001H:ECX.LAHF-SAHF[bit 0] is set — early
+// x86-64 parts (and some VM configurations) raise #UD. The form grammar carries
+// one feature set per form, so the conditional gate is expressed as two forms
+// per decoder identity: an unconditional legacy-mode one and a feature-gated
+// 64-bit-mode one. Sharing a decoder identity between forms is the intended
+// mechanism here.
+form SAHF_LEGACY for SAHF {
+    decoder "Sahf";
+    family legacy;
+    modes(16, 32);
+    lowering flag_transfer;
+    implicit "AH" reg read gpr : bits<8>;
+}
+form SAHF_LONG for SAHF {
+    decoder "Sahf";
+    family legacy;
+    modes(64);
+    features(lahf_sahf);
+    lowering flag_transfer;
+    implicit "AH" reg read gpr : bits<8>;
+}
+form LAHF_LEGACY for LAHF {
+    decoder "Lahf";
+    family legacy;
+    modes(16, 32);
+    lowering flag_transfer;
+    implicit "AH" reg write gpr : bits<8>;
+}
+form LAHF_LONG for LAHF {
+    decoder "Lahf";
+    family legacy;
+    modes(64);
+    features(lahf_sahf);
+    lowering flag_transfer;
+    implicit "AH" reg write gpr : bits<8>;
+}

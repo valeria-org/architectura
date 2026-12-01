@@ -1,0 +1,141 @@
+language asem 1.0;
+module x86.psign_sse;
+
+// PSIGN{B,W,D} and VPSIGN{B,W,D}: apply the sign of the second source to
+// the corresponding lane of the first source. This mirrors the handwritten
+// `psign!` stream in archsem-x86/src/programs.rs exactly, including its
+// eleven-slot allocation and plain writeback for both SSE and VEX routes.
+
+template psign_sse(elem_bits: width, lane_count: width) {
+    let src_a = read operand 0 : bits<128>;
+    let src_b = read operand 1 : bits<128>;
+    let result = const 0 : bits<128>;
+    static for lane in 0 .. lane_count {
+        let a = vec_extract(src_a, lane) : bits<elem_bits>;
+        let b = vec_extract(src_b, lane) : bits<elem_bits>;
+        let zero = const 0 : bits<elem_bits>;
+        let neg = unop neg(a) : bits<elem_bits>;
+        let is_negative = cmp slt(b, zero);
+        let is_zero = cmp eq(b, zero);
+        let signed = select(is_negative, neg, a);
+        let selected = select(is_zero, zero, signed);
+        let result = vec_insert(result, selected, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template psign_avx(elem_bits: width, log2_lanes: width) {
+    let src_a = read operand 1 : bits<operand_width(0)>;
+    let src_b = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+        let a = vec_extract(src_a, lane) : bits<elem_bits>;
+        let b = vec_extract(src_b, lane) : bits<elem_bits>;
+        let zero = const 0 : bits<elem_bits>;
+        let neg = unop neg(a) : bits<elem_bits>;
+        let is_negative = cmp slt(b, zero);
+        let is_zero = cmp eq(b, zero);
+        let signed = select(is_negative, neg, a);
+        let selected = select(is_zero, zero, signed);
+        let result = vec_insert(result, selected, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program PSIGNB route "PSIGNB" = psign_sse(8, 16);
+program PSIGNW route "PSIGNW" = psign_sse(16, 8);
+program PSIGND route "PSIGND" = psign_sse(32, 4);
+
+program VPSIGNB route "VPSIGNB" = psign_avx(8, 3);
+program VPSIGNW route "VPSIGNW" = psign_avx(16, 4);
+program VPSIGND route "VPSIGND" = psign_avx(32, 5);
+
+form PSIGNB_XMM_XMMM128 for PSIGNB {
+    decoder "Psignb_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    lowering signed_scale;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PSIGNW_XMM_XMMM128 for PSIGNW {
+    decoder "Psignw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    lowering signed_scale;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form PSIGND_XMM_XMMM128 for PSIGND {
+    decoder "Psignd_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(ssse3);
+    lowering signed_scale;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+form VPSIGNB_XMM_XMM_XMMM128 for VPSIGNB {
+    decoder "VEX_Vpsignb_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering signed_scale;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPSIGNW_XMM_XMM_XMMM128 for VPSIGNW {
+    decoder "VEX_Vpsignw_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering signed_scale;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPSIGND_XMM_XMM_XMMM128 for VPSIGND {
+    decoder "VEX_Vpsignd_xmm_xmm_xmmm128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering signed_scale;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+}
+form VPSIGNB_YMM_YMM_YMMM256 for VPSIGNB {
+    decoder "VEX_Vpsignb_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering signed_scale;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VPSIGNW_YMM_YMM_YMMM256 for VPSIGNW {
+    decoder "VEX_Vpsignw_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering signed_scale;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}
+form VPSIGND_YMM_YMM_YMMM256 for VPSIGND {
+    decoder "VEX_Vpsignd_ymm_ymm_ymmm256";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering signed_scale;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+}

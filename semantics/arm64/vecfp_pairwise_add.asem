@@ -1,0 +1,88 @@
+language asem 1.0;
+module arm64.vecfp_pairwise_add;
+import "registers.asem";
+
+// `FADDP` — the vector form pairwise-adds adjacent lanes of the concatenation
+// `Vm:Vn` into `Vd`; the scalar form adds the two lanes of `Vn` into
+// `Hd/Sd/Dd`. The cumulative FPSR update and trap edge stay behind one
+// opaque FPCR/FPSR effect per form.
+
+opaque intrinsic faddp_vector_effects {
+    identity: "aarch64.faddp.vector.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value, value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+opaque intrinsic faddp_scalar_effects {
+    identity: "aarch64.faddp.scalar.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+pattern FADDP @no_hoist {
+    static if operand_count >= 3 {
+        let vn = read operand 1 : bits<operand_width(1)>;
+        let vm = read operand 2 : bits<operand_width(2)>;
+        let result = const 0 : bits<operand_width(0)>;
+        static for lane in 0 .. lane_count {
+            let vn_a = vec_extract(vn, and(shl(lane, 1), sub(lane_count, 1))) : bits<elem_bits>;
+            let vn_b = vec_extract(vn, and(add(shl(lane, 1), 1), sub(lane_count, 1))) : bits<elem_bits>;
+            let vm_a = vec_extract(vm, and(shl(lane, 1), sub(lane_count, 1))) : bits<elem_bits>;
+            let vm_b = vec_extract(vm, and(add(shl(lane, 1), 1), sub(lane_count, 1))) : bits<elem_bits>;
+            let two_lane = const shl(lane, 1) : bits<32>;
+            let half = const lane_count : bits<32>;
+            let use_vn = cmp ult(two_lane, half);
+            let a = select(use_vn, vn_a, vm_a);
+            let b = select(use_vn, vn_b, vm_b);
+            let out = fp_binop add(a, b) : bits<elem_bits>;
+            let result = vec_insert(result, out, lane);
+        }
+        opaque () = faddp_vector_effects(vn, vm) : bits<operand_width(0)>;
+        write operand 0 <- result;
+        finish fallthrough;
+    } else {
+        let vn = read operand 1 : bits<operand_width(1)>;
+        let lo = vec_extract(vn, 0) : bits<elem_bits>;
+        let hi = vec_extract(vn, 1) : bits<elem_bits>;
+        let result = fp_binop add(lo, hi) : bits<elem_bits>;
+        opaque () = faddp_scalar_effects(vn) : bits<elem_bits>;
+        write operand 0 <- result;
+        finish fallthrough;
+    }
+}

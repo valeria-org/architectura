@@ -1,0 +1,49 @@
+language asem 1.0;
+module x86.packed_avg;
+
+// Rounded unsigned packed averages. These routes reproduce the former
+// `packed_avg!` streams from archsem-x86/src/programs.rs exactly: each lane is
+// widened before `(a + b + 1) >> 1`, then narrowed into a zero accumulator.
+
+template packed_avg(elem_bits: width, wide_bits: width, lane_count: width) {
+    let lhs = read operand 0 : bits<128>;
+    let rhs = read operand 1 : bits<128>;
+    let result = const 0 : bits<128>;
+    static for lane in 0 .. lane_count {
+        let lhs_elem = vec_extract(lhs, lane) : bits<elem_bits>;
+        let rhs_elem = vec_extract(rhs, lane) : bits<elem_bits>;
+        let lhs_wide = zext(lhs_elem) : bits<wide_bits>;
+        let rhs_wide = zext(rhs_elem) : bits<wide_bits>;
+        let sum = binop add(lhs_wide, rhs_wide) : bits<wide_bits>;
+        let one = const 1 : bits<wide_bits>;
+        let rounded = binop add(sum, one) : bits<wide_bits>;
+        let shifted = binop lshr(rounded, one) : bits<wide_bits>;
+        let elem = trunc(shifted) : bits<elem_bits>;
+        let result = vec_insert(result, elem, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program PAVGB route "PAVGB" = packed_avg(8, 16, 16);
+program PAVGW route "PAVGW" = packed_avg(16, 32, 8);
+
+form PAVGB_XMM_XMMM128 for PAVGB {
+    decoder "Pavgb_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_average;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+
+form PAVGW_XMM_XMMM128 for PAVGW {
+    decoder "Pavgw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering packed_average;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}

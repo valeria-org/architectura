@@ -1,0 +1,102 @@
+language asem 1.0;
+module x86.packed_int_basic;
+
+// SSE packed integer add/subtract family. Each route is the exact explicit
+// VecBinOp lowering of the former `packed_int!` SemProgram in programs.rs:
+// dst = operand0 OP operand1 over a 128-bit XMM register.
+template packed_int<Op: binop>(elem_bits: width, lane_count: width) {
+    let lhs    = read operand 0 : bits<128>;
+    let rhs    = read operand 1 : bits<128>;
+    let result = vec_binop Op(lhs, rhs) lanes(elem_bits, lane_count);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program PADDB route "PADDB" = packed_int<add>(8, 16);
+program PSUBB route "PSUBB" = packed_int<sub>(8, 16);
+program PADDW route "PADDW" = packed_int<add>(16, 8);
+program PADDD route "PADDD" = packed_int<add>(32, 4);
+program PADDQ route "PADDQ" = packed_int<add>(64, 2);
+program PSUBW route "PSUBW" = packed_int<sub>(16, 8);
+program PSUBD route "PSUBD" = packed_int<sub>(32, 4);
+program PSUBQ route "PSUBQ" = packed_int<sub>(64, 2);
+
+form PADDB_XMM_XMMM128 for PADDB {
+    decoder "Paddb_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering alu_add;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+
+form PSUBB_XMM_XMMM128 for PSUBB {
+    decoder "Psubb_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering alu_sub;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+
+form PADDW_XMM_XMMM128 for PADDW {
+    decoder "Paddw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering alu_add;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+
+form PADDD_XMM_XMMM128 for PADDD {
+    decoder "Paddd_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering alu_add;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+
+form PADDQ_XMM_XMMM128 for PADDQ {
+    decoder "Paddq_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering alu_add;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+
+form PSUBW_XMM_XMMM128 for PSUBW {
+    decoder "Psubw_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering alu_sub;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+
+form PSUBD_XMM_XMMM128 for PSUBD {
+    decoder "Psubd_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering alu_sub;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}
+
+form PSUBQ_XMM_XMMM128 for PSUBQ {
+    decoder "Psubq_xmm_xmmm128";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering alu_sub;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+}

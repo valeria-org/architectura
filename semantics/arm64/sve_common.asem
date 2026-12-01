@@ -1,0 +1,132 @@
+language asem 1.0;
+module arm64.sve_common;
+import "registers.asem";
+// Shared SVE declarations: the guest vector-length query and the helpers that
+// read it. Imported by the SVE, SME and SVE-shaped FP/BF16 units; this file
+// defines no programs.
+
+// IsSVEEnabled/CurrentVL: the effective vector length in bits.
+opaque intrinsic vector_length {
+    identity: "aarch64.sve.vector_length";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: (value defined);
+    registers: (register(SM) : bits<1> read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, external, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// Current VL in bits, clamped to the architectural 128..2048 range. The
+// access-kind argument's slot is reused for the clamp bounds.
+fragment sve_vl_query(access: value) -> (vl) {
+    static for once in 0 .. 1 {
+        opaque (vl) = vector_length(access) : bits<16>;
+        let access = const 128 : bits<16>;
+        let vl = binop umax(vl, access) : bits<16>;
+        let access = const 2048 : bits<16>;
+        let vl = binop umin(vl, access) : bits<16>;
+    }
+}
+
+// Element `index` (of width `ew`) of 2048-bit storage `source`, read through
+// four 512-bit chunks. The in-chunk shift is masked, so discarded chunks never
+// shift out of range; callers keep `source` immutable and `index` in range.
+fragment sve_dynamic_element(source: value, index: value, ew: const) -> (element) {
+    let width = const ew : bits<16>;
+    let offset = binop mul(index, width) : bits<16>;
+    let chunk_shift = const 9 : bits<16>;
+    let chunk = binop lshr(offset, chunk_shift) : bits<16>;
+    let within_mask = const 511 : bits<16>;
+    let within = binop and(offset, within_mask) : bits<16>;
+    let shift = zext(within) : bits<512>;
+    let selected = vec_extract(source, 0) : bits<512>;
+    static for part in { 1, 2, 3 } {
+        let part_index = const part : bits<16>;
+        let hit = cmp eq(chunk, part_index);
+        let candidate = vec_extract(source, part) : bits<512>;
+        let selected = select(hit, candidate, selected);
+    }
+    let shifted = binop lshr(selected, shift) : bits<512>;
+    let element = trunc(shifted) : bits<ew>;
+}
+
+// `sve_dynamic_element` with the shift amount and the selected chunk rebinding
+// their sources' slots instead of taking fresh ones: the same value in a
+// smaller slot layout, the one the BF16 and SVE crypto units were generated with.
+fragment sve_dynamic_element_compact(source: value, index: value, ew: const) -> (element) {
+    let size = const ew : bits<16>;
+    let offset = binop mul(index, size) : bits<16>;
+    let shift = const 9 : bits<16>;
+    let chunk = binop lshr(offset, shift) : bits<16>;
+    let within_mask = const 511 : bits<16>;
+    let within = binop and(offset, within_mask) : bits<16>;
+    let within = zext(within) : bits<512>;
+    let selected = vec_extract(source, 0) : bits<512>;
+    static for part in { 1, 2, 3 } {
+        let which = const part : bits<16>;
+        let hit = cmp eq(chunk, which);
+        let candidate = vec_extract(source, part) : bits<512>;
+        let selected = select(hit, candidate, selected);
+    }
+    let selected = binop lshr(selected, within) : bits<512>;
+    let element = trunc(selected) : bits<ew>;
+}
+
+// First and last active element index of `pg` below `elements` (one
+// predicate bit per element at its first byte); `any_active` when found.
+fragment sve_predicate_extents(pg: bits<256>, elements: bits<16>) -> (any_active, first_active, last_active) {
+    let any_active = const 0 : bits<1>;
+    let first_active = const 0 : bits<16>;
+    let last_active = const 0 : bits<16>;
+    static for element in 0 .. div(2048, elem_bits) {
+        let index = const element : bits<16>;
+        let in_vl = cmp ult(index, elements);
+        let set = vec_extract(pg, mul(element, div(elem_bits, 8))) : bits<1>;
+        let active = binop and(in_vl, set) : bits<1>;
+        let first = unop not(any_active) : bits<1>;
+        let first = binop and(active, first) : bits<1>;
+        let first_active = select(first, index, first_active);
+        let last_active = select(active, index, last_active);
+        let any_active = binop or(any_active, active) : bits<1>;
+    }
+}
+
+// SVE2.3 forms: the guest decodes the instruction word (`word`:u32, with
+// PSTATE.SM:u1) to resolve the feature and streaming-mode access rules before
+// returning the effective VL:u16.
+opaque intrinsic v23_access {
+    identity: "aarch64.sve.v23.access";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}

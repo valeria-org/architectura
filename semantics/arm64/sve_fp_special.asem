@@ -1,0 +1,396 @@
+language asem 1.0;
+module arm64.sve_fp_special;
+import "fp_estimates.asem";
+import "fp_reciprocal.asem";
+import "fp_round.asem";
+import "fp_range_round.asem";
+import "neon_integer_estimate.asem";
+import "sve_common.asem";
+// SVE FRECPE, FRSQRTE, FRECPS, FRSQRTS, FRECPX, FRINT{N,P,M,Z,A,I,X},
+// FRINT{32,64}{X,Z}, URECPE and URSQRTE. Arm 2026-03 pseudocode: FPRecipEstimate,
+// FPRSqrtEstimate, FPRecipStepFused, FPRSqrtStepFused, FPRecpX, FPRoundInt,
+// FPRoundIntN, UnsignedRecipEstimate and UnsignedRSqrtEstimate:
+// https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+//
+// Each element runs the scalar value/status graph fragment imported from the
+// scalar unit, as a single lane of a fixed element width. Only storage, extent
+// and predication are SVE-specific: the operand reads become the lane values,
+// the scalar NEP parent is zero, FPCR.NEP reads as zero, the graphs take their
+// non-vector arm, and one SVE status commit replaces the scalar commit.
+//
+// The per-lane graph reuses the slots of the VL query for its first two
+// values, matching the slot layout of the retired runtime builder.
+
+// Inputs: selector (0 FRECPE, 1 FRSQRTE, 2 FRECPX, 3 FRECPS, 4 FRSQRTS,
+// 5..8 FRINT32X/32Z/64X/64Z, 9..15 FRINTN/P/M/Z/A/I/X), VL, element width,
+// Pg, raw first/second Z sources and 128 lane-ordered 32-bit ARM status
+// words (zero for inactive lanes). Returns the cumulative mask after
+// delivering enabled exceptions in trace order; FPSR is committed by the graph.
+opaque intrinsic scalar_effects {
+    identity: "aarch64.sve.fp.scalar.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// Shared frame: VL query, element count, operands, the all-true governing
+// predicate of unpredicated forms and the zero-upper choice. Predicated forms
+// read Zn as operand 2; binary forms read Zm as operand 2.
+fragment scalar_frame(bits: const, predicated: const, binary: const)
+        -> (access, vl, vl_bits, width, elements, zd, zn, zm, pg, zero, trace, inactive, zero_upper) {
+    let access = const 0 : bits<8>;
+    expand sve_vl_query(access) -> (vl);
+    let vl_bits = snapshot(vl) : bits<16>;
+    let width = const bits : bits<16>;
+    let elements = binop udiv(vl_bits, width) : bits<16>;
+    let zd = read operand 0 : bits<2048>;
+    static if predicated {
+        let zn = read operand 2 : bits<2048>;
+    } else {
+        let zn = read operand 1 : bits<2048>;
+    }
+    static if binary {
+        let zm = read operand 2 : bits<2048>;
+    } else {
+        let zm = const 0 : bits<2048>;
+    }
+    static if predicated {
+        let pg = read operand 1 : bits<256>;
+    } else {
+        let pg = const -1 : bits<256>;
+    }
+    let zero = const 0 : bits<bits>;
+    let trace = const 0 : bits<4096>;
+    let inactive = const 0 : bits<32>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+}
+
+// Lane prologue: whether the lane is inside VL and active, and its Zn, Zm
+// and old Zd elements.
+fragment lane_operands(elements: value, pg: value, zn: value, zm: value, zd: value, bits: const,
+                       stride: const) -> (index, in_vl, active, a, b, old) {
+    let index = const lane : bits<16>;
+    let in_vl = cmp ult(index, elements);
+    let active = vec_extract(pg, mul(lane, stride)) : bits<1>;
+    let active = binop and(in_vl, active) : bits<1>;
+    let a = vec_extract(zn, lane) : bits<bits>;
+    let b = vec_extract(zm, lane) : bits<bits>;
+    let old = vec_extract(zd, lane) : bits<bits>;
+}
+
+// The reciprocal graphs record four ordered stage bytes per element
+// (`fp_exception` layout); `scalar_effects` takes one flat FPSR word per
+// element, so OR the stages into the low byte. Its unconditional underflow
+// test (flushed output under FZ/FZ16 with UFC) then classifies the estimate's
+// flush UFC and the FP16 refinement flush UFC exactly as the AdvSIMD trace does.
+fragment flatten_stages(word: value) -> (shift, scratch) {
+    let shift = const 16 : bits<32>;
+    let scratch = binop lshr(word, shift) : bits<32>;
+    let word = binop or(word, scratch) : bits<32>;
+    let shift = const 8 : bits<32>;
+    let scratch = binop lshr(word, shift) : bits<32>;
+    let word = binop or(word, scratch) : bits<32>;
+    let shift = const 0xff : bits<32>;
+    let word = binop and(word, shift) : bits<32>;
+}
+
+// Lane epilogue: record the active lane's status word, then merge the result
+// into Zd. Inactive lanes keep Zd (merging) or become zero (zeroing); lanes
+// above VL follow the zero-upper choice. `a` is reused as the merge value.
+fragment lane_commit(value: value, record: value, active: value, in_vl: value, a: value, old: value,
+                     zero: value, zero_upper: value, inactive: value, trace: value, zd: value,
+                     zeroing: const) -> () {
+    let record = select(active, record, inactive);
+    let trace = vec_insert(trace, record, lane);
+    let a = select(zero_upper, zero, old);
+    static if zeroing {
+        let a = select(in_vl, zero, a);
+    } else {
+        let a = select(in_vl, old, a);
+    }
+    let value = select(active, value, a);
+    let zd = vec_insert(zd, value, lane);
+}
+
+// Deliver the status words in lane order and commit the cumulative FPSR.
+fragment status_commit(selector: const, vl_bits: value, width: value, pg: value, zn: value, zm: value,
+                       trace: value) -> (code, cumulative, fpsr) {
+    let code = const selector : bits<8>;
+    opaque (cumulative) = scalar_effects(code, vl_bits, width, pg, zn, zm, trace) : bits<32>;
+    let fpsr = read reg FPSR : bits<32>;
+    let fpsr = binop or(fpsr, cumulative) : bits<32>;
+    write reg FPSR <- fpsr : bits<32>;
+}
+
+// The effective FPCR for the per-element graphs: SVE has no scalar merging,
+// so FPCR.NEP reads as zero.
+fragment sve_fpcr() -> (control, nep_mask) {
+    let control = read reg FPCR : bits<32>;
+    let nep_mask = const 4294967291 : bits<32>;
+    let control = binop and(control, nep_mask) : bits<32>;
+}
+
+// ---- Templates ----
+// Parameters: `bits` element width, `lanes` = 2048 / bits, `stride` = bits / 8
+// (predicate bits per element). The frame binds the graph's first two values
+// under the graph's names so they reuse the VL query's slots.
+
+// FRECPE / FRSQRTE (unpredicated).
+template estimate(selector: width, bits: width, lanes: width, stride: width, rsqrt: width)
+        @identity("aarch64.sve.fp.scalar") @no_hoist {
+    expand scalar_frame(bits, 0, 0)
+        -> (source, parent, vl_bits, width, elements, zd, zn, zm, pg, zero_element, status_words, no_status,
+            zero_upper);
+    static for lane in 0 .. lanes {
+        expand lane_operands(elements, pg, zn, zm, zd, bits, stride)
+            -> (index, in_vl, governed, zn_element, zm_element, zd_element);
+        let source = snapshot(zn_element) : bits<bits>;
+        let parent = const 0 : bits<128>;
+        expand sve_fpcr() -> (control, nep_mask);
+        static if rsqrt {
+            expand rsqrt_estimate_graph(source, control, bits, 1)
+                -> (nep, full, exception_trace, raised, trap_raised, status_zero, result);
+        } else {
+            expand recip_estimate_graph(source, control, bits, 1)
+                -> (nep, full, exception_trace, raised, trap_raised, status_zero, result);
+        }
+        let lane_result = vec_extract(full, 0) : bits<bits>;
+        let lane_status = trunc(exception_trace) : bits<32>;
+        expand flatten_stages(lane_status) -> (fold_shift, fold_bits);
+        expand lane_commit(lane_result, lane_status, governed, in_vl, zn_element, zd_element, zero_element,
+                           zero_upper, no_status, status_words, zd, 0) -> ();
+    }
+    expand status_commit(selector, vl_bits, width, pg, zn, zm, status_words) -> (code, cumulative, fpsr);
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// FRECPS / FRSQRTS (unpredicated, Zm second source).
+template step(selector: width, bits: width, lanes: width, stride: width, rsqrt: width)
+        @identity("aarch64.sve.fp.scalar") @no_hoist {
+    expand scalar_frame(bits, 0, 1)
+        -> (first, second, vl_bits, width, elements, zd, zn, zm, pg, zero_element, status_words, no_status,
+            zero_upper);
+    static for lane in 0 .. lanes {
+        expand lane_operands(elements, pg, zn, zm, zd, bits, stride)
+            -> (index, in_vl, governed, zn_element, zm_element, zd_element);
+        let first = snapshot(zn_element) : bits<bits>;
+        let second = snapshot(zm_element) : bits<bits>;
+        let parent = const 0 : bits<128>;
+        expand sve_fpcr() -> (control, nep_mask);
+        expand step_fused_graph(first, second, control, bits, 1, rsqrt)
+            -> (nep, sticky_underflow, status_zero, status_ufc, raised, exception_trace, full, result);
+        let lane_result = vec_extract(full, 0) : bits<bits>;
+        let lane_status = trunc(exception_trace) : bits<32>;
+        expand flatten_stages(lane_status) -> (fold_shift, fold_bits);
+        expand lane_commit(lane_result, lane_status, governed, in_vl, zn_element, zd_element, zero_element,
+                           zero_upper, no_status, status_words, zd, 0) -> ();
+    }
+    expand status_commit(selector, vl_bits, width, pg, zn, zm, status_words) -> (code, cumulative, fpsr);
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// FRECPX (predicated).
+template recip_exponent(bits: width, lanes: width, stride: width, zeroing: width)
+        @identity("aarch64.sve.fp.scalar") @no_hoist {
+    expand scalar_frame(bits, 1, 0)
+        -> (operand, parent, vl_bits, width, elements, zd, zn, zm, pg, zero_element, status_words, no_status,
+            zero_upper);
+    static for lane in 0 .. lanes {
+        expand lane_operands(elements, pg, zn, zm, zd, bits, stride)
+            -> (index, in_vl, governed, zn_element, zm_element, zd_element);
+        let operand = snapshot(zn_element) : bits<bits>;
+        let parent = const 0 : bits<128>;
+        expand sve_fpcr() -> (control, nep_mask);
+        expand recip_exponent_graph(operand, control, bits)
+            -> (nep, result, status_zero, exception_trace, raised, trap_raised);
+        let lane_result = vec_extract(result, 0) : bits<bits>;
+        let lane_status = trunc(exception_trace) : bits<32>;
+        expand flatten_stages(lane_status) -> (fold_shift, fold_bits);
+        expand lane_commit(lane_result, lane_status, governed, in_vl, zn_element, zd_element, zero_element,
+                           zero_upper, no_status, status_words, zd, zeroing) -> ();
+    }
+    expand status_commit(2, vl_bits, width, pg, zn, zm, status_words) -> (code, cumulative, fpsr);
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// FRINTN/P/M/Z/A/I/X (predicated). The rounding graphs record a 16-bit
+// (input, final) stage pair, already a flat status word once zero-extended.
+template round(selector: width, bits: width, lanes: width, stride: width, dynamic_mode: width, mode_value: width,
+               exact: width, zeroing: width)
+        @identity("aarch64.sve.fp.scalar") @no_hoist {
+    expand scalar_frame(bits, 1, 0)
+        -> (source, control, vl_bits, width, elements, zd, zn, zm, pg, zero_element, status_words, no_status,
+            zero_upper);
+    static for lane in 0 .. lanes {
+        expand lane_operands(elements, pg, zn, zm, zd, bits, stride)
+            -> (index, in_vl, governed, zn_element, zm_element, zd_element);
+        let source = snapshot(zn_element) : bits<bits>;
+        expand sve_fpcr() -> (control, nep_mask);
+        expand round_int_graph(source, control, bits, 1, 0, dynamic_mode, mode_value, exact)
+            -> (merging, full, trace, raised, status_zero, result);
+        let lane_status = vec_extract(trace, 0) : bits<16>;
+        let lane_result = vec_extract(full, 0) : bits<bits>;
+        let lane_status = zext(lane_status) : bits<32>;
+        expand lane_commit(lane_result, lane_status, governed, in_vl, zn_element, zd_element, zero_element,
+                           zero_upper, no_status, status_words, zd, zeroing) -> ();
+    }
+    expand status_commit(selector, vl_bits, width, pg, zn, zm, status_words) -> (code, cumulative, fpsr);
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// FRINT32X/32Z/64X/64Z (predicated).
+template round_range(selector: width, bits: width, lanes: width, stride: width, dynamic_mode: width, mode_value: width,
+                     limit: width, zeroing: width)
+        @identity("aarch64.sve.fp.scalar") @no_hoist {
+    expand scalar_frame(bits, 1, 0)
+        -> (source, control, vl_bits, width, elements, zd, zn, zm, pg, zero_element, status_words, no_status,
+            zero_upper);
+    static for lane in 0 .. lanes {
+        expand lane_operands(elements, pg, zn, zm, zd, bits, stride)
+            -> (index, in_vl, governed, zn_element, zm_element, zd_element);
+        let source = snapshot(zn_element) : bits<bits>;
+        expand sve_fpcr() -> (control, nep_mask);
+        expand round_int_range_graph(source, control, bits, 1, 0, dynamic_mode, mode_value, limit)
+            -> (merging, full, trace, raised, status_zero, result);
+        let lane_status = vec_extract(trace, 0) : bits<16>;
+        let lane_result = vec_extract(full, 0) : bits<bits>;
+        let lane_status = zext(lane_status) : bits<32>;
+        expand lane_commit(lane_result, lane_status, governed, in_vl, zn_element, zd_element, zero_element,
+                           zero_upper, no_status, status_words, zd, zeroing) -> ();
+    }
+    expand status_commit(selector, vl_bits, width, pg, zn, zm, status_words) -> (code, cumulative, fpsr);
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// URECPE / URSQRTE (predicated). Integer estimates touch no FP state: every
+// status word is zero and FPSR is not committed; only the selector constant of
+// the shared commit remains. The graph writes its result into the VL query's
+// second slot.
+template unsigned_estimate(selector: width, rsqrt: width, zeroing: width)
+        @identity("aarch64.sve.fp.scalar") @no_hoist {
+    expand scalar_frame(32, 1, 0)
+        -> (source, result, vl_bits, width, elements, zd, zn, zm, pg, zero_element, status_words, no_status,
+            zero_upper);
+    static for lane in 0 .. 64 {
+        expand lane_operands(elements, pg, zn, zm, zd, 32, 4)
+            -> (index, in_vl, governed, zn_element, zm_element, zd_element);
+        let source = snapshot(zn_element) : bits<32>;
+        let result = const 0 : bits<32>;
+        static if rsqrt {
+            expand unsigned_rsqrt_estimate_graph(source, result, 1) -> ();
+        } else {
+            expand unsigned_recip_estimate_graph(source, result, 1, 1) -> ();
+        }
+        let lane_result = vec_extract(result, 0) : bits<32>;
+        let lane_status = const 0 : bits<32>;
+        expand lane_commit(lane_result, lane_status, governed, in_vl, zn_element, zd_element, zero_element,
+                           zero_upper, no_status, status_words, zd, zeroing) -> ();
+    }
+    let code = const selector : bits<8>;
+    write operand 0 <- zd;
+    finish fallthrough;
+}
+
+// ---- Programs ----
+program FRECPE_H @slots(198) route "FRECPE.h" = estimate(0, 16, 128, 2, 0);
+program FRECPE_S @slots(198) route "FRECPE.s" = estimate(0, 32, 64, 4, 0);
+program FRECPE_D @slots(198) route "FRECPE.d" = estimate(0, 64, 32, 8, 0);
+program FRSQRTE_H @slots(201) route "FRSQRTE.h" = estimate(1, 16, 128, 2, 1);
+program FRSQRTE_S @slots(201) route "FRSQRTE.s" = estimate(1, 32, 64, 4, 1);
+program FRSQRTE_D @slots(201) route "FRSQRTE.d" = estimate(1, 64, 32, 8, 1);
+program FRECPS_ZZZ_H @slots(155) route "FRECPS.zzz.h" = step(3, 16, 128, 2, 0);
+program FRECPS_ZZZ_S @slots(155) route "FRECPS.zzz.s" = step(3, 32, 64, 4, 0);
+program FRECPS_ZZZ_D @slots(155) route "FRECPS.zzz.d" = step(3, 64, 32, 8, 0);
+program FRSQRTS_ZZZ_H @slots(189) route "FRSQRTS.zzz.h" = step(4, 16, 128, 2, 1);
+program FRSQRTS_ZZZ_S @slots(189) route "FRSQRTS.zzz.s" = step(4, 32, 64, 4, 1);
+program FRSQRTS_ZZZ_D @slots(189) route "FRSQRTS.zzz.d" = step(4, 64, 32, 8, 1);
+program FRECPX_ZPZ_H @slots(92) route "FRECPX.zpz.h" = recip_exponent(16, 128, 2, 0);
+program FRECPX_ZPZ_S @slots(92) route "FRECPX.zpz.s" = recip_exponent(32, 64, 4, 0);
+program FRECPX_ZPZ_D @slots(92) route "FRECPX.zpz.d" = recip_exponent(64, 32, 8, 0);
+program FRECPX_Z_H @slots(92) route "FRECPX.z.h" = recip_exponent(16, 128, 2, 1);
+program FRECPX_Z_S @slots(92) route "FRECPX.z.s" = recip_exponent(32, 64, 4, 1);
+program FRECPX_Z_D @slots(92) route "FRECPX.z.d" = recip_exponent(64, 32, 8, 1);
+program FRINT32X_M_S @slots(147) route "FRINT32X.m.s" = round_range(5, 32, 64, 4, 1, 0, 31, 0);
+program FRINT32X_M_D @slots(147) route "FRINT32X.m.d" = round_range(5, 64, 32, 8, 1, 0, 31, 0);
+program FRINT32X_Z_S @slots(147) route "FRINT32X.z.s" = round_range(5, 32, 64, 4, 1, 0, 31, 1);
+program FRINT32X_Z_D @slots(147) route "FRINT32X.z.d" = round_range(5, 64, 32, 8, 1, 0, 31, 1);
+program FRINT32Z_M_S @slots(144) route "FRINT32Z.m.s" = round_range(6, 32, 64, 4, 0, 3, 31, 0);
+program FRINT32Z_M_D @slots(144) route "FRINT32Z.m.d" = round_range(6, 64, 32, 8, 0, 3, 31, 0);
+program FRINT32Z_Z_S @slots(144) route "FRINT32Z.z.s" = round_range(6, 32, 64, 4, 0, 3, 31, 1);
+program FRINT32Z_Z_D @slots(144) route "FRINT32Z.z.d" = round_range(6, 64, 32, 8, 0, 3, 31, 1);
+program FRINT64X_M_S @slots(147) route "FRINT64X.m.s" = round_range(7, 32, 64, 4, 1, 0, 63, 0);
+program FRINT64X_M_D @slots(147) route "FRINT64X.m.d" = round_range(7, 64, 32, 8, 1, 0, 63, 0);
+program FRINT64X_Z_S @slots(147) route "FRINT64X.z.s" = round_range(7, 32, 64, 4, 1, 0, 63, 1);
+program FRINT64X_Z_D @slots(147) route "FRINT64X.z.d" = round_range(7, 64, 32, 8, 1, 0, 63, 1);
+program FRINT64Z_M_S @slots(144) route "FRINT64Z.m.s" = round_range(8, 32, 64, 4, 0, 3, 63, 0);
+program FRINT64Z_M_D @slots(144) route "FRINT64Z.m.d" = round_range(8, 64, 32, 8, 0, 3, 63, 0);
+program FRINT64Z_Z_S @slots(144) route "FRINT64Z.z.s" = round_range(8, 32, 64, 4, 0, 3, 63, 1);
+program FRINT64Z_Z_D @slots(144) route "FRINT64Z.z.d" = round_range(8, 64, 32, 8, 0, 3, 63, 1);
+program FRINTN_ZPZ_H @slots(148) route "FRINTN.zpz.h" = round(9, 16, 128, 2, 0, 0, 0, 0);
+program FRINTN_ZPZ_S @slots(148) route "FRINTN.zpz.s" = round(9, 32, 64, 4, 0, 0, 0, 0);
+program FRINTN_ZPZ_D @slots(148) route "FRINTN.zpz.d" = round(9, 64, 32, 8, 0, 0, 0, 0);
+program FRINTN_Z_H @slots(148) route "FRINTN.z.h" = round(9, 16, 128, 2, 0, 0, 0, 1);
+program FRINTN_Z_S @slots(148) route "FRINTN.z.s" = round(9, 32, 64, 4, 0, 0, 0, 1);
+program FRINTN_Z_D @slots(148) route "FRINTN.z.d" = round(9, 64, 32, 8, 0, 0, 0, 1);
+program FRINTP_ZPZ_H @slots(148) route "FRINTP.zpz.h" = round(10, 16, 128, 2, 0, 1, 0, 0);
+program FRINTP_ZPZ_S @slots(148) route "FRINTP.zpz.s" = round(10, 32, 64, 4, 0, 1, 0, 0);
+program FRINTP_ZPZ_D @slots(148) route "FRINTP.zpz.d" = round(10, 64, 32, 8, 0, 1, 0, 0);
+program FRINTP_Z_H @slots(148) route "FRINTP.z.h" = round(10, 16, 128, 2, 0, 1, 0, 1);
+program FRINTP_Z_S @slots(148) route "FRINTP.z.s" = round(10, 32, 64, 4, 0, 1, 0, 1);
+program FRINTP_Z_D @slots(148) route "FRINTP.z.d" = round(10, 64, 32, 8, 0, 1, 0, 1);
+program FRINTM_ZPZ_H @slots(148) route "FRINTM.zpz.h" = round(11, 16, 128, 2, 0, 2, 0, 0);
+program FRINTM_ZPZ_S @slots(148) route "FRINTM.zpz.s" = round(11, 32, 64, 4, 0, 2, 0, 0);
+program FRINTM_ZPZ_D @slots(148) route "FRINTM.zpz.d" = round(11, 64, 32, 8, 0, 2, 0, 0);
+program FRINTM_Z_H @slots(148) route "FRINTM.z.h" = round(11, 16, 128, 2, 0, 2, 0, 1);
+program FRINTM_Z_S @slots(148) route "FRINTM.z.s" = round(11, 32, 64, 4, 0, 2, 0, 1);
+program FRINTM_Z_D @slots(148) route "FRINTM.z.d" = round(11, 64, 32, 8, 0, 2, 0, 1);
+program FRINTZ_ZPZ_H @slots(148) route "FRINTZ.zpz.h" = round(12, 16, 128, 2, 0, 3, 0, 0);
+program FRINTZ_ZPZ_S @slots(148) route "FRINTZ.zpz.s" = round(12, 32, 64, 4, 0, 3, 0, 0);
+program FRINTZ_ZPZ_D @slots(148) route "FRINTZ.zpz.d" = round(12, 64, 32, 8, 0, 3, 0, 0);
+program FRINTZ_Z_H @slots(148) route "FRINTZ.z.h" = round(12, 16, 128, 2, 0, 3, 0, 1);
+program FRINTZ_Z_S @slots(148) route "FRINTZ.z.s" = round(12, 32, 64, 4, 0, 3, 0, 1);
+program FRINTZ_Z_D @slots(148) route "FRINTZ.z.d" = round(12, 64, 32, 8, 0, 3, 0, 1);
+program FRINTA_ZPZ_H @slots(148) route "FRINTA.zpz.h" = round(13, 16, 128, 2, 0, 4, 0, 0);
+program FRINTA_ZPZ_S @slots(148) route "FRINTA.zpz.s" = round(13, 32, 64, 4, 0, 4, 0, 0);
+program FRINTA_ZPZ_D @slots(148) route "FRINTA.zpz.d" = round(13, 64, 32, 8, 0, 4, 0, 0);
+program FRINTA_Z_H @slots(148) route "FRINTA.z.h" = round(13, 16, 128, 2, 0, 4, 0, 1);
+program FRINTA_Z_S @slots(148) route "FRINTA.z.s" = round(13, 32, 64, 4, 0, 4, 0, 1);
+program FRINTA_Z_D @slots(148) route "FRINTA.z.d" = round(13, 64, 32, 8, 0, 4, 0, 1);
+program FRINTI_ZPZ_H @slots(151) route "FRINTI.zpz.h" = round(14, 16, 128, 2, 1, 0, 0, 0);
+program FRINTI_ZPZ_S @slots(151) route "FRINTI.zpz.s" = round(14, 32, 64, 4, 1, 0, 0, 0);
+program FRINTI_ZPZ_D @slots(151) route "FRINTI.zpz.d" = round(14, 64, 32, 8, 1, 0, 0, 0);
+program FRINTI_Z_H @slots(151) route "FRINTI.z.h" = round(14, 16, 128, 2, 1, 0, 0, 1);
+program FRINTI_Z_S @slots(151) route "FRINTI.z.s" = round(14, 32, 64, 4, 1, 0, 0, 1);
+program FRINTI_Z_D @slots(151) route "FRINTI.z.d" = round(14, 64, 32, 8, 1, 0, 0, 1);
+program FRINTX_ZPZ_H @slots(151) route "FRINTX.zpz.h" = round(15, 16, 128, 2, 1, 0, 1, 0);
+program FRINTX_ZPZ_S @slots(151) route "FRINTX.zpz.s" = round(15, 32, 64, 4, 1, 0, 1, 0);
+program FRINTX_ZPZ_D @slots(151) route "FRINTX.zpz.d" = round(15, 64, 32, 8, 1, 0, 1, 0);
+program FRINTX_Z_H @slots(151) route "FRINTX.z.h" = round(15, 16, 128, 2, 1, 0, 1, 1);
+program FRINTX_Z_S @slots(151) route "FRINTX.z.s" = round(15, 32, 64, 4, 1, 0, 1, 1);
+program FRINTX_Z_D @slots(151) route "FRINTX.z.d" = round(15, 64, 32, 8, 1, 0, 1, 1);
+program URECPE_M_S @slots(45) route "URECPE.m.s" = unsigned_estimate(16, 0, 0);
+program URECPE_Z_S @slots(45) route "URECPE.z.s" = unsigned_estimate(16, 0, 1);
+program URSQRTE_M_S @slots(55) route "URSQRTE.m.s" = unsigned_estimate(17, 1, 0);
+program URSQRTE_Z_S @slots(55) route "URSQRTE.z.s" = unsigned_estimate(17, 1, 1);

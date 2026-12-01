@@ -1,0 +1,468 @@
+language asem 1.0;
+module arm64.sve_fp_trig;
+import "sve_common.asem";
+import "fp_common.asem";
+// SVE FEXPA, FTSMUL, FTSSEL and FTMAD. Arm 2026-03 pseudocode: FPExpA,
+// FPExpCoefficient, FPTrigSMul, FPTrigSSel, FPTrigMAdd and
+// FPTrigMAddCoefficient: https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+// FTSMUL and FTMAD round and raise ordinary IEEE status per element; FEXPA
+// and FTSSEL are exact bit manipulations.
+
+// Inputs: selector, VL, element width, raw Zn/Zm sources, the FTMAD
+// coefficient index and 128 lane-ordered ARM status words. Enabled
+// exceptions are resolved before the graph commits the cumulative mask.
+opaque intrinsic trig_effects {
+    identity: "aarch64.sve.fp.trig.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// One coefficient-table entry: `coefficient` takes `value` when `index`
+// equals `key`. The comparison temporaries persist across entries.
+fragment table_entry(coefficient: value, index: bits<16>, key: const, value: const, bits: const)
+        -> (key_value, hit, entry) {
+    let key_value = const key : bits<16>;
+    let hit = cmp eq(index, key_value);
+    let entry = const value : bits<bits>;
+    let coefficient = select(hit, entry, coefficient);
+}
+
+// FPExpCoefficient: the fraction of 2^(index/32) for 16-bit FEXPA.
+fragment exp_coefficient_16(index: bits<16>) -> (coefficient, key_value, hit, entry) {
+    let coefficient = const 0x0 : bits<16>;
+    expand table_entry(coefficient, index, 1, 0x16, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 2, 0x2d, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 3, 0x45, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 4, 0x5d, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 5, 0x75, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 6, 0x8e, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 7, 0xa8, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 8, 0xc2, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 9, 0xdc, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 10, 0xf8, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 11, 0x114, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 12, 0x130, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 13, 0x14d, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 14, 0x16b, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 15, 0x189, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 16, 0x1a8, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 17, 0x1c8, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 18, 0x1e8, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 19, 0x209, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 20, 0x22b, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 21, 0x24e, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 22, 0x271, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 23, 0x295, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 24, 0x2ba, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 25, 0x2e0, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 26, 0x306, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 27, 0x32e, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 28, 0x356, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 29, 0x37f, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 30, 0x3a9, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 31, 0x3d4, 16) -> (key_value, hit, entry);
+}
+
+// FPExpCoefficient: the fraction of 2^(index/64) for 32-bit FEXPA.
+fragment exp_coefficient_32(index: bits<16>) -> (coefficient, key_value, hit, entry) {
+    let coefficient = const 0x0 : bits<32>;
+    expand table_entry(coefficient, index, 1, 0x164d2, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 2, 0x2cd87, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 3, 0x43a29, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 4, 0x5aac3, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 5, 0x71f62, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 6, 0x8980f, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 7, 0xa14d5, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 8, 0xb95c2, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 9, 0xd1adf, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 10, 0xea43a, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 11, 0x1031dc, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 12, 0x11c3d3, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 13, 0x135a2b, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 14, 0x14f4f0, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 15, 0x16942d, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 16, 0x1837f0, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 17, 0x19e046, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 18, 0x1b8d3a, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 19, 0x1d3eda, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 20, 0x1ef532, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 21, 0x20b051, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 22, 0x227043, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 23, 0x243516, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 24, 0x25fed7, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 25, 0x27cd94, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 26, 0x29a15b, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 27, 0x2b7a3a, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 28, 0x2d583f, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 29, 0x2f3b79, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 30, 0x3123f6, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 31, 0x3311c4, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 32, 0x3504f3, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 33, 0x36fd92, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 34, 0x38fbaf, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 35, 0x3aff5b, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 36, 0x3d08a4, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 37, 0x3f179a, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 38, 0x412c4d, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 39, 0x4346cd, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 40, 0x45672a, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 41, 0x478d75, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 42, 0x49b9be, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 43, 0x4bec15, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 44, 0x4e248c, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 45, 0x506334, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 46, 0x52a81e, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 47, 0x54f35b, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 48, 0x5744fd, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 49, 0x599d16, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 50, 0x5bfbb8, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 51, 0x5e60f5, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 52, 0x60ccdf, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 53, 0x633f89, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 54, 0x65b907, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 55, 0x68396a, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 56, 0x6ac0c7, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 57, 0x6d4f30, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 58, 0x6fe4ba, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 59, 0x728177, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 60, 0x75257d, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 61, 0x77d0df, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 62, 0x7a83b3, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 63, 0x7d3e0c, 32) -> (key_value, hit, entry);
+}
+
+// FPExpCoefficient: the fraction of 2^(index/64) for 64-bit FEXPA.
+fragment exp_coefficient_64(index: bits<16>) -> (coefficient, key_value, hit, entry) {
+    let coefficient = const 0x0 : bits<64>;
+    expand table_entry(coefficient, index, 1, 0x2c9a3e778061, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 2, 0x59b0d3158574, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 3, 0x874518759bc8, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 4, 0xb5586cf9890f, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 5, 0xe3ec32d3d1a2, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 6, 0x11301d0125b51, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 7, 0x1429aaea92de0, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 8, 0x172b83c7d517b, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 9, 0x1a35beb6fcb75, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 10, 0x1d4873168b9aa, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 11, 0x2063b88628cd6, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 12, 0x2387a6e756238, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 13, 0x26b4565e27cdd, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 14, 0x29e9df51fdee1, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 15, 0x2d285a6e4030b, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 16, 0x306fe0a31b715, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 17, 0x33c08b26416ff, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 18, 0x371a7373aa9cb, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 19, 0x3a7db34e59ff7, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 20, 0x3dea64c123422, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 21, 0x4160a21f72e2a, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 22, 0x44e086061892d, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 23, 0x486a2b5c13cd0, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 24, 0x4bfdad5362a27, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 25, 0x4f9b2769d2ca7, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 26, 0x5342b569d4f82, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 27, 0x56f4736b527da, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 28, 0x5ab07dd485429, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 29, 0x5e76f15ad2148, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 30, 0x6247eb03a5585, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 31, 0x6623882552225, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 32, 0x6a09e667f3bcd, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 33, 0x6dfb23c651a2f, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 34, 0x71f75e8ec5f74, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 35, 0x75feb564267c9, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 36, 0x7a11473eb0187, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 37, 0x7e2f336cf4e62, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 38, 0x82589994cce13, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 39, 0x868d99b4492ed, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 40, 0x8ace5422aa0db, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 41, 0x8f1ae99157736, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 42, 0x93737b0cdc5e5, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 43, 0x97d829fde4e50, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 44, 0x9c49182a3f090, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 45, 0xa0c667b5de565, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 46, 0xa5503b23e255d, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 47, 0xa9e6b5579fdbf, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 48, 0xae89f995ad3ad, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 49, 0xb33a2b84f15fb, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 50, 0xb7f76f2fb5e47, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 51, 0xbcc1e904bc1d2, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 52, 0xc199bdd85529c, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 53, 0xc67f12e57d14b, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 54, 0xcb720dcef9069, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 55, 0xd072d4a07897c, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 56, 0xd5818dcfba487, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 57, 0xda9e603db3285, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 58, 0xdfc97337b9b5f, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 59, 0xe502ee78b3ff6, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 60, 0xea4afa2a490da, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 61, 0xefa1bee615a27, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 62, 0xf50765b6e4540, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 63, 0xfa7c1819e90d8, 64) -> (key_value, hit, entry);
+}
+
+// FPTrigMAddCoefficient for 16-bit FTMAD: sine terms 0..7, cosine terms 8..15.
+fragment trig_coefficient_16(index: bits<16>) -> (coefficient, key_value, hit, entry) {
+    let coefficient = const 0x3c00 : bits<16>;
+    expand table_entry(coefficient, index, 1, 0xb155, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 2, 0x2030, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 3, 0x0, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 4, 0x0, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 5, 0x0, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 6, 0x0, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 7, 0x0, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 8, 0x3c00, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 9, 0xb800, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 10, 0x293a, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 11, 0x0, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 12, 0x0, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 13, 0x0, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 14, 0x0, 16) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 15, 0x0, 16) -> (key_value, hit, entry);
+}
+
+// FPTrigMAddCoefficient for 32-bit FTMAD: sine terms 0..7, cosine terms 8..15.
+fragment trig_coefficient_32(index: bits<16>) -> (coefficient, key_value, hit, entry) {
+    let coefficient = const 0x3f800000 : bits<32>;
+    expand table_entry(coefficient, index, 1, 0xbe2aaaab, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 2, 0x3c088886, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 3, 0xb95008b9, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 4, 0x36369d6d, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 5, 0x0, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 6, 0x0, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 7, 0x0, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 8, 0x3f800000, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 9, 0xbf000000, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 10, 0x3d2aaaa6, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 11, 0xbab60705, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 12, 0x37cd37cc, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 13, 0x0, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 14, 0x0, 32) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 15, 0x0, 32) -> (key_value, hit, entry);
+}
+
+// FPTrigMAddCoefficient for 64-bit FTMAD: sine terms 0..7, cosine terms 8..15.
+fragment trig_coefficient_64(index: bits<16>) -> (coefficient, key_value, hit, entry) {
+    let coefficient = const 0x3ff0000000000000 : bits<64>;
+    expand table_entry(coefficient, index, 1, -4628199217061079741, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 2, 0x3f8111111110f30c, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 3, -4671919876305506362, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 4, 0x3ec71de351f3d22b, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 5, -4730215696719447151, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 6, 0x3de5d8408868552f, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 7, 0x0, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 8, 0x3ff0000000000000, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 9, -4620693217682128896, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 10, 0x3fa5555555555536, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 11, -4659324094485808629, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 12, 0x3efa01a019b1e8d8, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 13, -4714566980214786968, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 14, 0x3e21ee96d2641b13, 64) -> (key_value, hit, entry);
+    expand table_entry(coefficient, index, 15, -4780298997715979263, 64) -> (key_value, hit, entry);
+}
+
+// Shared frame: VL query, element count, operands and the zero-upper
+// choice. `access_kind` is the vector access kind (4 for FEXPA, 1 otherwise).
+fragment trig_frame(access_kind: const, bits: const, zm_operand: const)
+        -> (access, vl, elements, trace, zero, zd, zn, zm, result, zero_upper) {
+    let access = const access_kind : bits<8>;
+    expand sve_vl_query(access) -> (vl);
+    let elements = const bits : bits<16>;
+    let elements = binop udiv(vl, elements) : bits<16>;
+    let trace = const 0 : bits<4096>;
+    let zero = const 0 : bits<bits>;
+    let zd = read operand 0 : bits<2048>;
+    let zn = read operand 1 : bits<2048>;
+    static if zm_operand {
+        let zm = read operand 2 : bits<2048>;
+    } else {
+        let zm = const 0 : bits<2048>;
+    }
+    let result = snapshot(zd) : bits<2048>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+}
+
+fragment trig_lane_merge(value: value, zd: bits<2048>, zero_upper: bits<1>, zero: value,
+                         in_vl: bits<1>, result: value) -> (old) {
+    let old = vec_extract(zd, lane) : bits<elem_bits>;
+    let old = select(zero_upper, zero, old);
+    let value = select(in_vl, value, old);
+    let result = vec_insert(result, value, lane);
+}
+
+fragment trig_commit(selector: const, bits: const, vl: bits<16>, zn: bits<2048>, zm: bits<2048>,
+                     imm: bits<16>, trace: bits<4096>) -> (code, width, cumulative, fpsr) {
+    let code = const selector : bits<8>;
+    let width = const bits : bits<16>;
+    opaque (cumulative) = trig_effects(code, vl, width, zn, zm, imm, trace) : bits<32>;
+    let fpsr = read reg FPSR : bits<32>;
+    let fpsr = binop or(fpsr, cumulative) : bits<32>;
+    write reg FPSR <- fpsr : bits<32>;
+}
+
+// FEXPA: the exponent field comes from the input bits above the table index;
+// the fraction from FPExpCoefficient.
+template fexpa(bits: width, lanes: width, index_mask: width, index_bits: width,
+               exponent_mask: width, fraction_bits: width, half: width, single: width)
+        @identity("aarch64.sve.fp.accelerator") @no_hoist {
+    expand trig_frame(4, bits, 0) -> (access, vl, elements, trace, zero, zd, zn, zm, result,
+                                      zero_upper);
+    let imm = const 0 : bits<16>;
+    static for lane in 0 .. lanes {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        let index = const index_mask : bits<bits>;
+        let index = binop and(a, index) : bits<bits>;
+        let index = trunc(index) : bits<16>;
+        static if half {
+            expand exp_coefficient_16(index) -> (value, key_value, hit, entry);
+        } else {
+            static if single {
+                expand exp_coefficient_32(index) -> (value, key_value, hit, entry);
+            } else {
+                expand exp_coefficient_64(index) -> (value, key_value, hit, entry);
+            }
+        }
+        let exponent = const index_bits : bits<bits>;
+        let exponent = binop lshr(a, exponent) : bits<bits>;
+        let field = const exponent_mask : bits<bits>;
+        let exponent = binop and(exponent, field) : bits<bits>;
+        let field = const fraction_bits : bits<bits>;
+        let exponent = binop shl(exponent, field) : bits<bits>;
+        let value = binop or(value, exponent) : bits<bits>;
+        let index = const lane : bits<16>;
+        let in_vl = cmp ult(index, elements);
+        expand trig_lane_merge(value, zd, zero_upper, zero, in_vl, result) -> (old);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// FTSMUL: the square of Zn with the sign taken from bit 0 of Zm, unless the
+// product is a NaN.
+template ftsmul(bits: width, lanes: width, magnitude_mask: width, infinity: width, sign_bit: width)
+        @identity("aarch64.sve.fp.accelerator") @no_hoist {
+    expand trig_frame(1, bits, 1) -> (access, vl, elements, trace, zero, zd, zn, zm, result,
+                                      zero_upper);
+    expand effective_ah() -> (fpcr, ah);
+    let imm = const 0 : bits<16>;
+    static for lane in 0 .. lanes {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        let value = fp_binop_ex mul(a, a) : bits<elem_bits> round(control_reg FPCR) status(status);
+        let k = const magnitude_mask : bits<bits>;
+        let signed = binop and(value, k) : bits<bits>;
+        let sign = const infinity : bits<bits>;
+        let nan = cmp ugt(signed, sign);
+        let sign = trunc(b) : bits<1>;
+        let sign = zext(sign) : bits<elem_bits>;
+        let k = const sign_bit : bits<bits>;
+        let sign = binop shl(sign, k) : bits<bits>;
+        let signed = binop or(signed, sign) : bits<bits>;
+        let value = select(nan, value, signed);
+        // The lane index reuses the `k` temporary.
+        let k = const lane : bits<16>;
+        let in_vl = cmp ult(k, elements);
+        expand lane_status(status, in_vl, trace) -> (field, record, high);
+        expand trig_lane_merge(value, zd, zero_upper, zero, in_vl, result) -> (old);
+    }
+    expand trig_commit(1, bits, vl, zn, zm, imm, trace) -> (code, width, cumulative, fpsr);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// FTSSEL: Zm bit 0 selects 1.0 instead of Zn; Zm bit 1 negates the result.
+template ftssel(bits: width, lanes: width, one: width, sign_bit: width)
+        @identity("aarch64.sve.fp.accelerator") @no_hoist {
+    expand trig_frame(1, bits, 1) -> (access, vl, elements, trace, zero, zd, zn, zm, result,
+                                      zero_upper);
+    expand effective_ah() -> (fpcr, ah);
+    let imm = const 0 : bits<16>;
+    static for lane in 0 .. lanes {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        let value = snapshot(a) : bits<elem_bits>;
+        let use_one = trunc(b) : bits<1>;
+        let negate = vec_extract(b, 1) : bits<1>;
+        expand fp_sign_adjust(inout value, ah, 1) -> (mask, magnitude, nan);
+        let value = select(negate, value, a);
+        let constant = const one : bits<bits>;
+        let sign = zext(negate) : bits<elem_bits>;
+        let k = const sign_bit : bits<bits>;
+        let sign = binop shl(sign, k) : bits<bits>;
+        let constant = binop or(constant, sign) : bits<bits>;
+        let value = select(use_one, constant, value);
+        // The lane index reuses the `constant` temporary.
+        let constant = const lane : bits<16>;
+        let in_vl = cmp ult(constant, elements);
+        expand trig_lane_merge(value, zd, zero_upper, zero, in_vl, result) -> (old);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// FTMAD: Zn * |Zm| + coefficient, the coefficient chosen by the immediate
+// and Zm's sign (cosine terms when negative).
+template ftmad(bits: width, lanes: width, sign_index: width, half: width, single: width)
+        @identity("aarch64.sve.fp.accelerator") @no_hoist {
+    expand trig_frame(1, bits, 1) -> (access, vl, elements, trace, zero, zd, zn, zm, result,
+                                      zero_upper);
+    expand effective_ah() -> (fpcr, ah);
+    let imm = read operand 3 : bits<16>;
+    static for lane in 0 .. lanes {
+        let a = vec_extract(zn, lane) : bits<elem_bits>;
+        let b = vec_extract(zm, lane) : bits<elem_bits>;
+        let index = vec_extract(b, sign_index) : bits<1>;
+        let index = zext(index) : bits<16>;
+        let k = const 3 : bits<16>;
+        let index = binop shl(index, k) : bits<16>;
+        let index = binop add(index, imm) : bits<16>;
+        static if half {
+            expand trig_coefficient_16(index) -> (coefficient, key_value, hit, entry);
+        } else {
+            static if single {
+                expand trig_coefficient_32(index) -> (coefficient, key_value, hit, entry);
+            } else {
+                expand trig_coefficient_64(index) -> (coefficient, key_value, hit, entry);
+            }
+        }
+        expand fp_sign_adjust(inout b, ah, 0) -> (mask, magnitude, nan);
+        let value = fp_fma_ex(a, b, coefficient) : bits<elem_bits> round(control_reg FPCR) status(status);
+        let index = const lane : bits<16>;
+        let in_vl = cmp ult(index, elements);
+        expand lane_status(status, in_vl, trace) -> (field, record, high);
+        expand trig_lane_merge(value, zd, zero_upper, zero, in_vl, result) -> (old);
+    }
+    expand trig_commit(3, bits, vl, zn, zm, imm, trace) -> (code, width, cumulative, fpsr);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program FEXPA_H @slots(70) route "FEXPA.h" = fexpa(16, 128, 31, 5, 31, 10, 1, 0);
+program FEXPA_S @slots(70) route "FEXPA.s" = fexpa(32, 64, 63, 6, 255, 23, 0, 1);
+program FEXPA_D @slots(70) route "FEXPA.d" = fexpa(64, 32, 63, 6, 2047, 52, 0, 0);
+program FTSMUL_H @slots(70) route "FTSMUL.zzz.h" = ftsmul(16, 128, 0x7fff, 0x7c00, 15);
+program FTSMUL_S @slots(70) route "FTSMUL.zzz.s" = ftsmul(32, 64, 0x7fffffff, 0x7f800000, 31);
+program FTSMUL_D @slots(70) route "FTSMUL.zzz.d" = ftsmul(64, 32, 0x7fffffffffffffff, 0x7ff0000000000000, 63);
+program FTSSEL_H @slots(70) route "FTSSEL.h" = ftssel(16, 128, 0x3c00, 15);
+program FTSSEL_S @slots(70) route "FTSSEL.s" = ftssel(32, 64, 0x3f800000, 31);
+program FTSSEL_D @slots(70) route "FTSSEL.d" = ftssel(64, 32, 0x3ff0000000000000, 63);
+program FTMAD_H @slots(70) route "FTMAD.h" = ftmad(16, 128, 15, 1, 0);
+program FTMAD_S @slots(70) route "FTMAD.s" = ftmad(32, 64, 31, 0, 1);
+program FTMAD_D @slots(70) route "FTMAD.d" = ftmad(64, 32, 63, 0, 0);

@@ -1,0 +1,1651 @@
+language asem 1.0;
+module x86.scalar_alu;
+
+// Scalar GPR ALU semantics migrated from the shared Pattern::BinaryRmw,
+// Pattern::Test, Pattern::IncDec, and Pattern::Unary routes.  This unit is the
+// non-atomic sibling of `atomic_alu.asem`/`atomic_carry.asem`: the LOCK
+// realizations keep their own atomic-event programs and the forms here are the
+// ordinary encodings: no form below carries a `prefix` clause, which is exactly
+// how lowering defaults the contract to *forbidden*.
+//
+// The bodies follow `scalar_gpr_core.asem`'s ADD: read both operands, snapshot
+// them so the flag relation observes the pre-write values, write the
+// destination, then declare every status flag in one block.  Each arithmetic
+// block is a canonical recipe, so it lowers to the single shared flag-engine
+// micro-op rather than a derived-bit expansion.
+
+template sub() {
+    let lhs = read operand 0 : bits<dst_width>;
+    let rhs = read operand 1 : bits<dst_width>;
+    let lhs_clean = snapshot(lhs) : bits<dst_width>;
+    let rhs_clean = snapshot(rhs) : bits<dst_width>;
+    let result = binop sub(lhs_clean, rhs_clean) : bits<dst_width>;
+    write operand 0 <- result;
+    flags over(result: result, a: lhs_clean, b: rhs_clean) : bits<dst_width> {
+        carry     <- carry_sub;
+        overflow  <- overflow_sub;
+        zero      <- zf;
+        sign      <- sf;
+        parity    <- pf;
+        aux_carry <- aux_sub;
+    }
+    finish fallthrough;
+}
+
+// ADC/SBB fold the incoming carry into the *value*; the flag block stays the
+// canonical two-operand recipe because the shared engine reads CF itself.
+// `carry_adc`/`carry_sbb` are exactly the recipes that account for the carry-in,
+// including the `b == all-ones && CF_in == 1` stage an ordinary `result <u a`
+// carry test misses.
+template adc() {
+    let lhs = read operand 0 : bits<dst_width>;
+    let rhs = read operand 1 : bits<dst_width>;
+    let lhs_clean = snapshot(lhs) : bits<dst_width>;
+    let rhs_clean = snapshot(rhs) : bits<dst_width>;
+    let cf = read flag carry;
+    let cf_wide = zext(cf) : bits<dst_width>;
+    let result = binop add(lhs_clean, rhs_clean) : bits<dst_width>;
+    let result = binop add(result, cf_wide) : bits<dst_width>;
+    write operand 0 <- result;
+    flags over(result: result, a: lhs_clean, b: rhs_clean) : bits<dst_width> {
+        carry     <- carry_adc;
+        overflow  <- overflow_add;
+        zero      <- zf;
+        sign      <- sf;
+        parity    <- pf;
+        aux_carry <- aux_add;
+    }
+    finish fallthrough;
+}
+
+template sbb() {
+    let lhs = read operand 0 : bits<dst_width>;
+    let rhs = read operand 1 : bits<dst_width>;
+    let lhs_clean = snapshot(lhs) : bits<dst_width>;
+    let rhs_clean = snapshot(rhs) : bits<dst_width>;
+    let cf = read flag carry;
+    let cf_wide = zext(cf) : bits<dst_width>;
+    let result = binop sub(lhs_clean, rhs_clean) : bits<dst_width>;
+    let result = binop sub(result, cf_wide) : bits<dst_width>;
+    write operand 0 <- result;
+    flags over(result: result, a: lhs_clean, b: rhs_clean) : bits<dst_width> {
+        carry     <- carry_sbb;
+        overflow  <- overflow_sub;
+        zero      <- zf;
+        sign      <- sf;
+        parity    <- pf;
+        aux_carry <- aux_sub;
+    }
+    finish fallthrough;
+}
+
+// AND/OR/XOR: CF and OF are cleared, AF is architecturally undefined.
+template logic<Op: binop>() {
+    let lhs = read operand 0 : bits<dst_width>;
+    let rhs = read operand 1 : bits<dst_width>;
+    let lhs_clean = snapshot(lhs) : bits<dst_width>;
+    let rhs_clean = snapshot(rhs) : bits<dst_width>;
+    let result = binop Op(lhs_clean, rhs_clean) : bits<dst_width>;
+    write operand 0 <- result;
+    flags over(result: result, a: lhs_clean, b: rhs_clean) : bits<dst_width> {
+        carry     <- 0;
+        overflow  <- 0;
+        zero      <- zf;
+        sign      <- sf;
+        parity    <- pf;
+        aux_carry <- undefined;
+    }
+    finish fallthrough;
+}
+
+// TEST is AND for flags only.  Nothing is written back, so there is no later
+// in-place update for a snapshot to guard against and the operands feed the
+// flag block directly -- the same shape the shared Pattern::Test template had.
+template test() {
+    let lhs = read operand 0 : bits<dst_width>;
+    let rhs = read operand 1 : bits<dst_width>;
+    let result = binop and(lhs, rhs) : bits<dst_width>;
+    flags over(result: result, a: lhs, b: rhs) : bits<dst_width> {
+        carry     <- 0;
+        overflow  <- 0;
+        zero      <- zf;
+        sign      <- sf;
+        parity    <- pf;
+        aux_carry <- undefined;
+    }
+    finish fallthrough;
+}
+
+// INC/DEC are ADD/SUB by one that leave CF at its architectural prior value.
+// The recipe arm keeps this as the *single* shared flag-engine micro-op; the
+// overriding `carry <- preserve` arm is written after it, so it wins, and its
+// read of CF's prior value is hoisted above the engine op automatically.
+// Expanding these into derived bits instead would hide one canonical flag
+// relation behind ~25 micro-ops that the simplifier can no longer recognize.
+template inc() {
+    let lhs = read operand 0 : bits<dst_width>;
+    let lhs_clean = snapshot(lhs) : bits<dst_width>;
+    let one = const 1 : bits<dst_width>;
+    let result = binop add(lhs_clean, one) : bits<dst_width>;
+    write operand 0 <- result;
+    flags over(result: result, a: lhs_clean, b: one) : bits<dst_width> {
+        status <- add;
+        carry  <- preserve;
+    }
+    finish fallthrough;
+}
+
+template dec() {
+    let lhs = read operand 0 : bits<dst_width>;
+    let lhs_clean = snapshot(lhs) : bits<dst_width>;
+    let one = const 1 : bits<dst_width>;
+    let result = binop sub(lhs_clean, one) : bits<dst_width>;
+    write operand 0 <- result;
+    flags over(result: result, a: lhs_clean, b: one) : bits<dst_width> {
+        status <- sub;
+        carry  <- preserve;
+    }
+    finish fallthrough;
+}
+
+// NEG is `0 - src`, so its flags are the subtraction recipe with a zero
+// left-hand side: CF is the borrow, which is exactly `src != 0`.
+template neg() {
+    let src = read operand 0 : bits<dst_width>;
+    let src_clean = snapshot(src) : bits<dst_width>;
+    let zero = const 0 : bits<dst_width>;
+    let result = binop sub(zero, src_clean) : bits<dst_width>;
+    write operand 0 <- result;
+    flags over(result: result, a: zero, b: src_clean) : bits<dst_width> {
+        carry     <- carry_sub;
+        overflow  <- overflow_sub;
+        zero      <- zf;
+        sign      <- sf;
+        parity    <- pf;
+        aux_carry <- aux_sub;
+    }
+    finish fallthrough;
+}
+
+// NOT writes no flags at all.
+template not() {
+    let src = read operand 0 : bits<dst_width>;
+    let result = unop not(src) : bits<dst_width>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program SUB  route "SUB"  = sub();
+program ADC  route "ADC"  = adc();
+program SBB  route "SBB"  = sbb();
+program AND  route "AND"  = logic<and>();
+program OR   route "OR"   = logic<or>();
+program XOR  route "XOR"  = logic<xor>();
+program TEST route "TEST" = test();
+program INC  route "INC"  = inc();
+program DEC  route "DEC"  = dec();
+program NEG  route "NEG"  = neg();
+program NOT  route "NOT"  = not();
+
+// SUB: 20 ordinary (non-LOCK) encodings.
+form SUB_RM8_R8 for SUB {
+    decoder "Sub_rm8_r8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sub;
+    operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<8>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form SUB_RM16_R16 for SUB {
+    decoder "Sub_rm16_r16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sub;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<16>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form SUB_RM32_R32 for SUB {
+    decoder "Sub_rm32_r32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sub;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form SUB_RM64_R64 for SUB {
+    decoder "Sub_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering alu_sub;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form SUB_R8_RM8 for SUB {
+    decoder "Sub_r8_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sub;
+    operand 0 read_write reg gpr : bits<8> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form SUB_R16_RM16 for SUB {
+    decoder "Sub_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sub;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form SUB_R32_RM32 for SUB {
+    decoder "Sub_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sub;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form SUB_R64_RM64 for SUB {
+    decoder "Sub_r64_rm64";
+    family legacy;
+    modes(64);
+    lowering alu_sub;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form SUB_AL_IMM8 for SUB {
+    decoder "Sub_AL_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sub;
+    operand 0 read_write reg gpr : bits<8> parent bits<64> preserve;
+    operand 1 read imm any : bits<8>;
+    immediate operand 1 signed priority 0;
+}
+form SUB_AX_IMM16 for SUB {
+    decoder "Sub_AX_imm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sub;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read imm any : bits<16>;
+    immediate operand 1 signed priority 0;
+}
+form SUB_EAX_IMM32 for SUB {
+    decoder "Sub_EAX_imm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sub;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read imm any : bits<32>;
+    immediate operand 1 signed priority 0;
+}
+form SUB_RAX_IMM32 for SUB {
+    decoder "Sub_RAX_imm32";
+    family legacy;
+    modes(64);
+    lowering alu_sub;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read imm any : bits<32> value sign_extend to bits<64>;
+    immediate operand 1 signed priority 0;
+}
+form SUB_RM8_IMM8 for SUB {
+    decoder "Sub_rm8_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sub;
+    operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+    operand 1 read imm any : bits<8>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+// Opcode 82h is the redundant 80h alias; it is #UD in 64-bit mode.
+form SUB_RM8_IMM8_82 for SUB {
+    decoder "Sub_rm8_imm8_82";
+    family legacy;
+    modes(16, 32);
+    lowering alu_sub;
+    operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+    operand 1 read imm any : bits<8>;
+    immediate operand 1 signed priority 1;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form SUB_RM16_IMM16 for SUB {
+    decoder "Sub_rm16_imm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sub;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read imm any : bits<16>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form SUB_RM32_IMM32 for SUB {
+    decoder "Sub_rm32_imm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sub;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read imm any : bits<32>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form SUB_RM64_IMM32 for SUB {
+    decoder "Sub_rm64_imm32";
+    family legacy;
+    modes(64);
+    lowering alu_sub;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read imm any : bits<32> value sign_extend to bits<64>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form SUB_RM16_IMM8 for SUB {
+    decoder "Sub_rm16_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sub;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read imm any : bits<8> value sign_extend to bits<16>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form SUB_RM32_IMM8 for SUB {
+    decoder "Sub_rm32_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sub;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read imm any : bits<8> value sign_extend to bits<32>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form SUB_RM64_IMM8 for SUB {
+    decoder "Sub_rm64_imm8";
+    family legacy;
+    modes(64);
+    lowering alu_sub;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read imm any : bits<8> value sign_extend to bits<64>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+
+// ADC: 20 ordinary (non-LOCK) encodings.
+form ADC_RM8_R8 for ADC {
+    decoder "Adc_rm8_r8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_adc;
+    operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<8>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form ADC_RM16_R16 for ADC {
+    decoder "Adc_rm16_r16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_adc;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<16>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form ADC_RM32_R32 for ADC {
+    decoder "Adc_rm32_r32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_adc;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form ADC_RM64_R64 for ADC {
+    decoder "Adc_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering alu_adc;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form ADC_R8_RM8 for ADC {
+    decoder "Adc_r8_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_adc;
+    operand 0 read_write reg gpr : bits<8> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form ADC_R16_RM16 for ADC {
+    decoder "Adc_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_adc;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form ADC_R32_RM32 for ADC {
+    decoder "Adc_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_adc;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form ADC_R64_RM64 for ADC {
+    decoder "Adc_r64_rm64";
+    family legacy;
+    modes(64);
+    lowering alu_adc;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form ADC_AL_IMM8 for ADC {
+    decoder "Adc_AL_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_adc;
+    operand 0 read_write reg gpr : bits<8> parent bits<64> preserve;
+    operand 1 read imm any : bits<8>;
+    immediate operand 1 signed priority 0;
+}
+form ADC_AX_IMM16 for ADC {
+    decoder "Adc_AX_imm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_adc;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read imm any : bits<16>;
+    immediate operand 1 signed priority 0;
+}
+form ADC_EAX_IMM32 for ADC {
+    decoder "Adc_EAX_imm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_adc;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read imm any : bits<32>;
+    immediate operand 1 signed priority 0;
+}
+form ADC_RAX_IMM32 for ADC {
+    decoder "Adc_RAX_imm32";
+    family legacy;
+    modes(64);
+    lowering alu_adc;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read imm any : bits<32> value sign_extend to bits<64>;
+    immediate operand 1 signed priority 0;
+}
+form ADC_RM8_IMM8 for ADC {
+    decoder "Adc_rm8_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_adc;
+    operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+    operand 1 read imm any : bits<8>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+// Opcode 82h is the redundant 80h alias; it is #UD in 64-bit mode.
+form ADC_RM8_IMM8_82 for ADC {
+    decoder "Adc_rm8_imm8_82";
+    family legacy;
+    modes(16, 32);
+    lowering alu_adc;
+    operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+    operand 1 read imm any : bits<8>;
+    immediate operand 1 signed priority 1;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form ADC_RM16_IMM16 for ADC {
+    decoder "Adc_rm16_imm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_adc;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read imm any : bits<16>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form ADC_RM32_IMM32 for ADC {
+    decoder "Adc_rm32_imm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_adc;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read imm any : bits<32>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form ADC_RM64_IMM32 for ADC {
+    decoder "Adc_rm64_imm32";
+    family legacy;
+    modes(64);
+    lowering alu_adc;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read imm any : bits<32> value sign_extend to bits<64>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form ADC_RM16_IMM8 for ADC {
+    decoder "Adc_rm16_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_adc;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read imm any : bits<8> value sign_extend to bits<16>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form ADC_RM32_IMM8 for ADC {
+    decoder "Adc_rm32_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_adc;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read imm any : bits<8> value sign_extend to bits<32>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form ADC_RM64_IMM8 for ADC {
+    decoder "Adc_rm64_imm8";
+    family legacy;
+    modes(64);
+    lowering alu_adc;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read imm any : bits<8> value sign_extend to bits<64>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+
+// SBB: 20 ordinary (non-LOCK) encodings.
+form SBB_RM8_R8 for SBB {
+    decoder "Sbb_rm8_r8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sbb;
+    operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<8>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form SBB_RM16_R16 for SBB {
+    decoder "Sbb_rm16_r16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sbb;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<16>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form SBB_RM32_R32 for SBB {
+    decoder "Sbb_rm32_r32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sbb;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form SBB_RM64_R64 for SBB {
+    decoder "Sbb_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering alu_sbb;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form SBB_R8_RM8 for SBB {
+    decoder "Sbb_r8_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sbb;
+    operand 0 read_write reg gpr : bits<8> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form SBB_R16_RM16 for SBB {
+    decoder "Sbb_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sbb;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form SBB_R32_RM32 for SBB {
+    decoder "Sbb_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sbb;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form SBB_R64_RM64 for SBB {
+    decoder "Sbb_r64_rm64";
+    family legacy;
+    modes(64);
+    lowering alu_sbb;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form SBB_AL_IMM8 for SBB {
+    decoder "Sbb_AL_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sbb;
+    operand 0 read_write reg gpr : bits<8> parent bits<64> preserve;
+    operand 1 read imm any : bits<8>;
+    immediate operand 1 signed priority 0;
+}
+form SBB_AX_IMM16 for SBB {
+    decoder "Sbb_AX_imm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sbb;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read imm any : bits<16>;
+    immediate operand 1 signed priority 0;
+}
+form SBB_EAX_IMM32 for SBB {
+    decoder "Sbb_EAX_imm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sbb;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read imm any : bits<32>;
+    immediate operand 1 signed priority 0;
+}
+form SBB_RAX_IMM32 for SBB {
+    decoder "Sbb_RAX_imm32";
+    family legacy;
+    modes(64);
+    lowering alu_sbb;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read imm any : bits<32> value sign_extend to bits<64>;
+    immediate operand 1 signed priority 0;
+}
+form SBB_RM8_IMM8 for SBB {
+    decoder "Sbb_rm8_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sbb;
+    operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+    operand 1 read imm any : bits<8>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+// Opcode 82h is the redundant 80h alias; it is #UD in 64-bit mode.
+form SBB_RM8_IMM8_82 for SBB {
+    decoder "Sbb_rm8_imm8_82";
+    family legacy;
+    modes(16, 32);
+    lowering alu_sbb;
+    operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+    operand 1 read imm any : bits<8>;
+    immediate operand 1 signed priority 1;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form SBB_RM16_IMM16 for SBB {
+    decoder "Sbb_rm16_imm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sbb;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read imm any : bits<16>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form SBB_RM32_IMM32 for SBB {
+    decoder "Sbb_rm32_imm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sbb;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read imm any : bits<32>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form SBB_RM64_IMM32 for SBB {
+    decoder "Sbb_rm64_imm32";
+    family legacy;
+    modes(64);
+    lowering alu_sbb;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read imm any : bits<32> value sign_extend to bits<64>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form SBB_RM16_IMM8 for SBB {
+    decoder "Sbb_rm16_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sbb;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read imm any : bits<8> value sign_extend to bits<16>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form SBB_RM32_IMM8 for SBB {
+    decoder "Sbb_rm32_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_sbb;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read imm any : bits<8> value sign_extend to bits<32>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form SBB_RM64_IMM8 for SBB {
+    decoder "Sbb_rm64_imm8";
+    family legacy;
+    modes(64);
+    lowering alu_sbb;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read imm any : bits<8> value sign_extend to bits<64>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+
+// AND: 20 ordinary (non-LOCK) encodings.
+form AND_RM8_R8 for AND {
+    decoder "And_rm8_r8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_and;
+    operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<8>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form AND_RM16_R16 for AND {
+    decoder "And_rm16_r16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_and;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<16>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form AND_RM32_R32 for AND {
+    decoder "And_rm32_r32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_and;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form AND_RM64_R64 for AND {
+    decoder "And_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering alu_and;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form AND_R8_RM8 for AND {
+    decoder "And_r8_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_and;
+    operand 0 read_write reg gpr : bits<8> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form AND_R16_RM16 for AND {
+    decoder "And_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_and;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form AND_R32_RM32 for AND {
+    decoder "And_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_and;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form AND_R64_RM64 for AND {
+    decoder "And_r64_rm64";
+    family legacy;
+    modes(64);
+    lowering alu_and;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form AND_AL_IMM8 for AND {
+    decoder "And_AL_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_and;
+    operand 0 read_write reg gpr : bits<8> parent bits<64> preserve;
+    operand 1 read imm any : bits<8>;
+    immediate operand 1 signed priority 0;
+}
+form AND_AX_IMM16 for AND {
+    decoder "And_AX_imm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_and;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read imm any : bits<16>;
+    immediate operand 1 signed priority 0;
+}
+form AND_EAX_IMM32 for AND {
+    decoder "And_EAX_imm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_and;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read imm any : bits<32>;
+    immediate operand 1 signed priority 0;
+}
+form AND_RAX_IMM32 for AND {
+    decoder "And_RAX_imm32";
+    family legacy;
+    modes(64);
+    lowering alu_and;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read imm any : bits<32> value sign_extend to bits<64>;
+    immediate operand 1 signed priority 0;
+}
+form AND_RM8_IMM8 for AND {
+    decoder "And_rm8_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_and;
+    operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+    operand 1 read imm any : bits<8>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+// Opcode 82h is the redundant 80h alias; it is #UD in 64-bit mode.
+form AND_RM8_IMM8_82 for AND {
+    decoder "And_rm8_imm8_82";
+    family legacy;
+    modes(16, 32);
+    lowering alu_and;
+    operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+    operand 1 read imm any : bits<8>;
+    immediate operand 1 signed priority 1;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form AND_RM16_IMM16 for AND {
+    decoder "And_rm16_imm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_and;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read imm any : bits<16>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form AND_RM32_IMM32 for AND {
+    decoder "And_rm32_imm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_and;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read imm any : bits<32>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form AND_RM64_IMM32 for AND {
+    decoder "And_rm64_imm32";
+    family legacy;
+    modes(64);
+    lowering alu_and;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read imm any : bits<32> value sign_extend to bits<64>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form AND_RM16_IMM8 for AND {
+    decoder "And_rm16_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_and;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read imm any : bits<8> value sign_extend to bits<16>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form AND_RM32_IMM8 for AND {
+    decoder "And_rm32_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_and;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read imm any : bits<8> value sign_extend to bits<32>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form AND_RM64_IMM8 for AND {
+    decoder "And_rm64_imm8";
+    family legacy;
+    modes(64);
+    lowering alu_and;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read imm any : bits<8> value sign_extend to bits<64>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+
+// OR: 20 ordinary (non-LOCK) encodings.
+form OR_RM8_R8 for OR {
+    decoder "Or_rm8_r8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_or;
+    operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<8>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form OR_RM16_R16 for OR {
+    decoder "Or_rm16_r16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_or;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<16>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form OR_RM32_R32 for OR {
+    decoder "Or_rm32_r32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_or;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form OR_RM64_R64 for OR {
+    decoder "Or_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering alu_or;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form OR_R8_RM8 for OR {
+    decoder "Or_r8_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_or;
+    operand 0 read_write reg gpr : bits<8> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form OR_R16_RM16 for OR {
+    decoder "Or_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_or;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form OR_R32_RM32 for OR {
+    decoder "Or_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_or;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form OR_R64_RM64 for OR {
+    decoder "Or_r64_rm64";
+    family legacy;
+    modes(64);
+    lowering alu_or;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form OR_AL_IMM8 for OR {
+    decoder "Or_AL_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_or;
+    operand 0 read_write reg gpr : bits<8> parent bits<64> preserve;
+    operand 1 read imm any : bits<8>;
+    immediate operand 1 signed priority 0;
+}
+form OR_AX_IMM16 for OR {
+    decoder "Or_AX_imm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_or;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read imm any : bits<16>;
+    immediate operand 1 signed priority 0;
+}
+form OR_EAX_IMM32 for OR {
+    decoder "Or_EAX_imm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_or;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read imm any : bits<32>;
+    immediate operand 1 signed priority 0;
+}
+form OR_RAX_IMM32 for OR {
+    decoder "Or_RAX_imm32";
+    family legacy;
+    modes(64);
+    lowering alu_or;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read imm any : bits<32> value sign_extend to bits<64>;
+    immediate operand 1 signed priority 0;
+}
+form OR_RM8_IMM8 for OR {
+    decoder "Or_rm8_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_or;
+    operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+    operand 1 read imm any : bits<8>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+// Opcode 82h is the redundant 80h alias; it is #UD in 64-bit mode.
+form OR_RM8_IMM8_82 for OR {
+    decoder "Or_rm8_imm8_82";
+    family legacy;
+    modes(16, 32);
+    lowering alu_or;
+    operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+    operand 1 read imm any : bits<8>;
+    immediate operand 1 signed priority 1;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form OR_RM16_IMM16 for OR {
+    decoder "Or_rm16_imm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_or;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read imm any : bits<16>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form OR_RM32_IMM32 for OR {
+    decoder "Or_rm32_imm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_or;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read imm any : bits<32>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form OR_RM64_IMM32 for OR {
+    decoder "Or_rm64_imm32";
+    family legacy;
+    modes(64);
+    lowering alu_or;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read imm any : bits<32> value sign_extend to bits<64>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form OR_RM16_IMM8 for OR {
+    decoder "Or_rm16_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_or;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read imm any : bits<8> value sign_extend to bits<16>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form OR_RM32_IMM8 for OR {
+    decoder "Or_rm32_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_or;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read imm any : bits<8> value sign_extend to bits<32>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form OR_RM64_IMM8 for OR {
+    decoder "Or_rm64_imm8";
+    family legacy;
+    modes(64);
+    lowering alu_or;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read imm any : bits<8> value sign_extend to bits<64>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+
+// XOR: 20 ordinary (non-LOCK) encodings.
+form XOR_RM8_R8 for XOR {
+    decoder "Xor_rm8_r8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_xor;
+    operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<8>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form XOR_RM16_R16 for XOR {
+    decoder "Xor_rm16_r16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_xor;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<16>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form XOR_RM32_R32 for XOR {
+    decoder "Xor_rm32_r32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_xor;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form XOR_RM64_R64 for XOR {
+    decoder "Xor_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering alu_xor;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form XOR_R8_RM8 for XOR {
+    decoder "Xor_r8_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_xor;
+    operand 0 read_write reg gpr : bits<8> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form XOR_R16_RM16 for XOR {
+    decoder "Xor_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_xor;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form XOR_R32_RM32 for XOR {
+    decoder "Xor_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_xor;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form XOR_R64_RM64 for XOR {
+    decoder "Xor_r64_rm64";
+    family legacy;
+    modes(64);
+    lowering alu_xor;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form XOR_AL_IMM8 for XOR {
+    decoder "Xor_AL_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_xor;
+    operand 0 read_write reg gpr : bits<8> parent bits<64> preserve;
+    operand 1 read imm any : bits<8>;
+    immediate operand 1 signed priority 0;
+}
+form XOR_AX_IMM16 for XOR {
+    decoder "Xor_AX_imm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_xor;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read imm any : bits<16>;
+    immediate operand 1 signed priority 0;
+}
+form XOR_EAX_IMM32 for XOR {
+    decoder "Xor_EAX_imm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_xor;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read imm any : bits<32>;
+    immediate operand 1 signed priority 0;
+}
+form XOR_RAX_IMM32 for XOR {
+    decoder "Xor_RAX_imm32";
+    family legacy;
+    modes(64);
+    lowering alu_xor;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read imm any : bits<32> value sign_extend to bits<64>;
+    immediate operand 1 signed priority 0;
+}
+form XOR_RM8_IMM8 for XOR {
+    decoder "Xor_rm8_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_xor;
+    operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+    operand 1 read imm any : bits<8>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+// Opcode 82h is the redundant 80h alias; it is #UD in 64-bit mode.
+form XOR_RM8_IMM8_82 for XOR {
+    decoder "Xor_rm8_imm8_82";
+    family legacy;
+    modes(16, 32);
+    lowering alu_xor;
+    operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+    operand 1 read imm any : bits<8>;
+    immediate operand 1 signed priority 1;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form XOR_RM16_IMM16 for XOR {
+    decoder "Xor_rm16_imm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_xor;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read imm any : bits<16>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form XOR_RM32_IMM32 for XOR {
+    decoder "Xor_rm32_imm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_xor;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read imm any : bits<32>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form XOR_RM64_IMM32 for XOR {
+    decoder "Xor_rm64_imm32";
+    family legacy;
+    modes(64);
+    lowering alu_xor;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read imm any : bits<32> value sign_extend to bits<64>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form XOR_RM16_IMM8 for XOR {
+    decoder "Xor_rm16_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_xor;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read imm any : bits<8> value sign_extend to bits<16>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form XOR_RM32_IMM8 for XOR {
+    decoder "Xor_rm32_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_xor;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read imm any : bits<8> value sign_extend to bits<32>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form XOR_RM64_IMM8 for XOR {
+    decoder "Xor_rm64_imm8";
+    family legacy;
+    modes(64);
+    lowering alu_xor;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read imm any : bits<8> value sign_extend to bits<64>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+
+// TEST computes AND for flags only, so operand 0 is read, never written.
+form TEST_RM8_R8 for TEST {
+    decoder "Test_rm8_r8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_test;
+    operand 0 read rm gpr : bits<8>;
+    operand 1 read reg gpr : bits<8>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form TEST_RM16_R16 for TEST {
+    decoder "Test_rm16_r16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_test;
+    operand 0 read rm gpr : bits<16>;
+    operand 1 read reg gpr : bits<16>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form TEST_RM32_R32 for TEST {
+    decoder "Test_rm32_r32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_test;
+    operand 0 read rm gpr : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form TEST_RM64_R64 for TEST {
+    decoder "Test_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering alu_test;
+    operand 0 read rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form TEST_AL_IMM8 for TEST {
+    decoder "Test_AL_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_test;
+    operand 0 read reg gpr : bits<8>;
+    operand 1 read imm any : bits<8>;
+    immediate operand 1 signed priority 0;
+}
+form TEST_AX_IMM16 for TEST {
+    decoder "Test_AX_imm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_test;
+    operand 0 read reg gpr : bits<16>;
+    operand 1 read imm any : bits<16>;
+    immediate operand 1 signed priority 0;
+}
+form TEST_EAX_IMM32 for TEST {
+    decoder "Test_EAX_imm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_test;
+    operand 0 read reg gpr : bits<32>;
+    operand 1 read imm any : bits<32>;
+    immediate operand 1 signed priority 0;
+}
+form TEST_RAX_IMM32 for TEST {
+    decoder "Test_RAX_imm32";
+    family legacy;
+    modes(64);
+    lowering alu_test;
+    operand 0 read reg gpr : bits<64>;
+    operand 1 read imm any : bits<32> value sign_extend to bits<64>;
+    immediate operand 1 signed priority 0;
+}
+form TEST_RM8_IMM8 for TEST {
+    decoder "Test_rm8_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_test;
+    operand 0 read rm gpr : bits<8>;
+    operand 1 read imm any : bits<8>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form TEST_RM16_IMM16 for TEST {
+    decoder "Test_rm16_imm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_test;
+    operand 0 read rm gpr : bits<16>;
+    operand 1 read imm any : bits<16>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form TEST_RM32_IMM32 for TEST {
+    decoder "Test_rm32_imm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_test;
+    operand 0 read rm gpr : bits<32>;
+    operand 1 read imm any : bits<32>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form TEST_RM64_IMM32 for TEST {
+    decoder "Test_rm64_imm32";
+    family legacy;
+    modes(64);
+    lowering alu_test;
+    operand 0 read rm gpr : bits<64>;
+    operand 1 read imm any : bits<32> value sign_extend to bits<64>;
+    immediate operand 1 signed priority 0;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+// The /1 ModRM reg field is an undocumented alias of the /0 encoding.
+form TEST_RM8_IMM8_F6r1 for TEST {
+    decoder "Test_rm8_imm8_F6r1";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_test;
+    operand 0 read rm gpr : bits<8>;
+    operand 1 read imm any : bits<8>;
+    immediate operand 1 signed priority 1;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form TEST_RM16_IMM16_F7r1 for TEST {
+    decoder "Test_rm16_imm16_F7r1";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_test;
+    operand 0 read rm gpr : bits<16>;
+    operand 1 read imm any : bits<16>;
+    immediate operand 1 signed priority 1;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form TEST_RM32_IMM32_F7r1 for TEST {
+    decoder "Test_rm32_imm32_F7r1";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_test;
+    operand 0 read rm gpr : bits<32>;
+    operand 1 read imm any : bits<32>;
+    immediate operand 1 signed priority 1;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+form TEST_RM64_IMM32_F7r1 for TEST {
+    decoder "Test_rm64_imm32_F7r1";
+    family legacy;
+    modes(64);
+    lowering alu_test;
+    operand 0 read rm gpr : bits<64>;
+    operand 1 read imm any : bits<32> value sign_extend to bits<64>;
+    immediate operand 1 signed priority 1;
+    memory operand 0 read may_fault may_alias nonatomic;
+}
+// INC: ordinary (non-LOCK) encodings.
+form INC_RM8 for INC {
+    decoder "Inc_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_inc;
+    operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form INC_RM16 for INC {
+    decoder "Inc_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_inc;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form INC_RM32 for INC {
+    decoder "Inc_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_inc;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form INC_RM64 for INC {
+    decoder "Inc_rm64";
+    family legacy;
+    modes(64);
+    lowering alu_inc;
+    operand 0 read_write rm gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+// The one-byte INC r16/r32 opcodes are the REX prefixes in 64-bit mode.
+form INC_R16 for INC {
+    decoder "Inc_r16";
+    family legacy;
+    modes(16, 32);
+    lowering alu_inc;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+}
+form INC_R32 for INC {
+    decoder "Inc_r32";
+    family legacy;
+    modes(16, 32);
+    lowering alu_inc;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+}
+// DEC: ordinary (non-LOCK) encodings.
+form DEC_RM8 for DEC {
+    decoder "Dec_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_dec;
+    operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form DEC_RM16 for DEC {
+    decoder "Dec_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_dec;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form DEC_RM32 for DEC {
+    decoder "Dec_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_dec;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form DEC_RM64 for DEC {
+    decoder "Dec_rm64";
+    family legacy;
+    modes(64);
+    lowering alu_dec;
+    operand 0 read_write rm gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+// The one-byte DEC r16/r32 opcodes are the REX prefixes in 64-bit mode.
+form DEC_R16 for DEC {
+    decoder "Dec_r16";
+    family legacy;
+    modes(16, 32);
+    lowering alu_dec;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+}
+form DEC_R32 for DEC {
+    decoder "Dec_r32";
+    family legacy;
+    modes(16, 32);
+    lowering alu_dec;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+}
+// NEG: ordinary (non-LOCK) encodings.
+form NEG_RM8 for NEG {
+    decoder "Neg_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_neg;
+    operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form NEG_RM16 for NEG {
+    decoder "Neg_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_neg;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form NEG_RM32 for NEG {
+    decoder "Neg_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_neg;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form NEG_RM64 for NEG {
+    decoder "Neg_rm64";
+    family legacy;
+    modes(64);
+    lowering alu_neg;
+    operand 0 read_write rm gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+// NOT: ordinary (non-LOCK) encodings.
+form NOT_RM8 for NOT {
+    decoder "Not_rm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_not;
+    operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form NOT_RM16 for NOT {
+    decoder "Not_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_not;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form NOT_RM32 for NOT {
+    decoder "Not_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering alu_not;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form NOT_RM64 for NOT {
+    decoder "Not_rm64";
+    family legacy;
+    modes(64);
+    lowering alu_not;
+    operand 0 read_write rm gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}

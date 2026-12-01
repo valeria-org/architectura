@@ -1,0 +1,696 @@
+language asem 1.0;
+module arm64.sve_mem_access;
+import "sve_common.asem";
+// SVE contiguous, structured (LD2..LD4/ST2..ST4), non-temporal, broadcast
+// (LD1R*), replicating (LD1RQ*/LD1RO*), gather/scatter, first-fault (LDFF1*),
+// non-fault (LDNF1*) and whole-register (LDR/STR Z and P) accesses.
+// Arm 2026-03 pseudocode, SVE memory instructions and FFR handling:
+// https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+// https://www.scs.stanford.edu/~zyedidia/arm64/shared_pseudocode.html
+//
+// Storage is the fixed 2048-bit maximum (256-bit for P); the runtime VL comes
+// from the guest-state query. Address graphs keep the VL-scaled displacement
+// and the per-lane offset extension of each addressing form. An element is
+// accessed only when it is inside VL and its governing predicate bit is set.
+// Destination elements above VL are zeroed or preserved (the SVEZEROUPPER
+// CONSTRAINED UNPREDICTABLE choice, one per instruction execution).
+//
+// Stores declare the permitted-memory-subset transaction: on an exceptional
+// exit the architecture permits any subset of the element stores to have
+// been performed.
+//
+// First-fault and non-fault loads: the first active element of LDFF1 is an
+// ordinary load and faults normally; every later active element, and every
+// LDNF1 element, is a reporting load that cannot raise a fault. A reported
+// fault, or a CONSTRAINED UNPREDICTABLE spurious one, clears the FFR bits of
+// that element and every later element; an element whose FFR bit ends clear
+// has an UNKNOWN destination (zero, the old value, or the loaded value).
+
+// Destination element `lane`: the loaded value inside VL; above VL zero or
+// the old value (SVEZEROUPPER).
+fragment merge_element(old: value, new: value, value: value, in_vl: value, zero: value, zero_upper: value) -> () {
+    let prior = vec_extract(old, lane) : bits<elem_bits>;
+    let upper = select(zero_upper, zero, prior);
+    let merged = select(in_vl, value, upper);
+    let new = vec_insert(new, merged, lane);
+}
+
+// An ordinary predicated element load, extended to the element size.
+fragment element_load(address: value, active: value) -> (value) {
+    let raw = load_cond(address, active) : bits<mbits>;
+    static if signed {
+        let value = sext(raw) : bits<elem_bits>;
+    } else {
+        let value = zext(raw) : bits<elem_bits>;
+    }
+}
+
+fragment element_store(old: value, address: value, active: value) -> () {
+    let element = vec_extract(old, lane) : bits<elem_bits>;
+    let narrowed = trunc(element) : bits<mbits>;
+    store_cond(address, narrowed, active);
+}
+
+// First-fault / non-fault element load. `ff_seen` records that an active
+// element was already reached (LDFF1's first one loads normally);
+// `ff_faulted` accumulates reported and spurious faults.
+fragment reporting_load(address: value, active: value, ff_zero: value, ff_seen: value, ff_faulted: value) -> (raw, load_fault) {
+    static if first {
+        let first_active = cmp eq(ff_seen, ff_zero);
+        let first_active = binop and(first_active, active) : bits<1>;
+        let reporting = binop and(ff_seen, active) : bits<1>;
+        let ordinary = load_cond(address, first_active) : bits<mbits>;
+        let reported = load_try(address, reporting) : bits<mbits> status(load_fault);
+        let raw = select(first_active, ordinary, reported);
+        let ff_seen = binop or(ff_seen, active) : bits<1>;
+    } else {
+        let reporting = snapshot(active) : bits<1>;
+        let raw = load_try(address, active) : bits<mbits> status(load_fault);
+    }
+    // A reporting load may report a fault even when the access would succeed.
+    let spurious = choose constrained_unpredictable : bits<1>;
+    let spurious = binop and(spurious, reporting) : bits<1>;
+    let ff_faulted = binop or(ff_faulted, spurious) : bits<1>;
+    let ff_faulted = binop or(ff_faulted, load_fault) : bits<1>;
+}
+
+// FFR update and UNKNOWN destination for one first-fault / non-fault element:
+// once a fault was reported, this and every later in-VL element's FFR group is
+// cleared; an element whose FFR bit is clear (`ff_unknown` latches) becomes
+// zero, the old value, or (when its own load did not fault) the loaded value.
+fragment reporting_result(value: value, old: value, in_vl: value, zero: value, load_fault: value, ff_zero: value, ff_faulted: value, ff_unknown: value, ffr: value) -> () {
+    let group = vec_extract(ffr, lane) : bits<div(elem_bits, 8)>;
+    let cleared = const 0 : bits<div(elem_bits, 8)>;
+    let clear = binop and(ff_faulted, in_vl) : bits<1>;
+    let group = select(clear, cleared, group);
+    let ffr = vec_insert(ffr, group, lane);
+    let not_loaded = trunc(group) : bits<1>;
+    let not_loaded = cmp eq(not_loaded, ff_zero);
+    let not_loaded = binop and(not_loaded, in_vl) : bits<1>;
+    let ff_unknown = binop or(ff_unknown, not_loaded) : bits<1>;
+    let keep_loaded = choose constrained_unpredictable : bits<1>;
+    let zero_unknown = choose constrained_unpredictable : bits<1>;
+    let use_loaded = cmp eq(load_fault, ff_zero);
+    let use_loaded = binop and(use_loaded, keep_loaded) : bits<1>;
+    let prior = vec_extract(old, lane) : bits<elem_bits>;
+    let unknown = select(zero_unknown, zero, prior);
+    let unknown = select(use_loaded, value, unknown);
+    let value = select(ff_unknown, unknown, value);
+}
+
+// Predicated per-element access. Parameters:
+//   load; fault (first-fault or non-fault); first (first-fault); access_kind
+//   (the vector-length query selector); signed (sign-extending load); mbits/mbytes
+//   (memory element size); regs (registers: the predicate is operand regs,
+//   the address operand regs + 1) and r2/r3/r4 (at least that many);
+//   rstride (regs * mbytes);
+//   o1/o2/o3 (byte offset of registers 1..3 within a structure); a_vl
+//   (scalar + imm MUL VL), a_imm (scalar + imm), a_ss (scalar + scaled
+//   scalar), a_sv (scalar + vector), a_vec (vector + imm, or vector + scalar
+//   with vscalar), ibits (offset or base lane width), narrow/isigned (a
+//   UXTW/SXTW 32-bit offset); rep (replicated block bits, 0 when none),
+//   rep256 (LD1RO*), broadcast (LD1R*).
+template sve_access(load: width, fault: width, first: width, access_kind: width, signed: width, mbits: width, mbytes: width, regs: width, r2: width, r3: width, r4: width, rstride: width, o1: width, o2: width, o3: width, a_vl: width, a_imm: width, a_ss: width, a_sv: width, a_vec: width, vscalar: width, ibits: width, narrow: width, isigned: width, rep: width, rep256: width, broadcast: width) @no_hoist {
+    static if load {
+    } else {
+        transaction permitted_memory_subset;
+    }
+    let access = const access_kind : bits<8>;
+    expand sve_vl_query(access) -> (vl);
+    let base = memory_base operand add(regs, 1);
+    let index = memory_index operand add(regs, 1);
+    let elements = const elem_bits : bits<16>;
+    let elements = binop udiv(vl, elements) : bits<16>;
+    let zero = const 0 : bits<elem_bits>;
+    let governing = read operand regs : bits<256>;
+    let old0 = read operand 0 : bits<2048>;
+    static if load {
+        let new0 = snapshot(old0) : bits<2048>;
+    }
+    static if r2 {
+        let old1 = read operand 1 : bits<2048>;
+        static if load {
+            let new1 = snapshot(old1) : bits<2048>;
+        }
+    }
+    static if r3 {
+        let old2 = read operand 2 : bits<2048>;
+        static if load {
+            let new2 = snapshot(old2) : bits<2048>;
+        }
+    }
+    static if r4 {
+        let old3 = read operand 3 : bits<2048>;
+        static if load {
+            let new3 = snapshot(old3) : bits<2048>;
+        }
+    }
+    static if load {
+        let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    }
+    static if fault {
+        let ff_zero = const 0 : bits<1>;
+        let ff_seen = const 0 : bits<1>;
+        let ff_faulted = const 0 : bits<1>;
+        let ff_unknown = const 0 : bits<1>;
+        let ffr = read reg FFR : bits<256>;
+    }
+    // Scalar base addressing: base + imm * (VL bytes of memory elements),
+    // base + imm, or base + (index << scale).
+    static if a_vl {
+        let offset = zext(elements) : bits<64>;
+        let element_bytes = const mbytes : bits<64>;
+        let offset = binop mul(offset, element_bytes) : bits<64>;
+        let displacement = const mem_disp(add(regs, 1)) : bits<64>;
+        let offset = binop mul(offset, displacement) : bits<64>;
+        let base = binop add(base, offset) : bits<64>;
+    }
+    static if a_imm {
+        static if rep256 {
+            let offset = const mul(mem_disp(add(regs, 1)), 32) : bits<64>;
+        } else {
+            let offset = const mem_disp(add(regs, 1)) : bits<64>;
+        }
+        let base = binop add(base, offset) : bits<64>;
+    }
+    static if a_ss {
+        let offset = const mem_scale(add(regs, 1)) : bits<64>;
+        let offset = binop mul(index, offset) : bits<64>;
+        let base = binop add(base, offset) : bits<64>;
+    }
+    // LD1RQ*/LD1RO*: load one 128/256-bit block under the predicate's first
+    // segment, then replicate it across the vector.
+    static if rep {
+        let block = const 0 : bits<rep>;
+        static if rep256 {
+            // LD1RO* is UNDEFINED below a 256-bit VL; only whole 256-bit
+            // segments receive the block.
+            let segment = const 256 : bits<16>;
+            let short = cmp ult(vl, segment);
+            fault UNDEFINED when short;
+            let rep_lanes = binop udiv(vl, segment) : bits<16>;
+            let rep_lanes = binop mul(rep_lanes, segment) : bits<16>;
+            let segment = const elem_bits : bits<16>;
+            let rep_lanes = binop udiv(rep_lanes, segment) : bits<16>;
+        }
+        static for lane in 0 .. div(rep, elem_bits) {
+            let block_offset = const mul(lane, mbytes) : bits<64>;
+            let block_address = binop add(base, block_offset) : bits<64>;
+            let block_active = vec_extract(governing, mul(lane, mbytes)) : bits<1>;
+            let block_element = load_cond(block_address, block_active) : bits<mbits>;
+            let block = vec_insert(block, block_element, lane);
+        }
+    }
+    // LD1R*: one element load when any element is active, broadcast to all.
+    static if broadcast {
+        let any_active = const 0 : bits<1>;
+        static for lane in 0 .. div(2048, elem_bits) {
+            let position = const lane : bits<16>;
+            let in_vl = cmp ult(position, elements);
+            let active = vec_extract(governing, mul(lane, div(elem_bits, 8))) : bits<1>;
+            let active = binop and(in_vl, active) : bits<1>;
+            let any_active = binop or(any_active, active) : bits<1>;
+        }
+        expand element_load(base, any_active) -> (broadcast_value);
+    }
+    static for lane in 0 .. div(2048, elem_bits) {
+        let position = const lane : bits<16>;
+        let in_vl = cmp ult(position, elements);
+        let predicate_bit = vec_extract(governing, mul(lane, div(elem_bits, 8))) : bits<1>;
+        let active = binop and(in_vl, predicate_bit) : bits<1>;
+        static if a_sv {
+            // Scalar base + extended, scaled vector offset.
+            let offset = vec_extract(index, lane) : bits<ibits>;
+            static if narrow {
+                let offset = trunc(offset) : bits<32>;
+            }
+            static if isigned {
+                let offset = sext(offset) : bits<64>;
+            } else {
+                let offset = zext(offset) : bits<64>;
+            }
+            let scale = const mem_scale(add(regs, 1)) : bits<64>;
+            let offset = binop mul(offset, scale) : bits<64>;
+            let lane_address = binop add(base, offset) : bits<64>;
+        } else {
+            static if a_vec {
+                // Vector base + immediate or scalar offset.
+                let lane_base = vec_extract(base, lane) : bits<ibits>;
+                let lane_base = zext(lane_base) : bits<64>;
+                static if vscalar {
+                    let offset = snapshot(index) : bits<64>;
+                } else {
+                    let offset = const mem_disp(add(regs, 1)) : bits<64>;
+                }
+                let lane_address = binop add(lane_base, offset) : bits<64>;
+            } else {
+                // Contiguous: structures of `registers` elements.
+                let offset = const mul(lane, rstride) : bits<64>;
+                let lane_address = binop add(base, offset) : bits<64>;
+            }
+        }
+        let register_offset = const 0 : bits<64>;
+        let address = binop add(lane_address, register_offset) : bits<64>;
+        static if load {
+            static if rep {
+                let value = vec_extract(block, and(lane, sub(div(rep, elem_bits), 1))) : bits<elem_bits>;
+                static if rep256 {
+                    let block_lane = const lane : bits<16>;
+                    let in_block = cmp ult(block_lane, rep_lanes);
+                    let value = select(in_block, value, zero);
+                }
+            } else {
+                static if broadcast {
+                    let value = select(active, broadcast_value, zero);
+                } else {
+                    static if fault {
+                        expand reporting_load(address, active, ff_zero, ff_seen, ff_faulted) -> (raw, load_fault);
+                        static if signed {
+                            let value = sext(raw) : bits<elem_bits>;
+                        } else {
+                            let value = zext(raw) : bits<elem_bits>;
+                        }
+                        expand reporting_result(value, old0, in_vl, zero, load_fault, ff_zero, ff_faulted, ff_unknown, ffr) -> ();
+                    } else {
+                        expand element_load(address, active) -> (value);
+                    }
+                }
+            }
+            expand merge_element(old0, new0, value, in_vl, zero, zero_upper) -> ();
+        } else {
+            expand element_store(old0, address, active) -> ();
+        }
+        static if r2 {
+            let register_offset = const o1 : bits<64>;
+            let address = binop add(lane_address, register_offset) : bits<64>;
+            static if load {
+                expand element_load(address, active) -> (value);
+                expand merge_element(old1, new1, value, in_vl, zero, zero_upper) -> ();
+            } else {
+                expand element_store(old1, address, active) -> ();
+            }
+        }
+        static if r3 {
+            let register_offset = const o2 : bits<64>;
+            let address = binop add(lane_address, register_offset) : bits<64>;
+            static if load {
+                expand element_load(address, active) -> (value);
+                expand merge_element(old2, new2, value, in_vl, zero, zero_upper) -> ();
+            } else {
+                expand element_store(old2, address, active) -> ();
+            }
+        }
+        static if r4 {
+            let register_offset = const o3 : bits<64>;
+            let address = binop add(lane_address, register_offset) : bits<64>;
+            static if load {
+                expand element_load(address, active) -> (value);
+                expand merge_element(old3, new3, value, in_vl, zero, zero_upper) -> ();
+            } else {
+                expand element_store(old3, address, active) -> ();
+            }
+        }
+    }
+    static if fault {
+        write reg FFR <- ffr : bits<256>;
+    }
+    static if load {
+        write operand 0 <- new0;
+        static if r2 {
+            write operand 1 <- new1;
+        }
+        static if r3 {
+            write operand 2 <- new2;
+        }
+        static if r4 {
+            write operand 3 <- new3;
+        }
+    }
+    finish fallthrough;
+}
+
+// LDR/STR (vector or predicate): whole-register byte transfer at
+// base + imm * (register bytes), unpredicated: P (256-bit
+// storage, PL = VL / 8) over Z (2048-bit storage). Parameters: load, storage
+// bits, bytes_per_lane (VL bits per transferred byte: 8 for Z, 64 for P) and
+// lanes (storage / 8).
+template sve_whole(load: width, storage: width, bytes_per_lane: width, lanes: width) @no_hoist {
+    static if load {
+    } else {
+        transaction permitted_memory_subset;
+    }
+    let access = const 0 : bits<8>;
+    expand sve_vl_query(access) -> (vl);
+    let base = memory_base operand 1;
+    let index = memory_index operand 1;
+    let length = const bytes_per_lane : bits<16>;
+    let length = binop udiv(vl, length) : bits<16>;
+    let zero = const 0 : bits<8>;
+    let old = read operand 0 : bits<storage>;
+    static if load {
+        let new = snapshot(old) : bits<storage>;
+        let zero_upper = choose constrained_unpredictable scope instruction_execution key 6005063407157530453 : bits<1>;
+    }
+    let offset = zext(length) : bits<64>;
+    let byte = const 1 : bits<64>;
+    let offset = binop mul(offset, byte) : bits<64>;
+    let displacement = const mem_disp(1) : bits<64>;
+    let offset = binop mul(offset, displacement) : bits<64>;
+    let base = binop add(base, offset) : bits<64>;
+    static for lane in 0 .. lanes {
+        let position = const lane : bits<16>;
+        let in_vl = cmp ult(position, length);
+        let active = snapshot(in_vl) : bits<1>;
+        let offset = const mul(lane, 1) : bits<64>;
+        let lane_address = binop add(base, offset) : bits<64>;
+        let register_offset = const 0 : bits<64>;
+        let address = binop add(lane_address, register_offset) : bits<64>;
+        static if load {
+            let raw = load_cond(address, active) : bits<8>;
+            let value = zext(raw) : bits<8>;
+            let prior = vec_extract(old, lane) : bits<8>;
+            let upper = select(zero_upper, zero, prior);
+            let merged = select(in_vl, value, upper);
+            let new = vec_insert(new, merged, lane);
+        } else {
+            let element = vec_extract(old, lane) : bits<8>;
+            let narrowed = trunc(element) : bits<8>;
+            store_cond(address, narrowed, active);
+        }
+    }
+    static if load {
+        write operand 0 <- new;
+    }
+    finish fallthrough;
+}
+
+// Decoded forms: route `<MNEMONIC>[.P|.Z].<address>[.q]`, address one of vl
+// (scalar + imm MUL VL), imm (scalar + imm), ss (scalar + scalar), sv<bits>
+// [.uxtw|.sxtw] (scalar + vector offsets), vi<bits> / vs<bits> (vector base
+// + imm / + scalar); `.q` marks 128-bit elements. Each carries the identity
+// of its decoder form. The routes without an identity are the
+// decoder-independent mnemonic prototypes.
+// sve_access(load, fault, first, access_kind, signed, mbits, mbytes, regs, r2, r3, r4,
+//   rstride, o1, o2, o3, a_vl, a_imm, a_ss, a_sv, a_vec, vscalar, ibits,
+//   narrow, isigned, rep, rep256, broadcast)
+// sve_whole(load, storage, bytes_per_lane, lanes)
+program LD1B_SS @identity("aarch64.sve.memory.sveld1bss") route "LD1B.ss" = sve_access(1, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD1B_SV32_SXTW @identity("aarch64.sve.memory.sveld1bg32") route "LD1B.sv32.sxtw" = sve_access(1, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 0, 0, 32, 1, 1, 0, 0, 0);
+program LD1B_SV32_UXTW @identity("aarch64.sve.memory.sveld1bg32") route "LD1B.sv32.uxtw" = sve_access(1, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 0, 0, 32, 1, 0, 0, 0, 0);
+program LD1B_SV64 @identity("aarch64.sve.memory.sveld1bg64") route "LD1B.sv64" = sve_access(1, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 0, 0, 64, 0, 0, 0, 0, 0);
+program LD1B_SV64_SXTW @identity("aarch64.sve.memory.sveld1bg64") route "LD1B.sv64.sxtw" = sve_access(1, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 0, 0, 64, 1, 1, 0, 0, 0);
+program LD1B_SV64_UXTW @identity("aarch64.sve.memory.sveld1bg64") route "LD1B.sv64.uxtw" = sve_access(1, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 0, 0, 64, 1, 0, 0, 0, 0);
+program LD1B_VI32 @identity("aarch64.sve.memory.sveld1bvi") route "LD1B.vi32" = sve_access(1, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 0, 1, 0, 32, 0, 0, 0, 0, 0);
+program LD1B_VI64 @identity("aarch64.sve.memory.sveld1bvi") route "LD1B.vi64" = sve_access(1, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 0, 1, 0, 64, 0, 0, 0, 0, 0);
+program LD1B_VL @identity("aarch64.sve.memory.sveld1bimm") route "LD1B.vl" = sve_access(1, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD1D_SS @identity("aarch64.sve.memory.sveld1dss") route "LD1D.ss" = sve_access(1, 0, 0, 0, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD1D_SS_Q @identity("aarch64.sve.memory.sveld1dqss") route "LD1D.ss.q" = sve_access(1, 0, 0, 1, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD1D_SV64 @identity("aarch64.sve.memory.sveld1dg64") route "LD1D.sv64" = sve_access(1, 0, 0, 0, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 0, 0, 1, 0, 0, 64, 0, 0, 0, 0, 0);
+program LD1D_SV64_SXTW @identity("aarch64.sve.memory.sveld1dg64") route "LD1D.sv64.sxtw" = sve_access(1, 0, 0, 0, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 0, 0, 1, 0, 0, 64, 1, 1, 0, 0, 0);
+program LD1D_SV64_UXTW @identity("aarch64.sve.memory.sveld1dg64") route "LD1D.sv64.uxtw" = sve_access(1, 0, 0, 0, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 0, 0, 1, 0, 0, 64, 1, 0, 0, 0, 0);
+program LD1D_VI64 @identity("aarch64.sve.memory.sveld1dvi") route "LD1D.vi64" = sve_access(1, 0, 0, 0, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 0, 0, 0, 1, 0, 64, 0, 0, 0, 0, 0);
+program LD1D_VL @identity("aarch64.sve.memory.sveld1dimm") route "LD1D.vl" = sve_access(1, 0, 0, 0, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD1D_VL_Q @identity("aarch64.sve.memory.sveld1dqimm") route "LD1D.vl.q" = sve_access(1, 0, 0, 1, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD1H_SS @identity("aarch64.sve.memory.sveld1hss") route "LD1H.ss" = sve_access(1, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD1H_SV32_SXTW @identity("aarch64.sve.memory.sveld1hg32") route "LD1H.sv32.sxtw" = sve_access(1, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 1, 0, 0, 32, 1, 1, 0, 0, 0);
+program LD1H_SV32_UXTW @identity("aarch64.sve.memory.sveld1hg32") route "LD1H.sv32.uxtw" = sve_access(1, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 1, 0, 0, 32, 1, 0, 0, 0, 0);
+program LD1H_SV64 @identity("aarch64.sve.memory.sveld1hg64") route "LD1H.sv64" = sve_access(1, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 1, 0, 0, 64, 0, 0, 0, 0, 0);
+program LD1H_SV64_SXTW @identity("aarch64.sve.memory.sveld1hg64") route "LD1H.sv64.sxtw" = sve_access(1, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 1, 0, 0, 64, 1, 1, 0, 0, 0);
+program LD1H_SV64_UXTW @identity("aarch64.sve.memory.sveld1hg64") route "LD1H.sv64.uxtw" = sve_access(1, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 1, 0, 0, 64, 1, 0, 0, 0, 0);
+program LD1H_VI32 @identity("aarch64.sve.memory.sveld1hvi") route "LD1H.vi32" = sve_access(1, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 0, 1, 0, 32, 0, 0, 0, 0, 0);
+program LD1H_VI64 @identity("aarch64.sve.memory.sveld1hvi") route "LD1H.vi64" = sve_access(1, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 0, 1, 0, 64, 0, 0, 0, 0, 0);
+program LD1H_VL @identity("aarch64.sve.memory.sveld1himm") route "LD1H.vl" = sve_access(1, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD1Q_VI64_Q @identity("aarch64.sve.memory.sveld1qg") route "LD1Q.vi64.q" = sve_access(1, 0, 0, 1, 0, 128, 16, 1, 0, 0, 0, 16, 16, 32, 48, 0, 0, 0, 0, 1, 0, 64, 0, 0, 0, 0, 0);
+program LD1Q_VL_Q route "LD1Q.vl.q" = sve_access(1, 0, 0, 1, 0, 128, 16, 1, 0, 0, 0, 16, 16, 32, 48, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD1Q_VS64_Q @identity("aarch64.sve.memory.sveld1qg") route "LD1Q.vs64.q" = sve_access(1, 0, 0, 1, 0, 128, 16, 1, 0, 0, 0, 16, 16, 32, 48, 0, 0, 0, 0, 1, 1, 64, 0, 0, 0, 0, 0);
+program LD1RB_IMM @identity("aarch64.sve.memory.sveld1rbimm") route "LD1RB.imm" = sve_access(1, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1);
+program LD1RB_VL route "LD1RB.vl" = sve_access(1, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1);
+program LD1RD_IMM @identity("aarch64.sve.memory.sveld1rdimm") route "LD1RD.imm" = sve_access(1, 0, 0, 0, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1);
+program LD1RD_VL route "LD1RD.vl" = sve_access(1, 0, 0, 0, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1);
+program LD1RH_IMM @identity("aarch64.sve.memory.sveld1rhimm") route "LD1RH.imm" = sve_access(1, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1);
+program LD1RH_VL route "LD1RH.vl" = sve_access(1, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1);
+program LD1ROB_IMM @identity("aarch64.sve.memory.sveld1robimm") route "LD1ROB.imm" = sve_access(1, 0, 0, 1, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 256, 1, 0);
+program LD1ROB_SS @identity("aarch64.sve.memory.sveld1robss") route "LD1ROB.ss" = sve_access(1, 0, 0, 1, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 1, 0, 0, 0, 0, 0, 0, 256, 1, 0);
+program LD1ROD_IMM @identity("aarch64.sve.memory.sveld1rodimm") route "LD1ROD.imm" = sve_access(1, 0, 0, 1, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 1, 0, 0, 0, 0, 0, 0, 0, 256, 1, 0);
+program LD1ROD_SS @identity("aarch64.sve.memory.sveld1rodss") route "LD1ROD.ss" = sve_access(1, 0, 0, 1, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 0, 1, 0, 0, 0, 0, 0, 0, 256, 1, 0);
+program LD1ROH_IMM @identity("aarch64.sve.memory.sveld1rohimm") route "LD1ROH.imm" = sve_access(1, 0, 0, 1, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 1, 0, 0, 0, 0, 0, 0, 0, 256, 1, 0);
+program LD1ROH_SS @identity("aarch64.sve.memory.sveld1rohss") route "LD1ROH.ss" = sve_access(1, 0, 0, 1, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 1, 0, 0, 0, 0, 0, 0, 256, 1, 0);
+program LD1ROW_IMM @identity("aarch64.sve.memory.sveld1rowimm") route "LD1ROW.imm" = sve_access(1, 0, 0, 1, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 1, 0, 0, 0, 0, 0, 0, 0, 256, 1, 0);
+program LD1ROW_SS @identity("aarch64.sve.memory.sveld1rowss") route "LD1ROW.ss" = sve_access(1, 0, 0, 1, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 1, 0, 0, 0, 0, 0, 0, 256, 1, 0);
+program LD1RQB_IMM @identity("aarch64.sve.memory.sveld1rqbimm") route "LD1RQB.imm" = sve_access(1, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0);
+program LD1RQB_SS @identity("aarch64.sve.memory.sveld1rqbss") route "LD1RQB.ss" = sve_access(1, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 1, 0, 0, 0, 0, 0, 0, 128, 0, 0);
+program LD1RQD_IMM @identity("aarch64.sve.memory.sveld1rqdimm") route "LD1RQD.imm" = sve_access(1, 0, 0, 0, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 1, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0);
+program LD1RQD_SS @identity("aarch64.sve.memory.sveld1rqdss") route "LD1RQD.ss" = sve_access(1, 0, 0, 0, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 0, 1, 0, 0, 0, 0, 0, 0, 128, 0, 0);
+program LD1RQH_IMM @identity("aarch64.sve.memory.sveld1rqhimm") route "LD1RQH.imm" = sve_access(1, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 1, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0);
+program LD1RQH_SS @identity("aarch64.sve.memory.sveld1rqhss") route "LD1RQH.ss" = sve_access(1, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 1, 0, 0, 0, 0, 0, 0, 128, 0, 0);
+program LD1RQW_IMM @identity("aarch64.sve.memory.sveld1rqwimm") route "LD1RQW.imm" = sve_access(1, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 1, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0);
+program LD1RQW_SS @identity("aarch64.sve.memory.sveld1rqwss") route "LD1RQW.ss" = sve_access(1, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 1, 0, 0, 0, 0, 0, 0, 128, 0, 0);
+program LD1RSB_IMM @identity("aarch64.sve.memory.sveld1rsbimm") route "LD1RSB.imm" = sve_access(1, 0, 0, 0, 1, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1);
+program LD1RSB_VL route "LD1RSB.vl" = sve_access(1, 0, 0, 0, 1, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1);
+program LD1RSH_IMM @identity("aarch64.sve.memory.sveld1rshimm") route "LD1RSH.imm" = sve_access(1, 0, 0, 0, 1, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1);
+program LD1RSH_VL route "LD1RSH.vl" = sve_access(1, 0, 0, 0, 1, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1);
+program LD1RSW_IMM @identity("aarch64.sve.memory.sveld1rswimm") route "LD1RSW.imm" = sve_access(1, 0, 0, 0, 1, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1);
+program LD1RSW_VL route "LD1RSW.vl" = sve_access(1, 0, 0, 0, 1, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1);
+program LD1RW_IMM @identity("aarch64.sve.memory.sveld1rwimm") route "LD1RW.imm" = sve_access(1, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1);
+program LD1RW_VL route "LD1RW.vl" = sve_access(1, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1);
+program LD1SB_SS @identity("aarch64.sve.memory.sveld1sbss") route "LD1SB.ss" = sve_access(1, 0, 0, 0, 1, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD1SB_SV32_SXTW @identity("aarch64.sve.memory.sveld1sbg32") route "LD1SB.sv32.sxtw" = sve_access(1, 0, 0, 0, 1, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 0, 0, 32, 1, 1, 0, 0, 0);
+program LD1SB_SV32_UXTW @identity("aarch64.sve.memory.sveld1sbg32") route "LD1SB.sv32.uxtw" = sve_access(1, 0, 0, 0, 1, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 0, 0, 32, 1, 0, 0, 0, 0);
+program LD1SB_SV64 @identity("aarch64.sve.memory.sveld1sbg64") route "LD1SB.sv64" = sve_access(1, 0, 0, 0, 1, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 0, 0, 64, 0, 0, 0, 0, 0);
+program LD1SB_SV64_SXTW @identity("aarch64.sve.memory.sveld1sbg64") route "LD1SB.sv64.sxtw" = sve_access(1, 0, 0, 0, 1, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 0, 0, 64, 1, 1, 0, 0, 0);
+program LD1SB_SV64_UXTW @identity("aarch64.sve.memory.sveld1sbg64") route "LD1SB.sv64.uxtw" = sve_access(1, 0, 0, 0, 1, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 0, 0, 64, 1, 0, 0, 0, 0);
+program LD1SB_VI32 @identity("aarch64.sve.memory.sveld1sbvi") route "LD1SB.vi32" = sve_access(1, 0, 0, 0, 1, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 0, 1, 0, 32, 0, 0, 0, 0, 0);
+program LD1SB_VI64 @identity("aarch64.sve.memory.sveld1sbvi") route "LD1SB.vi64" = sve_access(1, 0, 0, 0, 1, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 0, 1, 0, 64, 0, 0, 0, 0, 0);
+program LD1SB_VL @identity("aarch64.sve.memory.sveld1sbimm") route "LD1SB.vl" = sve_access(1, 0, 0, 0, 1, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD1SH_SS @identity("aarch64.sve.memory.sveld1shss") route "LD1SH.ss" = sve_access(1, 0, 0, 0, 1, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD1SH_SV32_SXTW @identity("aarch64.sve.memory.sveld1shg32") route "LD1SH.sv32.sxtw" = sve_access(1, 0, 0, 0, 1, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 1, 0, 0, 32, 1, 1, 0, 0, 0);
+program LD1SH_SV32_UXTW @identity("aarch64.sve.memory.sveld1shg32") route "LD1SH.sv32.uxtw" = sve_access(1, 0, 0, 0, 1, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 1, 0, 0, 32, 1, 0, 0, 0, 0);
+program LD1SH_SV64 @identity("aarch64.sve.memory.sveld1shg64") route "LD1SH.sv64" = sve_access(1, 0, 0, 0, 1, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 1, 0, 0, 64, 0, 0, 0, 0, 0);
+program LD1SH_SV64_SXTW @identity("aarch64.sve.memory.sveld1shg64") route "LD1SH.sv64.sxtw" = sve_access(1, 0, 0, 0, 1, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 1, 0, 0, 64, 1, 1, 0, 0, 0);
+program LD1SH_SV64_UXTW @identity("aarch64.sve.memory.sveld1shg64") route "LD1SH.sv64.uxtw" = sve_access(1, 0, 0, 0, 1, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 1, 0, 0, 64, 1, 0, 0, 0, 0);
+program LD1SH_VI32 @identity("aarch64.sve.memory.sveld1shvi") route "LD1SH.vi32" = sve_access(1, 0, 0, 0, 1, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 0, 1, 0, 32, 0, 0, 0, 0, 0);
+program LD1SH_VI64 @identity("aarch64.sve.memory.sveld1shvi") route "LD1SH.vi64" = sve_access(1, 0, 0, 0, 1, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 0, 1, 0, 64, 0, 0, 0, 0, 0);
+program LD1SH_VL @identity("aarch64.sve.memory.sveld1shimm") route "LD1SH.vl" = sve_access(1, 0, 0, 0, 1, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD1SW_SS @identity("aarch64.sve.memory.sveld1swss") route "LD1SW.ss" = sve_access(1, 0, 0, 0, 1, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD1SW_SV64 @identity("aarch64.sve.memory.sveld1swg64") route "LD1SW.sv64" = sve_access(1, 0, 0, 0, 1, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 1, 0, 0, 64, 0, 0, 0, 0, 0);
+program LD1SW_SV64_SXTW @identity("aarch64.sve.memory.sveld1swg64") route "LD1SW.sv64.sxtw" = sve_access(1, 0, 0, 0, 1, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 1, 0, 0, 64, 1, 1, 0, 0, 0);
+program LD1SW_SV64_UXTW @identity("aarch64.sve.memory.sveld1swg64") route "LD1SW.sv64.uxtw" = sve_access(1, 0, 0, 0, 1, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 1, 0, 0, 64, 1, 0, 0, 0, 0);
+program LD1SW_VI64 @identity("aarch64.sve.memory.sveld1swvi") route "LD1SW.vi64" = sve_access(1, 0, 0, 0, 1, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 0, 1, 0, 64, 0, 0, 0, 0, 0);
+program LD1SW_VL @identity("aarch64.sve.memory.sveld1swimm") route "LD1SW.vl" = sve_access(1, 0, 0, 0, 1, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD1W_SS @identity("aarch64.sve.memory.sveld1wss") route "LD1W.ss" = sve_access(1, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD1W_SS_Q @identity("aarch64.sve.memory.sveld1wqss") route "LD1W.ss.q" = sve_access(1, 0, 0, 1, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD1W_SV32_SXTW @identity("aarch64.sve.memory.sveld1wg32") route "LD1W.sv32.sxtw" = sve_access(1, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 1, 0, 0, 32, 1, 1, 0, 0, 0);
+program LD1W_SV32_UXTW @identity("aarch64.sve.memory.sveld1wg32") route "LD1W.sv32.uxtw" = sve_access(1, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 1, 0, 0, 32, 1, 0, 0, 0, 0);
+program LD1W_SV64 @identity("aarch64.sve.memory.sveld1wg64") route "LD1W.sv64" = sve_access(1, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 1, 0, 0, 64, 0, 0, 0, 0, 0);
+program LD1W_SV64_SXTW @identity("aarch64.sve.memory.sveld1wg64") route "LD1W.sv64.sxtw" = sve_access(1, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 1, 0, 0, 64, 1, 1, 0, 0, 0);
+program LD1W_SV64_UXTW @identity("aarch64.sve.memory.sveld1wg64") route "LD1W.sv64.uxtw" = sve_access(1, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 1, 0, 0, 64, 1, 0, 0, 0, 0);
+program LD1W_VI32 @identity("aarch64.sve.memory.sveld1wvi") route "LD1W.vi32" = sve_access(1, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 0, 1, 0, 32, 0, 0, 0, 0, 0);
+program LD1W_VI64 @identity("aarch64.sve.memory.sveld1wvi") route "LD1W.vi64" = sve_access(1, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 0, 1, 0, 64, 0, 0, 0, 0, 0);
+program LD1W_VL @identity("aarch64.sve.memory.sveld1wimm") route "LD1W.vl" = sve_access(1, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD1W_VL_Q @identity("aarch64.sve.memory.sveld1wqimm") route "LD1W.vl.q" = sve_access(1, 0, 0, 1, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD2B_SS @identity("aarch64.sve.memory.sveld2bss") route "LD2B.ss" = sve_access(1, 0, 0, 0, 0, 8, 1, 2, 1, 0, 0, 2, 1, 2, 3, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD2B_VL @identity("aarch64.sve.memory.sveld2bimm") route "LD2B.vl" = sve_access(1, 0, 0, 0, 0, 8, 1, 2, 1, 0, 0, 2, 1, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD2D_SS @identity("aarch64.sve.memory.sveld2dss") route "LD2D.ss" = sve_access(1, 0, 0, 0, 0, 64, 8, 2, 1, 0, 0, 16, 8, 16, 24, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD2D_VL @identity("aarch64.sve.memory.sveld2dimm") route "LD2D.vl" = sve_access(1, 0, 0, 0, 0, 64, 8, 2, 1, 0, 0, 16, 8, 16, 24, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD2H_SS @identity("aarch64.sve.memory.sveld2hss") route "LD2H.ss" = sve_access(1, 0, 0, 0, 0, 16, 2, 2, 1, 0, 0, 4, 2, 4, 6, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD2H_VL @identity("aarch64.sve.memory.sveld2himm") route "LD2H.vl" = sve_access(1, 0, 0, 0, 0, 16, 2, 2, 1, 0, 0, 4, 2, 4, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD2Q_SS_Q @identity("aarch64.sve.memory.sveld2qss") route "LD2Q.ss.q" = sve_access(1, 0, 0, 1, 0, 128, 16, 2, 1, 0, 0, 32, 16, 32, 48, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD2Q_VL_Q @identity("aarch64.sve.memory.sveld2qimm") route "LD2Q.vl.q" = sve_access(1, 0, 0, 1, 0, 128, 16, 2, 1, 0, 0, 32, 16, 32, 48, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD2W_SS @identity("aarch64.sve.memory.sveld2wss") route "LD2W.ss" = sve_access(1, 0, 0, 0, 0, 32, 4, 2, 1, 0, 0, 8, 4, 8, 12, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD2W_VL @identity("aarch64.sve.memory.sveld2wimm") route "LD2W.vl" = sve_access(1, 0, 0, 0, 0, 32, 4, 2, 1, 0, 0, 8, 4, 8, 12, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD3B_SS @identity("aarch64.sve.memory.sveld3bss") route "LD3B.ss" = sve_access(1, 0, 0, 0, 0, 8, 1, 3, 1, 1, 0, 3, 1, 2, 3, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD3B_VL @identity("aarch64.sve.memory.sveld3bimm") route "LD3B.vl" = sve_access(1, 0, 0, 0, 0, 8, 1, 3, 1, 1, 0, 3, 1, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD3D_SS @identity("aarch64.sve.memory.sveld3dss") route "LD3D.ss" = sve_access(1, 0, 0, 0, 0, 64, 8, 3, 1, 1, 0, 24, 8, 16, 24, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD3D_VL @identity("aarch64.sve.memory.sveld3dimm") route "LD3D.vl" = sve_access(1, 0, 0, 0, 0, 64, 8, 3, 1, 1, 0, 24, 8, 16, 24, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD3H_SS @identity("aarch64.sve.memory.sveld3hss") route "LD3H.ss" = sve_access(1, 0, 0, 0, 0, 16, 2, 3, 1, 1, 0, 6, 2, 4, 6, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD3H_VL @identity("aarch64.sve.memory.sveld3himm") route "LD3H.vl" = sve_access(1, 0, 0, 0, 0, 16, 2, 3, 1, 1, 0, 6, 2, 4, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD3Q_SS_Q @identity("aarch64.sve.memory.sveld3qss") route "LD3Q.ss.q" = sve_access(1, 0, 0, 1, 0, 128, 16, 3, 1, 1, 0, 48, 16, 32, 48, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD3Q_VL_Q @identity("aarch64.sve.memory.sveld3qimm") route "LD3Q.vl.q" = sve_access(1, 0, 0, 1, 0, 128, 16, 3, 1, 1, 0, 48, 16, 32, 48, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD3W_SS @identity("aarch64.sve.memory.sveld3wss") route "LD3W.ss" = sve_access(1, 0, 0, 0, 0, 32, 4, 3, 1, 1, 0, 12, 4, 8, 12, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD3W_VL @identity("aarch64.sve.memory.sveld3wimm") route "LD3W.vl" = sve_access(1, 0, 0, 0, 0, 32, 4, 3, 1, 1, 0, 12, 4, 8, 12, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD4B_SS @identity("aarch64.sve.memory.sveld4bss") route "LD4B.ss" = sve_access(1, 0, 0, 0, 0, 8, 1, 4, 1, 1, 1, 4, 1, 2, 3, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD4B_VL @identity("aarch64.sve.memory.sveld4bimm") route "LD4B.vl" = sve_access(1, 0, 0, 0, 0, 8, 1, 4, 1, 1, 1, 4, 1, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD4D_SS @identity("aarch64.sve.memory.sveld4dss") route "LD4D.ss" = sve_access(1, 0, 0, 0, 0, 64, 8, 4, 1, 1, 1, 32, 8, 16, 24, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD4D_VL @identity("aarch64.sve.memory.sveld4dimm") route "LD4D.vl" = sve_access(1, 0, 0, 0, 0, 64, 8, 4, 1, 1, 1, 32, 8, 16, 24, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD4H_SS @identity("aarch64.sve.memory.sveld4hss") route "LD4H.ss" = sve_access(1, 0, 0, 0, 0, 16, 2, 4, 1, 1, 1, 8, 2, 4, 6, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD4H_VL @identity("aarch64.sve.memory.sveld4himm") route "LD4H.vl" = sve_access(1, 0, 0, 0, 0, 16, 2, 4, 1, 1, 1, 8, 2, 4, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD4Q_SS_Q @identity("aarch64.sve.memory.sveld4qss") route "LD4Q.ss.q" = sve_access(1, 0, 0, 1, 0, 128, 16, 4, 1, 1, 1, 64, 16, 32, 48, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD4Q_VL_Q @identity("aarch64.sve.memory.sveld4qimm") route "LD4Q.vl.q" = sve_access(1, 0, 0, 1, 0, 128, 16, 4, 1, 1, 1, 64, 16, 32, 48, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD4W_SS @identity("aarch64.sve.memory.sveld4wss") route "LD4W.ss" = sve_access(1, 0, 0, 0, 0, 32, 4, 4, 1, 1, 1, 16, 4, 8, 12, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LD4W_VL @identity("aarch64.sve.memory.sveld4wimm") route "LD4W.vl" = sve_access(1, 0, 0, 0, 0, 32, 4, 4, 1, 1, 1, 16, 4, 8, 12, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDFF1B_SS @identity("aarch64.sve.memory.sveldff1bss") route "LDFF1B.ss" = sve_access(1, 1, 1, 1, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDFF1B_SV32_SXTW @identity("aarch64.sve.memory.sveldff1bg32") route "LDFF1B.sv32.sxtw" = sve_access(1, 1, 1, 1, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 0, 0, 32, 1, 1, 0, 0, 0);
+program LDFF1B_SV32_UXTW @identity("aarch64.sve.memory.sveldff1bg32") route "LDFF1B.sv32.uxtw" = sve_access(1, 1, 1, 1, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 0, 0, 32, 1, 0, 0, 0, 0);
+program LDFF1B_SV64 @identity("aarch64.sve.memory.sveldff1bg64") route "LDFF1B.sv64" = sve_access(1, 1, 1, 1, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 0, 0, 64, 0, 0, 0, 0, 0);
+program LDFF1B_SV64_SXTW @identity("aarch64.sve.memory.sveldff1bg64") route "LDFF1B.sv64.sxtw" = sve_access(1, 1, 1, 1, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 0, 0, 64, 1, 1, 0, 0, 0);
+program LDFF1B_SV64_UXTW @identity("aarch64.sve.memory.sveldff1bg64") route "LDFF1B.sv64.uxtw" = sve_access(1, 1, 1, 1, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 0, 0, 64, 1, 0, 0, 0, 0);
+program LDFF1B_VI32 @identity("aarch64.sve.memory.sveldff1bvi") route "LDFF1B.vi32" = sve_access(1, 1, 1, 1, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 0, 1, 0, 32, 0, 0, 0, 0, 0);
+program LDFF1B_VI64 @identity("aarch64.sve.memory.sveldff1bvi") route "LDFF1B.vi64" = sve_access(1, 1, 1, 1, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 0, 1, 0, 64, 0, 0, 0, 0, 0);
+program LDFF1B_VL route "LDFF1B.vl" = sve_access(1, 1, 1, 1, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDFF1D_SS @identity("aarch64.sve.memory.sveldff1dss") route "LDFF1D.ss" = sve_access(1, 1, 1, 1, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDFF1D_SV64 @identity("aarch64.sve.memory.sveldff1dg64") route "LDFF1D.sv64" = sve_access(1, 1, 1, 1, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 0, 0, 1, 0, 0, 64, 0, 0, 0, 0, 0);
+program LDFF1D_SV64_SXTW @identity("aarch64.sve.memory.sveldff1dg64") route "LDFF1D.sv64.sxtw" = sve_access(1, 1, 1, 1, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 0, 0, 1, 0, 0, 64, 1, 1, 0, 0, 0);
+program LDFF1D_SV64_UXTW @identity("aarch64.sve.memory.sveldff1dg64") route "LDFF1D.sv64.uxtw" = sve_access(1, 1, 1, 1, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 0, 0, 1, 0, 0, 64, 1, 0, 0, 0, 0);
+program LDFF1D_VI64 @identity("aarch64.sve.memory.sveldff1dvi") route "LDFF1D.vi64" = sve_access(1, 1, 1, 1, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 0, 0, 0, 1, 0, 64, 0, 0, 0, 0, 0);
+program LDFF1D_VL route "LDFF1D.vl" = sve_access(1, 1, 1, 1, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDFF1H_SS @identity("aarch64.sve.memory.sveldff1hss") route "LDFF1H.ss" = sve_access(1, 1, 1, 1, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDFF1H_SV32_SXTW @identity("aarch64.sve.memory.sveldff1hg32") route "LDFF1H.sv32.sxtw" = sve_access(1, 1, 1, 1, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 1, 0, 0, 32, 1, 1, 0, 0, 0);
+program LDFF1H_SV32_UXTW @identity("aarch64.sve.memory.sveldff1hg32") route "LDFF1H.sv32.uxtw" = sve_access(1, 1, 1, 1, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 1, 0, 0, 32, 1, 0, 0, 0, 0);
+program LDFF1H_SV64 @identity("aarch64.sve.memory.sveldff1hg64") route "LDFF1H.sv64" = sve_access(1, 1, 1, 1, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 1, 0, 0, 64, 0, 0, 0, 0, 0);
+program LDFF1H_SV64_SXTW @identity("aarch64.sve.memory.sveldff1hg64") route "LDFF1H.sv64.sxtw" = sve_access(1, 1, 1, 1, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 1, 0, 0, 64, 1, 1, 0, 0, 0);
+program LDFF1H_SV64_UXTW @identity("aarch64.sve.memory.sveldff1hg64") route "LDFF1H.sv64.uxtw" = sve_access(1, 1, 1, 1, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 1, 0, 0, 64, 1, 0, 0, 0, 0);
+program LDFF1H_VI32 @identity("aarch64.sve.memory.sveldff1hvi") route "LDFF1H.vi32" = sve_access(1, 1, 1, 1, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 0, 1, 0, 32, 0, 0, 0, 0, 0);
+program LDFF1H_VI64 @identity("aarch64.sve.memory.sveldff1hvi") route "LDFF1H.vi64" = sve_access(1, 1, 1, 1, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 0, 1, 0, 64, 0, 0, 0, 0, 0);
+program LDFF1H_VL route "LDFF1H.vl" = sve_access(1, 1, 1, 1, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDFF1SB_SS @identity("aarch64.sve.memory.sveldff1sbss") route "LDFF1SB.ss" = sve_access(1, 1, 1, 1, 1, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDFF1SB_SV32_SXTW @identity("aarch64.sve.memory.sveldff1sbg32") route "LDFF1SB.sv32.sxtw" = sve_access(1, 1, 1, 1, 1, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 0, 0, 32, 1, 1, 0, 0, 0);
+program LDFF1SB_SV32_UXTW @identity("aarch64.sve.memory.sveldff1sbg32") route "LDFF1SB.sv32.uxtw" = sve_access(1, 1, 1, 1, 1, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 0, 0, 32, 1, 0, 0, 0, 0);
+program LDFF1SB_SV64 @identity("aarch64.sve.memory.sveldff1sbg64") route "LDFF1SB.sv64" = sve_access(1, 1, 1, 1, 1, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 0, 0, 64, 0, 0, 0, 0, 0);
+program LDFF1SB_SV64_SXTW @identity("aarch64.sve.memory.sveldff1sbg64") route "LDFF1SB.sv64.sxtw" = sve_access(1, 1, 1, 1, 1, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 0, 0, 64, 1, 1, 0, 0, 0);
+program LDFF1SB_SV64_UXTW @identity("aarch64.sve.memory.sveldff1sbg64") route "LDFF1SB.sv64.uxtw" = sve_access(1, 1, 1, 1, 1, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 0, 0, 64, 1, 0, 0, 0, 0);
+program LDFF1SB_VI32 @identity("aarch64.sve.memory.sveldff1sbvi") route "LDFF1SB.vi32" = sve_access(1, 1, 1, 1, 1, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 0, 1, 0, 32, 0, 0, 0, 0, 0);
+program LDFF1SB_VI64 @identity("aarch64.sve.memory.sveldff1sbvi") route "LDFF1SB.vi64" = sve_access(1, 1, 1, 1, 1, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 0, 1, 0, 64, 0, 0, 0, 0, 0);
+program LDFF1SB_VL route "LDFF1SB.vl" = sve_access(1, 1, 1, 1, 1, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDFF1SH_SS @identity("aarch64.sve.memory.sveldff1shss") route "LDFF1SH.ss" = sve_access(1, 1, 1, 1, 1, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDFF1SH_SV32_SXTW @identity("aarch64.sve.memory.sveldff1shg32") route "LDFF1SH.sv32.sxtw" = sve_access(1, 1, 1, 1, 1, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 1, 0, 0, 32, 1, 1, 0, 0, 0);
+program LDFF1SH_SV32_UXTW @identity("aarch64.sve.memory.sveldff1shg32") route "LDFF1SH.sv32.uxtw" = sve_access(1, 1, 1, 1, 1, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 1, 0, 0, 32, 1, 0, 0, 0, 0);
+program LDFF1SH_SV64 @identity("aarch64.sve.memory.sveldff1shg64") route "LDFF1SH.sv64" = sve_access(1, 1, 1, 1, 1, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 1, 0, 0, 64, 0, 0, 0, 0, 0);
+program LDFF1SH_SV64_SXTW @identity("aarch64.sve.memory.sveldff1shg64") route "LDFF1SH.sv64.sxtw" = sve_access(1, 1, 1, 1, 1, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 1, 0, 0, 64, 1, 1, 0, 0, 0);
+program LDFF1SH_SV64_UXTW @identity("aarch64.sve.memory.sveldff1shg64") route "LDFF1SH.sv64.uxtw" = sve_access(1, 1, 1, 1, 1, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 1, 0, 0, 64, 1, 0, 0, 0, 0);
+program LDFF1SH_VI32 @identity("aarch64.sve.memory.sveldff1shvi") route "LDFF1SH.vi32" = sve_access(1, 1, 1, 1, 1, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 0, 1, 0, 32, 0, 0, 0, 0, 0);
+program LDFF1SH_VI64 @identity("aarch64.sve.memory.sveldff1shvi") route "LDFF1SH.vi64" = sve_access(1, 1, 1, 1, 1, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 0, 1, 0, 64, 0, 0, 0, 0, 0);
+program LDFF1SH_VL route "LDFF1SH.vl" = sve_access(1, 1, 1, 1, 1, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDFF1SW_SS @identity("aarch64.sve.memory.sveldff1swss") route "LDFF1SW.ss" = sve_access(1, 1, 1, 1, 1, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDFF1SW_SV64 @identity("aarch64.sve.memory.sveldff1swg64") route "LDFF1SW.sv64" = sve_access(1, 1, 1, 1, 1, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 1, 0, 0, 64, 0, 0, 0, 0, 0);
+program LDFF1SW_SV64_SXTW @identity("aarch64.sve.memory.sveldff1swg64") route "LDFF1SW.sv64.sxtw" = sve_access(1, 1, 1, 1, 1, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 1, 0, 0, 64, 1, 1, 0, 0, 0);
+program LDFF1SW_SV64_UXTW @identity("aarch64.sve.memory.sveldff1swg64") route "LDFF1SW.sv64.uxtw" = sve_access(1, 1, 1, 1, 1, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 1, 0, 0, 64, 1, 0, 0, 0, 0);
+program LDFF1SW_VI64 @identity("aarch64.sve.memory.sveldff1swvi") route "LDFF1SW.vi64" = sve_access(1, 1, 1, 1, 1, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 0, 1, 0, 64, 0, 0, 0, 0, 0);
+program LDFF1SW_VL route "LDFF1SW.vl" = sve_access(1, 1, 1, 1, 1, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDFF1W_SS @identity("aarch64.sve.memory.sveldff1wss") route "LDFF1W.ss" = sve_access(1, 1, 1, 1, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDFF1W_SV32_SXTW @identity("aarch64.sve.memory.sveldff1wg32") route "LDFF1W.sv32.sxtw" = sve_access(1, 1, 1, 1, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 1, 0, 0, 32, 1, 1, 0, 0, 0);
+program LDFF1W_SV32_UXTW @identity("aarch64.sve.memory.sveldff1wg32") route "LDFF1W.sv32.uxtw" = sve_access(1, 1, 1, 1, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 1, 0, 0, 32, 1, 0, 0, 0, 0);
+program LDFF1W_SV64 @identity("aarch64.sve.memory.sveldff1wg64") route "LDFF1W.sv64" = sve_access(1, 1, 1, 1, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 1, 0, 0, 64, 0, 0, 0, 0, 0);
+program LDFF1W_SV64_SXTW @identity("aarch64.sve.memory.sveldff1wg64") route "LDFF1W.sv64.sxtw" = sve_access(1, 1, 1, 1, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 1, 0, 0, 64, 1, 1, 0, 0, 0);
+program LDFF1W_SV64_UXTW @identity("aarch64.sve.memory.sveldff1wg64") route "LDFF1W.sv64.uxtw" = sve_access(1, 1, 1, 1, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 1, 0, 0, 64, 1, 0, 0, 0, 0);
+program LDFF1W_VI32 @identity("aarch64.sve.memory.sveldff1wvi") route "LDFF1W.vi32" = sve_access(1, 1, 1, 1, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 0, 1, 0, 32, 0, 0, 0, 0, 0);
+program LDFF1W_VI64 @identity("aarch64.sve.memory.sveldff1wvi") route "LDFF1W.vi64" = sve_access(1, 1, 1, 1, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 0, 1, 0, 64, 0, 0, 0, 0, 0);
+program LDFF1W_VL route "LDFF1W.vl" = sve_access(1, 1, 1, 1, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDNF1B_VL @identity("aarch64.sve.memory.sveldnf1bimm") route "LDNF1B.vl" = sve_access(1, 1, 0, 1, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDNF1D_VL @identity("aarch64.sve.memory.sveldnf1dimm") route "LDNF1D.vl" = sve_access(1, 1, 0, 1, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDNF1H_VL @identity("aarch64.sve.memory.sveldnf1himm") route "LDNF1H.vl" = sve_access(1, 1, 0, 1, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDNF1SB_VL @identity("aarch64.sve.memory.sveldnf1sbimm") route "LDNF1SB.vl" = sve_access(1, 1, 0, 1, 1, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDNF1SH_VL @identity("aarch64.sve.memory.sveldnf1shimm") route "LDNF1SH.vl" = sve_access(1, 1, 0, 1, 1, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDNF1SW_VL @identity("aarch64.sve.memory.sveldnf1swimm") route "LDNF1SW.vl" = sve_access(1, 1, 0, 1, 1, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDNF1W_VL @identity("aarch64.sve.memory.sveldnf1wimm") route "LDNF1W.vl" = sve_access(1, 1, 0, 1, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDNT1B_SS @identity("aarch64.sve.memory.sveldnt1bss") route "LDNT1B.ss" = sve_access(1, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDNT1B_VL @identity("aarch64.sve.memory.sveldnt1bimm") route "LDNT1B.vl" = sve_access(1, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDNT1B_VS32 @identity("aarch64.sve.memory.sveldnt1bvs") route "LDNT1B.vs32" = sve_access(1, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 0, 1, 1, 32, 0, 0, 0, 0, 0);
+program LDNT1B_VS64 @identity("aarch64.sve.memory.sveldnt1bvs") route "LDNT1B.vs64" = sve_access(1, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 0, 1, 1, 64, 0, 0, 0, 0, 0);
+program LDNT1D_SS @identity("aarch64.sve.memory.sveldnt1dss") route "LDNT1D.ss" = sve_access(1, 0, 0, 0, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDNT1D_VL @identity("aarch64.sve.memory.sveldnt1dimm") route "LDNT1D.vl" = sve_access(1, 0, 0, 0, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDNT1D_VS64 @identity("aarch64.sve.memory.sveldnt1dvs") route "LDNT1D.vs64" = sve_access(1, 0, 0, 0, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 0, 0, 0, 1, 1, 64, 0, 0, 0, 0, 0);
+program LDNT1H_SS @identity("aarch64.sve.memory.sveldnt1hss") route "LDNT1H.ss" = sve_access(1, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDNT1H_VL @identity("aarch64.sve.memory.sveldnt1himm") route "LDNT1H.vl" = sve_access(1, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDNT1H_VS32 @identity("aarch64.sve.memory.sveldnt1hvs") route "LDNT1H.vs32" = sve_access(1, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 0, 1, 1, 32, 0, 0, 0, 0, 0);
+program LDNT1H_VS64 @identity("aarch64.sve.memory.sveldnt1hvs") route "LDNT1H.vs64" = sve_access(1, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 0, 1, 1, 64, 0, 0, 0, 0, 0);
+program LDNT1SB_VL route "LDNT1SB.vl" = sve_access(1, 0, 0, 0, 1, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDNT1SB_VS32 @identity("aarch64.sve.memory.sveldnt1sbvs") route "LDNT1SB.vs32" = sve_access(1, 0, 0, 0, 1, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 0, 1, 1, 32, 0, 0, 0, 0, 0);
+program LDNT1SB_VS64 @identity("aarch64.sve.memory.sveldnt1sbvs") route "LDNT1SB.vs64" = sve_access(1, 0, 0, 0, 1, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 0, 1, 1, 64, 0, 0, 0, 0, 0);
+program LDNT1SH_VL route "LDNT1SH.vl" = sve_access(1, 0, 0, 0, 1, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDNT1SH_VS32 @identity("aarch64.sve.memory.sveldnt1shvs") route "LDNT1SH.vs32" = sve_access(1, 0, 0, 0, 1, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 0, 1, 1, 32, 0, 0, 0, 0, 0);
+program LDNT1SH_VS64 @identity("aarch64.sve.memory.sveldnt1shvs") route "LDNT1SH.vs64" = sve_access(1, 0, 0, 0, 1, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 0, 1, 1, 64, 0, 0, 0, 0, 0);
+program LDNT1SW_VL route "LDNT1SW.vl" = sve_access(1, 0, 0, 0, 1, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDNT1SW_VS64 @identity("aarch64.sve.memory.sveldnt1swvs") route "LDNT1SW.vs64" = sve_access(1, 0, 0, 0, 1, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 0, 1, 1, 64, 0, 0, 0, 0, 0);
+program LDNT1W_SS @identity("aarch64.sve.memory.sveldnt1wss") route "LDNT1W.ss" = sve_access(1, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDNT1W_VL @identity("aarch64.sve.memory.sveldnt1wimm") route "LDNT1W.vl" = sve_access(1, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program LDNT1W_VS32 @identity("aarch64.sve.memory.sveldnt1wvs") route "LDNT1W.vs32" = sve_access(1, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 0, 1, 1, 32, 0, 0, 0, 0, 0);
+program LDNT1W_VS64 @identity("aarch64.sve.memory.sveldnt1wvs") route "LDNT1W.vs64" = sve_access(1, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 0, 1, 1, 64, 0, 0, 0, 0, 0);
+program LDR_P_VL @identity("aarch64.sve.memory.sveldrp") route "LDR.P.vl" = sve_whole(1, 256, 64, 32);
+program LDR_Z_VL @identity("aarch64.sve.memory.sveldrz") route "LDR.Z.vl" = sve_whole(1, 2048, 8, 256);
+program ST1B_SS @identity("aarch64.sve.memory.svest1bss") route "ST1B.ss" = sve_access(0, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST1B_SV32_SXTW @identity("aarch64.sve.memory.svest1bg32") route "ST1B.sv32.sxtw" = sve_access(0, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 0, 0, 32, 1, 1, 0, 0, 0);
+program ST1B_SV32_UXTW @identity("aarch64.sve.memory.svest1bg32") route "ST1B.sv32.uxtw" = sve_access(0, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 0, 0, 32, 1, 0, 0, 0, 0);
+program ST1B_SV64 @identity("aarch64.sve.memory.svest1bg64") route "ST1B.sv64" = sve_access(0, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 0, 0, 64, 0, 0, 0, 0, 0);
+program ST1B_SV64_SXTW @identity("aarch64.sve.memory.svest1bg64") route "ST1B.sv64.sxtw" = sve_access(0, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 0, 0, 64, 1, 1, 0, 0, 0);
+program ST1B_SV64_UXTW @identity("aarch64.sve.memory.svest1bg64") route "ST1B.sv64.uxtw" = sve_access(0, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 0, 0, 64, 1, 0, 0, 0, 0);
+program ST1B_VI32 @identity("aarch64.sve.memory.svest1bg32") route "ST1B.vi32" = sve_access(0, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 0, 1, 0, 32, 0, 0, 0, 0, 0);
+program ST1B_VI64 @identity("aarch64.sve.memory.svest1bg64") route "ST1B.vi64" = sve_access(0, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 0, 1, 0, 64, 0, 0, 0, 0, 0);
+program ST1B_VL @identity("aarch64.sve.memory.svest1bimm") route "ST1B.vl" = sve_access(0, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST1D_SS @identity("aarch64.sve.memory.svest1dss") route "ST1D.ss" = sve_access(0, 0, 0, 0, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST1D_SS_Q @identity("aarch64.sve.memory.svest1dqss") route "ST1D.ss.q" = sve_access(0, 0, 0, 1, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST1D_SV64 @identity("aarch64.sve.memory.svest1dg64") route "ST1D.sv64" = sve_access(0, 0, 0, 0, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 0, 0, 1, 0, 0, 64, 0, 0, 0, 0, 0);
+program ST1D_SV64_SXTW @identity("aarch64.sve.memory.svest1dg64") route "ST1D.sv64.sxtw" = sve_access(0, 0, 0, 0, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 0, 0, 1, 0, 0, 64, 1, 1, 0, 0, 0);
+program ST1D_SV64_UXTW @identity("aarch64.sve.memory.svest1dg64") route "ST1D.sv64.uxtw" = sve_access(0, 0, 0, 0, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 0, 0, 1, 0, 0, 64, 1, 0, 0, 0, 0);
+program ST1D_VI64 @identity("aarch64.sve.memory.svest1dg64") route "ST1D.vi64" = sve_access(0, 0, 0, 0, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 0, 0, 0, 1, 0, 64, 0, 0, 0, 0, 0);
+program ST1D_VL @identity("aarch64.sve.memory.svest1dimm") route "ST1D.vl" = sve_access(0, 0, 0, 0, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST1D_VL_Q @identity("aarch64.sve.memory.svest1dqimm") route "ST1D.vl.q" = sve_access(0, 0, 0, 1, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST1H_SS @identity("aarch64.sve.memory.svest1hss") route "ST1H.ss" = sve_access(0, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST1H_SV32_SXTW @identity("aarch64.sve.memory.svest1hg32") route "ST1H.sv32.sxtw" = sve_access(0, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 1, 0, 0, 32, 1, 1, 0, 0, 0);
+program ST1H_SV32_UXTW @identity("aarch64.sve.memory.svest1hg32") route "ST1H.sv32.uxtw" = sve_access(0, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 1, 0, 0, 32, 1, 0, 0, 0, 0);
+program ST1H_SV64 @identity("aarch64.sve.memory.svest1hg64") route "ST1H.sv64" = sve_access(0, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 1, 0, 0, 64, 0, 0, 0, 0, 0);
+program ST1H_SV64_SXTW @identity("aarch64.sve.memory.svest1hg64") route "ST1H.sv64.sxtw" = sve_access(0, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 1, 0, 0, 64, 1, 1, 0, 0, 0);
+program ST1H_SV64_UXTW @identity("aarch64.sve.memory.svest1hg64") route "ST1H.sv64.uxtw" = sve_access(0, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 1, 0, 0, 64, 1, 0, 0, 0, 0);
+program ST1H_VI32 @identity("aarch64.sve.memory.svest1hg32") route "ST1H.vi32" = sve_access(0, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 0, 1, 0, 32, 0, 0, 0, 0, 0);
+program ST1H_VI64 @identity("aarch64.sve.memory.svest1hg64") route "ST1H.vi64" = sve_access(0, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 0, 1, 0, 64, 0, 0, 0, 0, 0);
+program ST1H_VL @identity("aarch64.sve.memory.svest1himm") route "ST1H.vl" = sve_access(0, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST1Q_VI64_Q @identity("aarch64.sve.memory.svest1qs") route "ST1Q.vi64.q" = sve_access(0, 0, 0, 1, 0, 128, 16, 1, 0, 0, 0, 16, 16, 32, 48, 0, 0, 0, 0, 1, 0, 64, 0, 0, 0, 0, 0);
+program ST1Q_VL_Q route "ST1Q.vl.q" = sve_access(0, 0, 0, 1, 0, 128, 16, 1, 0, 0, 0, 16, 16, 32, 48, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST1Q_VS64_Q @identity("aarch64.sve.memory.svest1qs") route "ST1Q.vs64.q" = sve_access(0, 0, 0, 1, 0, 128, 16, 1, 0, 0, 0, 16, 16, 32, 48, 0, 0, 0, 0, 1, 1, 64, 0, 0, 0, 0, 0);
+program ST1W_SS @identity("aarch64.sve.memory.svest1wss") route "ST1W.ss" = sve_access(0, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST1W_SS_Q @identity("aarch64.sve.memory.svest1wqss") route "ST1W.ss.q" = sve_access(0, 0, 0, 1, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST1W_SV32_SXTW @identity("aarch64.sve.memory.svest1wg32") route "ST1W.sv32.sxtw" = sve_access(0, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 1, 0, 0, 32, 1, 1, 0, 0, 0);
+program ST1W_SV32_UXTW @identity("aarch64.sve.memory.svest1wg32") route "ST1W.sv32.uxtw" = sve_access(0, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 1, 0, 0, 32, 1, 0, 0, 0, 0);
+program ST1W_SV64 @identity("aarch64.sve.memory.svest1wg64") route "ST1W.sv64" = sve_access(0, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 1, 0, 0, 64, 0, 0, 0, 0, 0);
+program ST1W_SV64_SXTW @identity("aarch64.sve.memory.svest1wg64") route "ST1W.sv64.sxtw" = sve_access(0, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 1, 0, 0, 64, 1, 1, 0, 0, 0);
+program ST1W_SV64_UXTW @identity("aarch64.sve.memory.svest1wg64") route "ST1W.sv64.uxtw" = sve_access(0, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 1, 0, 0, 64, 1, 0, 0, 0, 0);
+program ST1W_VI32 @identity("aarch64.sve.memory.svest1wg32") route "ST1W.vi32" = sve_access(0, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 0, 1, 0, 32, 0, 0, 0, 0, 0);
+program ST1W_VI64 @identity("aarch64.sve.memory.svest1wg64") route "ST1W.vi64" = sve_access(0, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 0, 1, 0, 64, 0, 0, 0, 0, 0);
+program ST1W_VL @identity("aarch64.sve.memory.svest1wimm") route "ST1W.vl" = sve_access(0, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST1W_VL_Q @identity("aarch64.sve.memory.svest1wqimm") route "ST1W.vl.q" = sve_access(0, 0, 0, 1, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST2B_SS @identity("aarch64.sve.memory.svest2bss") route "ST2B.ss" = sve_access(0, 0, 0, 0, 0, 8, 1, 2, 1, 0, 0, 2, 1, 2, 3, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST2B_VL @identity("aarch64.sve.memory.svest2bimm") route "ST2B.vl" = sve_access(0, 0, 0, 0, 0, 8, 1, 2, 1, 0, 0, 2, 1, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST2D_SS @identity("aarch64.sve.memory.svest2dss") route "ST2D.ss" = sve_access(0, 0, 0, 0, 0, 64, 8, 2, 1, 0, 0, 16, 8, 16, 24, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST2D_VL @identity("aarch64.sve.memory.svest2dimm") route "ST2D.vl" = sve_access(0, 0, 0, 0, 0, 64, 8, 2, 1, 0, 0, 16, 8, 16, 24, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST2H_SS @identity("aarch64.sve.memory.svest2hss") route "ST2H.ss" = sve_access(0, 0, 0, 0, 0, 16, 2, 2, 1, 0, 0, 4, 2, 4, 6, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST2H_VL @identity("aarch64.sve.memory.svest2himm") route "ST2H.vl" = sve_access(0, 0, 0, 0, 0, 16, 2, 2, 1, 0, 0, 4, 2, 4, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST2Q_SS_Q @identity("aarch64.sve.memory.svest2qss") route "ST2Q.ss.q" = sve_access(0, 0, 0, 1, 0, 128, 16, 2, 1, 0, 0, 32, 16, 32, 48, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST2Q_VL_Q @identity("aarch64.sve.memory.svest2qimm") route "ST2Q.vl.q" = sve_access(0, 0, 0, 1, 0, 128, 16, 2, 1, 0, 0, 32, 16, 32, 48, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST2W_SS @identity("aarch64.sve.memory.svest2wss") route "ST2W.ss" = sve_access(0, 0, 0, 0, 0, 32, 4, 2, 1, 0, 0, 8, 4, 8, 12, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST2W_VL @identity("aarch64.sve.memory.svest2wimm") route "ST2W.vl" = sve_access(0, 0, 0, 0, 0, 32, 4, 2, 1, 0, 0, 8, 4, 8, 12, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST3B_SS @identity("aarch64.sve.memory.svest3bss") route "ST3B.ss" = sve_access(0, 0, 0, 0, 0, 8, 1, 3, 1, 1, 0, 3, 1, 2, 3, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST3B_VL @identity("aarch64.sve.memory.svest3bimm") route "ST3B.vl" = sve_access(0, 0, 0, 0, 0, 8, 1, 3, 1, 1, 0, 3, 1, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST3D_SS @identity("aarch64.sve.memory.svest3dss") route "ST3D.ss" = sve_access(0, 0, 0, 0, 0, 64, 8, 3, 1, 1, 0, 24, 8, 16, 24, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST3D_VL @identity("aarch64.sve.memory.svest3dimm") route "ST3D.vl" = sve_access(0, 0, 0, 0, 0, 64, 8, 3, 1, 1, 0, 24, 8, 16, 24, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST3H_SS @identity("aarch64.sve.memory.svest3hss") route "ST3H.ss" = sve_access(0, 0, 0, 0, 0, 16, 2, 3, 1, 1, 0, 6, 2, 4, 6, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST3H_VL @identity("aarch64.sve.memory.svest3himm") route "ST3H.vl" = sve_access(0, 0, 0, 0, 0, 16, 2, 3, 1, 1, 0, 6, 2, 4, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST3Q_SS_Q @identity("aarch64.sve.memory.svest3qss") route "ST3Q.ss.q" = sve_access(0, 0, 0, 1, 0, 128, 16, 3, 1, 1, 0, 48, 16, 32, 48, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST3Q_VL_Q @identity("aarch64.sve.memory.svest3qimm") route "ST3Q.vl.q" = sve_access(0, 0, 0, 1, 0, 128, 16, 3, 1, 1, 0, 48, 16, 32, 48, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST3W_SS @identity("aarch64.sve.memory.svest3wss") route "ST3W.ss" = sve_access(0, 0, 0, 0, 0, 32, 4, 3, 1, 1, 0, 12, 4, 8, 12, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST3W_VL @identity("aarch64.sve.memory.svest3wimm") route "ST3W.vl" = sve_access(0, 0, 0, 0, 0, 32, 4, 3, 1, 1, 0, 12, 4, 8, 12, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST4B_SS @identity("aarch64.sve.memory.svest4bss") route "ST4B.ss" = sve_access(0, 0, 0, 0, 0, 8, 1, 4, 1, 1, 1, 4, 1, 2, 3, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST4B_VL @identity("aarch64.sve.memory.svest4bimm") route "ST4B.vl" = sve_access(0, 0, 0, 0, 0, 8, 1, 4, 1, 1, 1, 4, 1, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST4D_SS @identity("aarch64.sve.memory.svest4dss") route "ST4D.ss" = sve_access(0, 0, 0, 0, 0, 64, 8, 4, 1, 1, 1, 32, 8, 16, 24, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST4D_VL @identity("aarch64.sve.memory.svest4dimm") route "ST4D.vl" = sve_access(0, 0, 0, 0, 0, 64, 8, 4, 1, 1, 1, 32, 8, 16, 24, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST4H_SS @identity("aarch64.sve.memory.svest4hss") route "ST4H.ss" = sve_access(0, 0, 0, 0, 0, 16, 2, 4, 1, 1, 1, 8, 2, 4, 6, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST4H_VL @identity("aarch64.sve.memory.svest4himm") route "ST4H.vl" = sve_access(0, 0, 0, 0, 0, 16, 2, 4, 1, 1, 1, 8, 2, 4, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST4Q_SS_Q @identity("aarch64.sve.memory.svest4qss") route "ST4Q.ss.q" = sve_access(0, 0, 0, 1, 0, 128, 16, 4, 1, 1, 1, 64, 16, 32, 48, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST4Q_VL_Q @identity("aarch64.sve.memory.svest4qimm") route "ST4Q.vl.q" = sve_access(0, 0, 0, 1, 0, 128, 16, 4, 1, 1, 1, 64, 16, 32, 48, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST4W_SS @identity("aarch64.sve.memory.svest4wss") route "ST4W.ss" = sve_access(0, 0, 0, 0, 0, 32, 4, 4, 1, 1, 1, 16, 4, 8, 12, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program ST4W_VL @identity("aarch64.sve.memory.svest4wimm") route "ST4W.vl" = sve_access(0, 0, 0, 0, 0, 32, 4, 4, 1, 1, 1, 16, 4, 8, 12, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program STNT1B_SS @identity("aarch64.sve.memory.svestnt1bss") route "STNT1B.ss" = sve_access(0, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program STNT1B_VL @identity("aarch64.sve.memory.svestnt1bimm") route "STNT1B.vl" = sve_access(0, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program STNT1B_VS32 @identity("aarch64.sve.memory.svestnt1bvs") route "STNT1B.vs32" = sve_access(0, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 0, 1, 1, 32, 0, 0, 0, 0, 0);
+program STNT1B_VS64 @identity("aarch64.sve.memory.svestnt1bvs") route "STNT1B.vs64" = sve_access(0, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 0, 1, 1, 64, 0, 0, 0, 0, 0);
+program STNT1D_SS @identity("aarch64.sve.memory.svestnt1dss") route "STNT1D.ss" = sve_access(0, 0, 0, 0, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program STNT1D_VL @identity("aarch64.sve.memory.svestnt1dimm") route "STNT1D.vl" = sve_access(0, 0, 0, 0, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program STNT1D_VS64 @identity("aarch64.sve.memory.svestnt1dvs") route "STNT1D.vs64" = sve_access(0, 0, 0, 0, 0, 64, 8, 1, 0, 0, 0, 8, 8, 16, 24, 0, 0, 0, 0, 1, 1, 64, 0, 0, 0, 0, 0);
+program STNT1H_SS @identity("aarch64.sve.memory.svestnt1hss") route "STNT1H.ss" = sve_access(0, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program STNT1H_VL @identity("aarch64.sve.memory.svestnt1himm") route "STNT1H.vl" = sve_access(0, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program STNT1H_VS32 @identity("aarch64.sve.memory.svestnt1hvs") route "STNT1H.vs32" = sve_access(0, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 0, 1, 1, 32, 0, 0, 0, 0, 0);
+program STNT1H_VS64 @identity("aarch64.sve.memory.svestnt1hvs") route "STNT1H.vs64" = sve_access(0, 0, 0, 0, 0, 16, 2, 1, 0, 0, 0, 2, 2, 4, 6, 0, 0, 0, 0, 1, 1, 64, 0, 0, 0, 0, 0);
+program STNT1W_SS @identity("aarch64.sve.memory.svestnt1wss") route "STNT1W.ss" = sve_access(0, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program STNT1W_VL @identity("aarch64.sve.memory.svestnt1wimm") route "STNT1W.vl" = sve_access(0, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+program STNT1W_VS32 @identity("aarch64.sve.memory.svestnt1wvs") route "STNT1W.vs32" = sve_access(0, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 0, 1, 1, 32, 0, 0, 0, 0, 0);
+program STNT1W_VS64 @identity("aarch64.sve.memory.svestnt1wvs") route "STNT1W.vs64" = sve_access(0, 0, 0, 0, 0, 32, 4, 1, 0, 0, 0, 4, 4, 8, 12, 0, 0, 0, 0, 1, 1, 64, 0, 0, 0, 0, 0);
+program STR_P_VL @identity("aarch64.sve.memory.svestrp") route "STR.P.vl" = sve_whole(0, 256, 64, 32);
+program STR_Z_VL @identity("aarch64.sve.memory.svestrz") route "STR.Z.vl" = sve_whole(0, 2048, 8, 256);

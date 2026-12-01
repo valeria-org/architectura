@@ -1,0 +1,319 @@
+language asem 1.0;
+module x86.cet_shadow_stack;
+import "registers.asem";
+
+fault SHSTK_DISABLED = "#UD" trigger undefined class fault;
+
+// RDSSPQ has no narrowing parent-register conversion: the shadow-stack
+// pointer and destination are both 64 bits.  The enabled predicate is kept
+// explicit so the disabled case preserves the destination value exactly.
+template rdsspq() {
+    let enabled = read reg SHSTK_ENABLED : bits<1>;
+    let old_destination = read operand 0 : bits<64>;
+    let ssp = read reg SSP : bits<64>;
+    let result = select(enabled, ssp, old_destination);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// RDSSPD selects a full parent-width result before committing the narrowed
+// decoded destination.  The parent read preserves the destination when CET
+// shadow-stack tracking is disabled.
+//
+// The enabled arm commits `zext(SSP[31:0])`, not the full 64-bit SSP: RDSSPD
+// writes a 32-bit destination, so the architectural result is the low half of
+// SSP zero-extended into the parent. Handing the whole SSP to a forced 64-bit
+// parent write would leak SSP[63:32] into the destination.
+//
+// The same relation holds in every mode: outside 64-bit mode SSP is 32 bits
+// wide and RDSSPD reads all of it, which is again SSP[31:0]. In real-address
+// mode no shadow stack is active, SHSTK_ENABLED is clear, and RDSSP is the NOP
+// the disabled arm already produces.
+template rdsspd() {
+    let enabled = read reg SHSTK_ENABLED : bits<1>;
+    let old_parent = read decoded operand 0 parent bits<64>;
+    let ssp = read reg SSP : bits<64>;
+    let ssp_low = trunc(ssp) : bits<32>;
+    let ssp_zero_extended = zext(ssp_low) : bits<64>;
+    let result = select(enabled, ssp_zero_extended, old_parent);
+    write decoded operand 0 <- result : bits<64> parent bits<64> zero_extend;
+    finish fallthrough;
+}
+
+// INCSSP performs the architecturally bounded sequence of shadow stack reads
+// before committing SSP.  The first read is *not* gated on the count: INCSSP
+// with a count of zero still probes the slot at SSP, so an unmapped shadow
+// stack page faults either way. The remaining 254 possible slots are guarded
+// loads, preserving page-fault visibility without adding accesses.
+//
+// INCSSPD's 4-byte slots are its operand size, but the width of SSP itself is
+// the mode's: 64 bits in 64-bit mode and 32 bits outside it (the SDM's INCSSP
+// pseudocode operates on a 32-bit SSP in legacy and compatibility mode), so
+// the probe addresses and the advanced SSP wrap at 32 bits there. That is an
+// architectural difference in the effect set, which is what `long_mode`
+// exists for; the 64-bit arm is unchanged. The 32-bit SSP is committed
+// zero-extended into the SSP cell, as a 32-bit GPR result is. Real-address
+// mode has no active shadow stack, so SHSTK_ENABLED is clear there and INCSSP
+// takes the #UD above, which is the SDM's real-mode behavior.
+template incsspd() {
+    let enabled = read reg SHSTK_ENABLED : bits<1>;
+    let zero = const 0 : bits<1>;
+    let disabled = cmp eq(enabled, zero);
+    fault SHSTK_DISABLED when disabled;
+    static if long_mode {
+        let raw_count = read operand 0 : bits<32>;
+        let count_wide = zext(raw_count) : bits<64>;
+        let count_mask = const 255 : bits<64>;
+        let count = binop and(count_wide, count_mask) : bits<64>;
+        let old_ssp = read reg SSP : bits<64>;
+        let first_probe = load_cond(old_ssp, enabled) : bits<32>;
+        static for index in 0 .. 254 {
+            let threshold = const add(lane, 1) : bits<64>;
+            let active_slot = cmp ugt(count, threshold);
+            let active = binop and(enabled, active_slot) : bits<1>;
+            let offset = const mul(add(lane, 1), 4) : bits<64>;
+            let address = binop add(old_ssp, offset) : bits<64>;
+            let probe = load_cond(address, active) : bits<32>;
+        }
+        let slot_bytes = const 4 : bits<64>;
+        let delta = binop mul(count, slot_bytes) : bits<64>;
+        let advanced = binop add(old_ssp, delta) : bits<64>;
+        let result = select(enabled, advanced, old_ssp);
+        write reg SSP <- result : bits<64>;
+    } else {
+        let raw_count = read operand 0 : bits<32>;
+        let count_mask = const 255 : bits<32>;
+        let count = binop and(raw_count, count_mask) : bits<32>;
+        let old_ssp = read reg SSP : bits<32>;
+        let first_probe = load_cond(old_ssp, enabled) : bits<32>;
+        static for index in 0 .. 254 {
+            let threshold = const add(lane, 1) : bits<32>;
+            let active_slot = cmp ugt(count, threshold);
+            let active = binop and(enabled, active_slot) : bits<1>;
+            let offset = const mul(add(lane, 1), 4) : bits<32>;
+            let address = binop add(old_ssp, offset) : bits<32>;
+            let probe = load_cond(address, active) : bits<32>;
+        }
+        let slot_bytes = const 4 : bits<32>;
+        let delta = binop mul(count, slot_bytes) : bits<32>;
+        let advanced = binop add(old_ssp, delta) : bits<32>;
+        let result = select(enabled, advanced, old_ssp);
+        let result_wide = zext(result) : bits<64>;
+        write reg SSP <- result_wide : bits<64>;
+    }
+    finish fallthrough;
+}
+
+template incsspq() {
+    let enabled = read reg SHSTK_ENABLED : bits<1>;
+    let zero = const 0 : bits<1>;
+    let disabled = cmp eq(enabled, zero);
+    fault SHSTK_DISABLED when disabled;
+    let raw_count = read operand 0 : bits<64>;
+    let count_mask = const 255 : bits<64>;
+    let count = binop and(raw_count, count_mask) : bits<64>;
+    let old_ssp = read reg SSP : bits<64>;
+    let first_probe = load_cond(old_ssp, enabled) : bits<64>;
+    static for index in 0 .. 254 {
+        let threshold = const add(lane, 1) : bits<64>;
+        let active_slot = cmp ugt(count, threshold);
+        let active = binop and(enabled, active_slot) : bits<1>;
+        let offset = const mul(add(lane, 1), 8) : bits<64>;
+        let address = binop add(old_ssp, offset) : bits<64>;
+        let probe = load_cond(address, active) : bits<64>;
+    }
+    let slot_bytes = const 8 : bits<64>;
+    let delta = binop mul(count, slot_bytes) : bits<64>;
+    let advanced = binop add(old_ssp, delta) : bits<64>;
+    let result = select(enabled, advanced, old_ssp);
+    write reg SSP <- result : bits<64>;
+    finish fallthrough;
+}
+
+// RSTORSSP does not merely read the shadow-stack restore token: it performs a
+// *locked* 8-byte read-modify-write of it (`shadow_stack_lock_cmpxchg8B`),
+// swapping the previous-SSP token in for the expected busy token. It then sets
+// SSP on success, reports failure in CF, and clears ZF/PF/AF/OF/SF.
+//
+// The token layout and the busy/previous-SSP bit encoding stay opaque; what is
+// explicit here is the shape architecture guarantees: the address and the
+// incoming SSP are inputs, the exchange is one atomic RMW event on 8 bytes,
+// SSP is written, and the single one-bit output is the "restore failed"
+// indicator that CF takes.
+//
+// `atomicity` is declared `unknown` rather than `locked` only because this Asem
+// subset admits `non_atomic` and `unknown` alone; `unknown` is the conservative
+// side, and the `compare_exchange` event kind plus the sequentially-consistent
+// ordering already carry the locked RMW contract.
+opaque intrinsic rstorssp_state {
+    identity: "x86.rstorssp";
+    revision: 1;
+    reason: external_environment;
+    inputs: (address, value);
+    outputs: (status unknown);
+    registers: (register(SSP) : bits<64> conservative_clobber);
+    memory: events {
+        event compare_exchange {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(64);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: sequentially_consistent;
+            atomicity: unknown;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults, registers);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// RSTORSSP outside 64-bit mode is the same locked token exchange with a
+// different token contract, so it is a distinct identity rather than the same
+// opaque fed different data. With IA32_EFER.LMA & CS.L clear, the restore
+// token's mode bit (bit 0) must be clear, its upper 32 bits must be zero, the
+// previous-SSP token written back carries a clear mode bit, and the restored
+// SSP is 32 bits wide. The incoming SSP is its low 32 bits, zero-extended to
+// the 8-byte token the event exchanges. Real-address mode has no shadow stack;
+// the instruction's #UD there is inside `faults: unknown`.
+opaque intrinsic rstorssp_compat_state {
+    identity: "x86.rstorssp.compat";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, value);
+    outputs: (status unknown);
+    registers: (register(SSP) : bits<64> conservative_clobber);
+    memory: events {
+        event compare_exchange {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(64);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: sequentially_consistent;
+            atomicity: unknown;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults, registers);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+template rstorssp() {
+    let address = effective_address operand 0;
+    static if long_mode {
+        let old_ssp = read reg SSP : bits<64>;
+        opaque (restore_failed) = rstorssp_state(address, old_ssp) : bits<1>;
+    } else {
+        let old_ssp_low = read reg SSP : bits<32>;
+        let old_ssp = zext(old_ssp_low) : bits<64>;
+        opaque (restore_failed) = rstorssp_compat_state(address, old_ssp) : bits<1>;
+    }
+    // CF reports a token mismatch; every other status flag is cleared.
+    flags {
+        carry     <- restore_failed;
+        zero      <- 0;
+        sign      <- 0;
+        parity    <- 0;
+        overflow  <- 0;
+        aux_carry <- 0;
+    }
+    finish fallthrough;
+}
+
+program RDSSPQ route "RDSSPQ" = rdsspq();
+program RDSSPD route "RDSSPD" = rdsspd();
+program INCSSPD route "INCSSPD" = incsspd();
+program INCSSPQ route "INCSSPQ" = incsspq();
+program RSTORSSP route "RSTORSSP" = rstorssp();
+
+form RDSSPQ_R64 for RDSSPQ {
+    decoder "Rdsspq_r64";
+    family cet;
+    modes(64);
+    features(cet);
+    lowering native;
+    operand 0 read_write reg gpr : bits<64>;
+    implicit "SSP" reg read system : bits<64>;
+    implicit "SHSTK_ENABLED" state read : bits<1>;
+}
+
+form RDSSPD_R32 for RDSSPD {
+    decoder "Rdsspd_r32";
+    family cet;
+    modes(32, 64);
+    features(cet);
+    lowering native;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    implicit "SSP" reg read system : bits<64>;
+    implicit "SHSTK_ENABLED" state read : bits<1>;
+}
+
+form INCSSPD_R32 for INCSSPD {
+    decoder "Incsspd_r32";
+    family cet;
+    modes(32, 64);
+    features(cet);
+    lowering native;
+    operand 0 read reg gpr : bits<32>;
+    implicit "SSP" reg read_write system : bits<64>;
+    implicit "SHSTK_ENABLED" state read : bits<1>;
+    implicit "SHADOW_STACK" memory read : bits<32>;
+    memory implicit "SHADOW_STACK" read may_fault may_alias nonatomic;
+}
+
+form INCSSPQ_R64 for INCSSPQ {
+    decoder "Incsspq_r64";
+    family cet;
+    modes(64);
+    features(cet);
+    lowering native;
+    operand 0 read reg gpr : bits<64>;
+    implicit "SSP" reg read_write system : bits<64>;
+    implicit "SHSTK_ENABLED" state read : bits<1>;
+    implicit "SHADOW_STACK" memory read : bits<64>;
+    memory implicit "SHADOW_STACK" read may_fault may_alias nonatomic;
+}
+
+form RSTORSSP_M64 for RSTORSSP {
+    decoder "Rstorssp_m64";
+    family cet;
+    modes(32, 64);
+    features(cet);
+    lowering native;
+    operand 0 read_write mem any : bits<64>;
+    // The restore token is exchanged in place under a lock, not just read.
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(16, 32, 64) override optional;
+    implicit "SSP" reg read_write system : bits<64>;
+}

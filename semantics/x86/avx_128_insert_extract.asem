@@ -1,0 +1,70 @@
+language asem 1.0;
+module x86.avx_128_insert_extract;
+
+// Explicit AVX 128-bit insert/extract programs from the handwritten
+// VINSERT128 and VEXTRACT128 definitions in archsem-x86/src/programs.rs.
+// These VEX routes are unmasked; the immediate selects one of the two
+// 128-bit lanes in the 256-bit vector via imm8 & 1.
+
+template extract_128() {
+    let src = read operand 1 : bits<operand_width(1)>;
+    let elem = vec_extract(src, and(imm_of_operand(2), 1)) : bits<128>;
+    write operand 0 <- elem;
+    finish fallthrough;
+}
+
+template insert_128() {
+    let dst = read operand 1 : bits<operand_width(0)>;
+    let elem = read operand 2 : bits<128>;
+    let dst = vec_insert(dst, elem, and(imm_of_operand(3), 1));
+    write operand 0 <- dst;
+    finish fallthrough;
+}
+
+program VINSERTF128 route "VINSERTF128" = insert_128();
+program VINSERTI128 route "VINSERTI128" = insert_128();
+program VEXTRACTF128 route "VEXTRACTF128" = extract_128();
+program VEXTRACTI128 route "VEXTRACTI128" = extract_128();
+
+form VINSERTF128_YMM_YMM_XMMM128_IMM8 for VINSERTF128 {
+    decoder "VEX_Vinsertf128_ymm_ymm_xmmm128_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering lane_insert;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+}
+form VEXTRACTF128_XMMM128_YMM_IMM8 for VEXTRACTF128 {
+    decoder "VEX_Vextractf128_xmmm128_ymm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering lane_extract;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+}
+form VINSERTI128_YMM_YMM_XMMM128_IMM8 for VINSERTI128 {
+    decoder "VEX_Vinserti128_ymm_ymm_xmmm128_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering lane_insert;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+}
+form VEXTRACTI128_XMMM128_YMM_IMM8 for VEXTRACTI128 {
+    decoder "VEX_Vextracti128_xmmm128_ymm_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering lane_extract;
+    operand 0 write rm vector : bits<128>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read imm any : bits<8>;
+}

@@ -1,0 +1,299 @@
+language asem 1.0;
+module arm64.memext_mops;
+
+// FEAT_MOPS / FEAT_MTE memory copy and set: the CPYF*, CPY*, SET*, SETG* and
+// SETGO* prologue (P), main (M) and epilogue (E) stages, with every read/
+// write/non-temporal/unprivileged option variant sharing its stage program
+// (the access options live in the guest descriptor). The graph computes the
+// parameter formatting, restart registers and NZCV exactly, including the
+// prologue's fault unformatting; copy/set data and allocation-tag accesses
+// use a staged memory binding that returns only completed-byte credit and a
+// deferred fault token.
+//
+// Operands (uniform layout): 0 = Xd, 1 = Xs (copy source) or Xs value
+// (SET*; zero for SETGO*), 2 = Xn (count), 3 = exact instruction word.
+
+// Exact word -> option-A:u64 boolean, non-overlap direction:u64 boolean,
+// access descriptor:u64. Checks MOPS/MTE/MTE2 enablement, EL traps and operand
+// constraints first. The descriptor retains independent read/write privilege,
+// non-temporal controls and SETGO policy; this call never accesses memory.
+opaque intrinsic mops_controls {
+    identity: "aarch64.mops.controls";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, registers, flags, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// word, formatted dst/src/size, NZCV:u4, optionA:u1, forward:u1, descriptor:
+// chooses MemCpy/SetStageSize; performs CheckMemCpy/SetParams then SETG
+// alignment in the published order. Returns ABS(stage quota):u64. The quota
+// must fit the remaining absolute size and be TAG_GRANULE-aligned for
+// SETG/SETGO. No data or tag access. Prologue pre-size and main/epilogue
+// post-size choices retain implementation scope; the binding must not choose
+// a result from memory.
+opaque intrinsic mops_stage_quota {
+    identity: "aarch64.mops.stage_quota";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults, progress);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Variable-length memory primitive. Inputs word, formatted dst/src/size,
+// optionA, forward, quota and descriptor. Copy reads source bytes and writes
+// destination bytes in CPYSizeChoice block order; SET uses low8(source);
+// SETG writes each block's data before its allocation tags; SETGO only writes
+// allocation tags and must not read or write data bytes. The logical
+// address's tag is selected per block. Blocks cannot exceed the remaining
+// quota; tag blocks are positive multiples of 16. Preserves every partial
+// visible read/write, permissions, attributes and asynchronous tag effects.
+// Returns completed-byte credit:u64 and deferred-abort token:u64. On success
+// credit = quota and token = 0. On fault, credit includes previous complete
+// blocks plus copied bytes (SETG: tags_set * 16) from the failing block. A
+// data abort takes priority over a tag abort. This primitive MUST NOT commit
+// GPRs/NZCV or raise a memory abort before the graph has committed restart
+// parameters. The variable footprint is intentionally unknown, never a
+// fabricated one-byte memory event or an ordinary atomic transfer. Guest
+// executors must supply the corresponding ordered memory trace; unsupported
+// executors fail closed.
+opaque intrinsic mops_memory_stage {
+    identity: "aarch64.mops.memory_stage";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read);
+    memory: unknown;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, registers, flags, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state, external_summary, missing_ordering_detail);
+    };
+}
+
+// Deferred token and exact word. Zero is an unconditional no-op. Nonzero
+// raises the retained address/external/data/tag abort with its original
+// syndrome and access descriptor; restart registers have already been
+// committed.
+opaque intrinsic mops_deferred_abort {
+    identity: "aarch64.mops.deferred_abort";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// One stage of a MOPS copy or set. `prologue` selects the P stage (which
+// formats the parameters and sets NZCV), `copy` the CPYF*/CPY* families (which
+// also return the source pointer), `cpy` the overlap-aware CPY* direction
+// choice, and `tags` the SETG*/SETGO* allocation-tag forms (16-byte granules).
+template mops(prologue: width, copy: width, cpy: width, tags: width) @identity("aarch64.mops") {
+    transaction progressive;
+    let word = read operand 3 : bits<32>;
+    opaque (option_a, forward, descriptor) = mops_controls(word) : bits<64>;
+    let option_a = trunc(option_a) : bits<1>;
+    let forward = trunc(forward) : bits<1>;
+    let dst_in = read operand 0 : bits<64>;
+    let src_in = read operand 1 : bits<64>;
+    let size_in = read operand 2 : bits<64>;
+    let zero = const 0 : bits<64>;
+    let one = const 1 : bits<1>;
+    let nzcv = const 0 : bits<4>;
+    let flag_v = read flag overflow;
+    let nzcv = vec_insert(nzcv, flag_v, 0);
+    let flag_c = read flag carry;
+    let nzcv = vec_insert(nzcv, flag_c, 1);
+    let flag_z = read flag zero;
+    let nzcv = vec_insert(nzcv, flag_z, 2);
+    let flag_n = read flag sign;
+    let nzcv = vec_insert(nzcv, flag_n, 3);
+
+    // The prologue saturates the size to the architectural maximum.
+    static if prologue {
+        static if cpy {
+            let t0 = const 36028797018963967 : bits<64>;
+        } else {
+            static if tags {
+                let t0 = const 9223372036854775792 : bits<64>;
+            } else {
+                let t0 = const 9223372036854775807 : bits<64>;
+            }
+        }
+        let size_in = binop umin(size_in, t0) : bits<64>;
+    }
+
+    // Direction: CPY's prologue copies backwards only when the 56-bit source
+    // and destination ranges overlap with the source below the destination;
+    // later CPY stages recover it from the sign of the size or option A with
+    // NZCV.N. Everything else runs forwards.
+    static if cpy {
+        static if prologue {
+            let t0 = const 72057594037927935 : bits<64>;
+            let t1 = binop and(dst_in, t0) : bits<64>;
+            let t2 = binop and(src_in, t0) : bits<64>;
+            let t3 = binop add(t1, size_in) : bits<64>;
+            let t4 = binop add(t2, size_in) : bits<64>;
+            let t5 = cmp ugt(t2, t1);
+            let t6 = cmp ult(t2, t3);
+            let t5 = binop and(t5, t6) : bits<1>;
+            let t7 = cmp ult(t2, t1);
+            let t6 = cmp ugt(t4, t1);
+            let t7 = binop and(t7, t6) : bits<1>;
+            let t6 = const 0 : bits<1>;
+            let forward = select(t7, t6, forward);
+            let forward = select(t5, one, forward);
+        } else {
+            let t0 = cmp slt(size_in, zero);
+            let t1 = unop not(option_a) : bits<1>;
+            let t2 = unop not(flag_n) : bits<1>;
+            let t1 = binop and(t1, t2) : bits<1>;
+            let forward = binop or(t0, t1) : bits<1>;
+        }
+    } else {
+        let forward = const 1 : bits<1>;
+    }
+
+    // Formatted parameters remain separate from captured input registers.
+    let dst = snapshot(dst_in) : bits<64>;
+    let src = snapshot(src_in) : bits<64>;
+    let size = snapshot(size_in) : bits<64>;
+    static if prologue {
+        // Option A forward copies count a negative size up from dst + size;
+        // option B and backward copies point past the end of the region.
+        let t0 = binop and(option_a, forward) : bits<1>;
+        let t1 = unop not(option_a) : bits<1>;
+        let t2 = unop not(forward) : bits<1>;
+        let t1 = binop and(t1, t2) : bits<1>;
+        let t1 = binop or(t1, t0) : bits<1>;
+        let t3 = binop add(dst_in, size_in) : bits<64>;
+        let dst = select(t1, t3, dst_in);
+        let t3 = binop add(src_in, size_in) : bits<64>;
+        let src = select(t1, t3, src_in);
+        let t3 = binop sub(zero, size_in) : bits<64>;
+        let size = select(t0, t3, size_in);
+        // NZCV: option A is 0b0000; option B is 0b0010 forwards and 0b1010
+        // backwards.
+        let t3 = const 2 : bits<4>;
+        let t4 = const 10 : bits<4>;
+        let t3 = select(forward, t3, t4);
+        let t4 = const 0 : bits<4>;
+        let nzcv = select(option_a, t4, t3);
+    }
+    opaque (quota) = mops_stage_quota(word, dst, src, size, nzcv, option_a, forward, descriptor) : bits<64>;
+    opaque (credit, token) = mops_memory_stage(word, dst, src, size, option_a, forward, quota, descriptor) : bits<64>;
+    let faulted = cmp ne(token, zero);
+
+    // Restart registers advance by the completed-byte credit.
+    let t0 = binop add(size, credit) : bits<64>;
+    let t1 = binop sub(size, credit) : bits<64>;
+    let t2 = binop and(option_a, forward) : bits<1>;
+    let size_out = select(t2, t0, t1);
+    let t0 = binop add(dst, credit) : bits<64>;
+    let t1 = binop sub(dst, credit) : bits<64>;
+    let dst_out = select(forward, t0, t1);
+    let dst_out = select(option_a, dst, dst_out);
+    let t0 = binop add(src, credit) : bits<64>;
+    let t1 = binop sub(src, credit) : bits<64>;
+    let src_out = select(forward, t0, t1);
+    let src_out = select(option_a, src, src_out);
+    static if prologue {
+        // A failing prologue is retried with ordinary positive count and pointers.
+        let t0 = binop sub(size_in, credit) : bits<64>;
+        let size_out = select(faulted, t0, size_out);
+        let t0 = binop add(dst_in, credit) : bits<64>;
+        let t0 = select(forward, t0, dst_in);
+        let dst_out = select(faulted, t0, dst_out);
+        let t0 = binop add(src_in, credit) : bits<64>;
+        let t0 = select(forward, t0, src_in);
+        let src_out = select(faulted, t0, src_out);
+    }
+    write operand 2 <- size_out;
+    write operand 0 <- dst_out;
+    static if copy {
+        write operand 1 <- src_out;
+    }
+    // Abort before the prologue's success-only flag commit.
+    opaque () = mops_deferred_abort(token, word) : bits<64>;
+    static if prologue {
+        let t0 = vec_extract(nzcv, 0) : bits<1>;
+        write flag overflow <- t0;
+        let t0 = vec_extract(nzcv, 1) : bits<1>;
+        write flag carry <- t0;
+        let t0 = vec_extract(nzcv, 2) : bits<1>;
+        write flag zero <- t0;
+        let t0 = vec_extract(nzcv, 3) : bits<1>;
+        write flag sign <- t0;
+    }
+    finish fallthrough;
+}
+
+// prologue, copy, cpy, tags
+program CPYFP  @slots(32) route "CPYFP"  = mops(1, 1, 0, 0);
+program CPYFM  @slots(32) route "CPYFM"  = mops(0, 1, 0, 0);
+program CPYFE  @slots(32) route "CPYFE"  = mops(0, 1, 0, 0);
+program CPYP   @slots(32) route "CPYP"   = mops(1, 1, 1, 0);
+program CPYM   @slots(32) route "CPYM"   = mops(0, 1, 1, 0);
+program CPYE   @slots(32) route "CPYE"   = mops(0, 1, 1, 0);
+program SETP   @slots(32) route "SETP"   = mops(1, 0, 0, 0);
+program SETM   @slots(32) route "SETM"   = mops(0, 0, 0, 0);
+program SETE   @slots(32) route "SETE"   = mops(0, 0, 0, 0);
+program SETGP  @slots(32) route "SETGP"  = mops(1, 0, 0, 1);
+program SETGM  @slots(32) route "SETGM"  = mops(0, 0, 0, 1);
+program SETGE  @slots(32) route "SETGE"  = mops(0, 0, 0, 1);
+program SETGOP @slots(32) route "SETGOP" = mops(1, 0, 0, 1);
+program SETGOM @slots(32) route "SETGOM" = mops(0, 0, 0, 1);
+program SETGOE @slots(32) route "SETGOE" = mops(0, 0, 0, 1);

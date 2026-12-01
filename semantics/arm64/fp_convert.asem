@@ -1,0 +1,767 @@
+language asem 1.0;
+module arm64.fp_convert;
+import "registers.asem";
+
+// Floating-point width conversions and integer <-> floating-point conversions,
+// scalar and AdvSIMD. Each `*_effects` boundary is the FPCR read / FPSR
+// cumulative-flag (and possible trap) update of the conversions before it: the
+// value dataflow is exact, the status/trap edge stays a narrow opaque that
+// precedes the destination write. The `*_fixed` intrinsics are the
+// fixed-point (`#fbits`) spellings, whose power-of-two scaling is part of the
+// value relation and is retained as one deterministic architecture primitive.
+
+opaque intrinsic fcvt_effects {
+    identity: "aarch64.fcvt.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fcvtl_effects {
+    identity: "aarch64.fcvtl.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fcvtl2_effects {
+    identity: "aarch64.fcvtl2.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fcvtn_effects {
+    identity: "aarch64.fcvtn.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fcvtn2_effects {
+    identity: "aarch64.fcvtn2.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fcvtxn_effects {
+    identity: "aarch64.fcvtxn.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fcvtxn2_effects {
+    identity: "aarch64.fcvtxn2.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fcvtxn_scalar_effects {
+    identity: "aarch64.fcvtxn.scalar.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic scvtf_effects {
+    identity: "aarch64.scvtf.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic scvtf_fixed {
+    identity: "aarch64.scvtf.fixed";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value, custom(17986));
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic ucvtf_effects {
+    identity: "aarch64.ucvtf.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic ucvtf_fixed {
+    identity: "aarch64.ucvtf.fixed";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value, custom(17986));
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fcvtas_effects {
+    identity: "aarch64.fcvtas.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fcvtau_effects {
+    identity: "aarch64.fcvtau.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fcvtns_effects {
+    identity: "aarch64.fcvtns.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fcvtnu_effects {
+    identity: "aarch64.fcvtnu.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fcvtms_effects {
+    identity: "aarch64.fcvtms.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fcvtmu_effects {
+    identity: "aarch64.fcvtmu.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fcvtps_effects {
+    identity: "aarch64.fcvtps.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fcvtpu_effects {
+    identity: "aarch64.fcvtpu.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fcvtzs_effects {
+    identity: "aarch64.fcvtzs.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fcvtzu_effects {
+    identity: "aarch64.fcvtzu.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fcvtzs_fixed {
+    identity: "aarch64.fcvtzs.fixed";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value, custom(17986));
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+opaque intrinsic fcvtzu_fixed {
+    identity: "aarch64.fcvtzu.fixed";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value, custom(17986));
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// `FCVT Sd, Dn` (and the other IEEE width pairs): source width from operand 1,
+// destination width from the register. Narrowing can raise OFC/UFC/IXC and S/D
+// inputs IDC under FZ.
+pattern FCVT {
+    let source = read operand 1 : bits<operand_width(1)>;
+    let converted = fp_convert_ex(source) from bits<operand_width(1)> to bits<dst_width> round(control_reg FPCR);
+    opaque () = fcvt_effects(source) : bits<operand_width(1)>;
+    write operand 0 <- converted;
+    finish fallthrough;
+}
+
+// `FCVTL{2} Vd.<Tw>, Vn.<Tn>` widens each IEEE lane of the low (`high` = 0) or
+// high source half. The widening is exact, but FPCR still controls input
+// handling and FPSR/trap updates remain the narrow state boundary.
+template fp_widen<EFFECTS: opaque>(high: width) {
+    let source = read operand 1 : bits<operand_width(1)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. lane_count {
+        static if high {
+            let narrow = vec_extract(source, add(lane, lane_count)) : bits<shr(elem_bits, 1)>;
+        } else {
+            let narrow = vec_extract(source, add(lane, 0)) : bits<shr(elem_bits, 1)>;
+        }
+        let converted = fp_convert_ex(narrow) from bits<shr(elem_bits, 1)> to bits<elem_bits> round(control_reg FPCR);
+        let result = vec_insert(result, converted, lane);
+    }
+    opaque () = EFFECTS(source) : bits<operand_width(1)>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+program FCVTL route "FCVTL" = fp_widen<fcvtl_effects>(0);
+program FCVTL2 route "FCVTL2" = fp_widen<fcvtl2_effects>(1);
+
+// One narrowed lane of the enclosing `static for`: convert wide lane `lane` of
+// `source` with FPCR rounding, or Arm's fixed round-to-odd when `odd`, and
+// insert it at `position` of `result`.
+fragment narrow_lane(source: value, result: value, position: const, odd: const) {
+    let wide = vec_extract(source, lane) : bits<shl(elem_bits, 1)>;
+    static if odd {
+        let converted = fp_convert_ex(wide) from bits<shl(elem_bits, 1)> to bits<elem_bits> round(static odd);
+    } else {
+        let converted = fp_convert_ex(wide) from bits<shl(elem_bits, 1)> to bits<elem_bits> round(control_reg FPCR);
+    }
+    let result = vec_insert(result, converted, position);
+}
+
+// Low-half narrowing `Vd.<Tn>, Vn.<Tw>` starts from zero, so bits above the
+// active 64-bit result are cleared.
+fragment narrow_low(effects: opaque, odd: const) {
+    let source = read operand 1 : bits<operand_width(1)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. lane_count {
+        expand narrow_lane(source, result, lane, odd);
+    }
+    opaque () = effects(source) : bits<operand_width(1)>;
+    write operand 0 <- result;
+}
+
+// `FCVTN{2}`/`FCVTXN2`. The `2` forms snapshot `Vd` before any write and
+// insert the converted lanes above its preserved low 64 bits, including when
+// `Vd == Vn`.
+template fp_narrow<EFFECTS: opaque>(odd: width, high: width) {
+    static if high {
+        let source = read operand 1 : bits<operand_width(1)>;
+        let result = read operand 0 : bits<operand_width(0)>;
+        static for lane in 0 .. shr(lane_count, 1) {
+            expand narrow_lane(source, result, add(lane, shr(lane_count, 1)), odd);
+        }
+        opaque () = EFFECTS(source) : bits<operand_width(1)>;
+        write operand 0 <- result;
+    } else {
+        expand narrow_low(EFFECTS, odd);
+    }
+    finish fallthrough;
+}
+program FCVTN route "FCVTN" = fp_narrow<fcvtn_effects>(0, 0);
+program FCVTN2 route "FCVTN2" = fp_narrow<fcvtn2_effects>(0, 1);
+program FCVTXN2 route "FCVTXN2" = fp_narrow<fcvtxn2_effects>(1, 1);
+
+// `FCVTXN {Vd.<Tn>, Vn.<Tw> | Sd, Dn}` narrows binary64 to binary32 with
+// round-to-odd. The scalar form clears the full Q destination unless FPCR.NEP
+// merges into the old destination's upper 96 bits; that parent is snapshotted
+// before the FP boundary and the complete result commits only after it
+// succeeds. The scalar slots are pinned to the vector arm's layout.
+pattern FCVTXN {
+    static if is_vector {
+        expand narrow_low(fcvtxn_effects, 1);
+        finish fallthrough;
+    } else {
+        let source = read operand 1 : bits<operand_width(1)>;
+        let control @slot(2) = read reg FPCR : bits<32>;
+        let parent @slot(3) = read decoded operand 0 parent bits<128>;
+        let converted @slot(1) = fp_convert_ex(source) from bits<operand_width(1)> to bits<dst_width> round(static odd);
+        opaque () = fcvtxn_scalar_effects(source) : bits<operand_width(1)>;
+        let nep_shift = const 2 : bits<32>;
+        let nep_wide = binop lshr(control, nep_shift) : bits<32>;
+        let nep = trunc(nep_wide) : bits<1>;
+        let base = const 0 : bits<128>;
+        let base = select(nep, parent, base);
+        let full = vec_insert(base, converted, 0);
+        write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+        finish fallthrough;
+    }
+}
+
+// Fixed-point `#fbits` spelling (`operand_count >= 3`): the scaled conversion
+// is one deterministic architecture primitive taking the scale operand.
+fragment fixed_point(effects: opaque) {
+    let source = read operand 1 : bits<operand_width(1)>;
+    let fbits = read operand 2 : bits<operand_width(2)>;
+    opaque (scaled) = effects(source, fbits) : bits<dst_width>;
+    write operand 0 <- scaled;
+}
+
+// Integer -> floating-point with FPCR rounding (IXC, and OFC for half
+// results). A vector read covers only the active arrangement; the explicit
+// zero-extension clears the Q=0 upper half.
+fragment int_to_fp_packed(sign: signedness, effects: opaque) {
+    let source = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let converted = vec_int_to_fp_ex sign(source) from(elem_bits) lanes(elem_bits, lane_count) round(control_reg FPCR);
+    opaque () = effects(source) : bits<mul(elem_bits, lane_count)>;
+    let full = zext(converted) : bits<operand_width(0)>;
+    write operand 0 <- full;
+}
+
+fragment int_to_fp_scalar(sign: signedness, effects: opaque) {
+    let source = read operand 1 : bits<operand_width(1)>;
+    let converted = int_to_fp_ex sign(source) : bits<dst_width> round(control_reg FPCR);
+    opaque () = effects(source) : bits<operand_width(1)>;
+    write operand 0 <- converted;
+}
+
+template int_to_fp<SIGN: signedness, EFFECTS: opaque, FIXED: opaque>() {
+    static if operand_count >= 3 {
+        expand fixed_point(FIXED);
+        finish fallthrough;
+    } else {
+        static if is_vector {
+            expand int_to_fp_packed(SIGN, EFFECTS);
+            finish fallthrough;
+        } else {
+            expand int_to_fp_scalar(SIGN, EFFECTS);
+            finish fallthrough;
+        }
+    }
+}
+program SCVTF @slots(4) route "SCVTF" = int_to_fp<signed, scvtf_effects, scvtf_fixed>();
+program UCVTF @slots(4) route "UCVTF" = int_to_fp<unsigned, ucvtf_effects, ucvtf_fixed>();
+
+// Floating-point -> integer with an instruction-selected static rounding mode.
+// NaN and out-of-range inputs raise IOC, inexact results IXC, and flushed S/D
+// inputs IDC.
+fragment fp_to_int_packed(sign: signedness, mode: round, effects: opaque) {
+    let source = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let converted = vec_fp_to_int_ex sign(source) from(elem_bits) lanes(elem_bits, lane_count) round(static mode);
+    opaque () = effects(source) : bits<mul(elem_bits, lane_count)>;
+    let full = zext(converted) : bits<operand_width(0)>;
+    write operand 0 <- full;
+}
+
+fragment fp_to_int_scalar(sign: signedness, mode: round, effects: opaque) {
+    let source = read operand 1 : bits<operand_width(1)>;
+    let converted = fp_to_int_ex sign(source) : bits<dst_width> round(static mode);
+    opaque () = effects(source) : bits<operand_width(1)>;
+    write operand 0 <- converted;
+}
+
+template fp_to_int<SIGN: signedness, MODE: round, EFFECTS: opaque>() {
+    static if is_vector {
+        expand fp_to_int_packed(SIGN, MODE, EFFECTS);
+        finish fallthrough;
+    } else {
+        expand fp_to_int_scalar(SIGN, MODE, EFFECTS);
+        finish fallthrough;
+    }
+}
+program FCVTAS @slots(4) route "FCVTAS" = fp_to_int<signed, nearest_away, fcvtas_effects>();
+program FCVTAU @slots(4) route "FCVTAU" = fp_to_int<unsigned, nearest_away, fcvtau_effects>();
+program FCVTNS @slots(4) route "FCVTNS" = fp_to_int<signed, nearest, fcvtns_effects>();
+program FCVTNU @slots(4) route "FCVTNU" = fp_to_int<unsigned, nearest, fcvtnu_effects>();
+program FCVTMS @slots(4) route "FCVTMS" = fp_to_int<signed, down, fcvtms_effects>();
+program FCVTMU @slots(4) route "FCVTMU" = fp_to_int<unsigned, down, fcvtmu_effects>();
+program FCVTPS @slots(4) route "FCVTPS" = fp_to_int<signed, up, fcvtps_effects>();
+program FCVTPU @slots(4) route "FCVTPU" = fp_to_int<unsigned, up, fcvtpu_effects>();
+
+// `FCVTZ{S,U}` also have the fixed-point spelling; unscaled forms round to zero.
+template fp_to_int_fixed<SIGN: signedness, EFFECTS: opaque, FIXED: opaque>() {
+    static if operand_count >= 3 {
+        expand fixed_point(FIXED);
+        finish fallthrough;
+    } else {
+        static if is_vector {
+            expand fp_to_int_packed(SIGN, zero, EFFECTS);
+            finish fallthrough;
+        } else {
+            expand fp_to_int_scalar(SIGN, zero, EFFECTS);
+            finish fallthrough;
+        }
+    }
+}
+program FCVTZS @slots(4) route "FCVTZS" = fp_to_int_fixed<signed, fcvtzs_effects, fcvtzs_fixed>();
+program FCVTZU @slots(4) route "FCVTZU" = fp_to_int_fixed<unsigned, fcvtzu_effects, fcvtzu_fixed>();

@@ -1,0 +1,1338 @@
+language asem 1.0;
+module x86.knc_scalar;
+import "choices.asem";
+
+// Knights Corner (Intel Xeon Phi x100) KNC-VEX vector-mask instructions,
+// mask branches, and the scalar/cache-hint instructions of Appendix A.
+// Reference: Intel Xeon Phi Coprocessor Instruction Set Architecture
+// Reference Manual, 327364-001 (cited as "KNC ISA <page>"). MVEX prefetch and
+// evict forms share their VEX form's row.
+//
+// KNC `k` registers are 16 bits (KNC ISA §6.1). iced reports them as 64-bit
+// registers and the model's k cells are 64 bits wide, so every mask result is
+// computed at 16 bits and written `zext` to the cell: KNC has no upper mask
+// bits and zero is their canonical container value.
+//
+// Every page's 64-bit-mode exception list is decode-level (#UD on any REX/F0/
+// F2/F3/66 prefix or a memory operand where a register is required; the
+// decoder admits neither) plus #NM when CR0.TS=1, the CPU/OS activation fault
+// the coverage audit keeps as the named environmental boundary for every
+// vector-state instruction (see `mxcsr.asem`); no program here re-models it.
+
+// ── Vector mask logic (KNC ISA pp. 79-104) ───────────────────────────────
+
+// k1[15:0] <- Op(k1, k2) (KAND, KANDNR, KOR, KXNOR, KXOR). Operand 0 is the
+// k1 destination and first source, operand 1 is k2.
+template knc_mask_binop<Op: binop>() {
+    let lhs    = read operand 0 : bits<16>;
+    let rhs    = read operand 1 : bits<16>;
+    let narrow = binop Op(lhs, rhs) : bits<16>;
+    let result = zext(narrow) : bits<64>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// KANDN (KNC ISA p. 81): k1 <- ~k1 & k2, i.e. `andnot(k2, k1)`.
+template knc_mask_andn() {
+    let lhs    = read operand 0 : bits<16>;
+    let rhs    = read operand 1 : bits<16>;
+    let narrow = binop andnot(rhs, lhs) : bits<16>;
+    let result = zext(narrow) : bits<64>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// KNOT (KNC ISA p. 97): k1 <- ~k2.
+template knc_mask_not() {
+    let src    = read operand 1 : bits<16>;
+    let narrow = unop not(src) : bits<16>;
+    let result = zext(narrow) : bits<64>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// KMERGE2L1H (KNC ISA p. 91): tmp = k1[15:8]; k1[15:8] = k2[7:0];
+// k1[7:0] = tmp.
+template knc_kmerge2l1h() {
+    let k1     = read operand 0 : bits<16>;
+    let k2     = read operand 1 : bits<16>;
+    let eight  = const 8 : bits<16>;
+    let low    = binop lshr(k1, eight) : bits<16>;
+    let high   = binop shl(k2, eight) : bits<16>;
+    let narrow = binop or(high, low) : bits<16>;
+    let result = zext(narrow) : bits<64>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// KMERGE2L1L (KNC ISA p. 93): k1[15:8] = k2[7:0]; k1[7:0] unchanged.
+template knc_kmerge2l1l() {
+    let k1       = read operand 0 : bits<16>;
+    let k2       = read operand 1 : bits<16>;
+    let eight    = const 8 : bits<16>;
+    let low_mask = const 255 : bits<16>;
+    let low      = binop and(k1, low_mask) : bits<16>;
+    let high     = binop shl(k2, eight) : bits<16>;
+    let narrow   = binop or(high, low) : bits<16>;
+    let result   = zext(narrow) : bits<64>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// KMOV (KNC ISA p. 95): k1 <- k2, k1 <- r32[15:0], or r32 <- zext(k2[15:0]).
+// The 16-bit value is zero-extended to the destination operand: a k cell
+// (64 bits) or r32, whose write zero-extends to the full GPR ("zero-extended
+// to the maximum operand size in the current mode").
+template knc_kmov() {
+    let value   = read operand 1 : bits<16>;
+    let widened = zext(value) : bits<operand_width(0)>;
+    write operand 0 <- widened;
+    finish fallthrough;
+}
+
+// KCONCATH / KCONCATL (KNC ISA pp. 85, 87): TMP[15:0] = k2, TMP[31:16] = k1;
+// r64 <- TMP << 32 (high) or zext(TMP) (low); the rest is zeroed.
+fragment knc_kconcat_pack() -> (packed) {
+    let k1      = read operand 1 : bits<16>;
+    let k2      = read operand 2 : bits<16>;
+    let k1_wide = zext(k1) : bits<64>;
+    let k2_wide = zext(k2) : bits<64>;
+    let sixteen = const 16 : bits<64>;
+    let k1_high = binop shl(k1_wide, sixteen) : bits<64>;
+    let packed  = binop or(k1_high, k2_wide) : bits<64>;
+}
+
+template knc_kconcath() {
+    let packed = knc_kconcat_pack();
+    let thirty_two = const 32 : bits<64>;
+    let result     = binop shl(packed, thirty_two) : bits<64>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template knc_kconcatl() {
+    let packed = knc_kconcat_pack();
+    write operand 0 <- packed;
+    finish fallthrough;
+}
+
+// KEXTRACT (KNC ISA p. 89): k1[15:0] <- r64[imm8[1:0]*16 + 15 : imm8[1:0]*16].
+template knc_kextract() {
+    let source   = read operand 1 : bits<64>;
+    let imm      = read operand 2 : bits<8>;
+    let selector = const 3 : bits<8>;
+    let field    = binop and(imm, selector) : bits<8>;
+    let field64  = zext(field) : bits<64>;
+    let four     = const 4 : bits<64>;
+    let shift    = binop shl(field64, four) : bits<64>;
+    let shifted  = binop lshr(source, shift) : bits<64>;
+    let narrow   = trunc(shifted) : bits<16>;
+    let result   = zext(narrow) : bits<64>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// KORTEST (KNC ISA p. 101): ZF <- (k1 | k2) == 0, CF <- (k1 | k2) == 0xFFFF;
+// OF, SF, AF and PF are cleared.
+template knc_kortest() {
+    let lhs      = read operand 0 : bits<16>;
+    let rhs      = read operand 1 : bits<16>;
+    let joined   = binop or(lhs, rhs) : bits<16>;
+    let zeroes   = const 0 : bits<16>;
+    let zf_bit   = cmp eq(joined, zeroes);
+    let all_ones = const 65535 : bits<16>;
+    let cf_bit   = cmp eq(joined, all_ones);
+    flags {
+        zero  <- zf_bit;
+        carry <- cf_bit;
+        rest  <- 0;
+    }
+    finish fallthrough;
+}
+
+program KNC_KAND       route "KNC_KAND"       = knc_mask_binop<and>();
+program KNC_KANDN      route "KNC_KANDN"      = knc_mask_andn();
+// KANDNR (KNC ISA p. 83): k1 <- ~k2 & k1 = andnot(k1, k2).
+program KNC_KANDNR     route "KNC_KANDNR"     = knc_mask_binop<andnot>();
+program KNC_KNOT       route "KNC_KNOT"       = knc_mask_not();
+program KNC_KOR        route "KNC_KOR"        = knc_mask_binop<or>();
+program KNC_KXNOR      route "KNC_KXNOR"      = knc_mask_binop<xnor>();
+program KNC_KXOR       route "KNC_KXOR"       = knc_mask_binop<xor>();
+program KNC_KMERGE2L1H route "KNC_KMERGE2L1H" = knc_kmerge2l1h();
+program KNC_KMERGE2L1L route "KNC_KMERGE2L1L" = knc_kmerge2l1l();
+program KNC_KMOV       route "KNC_KMOV"       = knc_kmov();
+program KNC_KCONCATH   route "KNC_KCONCATH"   = knc_kconcath();
+program KNC_KCONCATL   route "KNC_KCONCATL"   = knc_kconcatl();
+program KNC_KEXTRACT   route "KNC_KEXTRACT"   = knc_kextract();
+program KNC_KORTEST    route "KNC_KORTEST"    = knc_kortest();
+
+// ── Mask branches (KNC ISA pp. 73-77) ────────────────────────────────────
+// JKZD / JKNZD k1, rel8|rel32: if k1[15:0] ==/!= 0, RIP <- RIP + SignExtend
+// (rel); otherwise fall through. The operand size is fixed at 64 bits (KNC is
+// 64-bit only), so the relative target is the decoder's near-branch target,
+// exactly as Jcc consumes it (`near_branch.asem`). As for every near transfer
+// the non-canonical-target #GP(0) is the descriptor/addressing facet the
+// control target itself carries; the not-taken edge is the fallthrough the
+// conditional terminal supplies.
+template knc_jkzd() {
+    let k = read operand 0 : bits<16>;
+    let zero = const 0 : bits<16>;
+    let taken = cmp eq(k, zero);
+    branch taken to direct(imm_of_operand(1));
+}
+
+template knc_jknzd() {
+    let k = read operand 0 : bits<16>;
+    let zero = const 0 : bits<16>;
+    let taken = cmp ne(k, zero);
+    branch taken to direct(imm_of_operand(1));
+}
+
+program KNC_JKZD route "KNC_JKZD"  = knc_jkzd();
+program KNC_JKNZD route "KNC_JKNZD" = knc_jknzd();
+
+// ── Bit counts (KNC ISA Appendix A: LZCNT, POPCNT, TZCNT, TZCNTI) ────────
+// Register-only (a memory source is #UD). Unlike the SDM's LZCNT/TZCNT, the
+// KNC pages define every arithmetic flag: ZF reports a zero *result*, CF a
+// zero source (TZCNTI: no set bit at or above the start index), and PF, OF,
+// AF and SF are cleared.
+
+// LZCNT (KNC ISA A, "LZCNT - Leading Zero Count"): DEST = number of leading
+// zero bits (OSIZE for a zero source); CF = (DEST == OSIZE), ZF = (DEST == 0).
+// TZCNT ("TZCNT - Trailing Zero Count"): DEST = index of the least significant
+// set bit (OSIZE for a zero source); CF = (SRC == 0), ZF from the result.
+template knc_count<Op: unop>() {
+    let source      = read operand 1 : bits<operand_width(0)>;
+    let result      = unop Op(source) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    let zero        = const 0 : bits<operand_width(0)>;
+    let source_zero = cmp eq(source, zero);
+    let result_zero = cmp eq(result, zero);
+    flags {
+        zero      <- result_zero;
+        carry     <- source_zero;
+        overflow  <- 0;
+        sign      <- 0;
+        parity    <- 0;
+        aux_carry <- 0;
+    }
+    finish fallthrough;
+}
+
+// POPCNT ("POPCNT - Return the Count of Number of Bits Set to 1"): ZF is set
+// for a zero source (the only zero-count input); OF, SF, AF, CF, PF cleared.
+template knc_popcnt() {
+    let source      = read operand 1 : bits<operand_width(0)>;
+    let result      = unop popcnt(source) : bits<operand_width(0)>;
+    write operand 0 <- result;
+    let zero        = const 0 : bits<operand_width(0)>;
+    let source_zero = cmp eq(source, zero);
+    flags {
+        zero      <- source_zero;
+        carry     <- 0;
+        overflow  <- 0;
+        sign      <- 0;
+        aux_carry <- 0;
+        parity    <- 0;
+    }
+    finish fallthrough;
+}
+
+// TZCNTI ("TZCNTI - Initialized Trailing Zero Count"): DEST is a signed start
+// offset; index = 0 when DEST < 0, else DEST + 1 (no overflow: the comparison
+// is mathematical, so DEST >= OSIZE - 1 means index > OSIZE - 1). If index >
+// OSIZE - 1 or SRC[OSIZE-1:index] == 0, DEST = OSIZE and CF = 1; otherwise DEST
+// is the index of the least significant set bit at or above `index` and
+// CF = 0. ZF from the result (only a negative DEST with SRC[0] set gives 0).
+// The search is `ctz(SRC & (~0 << index))`, which is OSIZE for an empty range.
+template knc_tzcnti() {
+    let start      = read operand 0 : bits<operand_width(0)>;
+    let source     = read operand 1 : bits<operand_width(0)>;
+    let zero       = const 0 : bits<operand_width(0)>;
+    let one        = const 1 : bits<operand_width(0)>;
+    let last_bit   = const sub(operand_width(0), 1) : bits<operand_width(0)>;
+    let size       = const operand_width(0) : bits<operand_width(0)>;
+    let negative   = cmp slt(start, zero);
+    let beyond     = cmp sge(start, last_bit);
+    let next       = binop add(start, one) : bits<operand_width(0)>;
+    let from_dest  = select(beyond, zero, next);
+    let index      = select(negative, zero, from_dest);
+    // index <= OSIZE - 1 already (DEST >= OSIZE - 1 selected 0 above); the
+    // mask is the identity on it and makes the shift count provably in range.
+    let count      = binop and(index, last_bit) : bits<operand_width(0)>;
+    let all_ones   = unop not(zero) : bits<operand_width(0)>;
+    let range_mask = binop shl(all_ones, count) : bits<operand_width(0)>;
+    let in_range   = binop and(source, range_mask) : bits<operand_width(0)>;
+    let found      = unop ctz(in_range) : bits<operand_width(0)>;
+    let result     = select(beyond, size, found);
+    write operand 0 <- result;
+    let none_found  = cmp eq(result, size);
+    let result_zero = cmp eq(result, zero);
+    flags {
+        zero      <- result_zero;
+        carry     <- none_found;
+        overflow  <- 0;
+        sign      <- 0;
+        parity    <- 0;
+        aux_carry <- 0;
+    }
+    finish fallthrough;
+}
+
+program KNC_LZCNT  route "KNC_LZCNT"  = knc_count<clz>();
+program KNC_TZCNT  route "KNC_TZCNT"  = knc_count<ctz>();
+program KNC_POPCNT route "KNC_POPCNT" = knc_popcnt();
+program KNC_TZCNTI route "KNC_TZCNTI" = knc_tzcnti();
+
+// ── Cache hints (KNC ISA Appendix A: VPREFETCH*, CLEVICT0/1) ────────────
+// Each is a performance hint that "may be dropped or specify invalid
+// addresses without causing problems or memory related faults": a cache-
+// policy event on the operand's linear address that carries no data and
+// never faults. The identity records the manual's hint-equivalence table
+// (cache level L1/L2, non-temporal, exclusive/RFO). The MVEX forms use
+// disp8*64 addressing, which the decoder applies to the effective address;
+// they carry no write mask, conversion or broadcast to honour, and MVEX.EH
+// adds nothing to an access that is itself only a hint.
+
+// VPREFETCH0: L1, temporal, shared.
+opaque intrinsic knc_vprefetch0 {
+    identity: "x86.knc.vprefetch0.l1";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: prefetch;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: never;
+        }
+    };
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// VPREFETCHNTA: L1, non-temporal, shared.
+opaque intrinsic knc_vprefetchnta {
+    identity: "x86.knc.vprefetchnta.l1_nontemporal";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: prefetch;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: never;
+        }
+    };
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// VPREFETCH1: L2, temporal, shared.
+opaque intrinsic knc_vprefetch1 {
+    identity: "x86.knc.vprefetch1.l2";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: prefetch;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: never;
+        }
+    };
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// VPREFETCH2: L2, non-temporal, shared.
+opaque intrinsic knc_vprefetch2 {
+    identity: "x86.knc.vprefetch2.l2_nontemporal";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: prefetch;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: never;
+        }
+    };
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// VPREFETCHE0: L1, temporal, exclusive (RFO; sets the TLB A bit, not D).
+opaque intrinsic knc_vprefetche0 {
+    identity: "x86.knc.vprefetche0.l1_exclusive";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: prefetch;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: never;
+        }
+    };
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// VPREFETCHENTA: L1, non-temporal, exclusive.
+opaque intrinsic knc_vprefetchenta {
+    identity: "x86.knc.vprefetchenta.l1_nontemporal_exclusive";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: prefetch;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: never;
+        }
+    };
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// VPREFETCHE1: L2, temporal, exclusive.
+opaque intrinsic knc_vprefetche1 {
+    identity: "x86.knc.vprefetche1.l2_exclusive";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: prefetch;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: never;
+        }
+    };
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// VPREFETCHE2: L2, non-temporal, exclusive.
+opaque intrinsic knc_vprefetche2 {
+    identity: "x86.knc.vprefetche2.l2_nontemporal_exclusive";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: prefetch;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: never;
+        }
+    };
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// CLEVICT0: invalidate the line from L1 (writing it back down the hierarchy if
+// dirty), not broadcast across the coherence domain; never faults.
+opaque intrinsic knc_clevict0 {
+    identity: "x86.knc.clevict0.l1";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: cache_maintenance;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: never;
+        }
+    };
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// CLEVICT1: the same eviction from L2.
+opaque intrinsic knc_clevict1 {
+    identity: "x86.knc.clevict1.l2";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(0);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: unknown;
+            endian: unknown;
+            class: cache_maintenance;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: never;
+        }
+    };
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+pattern KNC_VPREFETCH0 {
+    let address = effective_address operand 0;
+    opaque () = knc_vprefetch0(address) : bits<1>;
+    finish fallthrough;
+}
+
+pattern KNC_VPREFETCHNTA {
+    let address = effective_address operand 0;
+    opaque () = knc_vprefetchnta(address) : bits<1>;
+    finish fallthrough;
+}
+
+pattern KNC_VPREFETCH1 {
+    let address = effective_address operand 0;
+    opaque () = knc_vprefetch1(address) : bits<1>;
+    finish fallthrough;
+}
+
+pattern KNC_VPREFETCH2 {
+    let address = effective_address operand 0;
+    opaque () = knc_vprefetch2(address) : bits<1>;
+    finish fallthrough;
+}
+
+pattern KNC_VPREFETCHE0 {
+    let address = effective_address operand 0;
+    opaque () = knc_vprefetche0(address) : bits<1>;
+    finish fallthrough;
+}
+
+pattern KNC_VPREFETCHENTA {
+    let address = effective_address operand 0;
+    opaque () = knc_vprefetchenta(address) : bits<1>;
+    finish fallthrough;
+}
+
+pattern KNC_VPREFETCHE1 {
+    let address = effective_address operand 0;
+    opaque () = knc_vprefetche1(address) : bits<1>;
+    finish fallthrough;
+}
+
+pattern KNC_VPREFETCHE2 {
+    let address = effective_address operand 0;
+    opaque () = knc_vprefetche2(address) : bits<1>;
+    finish fallthrough;
+}
+
+pattern KNC_CLEVICT0 {
+    let address = effective_address operand 0;
+    opaque () = knc_clevict0(address) : bits<1>;
+    finish fallthrough;
+}
+
+pattern KNC_CLEVICT1 {
+    let address = effective_address operand 0;
+    opaque () = knc_clevict1(address) : bits<1>;
+    finish fallthrough;
+}
+
+// ── Thread delay and performance-monitor filter (KNC ISA Appendix A) ─────
+
+// DELAY r32/r64 ("DELAY - Stall Thread"): stop fetching/issuing the current
+// thread for min(SRC, 2^32 - 1) clocks, or until NMI/SMI/debug/machine-check/
+// INIT/RESET/BINIT# or any interrupt; may execute as a NOP. Only timing
+// changes: no register, flag or memory effect and no fault in 64-bit mode, so
+// the boundary is the external thread-scheduling event with the unsigned
+// cycle count (r32 zero-extended) as its single input.
+opaque intrinsic knc_delay {
+    identity: "x86.knc.delay";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// SPFLT r32/r64 ("SPFLT - Set performance monitor filtering mask"):
+// PERF_SPFLT_CTRL[63] (USR_PREF, MSR 2Ch, per thread) <- SRC[0]; the
+// CNTR_x_SPFLT_EN bits are untouched. MSR state is outside the model, so the
+// write is the external boundary with SRC[0] as its single input. No flags.
+opaque intrinsic knc_spflt {
+    identity: "x86.knc.spflt.perf_spflt_ctrl_usr_pref";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// SPFLT "#UD If processor model does not implement SPFLT" (it is "a model
+// specific instruction and is not part of Intel Architecture"): whether this
+// machine implements it is a machine-profile implementation-defined choice
+// (key 9150), checked before the MSR write.
+fault UD_SPFLT = "#UD" trigger undefined class fault;
+
+fragment knc_scalar_source() -> (source) {
+    static if operand_width(0) >= 64 {
+        let source = read operand 0 : bits<64>;
+    } else {
+        let source_low = read operand 0 : bits<32>;
+        let source = zext(source_low) : bits<64>;
+    }
+}
+
+template knc_delay_thread() {
+    let source = knc_scalar_source();
+    opaque () = knc_delay(source) : bits<1>;
+    finish fallthrough;
+}
+
+template knc_set_perf_filter() {
+    let source = knc_scalar_source();
+    let implemented = choose KNC_PERF_FILTER_IMPLEMENTED;
+    let one         = const 1 : bits<1>;
+    let missing     = binop xor(implemented, one) : bits<1>;
+    fault UD_SPFLT when missing;
+    let usr_pref    = trunc(source) : bits<1>;
+    opaque () = knc_spflt(usr_pref) : bits<1>;
+    finish fallthrough;
+}
+
+program KNC_DELAY route "KNC_DELAY" = knc_delay_thread();
+program KNC_SPFLT route "KNC_SPFLT" = knc_set_perf_filter();
+
+// ── Machine-code forms (KNC; 64-bit only, 16-bit k write masks, no {z}) ──
+// Each form's `mvex` fields list the MVEX.SSS memory conversions it admits
+// (with the width of the memory access each performs), its register
+// swizzles, and what MVEX.EH means on memory (KNC ISA reference, MVEX
+// SSS/EH tables); the programs select the transform from the decoded
+// instruction.
+
+form KNC_JKZD_KR_REL8_64 for KNC_JKZD {
+    decoder "VEX_KNC_Jkzd_kr_rel8_64";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 read reg mask : bits<16>;
+    operand 1 read rel any : bits<8>;
+}
+form KNC_JKNZD_KR_REL8_64 for KNC_JKNZD {
+    decoder "VEX_KNC_Jknzd_kr_rel8_64";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 read reg mask : bits<16>;
+    operand 1 read rel any : bits<8>;
+}
+form KNC_KAND_KR_KR for KNC_KAND {
+    decoder "VEX_KNC_Kand_kr_kr";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg mask : bits<16>;
+    operand 1 read reg mask : bits<16>;
+}
+form KNC_KANDN_KR_KR for KNC_KANDN {
+    decoder "VEX_KNC_Kandn_kr_kr";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg mask : bits<16>;
+    operand 1 read reg mask : bits<16>;
+}
+form KNC_KANDNR_KR_KR for KNC_KANDNR {
+    decoder "VEX_KNC_Kandnr_kr_kr";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg mask : bits<16>;
+    operand 1 read reg mask : bits<16>;
+}
+form KNC_KNOT_KR_KR for KNC_KNOT {
+    decoder "VEX_KNC_Knot_kr_kr";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 write reg mask : bits<16>;
+    operand 1 read reg mask : bits<16>;
+}
+form KNC_KOR_KR_KR for KNC_KOR {
+    decoder "VEX_KNC_Kor_kr_kr";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg mask : bits<16>;
+    operand 1 read reg mask : bits<16>;
+}
+form KNC_KXNOR_KR_KR for KNC_KXNOR {
+    decoder "VEX_KNC_Kxnor_kr_kr";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg mask : bits<16>;
+    operand 1 read reg mask : bits<16>;
+}
+form KNC_KXOR_KR_KR for KNC_KXOR {
+    decoder "VEX_KNC_Kxor_kr_kr";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg mask : bits<16>;
+    operand 1 read reg mask : bits<16>;
+}
+form KNC_KMERGE2L1H_KR_KR for KNC_KMERGE2L1H {
+    decoder "VEX_KNC_Kmerge2l1h_kr_kr";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg mask : bits<16>;
+    operand 1 read reg mask : bits<16>;
+}
+form KNC_KMERGE2L1L_KR_KR for KNC_KMERGE2L1L {
+    decoder "VEX_KNC_Kmerge2l1l_kr_kr";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg mask : bits<16>;
+    operand 1 read reg mask : bits<16>;
+}
+form KNC_JKZD_KR_REL32_64 for KNC_JKZD {
+    decoder "VEX_KNC_Jkzd_kr_rel32_64";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 read reg mask : bits<16>;
+    operand 1 read rel any : bits<32>;
+}
+form KNC_JKNZD_KR_REL32_64 for KNC_JKNZD {
+    decoder "VEX_KNC_Jknzd_kr_rel32_64";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 read reg mask : bits<16>;
+    operand 1 read rel any : bits<32>;
+}
+form KNC_KMOV_KR_KR for KNC_KMOV {
+    decoder "VEX_KNC_Kmov_kr_kr";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 write reg mask : bits<16>;
+    operand 1 read reg mask : bits<16>;
+}
+form KNC_KMOV_KR_R32 for KNC_KMOV {
+    decoder "VEX_KNC_Kmov_kr_r32";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 write reg mask : bits<16>;
+    operand 1 read reg gpr : bits<32> value truncate to bits<16>;
+}
+form KNC_KMOV_R32_KR for KNC_KMOV {
+    decoder "VEX_KNC_Kmov_r32_kr";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg mask : bits<16>;
+}
+form KNC_KCONCATH_R64_KR_KR for KNC_KCONCATH {
+    decoder "VEX_KNC_Kconcath_r64_kr_kr";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read reg mask : bits<16>;
+    operand 2 read reg mask : bits<16>;
+}
+form KNC_KCONCATL_R64_KR_KR for KNC_KCONCATL {
+    decoder "VEX_KNC_Kconcatl_r64_kr_kr";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read reg mask : bits<16>;
+    operand 2 read reg mask : bits<16>;
+}
+form KNC_KORTEST_KR_KR for KNC_KORTEST {
+    decoder "VEX_KNC_Kortest_kr_kr";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 read reg mask : bits<16>;
+    operand 1 read reg mask : bits<16>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+}
+form KNC_DELAY_R32 for KNC_DELAY {
+    decoder "VEX_KNC_Delay_r32";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 read reg gpr : bits<32>;
+}
+form KNC_DELAY_R64 for KNC_DELAY {
+    decoder "VEX_KNC_Delay_r64";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 read reg gpr : bits<64>;
+}
+form KNC_SPFLT_R32 for KNC_SPFLT {
+    decoder "VEX_KNC_Spflt_r32";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 read reg gpr : bits<32>;
+}
+form KNC_SPFLT_R64 for KNC_SPFLT {
+    decoder "VEX_KNC_Spflt_r64";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 read reg gpr : bits<64>;
+}
+form KNC_POPCNT_R32_R32 for KNC_POPCNT {
+    decoder "VEX_KNC_Popcnt_r32_r32";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg gpr : bits<32>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+}
+form KNC_POPCNT_R64_R64 for KNC_POPCNT {
+    decoder "VEX_KNC_Popcnt_r64_r64";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+}
+form KNC_TZCNT_R32_R32 for KNC_TZCNT {
+    decoder "VEX_KNC_Tzcnt_r32_r32";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg gpr : bits<32>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+}
+form KNC_TZCNT_R64_R64 for KNC_TZCNT {
+    decoder "VEX_KNC_Tzcnt_r64_r64";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+}
+form KNC_TZCNTI_R32_R32 for KNC_TZCNTI {
+    decoder "VEX_KNC_Tzcnti_r32_r32";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg gpr : bits<32>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+}
+form KNC_TZCNTI_R64_R64 for KNC_TZCNTI {
+    decoder "VEX_KNC_Tzcnti_r64_r64";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+}
+form KNC_LZCNT_R32_R32 for KNC_LZCNT {
+    decoder "VEX_KNC_Lzcnt_r32_r32";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg gpr : bits<32>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+}
+form KNC_LZCNT_R64_R64 for KNC_LZCNT {
+    decoder "VEX_KNC_Lzcnt_r64_r64";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+}
+form KNC_KEXTRACT_KR_R64_IMM8 for KNC_KEXTRACT {
+    decoder "VEX_KNC_Kextract_kr_r64_imm8";
+    family vex;
+    modes(64);
+    features(knc);
+    operand 0 write reg mask : bits<16>;
+    operand 1 read reg gpr : bits<64>;
+    operand 2 read imm any : bits<8>;
+}
+
+// ── Cache-hint forms (VEX m8 and MVEX m encodings) ──
+form KNC_VPREFETCHNTA_M8 for KNC_VPREFETCHNTA {
+    decoder "VEX_KNC_Vprefetchnta_m8";
+    family vex;
+    modes(64);
+    features(knc);
+    lowering prefetch;
+    operand 0 read mem any : bits<8>;
+}
+form KNC_VPREFETCH0_M8 for KNC_VPREFETCH0 {
+    decoder "VEX_KNC_Vprefetch0_m8";
+    family vex;
+    modes(64);
+    features(knc);
+    lowering prefetch;
+    operand 0 read mem any : bits<8>;
+}
+form KNC_VPREFETCH1_M8 for KNC_VPREFETCH1 {
+    decoder "VEX_KNC_Vprefetch1_m8";
+    family vex;
+    modes(64);
+    features(knc);
+    lowering prefetch;
+    operand 0 read mem any : bits<8>;
+}
+form KNC_VPREFETCH2_M8 for KNC_VPREFETCH2 {
+    decoder "VEX_KNC_Vprefetch2_m8";
+    family vex;
+    modes(64);
+    features(knc);
+    lowering prefetch;
+    operand 0 read mem any : bits<8>;
+}
+form KNC_VPREFETCHENTA_M8 for KNC_VPREFETCHENTA {
+    decoder "VEX_KNC_Vprefetchenta_m8";
+    family vex;
+    modes(64);
+    features(knc);
+    lowering prefetch;
+    operand 0 read mem any : bits<8>;
+}
+form KNC_VPREFETCHE0_M8 for KNC_VPREFETCHE0 {
+    decoder "VEX_KNC_Vprefetche0_m8";
+    family vex;
+    modes(64);
+    features(knc);
+    lowering prefetch;
+    operand 0 read mem any : bits<8>;
+}
+form KNC_VPREFETCHE1_M8 for KNC_VPREFETCHE1 {
+    decoder "VEX_KNC_Vprefetche1_m8";
+    family vex;
+    modes(64);
+    features(knc);
+    lowering prefetch;
+    operand 0 read mem any : bits<8>;
+}
+form KNC_VPREFETCHE2_M8 for KNC_VPREFETCHE2 {
+    decoder "VEX_KNC_Vprefetche2_m8";
+    family vex;
+    modes(64);
+    features(knc);
+    lowering prefetch;
+    operand 0 read mem any : bits<8>;
+}
+form KNC_CLEVICT1_M8 for KNC_CLEVICT1 {
+    decoder "VEX_KNC_Clevict1_m8";
+    family vex;
+    modes(64);
+    features(knc);
+    lowering cache_flush;
+    operand 0 read mem any : bits<8>;
+}
+form KNC_CLEVICT0_M8 for KNC_CLEVICT0 {
+    decoder "VEX_KNC_Clevict0_m8";
+    family vex;
+    modes(64);
+    features(knc);
+    lowering cache_flush;
+    operand 0 read mem any : bits<8>;
+}
+form KNC_MVEX_VPREFETCHNTA_M for KNC_VPREFETCHNTA {
+    decoder "MVEX_Vprefetchnta_m";
+    family mvex;
+    modes(64);
+    features(knc);
+    lowering prefetch;
+    operand 0 read mem any : bits<8>;
+    mvex operand 0 convert(none bits<8>);
+    mvex eviction_hint ignored;
+}
+form KNC_MVEX_VPREFETCH0_M for KNC_VPREFETCH0 {
+    decoder "MVEX_Vprefetch0_m";
+    family mvex;
+    modes(64);
+    features(knc);
+    lowering prefetch;
+    operand 0 read mem any : bits<8>;
+    mvex operand 0 convert(none bits<8>);
+    mvex eviction_hint ignored;
+}
+form KNC_MVEX_VPREFETCH1_M for KNC_VPREFETCH1 {
+    decoder "MVEX_Vprefetch1_m";
+    family mvex;
+    modes(64);
+    features(knc);
+    lowering prefetch;
+    operand 0 read mem any : bits<8>;
+    mvex operand 0 convert(none bits<8>);
+    mvex eviction_hint ignored;
+}
+form KNC_MVEX_VPREFETCH2_M for KNC_VPREFETCH2 {
+    decoder "MVEX_Vprefetch2_m";
+    family mvex;
+    modes(64);
+    features(knc);
+    lowering prefetch;
+    operand 0 read mem any : bits<8>;
+    mvex operand 0 convert(none bits<8>);
+    mvex eviction_hint ignored;
+}
+form KNC_MVEX_VPREFETCHENTA_M for KNC_VPREFETCHENTA {
+    decoder "MVEX_Vprefetchenta_m";
+    family mvex;
+    modes(64);
+    features(knc);
+    lowering prefetch;
+    operand 0 read mem any : bits<8>;
+    mvex operand 0 convert(none bits<8>);
+    mvex eviction_hint ignored;
+}
+form KNC_MVEX_VPREFETCHE0_M for KNC_VPREFETCHE0 {
+    decoder "MVEX_Vprefetche0_m";
+    family mvex;
+    modes(64);
+    features(knc);
+    lowering prefetch;
+    operand 0 read mem any : bits<8>;
+    mvex operand 0 convert(none bits<8>);
+    mvex eviction_hint ignored;
+}
+form KNC_MVEX_VPREFETCHE1_M for KNC_VPREFETCHE1 {
+    decoder "MVEX_Vprefetche1_m";
+    family mvex;
+    modes(64);
+    features(knc);
+    lowering prefetch;
+    operand 0 read mem any : bits<8>;
+    mvex operand 0 convert(none bits<8>);
+    mvex eviction_hint ignored;
+}
+form KNC_MVEX_VPREFETCHE2_M for KNC_VPREFETCHE2 {
+    decoder "MVEX_Vprefetche2_m";
+    family mvex;
+    modes(64);
+    features(knc);
+    lowering prefetch;
+    operand 0 read mem any : bits<8>;
+    mvex operand 0 convert(none bits<8>);
+    mvex eviction_hint ignored;
+}
+form KNC_MVEX_CLEVICT1_M for KNC_CLEVICT1 {
+    decoder "MVEX_Clevict1_m";
+    family mvex;
+    modes(64);
+    features(knc);
+    lowering cache_flush;
+    operand 0 read mem any : bits<8>;
+    mvex operand 0 convert(none bits<8>);
+    mvex eviction_hint ignored;
+}
+form KNC_MVEX_CLEVICT0_M for KNC_CLEVICT0 {
+    decoder "MVEX_Clevict0_m";
+    family mvex;
+    modes(64);
+    features(knc);
+    lowering cache_flush;
+    operand 0 read mem any : bits<8>;
+    mvex operand 0 convert(none bits<8>);
+    mvex eviction_hint ignored;
+}

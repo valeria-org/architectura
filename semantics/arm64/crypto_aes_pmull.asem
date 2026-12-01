@@ -1,0 +1,216 @@
+language asem 1.0;
+module arm64.crypto_aes_pmull;
+
+// AArch64 PMULL/PMULL2 and AES round primitives (FEAT_PMULL, FEAT_AES). This
+// file is the authoritative semantics; dispatch uses the generated
+// `archsem-arm64/src/programs/crypto_aes_pmull.rs`.
+
+// PMULL/PMULL2 Vd, Vn, Vm : GF(2) carry-less (polynomial) multiply, widened
+// from `elem_bits/2`-bit lanes to `elem_bits`-bit lanes, accumulated by
+// shift-and-xor (no table lookup): outer loop over `lane_count` output lanes,
+// inner loop over `elem_bits/2` bits building the carry-less product bit by
+// bit via `(op2<<i) & (0 - ((op1>>i)&1))`, xor'd into the running result.
+// PMULL takes lane index `lane` directly (part 0 / low half); PMULL2 offsets
+// by `lane_count` (part 1 / high half).
+template pmull(high: width) {
+    let vn = read operand 1 : bits<128>;
+    let vm = read operand 2 : bits<128>;
+    let acc = const 0 : bits<128>;
+    let one = const 1 : bits<elem_bits>;
+    let zero = const 0 : bits<elem_bits>;
+    static for lane in 0 .. lane_count {
+        static if high {
+            let n_half = vec_extract(vn, add(lane, lane_count)) : bits<shr(elem_bits, 1)>;
+            let m_half = vec_extract(vm, add(lane, lane_count)) : bits<shr(elem_bits, 1)>;
+        } else {
+            let n_half = vec_extract(vn, add(lane, 0)) : bits<shr(elem_bits, 1)>;
+            let m_half = vec_extract(vm, add(lane, 0)) : bits<shr(elem_bits, 1)>;
+        }
+        let selector = zext(n_half) : bits<elem_bits>;
+        let multiplicand = zext(m_half) : bits<elem_bits>;
+        let product = const 0 : bits<elem_bits>;
+        static for i in 0 .. shr(elem_bits, 1) {
+            let bit_index = const i : bits<elem_bits>;
+            let shifted = binop shl(multiplicand, bit_index) : bits<elem_bits>;
+            let selected = binop lshr(selector, bit_index) : bits<elem_bits>;
+            let bit = binop and(selected, one) : bits<elem_bits>;
+            let mask = binop sub(zero, bit) : bits<elem_bits>;
+            let term = binop and(shifted, mask) : bits<elem_bits>;
+            let product = binop xor(product, term) : bits<elem_bits>;
+        }
+        let acc = vec_insert(acc, product, lane);
+    }
+    write operand 0 <- acc;
+    finish fallthrough;
+}
+program PMULL route "PMULL" = pmull(0);
+program PMULL2 route "PMULL2" = pmull(1);
+
+// AESE Vd, Vn : Vd = AESSubBytes(AESShiftRows(Vd EOR Vn)).
+// AESD Vd, Vn : Vd = AESInvSubBytes(AESInvShiftRows(Vd EOR Vn)).
+// Both are 128-bit only; op0 = Vd (read and written), op1 = Vn. After
+// AddRoundKey, result byte i is the (inverse) S-box image of byte
+// shift_rows[i] (or inv_shift_rows[i]) of the mixed state. No MixColumns and
+// no trailing key XOR.
+table shift_rows : bits<8> = { 0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11 };
+table inv_shift_rows : bits<8> = { 0, 13, 10, 7, 4, 1, 14, 11, 8, 5, 2, 15, 12, 9, 6, 3 };
+
+template aes_substitute(inverse: width) {
+    let state = read operand 0 : bits<128>;
+    let round_key = read operand 1 : bits<128>;
+    let mixed = binop xor(state, round_key) : bits<128>;
+    let result = const 0 : bits<128>;
+    static for i in {0 .. 16} {
+        static if inverse {
+            let byte = vec_extract(mixed, inv_shift_rows[i]) : bits<8>;
+            let substituted = lut aes_inv_sbox(byte) : bits<8>;
+        } else {
+            let byte = vec_extract(mixed, shift_rows[i]) : bits<8>;
+            let substituted = lut aes_sbox(byte) : bits<8>;
+        }
+        let result = vec_insert(result, substituted, i);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+program AESE route "AESE" = aes_substitute(0);
+program AESD route "AESD" = aes_substitute(1);
+
+// xtime: multiply a byte by x in GF(2^8),
+// (a << 1) ^ (0x1B & (0 - (a >> 7))). `zero`/`one`/`seven`/`reduction` are
+// the caller's 0, 1, 7 and 0x1B byte constants.
+fragment xtime(a: bits<8>, zero: bits<8>, one: bits<8>, seven: bits<8>, reduction: bits<8>) -> (out) {
+    let high_bit = binop lshr(a, seven) : bits<8>;
+    let carry_mask = binop sub(zero, high_bit) : bits<8>;
+    let out = binop shl(a, one) : bits<8>;
+    let reduce = binop and(reduction, carry_mask) : bits<8>;
+    let out = binop xor(out, reduce) : bits<8>;
+}
+
+// AESMC Vd, Vn : Vd = AESMixColumns(Vn). op0=Vd(w), op1=Vn(r). 128-bit only.
+// Per-byte xtime(a) = (a<<1) ^ (0x1B & (0 - (a>>7))) builds an `x2` vector,
+// then each output column c is a fixed xor combination of the 4 source bytes
+// and the 4 `x2` bytes of that column:
+//   out0 = x2_0^x2_1^s1^s2^s3 ; out1 = s0^x2_1^x2_2^s2^s3 ;
+//   out2 = s0^s1^x2_2^x2_3^s3 ; out3 = x2_0^s0^s1^s2^x2_3.
+pattern AESMC {
+    let source = read operand 1 : bits<128>;
+    let zero = const 0 : bits<8>;
+    let one = const 1 : bits<8>;
+    let seven = const 7 : bits<8>;
+    let reduction = const 27 : bits<8>;
+    let doubled = const 0 : bits<128>;
+    static for lane in 0 .. 16 {
+        let byte = vec_extract(source, lane) : bits<8>;
+        expand xtime(byte, zero, one, seven, reduction) -> (x2);
+        let doubled = vec_insert(doubled, x2, lane);
+    }
+    let result = const 0 : bits<128>;
+    static for lane in 0 .. 4 {
+        let b0 = vec_extract(source, add(mul(lane, 4), 0)) : bits<8>;
+        let b1 = vec_extract(source, add(mul(lane, 4), 1)) : bits<8>;
+        let b2 = vec_extract(source, add(mul(lane, 4), 2)) : bits<8>;
+        let b3 = vec_extract(source, add(mul(lane, 4), 3)) : bits<8>;
+        let d0 = vec_extract(doubled, add(mul(lane, 4), 0)) : bits<8>;
+        let d1 = vec_extract(doubled, add(mul(lane, 4), 1)) : bits<8>;
+        let d2 = vec_extract(doubled, add(mul(lane, 4), 2)) : bits<8>;
+        let d3 = vec_extract(doubled, add(mul(lane, 4), 3)) : bits<8>;
+        let mixed = binop xor(d0, d1) : bits<8>;
+        let mixed = binop xor(mixed, b1) : bits<8>;
+        let mixed = binop xor(mixed, b2) : bits<8>;
+        let mixed = binop xor(mixed, b3) : bits<8>;
+        let result = vec_insert(result, mixed, add(mul(lane, 4), 0));
+        let mixed = binop xor(b0, d1) : bits<8>;
+        let mixed = binop xor(mixed, d2) : bits<8>;
+        let mixed = binop xor(mixed, b2) : bits<8>;
+        let mixed = binop xor(mixed, b3) : bits<8>;
+        let result = vec_insert(result, mixed, add(mul(lane, 4), 1));
+        let mixed = binop xor(b0, b1) : bits<8>;
+        let mixed = binop xor(mixed, d2) : bits<8>;
+        let mixed = binop xor(mixed, d3) : bits<8>;
+        let mixed = binop xor(mixed, b3) : bits<8>;
+        let result = vec_insert(result, mixed, add(mul(lane, 4), 2));
+        let mixed = binop xor(d0, b0) : bits<8>;
+        let mixed = binop xor(mixed, b1) : bits<8>;
+        let mixed = binop xor(mixed, b2) : bits<8>;
+        let mixed = binop xor(mixed, d3) : bits<8>;
+        let result = vec_insert(result, mixed, add(mul(lane, 4), 3));
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// AESIMC Vd, Vn : Vd = AESInvMixColumns(Vn). op0=Vd(w), op1=Vn(r). 128-bit only.
+// Per-byte xtime chain a -> x2 -> x4 -> x8 (same xtime step as AESMC), then
+// the GF(2^8) coefficients used by InvMixColumns are combined per byte:
+//   e  = x8^x4^x2   (0x0e)
+//   b  = x8^x2^a    (0x0b)
+//   d  = x8^x4^a    (0x0d)
+//   n9 = x8^a        (0x09)
+// and each output column c is: out0=e0^b1^d2^n9_3 ; out1=n9_0^e1^b2^d3 ;
+// out2=d0^n9_1^e2^b3 ; out3=b0^d1^n9_2^e3.
+pattern AESIMC {
+    let source = read operand 1 : bits<128>;
+    let zero = const 0 : bits<8>;
+    let one = const 1 : bits<8>;
+    let seven = const 7 : bits<8>;
+    let reduction = const 27 : bits<8>;
+    let times_e = const 0 : bits<128>;
+    let times_b = const 0 : bits<128>;
+    let times_d = const 0 : bits<128>;
+    let times_9 = const 0 : bits<128>;
+    static for lane in 0 .. 16 {
+        let a = vec_extract(source, lane) : bits<8>;
+        expand xtime(a, zero, one, seven, reduction) -> (x2);
+        expand xtime(x2, zero, one, seven, reduction) -> (x4);
+        expand xtime(x4, zero, one, seven, reduction) -> (x8);
+        let e = binop xor(x8, x4) : bits<8>;
+        let e = binop xor(e, x2) : bits<8>;
+        let b = binop xor(x8, x2) : bits<8>;
+        let b = binop xor(b, a) : bits<8>;
+        let d = binop xor(x8, x4) : bits<8>;
+        let d = binop xor(d, a) : bits<8>;
+        let n9 = binop xor(x8, a) : bits<8>;
+        let times_e = vec_insert(times_e, e, lane);
+        let times_b = vec_insert(times_b, b, lane);
+        let times_d = vec_insert(times_d, d, lane);
+        let times_9 = vec_insert(times_9, n9, lane);
+    }
+    let result = const 0 : bits<128>;
+    static for lane in 0 .. 4 {
+        let t0 = vec_extract(times_e, add(mul(lane, 4), 0)) : bits<8>;
+        let t1 = vec_extract(times_b, add(mul(lane, 4), 1)) : bits<8>;
+        let t2 = vec_extract(times_d, add(mul(lane, 4), 2)) : bits<8>;
+        let t3 = vec_extract(times_9, add(mul(lane, 4), 3)) : bits<8>;
+        let mixed = binop xor(t0, t1) : bits<8>;
+        let mixed = binop xor(mixed, t2) : bits<8>;
+        let mixed = binop xor(mixed, t3) : bits<8>;
+        let result = vec_insert(result, mixed, add(mul(lane, 4), 0));
+        let t0 = vec_extract(times_9, add(mul(lane, 4), 0)) : bits<8>;
+        let t1 = vec_extract(times_e, add(mul(lane, 4), 1)) : bits<8>;
+        let t2 = vec_extract(times_b, add(mul(lane, 4), 2)) : bits<8>;
+        let t3 = vec_extract(times_d, add(mul(lane, 4), 3)) : bits<8>;
+        let mixed = binop xor(t0, t1) : bits<8>;
+        let mixed = binop xor(mixed, t2) : bits<8>;
+        let mixed = binop xor(mixed, t3) : bits<8>;
+        let result = vec_insert(result, mixed, add(mul(lane, 4), 1));
+        let t0 = vec_extract(times_d, add(mul(lane, 4), 0)) : bits<8>;
+        let t1 = vec_extract(times_9, add(mul(lane, 4), 1)) : bits<8>;
+        let t2 = vec_extract(times_e, add(mul(lane, 4), 2)) : bits<8>;
+        let t3 = vec_extract(times_b, add(mul(lane, 4), 3)) : bits<8>;
+        let mixed = binop xor(t0, t1) : bits<8>;
+        let mixed = binop xor(mixed, t2) : bits<8>;
+        let mixed = binop xor(mixed, t3) : bits<8>;
+        let result = vec_insert(result, mixed, add(mul(lane, 4), 2));
+        let t0 = vec_extract(times_b, add(mul(lane, 4), 0)) : bits<8>;
+        let t1 = vec_extract(times_d, add(mul(lane, 4), 1)) : bits<8>;
+        let t2 = vec_extract(times_9, add(mul(lane, 4), 2)) : bits<8>;
+        let t3 = vec_extract(times_e, add(mul(lane, 4), 3)) : bits<8>;
+        let mixed = binop xor(t0, t1) : bits<8>;
+        let mixed = binop xor(mixed, t2) : bits<8>;
+        let mixed = binop xor(mixed, t3) : bits<8>;
+        let result = vec_insert(result, mixed, add(mul(lane, 4), 3));
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}

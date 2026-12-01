@@ -1,0 +1,121 @@
+language asem 1.0;
+module x86.opmask_q;
+
+// 64-bit AVX-512 opmask (K-register) semantics.
+//
+// The narrow B/W/D widths are owned by `opmask.asem`; this unit owns every
+// Q-width route.  At 64 bits a K register is used in full, so unlike the narrow
+// forms there are no upper mask bits for the destination write to clear.
+
+// dst <- Op(operand1, operand2) at the full 64-bit mask width.
+template binary_to_dest<Op: binop>() {
+    let lhs    = read operand 1 : bits<64>;
+    let rhs    = read operand 2 : bits<64>;
+    let result = binop Op(lhs, rhs) : bits<64>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// dst <- Op(operand1) at the full 64-bit mask width.
+template unary_to_dest<Op: unop>() {
+    let src    = read operand 1 : bits<64>;
+    let result = unop Op(src) : bits<64>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// AVX-512 opmask KANDNQ: `dst = ~src1 & src2`.
+//
+// archsem's `andnot(a, b)` is `a & ~b`, so the source operands are intentionally
+// reversed to preserve the x86 instruction's `~operand1 & operand2` order.
+template kandnq() {
+    let src1 = read operand 1 : bits<64>;
+    let src2 = read operand 2 : bits<64>;
+    let result = binop andnot(src2, src1) : bits<64>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program KANDNQ route "KANDNQ" = kandnq();
+program KANDQ  route "KANDQ"  = binary_to_dest<and>();
+program KORQ   route "KORQ"   = binary_to_dest<or>();
+program KXORQ  route "KXORQ"  = binary_to_dest<xor>();
+program KXNORQ route "KXNORQ" = binary_to_dest<xnor>();
+program KADDQ  route "KADDQ"  = binary_to_dest<add>();
+program KNOTQ  route "KNOTQ"  = unary_to_dest<not>();
+
+form KANDNQ_KR_KR_KR for KANDNQ {
+    decoder "VEX_Kandnq_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_andnot;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg mask : bits<64>;
+    operand 2 read reg mask : bits<64>;
+}
+
+form KANDQ_KR_KR_KR for KANDQ {
+    decoder "VEX_Kandq_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg mask : bits<64>;
+    operand 2 read reg mask : bits<64>;
+}
+
+form KORQ_KR_KR_KR for KORQ {
+    decoder "VEX_Korq_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg mask : bits<64>;
+    operand 2 read reg mask : bits<64>;
+}
+
+form KXORQ_KR_KR_KR for KXORQ {
+    decoder "VEX_Kxorq_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg mask : bits<64>;
+    operand 2 read reg mask : bits<64>;
+}
+
+form KXNORQ_KR_KR_KR for KXNORQ {
+    decoder "VEX_Kxnorq_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg mask : bits<64>;
+    operand 2 read reg mask : bits<64>;
+}
+
+form KADDQ_KR_KR_KR for KADDQ {
+    decoder "VEX_Kaddq_kr_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_add;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg mask : bits<64>;
+    operand 2 read reg mask : bits<64>;
+}
+
+form KNOTQ_KR_KR for KNOTQ {
+    decoder "VEX_Knotq_kr_kr";
+    family vex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering mask_logic;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg mask : bits<64>;
+}

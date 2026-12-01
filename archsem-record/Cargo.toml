@@ -1,0 +1,30 @@
+[package]
+name = "archsem-record"
+version = "0.1.0"
+description = "Action-stream recorder for archsem: an IrEmitter that records every semantic action as serializable data instead of emitting IR. The same handlers that drive a real IR also produce a machine-readable description of what each instruction does."
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/archsem-record"
+
+[dependencies]
+archsem-core = { workspace = true }
+smallvec = { workspace = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[features]
+default = []
+serde = ["dep:serde", "dep:serde_json", "archsem-core/serde"]
+
+[package.metadata.docs.rs]
+all-features = true

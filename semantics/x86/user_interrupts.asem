@@ -1,0 +1,299 @@
+language asem 1.0;
+module x86.user_interrupts;
+import "registers.asem";
+import "choices.asem";
+
+// regmap::UIF (0x2C0): the one-bit user-interrupt flag.
+register UIF = system 704;
+
+fault UINTR_DISABLED = "#UD" trigger undefined class fault;
+
+// Intel user interrupts (UINTR, 64-bit mode only).
+//
+// UIF is modeled machine state, so CLUI, STUI, and TESTUI are exact. All four
+// UIF instructions and UIRET raise #UD when CR4.UINTR (bit 25) is clear --
+// read from the modeled CR4 cell -- or when executed inside an SGX enclave.
+// Enclave mode is not a modeled cell; it is the declared environment choice
+// key 9251, correlated across one execution session, so every UINTR
+// instruction in a run observes the same answer.
+//
+// UIRET's frame pop and RFLAGS/RSP/UIF update are exact; its canonical-RIP
+// and shadow-stack checks and SENDUIPI's UITT lookup and UPID update keep
+// structured boundaries.
+
+fragment uintr_enabled_check() {
+    let cr4 = read reg CR4 : bits<64>;
+    let uintr_shift = const 25 : bits<64>;
+    let cr4_shifted = binop lshr(cr4, uintr_shift) : bits<64>;
+    let low_bit = const 1 : bits<64>;
+    let uintr_bit = binop and(cr4_shifted, low_bit) : bits<64>;
+    let clear = const 0 : bits<64>;
+    let uintr_disabled = cmp eq(uintr_bit, clear);
+    fault UINTR_DISABLED when uintr_disabled;
+    let in_enclave = choose UINTR_IN_ENCLAVE;
+    fault UINTR_DISABLED when in_enclave;
+}
+
+// SENDUIPI r64: the register indexes the user-interrupt target table at
+// IA32_UINTR_TT (a 16-byte entry read, #GP when the index exceeds UITTSZ or the
+// entry is invalid); the entry's UPID is updated with a locked RMW that posts
+// the vector, and a notification IPI may be sent.
+opaque intrinsic senduipi_state {
+    identity: "x86.senduipi";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event read {
+            address: none;
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(128);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event read_modify_write {
+            address: none;
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(128);
+            endian: little;
+            class: normal_data;
+            volatility: volatile;
+            ordering: sequentially_consistent;
+            atomicity: unknown;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// The UIRET checks that are not neutral state: #GP(0) for a non-canonical
+// return RIP, and -- with user shadow stacks enabled -- the shadow-stack pop
+// (an 8-byte read at SSP, advancing SSP) compared against it (#CP on a
+// mismatch). It also clears any MONITOR/UMONITOR address-range monitoring.
+opaque intrinsic uiret_return_checks {
+    identity: "x86.uiret";
+    revision: 0;
+    reason: external_environment;
+    inputs: (control_target);
+    outputs: ();
+    registers: (register(SSP) : bits<64> conservative_clobber);
+    memory: events {
+        event read {
+            address: none;
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: unknown;
+            data_width: exact(64);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, registers, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+template clui() {
+    expand uintr_enabled_check();
+    let cleared = const 0 : bits<1>;
+    write reg UIF <- cleared : bits<1>;
+    finish fallthrough;
+}
+
+template stui() {
+    expand uintr_enabled_check();
+    let set = const 1 : bits<1>;
+    write reg UIF <- set : bits<1>;
+    finish fallthrough;
+}
+
+// CF <- UIF; OF, SF, ZF, AF, PF are cleared.
+template testui() {
+    expand uintr_enabled_check();
+    let uif = read reg UIF : bits<1>;
+    flags {
+        carry     <- uif;
+        zero      <- 0;
+        sign      <- 0;
+        parity    <- 0;
+        overflow  <- 0;
+        aux_carry <- 0;
+    }
+    finish fallthrough;
+}
+
+template senduipi() {
+    expand uintr_enabled_check();
+    let index = read operand 0 : bits<64>;
+    opaque () = senduipi_state(index) : bits<1>;
+    finish fallthrough;
+}
+
+// UIRET (SDM): pop RIP, RFLAGS, RSP from the stack at RSP; update only CF, PF,
+// AF, ZF, SF, TF, DF, OF, NT, RF, AC and ID from the popped image
+// (`RFLAGS := (RFLAGS & ~254DD5H) | (tempRFLAGS & 254DD5H)`); RSP := tempRSP;
+// UIF := 1. The status flags and DF are their own cells; TF, NT, RF, AC and ID
+// (254100H) live in RFLAGS_CONTROL.
+template uiret() {
+    expand uintr_enabled_check();
+    let stack_pointer = read reg RSP : bits<64>;
+    let target = load(stack_pointer) : bits<64>;
+    let image_offset = const 8 : bits<64>;
+    let image_address = binop add(stack_pointer, image_offset) : bits<64>;
+    let image = load(image_address) : bits<64>;
+    let rsp_offset = const 16 : bits<64>;
+    let rsp_address = binop add(stack_pointer, rsp_offset) : bits<64>;
+    let new_stack_pointer = load(rsp_address) : bits<64>;
+    opaque () = uiret_return_checks(target) : bits<1>;
+    flags over(result: image, a: image, b: image) : bits<64> {
+        carry     <- bit(image, 0);
+        parity    <- bit(image, 2);
+        aux_carry <- bit(image, 4);
+        zero      <- bit(image, 6);
+        sign      <- bit(image, 7);
+        overflow  <- bit(image, 11);
+    }
+    let direction_shift = const 10 : bits<64>;
+    let direction_shifted = binop lshr(image, direction_shift) : bits<64>;
+    let direction = trunc(direction_shifted) : bits<1>;
+    write reg DF <- direction : bits<1>;
+    let control = read reg RFLAGS_CONTROL : bits<64>;
+    let control_mask = const 2441472 : bits<64>;
+    let retained = binop andnot(control, control_mask) : bits<64>;
+    let incoming = binop and(image, control_mask) : bits<64>;
+    let new_control = binop or(retained, incoming) : bits<64>;
+    write reg RFLAGS_CONTROL <- new_control : bits<64>;
+    write reg RSP <- new_stack_pointer : bits<64>;
+    let set = const 1 : bits<1>;
+    write reg UIF <- set : bits<1>;
+    return target;
+}
+
+program CLUI route "CLUI" = clui();
+program STUI route "STUI" = stui();
+program TESTUI route "TESTUI" = testui();
+program SENDUIPI route "SENDUIPI" = senduipi();
+program UIRET route "UIRET" = uiret();
+
+// UIRET pops RIP, RFLAGS and RSP from the stack at RSP, updates the status flags,
+// DF and the RFLAGS control bits from the popped image, and sets UIF; the user
+// shadow-stack pop is the SSP clobber of its return checks. Every UINTR
+// instruction reads CR4.UINTR.
+form UIRET for UIRET {
+    decoder "Uiret";
+    family legacy;
+    modes(64);
+    features(uintr);
+    lowering control_transfer;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read_write system : bits<64>;
+    implicit "UIF" reg write system : bits<1>;
+    implicit "SSP" reg read_write system : bits<64>;
+    implicit "DF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "STACK" memory read : bits<192>;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+    implicit "SHADOW_STACK" memory read : bits<64>;
+    memory implicit "SHADOW_STACK" read may_fault may_alias nonatomic;
+}
+
+form TESTUI for TESTUI {
+    decoder "Testui";
+    family legacy;
+    modes(64);
+    features(uintr);
+    lowering system;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "UIF" reg read system : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+}
+
+form CLUI for CLUI {
+    decoder "Clui";
+    family legacy;
+    modes(64);
+    features(uintr);
+    lowering system;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "UIF" reg write system : bits<1>;
+}
+
+form STUI for STUI {
+    decoder "Stui";
+    family legacy;
+    modes(64);
+    features(uintr);
+    lowering system;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "UIF" reg write system : bits<1>;
+}
+
+// SENDUIPI reads the indexed UITT entry and posts into its UPID with a locked
+// read-modify-write.
+form SENDUIPI_R64 for SENDUIPI {
+    decoder "Senduipi_r64";
+    family legacy;
+    modes(64);
+    features(uintr);
+    lowering system;
+    operand 0 read reg gpr : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "UITT" memory read : bits<128>;
+    memory implicit "UITT" read may_fault may_alias nonatomic;
+    implicit "UPID" memory read_write : bits<128>;
+    memory implicit "UPID" read_write may_fault volatile locked;
+}

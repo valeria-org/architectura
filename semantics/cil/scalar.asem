@@ -1,0 +1,1540 @@
+language asem 1.0;
+module cil.scalar;
+
+// ECMA-335 (.NET CIL) scalar, stack-slot, and conversion semantics.
+//
+// Generated from the route vocabulary in archsem-cil/src/route.rs by the
+// generator recorded in that crate's README; the templates are the semantic
+// source of truth, the program lines are the mechanical route matrix.
+// Operand conventions (route.rs): operand 0 is the result when the route
+// produces one, stack inputs follow deepest first, immediates come last.
+// Widths are concrete: `native int`, object references and managed pointers
+// are 32 or 64 bits by mode, and the normalizer has already picked which.
+
+fault CIL_DIVIDE_BY_ZERO = "System.DivideByZeroException" trigger div_by_zero class trap;
+fault CIL_ARITHMETIC = "System.ArithmeticException" trigger overflow class trap;
+fault CIL_OVERFLOW = "System.OverflowException" trigger overflow class trap;
+
+// ── argument and local slots (III.3.37, III.3.43, III.3.63, III.3.65) ──────
+//
+// A slot register holds the local's declared width. Loading a narrow integer
+// local widens it to `int32` by the declared signedness; storing truncates.
+// `F` is modeled at 64 bits, so a `float32` home widens on load and rounds
+// to nearest on store (the CLI has no user-visible rounding mode).
+
+template ldslot(w: width) {
+    let value = read operand 1 : bits<w>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template ldslot_sext(home: width, stack: width) {
+    let narrow = read operand 1 : bits<home>;
+    let value = sext(narrow) : bits<stack>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template ldslot_zext(home: width, stack: width) {
+    let narrow = read operand 1 : bits<home>;
+    let value = zext(narrow) : bits<stack>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template ldslot_f32() {
+    let narrow = read operand 1 : bits<32>;
+    let value = fp_convert(narrow) from bits<32> to bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stslot(w: width) {
+    let value = read operand 1 : bits<w>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template stslot_trunc(stack: width, home: width) {
+    let value = read operand 1 : bits<stack>;
+    let narrow = trunc(value) : bits<home>;
+    write operand 0 <- narrow;
+    finish fallthrough;
+}
+
+template stslot_f32() {
+    let value = read operand 1 : bits<64>;
+    let narrow = fp_convert_ex(value) from bits<64> to bits<32> round(static nearest);
+    write operand 0 <- narrow;
+    finish fallthrough;
+}
+
+// `int32` stored into a `native int` home on a 64-bit runtime sign-extends
+// (III.1.6, implicit conversions on store).
+template stslot_sx32() {
+    let value = read operand 1 : bits<32>;
+    let wide = sext(value) : bits<64>;
+    write operand 0 <- wide;
+    finish fallthrough;
+}
+
+program LDSLOT_32 route "LDSLOT_32" = ldslot(32);
+program LDSLOT_64 route "LDSLOT_64" = ldslot(64);
+program LDSLOT_F route "LDSLOT_F" = ldslot(64);
+program LDSLOT_S8 route "LDSLOT_S8" = ldslot_sext(8, 32);
+program LDSLOT_U8 route "LDSLOT_U8" = ldslot_zext(8, 32);
+program LDSLOT_S16 route "LDSLOT_S16" = ldslot_sext(16, 32);
+program LDSLOT_U16 route "LDSLOT_U16" = ldslot_zext(16, 32);
+program LDSLOT_F32 route "LDSLOT_F32" = ldslot_f32();
+program STSLOT_32 route "STSLOT_32" = stslot(32);
+program STSLOT_64 route "STSLOT_64" = stslot(64);
+program STSLOT_F route "STSLOT_F" = stslot(64);
+program STSLOT_8 route "STSLOT_8" = stslot_trunc(32, 8);
+program STSLOT_16 route "STSLOT_16" = stslot_trunc(32, 16);
+program STSLOT_F32 route "STSLOT_F32" = stslot_f32();
+program STSLOT_64_SX32 route "STSLOT_64_SX32" = stslot_sx32();
+
+// ── constants, dup, pop (III.3.40, III.3.41, III.3.42, III.3.44, III.3.55) ──
+
+template ldc(w: width) {
+    let value = const imm_of_operand(1) : bits<w>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+// `ldc.r4` carries a float32; on the stack it is `F`.
+template ldc_r4() {
+    let narrow = const imm_of_operand(1) : bits<32>;
+    let value = fp_convert(narrow) from bits<32> to bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template ldnull() {
+    let value = const 0 : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template dup(w: width) {
+    let value = read operand 1 : bits<w>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template pop() {
+    finish fallthrough;
+}
+
+program LDC_I32 route "LDC_I32" = ldc(32);
+program LDC_I64 route "LDC_I64" = ldc(64);
+program LDC_R4 route "LDC_R4" = ldc_r4();
+program LDC_R8 route "LDC_R8" = ldc(64);
+program LDNULL route "LDNULL" = ldnull();
+program DUP_32 route "DUP_32" = dup(32);
+program DUP_64 route "DUP_64" = dup(64);
+program DUP_F route "DUP_F" = dup(64);
+program POP route "POP" = pop();
+
+// ── binary numeric and integer operations (III.1.5, III.3.1–III.3.66) ──────
+//
+// A route's width parameters are the result width `w` and two flags: `l32`
+// and `r32` say that the left or right operand is an `int32` to be
+// sign-extended to the 64-bit `native int` width before the operation
+// (III.1.5, "int32 op native int"). Exactly one is ever set.
+
+fragment read_binary_operands {
+    static if l32 {
+        let lhs_narrow = read operand 1 : bits<32>;
+        let lhs = sext(lhs_narrow) : bits<w>;
+    } else {
+        let lhs = read operand 1 : bits<w>;
+    }
+    static if r32 {
+        let rhs_narrow = read operand 2 : bits<32>;
+        let rhs = sext(rhs_narrow) : bits<w>;
+    } else {
+        let rhs = read operand 2 : bits<w>;
+    }
+}
+
+template ibin<Op: binop>(w: width, l32: width, r32: width) {
+    expand read_binary_operands;
+    let value = binop Op(lhs, rhs) : bits<w>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+// Division is partial (III.3.31, III.3.32, III.3.56, III.3.57): a zero
+// divisor raises DivideByZeroException and the one unrepresentable signed
+// quotient, MIN / -1, raises ArithmeticException. Modeling both is also what
+// discharges the verifier's non-zero-divisor and representable-quotient
+// obligations; a bare `sdiv` would be rejected.
+template idiv_u<Op: binop>(w: width, l32: width, r32: width) {
+    expand read_binary_operands;
+    let zero = const 0 : bits<w>;
+    let divide_by_zero = cmp eq(rhs, zero);
+    fault CIL_DIVIDE_BY_ZERO when divide_by_zero;
+    let one = const 1 : bits<w>;
+    let safe = select(divide_by_zero, one, rhs);
+    let value = binop Op(lhs, safe) : bits<w>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template idiv_s(w: width, l32: width, r32: width) {
+    expand read_binary_operands;
+    let zero = const 0 : bits<w>;
+    let divide_by_zero = cmp eq(rhs, zero);
+    fault CIL_DIVIDE_BY_ZERO when divide_by_zero;
+    let minimum = const shl(1, sub(w, 1)) : bits<w>;
+    let minus_one = const mask(w) : bits<w>;
+    let lhs_is_min = cmp eq(lhs, minimum);
+    let rhs_is_minus_one = cmp eq(rhs, minus_one);
+    let overflow = binop and(lhs_is_min, rhs_is_minus_one) : bits<1>;
+    fault CIL_ARITHMETIC when overflow;
+    let one = const 1 : bits<w>;
+    // Sanitize the divisor twice, each time against the comparison itself,
+    // so the verifier can chain the two proofs: never zero, never -1. The
+    // zero path has faulted and the -1 path is recomputed below as `-x`,
+    // whose one wrong input, MIN, has faulted too.
+    let nonzero = select(divide_by_zero, one, rhs);
+    let divisor = select(rhs_is_minus_one, one, nonzero);
+    let quotient = binop sdiv(lhs, divisor) : bits<w>;
+    let negated = binop sub(zero, lhs) : bits<w>;
+    let value = select(rhs_is_minus_one, negated, quotient);
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+// `x % -1` is 0 for every representable quotient, exactly like `x % 1`, so
+// substituting 1 keeps the remainder exact once MIN % -1 has faulted.
+template irem_s(w: width, l32: width, r32: width) {
+    expand read_binary_operands;
+    let zero = const 0 : bits<w>;
+    let divide_by_zero = cmp eq(rhs, zero);
+    fault CIL_DIVIDE_BY_ZERO when divide_by_zero;
+    let minimum = const shl(1, sub(w, 1)) : bits<w>;
+    let minus_one = const mask(w) : bits<w>;
+    let lhs_is_min = cmp eq(lhs, minimum);
+    let rhs_is_minus_one = cmp eq(rhs, minus_one);
+    let overflow = binop and(lhs_is_min, rhs_is_minus_one) : bits<1>;
+    fault CIL_ARITHMETIC when overflow;
+    let one = const 1 : bits<w>;
+    let nonzero = select(divide_by_zero, one, rhs);
+    let divisor = select(rhs_is_minus_one, one, nonzero);
+    let value = binop srem(lhs, divisor) : bits<w>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+// Overflow-checked arithmetic (III.3.2, III.3.3, III.3.48, III.3.49,
+// III.3.59, III.3.60): the result is computed at width and the overflow
+// predicate raises OverflowException.
+template iadd_ovf(w: width, l32: width, r32: width) {
+    expand read_binary_operands;
+    let value = binop add(lhs, rhs) : bits<w>;
+    let lhs_differs = binop xor(lhs, value) : bits<w>;
+    let rhs_differs = binop xor(rhs, value) : bits<w>;
+    let both_differ = binop and(lhs_differs, rhs_differs) : bits<w>;
+    let zero = const 0 : bits<w>;
+    let overflow = cmp slt(both_differ, zero);
+    fault CIL_OVERFLOW when overflow;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template iadd_ovf_un(w: width, l32: width, r32: width) {
+    expand read_binary_operands;
+    let value = binop add(lhs, rhs) : bits<w>;
+    let overflow = cmp ult(value, lhs);
+    fault CIL_OVERFLOW when overflow;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template isub_ovf(w: width, l32: width, r32: width) {
+    expand read_binary_operands;
+    let value = binop sub(lhs, rhs) : bits<w>;
+    let operands_differ = binop xor(lhs, rhs) : bits<w>;
+    let result_differs = binop xor(lhs, value) : bits<w>;
+    let both = binop and(operands_differ, result_differs) : bits<w>;
+    let zero = const 0 : bits<w>;
+    let overflow = cmp slt(both, zero);
+    fault CIL_OVERFLOW when overflow;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template isub_ovf_un(w: width, l32: width, r32: width) {
+    expand read_binary_operands;
+    let overflow = cmp ult(lhs, rhs);
+    fault CIL_OVERFLOW when overflow;
+    let value = binop sub(lhs, rhs) : bits<w>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template imul_ovf(w: width, l32: width, r32: width) {
+    expand read_binary_operands;
+    let wide = binop mul_wide_s(lhs, rhs) : bits<w>;
+    let value = trunc(wide) : bits<w>;
+    let again = sext(value) : bits<mul(w, 2)>;
+    let overflow = cmp ne(wide, again);
+    fault CIL_OVERFLOW when overflow;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template imul_ovf_un(w: width, l32: width, r32: width) {
+    expand read_binary_operands;
+    let wide = binop mul_wide_u(lhs, rhs) : bits<w>;
+    let value = trunc(wide) : bits<w>;
+    let again = zext(value) : bits<mul(w, 2)>;
+    let overflow = cmp ne(wide, again);
+    fault CIL_OVERFLOW when overflow;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+
+template fbin_add() {
+    let lhs = read operand 1 : bits<64>;
+    let rhs = read operand 2 : bits<64>;
+    let value = fp_binop add(lhs, rhs) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template fbin_sub() {
+    let lhs = read operand 1 : bits<64>;
+    let rhs = read operand 2 : bits<64>;
+    let value = fp_binop sub(lhs, rhs) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template fbin_mul() {
+    let lhs = read operand 1 : bits<64>;
+    let rhs = read operand 2 : bits<64>;
+    let value = fp_binop mul(lhs, rhs) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template fbin_div() {
+    let lhs = read operand 1 : bits<64>;
+    let rhs = read operand 2 : bits<64>;
+    let value = fp_binop div(lhs, rhs) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program ADD_32 route "ADD_32" = ibin<add>(32, 0, 0);
+program ADD_64 route "ADD_64" = ibin<add>(64, 0, 0);
+program ADD_64_L32 route "ADD_64_L32" = ibin<add>(64, 1, 0);
+program ADD_64_R32 route "ADD_64_R32" = ibin<add>(64, 0, 1);
+program SUB_32 route "SUB_32" = ibin<sub>(32, 0, 0);
+program SUB_64 route "SUB_64" = ibin<sub>(64, 0, 0);
+program SUB_64_L32 route "SUB_64_L32" = ibin<sub>(64, 1, 0);
+program SUB_64_R32 route "SUB_64_R32" = ibin<sub>(64, 0, 1);
+program MUL_32 route "MUL_32" = ibin<mul>(32, 0, 0);
+program MUL_64 route "MUL_64" = ibin<mul>(64, 0, 0);
+program MUL_64_L32 route "MUL_64_L32" = ibin<mul>(64, 1, 0);
+program MUL_64_R32 route "MUL_64_R32" = ibin<mul>(64, 0, 1);
+program DIV_32 route "DIV_32" = idiv_s(32, 0, 0);
+program DIV_64 route "DIV_64" = idiv_s(64, 0, 0);
+program DIV_64_L32 route "DIV_64_L32" = idiv_s(64, 1, 0);
+program DIV_64_R32 route "DIV_64_R32" = idiv_s(64, 0, 1);
+program DIV_UN_32 route "DIV_UN_32" = idiv_u<udiv>(32, 0, 0);
+program DIV_UN_64 route "DIV_UN_64" = idiv_u<udiv>(64, 0, 0);
+program DIV_UN_64_L32 route "DIV_UN_64_L32" = idiv_u<udiv>(64, 1, 0);
+program DIV_UN_64_R32 route "DIV_UN_64_R32" = idiv_u<udiv>(64, 0, 1);
+program REM_32 route "REM_32" = irem_s(32, 0, 0);
+program REM_64 route "REM_64" = irem_s(64, 0, 0);
+program REM_64_L32 route "REM_64_L32" = irem_s(64, 1, 0);
+program REM_64_R32 route "REM_64_R32" = irem_s(64, 0, 1);
+program REM_UN_32 route "REM_UN_32" = idiv_u<urem>(32, 0, 0);
+program REM_UN_64 route "REM_UN_64" = idiv_u<urem>(64, 0, 0);
+program REM_UN_64_L32 route "REM_UN_64_L32" = idiv_u<urem>(64, 1, 0);
+program REM_UN_64_R32 route "REM_UN_64_R32" = idiv_u<urem>(64, 0, 1);
+program AND_32 route "AND_32" = ibin<and>(32, 0, 0);
+program AND_64 route "AND_64" = ibin<and>(64, 0, 0);
+program AND_64_L32 route "AND_64_L32" = ibin<and>(64, 1, 0);
+program AND_64_R32 route "AND_64_R32" = ibin<and>(64, 0, 1);
+program OR_32 route "OR_32" = ibin<or>(32, 0, 0);
+program OR_64 route "OR_64" = ibin<or>(64, 0, 0);
+program OR_64_L32 route "OR_64_L32" = ibin<or>(64, 1, 0);
+program OR_64_R32 route "OR_64_R32" = ibin<or>(64, 0, 1);
+program XOR_32 route "XOR_32" = ibin<xor>(32, 0, 0);
+program XOR_64 route "XOR_64" = ibin<xor>(64, 0, 0);
+program XOR_64_L32 route "XOR_64_L32" = ibin<xor>(64, 1, 0);
+program XOR_64_R32 route "XOR_64_R32" = ibin<xor>(64, 0, 1);
+program ADD_OVF_32 route "ADD_OVF_32" = iadd_ovf(32, 0, 0);
+program ADD_OVF_64 route "ADD_OVF_64" = iadd_ovf(64, 0, 0);
+program ADD_OVF_64_L32 route "ADD_OVF_64_L32" = iadd_ovf(64, 1, 0);
+program ADD_OVF_64_R32 route "ADD_OVF_64_R32" = iadd_ovf(64, 0, 1);
+program ADD_OVF_UN_32 route "ADD_OVF_UN_32" = iadd_ovf_un(32, 0, 0);
+program ADD_OVF_UN_64 route "ADD_OVF_UN_64" = iadd_ovf_un(64, 0, 0);
+program ADD_OVF_UN_64_L32 route "ADD_OVF_UN_64_L32" = iadd_ovf_un(64, 1, 0);
+program ADD_OVF_UN_64_R32 route "ADD_OVF_UN_64_R32" = iadd_ovf_un(64, 0, 1);
+program SUB_OVF_32 route "SUB_OVF_32" = isub_ovf(32, 0, 0);
+program SUB_OVF_64 route "SUB_OVF_64" = isub_ovf(64, 0, 0);
+program SUB_OVF_64_L32 route "SUB_OVF_64_L32" = isub_ovf(64, 1, 0);
+program SUB_OVF_64_R32 route "SUB_OVF_64_R32" = isub_ovf(64, 0, 1);
+program SUB_OVF_UN_32 route "SUB_OVF_UN_32" = isub_ovf_un(32, 0, 0);
+program SUB_OVF_UN_64 route "SUB_OVF_UN_64" = isub_ovf_un(64, 0, 0);
+program SUB_OVF_UN_64_L32 route "SUB_OVF_UN_64_L32" = isub_ovf_un(64, 1, 0);
+program SUB_OVF_UN_64_R32 route "SUB_OVF_UN_64_R32" = isub_ovf_un(64, 0, 1);
+program MUL_OVF_32 route "MUL_OVF_32" = imul_ovf(32, 0, 0);
+program MUL_OVF_64 route "MUL_OVF_64" = imul_ovf(64, 0, 0);
+program MUL_OVF_64_L32 route "MUL_OVF_64_L32" = imul_ovf(64, 1, 0);
+program MUL_OVF_64_R32 route "MUL_OVF_64_R32" = imul_ovf(64, 0, 1);
+program MUL_OVF_UN_32 route "MUL_OVF_UN_32" = imul_ovf_un(32, 0, 0);
+program MUL_OVF_UN_64 route "MUL_OVF_UN_64" = imul_ovf_un(64, 0, 0);
+program MUL_OVF_UN_64_L32 route "MUL_OVF_UN_64_L32" = imul_ovf_un(64, 1, 0);
+program MUL_OVF_UN_64_R32 route "MUL_OVF_UN_64_R32" = imul_ovf_un(64, 0, 1);
+program ADD_F route "ADD_F" = fbin_add();
+program SUB_F route "SUB_F" = fbin_sub();
+program MUL_F route "MUL_F" = fbin_mul();
+program DIV_F route "DIV_F" = fbin_div();
+
+// Floating-point remainder (III.3.56) is the truncated remainder, C `fmod`:
+// the `rem` floating-point operation.
+template fbin_rem() {
+    let lhs = read operand 1 : bits<64>;
+    let rhs = read operand 2 : bits<64>;
+    let value = fp_binop rem(lhs, rhs) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+program REM_F route "REM_F" = fbin_rem();
+
+// ── shifts (III.3.58, III.3.59, III.3.60) ───────────────────────────────────
+//
+// A shift by a count at or above the width is unspecified, not undefined:
+// the result is an unspecified value of the width and nothing traps. The
+// count may be `int32` or `native int` (route suffix `C32`/`C64`); a count
+// wider than the value is range-tested at its own width before truncation.
+
+template shift<Op: binop>(w: width) {
+    let value = read operand 1 : bits<w>;
+    let count = read operand 2 : bits<w>;
+    let limit = const w : bits<w>;
+    let in_range = cmp ult(count, limit);
+    let width_mask = const sub(w, 1) : bits<w>;
+    let masked = binop and(count, width_mask) : bits<w>;
+    let shifted = binop Op(value, masked) : bits<w>;
+    let unspecified = choose unspecified : bits<w>;
+    let result = select(in_range, shifted, unspecified);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// A 64-bit count on a 32-bit value: range-test at 64 bits, then truncate.
+template shift_c64<Op: binop>() {
+    let value = read operand 1 : bits<32>;
+    let count = read operand 2 : bits<64>;
+    let limit = const 32 : bits<64>;
+    let in_range = cmp ult(count, limit);
+    let width_mask = const 31 : bits<64>;
+    let masked_wide = binop and(count, width_mask) : bits<64>;
+    let masked = trunc(masked_wide) : bits<32>;
+    let shifted = binop Op(value, masked) : bits<32>;
+    let unspecified = choose unspecified : bits<32>;
+    let result = select(in_range, shifted, unspecified);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// A 32-bit count on a 64-bit value: the count is unsigned, so zero-extend.
+template shift_c32<Op: binop>() {
+    let value = read operand 1 : bits<64>;
+    let count = read operand 2 : bits<32>;
+    let limit = const 64 : bits<32>;
+    let in_range = cmp ult(count, limit);
+    let width_mask = const 63 : bits<32>;
+    let masked_narrow = binop and(count, width_mask) : bits<32>;
+    let masked = zext(masked_narrow) : bits<64>;
+    let shifted = binop Op(value, masked) : bits<64>;
+    let unspecified = choose unspecified : bits<64>;
+    let result = select(in_range, shifted, unspecified);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+program SHL_32_C32 route "SHL_32_C32" = shift<shl>(32);
+program SHL_32_C64 route "SHL_32_C64" = shift_c64<shl>();
+program SHL_64_C32 route "SHL_64_C32" = shift_c32<shl>();
+program SHL_64_C64 route "SHL_64_C64" = shift<shl>(64);
+program SHR_32_C32 route "SHR_32_C32" = shift<ashr>(32);
+program SHR_32_C64 route "SHR_32_C64" = shift_c64<ashr>();
+program SHR_64_C32 route "SHR_64_C32" = shift_c32<ashr>();
+program SHR_64_C64 route "SHR_64_C64" = shift<ashr>(64);
+program SHR_UN_32_C32 route "SHR_UN_32_C32" = shift<lshr>(32);
+program SHR_UN_32_C64 route "SHR_UN_32_C64" = shift_c64<lshr>();
+program SHR_UN_64_C32 route "SHR_UN_64_C32" = shift_c32<lshr>();
+program SHR_UN_64_C64 route "SHR_UN_64_C64" = shift<lshr>(64);
+
+// ── unary (III.3.50, III.3.52) ──────────────────────────────────────────────
+
+template iun<Op: unop>(w: width) {
+    let value = read operand 1 : bits<w>;
+    let result = unop Op(value) : bits<w>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template fneg() {
+    let value = read operand 1 : bits<64>;
+    let result = fp_unop neg(value) : bits<64>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program NEG_32 route "NEG_32" = iun<neg>(32);
+program NEG_64 route "NEG_64" = iun<neg>(64);
+program NEG_F route "NEG_F" = fneg();
+program NOT_32 route "NOT_32" = iun<not>(32);
+program NOT_64 route "NOT_64" = iun<not>(64);
+
+// ── comparisons (III.4.3, III.4.4, III.4.5) ─────────────────────────────────
+//
+// The result is `int32` 1 or 0. Unsigned forms compare integers unsigned; on
+// `F` they are the unordered comparisons, true when either operand is NaN,
+// built from the ordered predicate of the complementary relation.
+
+template icmp_ceq(w: width, l32: width, r32: width) {
+    expand read_binary_operands;
+    let predicate = cmp eq(lhs, rhs);
+    let value = zext(predicate) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CEQ_32 route "CEQ_32" = icmp_ceq(32, 0, 0);
+program CEQ_64 route "CEQ_64" = icmp_ceq(64, 0, 0);
+program CEQ_64_L32 route "CEQ_64_L32" = icmp_ceq(64, 1, 0);
+program CEQ_64_R32 route "CEQ_64_R32" = icmp_ceq(64, 0, 1);
+
+template icmp_cgt(w: width, l32: width, r32: width) {
+    expand read_binary_operands;
+    let predicate = cmp sgt(lhs, rhs);
+    let value = zext(predicate) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CGT_32 route "CGT_32" = icmp_cgt(32, 0, 0);
+program CGT_64 route "CGT_64" = icmp_cgt(64, 0, 0);
+program CGT_64_L32 route "CGT_64_L32" = icmp_cgt(64, 1, 0);
+program CGT_64_R32 route "CGT_64_R32" = icmp_cgt(64, 0, 1);
+
+template icmp_cgt_un(w: width, l32: width, r32: width) {
+    expand read_binary_operands;
+    let predicate = cmp ugt(lhs, rhs);
+    let value = zext(predicate) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CGT_UN_32 route "CGT_UN_32" = icmp_cgt_un(32, 0, 0);
+program CGT_UN_64 route "CGT_UN_64" = icmp_cgt_un(64, 0, 0);
+program CGT_UN_64_L32 route "CGT_UN_64_L32" = icmp_cgt_un(64, 1, 0);
+program CGT_UN_64_R32 route "CGT_UN_64_R32" = icmp_cgt_un(64, 0, 1);
+
+template icmp_clt(w: width, l32: width, r32: width) {
+    expand read_binary_operands;
+    let predicate = cmp slt(lhs, rhs);
+    let value = zext(predicate) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CLT_32 route "CLT_32" = icmp_clt(32, 0, 0);
+program CLT_64 route "CLT_64" = icmp_clt(64, 0, 0);
+program CLT_64_L32 route "CLT_64_L32" = icmp_clt(64, 1, 0);
+program CLT_64_R32 route "CLT_64_R32" = icmp_clt(64, 0, 1);
+
+template icmp_clt_un(w: width, l32: width, r32: width) {
+    expand read_binary_operands;
+    let predicate = cmp ult(lhs, rhs);
+    let value = zext(predicate) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CLT_UN_32 route "CLT_UN_32" = icmp_clt_un(32, 0, 0);
+program CLT_UN_64 route "CLT_UN_64" = icmp_clt_un(64, 0, 0);
+program CLT_UN_64_L32 route "CLT_UN_64_L32" = icmp_clt_un(64, 1, 0);
+program CLT_UN_64_R32 route "CLT_UN_64_R32" = icmp_clt_un(64, 0, 1);
+
+template fcmp_ceq() {
+    let lhs = read operand 1 : bits<64>;
+    let rhs = read operand 2 : bits<64>;
+    let ordered = fp_compare oeq(lhs, rhs) : bits<64>;
+    let predicate = snapshot(ordered) : bits<1>;
+    let value = zext(predicate) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CEQ_F route "CEQ_F" = fcmp_ceq();
+
+template fcmp_cgt() {
+    let lhs = read operand 1 : bits<64>;
+    let rhs = read operand 2 : bits<64>;
+    let ordered = fp_compare ogt(lhs, rhs) : bits<64>;
+    let predicate = snapshot(ordered) : bits<1>;
+    let value = zext(predicate) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CGT_F route "CGT_F" = fcmp_cgt();
+
+template fcmp_clt() {
+    let lhs = read operand 1 : bits<64>;
+    let rhs = read operand 2 : bits<64>;
+    let ordered = fp_compare olt(lhs, rhs) : bits<64>;
+    let predicate = snapshot(ordered) : bits<1>;
+    let value = zext(predicate) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CLT_F route "CLT_F" = fcmp_clt();
+
+template fcmp_cgt_un() {
+    let lhs = read operand 1 : bits<64>;
+    let rhs = read operand 2 : bits<64>;
+    let ordered = fp_compare ole(lhs, rhs) : bits<64>;
+    let predicate = unop not(ordered) : bits<1>;
+    let value = zext(predicate) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CGT_UN_F route "CGT_UN_F" = fcmp_cgt_un();
+
+template fcmp_clt_un() {
+    let lhs = read operand 1 : bits<64>;
+    let rhs = read operand 2 : bits<64>;
+    let ordered = fp_compare oge(lhs, rhs) : bits<64>;
+    let predicate = unop not(ordered) : bits<1>;
+    let value = zext(predicate) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CLT_UN_F route "CLT_UN_F" = fcmp_clt_un();
+
+// ── conversions (III.3.27, III.3.28, III.3.29) ──────────────────────────────
+//
+// Routes are `CONV[_OVF]_<from>_<to>[_UN]`: `from` is the stack width class
+// (32, 64, F) and `to` the target. `_UN` treats an integer source as
+// unsigned; on an `F` source it is the same conversion. Native targets are
+// already `I4`/`I8`/`U4`/`U8` by mode.
+//
+// Integer to integer: truncate or extend, then widen back to the stack.
+
+template conv_conv_32_i1() {
+    let source = read operand 1 : bits<32>;
+    let narrow = trunc(source) : bits<8>;
+    let value = sext(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_32_I1 route "CONV_32_I1" = conv_conv_32_i1();
+
+template conv_conv_ovf_32_i1() {
+    let source = read operand 1 : bits<32>;
+    let bound0 = const sub(0, 128) : bits<32>;
+    let out_of_range0 = cmp slt(source, bound0);
+    fault CIL_OVERFLOW when out_of_range0;
+    let bound1 = const 127 : bits<32>;
+    let out_of_range1 = cmp sgt(source, bound1);
+    fault CIL_OVERFLOW when out_of_range1;
+    let narrow = trunc(source) : bits<8>;
+    let value = sext(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_32_I1 route "CONV_OVF_32_I1" = conv_conv_ovf_32_i1();
+
+template conv_conv_ovf_32_i1_un() {
+    let source = read operand 1 : bits<32>;
+    let bound0 = const 127 : bits<32>;
+    let out_of_range0 = cmp ugt(source, bound0);
+    fault CIL_OVERFLOW when out_of_range0;
+    let narrow = trunc(source) : bits<8>;
+    let value = sext(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_32_I1_UN route "CONV_OVF_32_I1_UN" = conv_conv_ovf_32_i1_un();
+
+template conv_conv_32_u1() {
+    let source = read operand 1 : bits<32>;
+    let narrow = trunc(source) : bits<8>;
+    let value = zext(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_32_U1 route "CONV_32_U1" = conv_conv_32_u1();
+
+template conv_conv_ovf_32_u1() {
+    let source = read operand 1 : bits<32>;
+    let bound0 = const 0 : bits<32>;
+    let out_of_range0 = cmp slt(source, bound0);
+    fault CIL_OVERFLOW when out_of_range0;
+    let bound1 = const 255 : bits<32>;
+    let out_of_range1 = cmp sgt(source, bound1);
+    fault CIL_OVERFLOW when out_of_range1;
+    let narrow = trunc(source) : bits<8>;
+    let value = zext(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_32_U1 route "CONV_OVF_32_U1" = conv_conv_ovf_32_u1();
+
+template conv_conv_ovf_32_u1_un() {
+    let source = read operand 1 : bits<32>;
+    let bound0 = const 255 : bits<32>;
+    let out_of_range0 = cmp ugt(source, bound0);
+    fault CIL_OVERFLOW when out_of_range0;
+    let narrow = trunc(source) : bits<8>;
+    let value = zext(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_32_U1_UN route "CONV_OVF_32_U1_UN" = conv_conv_ovf_32_u1_un();
+
+template conv_conv_32_i2() {
+    let source = read operand 1 : bits<32>;
+    let narrow = trunc(source) : bits<16>;
+    let value = sext(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_32_I2 route "CONV_32_I2" = conv_conv_32_i2();
+
+template conv_conv_ovf_32_i2() {
+    let source = read operand 1 : bits<32>;
+    let bound0 = const sub(0, 32768) : bits<32>;
+    let out_of_range0 = cmp slt(source, bound0);
+    fault CIL_OVERFLOW when out_of_range0;
+    let bound1 = const 32767 : bits<32>;
+    let out_of_range1 = cmp sgt(source, bound1);
+    fault CIL_OVERFLOW when out_of_range1;
+    let narrow = trunc(source) : bits<16>;
+    let value = sext(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_32_I2 route "CONV_OVF_32_I2" = conv_conv_ovf_32_i2();
+
+template conv_conv_ovf_32_i2_un() {
+    let source = read operand 1 : bits<32>;
+    let bound0 = const 32767 : bits<32>;
+    let out_of_range0 = cmp ugt(source, bound0);
+    fault CIL_OVERFLOW when out_of_range0;
+    let narrow = trunc(source) : bits<16>;
+    let value = sext(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_32_I2_UN route "CONV_OVF_32_I2_UN" = conv_conv_ovf_32_i2_un();
+
+template conv_conv_32_u2() {
+    let source = read operand 1 : bits<32>;
+    let narrow = trunc(source) : bits<16>;
+    let value = zext(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_32_U2 route "CONV_32_U2" = conv_conv_32_u2();
+
+template conv_conv_ovf_32_u2() {
+    let source = read operand 1 : bits<32>;
+    let bound0 = const 0 : bits<32>;
+    let out_of_range0 = cmp slt(source, bound0);
+    fault CIL_OVERFLOW when out_of_range0;
+    let bound1 = const 65535 : bits<32>;
+    let out_of_range1 = cmp sgt(source, bound1);
+    fault CIL_OVERFLOW when out_of_range1;
+    let narrow = trunc(source) : bits<16>;
+    let value = zext(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_32_U2 route "CONV_OVF_32_U2" = conv_conv_ovf_32_u2();
+
+template conv_conv_ovf_32_u2_un() {
+    let source = read operand 1 : bits<32>;
+    let bound0 = const 65535 : bits<32>;
+    let out_of_range0 = cmp ugt(source, bound0);
+    fault CIL_OVERFLOW when out_of_range0;
+    let narrow = trunc(source) : bits<16>;
+    let value = zext(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_32_U2_UN route "CONV_OVF_32_U2_UN" = conv_conv_ovf_32_u2_un();
+
+template conv_conv_32_i4() {
+    let source = read operand 1 : bits<32>;
+    let value = snapshot(source) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_32_I4 route "CONV_32_I4" = conv_conv_32_i4();
+
+template conv_conv_ovf_32_i4() {
+    let source = read operand 1 : bits<32>;
+    let value = snapshot(source) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_32_I4 route "CONV_OVF_32_I4" = conv_conv_ovf_32_i4();
+
+template conv_conv_ovf_32_i4_un() {
+    let source = read operand 1 : bits<32>;
+    let bound0 = const 2147483647 : bits<32>;
+    let out_of_range0 = cmp ugt(source, bound0);
+    fault CIL_OVERFLOW when out_of_range0;
+    let value = snapshot(source) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_32_I4_UN route "CONV_OVF_32_I4_UN" = conv_conv_ovf_32_i4_un();
+
+template conv_conv_32_u4() {
+    let source = read operand 1 : bits<32>;
+    let value = snapshot(source) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_32_U4 route "CONV_32_U4" = conv_conv_32_u4();
+
+template conv_conv_ovf_32_u4() {
+    let source = read operand 1 : bits<32>;
+    let bound0 = const 0 : bits<32>;
+    let out_of_range0 = cmp slt(source, bound0);
+    fault CIL_OVERFLOW when out_of_range0;
+    let value = snapshot(source) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_32_U4 route "CONV_OVF_32_U4" = conv_conv_ovf_32_u4();
+
+template conv_conv_ovf_32_u4_un() {
+    let source = read operand 1 : bits<32>;
+    let value = snapshot(source) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_32_U4_UN route "CONV_OVF_32_U4_UN" = conv_conv_ovf_32_u4_un();
+
+template conv_conv_32_i8() {
+    let source = read operand 1 : bits<32>;
+    let value = sext(source) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_32_I8 route "CONV_32_I8" = conv_conv_32_i8();
+
+template conv_conv_ovf_32_i8() {
+    let source = read operand 1 : bits<32>;
+    let value = sext(source) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_32_I8 route "CONV_OVF_32_I8" = conv_conv_ovf_32_i8();
+
+template conv_conv_ovf_32_i8_un() {
+    let source = read operand 1 : bits<32>;
+    let value = zext(source) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_32_I8_UN route "CONV_OVF_32_I8_UN" = conv_conv_ovf_32_i8_un();
+
+template conv_conv_32_u8() {
+    let source = read operand 1 : bits<32>;
+    let value = zext(source) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_32_U8 route "CONV_32_U8" = conv_conv_32_u8();
+
+template conv_conv_ovf_32_u8() {
+    let source = read operand 1 : bits<32>;
+    let bound0 = const 0 : bits<32>;
+    let out_of_range0 = cmp slt(source, bound0);
+    fault CIL_OVERFLOW when out_of_range0;
+    let value = zext(source) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_32_U8 route "CONV_OVF_32_U8" = conv_conv_ovf_32_u8();
+
+template conv_conv_ovf_32_u8_un() {
+    let source = read operand 1 : bits<32>;
+    let value = zext(source) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_32_U8_UN route "CONV_OVF_32_U8_UN" = conv_conv_ovf_32_u8_un();
+
+template conv_conv_64_i1() {
+    let source = read operand 1 : bits<64>;
+    let narrow = trunc(source) : bits<8>;
+    let value = sext(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_64_I1 route "CONV_64_I1" = conv_conv_64_i1();
+
+template conv_conv_ovf_64_i1() {
+    let source = read operand 1 : bits<64>;
+    let bound0 = const sub(0, 128) : bits<64>;
+    let out_of_range0 = cmp slt(source, bound0);
+    fault CIL_OVERFLOW when out_of_range0;
+    let bound1 = const 127 : bits<64>;
+    let out_of_range1 = cmp sgt(source, bound1);
+    fault CIL_OVERFLOW when out_of_range1;
+    let narrow = trunc(source) : bits<8>;
+    let value = sext(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_64_I1 route "CONV_OVF_64_I1" = conv_conv_ovf_64_i1();
+
+template conv_conv_ovf_64_i1_un() {
+    let source = read operand 1 : bits<64>;
+    let bound0 = const 127 : bits<64>;
+    let out_of_range0 = cmp ugt(source, bound0);
+    fault CIL_OVERFLOW when out_of_range0;
+    let narrow = trunc(source) : bits<8>;
+    let value = sext(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_64_I1_UN route "CONV_OVF_64_I1_UN" = conv_conv_ovf_64_i1_un();
+
+template conv_conv_64_u1() {
+    let source = read operand 1 : bits<64>;
+    let narrow = trunc(source) : bits<8>;
+    let value = zext(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_64_U1 route "CONV_64_U1" = conv_conv_64_u1();
+
+template conv_conv_ovf_64_u1() {
+    let source = read operand 1 : bits<64>;
+    let bound0 = const 0 : bits<64>;
+    let out_of_range0 = cmp slt(source, bound0);
+    fault CIL_OVERFLOW when out_of_range0;
+    let bound1 = const 255 : bits<64>;
+    let out_of_range1 = cmp sgt(source, bound1);
+    fault CIL_OVERFLOW when out_of_range1;
+    let narrow = trunc(source) : bits<8>;
+    let value = zext(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_64_U1 route "CONV_OVF_64_U1" = conv_conv_ovf_64_u1();
+
+template conv_conv_ovf_64_u1_un() {
+    let source = read operand 1 : bits<64>;
+    let bound0 = const 255 : bits<64>;
+    let out_of_range0 = cmp ugt(source, bound0);
+    fault CIL_OVERFLOW when out_of_range0;
+    let narrow = trunc(source) : bits<8>;
+    let value = zext(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_64_U1_UN route "CONV_OVF_64_U1_UN" = conv_conv_ovf_64_u1_un();
+
+template conv_conv_64_i2() {
+    let source = read operand 1 : bits<64>;
+    let narrow = trunc(source) : bits<16>;
+    let value = sext(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_64_I2 route "CONV_64_I2" = conv_conv_64_i2();
+
+template conv_conv_ovf_64_i2() {
+    let source = read operand 1 : bits<64>;
+    let bound0 = const sub(0, 32768) : bits<64>;
+    let out_of_range0 = cmp slt(source, bound0);
+    fault CIL_OVERFLOW when out_of_range0;
+    let bound1 = const 32767 : bits<64>;
+    let out_of_range1 = cmp sgt(source, bound1);
+    fault CIL_OVERFLOW when out_of_range1;
+    let narrow = trunc(source) : bits<16>;
+    let value = sext(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_64_I2 route "CONV_OVF_64_I2" = conv_conv_ovf_64_i2();
+
+template conv_conv_ovf_64_i2_un() {
+    let source = read operand 1 : bits<64>;
+    let bound0 = const 32767 : bits<64>;
+    let out_of_range0 = cmp ugt(source, bound0);
+    fault CIL_OVERFLOW when out_of_range0;
+    let narrow = trunc(source) : bits<16>;
+    let value = sext(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_64_I2_UN route "CONV_OVF_64_I2_UN" = conv_conv_ovf_64_i2_un();
+
+template conv_conv_64_u2() {
+    let source = read operand 1 : bits<64>;
+    let narrow = trunc(source) : bits<16>;
+    let value = zext(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_64_U2 route "CONV_64_U2" = conv_conv_64_u2();
+
+template conv_conv_ovf_64_u2() {
+    let source = read operand 1 : bits<64>;
+    let bound0 = const 0 : bits<64>;
+    let out_of_range0 = cmp slt(source, bound0);
+    fault CIL_OVERFLOW when out_of_range0;
+    let bound1 = const 65535 : bits<64>;
+    let out_of_range1 = cmp sgt(source, bound1);
+    fault CIL_OVERFLOW when out_of_range1;
+    let narrow = trunc(source) : bits<16>;
+    let value = zext(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_64_U2 route "CONV_OVF_64_U2" = conv_conv_ovf_64_u2();
+
+template conv_conv_ovf_64_u2_un() {
+    let source = read operand 1 : bits<64>;
+    let bound0 = const 65535 : bits<64>;
+    let out_of_range0 = cmp ugt(source, bound0);
+    fault CIL_OVERFLOW when out_of_range0;
+    let narrow = trunc(source) : bits<16>;
+    let value = zext(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_64_U2_UN route "CONV_OVF_64_U2_UN" = conv_conv_ovf_64_u2_un();
+
+template conv_conv_64_i4() {
+    let source = read operand 1 : bits<64>;
+    let narrow = trunc(source) : bits<32>;
+    let value = snapshot(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_64_I4 route "CONV_64_I4" = conv_conv_64_i4();
+
+template conv_conv_ovf_64_i4() {
+    let source = read operand 1 : bits<64>;
+    let bound0 = const sub(0, 2147483648) : bits<64>;
+    let out_of_range0 = cmp slt(source, bound0);
+    fault CIL_OVERFLOW when out_of_range0;
+    let bound1 = const 2147483647 : bits<64>;
+    let out_of_range1 = cmp sgt(source, bound1);
+    fault CIL_OVERFLOW when out_of_range1;
+    let narrow = trunc(source) : bits<32>;
+    let value = snapshot(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_64_I4 route "CONV_OVF_64_I4" = conv_conv_ovf_64_i4();
+
+template conv_conv_ovf_64_i4_un() {
+    let source = read operand 1 : bits<64>;
+    let bound0 = const 2147483647 : bits<64>;
+    let out_of_range0 = cmp ugt(source, bound0);
+    fault CIL_OVERFLOW when out_of_range0;
+    let narrow = trunc(source) : bits<32>;
+    let value = snapshot(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_64_I4_UN route "CONV_OVF_64_I4_UN" = conv_conv_ovf_64_i4_un();
+
+template conv_conv_64_u4() {
+    let source = read operand 1 : bits<64>;
+    let narrow = trunc(source) : bits<32>;
+    let value = snapshot(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_64_U4 route "CONV_64_U4" = conv_conv_64_u4();
+
+template conv_conv_ovf_64_u4() {
+    let source = read operand 1 : bits<64>;
+    let bound0 = const 0 : bits<64>;
+    let out_of_range0 = cmp slt(source, bound0);
+    fault CIL_OVERFLOW when out_of_range0;
+    let bound1 = const 4294967295 : bits<64>;
+    let out_of_range1 = cmp sgt(source, bound1);
+    fault CIL_OVERFLOW when out_of_range1;
+    let narrow = trunc(source) : bits<32>;
+    let value = snapshot(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_64_U4 route "CONV_OVF_64_U4" = conv_conv_ovf_64_u4();
+
+template conv_conv_ovf_64_u4_un() {
+    let source = read operand 1 : bits<64>;
+    let bound0 = const 4294967295 : bits<64>;
+    let out_of_range0 = cmp ugt(source, bound0);
+    fault CIL_OVERFLOW when out_of_range0;
+    let narrow = trunc(source) : bits<32>;
+    let value = snapshot(narrow) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_64_U4_UN route "CONV_OVF_64_U4_UN" = conv_conv_ovf_64_u4_un();
+
+template conv_conv_64_i8() {
+    let source = read operand 1 : bits<64>;
+    let value = snapshot(source) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_64_I8 route "CONV_64_I8" = conv_conv_64_i8();
+
+template conv_conv_ovf_64_i8() {
+    let source = read operand 1 : bits<64>;
+    let value = snapshot(source) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_64_I8 route "CONV_OVF_64_I8" = conv_conv_ovf_64_i8();
+
+template conv_conv_ovf_64_i8_un() {
+    let source = read operand 1 : bits<64>;
+    let bound0 = const 9223372036854775807 : bits<64>;
+    let out_of_range0 = cmp ugt(source, bound0);
+    fault CIL_OVERFLOW when out_of_range0;
+    let value = snapshot(source) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_64_I8_UN route "CONV_OVF_64_I8_UN" = conv_conv_ovf_64_i8_un();
+
+template conv_conv_64_u8() {
+    let source = read operand 1 : bits<64>;
+    let value = snapshot(source) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_64_U8 route "CONV_64_U8" = conv_conv_64_u8();
+
+template conv_conv_ovf_64_u8() {
+    let source = read operand 1 : bits<64>;
+    let bound0 = const 0 : bits<64>;
+    let out_of_range0 = cmp slt(source, bound0);
+    fault CIL_OVERFLOW when out_of_range0;
+    let value = snapshot(source) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_64_U8 route "CONV_OVF_64_U8" = conv_conv_ovf_64_u8();
+
+template conv_conv_ovf_64_u8_un() {
+    let source = read operand 1 : bits<64>;
+    let value = snapshot(source) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_64_U8_UN route "CONV_OVF_64_U8_UN" = conv_conv_ovf_64_u8_un();
+
+// Integer to floating point: `R4` rounds to single precision and widens back
+// to `F` exactly; `R8` is a direct conversion. `R_UN` converts an unsigned
+// integer.
+
+template conv_conv_32_r4() {
+    let source = read operand 1 : bits<32>;
+    let single = int_to_fp signed(source) : bits<32>;
+    let value = fp_convert(single) from bits<32> to bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_32_R4 route "CONV_32_R4" = conv_conv_32_r4();
+
+template conv_conv_32_r8() {
+    let source = read operand 1 : bits<32>;
+    let value = int_to_fp signed(source) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_32_R8 route "CONV_32_R8" = conv_conv_32_r8();
+
+template conv_conv_32_r_un() {
+    let source = read operand 1 : bits<32>;
+    let value = int_to_fp unsigned(source) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_32_R_UN route "CONV_32_R_UN" = conv_conv_32_r_un();
+
+template conv_conv_64_r4() {
+    let source = read operand 1 : bits<64>;
+    let single = int_to_fp signed(source) : bits<32>;
+    let value = fp_convert(single) from bits<32> to bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_64_R4 route "CONV_64_R4" = conv_conv_64_r4();
+
+template conv_conv_64_r8() {
+    let source = read operand 1 : bits<64>;
+    let value = int_to_fp signed(source) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_64_R8 route "CONV_64_R8" = conv_conv_64_r8();
+
+template conv_conv_64_r_un() {
+    let source = read operand 1 : bits<64>;
+    let value = int_to_fp unsigned(source) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_64_R_UN route "CONV_64_R_UN" = conv_conv_64_r_un();
+
+// Floating point to integer truncates toward zero (III.3.27). An
+// out-of-range or NaN source yields an unspecified value of the target
+// width; the checked forms raise OverflowException instead. The bounds are
+// the exact float64 values of the target's minimum and of its maximum
+// plus one, so a source strictly inside them truncates into range.
+
+template conv_conv_f_i1() {
+    let source = read operand 1 : bits<64>;
+    let lower = const sub(0, 4584664420663164928) : bits<64>;
+    let upper = const 4638707616191610880 : bits<64>;
+    let above_lower = fp_compare oge(source, lower) : bits<64>;
+    let below_upper = fp_compare olt(source, upper) : bits<64>;
+    let in_range = binop and(above_lower, below_upper) : bits<1>;
+    let zero = const 0 : bits<64>;
+    let safe = select(in_range, source, zero);
+    let truncated = fp_to_int_ex signed(safe) : bits<8> round(static zero);
+    let unspecified = choose unspecified : bits<8>;
+    let converted = select(in_range, truncated, unspecified);
+    let value = sext(converted) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_F_I1 route "CONV_F_I1" = conv_conv_f_i1();
+
+template conv_conv_ovf_f_i1() {
+    let source = read operand 1 : bits<64>;
+    let lower = const sub(0, 4584664420663164928) : bits<64>;
+    let upper = const 4638707616191610880 : bits<64>;
+    let above_lower = fp_compare oge(source, lower) : bits<64>;
+    let below_upper = fp_compare olt(source, upper) : bits<64>;
+    let in_range = binop and(above_lower, below_upper) : bits<1>;
+    let out_of_range = unop not(in_range) : bits<1>;
+    fault CIL_OVERFLOW when out_of_range;
+    let zero = const 0 : bits<64>;
+    let safe = select(in_range, source, zero);
+    let converted = fp_to_int_ex signed(safe) : bits<8> round(static zero);
+    let value = sext(converted) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_F_I1 route "CONV_OVF_F_I1" = conv_conv_ovf_f_i1();
+program CONV_OVF_F_I1_UN route "CONV_OVF_F_I1_UN" = conv_conv_ovf_f_i1();
+
+template conv_conv_f_u1() {
+    let source = read operand 1 : bits<64>;
+    let lower = const 0 : bits<64>;
+    let upper = const 4643211215818981376 : bits<64>;
+    let above_lower = fp_compare oge(source, lower) : bits<64>;
+    let below_upper = fp_compare olt(source, upper) : bits<64>;
+    let in_range = binop and(above_lower, below_upper) : bits<1>;
+    let zero = const 0 : bits<64>;
+    let safe = select(in_range, source, zero);
+    let truncated = fp_to_int_ex unsigned(safe) : bits<8> round(static zero);
+    let unspecified = choose unspecified : bits<8>;
+    let converted = select(in_range, truncated, unspecified);
+    let value = zext(converted) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_F_U1 route "CONV_F_U1" = conv_conv_f_u1();
+
+template conv_conv_ovf_f_u1() {
+    let source = read operand 1 : bits<64>;
+    let lower = const 0 : bits<64>;
+    let upper = const 4643211215818981376 : bits<64>;
+    let above_lower = fp_compare oge(source, lower) : bits<64>;
+    let below_upper = fp_compare olt(source, upper) : bits<64>;
+    let in_range = binop and(above_lower, below_upper) : bits<1>;
+    let out_of_range = unop not(in_range) : bits<1>;
+    fault CIL_OVERFLOW when out_of_range;
+    let zero = const 0 : bits<64>;
+    let safe = select(in_range, source, zero);
+    let converted = fp_to_int_ex unsigned(safe) : bits<8> round(static zero);
+    let value = zext(converted) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_F_U1 route "CONV_OVF_F_U1" = conv_conv_ovf_f_u1();
+program CONV_OVF_F_U1_UN route "CONV_OVF_F_U1_UN" = conv_conv_ovf_f_u1();
+
+template conv_conv_f_i2() {
+    let source = read operand 1 : bits<64>;
+    let lower = const sub(0, 4548635623644200960) : bits<64>;
+    let upper = const 4674736413210574848 : bits<64>;
+    let above_lower = fp_compare oge(source, lower) : bits<64>;
+    let below_upper = fp_compare olt(source, upper) : bits<64>;
+    let in_range = binop and(above_lower, below_upper) : bits<1>;
+    let zero = const 0 : bits<64>;
+    let safe = select(in_range, source, zero);
+    let truncated = fp_to_int_ex signed(safe) : bits<16> round(static zero);
+    let unspecified = choose unspecified : bits<16>;
+    let converted = select(in_range, truncated, unspecified);
+    let value = sext(converted) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_F_I2 route "CONV_F_I2" = conv_conv_f_i2();
+
+template conv_conv_ovf_f_i2() {
+    let source = read operand 1 : bits<64>;
+    let lower = const sub(0, 4548635623644200960) : bits<64>;
+    let upper = const 4674736413210574848 : bits<64>;
+    let above_lower = fp_compare oge(source, lower) : bits<64>;
+    let below_upper = fp_compare olt(source, upper) : bits<64>;
+    let in_range = binop and(above_lower, below_upper) : bits<1>;
+    let out_of_range = unop not(in_range) : bits<1>;
+    fault CIL_OVERFLOW when out_of_range;
+    let zero = const 0 : bits<64>;
+    let safe = select(in_range, source, zero);
+    let converted = fp_to_int_ex signed(safe) : bits<16> round(static zero);
+    let value = sext(converted) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_F_I2 route "CONV_OVF_F_I2" = conv_conv_ovf_f_i2();
+program CONV_OVF_F_I2_UN route "CONV_OVF_F_I2_UN" = conv_conv_ovf_f_i2();
+
+template conv_conv_f_u2() {
+    let source = read operand 1 : bits<64>;
+    let lower = const 0 : bits<64>;
+    let upper = const 4679240012837945344 : bits<64>;
+    let above_lower = fp_compare oge(source, lower) : bits<64>;
+    let below_upper = fp_compare olt(source, upper) : bits<64>;
+    let in_range = binop and(above_lower, below_upper) : bits<1>;
+    let zero = const 0 : bits<64>;
+    let safe = select(in_range, source, zero);
+    let truncated = fp_to_int_ex unsigned(safe) : bits<16> round(static zero);
+    let unspecified = choose unspecified : bits<16>;
+    let converted = select(in_range, truncated, unspecified);
+    let value = zext(converted) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_F_U2 route "CONV_F_U2" = conv_conv_f_u2();
+
+template conv_conv_ovf_f_u2() {
+    let source = read operand 1 : bits<64>;
+    let lower = const 0 : bits<64>;
+    let upper = const 4679240012837945344 : bits<64>;
+    let above_lower = fp_compare oge(source, lower) : bits<64>;
+    let below_upper = fp_compare olt(source, upper) : bits<64>;
+    let in_range = binop and(above_lower, below_upper) : bits<1>;
+    let out_of_range = unop not(in_range) : bits<1>;
+    fault CIL_OVERFLOW when out_of_range;
+    let zero = const 0 : bits<64>;
+    let safe = select(in_range, source, zero);
+    let converted = fp_to_int_ex unsigned(safe) : bits<16> round(static zero);
+    let value = zext(converted) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_F_U2 route "CONV_OVF_F_U2" = conv_conv_ovf_f_u2();
+program CONV_OVF_F_U2_UN route "CONV_OVF_F_U2_UN" = conv_conv_ovf_f_u2();
+
+template conv_conv_f_i4() {
+    let source = read operand 1 : bits<64>;
+    let lower = const sub(0, 4476578029606273024) : bits<64>;
+    let upper = const 4746794007248502784 : bits<64>;
+    let above_lower = fp_compare oge(source, lower) : bits<64>;
+    let below_upper = fp_compare olt(source, upper) : bits<64>;
+    let in_range = binop and(above_lower, below_upper) : bits<1>;
+    let zero = const 0 : bits<64>;
+    let safe = select(in_range, source, zero);
+    let truncated = fp_to_int_ex signed(safe) : bits<32> round(static zero);
+    let unspecified = choose unspecified : bits<32>;
+    let converted = select(in_range, truncated, unspecified);
+    let value = snapshot(converted) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_F_I4 route "CONV_F_I4" = conv_conv_f_i4();
+
+template conv_conv_ovf_f_i4() {
+    let source = read operand 1 : bits<64>;
+    let lower = const sub(0, 4476578029606273024) : bits<64>;
+    let upper = const 4746794007248502784 : bits<64>;
+    let above_lower = fp_compare oge(source, lower) : bits<64>;
+    let below_upper = fp_compare olt(source, upper) : bits<64>;
+    let in_range = binop and(above_lower, below_upper) : bits<1>;
+    let out_of_range = unop not(in_range) : bits<1>;
+    fault CIL_OVERFLOW when out_of_range;
+    let zero = const 0 : bits<64>;
+    let safe = select(in_range, source, zero);
+    let converted = fp_to_int_ex signed(safe) : bits<32> round(static zero);
+    let value = snapshot(converted) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_F_I4 route "CONV_OVF_F_I4" = conv_conv_ovf_f_i4();
+program CONV_OVF_F_I4_UN route "CONV_OVF_F_I4_UN" = conv_conv_ovf_f_i4();
+
+template conv_conv_f_u4() {
+    let source = read operand 1 : bits<64>;
+    let lower = const 0 : bits<64>;
+    let upper = const 4751297606875873280 : bits<64>;
+    let above_lower = fp_compare oge(source, lower) : bits<64>;
+    let below_upper = fp_compare olt(source, upper) : bits<64>;
+    let in_range = binop and(above_lower, below_upper) : bits<1>;
+    let zero = const 0 : bits<64>;
+    let safe = select(in_range, source, zero);
+    let truncated = fp_to_int_ex unsigned(safe) : bits<32> round(static zero);
+    let unspecified = choose unspecified : bits<32>;
+    let converted = select(in_range, truncated, unspecified);
+    let value = snapshot(converted) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_F_U4 route "CONV_F_U4" = conv_conv_f_u4();
+
+template conv_conv_ovf_f_u4() {
+    let source = read operand 1 : bits<64>;
+    let lower = const 0 : bits<64>;
+    let upper = const 4751297606875873280 : bits<64>;
+    let above_lower = fp_compare oge(source, lower) : bits<64>;
+    let below_upper = fp_compare olt(source, upper) : bits<64>;
+    let in_range = binop and(above_lower, below_upper) : bits<1>;
+    let out_of_range = unop not(in_range) : bits<1>;
+    fault CIL_OVERFLOW when out_of_range;
+    let zero = const 0 : bits<64>;
+    let safe = select(in_range, source, zero);
+    let converted = fp_to_int_ex unsigned(safe) : bits<32> round(static zero);
+    let value = snapshot(converted) : bits<32>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_F_U4 route "CONV_OVF_F_U4" = conv_conv_ovf_f_u4();
+program CONV_OVF_F_U4_UN route "CONV_OVF_F_U4_UN" = conv_conv_ovf_f_u4();
+
+template conv_conv_f_i8() {
+    let source = read operand 1 : bits<64>;
+    let lower = const sub(0, 4332462841530417152) : bits<64>;
+    let upper = const 4890909195324358656 : bits<64>;
+    let above_lower = fp_compare oge(source, lower) : bits<64>;
+    let below_upper = fp_compare olt(source, upper) : bits<64>;
+    let in_range = binop and(above_lower, below_upper) : bits<1>;
+    let zero = const 0 : bits<64>;
+    let safe = select(in_range, source, zero);
+    let truncated = fp_to_int_ex signed(safe) : bits<64> round(static zero);
+    let unspecified = choose unspecified : bits<64>;
+    let converted = select(in_range, truncated, unspecified);
+    let value = snapshot(converted) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_F_I8 route "CONV_F_I8" = conv_conv_f_i8();
+
+template conv_conv_ovf_f_i8() {
+    let source = read operand 1 : bits<64>;
+    let lower = const sub(0, 4332462841530417152) : bits<64>;
+    let upper = const 4890909195324358656 : bits<64>;
+    let above_lower = fp_compare oge(source, lower) : bits<64>;
+    let below_upper = fp_compare olt(source, upper) : bits<64>;
+    let in_range = binop and(above_lower, below_upper) : bits<1>;
+    let out_of_range = unop not(in_range) : bits<1>;
+    fault CIL_OVERFLOW when out_of_range;
+    let zero = const 0 : bits<64>;
+    let safe = select(in_range, source, zero);
+    let converted = fp_to_int_ex signed(safe) : bits<64> round(static zero);
+    let value = snapshot(converted) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_F_I8 route "CONV_OVF_F_I8" = conv_conv_ovf_f_i8();
+program CONV_OVF_F_I8_UN route "CONV_OVF_F_I8_UN" = conv_conv_ovf_f_i8();
+
+template conv_conv_f_u8() {
+    let source = read operand 1 : bits<64>;
+    let lower = const 0 : bits<64>;
+    let upper = const 4895412794951729152 : bits<64>;
+    let above_lower = fp_compare oge(source, lower) : bits<64>;
+    let below_upper = fp_compare olt(source, upper) : bits<64>;
+    let in_range = binop and(above_lower, below_upper) : bits<1>;
+    let zero = const 0 : bits<64>;
+    let safe = select(in_range, source, zero);
+    let truncated = fp_to_int_ex unsigned(safe) : bits<64> round(static zero);
+    let unspecified = choose unspecified : bits<64>;
+    let converted = select(in_range, truncated, unspecified);
+    let value = snapshot(converted) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_F_U8 route "CONV_F_U8" = conv_conv_f_u8();
+
+template conv_conv_ovf_f_u8() {
+    let source = read operand 1 : bits<64>;
+    let lower = const 0 : bits<64>;
+    let upper = const 4895412794951729152 : bits<64>;
+    let above_lower = fp_compare oge(source, lower) : bits<64>;
+    let below_upper = fp_compare olt(source, upper) : bits<64>;
+    let in_range = binop and(above_lower, below_upper) : bits<1>;
+    let out_of_range = unop not(in_range) : bits<1>;
+    fault CIL_OVERFLOW when out_of_range;
+    let zero = const 0 : bits<64>;
+    let safe = select(in_range, source, zero);
+    let converted = fp_to_int_ex unsigned(safe) : bits<64> round(static zero);
+    let value = snapshot(converted) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program CONV_OVF_F_U8 route "CONV_OVF_F_U8" = conv_conv_ovf_f_u8();
+program CONV_OVF_F_U8_UN route "CONV_OVF_F_U8_UN" = conv_conv_ovf_f_u8();
+
+// Floating point to floating point: `conv.r4` rounds to single precision
+// and the stack keeps the widened result; `conv.r8` and `conv.r.un` on an
+// `F` source are identities.
+
+template conv_f_r4() {
+    let source = read operand 1 : bits<64>;
+    let single = fp_convert_ex(source) from bits<64> to bits<32> round(static nearest);
+    let value = fp_convert(single) from bits<32> to bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template conv_f_r8() {
+    let value = read operand 1 : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+program CONV_F_R4 route "CONV_F_R4" = conv_f_r4();
+program CONV_F_R8 route "CONV_F_R8" = conv_f_r8();
+program CONV_F_R_UN route "CONV_F_R_UN" = conv_f_r8();
+
+// `ckfinite` (III.3.13) raises ArithmeticException on NaN or an infinity.
+template ckfinite() {
+    let value = read operand 1 : bits<64>;
+    let is_nan = fp_compare uno(value, value) : bits<64>;
+    let magnitude = fp_unop abs(value) : bits<64>;
+    let infinity = const 9218868437227405312 : bits<64>;
+    let is_infinite = fp_compare oeq(magnitude, infinity) : bits<64>;
+    let not_finite = binop or(is_nan, is_infinite) : bits<1>;
+    fault CIL_ARITHMETIC when not_finite;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+program CKFINITE route "CKFINITE" = ckfinite();

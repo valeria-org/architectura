@@ -1,0 +1,58 @@
+language asem 1.0;
+module x86.xadd;
+
+// Memory addressing must use the original source register, including when it
+// is the address base/index. For register operands the sum must win aliases.
+template xadd() {
+    let dst = read operand 0 : bits<dst_width>;
+    let src = read operand 1 : bits<dst_width>;
+    let sum = binop add(dst, src) : bits<dst_width>;
+    static if operand_is_memory(0) {
+        write operand 0 <- sum;
+        write operand 1 <- dst;
+    } else {
+        write operand 1 <- dst;
+        write operand 0 <- sum;
+    }
+    emit_flags add(result: sum, a: dst, b: src) : bits<dst_width>;
+    finish fallthrough;
+}
+
+program XADD route "XADD" = xadd();
+
+form XADD_R8_R8 for XADD {
+    decoder "Xadd_rm8_r8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering integer_atomic;
+    operand 0 read_write reg gpr : bits<8> parent bits<64> preserve;
+    operand 1 read_write reg gpr : bits<8> parent bits<64> preserve;
+    prefix lock forbidden;
+}
+form XADD_R16_R16 for XADD {
+    decoder "Xadd_rm16_r16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering integer_atomic;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read_write reg gpr : bits<16> parent bits<64> preserve;
+    prefix lock forbidden;
+}
+form XADD_R32_R32 for XADD {
+    decoder "Xadd_rm32_r32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering integer_atomic;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    prefix lock forbidden;
+}
+form XADD_R64_R64 for XADD {
+    decoder "Xadd_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering integer_atomic;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    prefix lock forbidden;
+}

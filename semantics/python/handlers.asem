@@ -1,0 +1,125 @@
+language asem 1.0;
+module python.handlers;
+
+// CPython v3.11.9 Python/ceval.c, unspecialized handlers. All services
+// complete synchronously, including reentry, before the next effect. Python
+// exceptions are thread state + a NULL result, not emitter faults.
+register PY_LOCALS = physical 0 arch 8;
+register PY_SP = physical 1 arch 8;
+register PY_LASTI = physical 2 arch 8;
+
+opaque intrinsic own_fast {
+    identity: "cpython.3119.own_fast"; revision: 0; reason: external_environment;
+    inputs: (address, address, address, value, value); outputs: ();
+    registers: (); memory: unknown; faults: none; control: fall_through;
+    choices: none; volatile: true;
+    fidelity: { coverage: opaque_dataflow; determinism: unknown; choice_kinds: (none);
+        facets: (external, memory, faults, ordering); approximation: unknown;
+        evidence: (none); reasons: (opaque_primitive); };
+}
+opaque intrinsic binary {
+    identity: "cpython.3119.binary"; revision: 0; reason: external_environment;
+    inputs: (address, address, address, value, value, value); outputs: (value defined);
+    registers: (); memory: unknown; faults: none; control: fall_through;
+    choices: none; volatile: true;
+    fidelity: { coverage: opaque_dataflow; determinism: unknown; choice_kinds: (none);
+        facets: (external, memory, faults, ordering); approximation: unknown;
+        evidence: (none); reasons: (opaque_primitive); };
+}
+opaque intrinsic vectorcall {
+    identity: "cpython.3119.vectorcall"; revision: 0; reason: external_environment;
+    inputs: (address, address, address, value, address, value); outputs: (value defined);
+    registers: (); memory: unknown; faults: none; control: fall_through;
+    choices: none; volatile: true;
+    fidelity: { coverage: opaque_dataflow; determinism: unknown; choice_kinds: (none);
+        facets: (external, memory, faults, ordering); approximation: unknown;
+        evidence: (none); reasons: (opaque_primitive); };
+}
+opaque intrinsic decref {
+    identity: "cpython.3119.decref"; revision: 0; reason: external_environment;
+    inputs: (address, address, address, value); outputs: ();
+    registers: (); memory: unknown; faults: none; control: fall_through;
+    choices: none; volatile: true;
+    fidelity: { coverage: opaque_dataflow; determinism: unknown; choice_kinds: (none);
+        facets: (external, memory, faults, ordering); approximation: unknown;
+        evidence: (none); reasons: (opaque_primitive); };
+}
+opaque intrinsic pending_after_success {
+    identity: "cpython.3119.pending_after_success"; revision: 0; reason: external_environment;
+    inputs: (address, address, address, value); outputs: (predicate defined);
+    registers: (); memory: unknown; faults: none; control: fall_through;
+    choices: none; volatile: true;
+    fidelity: { coverage: opaque_dataflow; determinism: unknown; choice_kinds: (none);
+        facets: (external, memory, faults, ordering); approximation: unknown;
+        evidence: (none); reasons: (opaque_primitive); };
+}
+
+fragment start_handler {
+    let frame = read reg PY_LOCALS : bits<64>;
+    let pc = read operand 1 : bits<64>;
+    write reg PY_LASTI <- pc : bits<64>;
+    let sp = read reg PY_SP : bits<64>;
+    let arg = read operand 2 : bits<64>;
+    let zero = const 0 : bits<64>;
+    let slot = const 8 : bits<64>;
+}
+
+template load_fast() {
+    expand start_handler;
+    let value = read operand 3 : bits<64>;
+    // INCREF if bound; otherwise format the name-indexed UnboundLocalError.
+    opaque () = own_fast(frame, pc, sp, arg, value) : bits<1>;
+    let bound = cmp ne(value, zero);
+    store_cond(sp, value, bound);
+    let grown = binop add(sp, slot) : bits<64>;
+    let next_sp = select(bound, grown, sp);
+    write reg PY_SP <- next_sp : bits<64>;
+    let unbound = cmp eq(value, zero);
+    branch unbound to direct(imm_of_operand(0));
+}
+
+template binary_op() {
+    expand start_handler;
+    let popped = binop sub(sp, slot) : bits<64>;
+    write reg PY_SP <- popped : bits<64>;
+    let rhs = load(popped) : bits<64>;
+    let top = binop sub(popped, slot) : bits<64>;
+    let lhs = load(top) : bits<64>;
+    opaque (result) = binary(frame, pc, popped, arg, lhs, rhs) : bits<64>;
+    opaque () = decref(frame, pc, popped, lhs) : bits<1>;
+    opaque () = decref(frame, pc, popped, rhs) : bits<1>;
+    store(top, result);
+    let failed = cmp eq(result, zero);
+    branch failed to direct(imm_of_operand(0));
+}
+
+template call() {
+    expand start_handler;
+    let callable = read operand 3 : bits<64>;
+    let args = effective_address operand 4;
+    let destination = effective_address operand 5;
+    opaque (result) = vectorcall(frame, pc, sp, callable, args, arg) : bits<64>;
+    // kwnames is already NULL in the admitted positional-only path. The
+    // function is decrefed at the original depth, before shrinking args.
+    opaque () = decref(frame, pc, sp, callable) : bits<1>;
+    write reg PY_SP <- args : bits<64>;
+    static for i in 0 .. imm_of_operand(2) {
+        let offset = const mul(i, 8) : bits<64>;
+        let address = binop add(args, offset) : bits<64>;
+        let value = load(address) : bits<64>;
+        opaque () = decref(frame, pc, args, value) : bits<1>;
+    }
+    write reg PY_SP <- destination : bits<64>;
+    store(destination, result);
+    let next_sp = binop add(destination, slot) : bits<64>;
+    write reg PY_SP <- next_sp : bits<64>;
+    // CHECK_EVAL_BREAKER runs only after PUSH and only for a non-NULL result.
+    opaque (pending_error) = pending_after_success(frame, pc, next_sp, result) : bits<1>;
+    let null_result = cmp eq(result, zero);
+    let failed = binop or(null_result, pending_error) : bits<1>;
+    branch failed to direct(imm_of_operand(0));
+}
+
+program LOAD_FAST route "LOAD_FAST" = load_fast();
+program BINARY_OP route "BINARY_OP" = binary_op();
+program CALL route "CALL" = call();

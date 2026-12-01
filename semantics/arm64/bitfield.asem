@@ -1,0 +1,112 @@
+language asem 1.0;
+module arm64.bitfield;
+
+// AArch64 bitfield move/extract/insert family. farm64 always resolves the raw
+// UBFM/SBFM/BFM encodings to these aliases, which are direct per-alias
+// formulas built from ordinary shifts/masks/ORs at the destination width;
+// each program has exactly one
+// destination write. lsb and width are decoded immediates read via
+// `imm_of_operand`: for UBFX/SBFX/UBFIZ/SBFIZ, operand 2 carries lsb and
+// operand 3 carries width; for BFI/BFXIL (Merge kind), the same convention
+// holds and operand 0 is also read first as the current destination value
+// (Rd) so it can be partially preserved.
+
+// EXTR Rd, Rn, Rm, #lsb = low bits of (Rn:Rm) >> lsb. A zero lsb is a plain
+// copy of Rm; it is a separate static arm because `Rn << dst_width` would be an
+// out-of-range shift.
+pattern EXTR {
+    let rn = read operand 1 : bits<dst_width>;
+    let rm = read operand 2 : bits<dst_width>;
+    static if operand_imm_zero(3) {
+        write operand 0 <- rm;
+    } else {
+        let lsb    = const imm_of_operand(3) : bits<dst_width>;
+        let low    = binop lshr(rm, lsb) : bits<dst_width>;
+        let shamt  = const sub(dst_width, imm_of_operand(3)) : bits<dst_width>;
+        let high   = binop shl(rn, shamt) : bits<dst_width>;
+        let result = binop or(low, high) : bits<dst_width>;
+        write operand 0 <- result;
+    }
+    finish fallthrough;
+}
+
+// UBFX Rd, Rn, #lsb, #width = (Rn >> lsb) & mask(width).
+pattern UBFX {
+    let rn       = read operand 1 : bits<dst_width>;
+    let lsb      = const imm_of_operand(2) : bits<dst_width>;
+    let shifted  = binop lshr(rn, lsb) : bits<dst_width>;
+    let m        = const mask(imm_of_operand(3)) : bits<dst_width>;
+    let result   = binop and(shifted, m) : bits<dst_width>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// SBFX Rd, Rn, #lsb, #width = sign-extend UBFX(Rn, lsb, width) from `width` bits.
+pattern SBFX {
+    let rn        = read operand 1 : bits<dst_width>;
+    let lsb       = const imm_of_operand(2) : bits<dst_width>;
+    let shifted   = binop lshr(rn, lsb) : bits<dst_width>;
+    let m         = const mask(imm_of_operand(3)) : bits<dst_width>;
+    let extracted = binop and(shifted, m) : bits<dst_width>;
+    let shamt     = const sub(dst_width, imm_of_operand(3)) : bits<dst_width>;
+    let left      = binop shl(extracted, shamt) : bits<dst_width>;
+    let result    = binop ashr(left, shamt) : bits<dst_width>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// UBFIZ Rd, Rn, #lsb, #width = (Rn & mask(width)) << lsb.
+pattern UBFIZ {
+    let rn     = read operand 1 : bits<dst_width>;
+    let m      = const mask(imm_of_operand(3)) : bits<dst_width>;
+    let masked = binop and(rn, m) : bits<dst_width>;
+    let lsb    = const imm_of_operand(2) : bits<dst_width>;
+    let result = binop shl(masked, lsb) : bits<dst_width>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// SBFIZ Rd, Rn, #lsb, #width = sext_width(Rn & mask(width)) << lsb.
+pattern SBFIZ {
+    let rn       = read operand 1 : bits<dst_width>;
+    let m        = const mask(imm_of_operand(3)) : bits<dst_width>;
+    let masked   = binop and(rn, m) : bits<dst_width>;
+    let shamt    = const sub(dst_width, imm_of_operand(3)) : bits<dst_width>;
+    let left     = binop shl(masked, shamt) : bits<dst_width>;
+    let signext  = binop ashr(left, shamt) : bits<dst_width>;
+    let lsb      = const imm_of_operand(2) : bits<dst_width>;
+    let result   = binop shl(signext, lsb) : bits<dst_width>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// BFI Rd, Rn, #lsb, #width = insert Rn[width-1:0] into Rd[lsb+width-1:lsb],
+// preserving the rest of Rd (Merge kind: reads Rd first).
+pattern BFI {
+    let rd         = read operand 0 : bits<dst_width>;
+    let rn         = read operand 1 : bits<dst_width>;
+    let m          = const mask(imm_of_operand(3)) : bits<dst_width>;
+    let rn_masked  = binop and(rn, m) : bits<dst_width>;
+    let lsb        = const imm_of_operand(2) : bits<dst_width>;
+    let inserted   = binop shl(rn_masked, lsb) : bits<dst_width>;
+    let m_shifted  = binop shl(m, lsb) : bits<dst_width>;
+    let rd_cleared = binop andnot(rd, m_shifted) : bits<dst_width>;
+    let result     = binop or(rd_cleared, inserted) : bits<dst_width>;
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// BFXIL Rd, Rn, #lsb, #width = insert Rn[lsb+width-1:lsb] into Rd[width-1:0],
+// preserving Rd's top bits (Merge kind: reads Rd first).
+pattern BFXIL {
+    let rd         = read operand 0 : bits<dst_width>;
+    let rn         = read operand 1 : bits<dst_width>;
+    let m          = const mask(imm_of_operand(3)) : bits<dst_width>;
+    let lsb        = const imm_of_operand(2) : bits<dst_width>;
+    let shifted    = binop lshr(rn, lsb) : bits<dst_width>;
+    let extracted  = binop and(shifted, m) : bits<dst_width>;
+    let rd_cleared = binop andnot(rd, m) : bits<dst_width>;
+    let result     = binop or(rd_cleared, extracted) : bits<dst_width>;
+    write operand 0 <- result;
+    finish fallthrough;
+}

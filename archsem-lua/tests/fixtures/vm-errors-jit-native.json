@@ -1,0 +1,2622 @@
+[
+  {
+    "case": "call_local",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:2: attempt to call a nil value",
+    "handlers": []
+  },
+  {
+    "case": "call_local",
+    "args": [
+      "named:Thing",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:2: attempt to call a table value",
+    "handlers": []
+  },
+  {
+    "case": "call_global",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:3: attempt to call global 'absent_global' (a nil value)",
+    "handlers": []
+  },
+  {
+    "case": "call_field",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:4: attempt to call a nil value",
+    "handlers": []
+  },
+  {
+    "case": "call_method",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:5: attempt to call a nil value",
+    "handlers": []
+  },
+  {
+    "case": "call_index",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:6: attempt to call a nil value",
+    "handlers": []
+  },
+  {
+    "case": "call_upvalue",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:7: attempt to call upvalue 'left' (a boolean value)",
+    "handlers": []
+  },
+  {
+    "case": "call_constant",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:8: attempt to call a string value",
+    "handlers": []
+  },
+  {
+    "case": "call_flow",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:9: attempt to call global 'absent_global' (a nil value)",
+    "handlers": []
+  },
+  {
+    "case": "call_flow",
+    "args": [
+      "true",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:9: attempt to call global 'absent_global' (a boolean value)",
+    "handlers": []
+  },
+  {
+    "case": "index",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:10: attempt to index local 'left' (a boolean value)",
+    "handlers": []
+  },
+  {
+    "case": "newindex",
+    "args": [
+      "int:2",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:11: attempt to index local 'left' (a number value)",
+    "handlers": []
+  },
+  {
+    "case": "key",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:12: table index is nil",
+    "handlers": []
+  },
+  {
+    "case": "key",
+    "args": [
+      "table",
+      "nan"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:12: table index is NaN",
+    "handlers": []
+  },
+  {
+    "case": "len",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:13: attempt to get length of local 'left' (a boolean value)",
+    "handlers": []
+  },
+  {
+    "case": "arith",
+    "args": [
+      "named:Widget",
+      "int:2"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:14: attempt to perform arithmetic on local 'left' (a table value)",
+    "handlers": []
+  },
+  {
+    "case": "arith",
+    "args": [
+      "false",
+      "int:2"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:14: attempt to perform arithmetic on local 'left' (a boolean value)",
+    "handlers": []
+  },
+  {
+    "case": "arith",
+    "args": [
+      "int:2",
+      "false"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:14: attempt to perform arithmetic on local 'right' (a boolean value)",
+    "handlers": []
+  },
+  {
+    "case": "arith",
+    "args": [
+      "string:2",
+      "false"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:14: attempt to perform arithmetic on local 'right' (a boolean value)",
+    "handlers": []
+  },
+  {
+    "case": "arith",
+    "args": [
+      "string:bad",
+      "int:2"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:14: attempt to perform arithmetic on local 'left' (a string value)",
+    "handlers": []
+  },
+  {
+    "case": "arith_const",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:15: attempt to perform arithmetic on local 'left' (a boolean value)",
+    "handlers": []
+  },
+  {
+    "case": "arith_flip",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:16: attempt to perform arithmetic on local 'left' (a boolean value)",
+    "handlers": []
+  },
+  {
+    "case": "upvalue_arith",
+    "args": [
+      "false",
+      "int:2"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:17: attempt to perform arithmetic on upvalue 'left' (a boolean value)",
+    "handlers": []
+  },
+  {
+    "case": "unm",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:18: attempt to perform arithmetic on local 'left' (a boolean value)",
+    "handlers": []
+  },
+  {
+    "case": "unm",
+    "args": [
+      "string:bad",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:18: attempt to perform arithmetic on local 'left' (a string value)",
+    "handlers": []
+  },
+  {
+    "case": "compare",
+    "args": [
+      "named:X",
+      "named:Y"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:19: attempt to compare two table values",
+    "handlers": []
+  },
+  {
+    "case": "compare",
+    "args": [
+      "named:X",
+      "named:X"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:19: attempt to compare two table values",
+    "handlers": []
+  },
+  {
+    "case": "compare",
+    "args": [
+      "nil",
+      "false"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:19: attempt to compare nil with boolean",
+    "handlers": []
+  },
+  {
+    "case": "compare",
+    "args": [
+      "int:2",
+      "string:2"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:19: attempt to compare number with string",
+    "handlers": []
+  },
+  {
+    "case": "concat",
+    "args": [
+      "false",
+      "string:x"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:20: attempt to concatenate local 'left' (a boolean value)",
+    "handlers": []
+  },
+  {
+    "case": "concat",
+    "args": [
+      "string:x",
+      "false"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:20: attempt to concatenate local 'right' (a boolean value)",
+    "handlers": []
+  },
+  {
+    "case": "for_initial",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:21: 'for' initial value must be a number",
+    "handlers": []
+  },
+  {
+    "case": "for_limit",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:22: 'for' limit must be a number",
+    "handlers": []
+  },
+  {
+    "case": "for_step",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:23: 'for' step must be a number",
+    "handlers": []
+  },
+  {
+    "case": "for_multi",
+    "args": [
+      "false",
+      "false"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:24: 'for' initial value must be a number",
+    "handlers": []
+  },
+  {
+    "case": "for_iterator",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:25: attempt to call a boolean value",
+    "handlers": []
+  },
+  {
+    "case": "meta_call",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "attempt to call a boolean value",
+    "handlers": []
+  },
+  {
+    "case": "meta_unm",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "attempt to call a boolean value",
+    "handlers": []
+  },
+  {
+    "case": "index_redirect",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:29: attempt to index a boolean value",
+    "handlers": []
+  },
+  {
+    "case": "newindex_redirect",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:30: attempt to index a boolean value",
+    "handlers": []
+  },
+  {
+    "case": "index_loop",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:31: loop in gettable",
+    "handlers": []
+  },
+  {
+    "case": "newindex_loop",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:32: loop in settable",
+    "handlers": []
+  },
+  {
+    "case": "call_local_notail",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:34: attempt to call local 'target' (a nil value)",
+    "handlers": []
+  },
+  {
+    "case": "call_global_notail",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:35: attempt to call global 'absent_global' (a nil value)",
+    "handlers": []
+  },
+  {
+    "case": "call_field_notail",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:36: attempt to call field 'missing' (a nil value)",
+    "handlers": []
+  },
+  {
+    "case": "call_method_notail",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:37: attempt to call method 'missing' (a nil value)",
+    "handlers": []
+  },
+  {
+    "case": "call_upvalue_notail",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:38: attempt to call upvalue 'left' (a boolean value)",
+    "handlers": []
+  },
+  {
+    "case": "call_meta_false",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:39: attempt to call local 'target' (a table value)",
+    "handlers": []
+  },
+  {
+    "case": "call_table_chain",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:40: attempt to call a table value",
+    "handlers": []
+  },
+  {
+    "case": "unm_upvalue",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:41: attempt to perform arithmetic on upvalue 'left' (a boolean value)",
+    "handlers": []
+  },
+  {
+    "case": "arith_bad_right",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:42: attempt to perform arithmetic on local 'left' (a boolean value)",
+    "handlers": []
+  },
+  {
+    "case": "arith_global",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:43: attempt to perform arithmetic on global 'absent_global' (a nil value)",
+    "handlers": []
+  },
+  {
+    "case": "arith_field",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:44: attempt to perform arithmetic on field 'missing' (a nil value)",
+    "handlers": []
+  },
+  {
+    "case": "arith_global_copy",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": false,
+    "message": "vm-errors-jit.lua:45: attempt to perform arithmetic on local 'target' (a nil value)",
+    "handlers": []
+  },
+  {
+    "case": "call_local",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:2: attempt to call a nil value",
+    "handlers": [
+      "vm-errors-jit.lua:2: attempt to call a nil value"
+    ]
+  },
+  {
+    "case": "call_local",
+    "args": [
+      "named:Thing",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:2: attempt to call a table value",
+    "handlers": [
+      "vm-errors-jit.lua:2: attempt to call a table value"
+    ]
+  },
+  {
+    "case": "call_global",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:3: attempt to call global 'absent_global' (a nil value)",
+    "handlers": [
+      "vm-errors-jit.lua:3: attempt to call global 'absent_global' (a nil value)"
+    ]
+  },
+  {
+    "case": "call_field",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:4: attempt to call a nil value",
+    "handlers": [
+      "vm-errors-jit.lua:4: attempt to call a nil value"
+    ]
+  },
+  {
+    "case": "call_method",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:5: attempt to call a nil value",
+    "handlers": [
+      "vm-errors-jit.lua:5: attempt to call a nil value"
+    ]
+  },
+  {
+    "case": "call_index",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:6: attempt to call a nil value",
+    "handlers": [
+      "vm-errors-jit.lua:6: attempt to call a nil value"
+    ]
+  },
+  {
+    "case": "call_upvalue",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:7: attempt to call upvalue 'left' (a boolean value)",
+    "handlers": [
+      "vm-errors-jit.lua:7: attempt to call upvalue 'left' (a boolean value)"
+    ]
+  },
+  {
+    "case": "call_constant",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:8: attempt to call a string value",
+    "handlers": [
+      "vm-errors-jit.lua:8: attempt to call a string value"
+    ]
+  },
+  {
+    "case": "call_flow",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:9: attempt to call global 'absent_global' (a nil value)",
+    "handlers": [
+      "vm-errors-jit.lua:9: attempt to call global 'absent_global' (a nil value)"
+    ]
+  },
+  {
+    "case": "call_flow",
+    "args": [
+      "true",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:9: attempt to call global 'absent_global' (a boolean value)",
+    "handlers": [
+      "vm-errors-jit.lua:9: attempt to call global 'absent_global' (a boolean value)"
+    ]
+  },
+  {
+    "case": "index",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:10: attempt to index local 'left' (a boolean value)",
+    "handlers": [
+      "vm-errors-jit.lua:10: attempt to index local 'left' (a boolean value)"
+    ]
+  },
+  {
+    "case": "newindex",
+    "args": [
+      "int:2",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:11: attempt to index local 'left' (a number value)",
+    "handlers": [
+      "vm-errors-jit.lua:11: attempt to index local 'left' (a number value)"
+    ]
+  },
+  {
+    "case": "key",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:12: table index is nil",
+    "handlers": [
+      "vm-errors-jit.lua:12: table index is nil"
+    ]
+  },
+  {
+    "case": "key",
+    "args": [
+      "table",
+      "nan"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:12: table index is NaN",
+    "handlers": [
+      "vm-errors-jit.lua:12: table index is NaN"
+    ]
+  },
+  {
+    "case": "len",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:13: attempt to get length of local 'left' (a boolean value)",
+    "handlers": [
+      "vm-errors-jit.lua:13: attempt to get length of local 'left' (a boolean value)"
+    ]
+  },
+  {
+    "case": "arith",
+    "args": [
+      "named:Widget",
+      "int:2"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:14: attempt to perform arithmetic on local 'left' (a table value)",
+    "handlers": [
+      "vm-errors-jit.lua:14: attempt to perform arithmetic on local 'left' (a table value)"
+    ]
+  },
+  {
+    "case": "arith",
+    "args": [
+      "false",
+      "int:2"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:14: attempt to perform arithmetic on local 'left' (a boolean value)",
+    "handlers": [
+      "vm-errors-jit.lua:14: attempt to perform arithmetic on local 'left' (a boolean value)"
+    ]
+  },
+  {
+    "case": "arith",
+    "args": [
+      "int:2",
+      "false"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:14: attempt to perform arithmetic on local 'right' (a boolean value)",
+    "handlers": [
+      "vm-errors-jit.lua:14: attempt to perform arithmetic on local 'right' (a boolean value)"
+    ]
+  },
+  {
+    "case": "arith",
+    "args": [
+      "string:2",
+      "false"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:14: attempt to perform arithmetic on local 'right' (a boolean value)",
+    "handlers": [
+      "vm-errors-jit.lua:14: attempt to perform arithmetic on local 'right' (a boolean value)"
+    ]
+  },
+  {
+    "case": "arith",
+    "args": [
+      "string:bad",
+      "int:2"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:14: attempt to perform arithmetic on local 'left' (a string value)",
+    "handlers": [
+      "vm-errors-jit.lua:14: attempt to perform arithmetic on local 'left' (a string value)"
+    ]
+  },
+  {
+    "case": "arith_const",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:15: attempt to perform arithmetic on local 'left' (a boolean value)",
+    "handlers": [
+      "vm-errors-jit.lua:15: attempt to perform arithmetic on local 'left' (a boolean value)"
+    ]
+  },
+  {
+    "case": "arith_flip",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:16: attempt to perform arithmetic on local 'left' (a boolean value)",
+    "handlers": [
+      "vm-errors-jit.lua:16: attempt to perform arithmetic on local 'left' (a boolean value)"
+    ]
+  },
+  {
+    "case": "upvalue_arith",
+    "args": [
+      "false",
+      "int:2"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:17: attempt to perform arithmetic on upvalue 'left' (a boolean value)",
+    "handlers": [
+      "vm-errors-jit.lua:17: attempt to perform arithmetic on upvalue 'left' (a boolean value)"
+    ]
+  },
+  {
+    "case": "unm",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:18: attempt to perform arithmetic on local 'left' (a boolean value)",
+    "handlers": [
+      "vm-errors-jit.lua:18: attempt to perform arithmetic on local 'left' (a boolean value)"
+    ]
+  },
+  {
+    "case": "unm",
+    "args": [
+      "string:bad",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:18: attempt to perform arithmetic on local 'left' (a string value)",
+    "handlers": [
+      "vm-errors-jit.lua:18: attempt to perform arithmetic on local 'left' (a string value)"
+    ]
+  },
+  {
+    "case": "compare",
+    "args": [
+      "named:X",
+      "named:Y"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:19: attempt to compare two table values",
+    "handlers": [
+      "vm-errors-jit.lua:19: attempt to compare two table values"
+    ]
+  },
+  {
+    "case": "compare",
+    "args": [
+      "named:X",
+      "named:X"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:19: attempt to compare two table values",
+    "handlers": [
+      "vm-errors-jit.lua:19: attempt to compare two table values"
+    ]
+  },
+  {
+    "case": "compare",
+    "args": [
+      "nil",
+      "false"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:19: attempt to compare nil with boolean",
+    "handlers": [
+      "vm-errors-jit.lua:19: attempt to compare nil with boolean"
+    ]
+  },
+  {
+    "case": "compare",
+    "args": [
+      "int:2",
+      "string:2"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:19: attempt to compare number with string",
+    "handlers": [
+      "vm-errors-jit.lua:19: attempt to compare number with string"
+    ]
+  },
+  {
+    "case": "concat",
+    "args": [
+      "false",
+      "string:x"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:20: attempt to concatenate local 'left' (a boolean value)",
+    "handlers": [
+      "vm-errors-jit.lua:20: attempt to concatenate local 'left' (a boolean value)"
+    ]
+  },
+  {
+    "case": "concat",
+    "args": [
+      "string:x",
+      "false"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:20: attempt to concatenate local 'right' (a boolean value)",
+    "handlers": [
+      "vm-errors-jit.lua:20: attempt to concatenate local 'right' (a boolean value)"
+    ]
+  },
+  {
+    "case": "for_initial",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:21: 'for' initial value must be a number",
+    "handlers": [
+      "vm-errors-jit.lua:21: 'for' initial value must be a number"
+    ]
+  },
+  {
+    "case": "for_limit",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:22: 'for' limit must be a number",
+    "handlers": [
+      "vm-errors-jit.lua:22: 'for' limit must be a number"
+    ]
+  },
+  {
+    "case": "for_step",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:23: 'for' step must be a number",
+    "handlers": [
+      "vm-errors-jit.lua:23: 'for' step must be a number"
+    ]
+  },
+  {
+    "case": "for_multi",
+    "args": [
+      "false",
+      "false"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:24: 'for' initial value must be a number",
+    "handlers": [
+      "vm-errors-jit.lua:24: 'for' initial value must be a number"
+    ]
+  },
+  {
+    "case": "for_iterator",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:25: attempt to call a boolean value",
+    "handlers": [
+      "vm-errors-jit.lua:25: attempt to call a boolean value"
+    ]
+  },
+  {
+    "case": "meta_call",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:attempt to call a boolean value",
+    "handlers": [
+      "attempt to call a boolean value"
+    ]
+  },
+  {
+    "case": "meta_unm",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:attempt to call a boolean value",
+    "handlers": [
+      "attempt to call a boolean value"
+    ]
+  },
+  {
+    "case": "index_redirect",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:29: attempt to index a boolean value",
+    "handlers": [
+      "vm-errors-jit.lua:29: attempt to index a boolean value"
+    ]
+  },
+  {
+    "case": "newindex_redirect",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:30: attempt to index a boolean value",
+    "handlers": [
+      "vm-errors-jit.lua:30: attempt to index a boolean value"
+    ]
+  },
+  {
+    "case": "index_loop",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:31: loop in gettable",
+    "handlers": [
+      "vm-errors-jit.lua:31: loop in gettable"
+    ]
+  },
+  {
+    "case": "newindex_loop",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:32: loop in settable",
+    "handlers": [
+      "vm-errors-jit.lua:32: loop in settable"
+    ]
+  },
+  {
+    "case": "call_local_notail",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:34: attempt to call local 'target' (a nil value)",
+    "handlers": [
+      "vm-errors-jit.lua:34: attempt to call local 'target' (a nil value)"
+    ]
+  },
+  {
+    "case": "call_global_notail",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:35: attempt to call global 'absent_global' (a nil value)",
+    "handlers": [
+      "vm-errors-jit.lua:35: attempt to call global 'absent_global' (a nil value)"
+    ]
+  },
+  {
+    "case": "call_field_notail",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:36: attempt to call field 'missing' (a nil value)",
+    "handlers": [
+      "vm-errors-jit.lua:36: attempt to call field 'missing' (a nil value)"
+    ]
+  },
+  {
+    "case": "call_method_notail",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:37: attempt to call method 'missing' (a nil value)",
+    "handlers": [
+      "vm-errors-jit.lua:37: attempt to call method 'missing' (a nil value)"
+    ]
+  },
+  {
+    "case": "call_upvalue_notail",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:38: attempt to call upvalue 'left' (a boolean value)",
+    "handlers": [
+      "vm-errors-jit.lua:38: attempt to call upvalue 'left' (a boolean value)"
+    ]
+  },
+  {
+    "case": "call_meta_false",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:39: attempt to call local 'target' (a table value)",
+    "handlers": [
+      "vm-errors-jit.lua:39: attempt to call local 'target' (a table value)"
+    ]
+  },
+  {
+    "case": "call_table_chain",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:40: attempt to call a table value",
+    "handlers": [
+      "vm-errors-jit.lua:40: attempt to call a table value"
+    ]
+  },
+  {
+    "case": "unm_upvalue",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:41: attempt to perform arithmetic on upvalue 'left' (a boolean value)",
+    "handlers": [
+      "vm-errors-jit.lua:41: attempt to perform arithmetic on upvalue 'left' (a boolean value)"
+    ]
+  },
+  {
+    "case": "arith_bad_right",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:42: attempt to perform arithmetic on local 'left' (a boolean value)",
+    "handlers": [
+      "vm-errors-jit.lua:42: attempt to perform arithmetic on local 'left' (a boolean value)"
+    ]
+  },
+  {
+    "case": "arith_global",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:43: attempt to perform arithmetic on global 'absent_global' (a nil value)",
+    "handlers": [
+      "vm-errors-jit.lua:43: attempt to perform arithmetic on global 'absent_global' (a nil value)"
+    ]
+  },
+  {
+    "case": "arith_field",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:44: attempt to perform arithmetic on field 'missing' (a nil value)",
+    "handlers": [
+      "vm-errors-jit.lua:44: attempt to perform arithmetic on field 'missing' (a nil value)"
+    ]
+  },
+  {
+    "case": "arith_global_copy",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": false,
+    "protected": true,
+    "message": "handled:vm-errors-jit.lua:45: attempt to perform arithmetic on local 'target' (a nil value)",
+    "handlers": [
+      "vm-errors-jit.lua:45: attempt to perform arithmetic on local 'target' (a nil value)"
+    ]
+  },
+  {
+    "case": "arith",
+    "args": [
+      "false",
+      "int:2"
+    ],
+    "stripped": false,
+    "protected": true,
+    "handler_error": true,
+    "message": "error in error handling",
+    "handlers": [
+      "vm-errors-jit.lua:14: attempt to perform arithmetic on local 'left' (a boolean value)"
+    ]
+  },
+  {
+    "case": "call_local",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to call a nil value",
+    "handlers": []
+  },
+  {
+    "case": "call_local",
+    "args": [
+      "named:Thing",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to call a table value",
+    "handlers": []
+  },
+  {
+    "case": "call_global",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to call global 'absent_global' (a nil value)",
+    "handlers": []
+  },
+  {
+    "case": "call_field",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to call a nil value",
+    "handlers": []
+  },
+  {
+    "case": "call_method",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to call a nil value",
+    "handlers": []
+  },
+  {
+    "case": "call_index",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to call a nil value",
+    "handlers": []
+  },
+  {
+    "case": "call_upvalue",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to call upvalue '' (a boolean value)",
+    "handlers": []
+  },
+  {
+    "case": "call_constant",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to call a string value",
+    "handlers": []
+  },
+  {
+    "case": "call_flow",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to call global 'absent_global' (a nil value)",
+    "handlers": []
+  },
+  {
+    "case": "call_flow",
+    "args": [
+      "true",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to call global 'absent_global' (a boolean value)",
+    "handlers": []
+  },
+  {
+    "case": "index",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to index a boolean value",
+    "handlers": []
+  },
+  {
+    "case": "newindex",
+    "args": [
+      "int:2",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to index a number value",
+    "handlers": []
+  },
+  {
+    "case": "key",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: table index is nil",
+    "handlers": []
+  },
+  {
+    "case": "key",
+    "args": [
+      "table",
+      "nan"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: table index is NaN",
+    "handlers": []
+  },
+  {
+    "case": "len",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to get length of a boolean value",
+    "handlers": []
+  },
+  {
+    "case": "arith",
+    "args": [
+      "named:Widget",
+      "int:2"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to perform arithmetic on a table value",
+    "handlers": []
+  },
+  {
+    "case": "arith",
+    "args": [
+      "false",
+      "int:2"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to perform arithmetic on a boolean value",
+    "handlers": []
+  },
+  {
+    "case": "arith",
+    "args": [
+      "int:2",
+      "false"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to perform arithmetic on a boolean value",
+    "handlers": []
+  },
+  {
+    "case": "arith",
+    "args": [
+      "string:2",
+      "false"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to perform arithmetic on a boolean value",
+    "handlers": []
+  },
+  {
+    "case": "arith",
+    "args": [
+      "string:bad",
+      "int:2"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to perform arithmetic on a string value",
+    "handlers": []
+  },
+  {
+    "case": "arith_const",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to perform arithmetic on a boolean value",
+    "handlers": []
+  },
+  {
+    "case": "arith_flip",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to perform arithmetic on a boolean value",
+    "handlers": []
+  },
+  {
+    "case": "upvalue_arith",
+    "args": [
+      "false",
+      "int:2"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to perform arithmetic on upvalue '' (a boolean value)",
+    "handlers": []
+  },
+  {
+    "case": "unm",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to perform arithmetic on a boolean value",
+    "handlers": []
+  },
+  {
+    "case": "unm",
+    "args": [
+      "string:bad",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to perform arithmetic on a string value",
+    "handlers": []
+  },
+  {
+    "case": "compare",
+    "args": [
+      "named:X",
+      "named:Y"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to compare two table values",
+    "handlers": []
+  },
+  {
+    "case": "compare",
+    "args": [
+      "named:X",
+      "named:X"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to compare two table values",
+    "handlers": []
+  },
+  {
+    "case": "compare",
+    "args": [
+      "nil",
+      "false"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to compare nil with boolean",
+    "handlers": []
+  },
+  {
+    "case": "compare",
+    "args": [
+      "int:2",
+      "string:2"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to compare number with string",
+    "handlers": []
+  },
+  {
+    "case": "concat",
+    "args": [
+      "false",
+      "string:x"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to concatenate a boolean value",
+    "handlers": []
+  },
+  {
+    "case": "concat",
+    "args": [
+      "string:x",
+      "false"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to concatenate a boolean value",
+    "handlers": []
+  },
+  {
+    "case": "for_initial",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: 'for' initial value must be a number",
+    "handlers": []
+  },
+  {
+    "case": "for_limit",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: 'for' limit must be a number",
+    "handlers": []
+  },
+  {
+    "case": "for_step",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: 'for' step must be a number",
+    "handlers": []
+  },
+  {
+    "case": "for_multi",
+    "args": [
+      "false",
+      "false"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: 'for' initial value must be a number",
+    "handlers": []
+  },
+  {
+    "case": "for_iterator",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to call a boolean value",
+    "handlers": []
+  },
+  {
+    "case": "meta_call",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "attempt to call a boolean value",
+    "handlers": []
+  },
+  {
+    "case": "meta_unm",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "attempt to call a boolean value",
+    "handlers": []
+  },
+  {
+    "case": "index_redirect",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to index a boolean value",
+    "handlers": []
+  },
+  {
+    "case": "newindex_redirect",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to index a boolean value",
+    "handlers": []
+  },
+  {
+    "case": "index_loop",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: loop in gettable",
+    "handlers": []
+  },
+  {
+    "case": "newindex_loop",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: loop in settable",
+    "handlers": []
+  },
+  {
+    "case": "call_local_notail",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to call a nil value",
+    "handlers": []
+  },
+  {
+    "case": "call_global_notail",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to call global 'absent_global' (a nil value)",
+    "handlers": []
+  },
+  {
+    "case": "call_field_notail",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to call field 'missing' (a nil value)",
+    "handlers": []
+  },
+  {
+    "case": "call_method_notail",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to call method 'missing' (a nil value)",
+    "handlers": []
+  },
+  {
+    "case": "call_upvalue_notail",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to call upvalue '' (a boolean value)",
+    "handlers": []
+  },
+  {
+    "case": "call_meta_false",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to call a table value",
+    "handlers": []
+  },
+  {
+    "case": "call_table_chain",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to call a table value",
+    "handlers": []
+  },
+  {
+    "case": "unm_upvalue",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to perform arithmetic on upvalue '' (a boolean value)",
+    "handlers": []
+  },
+  {
+    "case": "arith_bad_right",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to perform arithmetic on a boolean value",
+    "handlers": []
+  },
+  {
+    "case": "arith_global",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to perform arithmetic on global 'absent_global' (a nil value)",
+    "handlers": []
+  },
+  {
+    "case": "arith_field",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to perform arithmetic on field 'missing' (a nil value)",
+    "handlers": []
+  },
+  {
+    "case": "arith_global_copy",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": false,
+    "message": "?:0: attempt to perform arithmetic on global 'absent_global' (a nil value)",
+    "handlers": []
+  },
+  {
+    "case": "call_local",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to call a nil value",
+    "handlers": [
+      "?:0: attempt to call a nil value"
+    ]
+  },
+  {
+    "case": "call_local",
+    "args": [
+      "named:Thing",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to call a table value",
+    "handlers": [
+      "?:0: attempt to call a table value"
+    ]
+  },
+  {
+    "case": "call_global",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to call global 'absent_global' (a nil value)",
+    "handlers": [
+      "?:0: attempt to call global 'absent_global' (a nil value)"
+    ]
+  },
+  {
+    "case": "call_field",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to call a nil value",
+    "handlers": [
+      "?:0: attempt to call a nil value"
+    ]
+  },
+  {
+    "case": "call_method",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to call a nil value",
+    "handlers": [
+      "?:0: attempt to call a nil value"
+    ]
+  },
+  {
+    "case": "call_index",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to call a nil value",
+    "handlers": [
+      "?:0: attempt to call a nil value"
+    ]
+  },
+  {
+    "case": "call_upvalue",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to call upvalue '' (a boolean value)",
+    "handlers": [
+      "?:0: attempt to call upvalue '' (a boolean value)"
+    ]
+  },
+  {
+    "case": "call_constant",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to call a string value",
+    "handlers": [
+      "?:0: attempt to call a string value"
+    ]
+  },
+  {
+    "case": "call_flow",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to call global 'absent_global' (a nil value)",
+    "handlers": [
+      "?:0: attempt to call global 'absent_global' (a nil value)"
+    ]
+  },
+  {
+    "case": "call_flow",
+    "args": [
+      "true",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to call global 'absent_global' (a boolean value)",
+    "handlers": [
+      "?:0: attempt to call global 'absent_global' (a boolean value)"
+    ]
+  },
+  {
+    "case": "index",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to index a boolean value",
+    "handlers": [
+      "?:0: attempt to index a boolean value"
+    ]
+  },
+  {
+    "case": "newindex",
+    "args": [
+      "int:2",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to index a number value",
+    "handlers": [
+      "?:0: attempt to index a number value"
+    ]
+  },
+  {
+    "case": "key",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: table index is nil",
+    "handlers": [
+      "?:0: table index is nil"
+    ]
+  },
+  {
+    "case": "key",
+    "args": [
+      "table",
+      "nan"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: table index is NaN",
+    "handlers": [
+      "?:0: table index is NaN"
+    ]
+  },
+  {
+    "case": "len",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to get length of a boolean value",
+    "handlers": [
+      "?:0: attempt to get length of a boolean value"
+    ]
+  },
+  {
+    "case": "arith",
+    "args": [
+      "named:Widget",
+      "int:2"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to perform arithmetic on a table value",
+    "handlers": [
+      "?:0: attempt to perform arithmetic on a table value"
+    ]
+  },
+  {
+    "case": "arith",
+    "args": [
+      "false",
+      "int:2"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to perform arithmetic on a boolean value",
+    "handlers": [
+      "?:0: attempt to perform arithmetic on a boolean value"
+    ]
+  },
+  {
+    "case": "arith",
+    "args": [
+      "int:2",
+      "false"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to perform arithmetic on a boolean value",
+    "handlers": [
+      "?:0: attempt to perform arithmetic on a boolean value"
+    ]
+  },
+  {
+    "case": "arith",
+    "args": [
+      "string:2",
+      "false"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to perform arithmetic on a boolean value",
+    "handlers": [
+      "?:0: attempt to perform arithmetic on a boolean value"
+    ]
+  },
+  {
+    "case": "arith",
+    "args": [
+      "string:bad",
+      "int:2"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to perform arithmetic on a string value",
+    "handlers": [
+      "?:0: attempt to perform arithmetic on a string value"
+    ]
+  },
+  {
+    "case": "arith_const",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to perform arithmetic on a boolean value",
+    "handlers": [
+      "?:0: attempt to perform arithmetic on a boolean value"
+    ]
+  },
+  {
+    "case": "arith_flip",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to perform arithmetic on a boolean value",
+    "handlers": [
+      "?:0: attempt to perform arithmetic on a boolean value"
+    ]
+  },
+  {
+    "case": "upvalue_arith",
+    "args": [
+      "false",
+      "int:2"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to perform arithmetic on upvalue '' (a boolean value)",
+    "handlers": [
+      "?:0: attempt to perform arithmetic on upvalue '' (a boolean value)"
+    ]
+  },
+  {
+    "case": "unm",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to perform arithmetic on a boolean value",
+    "handlers": [
+      "?:0: attempt to perform arithmetic on a boolean value"
+    ]
+  },
+  {
+    "case": "unm",
+    "args": [
+      "string:bad",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to perform arithmetic on a string value",
+    "handlers": [
+      "?:0: attempt to perform arithmetic on a string value"
+    ]
+  },
+  {
+    "case": "compare",
+    "args": [
+      "named:X",
+      "named:Y"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to compare two table values",
+    "handlers": [
+      "?:0: attempt to compare two table values"
+    ]
+  },
+  {
+    "case": "compare",
+    "args": [
+      "named:X",
+      "named:X"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to compare two table values",
+    "handlers": [
+      "?:0: attempt to compare two table values"
+    ]
+  },
+  {
+    "case": "compare",
+    "args": [
+      "nil",
+      "false"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to compare nil with boolean",
+    "handlers": [
+      "?:0: attempt to compare nil with boolean"
+    ]
+  },
+  {
+    "case": "compare",
+    "args": [
+      "int:2",
+      "string:2"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to compare number with string",
+    "handlers": [
+      "?:0: attempt to compare number with string"
+    ]
+  },
+  {
+    "case": "concat",
+    "args": [
+      "false",
+      "string:x"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to concatenate a boolean value",
+    "handlers": [
+      "?:0: attempt to concatenate a boolean value"
+    ]
+  },
+  {
+    "case": "concat",
+    "args": [
+      "string:x",
+      "false"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to concatenate a boolean value",
+    "handlers": [
+      "?:0: attempt to concatenate a boolean value"
+    ]
+  },
+  {
+    "case": "for_initial",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: 'for' initial value must be a number",
+    "handlers": [
+      "?:0: 'for' initial value must be a number"
+    ]
+  },
+  {
+    "case": "for_limit",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: 'for' limit must be a number",
+    "handlers": [
+      "?:0: 'for' limit must be a number"
+    ]
+  },
+  {
+    "case": "for_step",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: 'for' step must be a number",
+    "handlers": [
+      "?:0: 'for' step must be a number"
+    ]
+  },
+  {
+    "case": "for_multi",
+    "args": [
+      "false",
+      "false"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: 'for' initial value must be a number",
+    "handlers": [
+      "?:0: 'for' initial value must be a number"
+    ]
+  },
+  {
+    "case": "for_iterator",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to call a boolean value",
+    "handlers": [
+      "?:0: attempt to call a boolean value"
+    ]
+  },
+  {
+    "case": "meta_call",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:attempt to call a boolean value",
+    "handlers": [
+      "attempt to call a boolean value"
+    ]
+  },
+  {
+    "case": "meta_unm",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:attempt to call a boolean value",
+    "handlers": [
+      "attempt to call a boolean value"
+    ]
+  },
+  {
+    "case": "index_redirect",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to index a boolean value",
+    "handlers": [
+      "?:0: attempt to index a boolean value"
+    ]
+  },
+  {
+    "case": "newindex_redirect",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to index a boolean value",
+    "handlers": [
+      "?:0: attempt to index a boolean value"
+    ]
+  },
+  {
+    "case": "index_loop",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: loop in gettable",
+    "handlers": [
+      "?:0: loop in gettable"
+    ]
+  },
+  {
+    "case": "newindex_loop",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: loop in settable",
+    "handlers": [
+      "?:0: loop in settable"
+    ]
+  },
+  {
+    "case": "call_local_notail",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to call a nil value",
+    "handlers": [
+      "?:0: attempt to call a nil value"
+    ]
+  },
+  {
+    "case": "call_global_notail",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to call global 'absent_global' (a nil value)",
+    "handlers": [
+      "?:0: attempt to call global 'absent_global' (a nil value)"
+    ]
+  },
+  {
+    "case": "call_field_notail",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to call field 'missing' (a nil value)",
+    "handlers": [
+      "?:0: attempt to call field 'missing' (a nil value)"
+    ]
+  },
+  {
+    "case": "call_method_notail",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to call method 'missing' (a nil value)",
+    "handlers": [
+      "?:0: attempt to call method 'missing' (a nil value)"
+    ]
+  },
+  {
+    "case": "call_upvalue_notail",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to call upvalue '' (a boolean value)",
+    "handlers": [
+      "?:0: attempt to call upvalue '' (a boolean value)"
+    ]
+  },
+  {
+    "case": "call_meta_false",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to call a table value",
+    "handlers": [
+      "?:0: attempt to call a table value"
+    ]
+  },
+  {
+    "case": "call_table_chain",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to call a table value",
+    "handlers": [
+      "?:0: attempt to call a table value"
+    ]
+  },
+  {
+    "case": "unm_upvalue",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to perform arithmetic on upvalue '' (a boolean value)",
+    "handlers": [
+      "?:0: attempt to perform arithmetic on upvalue '' (a boolean value)"
+    ]
+  },
+  {
+    "case": "arith_bad_right",
+    "args": [
+      "false",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to perform arithmetic on a boolean value",
+    "handlers": [
+      "?:0: attempt to perform arithmetic on a boolean value"
+    ]
+  },
+  {
+    "case": "arith_global",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to perform arithmetic on global 'absent_global' (a nil value)",
+    "handlers": [
+      "?:0: attempt to perform arithmetic on global 'absent_global' (a nil value)"
+    ]
+  },
+  {
+    "case": "arith_field",
+    "args": [
+      "table",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to perform arithmetic on field 'missing' (a nil value)",
+    "handlers": [
+      "?:0: attempt to perform arithmetic on field 'missing' (a nil value)"
+    ]
+  },
+  {
+    "case": "arith_global_copy",
+    "args": [
+      "nil",
+      "nil"
+    ],
+    "stripped": true,
+    "protected": true,
+    "message": "handled:?:0: attempt to perform arithmetic on global 'absent_global' (a nil value)",
+    "handlers": [
+      "?:0: attempt to perform arithmetic on global 'absent_global' (a nil value)"
+    ]
+  },
+  {
+    "case": "arith",
+    "args": [
+      "false",
+      "int:2"
+    ],
+    "stripped": true,
+    "protected": true,
+    "handler_error": true,
+    "message": "error in error handling",
+    "handlers": [
+      "?:0: attempt to perform arithmetic on a boolean value"
+    ]
+  }
+]

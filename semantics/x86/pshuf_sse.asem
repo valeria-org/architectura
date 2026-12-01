@@ -1,0 +1,69 @@
+language asem 1.0;
+module x86.pshuf_sse;
+
+// SSE immediate shuffle programs copied structurally from the explicit PSHUFD
+// static and pshuf_word! expansion in archsem-x86/src/programs.rs. PSHUFW (MMX)
+// is in `mmx.asem`; the AVX masked variants remain outside this family.
+
+template pshuf_zero(width: width, elem_bits: width, lane_count: width) {
+    let src = read operand 1 : bits<width>;
+    let result = const 0 : bits<width>;
+    static for lane in 0 .. lane_count {
+        let selected = vec_extract(
+            src,
+            and(shr(imm_of_operand(2), mul(2, lane)), 3)
+        ) : bits<elem_bits>;
+        let result = vec_insert(result, selected, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template pshuf_word(width: width, lane_count: width, group_base: width, word_offset: width) {
+    let src = read operand 1 : bits<width>;
+    let result = snapshot(src) : bits<width>;
+    static for lane in 0 .. lane_count {
+        let selected = vec_extract(
+            src,
+            add(group_base, add(word_offset, and(shr(imm_of_operand(2), mul(2, lane)), 3)))
+        ) : bits<16>;
+        let result = vec_insert(result, selected, add(group_base, add(word_offset, lane)));
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program PSHUFD route "PSHUFD" = pshuf_zero(128, 32, 4);
+program PSHUFLW route "PSHUFLW" = pshuf_word(128, 4, 0, 0);
+program PSHUFHW route "PSHUFHW" = pshuf_word(128, 4, 0, 4);
+
+form PSHUFD_XMM_XMMM128_IMM8 for PSHUFD {
+    decoder "Pshufd_xmm_xmmm128_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering shuffle;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form PSHUFLW_XMM_XMMM128_IMM8 for PSHUFLW {
+    decoder "Pshuflw_xmm_xmmm128_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering shuffle;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form PSHUFHW_XMM_XMMM128_IMM8 for PSHUFHW {
+    decoder "Pshufhw_xmm_xmmm128_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(sse2);
+    lowering shuffle;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}

@@ -1,0 +1,138 @@
+language asem 1.0;
+module x86.polynomial_crypto;
+
+// PCLMULQDQ: carry-less GF(2) 64x64 -> 128 multiplication.  These are the
+// exact handwritten streams: the only difference between the routes is the
+// operand numbering and the width expression used by the decoder.
+template pclmul_sse() {
+    let lhs = read operand 0 : bits<128>;
+    let rhs = read operand 1 : bits<128>;
+    let result = const 0 : bits<128>;
+    let one = const 1 : bits<128>;
+    static for lane in 0 .. 64 {
+        let lhs_lane = vec_extract(lhs, add(mul(2, shr(lane, 6)), and(imm_of_operand(2), 1))) : bits<64>;
+        let rhs_lane = vec_extract(rhs, add(mul(2, shr(lane, 6)), and(shr(imm_of_operand(2), 4), 1))) : bits<64>;
+        let lhs_wide = zext(lhs_lane) : bits<128>;
+        let rhs_wide = zext(rhs_lane) : bits<128>;
+        let shift = const and(lane, 63) : bits<128>;
+        let lhs_shifted = binop shl(lhs_wide, shift) : bits<128>;
+        let rhs_shifted = binop lshr(rhs_wide, shift) : bits<128>;
+        let rhs_bit = binop and(rhs_shifted, one) : bits<128>;
+        let gate = unop neg(rhs_bit) : bits<128>;
+        let selected = binop and(lhs_shifted, gate) : bits<128>;
+        let old = vec_extract(result, shr(lane, 6)) : bits<128>;
+        let updated = binop xor(old, selected) : bits<128>;
+        let result = vec_insert(result, updated, shr(lane, 6));
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+template pclmul_vex() {
+    let lhs = read operand 1 : bits<operand_width(0)>;
+    let rhs = read operand 2 : bits<operand_width(0)>;
+    let result = const 0 : bits<operand_width(0)>;
+    let one = const 1 : bits<128>;
+    static for lane in 0 .. shr(operand_width(0), 1) {
+        let lhs_lane = vec_extract(lhs, add(mul(2, shr(lane, 6)), and(imm_of_operand(3), 1))) : bits<64>;
+        let rhs_lane = vec_extract(rhs, add(mul(2, shr(lane, 6)), and(shr(imm_of_operand(3), 4), 1))) : bits<64>;
+        let lhs_wide = zext(lhs_lane) : bits<128>;
+        let rhs_wide = zext(rhs_lane) : bits<128>;
+        let shift = const and(lane, 63) : bits<128>;
+        let lhs_shifted = binop shl(lhs_wide, shift) : bits<128>;
+        let rhs_shifted = binop lshr(rhs_wide, shift) : bits<128>;
+        let rhs_bit = binop and(rhs_shifted, one) : bits<128>;
+        let gate = unop neg(rhs_bit) : bits<128>;
+        let selected = binop and(lhs_shifted, gate) : bits<128>;
+        let old = vec_extract(result, shr(lane, 6)) : bits<128>;
+        let updated = binop xor(old, selected) : bits<128>;
+        let result = vec_insert(result, updated, shr(lane, 6));
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// GF2P8MULB and GF2P8AFFINE{,INV}QB are intentionally not included here.
+// Their handwritten streams contain nested Unroll loops (the per-byte loop
+// around an eight-step GF(2^8) loop, plus the inverse's nested products).
+// The current Asem language rejects nested `static for` constructs and has no
+// exact loop-composition surface. They remain handwritten until that language
+// blocker is resolved; no crypto semantics are approximated here.
+
+program PCLMULQDQ route "PCLMULQDQ"  = pclmul_sse();
+program VPCLMULQDQ route "VPCLMULQDQ" = pclmul_vex();
+
+form PCLMULQDQ_XMM_XMMM128_IMM8 for PCLMULQDQ {
+    decoder "Pclmulqdq_xmm_xmmm128_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    features(pclmulqdq);
+    lowering crypto;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read rm vector : bits<128>;
+    operand 2 read imm any : bits<8>;
+}
+form VPCLMULQDQ_XMM_XMM_XMMM128_IMM8 for VPCLMULQDQ {
+    decoder "VEX_Vpclmulqdq_xmm_xmm_xmmm128_imm8";
+    family vex;
+    modes(32, 64);
+    features(avx, pclmulqdq);
+    lowering crypto;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+}
+form VPCLMULQDQ_YMM_YMM_YMMM256_IMM8 for VPCLMULQDQ {
+    decoder "VEX_Vpclmulqdq_ymm_ymm_ymmm256_imm8";
+    family vex;
+    modes(32, 64);
+    // The 256-bit form is gated by the separate VPCLMULQDQ CPUID bit; only the
+    // VEX.128 form above is reachable with plain PCLMULQDQ + AVX.  This mirrors
+    // how `crypto.asem` gates its VEX.256 VAES forms on `vaes` rather than `aes`.
+    features(avx, vpclmulqdq);
+    lowering crypto;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+}
+form EVEX_VPCLMULQDQ_XMM_XMM_XMMM128_IMM8 for VPCLMULQDQ {
+    decoder "EVEX_Vpclmulqdq_xmm_xmm_xmmm128_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, vpclmulqdq);
+    lowering crypto;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    operand 3 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VPCLMULQDQ_YMM_YMM_YMMM256_IMM8 for VPCLMULQDQ {
+    decoder "EVEX_Vpclmulqdq_ymm_ymm_ymmm256_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, vpclmulqdq);
+    lowering crypto;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    operand 3 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VPCLMULQDQ_ZMM_ZMM_ZMMM512_IMM8 for VPCLMULQDQ {
+    decoder "EVEX_Vpclmulqdq_zmm_zmm_zmmm512_imm8";
+    family evex;
+    modes(32, 64);
+    features(avx512f, vpclmulqdq);
+    lowering crypto;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    operand 3 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}

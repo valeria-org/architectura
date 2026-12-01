@@ -1,0 +1,68 @@
+language asem 1.0;
+module x86.movbe;
+
+// MOVBE dst, src: reverse the source bytes at the destination width, then
+// write the result to the destination.
+template movbe() {
+    let src = read operand 1 : bits<dst_width>;
+    let swapped = unop bswap(src) : bits<dst_width>;
+    write operand 0 <- swapped;
+    finish fallthrough;
+}
+
+program MOVBE route "MOVBE" = movbe();
+
+form MOVBE_R16_M16 for MOVBE {
+    decoder "Movbe_r16_m16";
+    family legacy;
+    modes(16, 32, 64);
+    features(movbe);
+    lowering byte_swap;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read mem any : bits<16>;
+}
+form MOVBE_R32_M32 for MOVBE {
+    decoder "Movbe_r32_m32";
+    family legacy;
+    modes(16, 32, 64);
+    features(movbe);
+    lowering byte_swap;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read mem any : bits<32>;
+}
+form MOVBE_R64_M64 for MOVBE {
+    decoder "Movbe_r64_m64";
+    family legacy;
+    modes(64);
+    features(movbe);
+    lowering byte_swap;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read mem any : bits<64>;
+}
+form MOVBE_M16_R16 for MOVBE {
+    decoder "Movbe_m16_r16";
+    family legacy;
+    modes(16, 32, 64);
+    features(movbe);
+    lowering byte_swap;
+    operand 0 write mem any : bits<16>;
+    operand 1 read reg gpr : bits<16>;
+}
+form MOVBE_M32_R32 for MOVBE {
+    decoder "Movbe_m32_r32";
+    family legacy;
+    modes(16, 32, 64);
+    features(movbe);
+    lowering byte_swap;
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+}
+form MOVBE_M64_R64 for MOVBE {
+    decoder "Movbe_m64_r64";
+    family legacy;
+    modes(64);
+    features(movbe);
+    lowering byte_swap;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+}

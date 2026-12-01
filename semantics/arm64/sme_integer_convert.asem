@@ -1,0 +1,212 @@
+language asem 1.0;
+module arm64.sme_integer_convert;
+// SME2 multi-vector integer unpack (SUNPK/UUNPK) and saturating narrows
+// (SQCVT/UQCVT/SQCVTU, the interleaving SQCVTN/UQCVTN/SQCVTUN, the rounding
+// shifts SQRSHR/UQRSHR/SQRSHRU and their interleaving SQRSHRN/UQRSHRN/
+// SQRSHRUN), plus the SVE2.1/SVE2.3 two-register narrows (SQCVTN family,
+// SQSHRN/SQRSHRN/UQSHRN/UQRSHRN/SQSHRUN/SQRSHRUN).
+// https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+//
+// Runtime VL decides which source register supplies each element. Sources and
+// old destinations are captured before any group member is committed. These
+// saturating operations do not update FPSR.QC.
+import "sme_arith_common.asem";
+import "sve_common.asem";
+
+// `vector_length` selectors used here: 5 = SVE2.1-or-SME2 forms, 6 =
+// SME2-only forms.
+
+// `count` registers form the group; `widen` unpacks into `count` result
+// registers from count/2 sources, otherwise `count` sources narrow into one.
+// `interleaved` takes element i from source i % count. `shifted` applies the
+// (optionally `rounding`) right shift by the immediate before saturating to
+// the signed or unsigned `bits` range. `selector` picks the VL access rule;
+// `v23` resolves access from the instruction word instead.
+template integer_convert(widen: width, signed_in: width, signed_out: width, interleaved: width, count: width, bits: width, source_bits: width, shifted: width, rounding: width, selector: width, v23: width) @identity("aarch64.sme.integer.convert.group") @no_hoist {
+    static if v23 {
+        let word = const insn_word : bits<32>;
+        let streaming = read reg SM : bits<1>;
+        opaque (vl) = v23_access(word, streaming) : bits<16>;
+        let bound = const 128 : bits<16>;
+        let vl = binop umax(vl, bound) : bits<16>;
+        let bound = const 2048 : bits<16>;
+        let vl = binop umin(vl, bound) : bits<16>;
+    } else {
+        let access = const selector : bits<8>;
+        static for once in 0 .. 1 {
+            opaque (vl) = vector_length(access) : bits<16>;
+            let bound = const 128 : bits<16>;
+            let vl = binop umax(vl, bound) : bits<16>;
+            let bound = const 2048 : bits<16>;
+            let vl = binop umin(vl, bound) : bits<16>;
+        }
+    }
+    let elements = const bits : bits<16>;
+    let elements = binop udiv(vl, elements) : bits<16>;
+    let source_elements = const source_bits : bits<16>;
+    let source_elements = binop udiv(vl, source_elements) : bits<16>;
+    let zero = const 0 : bits<bits>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 0x5356455a45524f55 : bits<1>;
+    static if widen {
+        static for r in {0 .. div(count, 2)} {
+            let source[r] = read operand add(count, r) : bits<2048>;
+        }
+        static for r in {0 .. count} {
+            let old[r] = read operand r : bits<2048>;
+            let result[r] = snapshot(old[r]) : bits<2048>;
+            static for lane in 0 .. div(2048, bits) {
+                let lane_number = const lane : bits<16>;
+                // Even results take the low half of their source, odd ones
+                // the high half.
+                let index = const and(r, 1) : bits<16>;
+                let index = binop mul(index, elements) : bits<16>;
+                let index = binop add(index, lane_number) : bits<16>;
+                let group = snapshot(source[div(r, 2)]) : bits<2048>;
+                expand storage_element(group, index, source_bits, 4) -> (element);
+                static if signed_in {
+                    let value = sext(element) : bits<elem_bits>;
+                } else {
+                    let value = zext(element) : bits<elem_bits>;
+                }
+                let active = cmp ult(lane_number, elements);
+                let upper = vec_extract(old[r], lane) : bits<elem_bits>;
+                let upper = select(zero_upper, zero, upper);
+                let value = select(active, value, upper);
+                let result[r] = vec_insert(result[r], value, lane);
+            }
+        }
+        static for r in {0 .. count} {
+            write operand r <- result[r];
+        }
+    } else {
+        static for r in {0 .. count} {
+            let source[r] = read operand add(1, r) : bits<2048>;
+        }
+        let old = read operand 0 : bits<2048>;
+        let result = snapshot(old) : bits<2048>;
+        static for lane in 0 .. div(2048, bits) {
+            let lane_number = const lane : bits<16>;
+            static if interleaved {
+                let members = const count : bits<16>;
+                let member = binop urem(lane_number, members) : bits<16>;
+                let index = binop udiv(lane_number, members) : bits<16>;
+            } else {
+                let member = binop udiv(lane_number, source_elements) : bits<16>;
+                let index = binop urem(lane_number, source_elements) : bits<16>;
+            }
+            let group = snapshot(source[0]) : bits<2048>;
+            static for k in {1 .. count} {
+                let number = const k : bits<16>;
+                let is_member = cmp eq(member, number);
+                let group = select(is_member, source[k], group);
+            }
+            expand storage_element(group, index, source_bits, 4) -> (element);
+            static if signed_in {
+                let value = sext(element) : bits<128>;
+            } else {
+                let value = zext(element) : bits<128>;
+            }
+            static if shifted {
+                // Rounding adds 1 << (shift - 1) before the arithmetic or
+                // logical right shift by the immediate.
+                let round_bit = const rounding : bits<128>;
+                let position = const sub(imm_of_operand(add(1, count)), 1) : bits<128>;
+                let round_bit = binop shl(round_bit, position) : bits<128>;
+                let value = binop add(value, round_bit) : bits<128>;
+                let shift = const imm_of_operand(add(1, count)) : bits<128>;
+                static if signed_in {
+                    let value = binop ashr(value, shift) : bits<128>;
+                } else {
+                    let value = binop lshr(value, shift) : bits<128>;
+                }
+            }
+            static if signed_out {
+                let low = const sub(0, shl(1, sub(bits, 1))) : bits<128>;
+                let high = const sub(shl(1, sub(bits, 1)), 1) : bits<128>;
+            } else {
+                let low = const 0 : bits<128>;
+                let high = const sub(shl(1, bits), 1) : bits<128>;
+            }
+            static if signed_in {
+                let value = binop smax(value, low) : bits<128>;
+                let value = binop smin(value, high) : bits<128>;
+            } else {
+                let value = binop umax(value, low) : bits<128>;
+                let value = binop umin(value, high) : bits<128>;
+            }
+            let value = trunc(value) : bits<elem_bits>;
+            let active = cmp ult(lane_number, elements);
+            let upper = vec_extract(old, lane) : bits<elem_bits>;
+            let upper = select(zero_upper, zero, upper);
+            let value = select(active, value, upper);
+            let result = vec_insert(result, value, lane);
+        }
+        write operand 0 <- result;
+    }
+    finish fallthrough;
+}
+
+// SUNPK/UUNPK: each source register unpacks into two results.
+program SUNPK_16_8_X2 route "SUNPK.16.8.x2" = integer_convert(1, 1, 1, 0, 2, 16, 8, 0, 0, 6, 0);
+program SUNPK_32_16_X2 route "SUNPK.32.16.x2" = integer_convert(1, 1, 1, 0, 2, 32, 16, 0, 0, 6, 0);
+program SUNPK_64_32_X2 route "SUNPK.64.32.x2" = integer_convert(1, 1, 1, 0, 2, 64, 32, 0, 0, 6, 0);
+program SUNPK_16_8_X4 route "SUNPK.16.8.x4" = integer_convert(1, 1, 1, 0, 4, 16, 8, 0, 0, 6, 0);
+program SUNPK_32_16_X4 route "SUNPK.32.16.x4" = integer_convert(1, 1, 1, 0, 4, 32, 16, 0, 0, 6, 0);
+program SUNPK_64_32_X4 route "SUNPK.64.32.x4" = integer_convert(1, 1, 1, 0, 4, 64, 32, 0, 0, 6, 0);
+program UUNPK_16_8_X2 route "UUNPK.16.8.x2" = integer_convert(1, 0, 0, 0, 2, 16, 8, 0, 0, 6, 0);
+program UUNPK_32_16_X2 route "UUNPK.32.16.x2" = integer_convert(1, 0, 0, 0, 2, 32, 16, 0, 0, 6, 0);
+program UUNPK_64_32_X2 route "UUNPK.64.32.x2" = integer_convert(1, 0, 0, 0, 2, 64, 32, 0, 0, 6, 0);
+program UUNPK_16_8_X4 route "UUNPK.16.8.x4" = integer_convert(1, 0, 0, 0, 4, 16, 8, 0, 0, 6, 0);
+program UUNPK_32_16_X4 route "UUNPK.32.16.x4" = integer_convert(1, 0, 0, 0, 4, 32, 16, 0, 0, 6, 0);
+program UUNPK_64_32_X4 route "UUNPK.64.32.x4" = integer_convert(1, 0, 0, 0, 4, 64, 32, 0, 0, 6, 0);
+// SQCVT/UQCVT/SQCVTU: consecutive narrowing.
+program SQCVT_16_32_X2 route "SQCVT.16.32.x2" = integer_convert(0, 1, 1, 0, 2, 16, 32, 0, 0, 6, 0);
+program SQCVT_16_64_X4 route "SQCVT.16.64.x4" = integer_convert(0, 1, 1, 0, 4, 16, 64, 0, 0, 6, 0);
+program SQCVT_8_32_X4 route "SQCVT.8.32.x4" = integer_convert(0, 1, 1, 0, 4, 8, 32, 0, 0, 6, 0);
+program UQCVT_16_32_X2 route "UQCVT.16.32.x2" = integer_convert(0, 0, 0, 0, 2, 16, 32, 0, 0, 6, 0);
+program UQCVT_16_64_X4 route "UQCVT.16.64.x4" = integer_convert(0, 0, 0, 0, 4, 16, 64, 0, 0, 6, 0);
+program UQCVT_8_32_X4 route "UQCVT.8.32.x4" = integer_convert(0, 0, 0, 0, 4, 8, 32, 0, 0, 6, 0);
+program SQCVTU_16_32_X2 route "SQCVTU.16.32.x2" = integer_convert(0, 1, 0, 0, 2, 16, 32, 0, 0, 6, 0);
+program SQCVTU_16_64_X4 route "SQCVTU.16.64.x4" = integer_convert(0, 1, 0, 0, 4, 16, 64, 0, 0, 6, 0);
+program SQCVTU_8_32_X4 route "SQCVTU.8.32.x4" = integer_convert(0, 1, 0, 0, 4, 8, 32, 0, 0, 6, 0);
+// SQCVTN/UQCVTN/SQCVTUN: interleaved narrowing (two-register forms are SVE2.1).
+program SQCVTN_16_32_X2 route "SQCVTN.16.32.x2" = integer_convert(0, 1, 1, 1, 2, 16, 32, 0, 0, 5, 0);
+program SQCVTN_16_64_X4 route "SQCVTN.16.64.x4" = integer_convert(0, 1, 1, 1, 4, 16, 64, 0, 0, 6, 0);
+program SQCVTN_8_32_X4 route "SQCVTN.8.32.x4" = integer_convert(0, 1, 1, 1, 4, 8, 32, 0, 0, 6, 0);
+program UQCVTN_16_32_X2 route "UQCVTN.16.32.x2" = integer_convert(0, 0, 0, 1, 2, 16, 32, 0, 0, 5, 0);
+program UQCVTN_16_64_X4 route "UQCVTN.16.64.x4" = integer_convert(0, 0, 0, 1, 4, 16, 64, 0, 0, 6, 0);
+program UQCVTN_8_32_X4 route "UQCVTN.8.32.x4" = integer_convert(0, 0, 0, 1, 4, 8, 32, 0, 0, 6, 0);
+program SQCVTUN_16_32_X2 route "SQCVTUN.16.32.x2" = integer_convert(0, 1, 0, 1, 2, 16, 32, 0, 0, 5, 0);
+program SQCVTUN_16_64_X4 route "SQCVTUN.16.64.x4" = integer_convert(0, 1, 0, 1, 4, 16, 64, 0, 0, 6, 0);
+program SQCVTUN_8_32_X4 route "SQCVTUN.8.32.x4" = integer_convert(0, 1, 0, 1, 4, 8, 32, 0, 0, 6, 0);
+// SQRSHR/UQRSHR/SQRSHRU: rounding shift right, consecutive narrowing.
+program SQRSHR_16_32_X2 route "SQRSHR.16.32.x2" = integer_convert(0, 1, 1, 0, 2, 16, 32, 1, 1, 6, 0);
+program SQRSHR_16_64_X4 route "SQRSHR.16.64.x4" = integer_convert(0, 1, 1, 0, 4, 16, 64, 1, 1, 6, 0);
+program SQRSHR_8_32_X4 route "SQRSHR.8.32.x4" = integer_convert(0, 1, 1, 0, 4, 8, 32, 1, 1, 6, 0);
+program UQRSHR_16_32_X2 route "UQRSHR.16.32.x2" = integer_convert(0, 0, 0, 0, 2, 16, 32, 1, 1, 6, 0);
+program UQRSHR_16_64_X4 route "UQRSHR.16.64.x4" = integer_convert(0, 0, 0, 0, 4, 16, 64, 1, 1, 6, 0);
+program UQRSHR_8_32_X4 route "UQRSHR.8.32.x4" = integer_convert(0, 0, 0, 0, 4, 8, 32, 1, 1, 6, 0);
+program SQRSHRU_16_32_X2 route "SQRSHRU.16.32.x2" = integer_convert(0, 1, 0, 0, 2, 16, 32, 1, 1, 6, 0);
+program SQRSHRU_16_64_X4 route "SQRSHRU.16.64.x4" = integer_convert(0, 1, 0, 0, 4, 16, 64, 1, 1, 6, 0);
+program SQRSHRU_8_32_X4 route "SQRSHRU.8.32.x4" = integer_convert(0, 1, 0, 0, 4, 8, 32, 1, 1, 6, 0);
+// SQRSHRN/UQRSHRN/SQRSHRUN: rounding shift right, interleaved narrowing;
+// the two-register 16-bit forms are SVE2.1, the 8-bit ones SVE2.3.
+program SQRSHRN_16_32_X2 route "SQRSHRN.16.32.x2" = integer_convert(0, 1, 1, 1, 2, 16, 32, 1, 1, 5, 0);
+program SQRSHRN_8_16_X2 route "SQRSHRN.8.16.x2" = integer_convert(0, 1, 1, 1, 2, 8, 16, 1, 1, 5, 1);
+program SQRSHRN_16_64_X4 route "SQRSHRN.16.64.x4" = integer_convert(0, 1, 1, 1, 4, 16, 64, 1, 1, 6, 0);
+program SQRSHRN_8_32_X4 route "SQRSHRN.8.32.x4" = integer_convert(0, 1, 1, 1, 4, 8, 32, 1, 1, 6, 0);
+program UQRSHRN_16_32_X2 route "UQRSHRN.16.32.x2" = integer_convert(0, 0, 0, 1, 2, 16, 32, 1, 1, 5, 0);
+program UQRSHRN_8_16_X2 route "UQRSHRN.8.16.x2" = integer_convert(0, 0, 0, 1, 2, 8, 16, 1, 1, 5, 1);
+program UQRSHRN_16_64_X4 route "UQRSHRN.16.64.x4" = integer_convert(0, 0, 0, 1, 4, 16, 64, 1, 1, 6, 0);
+program UQRSHRN_8_32_X4 route "UQRSHRN.8.32.x4" = integer_convert(0, 0, 0, 1, 4, 8, 32, 1, 1, 6, 0);
+program SQRSHRUN_16_32_X2 route "SQRSHRUN.16.32.x2" = integer_convert(0, 1, 0, 1, 2, 16, 32, 1, 1, 5, 0);
+program SQRSHRUN_8_16_X2 route "SQRSHRUN.8.16.x2" = integer_convert(0, 1, 0, 1, 2, 8, 16, 1, 1, 5, 1);
+program SQRSHRUN_16_64_X4 route "SQRSHRUN.16.64.x4" = integer_convert(0, 1, 0, 1, 4, 16, 64, 1, 1, 6, 0);
+program SQRSHRUN_8_32_X4 route "SQRSHRUN.8.32.x4" = integer_convert(0, 1, 0, 1, 4, 8, 32, 1, 1, 6, 0);
+// SVE2.3 SQSHRN/UQSHRN/SQSHRUN: truncating shift right, interleaved narrowing.
+program SQSHRN_16_32_X2 route "SQSHRN.16.32.x2" = integer_convert(0, 1, 1, 1, 2, 16, 32, 1, 0, 5, 1);
+program SQSHRN_8_16_X2 route "SQSHRN.8.16.x2" = integer_convert(0, 1, 1, 1, 2, 8, 16, 1, 0, 5, 1);
+program UQSHRN_16_32_X2 route "UQSHRN.16.32.x2" = integer_convert(0, 0, 0, 1, 2, 16, 32, 1, 0, 5, 1);
+program UQSHRN_8_16_X2 route "UQSHRN.8.16.x2" = integer_convert(0, 0, 0, 1, 2, 8, 16, 1, 0, 5, 1);
+program SQSHRUN_16_32_X2 route "SQSHRUN.16.32.x2" = integer_convert(0, 1, 0, 1, 2, 16, 32, 1, 0, 5, 1);
+program SQSHRUN_8_16_X2 route "SQSHRUN.8.16.x2" = integer_convert(0, 1, 0, 1, 2, 8, 16, 1, 0, 5, 1);

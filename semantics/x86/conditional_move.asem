@@ -1,0 +1,540 @@
+language asem 1.0;
+module x86.conditional_move;
+
+// Integer CMOVcc, migrated from the shared Pattern::CondSelect route.
+//
+// One program serves all sixteen conditions: the decoder collapses the `Cmov*`
+// codes onto a single semantic row and carries the condition itself, which
+// `eval_cond insn_predicate` evaluates against the flag bank. Unlike the shared
+// pattern, this body states the x86 shape directly - CMOVcc is always two
+// operands, so there is no three-operand arm to select between (that arm exists
+// for AArch64 `CSEL`, whose false value is a third register).
+//
+// The destination is read-modify-write: an untaken CMOVcc must reproduce the
+// prior value, and the 32-bit forms still write their full width, so the
+// `zero_extend` parent contract clears bits 63:32 on *both* paths, per the SDM's
+// `ELSE IF OperandSize = 32 THEN DEST[63:32] = 0`. The r/m source is read
+// unconditionally: the encoding may fault on a bad address whether or not the
+// condition holds.
+template cmovcc() {
+    let taken  = eval_cond insn_predicate;
+    let source = read operand 1 : bits<dst_width>;
+    let prior  = read operand 0 : bits<dst_width>;
+    let result = select(taken, source, prior);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program CMOVCC route "CMOVcc" = cmovcc();
+
+// CMOVO r, r/m.
+form CMOVO_R16_RM16 for CMOVCC {
+    decoder "Cmovo_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVO_R32_RM32 for CMOVCC {
+    decoder "Cmovo_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVO_R64_RM64 for CMOVCC {
+    decoder "Cmovo_r64_rm64";
+    family legacy;
+    modes(64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+// CMOVNO r, r/m.
+form CMOVNO_R16_RM16 for CMOVCC {
+    decoder "Cmovno_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVNO_R32_RM32 for CMOVCC {
+    decoder "Cmovno_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVNO_R64_RM64 for CMOVCC {
+    decoder "Cmovno_r64_rm64";
+    family legacy;
+    modes(64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+// CMOVB r, r/m.
+form CMOVB_R16_RM16 for CMOVCC {
+    decoder "Cmovb_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVB_R32_RM32 for CMOVCC {
+    decoder "Cmovb_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVB_R64_RM64 for CMOVCC {
+    decoder "Cmovb_r64_rm64";
+    family legacy;
+    modes(64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+// CMOVAE r, r/m.
+form CMOVAE_R16_RM16 for CMOVCC {
+    decoder "Cmovae_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVAE_R32_RM32 for CMOVCC {
+    decoder "Cmovae_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVAE_R64_RM64 for CMOVCC {
+    decoder "Cmovae_r64_rm64";
+    family legacy;
+    modes(64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+// CMOVE r, r/m.
+form CMOVE_R16_RM16 for CMOVCC {
+    decoder "Cmove_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVE_R32_RM32 for CMOVCC {
+    decoder "Cmove_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVE_R64_RM64 for CMOVCC {
+    decoder "Cmove_r64_rm64";
+    family legacy;
+    modes(64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+// CMOVNE r, r/m.
+form CMOVNE_R16_RM16 for CMOVCC {
+    decoder "Cmovne_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVNE_R32_RM32 for CMOVCC {
+    decoder "Cmovne_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVNE_R64_RM64 for CMOVCC {
+    decoder "Cmovne_r64_rm64";
+    family legacy;
+    modes(64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+// CMOVBE r, r/m.
+form CMOVBE_R16_RM16 for CMOVCC {
+    decoder "Cmovbe_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVBE_R32_RM32 for CMOVCC {
+    decoder "Cmovbe_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVBE_R64_RM64 for CMOVCC {
+    decoder "Cmovbe_r64_rm64";
+    family legacy;
+    modes(64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+// CMOVA r, r/m.
+form CMOVA_R16_RM16 for CMOVCC {
+    decoder "Cmova_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVA_R32_RM32 for CMOVCC {
+    decoder "Cmova_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVA_R64_RM64 for CMOVCC {
+    decoder "Cmova_r64_rm64";
+    family legacy;
+    modes(64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+// CMOVS r, r/m.
+form CMOVS_R16_RM16 for CMOVCC {
+    decoder "Cmovs_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVS_R32_RM32 for CMOVCC {
+    decoder "Cmovs_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVS_R64_RM64 for CMOVCC {
+    decoder "Cmovs_r64_rm64";
+    family legacy;
+    modes(64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+// CMOVNS r, r/m.
+form CMOVNS_R16_RM16 for CMOVCC {
+    decoder "Cmovns_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVNS_R32_RM32 for CMOVCC {
+    decoder "Cmovns_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVNS_R64_RM64 for CMOVCC {
+    decoder "Cmovns_r64_rm64";
+    family legacy;
+    modes(64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+// CMOVP r, r/m.
+form CMOVP_R16_RM16 for CMOVCC {
+    decoder "Cmovp_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVP_R32_RM32 for CMOVCC {
+    decoder "Cmovp_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVP_R64_RM64 for CMOVCC {
+    decoder "Cmovp_r64_rm64";
+    family legacy;
+    modes(64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+// CMOVNP r, r/m.
+form CMOVNP_R16_RM16 for CMOVCC {
+    decoder "Cmovnp_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVNP_R32_RM32 for CMOVCC {
+    decoder "Cmovnp_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVNP_R64_RM64 for CMOVCC {
+    decoder "Cmovnp_r64_rm64";
+    family legacy;
+    modes(64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+// CMOVL r, r/m.
+form CMOVL_R16_RM16 for CMOVCC {
+    decoder "Cmovl_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVL_R32_RM32 for CMOVCC {
+    decoder "Cmovl_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVL_R64_RM64 for CMOVCC {
+    decoder "Cmovl_r64_rm64";
+    family legacy;
+    modes(64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+// CMOVGE r, r/m.
+form CMOVGE_R16_RM16 for CMOVCC {
+    decoder "Cmovge_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVGE_R32_RM32 for CMOVCC {
+    decoder "Cmovge_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVGE_R64_RM64 for CMOVCC {
+    decoder "Cmovge_r64_rm64";
+    family legacy;
+    modes(64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+// CMOVLE r, r/m.
+form CMOVLE_R16_RM16 for CMOVCC {
+    decoder "Cmovle_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVLE_R32_RM32 for CMOVCC {
+    decoder "Cmovle_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVLE_R64_RM64 for CMOVCC {
+    decoder "Cmovle_r64_rm64";
+    family legacy;
+    modes(64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+// CMOVG r, r/m.
+form CMOVG_R16_RM16 for CMOVCC {
+    decoder "Cmovg_r16_rm16";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
+    operand 1 read rm gpr : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVG_R32_RM32 for CMOVCC {
+    decoder "Cmovg_r32_rm32";
+    family legacy;
+    modes(16, 32, 64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read rm gpr : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form CMOVG_R64_RM64 for CMOVCC {
+    decoder "Cmovg_r64_rm64";
+    family legacy;
+    modes(64);
+    features(cmov);
+    lowering conditional_move;
+    operand 0 read_write reg gpr : bits<64>;
+    operand 1 read rm gpr : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}

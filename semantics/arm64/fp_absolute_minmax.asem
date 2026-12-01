@@ -1,0 +1,136 @@
+language asem 1.0;
+module arm64.fp_absolute_minmax;
+import "registers.asem";
+// Advanced SIMD FAMAX/FAMIN (FEAT_FAMINMAX), Arm 2026-03 pseudocode
+// FPAbsMax/FPAbsMin: compare magnitudes with no input flushing. NaNs keep
+// their sign and payload, signaling NaNs take precedence over quiet NaNs and
+// FPCR.DN returns the positive default NaN. Status is IOC for any SNaN.
+// One program per element arrangement; decoder plumbing selects the route
+// `FAMAX.<T>`/`FAMIN.<T>` from the destination arrangement.
+
+// Selector 4 (fixed SIMD) and the element width: FAMINMAX (and FP16 for H)
+// plus ordinary FP access. Shared by the SVE and SME2 absolute min/max forms.
+opaque intrinsic access {
+    identity: "aarch64.fp.misc.access";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (external, faults, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// Effective FPCR, both sources, the per-lane ARM status trace, element width
+// and lane count. Delivers enabled guest FP exceptions before the commit.
+opaque intrinsic effects {
+    identity: "aarch64.fp.absolute.fixed.effects";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, faults, ordering, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
+    };
+}
+
+// Parameters: element width, its fraction and exponent widths, lane count,
+// and FAMIN (else FAMAX).
+template absolute(bits: width, frac: width, expbits: width, lanes: width, min: width) @identity("aarch64.fp.absolute.fixed") @no_hoist {
+    let selector = const 4 : bits<8>;
+    let esize = const bits : bits<16>;
+    opaque () = access(selector, esize) : bits<1>;
+    let fpcr = read reg FPCR : bits<32>;
+    let source_a = read operand 1 : bits<128>;
+    let source_b = read operand 2 : bits<128>;
+    let result = const 0 : bits<128>;
+    let trace = const 0 : bits<512>;
+    let raised = const 0 : bits<32>;
+    static for lane in 0 .. lanes {
+        let a = vec_extract(source_a, lane) : bits<bits>;
+        let b = vec_extract(source_b, lane) : bits<bits>;
+        // Magnitudes; either NaN when above +infinity.
+        let pattern = const lit(sub(shl(1, sub(bits, 1)), 1)) : bits<bits>;
+        let mag_a = binop and(a, pattern) : bits<bits>;
+        let mag_b = binop and(b, pattern) : bits<bits>;
+        let pattern = const lit(shl(sub(shl(1, expbits), 1), frac)) : bits<bits>;
+        let nan_a = cmp ugt(mag_a, pattern);
+        let nan_b = cmp ugt(mag_b, pattern);
+        // A NaN with a clear quiet bit is signaling and raises IOC.
+        let pattern = const lit(shl(1, sub(frac, 1))) : bits<bits>;
+        let snan_a = binop and(a, pattern) : bits<bits>;
+        let snan_b = binop and(b, pattern) : bits<bits>;
+        let pick = const 0 : bits<bits>;
+        let snan_a = cmp eq(snan_a, pick);
+        let snan_b = cmp eq(snan_b, pick);
+        let snan_a = binop and(snan_a, nan_a) : bits<1>;
+        let snan_b = binop and(snan_b, nan_b) : bits<1>;
+        let flag = binop or(snan_a, snan_b) : bits<1>;
+        let status = zext(flag) : bits<32>;
+        // Numeric result: the smaller/larger magnitude, always positive.
+        static if min {
+            let pick = cmp ult(mag_a, mag_b);
+        } else {
+            let pick = cmp ugt(mag_a, mag_b);
+        }
+        let value = select(pick, mag_a, mag_b);
+        // NaN result: the first NaN, a signaling one first; quietened, or the
+        // positive default NaN under FPCR.DN.
+        let nan = select(nan_a, a, b);
+        let nan = select(snan_b, b, nan);
+        let nan = select(snan_a, a, nan);
+        let nan = binop or(nan, pattern) : bits<bits>;
+        let flag = vec_extract(fpcr, 25) : bits<1>;
+        let pattern = const lit(add(shl(sub(shl(1, expbits), 1), frac), shl(1, sub(frac, 1)))) : bits<bits>;
+        let nan = select(flag, pattern, nan);
+        let flag = binop or(nan_a, nan_b) : bits<1>;
+        let value = select(flag, nan, value);
+        let result = vec_insert(result, value, lane);
+        let trace = vec_insert(trace, status, lane);
+        let raised = binop or(raised, status) : bits<32>;
+    }
+    let count = const lanes : bits<16>;
+    opaque () = effects(fpcr, source_a, source_b, trace, esize, count) : bits<32>;
+    let fpsr = read reg FPSR : bits<32>;
+    let fpsr = binop or(fpsr, raised) : bits<32>;
+    write reg FPSR <- fpsr : bits<32>;
+    write decoded operand 0 <- result : bits<128> parent bits<128> preserve;
+    finish fallthrough;
+}
+
+program FAMAX_4H route "FAMAX.4h" = absolute(16, 10, 5, 4, 0);
+program FAMAX_8H route "FAMAX.8h" = absolute(16, 10, 5, 8, 0);
+program FAMAX_2S route "FAMAX.2s" = absolute(32, 23, 8, 2, 0);
+program FAMAX_4S route "FAMAX.4s" = absolute(32, 23, 8, 4, 0);
+program FAMAX_2D route "FAMAX.2d" = absolute(64, 52, 11, 2, 0);
+program FAMIN_4H route "FAMIN.4h" = absolute(16, 10, 5, 4, 1);
+program FAMIN_8H route "FAMIN.8h" = absolute(16, 10, 5, 8, 1);
+program FAMIN_2S route "FAMIN.2s" = absolute(32, 23, 8, 2, 1);
+program FAMIN_4S route "FAMIN.4s" = absolute(32, 23, 8, 4, 1);
+program FAMIN_2D route "FAMIN.2d" = absolute(64, 52, 11, 2, 1);

@@ -1,0 +1,389 @@
+language asem 1.0;
+module x86.vector_broadcast;
+
+template broadcast(elem_bits: width, log2_lanes: width) {
+    let scalar = read operand 1 : bits<elem_bits>;
+    let result = vec_broadcast(scalar) lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    finish fallthrough;
+}
+
+program VPBROADCASTB route "VPBROADCASTB" = broadcast(8, 3);
+program VPBROADCASTW route "VPBROADCASTW" = broadcast(16, 4);
+program VPBROADCASTD route "VPBROADCASTD" = broadcast(32, 5);
+program VPBROADCASTQ route "VPBROADCASTQ" = broadcast(64, 6);
+program VBROADCASTSD route "VBROADCASTSD" = broadcast(64, 6);
+program VBROADCAST128 route "VBROADCAST128" = broadcast(128, 7);
+program VBROADCASTF128 route "VBROADCASTF128" = broadcast(128, 7);
+program VBROADCASTI128 route "VBROADCASTI128" = broadcast(128, 7);
+
+form VPBROADCASTB_XMM_XMMM8 for VPBROADCASTB {
+    decoder "VEX_Vpbroadcastb_xmm_xmmm8";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<8>;
+}
+form VPBROADCASTB_YMM_XMMM8 for VPBROADCASTB {
+    decoder "VEX_Vpbroadcastb_ymm_xmmm8";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<8>;
+}
+form VPBROADCASTW_XMM_XMMM16 for VPBROADCASTW {
+    decoder "VEX_Vpbroadcastw_xmm_xmmm16";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<16>;
+}
+form VPBROADCASTW_YMM_XMMM16 for VPBROADCASTW {
+    decoder "VEX_Vpbroadcastw_ymm_xmmm16";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<16>;
+}
+form VPBROADCASTD_XMM_XMMM32 for VPBROADCASTD {
+    decoder "VEX_Vpbroadcastd_xmm_xmmm32";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<32>;
+}
+form VPBROADCASTD_YMM_XMMM32 for VPBROADCASTD {
+    decoder "VEX_Vpbroadcastd_ymm_xmmm32";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<32>;
+}
+form VPBROADCASTQ_XMM_XMMM64 for VPBROADCASTQ {
+    decoder "VEX_Vpbroadcastq_xmm_xmmm64";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<64>;
+}
+form VPBROADCASTQ_YMM_XMMM64 for VPBROADCASTQ {
+    decoder "VEX_Vpbroadcastq_ymm_xmmm64";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<64>;
+}
+form VBROADCASTSD_YMM_XMM for VBROADCASTSD {
+    decoder "VEX_Vbroadcastsd_ymm_xmm";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<64>;
+}
+form VBROADCASTSD_YMM_M64 for VBROADCASTSD {
+    decoder "VEX_Vbroadcastsd_ymm_m64";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read mem any : bits<64>;
+}
+form VBROADCASTF128_YMM_M128 for VBROADCASTF128 {
+    decoder "VEX_Vbroadcastf128_ymm_m128";
+    family vex;
+    modes(32, 64);
+    features(avx);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read mem any : bits<128>;
+}
+form VBROADCASTI128_YMM_M128 for VBROADCASTI128 {
+    decoder "VEX_Vbroadcasti128_ymm_m128";
+    family vex;
+    modes(32, 64);
+    features(avx2);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read mem any : bits<128>;
+}
+
+// EVEX/legacy/VEX realizations completing decoder-identity coverage.
+form EVEX_VBROADCASTSD_YMM_K1Z_XMMM64 for VBROADCASTSD {
+    decoder "EVEX_Vbroadcastsd_ymm_k1z_xmmm64";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<64>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VBROADCASTSD_ZMM_K1Z_XMMM64 for VBROADCASTSD {
+    decoder "EVEX_Vbroadcastsd_zmm_k1z_xmmm64";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<64>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VPBROADCASTD_XMM_K1Z_XMMM32 for VPBROADCASTD {
+    decoder "EVEX_Vpbroadcastd_xmm_k1z_xmmm32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<32>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VPBROADCASTD_YMM_K1Z_XMMM32 for VPBROADCASTD {
+    decoder "EVEX_Vpbroadcastd_ymm_k1z_xmmm32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<32>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VPBROADCASTD_ZMM_K1Z_XMMM32 for VPBROADCASTD {
+    decoder "EVEX_Vpbroadcastd_zmm_k1z_xmmm32";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<32>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VPBROADCASTQ_XMM_K1Z_XMMM64 for VPBROADCASTQ {
+    decoder "EVEX_Vpbroadcastq_xmm_k1z_xmmm64";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<64>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VPBROADCASTQ_YMM_K1Z_XMMM64 for VPBROADCASTQ {
+    decoder "EVEX_Vpbroadcastq_ymm_k1z_xmmm64";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<64>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VPBROADCASTQ_ZMM_K1Z_XMMM64 for VPBROADCASTQ {
+    decoder "EVEX_Vpbroadcastq_zmm_k1z_xmmm64";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<64>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VPBROADCASTB_XMM_K1Z_XMMM8 for VPBROADCASTB {
+    decoder "EVEX_Vpbroadcastb_xmm_k1z_xmmm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<8>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VPBROADCASTB_YMM_K1Z_XMMM8 for VPBROADCASTB {
+    decoder "EVEX_Vpbroadcastb_ymm_k1z_xmmm8";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<8>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VPBROADCASTB_ZMM_K1Z_XMMM8 for VPBROADCASTB {
+    decoder "EVEX_Vpbroadcastb_zmm_k1z_xmmm8";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<8>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VPBROADCASTW_XMM_K1Z_XMMM16 for VPBROADCASTW {
+    decoder "EVEX_Vpbroadcastw_xmm_k1z_xmmm16";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read rm vector : bits<16>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VPBROADCASTW_YMM_K1Z_XMMM16 for VPBROADCASTW {
+    decoder "EVEX_Vpbroadcastw_ymm_k1z_xmmm16";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read rm vector : bits<16>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VPBROADCASTW_ZMM_K1Z_XMMM16 for VPBROADCASTW {
+    decoder "EVEX_Vpbroadcastw_zmm_k1z_xmmm16";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read rm vector : bits<16>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VPBROADCASTB_XMM_K1Z_R32 for VPBROADCASTB {
+    decoder "EVEX_Vpbroadcastb_xmm_k1z_r32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg gpr : bits<32> value truncate to bits<8>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VPBROADCASTB_YMM_K1Z_R32 for VPBROADCASTB {
+    decoder "EVEX_Vpbroadcastb_ymm_k1z_r32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg gpr : bits<32> value truncate to bits<8>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VPBROADCASTB_ZMM_K1Z_R32 for VPBROADCASTB {
+    decoder "EVEX_Vpbroadcastb_zmm_k1z_r32";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg gpr : bits<32> value truncate to bits<8>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VPBROADCASTW_XMM_K1Z_R32 for VPBROADCASTW {
+    decoder "EVEX_Vpbroadcastw_xmm_k1z_r32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg gpr : bits<32> value truncate to bits<16>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VPBROADCASTW_YMM_K1Z_R32 for VPBROADCASTW {
+    decoder "EVEX_Vpbroadcastw_ymm_k1z_r32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bw);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg gpr : bits<32> value truncate to bits<16>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VPBROADCASTW_ZMM_K1Z_R32 for VPBROADCASTW {
+    decoder "EVEX_Vpbroadcastw_zmm_k1z_r32";
+    family evex;
+    modes(32, 64);
+    features(avx512bw);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg gpr : bits<32> value truncate to bits<16>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VPBROADCASTD_XMM_K1Z_R32 for VPBROADCASTD {
+    decoder "EVEX_Vpbroadcastd_xmm_k1z_r32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg gpr : bits<32>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VPBROADCASTD_YMM_K1Z_R32 for VPBROADCASTD {
+    decoder "EVEX_Vpbroadcastd_ymm_k1z_r32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512f);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg gpr : bits<32>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VPBROADCASTD_ZMM_K1Z_R32 for VPBROADCASTD {
+    decoder "EVEX_Vpbroadcastd_zmm_k1z_r32";
+    family evex;
+    modes(32, 64);
+    features(avx512f);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg gpr : bits<32>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VPBROADCASTQ_XMM_K1Z_R64 for VPBROADCASTQ {
+    decoder "EVEX_Vpbroadcastq_xmm_k1z_r64";
+    family evex;
+    modes(64);
+    features(avx512vl, avx512f);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg gpr : bits<64>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VPBROADCASTQ_YMM_K1Z_R64 for VPBROADCASTQ {
+    decoder "EVEX_Vpbroadcastq_ymm_k1z_r64";
+    family evex;
+    modes(64);
+    features(avx512vl, avx512f);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg gpr : bits<64>;
+    mask operand 0 : bits<64> zeroing optional;
+}
+form EVEX_VPBROADCASTQ_ZMM_K1Z_R64 for VPBROADCASTQ {
+    decoder "EVEX_Vpbroadcastq_zmm_k1z_r64";
+    family evex;
+    modes(64);
+    features(avx512f);
+    lowering vector_broadcast;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg gpr : bits<64>;
+    mask operand 0 : bits<64> zeroing optional;
+}

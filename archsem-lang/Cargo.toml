@@ -1,0 +1,24 @@
+[package]
+name = "archsem-lang"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Asem: the Architectura Semantics source language compiler (front/middle/back-end)."
+# Integration tests build as one binary; see tests/suite.rs.
+autotests = false
+
+[dependencies]
+archsem-core = { workspace = true, features = ["serde"] }
+serde = { workspace = true }
+serde_json.workspace = true
+
+[dev-dependencies]
+archsem-arm64 = { workspace = true, features = ["farm64"] }
+archsem-ir.workspace = true
+archsem-ref.workspace = true
+
+[[test]]
+name = "suite"
+path = "tests/suite.rs"

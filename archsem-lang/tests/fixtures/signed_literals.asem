@@ -1,0 +1,11 @@
+language asem 1.0;
+module test.signed_literals;
+
+pattern signed_bounds {
+    let min_i8  = const -128 : bits<32>;
+    let max_i8  = const 127 : bits<32>;
+    let min_i16 = const -32768 : bits<32>;
+    let max_i16 = const 32767 : bits<32>;
+    write operand 0 <- min_i16;
+    finish fallthrough;
+}

@@ -1,0 +1,168 @@
+language asem 1.0;
+module arm64.scalar_int_alu;
+
+// AArch64 base integer rows whose operation, flag rule and extension come from
+// the dispatching table row (`entry.op`, `entry.flags`, `entry.is_extend`,
+// `entry.narrow_bits`). One body serves every mnemonic of a shape, and each
+// program is slot-identical to the shared core template that served the row
+// before the ARM64 cutover. Shifted- and extended-register spellings of the
+// binary rows have their own routes in `scalar_int_modifiers.asem`.
+
+// `dst = src1 OP src2 (+carry)`, then the row's flags. An AdvSIMD arrangement
+// folds the same `entry.op` per lane instead, without carries crossing lanes.
+// Both scalar inputs are snapshotted before the destination write so the flag
+// formulas see pre-state when Rd aliases a source.
+template binary() {
+    static if is_vector {
+        let lhs    = read operand 1 : bits<mul(elem_bits, lane_count)>;
+        let rhs    = read operand 2 : bits<mul(elem_bits, lane_count)>;
+        let result = vec_binop entry(lhs, rhs) lanes(elem_bits, lane_count);
+        write operand 0 <- result;
+        finish fallthrough;
+    } else {
+        let lhs    = read operand 1 : bits<dst_width>;
+        let rhs    = read operand 2 : bits<dst_width>;
+        let snap_a = snapshot(lhs) : bits<dst_width>;
+        let snap_b = snapshot(rhs) : bits<dst_width>;
+        let result = binop entry(snap_a, snap_b) : bits<dst_width>;
+        static if entry.carry_in {
+            let cf     = read flag carry;
+            let cf_ext = zext(cf) : bits<dst_width>;
+            let result = binop entry(result, cf_ext) : bits<dst_width>;
+        }
+        write operand 0 <- result;
+        emit_flags entry(result: result, a: snap_a, b: snap_b) : bits<dst_width>;
+        finish fallthrough;
+    }
+}
+
+// One-source rows: MVN/MOVN/NEG/CLZ/RBIT/CNT apply `entry.op` (per lane for
+// an AdvSIMD arrangement); SXT*/UXT* extend from `entry.narrow_bits`. With a
+// single operand the destination is also the source.
+template unary() {
+    static if operand_count >= 2 {
+        static if entry.is_extend {
+            static if entry.has_narrow {
+                let src = read operand 1 : bits<entry_narrow_bits>;
+            } else {
+                let src = read operand 1 : bits<dst_width>;
+            }
+            let out = extend entry(src) : bits<dst_width>;
+            write operand 0 <- out;
+            finish fallthrough;
+        } else {
+            static if is_vector {
+                let src = read operand 1 : bits<mul(elem_bits, lane_count)>;
+                let out = vec_unop entry(src) lanes(elem_bits, lane_count);
+                write operand 0 <- out;
+                finish fallthrough;
+            } else {
+                let src  = read operand 1 : bits<dst_width>;
+                let snap = snapshot(src) : bits<dst_width>;
+                let out  = unop entry(snap) : bits<dst_width>;
+                write operand 0 <- out;
+                let zero = const 0 : bits<dst_width>;
+                emit_flags entry(result: out, a: zero, b: snap) : bits<dst_width>;
+                finish fallthrough;
+            }
+        }
+    } else {
+        static if entry.is_extend {
+            static if entry.has_narrow {
+                let src = read operand 0 : bits<entry_narrow_bits>;
+            } else {
+                let src = read operand 0 : bits<dst_width>;
+            }
+            let out = extend entry(src) : bits<dst_width>;
+            write operand 0 <- out;
+            finish fallthrough;
+        } else {
+            static if is_vector {
+                let src = read operand 0 : bits<mul(elem_bits, lane_count)>;
+                let out = vec_unop entry(src) lanes(elem_bits, lane_count);
+                write operand 0 <- out;
+                finish fallthrough;
+            } else {
+                let src  = read operand 0 : bits<dst_width>;
+                let snap = snapshot(src) : bits<dst_width>;
+                let out  = unop entry(snap) : bits<dst_width>;
+                write operand 0 <- out;
+                let zero = const 0 : bits<dst_width>;
+                emit_flags entry(result: out, a: zero, b: snap) : bits<dst_width>;
+                finish fallthrough;
+            }
+        }
+    }
+}
+
+// MOVZ: dst = the decoder's shifted immediate.
+template move() {
+    let src = read operand 1 : bits<dst_width>;
+    write operand 0 <- src;
+    finish fallthrough;
+}
+
+// CMP/CMN: `entry.op` for flags only, no writeback.
+template compare() {
+    let a = read operand 0 : bits<dst_width>;
+    let b = read operand 1 : bits<dst_width>;
+    let result = binop entry(a, b) : bits<dst_width>;
+    emit_flags entry(result: result, a: a, b: b) : bits<dst_width>;
+    finish fallthrough;
+}
+
+// TST: AND for flags only.
+template test() {
+    let a = read operand 0 : bits<dst_width>;
+    let b = read operand 1 : bits<dst_width>;
+    let result = binop and(a, b) : bits<dst_width>;
+    emit_flags logic(result: result, a: a, b: b) : bits<dst_width>;
+    finish fallthrough;
+}
+
+// CSET/CSETM: dst = zext/sext(cond).
+template cond_set() {
+    let cond  = eval_cond insn_predicate;
+    let value = extend entry(cond) : bits<dst_width>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+// NOP/HINT: no architectural state change.
+template nop() {
+    finish fallthrough;
+}
+
+program ADD route "ADD" = binary();
+program ADDS route "ADDS" = binary();
+program ADC route "ADC" = binary();
+program ADCS route "ADCS" = binary();
+program SUB route "SUB" = binary();
+program SUBS route "SUBS" = binary();
+program AND route "AND" = binary();
+program ANDS route "ANDS" = binary();
+program ORN route "ORN" = binary();
+program EOR route "EOR" = binary();
+program EON route "EON" = binary();
+program BICS route "BICS" = binary();
+
+program MVN route "MVN" = unary();
+program MOVN route "MOVN" = unary();
+program NEG route "NEG" = unary();
+program CLZ route "CLZ" = unary();
+program RBIT route "RBIT" = unary();
+program CNT route "CNT" = unary();
+program SXTB route "SXTB" = unary();
+program SXTH route "SXTH" = unary();
+program SXTW route "SXTW" = unary();
+program UXTB route "UXTB" = unary();
+program UXTH route "UXTH" = unary();
+
+program MOVZ route "MOVZ" = move();
+program CMP route "CMP" = compare();
+program CMN route "CMN" = compare();
+program TST route "TST" = test();
+program CSET route "CSET" = cond_set();
+program CSETM route "CSETM" = cond_set();
+program NOP route "NOP" = nop();
+program HINT route "HINT" = nop();

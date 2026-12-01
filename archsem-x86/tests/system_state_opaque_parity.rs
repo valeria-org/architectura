@@ -1,0 +1,257 @@
+//! Focused checks for privileged/system routes migrated into ASEM.
+//!
+//! These instructions retain their successful-path register/flag dataflow.
+//! Hidden machine state remains behind explicit opaque boundaries; STI's
+//! privilege decision and IF/VIF update are executable ASEM.
+
+use archsem_core::opaque::{
+    OpaqueFaultBehavior, OpaqueFaultBehaviorRef, OpaqueIntrinsicTemplateRef,
+};
+use archsem_core::vm::MicroOpRef;
+use archsem_core::{FormDecoratorAvailability, RegisterId, SemProgram};
+
+#[rustfmt::skip]
+#[path = "../src/generated/privileged_misc_programs.rs"]
+mod generated_privileged_misc;
+
+#[rustfmt::skip]
+#[path = "../src/generated/system_state_programs.rs"]
+mod generated_system_state;
+
+fn opaque_contracts(program: &SemProgram) -> Vec<(String, bool, bool)> {
+    program
+        .ops
+        .iter()
+        .filter_map(|operation| {
+            let MicroOpRef::OpaqueIntrinsic { descriptor, .. } = operation else {
+                return None;
+            };
+            let (identity, volatile, faults_unknown) = match descriptor {
+                OpaqueIntrinsicTemplateRef::Borrowed(specification) => (
+                    specification.identity.name.to_owned(),
+                    specification.volatile,
+                    matches!(
+                        specification.faults,
+                        OpaqueFaultBehaviorRef::May(_) | OpaqueFaultBehaviorRef::Unknown
+                    ),
+                ),
+                OpaqueIntrinsicTemplateRef::Owned(specification) => (
+                    specification.identity.name.clone(),
+                    specification.volatile,
+                    matches!(
+                        specification.faults,
+                        OpaqueFaultBehavior::May(_) | OpaqueFaultBehavior::Unknown
+                    ),
+                ),
+            };
+            Some((identity, volatile, faults_unknown))
+        })
+        .collect()
+}
+
+#[test]
+fn system_state_routes_are_generated_and_opaque() {
+    let expected = [
+        ("SWAPGS", "x86.swapgs"),
+        ("CLTS", "x86.clts"),
+        ("CLI", "x86.cli"),
+        ("CLAC", "x86.clac"),
+        ("STAC", "x86.stac"),
+        ("RDFSBASE", "x86.rdfsbase"),
+        ("RDGSBASE", "x86.rdgsbase"),
+        ("WRFSBASE", "x86.wrfsbase"),
+        ("WRGSBASE", "x86.wrgsbase"),
+    ];
+
+    for (mnemonic, identity) in expected {
+        let program = archsem_x86::programs::program_for(mnemonic)
+            .unwrap_or_else(|| panic!("missing generated route for {mnemonic}"));
+        let contracts = opaque_contracts(program);
+        assert!(!contracts.is_empty(), "{mnemonic} lost its opaque boundary");
+        assert!(
+            contracts.iter().any(|(name, volatile, faults_unknown)| {
+                *name == identity && *volatile && *faults_unknown
+            }),
+            "{mnemonic} lacks the expected volatile unknown-fault contract: {contracts:?}"
+        );
+    }
+}
+
+#[test]
+fn sti_models_privilege_and_if_vif_before_the_interrupt_shadow() {
+    let program = archsem_x86::programs::program_for("STI").expect("STI route");
+    let contracts = opaque_contracts(program);
+    assert_eq!(
+        contracts,
+        vec![("x86.sti".to_owned(), true, false)],
+        "only the interrupt-shadow update stays opaque"
+    );
+    assert!(program.ops.iter().any(
+        |operation| matches!(operation, MicroOpRef::TrapIf { kind, .. } if kind.name == "#GP")
+    ));
+    assert!(program.ops.iter().any(|operation| {
+        matches!(
+            operation,
+            MicroOpRef::WriteReg {
+                reg: archsem_core::vm::RegRef::Named(register),
+                ..
+            } if *register == RegisterId::system(archsem_x86::regmap::RFLAGS_CONTROL, archsem_x86::regmap::ARCH)
+        )
+    }));
+
+    let prefixes = generated_system_state::form_extensions_for("STI")
+        .expect("STI extensions")
+        .prefixes;
+    assert_eq!(prefixes.lock, FormDecoratorAvailability::Forbidden);
+    assert_eq!(prefixes.rep, FormDecoratorAvailability::Optional);
+    assert_eq!(prefixes.repne, FormDecoratorAvailability::Optional);
+}
+
+#[test]
+fn system_state_programs_are_statically_valid() {
+    for mnemonic in [
+        "SWAPGS", "CLTS", "CLI", "STI", "CLAC", "STAC", "RDFSBASE", "RDGSBASE", "WRFSBASE",
+        "WRGSBASE",
+    ] {
+        archsem_x86::programs::program_for(mnemonic)
+            .expect(mnemonic)
+            .verify()
+            .unwrap_or_else(|errors| panic!("{mnemonic}: {errors:?}"));
+    }
+}
+
+#[test]
+fn system_state_catalog_keeps_exact_decoder_modes_and_features() {
+    let expected_system = [
+        ("SWAPGS", "Swapgs", &[64][..], &[][..]),
+        ("CLTS", "Clts", &[16, 32, 64][..], &[][..]),
+        ("CLI", "Cli", &[16, 32, 64][..], &[][..]),
+        ("STI", "Sti", &[16, 32, 64][..], &[][..]),
+        // CLAC/STAC are gated by CPUID SMAP, not by execution mode — the same
+        // convention CLTS/CLI/STI above already follow.
+        ("CLAC", "Clac", &[16, 32, 64][..], &["smap"][..]),
+        ("STAC", "Stac", &[16, 32, 64][..], &["smap"][..]),
+    ];
+    for (name, decoder, modes, features) in expected_system {
+        let form = generated_system_state::FORM_CATALOG
+            .iter()
+            .find(|form| form.name == name)
+            .unwrap_or_else(|| panic!("missing system-state form {name}"));
+        assert_eq!(form.decoder, decoder);
+        assert_eq!(form.modes, modes);
+        assert_eq!(form.features, features);
+    }
+
+    for (name, decoder) in [
+        ("RDFSBASE_R32", "Rdfsbase_r32"),
+        ("RDFSBASE_R64", "Rdfsbase_r64"),
+        ("RDGSBASE_R32", "Rdgsbase_r32"),
+        ("RDGSBASE_R64", "Rdgsbase_r64"),
+        ("WRFSBASE_R32", "Wrfsbase_r32"),
+        ("WRFSBASE_R64", "Wrfsbase_r64"),
+        ("WRGSBASE_R32", "Wrgsbase_r32"),
+        ("WRGSBASE_R64", "Wrgsbase_r64"),
+    ] {
+        let form = generated_privileged_misc::FORM_CATALOG
+            .iter()
+            .find(|form| form.name == name)
+            .unwrap_or_else(|| panic!("missing FSGSBASE form {name}"));
+        assert_eq!(form.decoder, decoder);
+        assert_eq!(form.modes, &[64]);
+        assert_eq!(form.features, &["fsgsbase"]);
+    }
+}
+
+/// SLDT/STR/SMSW are intentionally absent: their value relation is modeled as
+/// an ordinary read of LDTR/TR/CR0, so they no longer carry an opaque contract.
+/// `descriptor_store_reads_are_exact_dataflow` below is their gate instead.
+#[test]
+fn related_system_state_routes_remain_explicitly_opaque() {
+    for (mnemonic, identity) in [
+        ("INVLPG", "x86.invlpg"),
+        ("INVPCID", "x86.invpcid"),
+        ("LGDT", "x86.lgdt"),
+        ("LIDT", "x86.lidt"),
+        ("SGDT", "x86.sgdt"),
+        ("SIDT", "x86.sidt"),
+        ("RDMSR", "x86.rdmsr"),
+        ("WRMSR", "x86.wrmsr"),
+        ("XGETBV", "x86.xgetbv"),
+        ("XSETBV", "x86.xsetbv"),
+        ("LLDT", "x86.lldt"),
+        ("LTR", "x86.ltr"),
+        ("LMSW", "x86.lmsw"),
+        ("LKGS", "x86.lkgs"),
+        ("RDPKRU", "x86.rdpkru"),
+        ("WRPKRU", "x86.wrpkru"),
+        ("WRMSRNS", "x86.wrmsrns"),
+        ("INVLPGB", "x86.invlpgb"),
+        ("TLBSYNC", "x86.tlbsync"),
+    ] {
+        let program = archsem_x86::programs::program_for(mnemonic)
+            .unwrap_or_else(|| panic!("missing related system route {mnemonic}"));
+        assert!(
+            opaque_contracts(program)
+                .iter()
+                .any(|(name, _, _)| name == identity),
+            "{mnemonic} lost its explicit {identity} contract"
+        );
+    }
+}
+
+/// The descriptor/status *store* forms read a named architectural register and
+/// write the operand — no opaque environment query, and the widths follow the
+/// encoded destination (`operand_width(0)`): a 16-bit selector zero-extended for
+/// SLDT/STR, and the low CR0 slice for SMSW.
+#[test]
+fn descriptor_store_reads_are_exact_dataflow() {
+    for (mnemonic, cid) in [
+        ("SLDT", archsem_x86::regmap::LDTR),
+        ("STR", archsem_x86::regmap::TR),
+    ] {
+        let program = archsem_x86::programs::program_for(mnemonic)
+            .unwrap_or_else(|| panic!("missing {mnemonic} route"));
+        assert!(opaque_contracts(program).is_empty(), "{mnemonic}");
+        assert!(
+            matches!(
+                program.ops,
+                [
+                    MicroOpRef::ReadReg {
+                        dst: 0,
+                        reg: archsem_core::vm::RegRef::Named(id),
+                        w: archsem_core::vm::ImmExprRef::Lit(16),
+                    },
+                    MicroOpRef::Zext {
+                        dst: 1,
+                        a: 0,
+                        w: archsem_core::vm::ImmExprRef::OperandWidth(0),
+                    },
+                    MicroOpRef::WriteOp { op: 0, src: 1 },
+                    MicroOpRef::Return(_),
+                ] if id.cid == cid && id.role == archsem_core::RegisterRole::System
+            ),
+            "{mnemonic} is not a zero-extended selector read: {:?}",
+            program.ops
+        );
+    }
+
+    let smsw = archsem_x86::programs::program_for("SMSW").expect("missing SMSW route");
+    assert!(opaque_contracts(smsw).is_empty());
+    assert!(
+        matches!(
+            smsw.ops,
+            [
+                MicroOpRef::ReadReg {
+                    dst: 0,
+                    reg: archsem_core::vm::RegRef::Named(id),
+                    w: archsem_core::vm::ImmExprRef::OperandWidth(0),
+                },
+                MicroOpRef::WriteOp { op: 0, src: 0 },
+                MicroOpRef::Return(_),
+            ] if id.cid == archsem_x86::regmap::CR_BASE
+                && id.role == archsem_core::RegisterRole::System
+        ),
+        "SMSW is not a destination-width CR0 read: {:?}",
+        smsw.ops
+    );
+}

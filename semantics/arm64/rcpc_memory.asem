@@ -1,0 +1,128 @@
+language asem 1.0;
+module arm64.rcpc_memory;
+import "registers.asem";
+
+register V0 = physical 256 arch 1;
+
+// Only the post-index GPR alias enters this branch. Rt's full X parent is
+// exactly the base; UNKNOWN may set its high 32 bits even for a Wt load.
+template load_with_overlap(signed: width) {
+    static if writeback_overlaps_register(0, 1) {
+        let selection = choose constrained_unpredictable scope instruction_execution key 4699000763374981202 : bits<2>;
+        let unknown_code = const 1 : bits<2>;
+        let unknown = cmp eq(selection, unknown_code);
+        let undefined_code = const 2 : bits<2>;
+        let undefined = cmp eq(selection, undefined_code);
+        fault OVERLAP_UNDEFINED when undefined;
+        let commit = cmp ult(selection, undefined_code);
+        let address = effective_address operand 1;
+        let loaded = load_cond(address, commit) : bits<operand_width(1)> ordered acquire_per_location;
+        let value = zext(loaded) : bits<64>;
+        static if operand_width(0) >= 64 {
+            when commit { write decoded operand 0 <- value : bits<64> parent bits<64> preserve; }
+        } else {
+            when commit { write decoded operand 0 <- value : bits<64> parent bits<64> zero_extend; }
+        }
+        let arbitrary = choose unspecified : bits<64>;
+        static if operand_width(0) >= 64 {
+            when unknown { write decoded operand 0 <- arbitrary : bits<64> parent bits<64> preserve; }
+        } else {
+            when unknown { write decoded operand 0 <- arbitrary : bits<64> parent bits<64> zero_extend; }
+        }
+        finish fallthrough;
+    } else {
+        expand rcpc_transfer;
+    }
+}
+
+// AcquirePC is a distinct ordering. A Q transfer is two independently atomic
+// 64-bit halves, never one 128-bit event; its complete observation-order and
+// fault choices remain a partial boundary. A ZR destination keeps the access
+// and its faults but loses acquire. SIMD&FP destinations zero the rest of the
+// 128-bit register; GPR destinations zero- or sign-extend per `signed`.
+fragment rcpc_transfer {
+    let address = effective_address operand 1;
+    static if operand_width(0) >= 128 {
+        let low = load(address) : bits<64> ordered acquire_per_location;
+        let stride = const 8 : bits<addr_width>;
+        let high_address = binop add(address, stride) : bits<addr_width>;
+        let high = load(high_address) : bits<64> ordered acquire_per_location;
+        let value = zext(low) : bits<128>;
+        let high_wide = zext(high) : bits<128>;
+        let shift = const 64 : bits<128>;
+        let shifted = binop shl(high_wide, shift) : bits<128>;
+        let value = binop or(value, shifted) : bits<128>;
+    } else {
+        static if operand_register_is(0, ZR) {
+            let value = load(address) : bits<operand_width(1)> ordered relaxed;
+        } else {
+            let value = load(address) : bits<operand_width(1)> ordered acquire_per_location;
+        }
+    }
+    static if operand_register_in_range(0, V0, 32) {
+        static if operand_width(0) >= 128 {
+            write operand 0 <- value;
+        } else {
+            write decoded operand 0 <- value : bits<operand_width(0)> parent bits<128> zero_extend;
+        }
+    } else {
+        static if signed {
+            let extended = sext(value) : bits<operand_width(0)>;
+        } else {
+            let extended = zext(value) : bits<operand_width(0)>;
+        }
+        write operand 0 <- extended;
+    }
+    static if writeback_overlaps_register(0, 1) {
+        // Generic-template suppression; RCpc3 LDAPR uses load_with_overlap.
+    } else {
+        writeback operand 1;
+    }
+    finish fallthrough;
+}
+
+template rcpc_load(signed: width) {
+    expand rcpc_transfer;
+}
+
+template store_release() {
+    transaction permitted_memory_subset;
+    let address = effective_address operand 1;
+    let value = read operand 0 : bits<operand_width(1)>;
+    static if operand_width(0) >= 128 {
+        let low = trunc(value) : bits<64>;
+        let shift = const 64 : bits<128>;
+        let shifted = binop lshr(value, shift) : bits<128>;
+        let high = trunc(shifted) : bits<64>;
+        let stride = const 8 : bits<addr_width>;
+        let high_address = binop add(address, stride) : bits<addr_width>;
+        store(address, low) ordered release;
+        store(high_address, high) ordered release;
+    } else {
+        store(address, value) ordered release;
+    }
+    finish fallthrough;
+}
+
+// Exact-width release store; the unscaled forms have no writeback, so the
+// shared `writeback` step is the identity (same program as STLRB/STLRH).
+template store_narrow_release() {
+    let address = effective_address operand 1;
+    let value = read operand 0 : bits<operand_width(1)>;
+    store(address, value) ordered release;
+    writeback operand 1;
+    finish fallthrough;
+}
+
+program LDAPR route "LDAPR" = load_with_overlap(0);
+program LDAPRB route "LDAPRB" = rcpc_load(0);
+program LDAPRH route "LDAPRH" = rcpc_load(0);
+program LDAPUR route "LDAPUR" = rcpc_load(0);
+program LDAPURB route "LDAPURB" = rcpc_load(0);
+program LDAPURH route "LDAPURH" = rcpc_load(0);
+program LDAPURSB route "LDAPURSB" = rcpc_load(1);
+program LDAPURSH route "LDAPURSH" = rcpc_load(1);
+program LDAPURSW route "LDAPURSW" = rcpc_load(1);
+program STLUR route "STLUR" = store_release();
+program STLURB route "STLURB" = store_narrow_release();
+program STLURH route "STLURH" = store_narrow_release();

@@ -1,0 +1,41 @@
+language asem 1.0;
+module arm64.neon_halving;
+
+// AArch64 NEON halving add/subtract: SHADD/UHADD/SRHADD/URHADD/SHSUB/UHSUB.
+// Each lane pair is extended by one bit so the sum or difference cannot
+// overflow, the optional rounding bit is added at that precision, and a right
+// shift by one halves it before truncating back to the lane width. The
+// subtracts use an arithmetic shift for both signednesses: an unsigned
+// difference can be negative, and halving rounds it toward minus infinity.
+template halving<Comb: binop, Halve: binop>(signed: width, round: width) {
+    let n = read operand 1 : bits<operand_width(1)>;
+    let m = read operand 2 : bits<operand_width(2)>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. lane_count {
+        let n_elem = vec_extract(n, lane) : bits<elem_bits>;
+        let m_elem = vec_extract(m, lane) : bits<elem_bits>;
+        static if signed {
+            let n_wide = sext(n_elem) : bits<add(elem_bits, 1)>;
+            let m_wide = sext(m_elem) : bits<add(elem_bits, 1)>;
+        } else {
+            let n_wide = zext(n_elem) : bits<add(elem_bits, 1)>;
+            let m_wide = zext(m_elem) : bits<add(elem_bits, 1)>;
+        }
+        let combined = binop Comb(n_wide, m_wide) : bits<add(elem_bits, 1)>;
+        let rounding = const round : bits<add(elem_bits, 1)>;
+        let rounded = binop add(combined, rounding) : bits<add(elem_bits, 1)>;
+        let one = const 1 : bits<add(elem_bits, 1)>;
+        let halved = binop Halve(rounded, one) : bits<add(elem_bits, 1)>;
+        let elem = trunc(halved) : bits<elem_bits>;
+        let result = vec_insert(result, elem, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program SHADD route "SHADD" = halving<add, ashr>(1, 0);
+program UHADD route "UHADD" = halving<add, lshr>(0, 0);
+program SRHADD route "SRHADD" = halving<add, ashr>(1, 1);
+program URHADD route "URHADD" = halving<add, lshr>(0, 1);
+program SHSUB route "SHSUB" = halving<sub, ashr>(1, 0);
+program UHSUB route "UHSUB" = halving<sub, ashr>(0, 0);

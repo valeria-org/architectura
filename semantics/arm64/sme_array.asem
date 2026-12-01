@@ -1,0 +1,555 @@
+language asem 1.0;
+module arm64.sme_array;
+import "sme_storage.asem";
+import "fp_common.asem";
+import "sve_common.asem";
+// SME2 ZA-array-vector groups: integer and FP add/subtract into or from ZA
+// array vectors, the integer, FP16, BF16 and FP8 dot products (horizontal and
+// vertical), and MOVA/MOVAZ between ZA array vectors and Z register groups.
+// Arm 2026-03 pseudocode (ZAvector, CheckStreamingSVEAndZAEnabled,
+// FPDot/BFDotAdd/FP8DotAddFP):
+// https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+// ZA array vectors are physical 2048-bit byte rows. The vector group selected
+// by Wv + offset (insn<2:0>, MOVA insn<7:5>) is one row in each 1/count part
+// of the active array; the rows share the selector modulo the runtime stride.
+// Every source group and every selected row is captured before a commit.
+// Bytes at or above the SVL keep or zero their storage (SVEZEROUPPER); MOVA
+// to Z registers uses the SVE choice for the Z storage instead. Decoder
+// plumbing (sme_array.rs) selects the route from the Code and vector-group
+// count; offsets and element indices are read from the instruction word.
+
+// ---------------------------------------------------------------------------
+// Frame.
+// ---------------------------------------------------------------------------
+
+// Storage access check (sme_storage.asem `sme_access`; requirement bits 1
+// ZA, 2 streaming, 32 SME2p1, 64 SME2, 128 I16I64, 512 F64F64, 1024 B16B16,
+// 2048 half-precision FP, 4096 F8F16, 8192 BF16, 131072 F8F32), then the
+// first selected row: (Wv + offset) modulo the per-group stride SVL bytes /
+// count. Wv is operand `slice`; the offset is insn<off_shift + 2 : off_shift>.
+fragment array_begin(requirements: const, width: const, count: const, slice: const, off_shift: const,
+                     bits: const) -> (svl, svl_bytes, first, stride, elements, zero, zero_byte, zero_upper) {
+    expand sme_access(requirements, width) -> (svl);
+    let base = read operand slice : bits<32>;
+    let offset = const and(shr(insn_word, off_shift), 7) : bits<32>;
+    let base = binop add(base, offset) : bits<32>;
+    let three = const 3 : bits<16>;
+    let svl_bytes = binop lshr(svl, three) : bits<16>;
+    let groups = const count : bits<16>;
+    let stride = binop udiv(svl_bytes, groups) : bits<16>;
+    let modulus = zext(stride) : bits<32>;
+    let base = binop urem(base, modulus) : bits<32>;
+    let first = trunc(base) : bits<16>;
+    let elements = const bits : bits<16>;
+    let elements = binop udiv(svl, elements) : bits<16>;
+    let zero_byte = const 0 : bits<8>;
+    let zero = const 0 : bits<bits>;
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 0x534d455a45524f55 : bits<1>;
+}
+
+// Row `reg` of the vector group and its captured cells.
+fragment array_row(reg: const, first: value, stride: value) -> (row, cells) {
+    let index = const reg : bits<16>;
+    let index = binop mul(index, stride) : bits<16>;
+    let index = binop add(index, first) : bits<16>;
+    let index = trunc(index) : bits<8>;
+    let row = snapshot(index) : bits<8>;
+    let cells = read reg ZA[index] : bits<2048>;
+}
+
+// Capture row `reg` and its sources: first-group register `reg` modulo
+// `first` (operands from 1), and with `second` the second-group register
+// `reg` modulo `second`.
+fragment array_capture(reg: const, first_count: const, second_count: const, first: value, stride: value)
+        -> (row, cells, x, y) {
+    expand array_row(reg, first, stride) -> (row, cells);
+    let x = read operand add(1, and(reg, sub(first_count, 1))) : bits<2048>;
+    static if second_count {
+        let y = read operand add(add(1, first_count), and(reg, sub(second_count, 1))) : bits<2048>;
+    } else {
+        let y = const 0 : bits<2048>;
+    }
+}
+
+// Lane epilogue: inside the SVL the result, above it the upper-storage choice.
+fragment lane_tail(result: value, old: value, elements: value, zero: value, zero_upper: value, r: value) {
+    let index = const lane : bits<16>;
+    let in_vl = cmp ult(index, elements);
+    let upper = select(zero_upper, zero, old);
+    let result = select(in_vl, result, upper);
+    let r = vec_insert(r, result, lane);
+}
+
+// Commit row `reg`.
+fragment array_write(row: value, cells: value) {
+    let index = snapshot(row) : bits<8>;
+    write reg ZA[index] <- cells : bits<2048>;
+}
+
+// Default-NaN bit pattern under the effective AFP.AH (its sign bit), for
+// `bits`-bit values with `frac` fraction bits.
+fragment default_nan_pattern(bits: const, frac: const) -> (nan) {
+    let fpcr = read reg FPCR : bits<32>;
+    opaque (fpcr) = compare_controls(fpcr) : bits<32>;
+    let ah = vec_extract(fpcr, 1) : bits<1>;
+    let nan = zext(ah) : bits<bits>;
+    let k = const sub(bits, 1) : bits<bits>;
+    let nan = binop shl(nan, k) : bits<bits>;
+    let k = const lit(shl(mask(sub(bits, frac)), sub(frac, 1))) : bits<bits>;
+    let nan = binop or(nan, k) : bits<bits>;
+}
+
+// Replace a NaN result by the default NaN.
+fragment apply_default_nan(result: value, nan: value, bits: const, frac: const) {
+    let k = const lit(mask(frac)) : bits<bits>;
+    let fraction = binop and(result, k) : bits<bits>;
+    let k = const 0 : bits<bits>;
+    let nonzero = cmp ne(fraction, k);
+    let k = const lit(shl(mask(sub(sub(bits, 1), frac)), frac)) : bits<bits>;
+    let exponent = binop and(result, k) : bits<bits>;
+    let saturated = cmp eq(exponent, k);
+    let is_nan = binop and(nonzero, saturated) : bits<1>;
+    let result = select(is_nan, nan, result);
+}
+
+// Part `part` of a dot-product lane: the first-source element (register
+// `reg`, or with `vertical` register `part` at lane offset `reg`) and the
+// matching second-source element, or with `indexed` the element `index` of
+// the lane's 128-bit segment.
+fragment dot_inputs(reg: const, part: const, parts: const, bits: const, src: const, vertical: const,
+                    indexed: const, index: const, x: array, y: value) -> (a, b) {
+    let a = vec_extract(x[add(mul(part, vertical), mul(reg, sub(1, vertical)))],
+                        add(mul(lane, parts), add(mul(reg, vertical), mul(part, sub(1, vertical))))) : bits<src>;
+    static if indexed {
+        let position = const add(mul(div(lane, lit(div(128, bits))), lit(div(128, src))), add(mul(index, parts), part)) : bits<16>;
+        expand sve_dynamic_element(y, position, src) -> (b);
+    } else {
+        let b = vec_extract(y, add(mul(lane, parts), add(mul(reg, vertical), mul(part, sub(1, vertical))))) : bits<src>;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Templates. `count` is the vector-group size (VGx2/VGx4), `bits` the ZA
+// element width, `first`/`second` the source group sizes (`second` 0 when
+// the ZA vectors are themselves the first operand), `requirements`/`width`
+// the access mask.
+// ---------------------------------------------------------------------------
+
+// ADD/SUB ZA.<T>[Wv, off, VGx<count>], {Zn..}[, {Zm..}|Zm]: with `second`
+// ZA = Zn OP Zm, otherwise ZA = ZA OP Zn.
+template integer_add<Op: binop>(count: width, bits: width, second: width, requirements: width, width: width)
+        @identity("aarch64.sme.array.group") @no_hoist {
+    expand array_begin(requirements, width, count, 0, 0, bits) -> (svl, svl_bytes, first, stride, elements, zero, zero_byte, zero_upper);
+    static for reg in {0 .. count} {
+        expand array_capture(reg, count, second, first, stride) -> (row[reg], cells[reg], x[reg], y[reg]);
+    }
+    static for reg in {0 .. count} {
+        let r[reg] = snapshot(cells[reg]) : bits<2048>;
+        static for lane in 0 .. lit(div(2048, bits)) {
+            let old = vec_extract(cells[reg], lane) : bits<bits>;
+            static if second {
+                let a = vec_extract(x[reg], lane) : bits<bits>;
+                let b = vec_extract(y[reg], lane) : bits<bits>;
+            } else {
+                let a = vec_extract(cells[reg], lane) : bits<bits>;
+                let b = vec_extract(x[reg], lane) : bits<bits>;
+            }
+            let result = binop Op(a, b) : bits<bits>;
+            expand lane_tail(result, old, elements, zero, zero_upper, r[reg]);
+        }
+    }
+    static for reg in {0 .. count} {
+        expand array_write(row[reg], r[reg]);
+    }
+    finish fallthrough;
+}
+
+// FADD/FSUB ZA.<T>[Wv, off, VGx<count>], {Zn..}: ZA = ZA OP Zn, NaN results
+// replaced by the default NaN.
+template fp_add<F: fp_binop>(count: width, bits: width, frac: width, requirements: width, width: width)
+        @identity("aarch64.sme.array.group") @no_hoist {
+    expand array_begin(requirements, width, count, 0, 0, bits) -> (svl, svl_bytes, first, stride, elements, zero, zero_byte, zero_upper);
+    expand default_nan_pattern(bits, frac) -> (nan);
+    static for reg in {0 .. count} {
+        expand array_capture(reg, count, 0, first, stride) -> (row[reg], cells[reg], x[reg], y[reg]);
+    }
+    static for reg in {0 .. count} {
+        let r[reg] = snapshot(cells[reg]) : bits<2048>;
+        static for lane in 0 .. lit(div(2048, bits)) {
+            let old = vec_extract(cells[reg], lane) : bits<bits>;
+            let a = vec_extract(cells[reg], lane) : bits<bits>;
+            let b = vec_extract(x[reg], lane) : bits<bits>;
+            let result = fp_binop_ex F(a, b) : bits<bits> round(control_reg FPCR);
+            expand apply_default_nan(result, nan, bits, frac);
+            expand lane_tail(result, old, elements, zero, zero_upper, r[reg]);
+        }
+    }
+    static for reg in {0 .. count} {
+        expand array_write(row[reg], r[reg]);
+    }
+    finish fallthrough;
+}
+
+// BFADD/BFSUB ZA.H[Wv, off, VGx<count>], {Zn..}: the BF16 primitive
+// (`selector` 0 BFAdd, 1 BFSub) with the ZA flag.
+template bfloat_add(selector: width, count: width, requirements: width, width: width)
+        @identity("aarch64.sme.array.group") @no_hoist {
+    expand array_begin(requirements, width, count, 0, 0, 16) -> (svl, svl_bytes, first, stride, elements, zero, zero_byte, zero_upper);
+    let fpcr = read reg FPCR : bits<32>;
+    opaque (fpcr) = bfloat_arithmetic_controls(fpcr) : bits<32>;
+    let operation = const selector : bits<8>;
+    let flags = const 1 : bits<16>;
+    static for reg in {0 .. count} {
+        expand array_capture(reg, count, 0, first, stride) -> (row[reg], cells[reg], x[reg], y[reg]);
+    }
+    static for reg in {0 .. count} {
+        let r[reg] = snapshot(cells[reg]) : bits<2048>;
+        static for lane in 0 .. 128 {
+            let old = vec_extract(cells[reg], lane) : bits<16>;
+            let a = vec_extract(cells[reg], lane) : bits<16>;
+            let b = vec_extract(x[reg], lane) : bits<16>;
+            opaque (wide) = bfloat_operation(operation, flags, fpcr, old, a, b) : bits<64>;
+            let result = trunc(wide) : bits<16>;
+            expand lane_tail(result, old, elements, zero, zero_upper, r[reg]);
+        }
+    }
+    static for reg in {0 .. count} {
+        expand array_write(row[reg], r[reg]);
+    }
+    finish fallthrough;
+}
+
+// [SU]DOT, USDOT, SUDOT, [SU]VDOT, SUVDOT, USVDOT: each `bits` lane
+// accumulates `parts` = bits/src products of `src`-bit elements, extended
+// signed (`signed_a`, `signed_b`) or unsigned. Indexed forms take element
+// insn<11:10> (one bit for 64-bit lanes) of each 128-bit segment of Zm.
+template integer_dot(count: width, bits: width, src: width, second: width, vertical: width, indexed: width,
+                     signed_a: width, signed_b: width, requirements: width, width: width)
+        @identity("aarch64.sme.array.group") @no_hoist {
+    expand array_begin(requirements, width, count, 0, 0, bits) -> (svl, svl_bytes, first, stride, elements, zero, zero_byte, zero_upper);
+    static for reg in {0 .. count} {
+        expand array_capture(reg, count, second, first, stride) -> (row[reg], cells[reg], x[reg], y[reg]);
+    }
+    static for reg in {0 .. count} {
+        let r[reg] = snapshot(cells[reg]) : bits<2048>;
+        static for lane in 0 .. lit(div(2048, bits)) {
+            let old = vec_extract(cells[reg], lane) : bits<bits>;
+            let result = snapshot(old) : bits<bits>;
+            static for part in {0 .. lit(div(bits, src))} {
+                expand dot_inputs(reg, part, lit(div(bits, src)), bits, src, vertical, indexed,
+                                  and(shr(insn_word, 10), lit(sub(div(128, bits), 1))), x, y[reg]) -> (a, b);
+                static if signed_a {
+                    let a = sext(a) : bits<bits>;
+                } else {
+                    let a = zext(a) : bits<bits>;
+                }
+                static if signed_b {
+                    let b = sext(b) : bits<bits>;
+                } else {
+                    let b = zext(b) : bits<bits>;
+                }
+                let product = binop mul(a, b) : bits<bits>;
+                let result = binop add(result, product) : bits<bits>;
+            }
+            expand lane_tail(result, old, elements, zero, zero_upper, r[reg]);
+        }
+    }
+    static for reg in {0 .. count} {
+        expand array_write(row[reg], r[reg]);
+    }
+    finish fallthrough;
+}
+
+// FDOT/FVDOT ZA.S, FP16 sources: each FP32 lane adds the rounded sum of two
+// rounded FP16 products (converted to FP32) to the accumulator; NaN results
+// become the default NaN.
+template fp_dot(count: width, second: width, vertical: width, indexed: width, requirements: width, width: width)
+        @identity("aarch64.sme.array.group") @no_hoist {
+    expand array_begin(requirements, width, count, 0, 0, 32) -> (svl, svl_bytes, first, stride, elements, zero, zero_byte, zero_upper);
+    expand default_nan_pattern(32, 23) -> (nan);
+    static for reg in {0 .. count} {
+        expand array_capture(reg, count, second, first, stride) -> (row[reg], cells[reg], x[reg], y[reg]);
+    }
+    static for reg in {0 .. count} {
+        let r[reg] = snapshot(cells[reg]) : bits<2048>;
+        static for lane in 0 .. 64 {
+            let old = vec_extract(cells[reg], lane) : bits<32>;
+            static for part in {0, 1} {
+                expand dot_inputs(reg, part, 2, 32, 16, vertical, indexed, and(shr(insn_word, 10), 3), x, y[reg]) -> (a, b);
+                let a = fp_convert_ex(a) from bits<16> to bits<32> round(control_reg FPCR);
+                let b = fp_convert_ex(b) from bits<16> to bits<32> round(control_reg FPCR);
+                let product = fp_binop_ex mul(a, b) : bits<32> round(control_reg FPCR);
+                static if part {
+                    let sum = fp_binop_ex add(low, product) : bits<32> round(control_reg FPCR);
+                } else {
+                    let low = snapshot(product) : bits<32>;
+                }
+            }
+            let result = fp_binop_ex add(old, sum) : bits<32> round(control_reg FPCR);
+            expand apply_default_nan(result, nan, 32, 23);
+            expand lane_tail(result, old, elements, zero, zero_upper, r[reg]);
+        }
+    }
+    static for reg in {0 .. count} {
+        expand array_write(row[reg], r[reg]);
+    }
+    finish fallthrough;
+}
+
+// Packed dot products: `parts` `src`-bit elements of the first source are
+// packed into one value (vertical: one from each of `first` registers at
+// lane offset `reg`), the second source supplies the matching packed value
+// or, indexed, packed element insn<11:10>:insn<3> (`index_mask`,
+// `index_low`; `top` selects the odd half for FVDOTT). `fp8` evaluates
+// FP8DotAddFP under FPCR/FPMR, otherwise BFDotAdd with the ZA flag unless
+// vertical.
+template packed_dot(count: width, bits: width, src: width, first: width, second: width, parts: width,
+                    vertical: width, top: width, indexed: width, index_mask: width, index_low: width,
+                    fp8: width, requirements: width, width: width)
+        @identity("aarch64.sme.array.group") @no_hoist {
+    static if fp8 {
+        let selector = const lit(add(add(div(bits, 16), 512), add(shl(indexed, 10), shl(div(bits, 32), 11)))) : bits<16>;
+        let streaming = read reg SM : bits<1>;
+        opaque (fp8_vl) = fp8_access(selector, streaming) : bits<16>;
+    }
+    expand array_begin(requirements, width, count, 0, 0, bits) -> (svl, svl_bytes, base, stride, elements, zero, zero_byte, zero_upper);
+    static if fp8 {
+        let fpcr = read reg FPCR : bits<32>;
+        opaque (fpcr) = compare_controls(fpcr) : bits<32>;
+        let fpmr = read reg FPMR : bits<64>;
+        let products = const parts : bits<8>;
+    } else {
+        let fpcr = read reg FPCR : bits<32>;
+        opaque (fpcr) = bfloat_arithmetic_controls(fpcr) : bits<32>;
+        let operation = const 8 : bits<8>;
+        let flags = const sub(1, vertical) : bits<16>;
+    }
+    static for reg in {0 .. count} {
+        expand array_capture(reg, first, second, base, stride) -> (row[reg], cells[reg], x[reg], y[reg]);
+    }
+    static for reg in {0 .. count} {
+        let r[reg] = snapshot(cells[reg]) : bits<2048>;
+        static for lane in 0 .. lit(div(2048, bits)) {
+            let old = vec_extract(cells[reg], lane) : bits<bits>;
+            let packed = const 0 : bits<mul(parts, src)>;
+            static for part in {0 .. parts} {
+                let element = vec_extract(x[add(mul(part, vertical), mul(reg, sub(1, vertical)))],
+                                          add(mul(lane, lit(div(bits, src))), add(mul(reg, vertical), mul(part, sub(1, vertical))))) : bits<src>;
+                let packed = vec_insert(packed, element, part);
+            }
+            let a = snapshot(packed) : bits<mul(parts, src)>;
+            static if indexed {
+                let position = const add(mul(div(lane, lit(div(128, bits))), lit(div(128, mul(parts, src)))),
+                                         add(div(mul(add(shl(and(shr(insn_word, 10), index_mask), index_low),
+                                                         and(shr(insn_word, 3), index_low)), bits),
+                                                 mul(parts, src)), top)) : bits<16>;
+                expand sve_dynamic_element(y[reg], position, mul(parts, src)) -> (b);
+            } else {
+                let b = vec_extract(y[reg], lane) : bits<mul(parts, src)>;
+            }
+            static if fp8 {
+                opaque (result) = fp8_dot_add(products, fpcr, fpmr, old, a, b) : bits<bits>;
+            } else {
+                opaque (wide) = bfloat_operation(operation, flags, fpcr, old, a, b) : bits<64>;
+                let result = trunc(wide) : bits<32>;
+            }
+            expand lane_tail(result, old, elements, zero, zero_upper, r[reg]);
+        }
+    }
+    static for reg in {0 .. count} {
+        expand array_write(row[reg], r[reg]);
+    }
+    finish fallthrough;
+}
+
+// MOVA {Zd..}, ZA.D[Wv, off, VGx<count>] (Wv is operand `count`, off
+// insn<7:5>); MOVAZ (`zeroing`) also zeroes the read rows, the bytes above
+// the SVL following SVEZEROUPPER.
+template move_to_vector(count: width, zeroing: width, requirements: width, width: width)
+        @identity("aarch64.sme.array.group") @no_hoist {
+    expand array_begin(requirements, width, count, count, 5, 64) -> (svl, svl_bytes, first, stride, elements, zero, zero_byte, zero_upper);
+    let vector_upper = choose constrained_unpredictable scope instruction_execution key 0x5356455a45524f55 : bits<1>;
+    static for reg in {0 .. count} {
+        expand array_row(reg, first, stride) -> (row[reg], cells[reg]);
+        let z[reg] = read operand reg : bits<2048>;
+    }
+    static for reg in {0 .. count} {
+        let r[reg] = snapshot(z[reg]) : bits<2048>;
+        static for lane in 0 .. 32 {
+            let old = vec_extract(z[reg], lane) : bits<64>;
+            let result = vec_extract(cells[reg], lane) : bits<64>;
+            expand lane_tail(result, old, elements, zero, vector_upper, r[reg]);
+        }
+        static if zeroing {
+            let cleared = snapshot(cells[reg]) : bits<2048>;
+            static for byte in 0 .. 256 {
+                let position = const byte : bits<16>;
+                let clear = cmp ult(position, svl_bytes);
+                let clear = binop or(clear, zero_upper) : bits<1>;
+                let value = vec_extract(cleared, byte) : bits<8>;
+                let value = select(clear, zero_byte, value);
+                let cleared = vec_insert(cleared, value, byte);
+            }
+            let zeroed[reg] = snapshot(cleared) : bits<2048>;
+        }
+    }
+    static for reg in {0 .. count} {
+        let index = snapshot(row[reg]) : bits<8>;
+        write operand reg <- r[reg];
+        static if zeroing {
+            write reg ZA[index] <- zeroed[reg] : bits<2048>;
+        }
+    }
+    finish fallthrough;
+}
+
+// MOVA ZA.D[Wv, off, VGx<count>], {Zn..}.
+template move_to_array(count: width, requirements: width, width: width)
+        @identity("aarch64.sme.array.group") @no_hoist {
+    expand array_begin(requirements, width, count, 0, 0, 64) -> (svl, svl_bytes, first, stride, elements, zero, zero_byte, zero_upper);
+    static for reg in {0 .. count} {
+        expand array_capture(reg, count, 0, first, stride) -> (row[reg], cells[reg], x[reg], y[reg]);
+    }
+    static for reg in {0 .. count} {
+        let r[reg] = snapshot(cells[reg]) : bits<2048>;
+        static for lane in 0 .. 32 {
+            let old = vec_extract(cells[reg], lane) : bits<64>;
+            let result = vec_extract(x[reg], lane) : bits<64>;
+            expand lane_tail(result, old, elements, zero, zero_upper, r[reg]);
+        }
+    }
+    static for reg in {0 .. count} {
+        expand array_write(row[reg], r[reg]);
+    }
+    finish fallthrough;
+}
+
+program ADD_D_X2_MULTI route "ADD.d.x2.multi" = integer_add<add>(2, 64, 2, 195, 8);
+program ADD_D_X2_ARRAY route "ADD.d.x2.array" = integer_add<add>(2, 64, 0, 195, 8);
+program ADD_D_X2_SINGLE route "ADD.d.x2.single" = integer_add<add>(2, 64, 1, 195, 8);
+program ADD_D_X4_MULTI route "ADD.d.x4.multi" = integer_add<add>(4, 64, 4, 195, 8);
+program ADD_D_X4_ARRAY route "ADD.d.x4.array" = integer_add<add>(4, 64, 0, 195, 8);
+program ADD_D_X4_SINGLE route "ADD.d.x4.single" = integer_add<add>(4, 64, 1, 195, 8);
+program ADD_S_X2_MULTI route "ADD.s.x2.multi" = integer_add<add>(2, 32, 2, 67, 8);
+program ADD_S_X2_ARRAY route "ADD.s.x2.array" = integer_add<add>(2, 32, 0, 67, 8);
+program ADD_S_X2_SINGLE route "ADD.s.x2.single" = integer_add<add>(2, 32, 1, 67, 8);
+program ADD_S_X4_MULTI route "ADD.s.x4.multi" = integer_add<add>(4, 32, 4, 67, 8);
+program ADD_S_X4_ARRAY route "ADD.s.x4.array" = integer_add<add>(4, 32, 0, 67, 8);
+program ADD_S_X4_SINGLE route "ADD.s.x4.single" = integer_add<add>(4, 32, 1, 67, 8);
+program BFADD_H_X2_ARRAY route "BFADD.h.x2.array" = bfloat_add(0, 2, 1091, 16);
+program BFADD_H_X4_ARRAY route "BFADD.h.x4.array" = bfloat_add(0, 4, 1091, 16);
+program BFDOT_S_H_X2_MULTI route "BFDOT.s.h.x2.multi" = packed_dot(2, 32, 16, 2, 2, 2, 0, 0, 0, 0, 0, 0, 8259, 16);
+program BFDOT_S_H_X2_INDEXED route "BFDOT.s.h.x2.indexed" = packed_dot(2, 32, 16, 2, 1, 2, 0, 0, 1, 3, 0, 0, 8259, 16);
+program BFDOT_S_H_X2_SINGLE route "BFDOT.s.h.x2.single" = packed_dot(2, 32, 16, 2, 1, 2, 0, 0, 0, 0, 0, 0, 8259, 16);
+program BFDOT_S_H_X4_MULTI route "BFDOT.s.h.x4.multi" = packed_dot(4, 32, 16, 4, 4, 2, 0, 0, 0, 0, 0, 0, 8259, 16);
+program BFDOT_S_H_X4_INDEXED route "BFDOT.s.h.x4.indexed" = packed_dot(4, 32, 16, 4, 1, 2, 0, 0, 1, 3, 0, 0, 8259, 16);
+program BFDOT_S_H_X4_SINGLE route "BFDOT.s.h.x4.single" = packed_dot(4, 32, 16, 4, 1, 2, 0, 0, 0, 0, 0, 0, 8259, 16);
+program BFSUB_H_X2_ARRAY route "BFSUB.h.x2.array" = bfloat_add(1, 2, 1091, 16);
+program BFSUB_H_X4_ARRAY route "BFSUB.h.x4.array" = bfloat_add(1, 4, 1091, 16);
+program BFVDOT_S_H_X2_INDEXED route "BFVDOT.s.h.x2.indexed" = packed_dot(2, 32, 16, 2, 1, 2, 1, 0, 1, 3, 0, 0, 8259, 16);
+program FADD_D_X2_ARRAY route "FADD.d.x2.array" = fp_add<add>(2, 64, 52, 579, 16);
+program FADD_D_X4_ARRAY route "FADD.d.x4.array" = fp_add<add>(4, 64, 52, 579, 16);
+program FADD_H_X2_ARRAY route "FADD.h.x2.array" = fp_add<add>(2, 16, 10, 2115, 16);
+program FADD_H_X4_ARRAY route "FADD.h.x4.array" = fp_add<add>(4, 16, 10, 2115, 16);
+program FADD_S_X2_ARRAY route "FADD.s.x2.array" = fp_add<add>(2, 32, 23, 67, 8);
+program FADD_S_X4_ARRAY route "FADD.s.x4.array" = fp_add<add>(4, 32, 23, 67, 8);
+program FDOT_H_B_X2_MULTI route "FDOT.h.b.x2.multi" = packed_dot(2, 16, 8, 2, 2, 2, 0, 0, 0, 0, 0, 1, 4163, 16);
+program FDOT_H_B_X2_INDEXED route "FDOT.h.b.x2.indexed" = packed_dot(2, 16, 8, 2, 1, 2, 0, 0, 1, 3, 1, 1, 4163, 16);
+program FDOT_H_B_X2_SINGLE route "FDOT.h.b.x2.single" = packed_dot(2, 16, 8, 2, 1, 2, 0, 0, 0, 0, 0, 1, 4163, 16);
+program FDOT_H_B_X4_MULTI route "FDOT.h.b.x4.multi" = packed_dot(4, 16, 8, 4, 4, 2, 0, 0, 0, 0, 0, 1, 4163, 16);
+program FDOT_H_B_X4_INDEXED route "FDOT.h.b.x4.indexed" = packed_dot(4, 16, 8, 4, 1, 2, 0, 0, 1, 3, 1, 1, 4163, 16);
+program FDOT_H_B_X4_SINGLE route "FDOT.h.b.x4.single" = packed_dot(4, 16, 8, 4, 1, 2, 0, 0, 0, 0, 0, 1, 4163, 16);
+program FDOT_S_B_X2_MULTI route "FDOT.s.b.x2.multi" = packed_dot(2, 32, 8, 2, 2, 4, 0, 0, 0, 0, 0, 1, 131139, 32);
+program FDOT_S_B_X2_INDEXED route "FDOT.s.b.x2.indexed" = packed_dot(2, 32, 8, 2, 1, 4, 0, 0, 1, 3, 0, 1, 131139, 32);
+program FDOT_S_B_X2_SINGLE route "FDOT.s.b.x2.single" = packed_dot(2, 32, 8, 2, 1, 4, 0, 0, 0, 0, 0, 1, 131139, 32);
+program FDOT_S_B_X4_MULTI route "FDOT.s.b.x4.multi" = packed_dot(4, 32, 8, 4, 4, 4, 0, 0, 0, 0, 0, 1, 131139, 32);
+program FDOT_S_B_X4_INDEXED route "FDOT.s.b.x4.indexed" = packed_dot(4, 32, 8, 4, 1, 4, 0, 0, 1, 3, 0, 1, 131139, 32);
+program FDOT_S_B_X4_SINGLE route "FDOT.s.b.x4.single" = packed_dot(4, 32, 8, 4, 1, 4, 0, 0, 0, 0, 0, 1, 131139, 32);
+program FDOT_S_H_X2_MULTI route "FDOT.s.h.x2.multi" = fp_dot(2, 2, 0, 0, 67, 8);
+program FDOT_S_H_X2_INDEXED route "FDOT.s.h.x2.indexed" = fp_dot(2, 1, 0, 1, 67, 8);
+program FDOT_S_H_X2_SINGLE route "FDOT.s.h.x2.single" = fp_dot(2, 1, 0, 0, 67, 8);
+program FDOT_S_H_X4_MULTI route "FDOT.s.h.x4.multi" = fp_dot(4, 4, 0, 0, 67, 8);
+program FDOT_S_H_X4_INDEXED route "FDOT.s.h.x4.indexed" = fp_dot(4, 1, 0, 1, 67, 8);
+program FDOT_S_H_X4_SINGLE route "FDOT.s.h.x4.single" = fp_dot(4, 1, 0, 0, 67, 8);
+program FSUB_D_X2_ARRAY route "FSUB.d.x2.array" = fp_add<sub>(2, 64, 52, 579, 16);
+program FSUB_D_X4_ARRAY route "FSUB.d.x4.array" = fp_add<sub>(4, 64, 52, 579, 16);
+program FSUB_H_X2_ARRAY route "FSUB.h.x2.array" = fp_add<sub>(2, 16, 10, 2115, 16);
+program FSUB_H_X4_ARRAY route "FSUB.h.x4.array" = fp_add<sub>(4, 16, 10, 2115, 16);
+program FSUB_S_X2_ARRAY route "FSUB.s.x2.array" = fp_add<sub>(2, 32, 23, 67, 8);
+program FSUB_S_X4_ARRAY route "FSUB.s.x4.array" = fp_add<sub>(4, 32, 23, 67, 8);
+program FVDOT_H_B_X2_INDEXED route "FVDOT.h.b.x2.indexed" = packed_dot(2, 16, 8, 2, 1, 2, 1, 0, 1, 3, 1, 1, 4163, 16);
+program FVDOT_S_H_X2_INDEXED route "FVDOT.s.h.x2.indexed" = fp_dot(2, 1, 1, 1, 67, 8);
+program FVDOTB_S_B_X4_INDEXED route "FVDOTB.s.b.x4.indexed" = packed_dot(4, 32, 8, 2, 1, 2, 1, 0, 1, 1, 1, 1, 131139, 32);
+program FVDOTT_S_B_X4_INDEXED route "FVDOTT.s.b.x4.indexed" = packed_dot(4, 32, 8, 2, 1, 2, 1, 1, 1, 1, 1, 1, 131139, 32);
+program MOVA_VECTOR_X2 route "MOVA.vector.x2" = move_to_vector(2, 0, 67, 8);
+program MOVA_VECTOR_X4 route "MOVA.vector.x4" = move_to_vector(4, 0, 67, 8);
+program MOVA_ARRAY_X2 route "MOVA.array.x2" = move_to_array(2, 67, 8);
+program MOVA_ARRAY_X4 route "MOVA.array.x4" = move_to_array(4, 67, 8);
+program MOVAZ_VECTOR_X2 route "MOVAZ.vector.x2" = move_to_vector(2, 1, 99, 8);
+program MOVAZ_VECTOR_X4 route "MOVAZ.vector.x4" = move_to_vector(4, 1, 99, 8);
+program SDOT_D_H_X2_MULTI route "SDOT.d.h.x2.multi" = integer_dot(2, 64, 16, 2, 0, 0, 1, 1, 195, 8);
+program SDOT_D_H_X2_INDEXED route "SDOT.d.h.x2.indexed" = integer_dot(2, 64, 16, 1, 0, 1, 1, 1, 195, 8);
+program SDOT_D_H_X2_SINGLE route "SDOT.d.h.x2.single" = integer_dot(2, 64, 16, 1, 0, 0, 1, 1, 195, 8);
+program SDOT_D_H_X4_MULTI route "SDOT.d.h.x4.multi" = integer_dot(4, 64, 16, 4, 0, 0, 1, 1, 195, 8);
+program SDOT_D_H_X4_INDEXED route "SDOT.d.h.x4.indexed" = integer_dot(4, 64, 16, 1, 0, 1, 1, 1, 195, 8);
+program SDOT_D_H_X4_SINGLE route "SDOT.d.h.x4.single" = integer_dot(4, 64, 16, 1, 0, 0, 1, 1, 195, 8);
+program SDOT_S_B_X2_MULTI route "SDOT.s.b.x2.multi" = integer_dot(2, 32, 8, 2, 0, 0, 1, 1, 67, 8);
+program SDOT_S_B_X2_INDEXED route "SDOT.s.b.x2.indexed" = integer_dot(2, 32, 8, 1, 0, 1, 1, 1, 67, 8);
+program SDOT_S_B_X2_SINGLE route "SDOT.s.b.x2.single" = integer_dot(2, 32, 8, 1, 0, 0, 1, 1, 67, 8);
+program SDOT_S_B_X4_MULTI route "SDOT.s.b.x4.multi" = integer_dot(4, 32, 8, 4, 0, 0, 1, 1, 67, 8);
+program SDOT_S_B_X4_INDEXED route "SDOT.s.b.x4.indexed" = integer_dot(4, 32, 8, 1, 0, 1, 1, 1, 67, 8);
+program SDOT_S_B_X4_SINGLE route "SDOT.s.b.x4.single" = integer_dot(4, 32, 8, 1, 0, 0, 1, 1, 67, 8);
+program SDOT_S_H_X2_MULTI route "SDOT.s.h.x2.multi" = integer_dot(2, 32, 16, 2, 0, 0, 1, 1, 67, 8);
+program SDOT_S_H_X2_INDEXED route "SDOT.s.h.x2.indexed" = integer_dot(2, 32, 16, 1, 0, 1, 1, 1, 67, 8);
+program SDOT_S_H_X2_SINGLE route "SDOT.s.h.x2.single" = integer_dot(2, 32, 16, 1, 0, 0, 1, 1, 67, 8);
+program SDOT_S_H_X4_MULTI route "SDOT.s.h.x4.multi" = integer_dot(4, 32, 16, 4, 0, 0, 1, 1, 67, 8);
+program SDOT_S_H_X4_INDEXED route "SDOT.s.h.x4.indexed" = integer_dot(4, 32, 16, 1, 0, 1, 1, 1, 67, 8);
+program SDOT_S_H_X4_SINGLE route "SDOT.s.h.x4.single" = integer_dot(4, 32, 16, 1, 0, 0, 1, 1, 67, 8);
+program SUB_D_X2_MULTI route "SUB.d.x2.multi" = integer_add<sub>(2, 64, 2, 195, 8);
+program SUB_D_X2_ARRAY route "SUB.d.x2.array" = integer_add<sub>(2, 64, 0, 195, 8);
+program SUB_D_X2_SINGLE route "SUB.d.x2.single" = integer_add<sub>(2, 64, 1, 195, 8);
+program SUB_D_X4_MULTI route "SUB.d.x4.multi" = integer_add<sub>(4, 64, 4, 195, 8);
+program SUB_D_X4_ARRAY route "SUB.d.x4.array" = integer_add<sub>(4, 64, 0, 195, 8);
+program SUB_D_X4_SINGLE route "SUB.d.x4.single" = integer_add<sub>(4, 64, 1, 195, 8);
+program SUB_S_X2_MULTI route "SUB.s.x2.multi" = integer_add<sub>(2, 32, 2, 67, 8);
+program SUB_S_X2_ARRAY route "SUB.s.x2.array" = integer_add<sub>(2, 32, 0, 67, 8);
+program SUB_S_X2_SINGLE route "SUB.s.x2.single" = integer_add<sub>(2, 32, 1, 67, 8);
+program SUB_S_X4_MULTI route "SUB.s.x4.multi" = integer_add<sub>(4, 32, 4, 67, 8);
+program SUB_S_X4_ARRAY route "SUB.s.x4.array" = integer_add<sub>(4, 32, 0, 67, 8);
+program SUB_S_X4_SINGLE route "SUB.s.x4.single" = integer_add<sub>(4, 32, 1, 67, 8);
+program SUDOT_S_B_X2_INDEXED route "SUDOT.s.b.x2.indexed" = integer_dot(2, 32, 8, 1, 0, 1, 1, 0, 67, 8);
+program SUDOT_S_B_X2_SINGLE route "SUDOT.s.b.x2.single" = integer_dot(2, 32, 8, 1, 0, 0, 1, 0, 67, 8);
+program SUDOT_S_B_X4_INDEXED route "SUDOT.s.b.x4.indexed" = integer_dot(4, 32, 8, 1, 0, 1, 1, 0, 67, 8);
+program SUDOT_S_B_X4_SINGLE route "SUDOT.s.b.x4.single" = integer_dot(4, 32, 8, 1, 0, 0, 1, 0, 67, 8);
+program SUVDOT_S_B_X4_INDEXED route "SUVDOT.s.b.x4.indexed" = integer_dot(4, 32, 8, 1, 1, 1, 1, 0, 67, 8);
+program SVDOT_D_H_X4_INDEXED route "SVDOT.d.h.x4.indexed" = integer_dot(4, 64, 16, 1, 1, 1, 1, 1, 195, 8);
+program SVDOT_S_B_X4_INDEXED route "SVDOT.s.b.x4.indexed" = integer_dot(4, 32, 8, 1, 1, 1, 1, 1, 67, 8);
+program SVDOT_S_H_X2_INDEXED route "SVDOT.s.h.x2.indexed" = integer_dot(2, 32, 16, 1, 1, 1, 1, 1, 67, 8);
+program UDOT_D_H_X2_MULTI route "UDOT.d.h.x2.multi" = integer_dot(2, 64, 16, 2, 0, 0, 0, 0, 195, 8);
+program UDOT_D_H_X2_INDEXED route "UDOT.d.h.x2.indexed" = integer_dot(2, 64, 16, 1, 0, 1, 0, 0, 195, 8);
+program UDOT_D_H_X2_SINGLE route "UDOT.d.h.x2.single" = integer_dot(2, 64, 16, 1, 0, 0, 0, 0, 195, 8);
+program UDOT_D_H_X4_MULTI route "UDOT.d.h.x4.multi" = integer_dot(4, 64, 16, 4, 0, 0, 0, 0, 195, 8);
+program UDOT_D_H_X4_INDEXED route "UDOT.d.h.x4.indexed" = integer_dot(4, 64, 16, 1, 0, 1, 0, 0, 195, 8);
+program UDOT_D_H_X4_SINGLE route "UDOT.d.h.x4.single" = integer_dot(4, 64, 16, 1, 0, 0, 0, 0, 195, 8);
+program UDOT_S_B_X2_MULTI route "UDOT.s.b.x2.multi" = integer_dot(2, 32, 8, 2, 0, 0, 0, 0, 67, 8);
+program UDOT_S_B_X2_INDEXED route "UDOT.s.b.x2.indexed" = integer_dot(2, 32, 8, 1, 0, 1, 0, 0, 67, 8);
+program UDOT_S_B_X2_SINGLE route "UDOT.s.b.x2.single" = integer_dot(2, 32, 8, 1, 0, 0, 0, 0, 67, 8);
+program UDOT_S_B_X4_MULTI route "UDOT.s.b.x4.multi" = integer_dot(4, 32, 8, 4, 0, 0, 0, 0, 67, 8);
+program UDOT_S_B_X4_INDEXED route "UDOT.s.b.x4.indexed" = integer_dot(4, 32, 8, 1, 0, 1, 0, 0, 67, 8);
+program UDOT_S_B_X4_SINGLE route "UDOT.s.b.x4.single" = integer_dot(4, 32, 8, 1, 0, 0, 0, 0, 67, 8);
+program UDOT_S_H_X2_MULTI route "UDOT.s.h.x2.multi" = integer_dot(2, 32, 16, 2, 0, 0, 0, 0, 67, 8);
+program UDOT_S_H_X2_INDEXED route "UDOT.s.h.x2.indexed" = integer_dot(2, 32, 16, 1, 0, 1, 0, 0, 67, 8);
+program UDOT_S_H_X2_SINGLE route "UDOT.s.h.x2.single" = integer_dot(2, 32, 16, 1, 0, 0, 0, 0, 67, 8);
+program UDOT_S_H_X4_MULTI route "UDOT.s.h.x4.multi" = integer_dot(4, 32, 16, 4, 0, 0, 0, 0, 67, 8);
+program UDOT_S_H_X4_INDEXED route "UDOT.s.h.x4.indexed" = integer_dot(4, 32, 16, 1, 0, 1, 0, 0, 67, 8);
+program UDOT_S_H_X4_SINGLE route "UDOT.s.h.x4.single" = integer_dot(4, 32, 16, 1, 0, 0, 0, 0, 67, 8);
+program USDOT_S_B_X2_MULTI route "USDOT.s.b.x2.multi" = integer_dot(2, 32, 8, 2, 0, 0, 0, 1, 67, 8);
+program USDOT_S_B_X2_INDEXED route "USDOT.s.b.x2.indexed" = integer_dot(2, 32, 8, 1, 0, 1, 0, 1, 67, 8);
+program USDOT_S_B_X2_SINGLE route "USDOT.s.b.x2.single" = integer_dot(2, 32, 8, 1, 0, 0, 0, 1, 67, 8);
+program USDOT_S_B_X4_MULTI route "USDOT.s.b.x4.multi" = integer_dot(4, 32, 8, 4, 0, 0, 0, 1, 67, 8);
+program USDOT_S_B_X4_INDEXED route "USDOT.s.b.x4.indexed" = integer_dot(4, 32, 8, 1, 0, 1, 0, 1, 67, 8);
+program USDOT_S_B_X4_SINGLE route "USDOT.s.b.x4.single" = integer_dot(4, 32, 8, 1, 0, 0, 0, 1, 67, 8);
+program USVDOT_S_B_X4_INDEXED route "USVDOT.s.b.x4.indexed" = integer_dot(4, 32, 8, 1, 1, 1, 0, 1, 67, 8);
+program UVDOT_D_H_X4_INDEXED route "UVDOT.d.h.x4.indexed" = integer_dot(4, 64, 16, 1, 1, 1, 0, 0, 195, 8);
+program UVDOT_S_B_X4_INDEXED route "UVDOT.s.b.x4.indexed" = integer_dot(4, 32, 8, 1, 1, 1, 0, 0, 67, 8);
+program UVDOT_S_H_X2_INDEXED route "UVDOT.s.h.x2.indexed" = integer_dot(2, 32, 16, 1, 1, 1, 0, 0, 67, 8);

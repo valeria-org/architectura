@@ -1,0 +1,46 @@
+language asem 1.0;
+module arm64.neon_shift_narrow;
+
+// SHRN/RSHRN{2} Vd.<Tn>, Vn.<Tw>, #shift: shift each 2*elem_bits source lane
+// right and keep its low half. The add of the rounding constant happens one bit
+// wider than the source lane so a carry out of a maximal source survives the
+// shift. Low forms start from zero (clearing the high half of Vd); `2` forms
+// start from the old Vd, keep its low half and fill the high half.
+fragment shift_narrow(src: value, result: value, count: const, base: const, rounding: const) {
+    let shift = const imm_of_operand(2) : bits<add(shl(elem_bits, 1), 1)>;
+    let round = const rounding : bits<add(shl(elem_bits, 1), 1)>;
+    static for lane in 0 .. count {
+        let value = vec_extract(src, lane) : bits<shl(elem_bits, 1)>;
+        let widened = zext(value) : bits<add(shl(elem_bits, 1), 1)>;
+        let rounded = binop add(widened, round) : bits<add(shl(elem_bits, 1), 1)>;
+        let shifted = binop lshr(rounded, shift) : bits<add(shl(elem_bits, 1), 1)>;
+        let narrow = trunc(shifted) : bits<elem_bits>;
+        let result = vec_insert(result, narrow, add(lane, base));
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+pattern SHRN {
+    let src = read operand 1 : bits<operand_width(1)>;
+    let result = const 0 : bits<operand_width(0)>;
+    expand shift_narrow(src, result, lane_count, 0, 0);
+}
+
+pattern RSHRN {
+    let src = read operand 1 : bits<operand_width(1)>;
+    let result = const 0 : bits<operand_width(0)>;
+    expand shift_narrow(src, result, lane_count, 0, shl(1, sub(imm_of_operand(2), 1)));
+}
+
+pattern SHRN2 {
+    let src = read operand 1 : bits<operand_width(1)>;
+    let result = read operand 0 : bits<operand_width(0)>;
+    expand shift_narrow(src, result, shr(lane_count, 1), shr(lane_count, 1), 0);
+}
+
+pattern RSHRN2 {
+    let src = read operand 1 : bits<operand_width(1)>;
+    let result = read operand 0 : bits<operand_width(0)>;
+    expand shift_narrow(src, result, shr(lane_count, 1), shr(lane_count, 1), shl(1, sub(imm_of_operand(2), 1)));
+}

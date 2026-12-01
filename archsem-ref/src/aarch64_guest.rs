@@ -1,0 +1,1840 @@
+//! Executable guest memory services shared by the reference and C ABI machines.
+//! The caller supplies resolved access policy; the underlying memory environment
+//! remains responsible for translation, permission checks and architectural faults.
+use crate::{
+    BitVector, EnvironmentError, MemoryDelta, MemoryEnvironment, OpaqueInvocation, OpaqueResult,
+    StateDelta,
+};
+use crate::{RegisterDelta, RegisterEnvironment};
+use archsem_arm64::tindex::{PrepareError, TIndexState, Transition, TransitionKind};
+use archsem_core::{AddrSpace, MayFaultPolicy, MemoryAccessRequest, MemoryEndian, MemoryOrdering};
+use std::collections::BTreeMap;
+/// Services whose behavior belongs to an OS or vendor guest receive the same
+/// register/memory/choice surfaces as built-in services. They return an exact
+/// mutation report, including mutations preceding an architectural exception.
+pub trait GuestEnvironment:
+    MemoryEnvironment + RegisterEnvironment + crate::ChoiceEnvironment
+{
+}
+impl<E: MemoryEnvironment + RegisterEnvironment + crate::ChoiceEnvironment> GuestEnvironment for E {}
+pub type ExtensionService = fn(
+    &mut Vec<u8>,
+    &mut dyn GuestEnvironment,
+    OpaqueInvocation<'_>,
+) -> Result<OpaqueResult, EnvironmentError>;
+#[derive(Clone, Debug)]
+pub struct ExtensionBinding {
+    pub inputs: Vec<u16>,
+    pub outputs: Vec<u16>,
+    pub max_mutations: usize,
+    pub state: Vec<u8>,
+    pub execute: ExtensionService,
+}
+
+/// Allocation tags have a separate byte plane, indexed by the aligned logical
+/// granule address. Each byte contains one four-bit allocation tag.
+pub const ALLOCATION_TAG_SPACE: AddrSpace = AddrSpace::Vendor(0xa64);
+
+#[derive(Clone, Debug)]
+pub struct MemoryPolicy {
+    pub endian: MemoryEndian,
+    pub enforce_sp_alignment: bool,
+    pub enforce_zt_alignment: bool,
+    /// Address mask selected after resolving TBI and the guest address regime.
+    pub address_mask: u64,
+    pub mops: Option<archsem_arm64::mops::StagePolicy>,
+}
+impl MemoryPolicy {
+    pub fn validate(&self) -> Result<(), EnvironmentError> {
+        if !matches!(self.endian, MemoryEndian::Little | MemoryEndian::Big) {
+            return Err(EnvironmentError::unsupported(
+                "AArch64 memory policy",
+                "unresolved endianness",
+            ));
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, Default)]
+pub struct State {
+    pub memory: Option<MemoryPolicy>,
+    pub tindex: Option<TIndexPolicy>,
+    pub atomic: Option<AtomicPolicy>,
+    pub mte: Option<MtePolicy>,
+    pub ls64: Option<Ls64Policy>,
+    /// Caller-supplied architectural trees for lengths whose topology is not
+    /// established by the published power-of-two FPReduce helper.
+    pub reduction_plans: BTreeMap<(u16, u16), archsem_arm64::sve_fp_reduce::ReductionPlan>,
+    pub quad_reduction_plans: BTreeMap<u16, [u32; 16]>,
+    pub aes_key_indices: BTreeMap<(u16, u16, u8), u16>,
+    /// Exact identity/revision bindings for system, PAUTH, GXF, permission and
+    /// device policies owned by the embedding guest. No wildcard admission.
+    pub extensions: BTreeMap<(String, u32), ExtensionBinding>,
+    lease: Option<Lease>,
+    deferred_mops_fault: Option<(u64, EnvironmentError)>,
+    next_token: u64,
+}
+/// Resolved device response: whether data transfers and the returned status.
+pub type Ls64Response = fn(u32, u64) -> Result<(bool, u64), EnvironmentError>;
+#[derive(Clone, Debug)]
+pub struct Ls64Policy {
+    pub implemented: bool,
+    pub status_implemented: bool,
+    pub accdata_implemented: bool,
+    pub accdata: u64,
+    /// Resolve region support and device response before a status store. The
+    /// bool selects whether this concrete outcome transfers the supplied data.
+    pub response: Option<Ls64Response>,
+}
+#[derive(Clone, Debug)]
+pub struct MtePolicy {
+    pub enabled: bool,
+    pub current_el: u8,
+    pub exclude: u16,
+    pub rrnd: bool,
+    pub seed: u16,
+    pub tag: u8,
+    /// GMID/DCZID sizes expressed as bytes, resolved from their BS fields.
+    pub gmid_bytes: u16,
+    pub dczid_bytes: u16,
+}
+fn nonexcluded(mut tag: u8, mut offset: u8, exclude: u16) -> u8 {
+    if exclude == u16::MAX {
+        return 0;
+    }
+    if offset == 0 {
+        while exclude & (1 << tag) != 0 {
+            tag = (tag + 1) & 15;
+        }
+    }
+    while offset != 0 {
+        offset -= 1;
+        tag = (tag + 1) & 15;
+        while exclude & (1 << tag) != 0 {
+            tag = (tag + 1) & 15;
+        }
+    }
+    tag
+}
+/// A single-agent atomic oracle. Selecting this asserts that no other agent
+/// observes or mutates its byte image during prepare/finish. Multi-agent guests
+/// must supply an adapter that holds their actual shareability-domain lock.
+#[derive(Clone, Debug)]
+pub struct AtomicPolicy {
+    pub single_agent: bool,
+    pub the: bool,
+    pub d128: bool,
+    pub lsfe: bool,
+    pub protection_enabled: bool,
+    pub write_failed_cas: bool,
+    pub rcwmask: [u64; 2],
+    pub rcwsmask: [u64; 2],
+}
+#[derive(Clone, Debug)]
+struct Lease {
+    word: u32,
+    address: u64,
+    bits: u16,
+    token: u64,
+}
+/// Resolved transitions keyed by kind, old index and target index. Successful
+/// entries contain the permission and speculation-barrier decisions.
+pub type TIndexTable = BTreeMap<(TransitionKind, u8, u8), Result<(bool, bool), EnvironmentError>>;
+/// Resolved TTT entries can include the exact memory fault from a guest table
+/// lookup. Missing entries refuse execution; they never imply permission.
+#[derive(Clone, Debug)]
+pub struct TIndexPolicy {
+    pub state: TIndexState,
+    pub table: TIndexTable,
+    pub enter_vector: u64,
+    prepared: Option<Transition>,
+}
+impl TIndexPolicy {
+    pub fn new(state: TIndexState, enter_vector: u64) -> Self {
+        Self {
+            state,
+            table: BTreeMap::new(),
+            enter_vector,
+            prepared: None,
+        }
+    }
+}
+fn write<E: RegisterEnvironment>(
+    env: &mut E,
+    delta: &mut StateDelta,
+    cid: u32,
+    bits: u16,
+    value: u64,
+) -> Result<(), EnvironmentError> {
+    let register = archsem_arm64::regmap::system(cid, bits);
+    let previous = env.read_register(register).ok();
+    let value = bv(value, bits);
+    let policy = archsem_core::RegisterWritePolicy::Default;
+    env.write_register(register, &value, policy)?;
+    delta.registers.push(RegisterDelta {
+        register,
+        previous,
+        value,
+        policy,
+    });
+    Ok(())
+}
+fn bv(n: u64, bits: u16) -> BitVector {
+    BitVector::from_u64(n, bits).expect("validated guest width")
+}
+fn fault(name: &'static str, trigger: archsem_core::FaultTrigger) -> EnvironmentError {
+    EnvironmentError::architectural_fault(archsem_core::FaultKind::new(
+        name,
+        trigger,
+        archsem_core::FaultClass::Fault,
+    ))
+}
+fn undef() -> EnvironmentError {
+    EnvironmentError::architectural_fault(archsem_arm64::programs::AARCH64_UNDEFINED_INSTRUCTION)
+}
+fn binding(
+    error: archsem_arm64::guest::BindingError,
+    b: &archsem_arm64::guest::Bindings,
+) -> EnvironmentError {
+    b.fault(&error)
+        .map(EnvironmentError::architectural_fault)
+        .unwrap_or_else(|| {
+            EnvironmentError::unsupported("AArch64 access policy", error.to_string())
+        })
+}
+fn request(
+    space: AddrSpace,
+    bits: u16,
+    endian: MemoryEndian,
+    ordering: MemoryOrdering,
+) -> MemoryAccessRequest {
+    let mut r = MemoryAccessRequest::new(space, 64, bits, 8, endian);
+    r.ordering = ordering;
+    r.may_fault = MayFaultPolicy::MayFault;
+    if space == ALLOCATION_TAG_SPACE {
+        r.class = archsem_core::MemoryAccessClass::Tag;
+    }
+    r
+}
+
+fn store<E: MemoryEnvironment>(
+    env: &mut E,
+    delta: &mut StateDelta,
+    address: u64,
+    value: BitVector,
+    r: MemoryAccessRequest,
+) -> Result<(), EnvironmentError> {
+    let address = bv(address, 64);
+    let previous = env.store_memory(&address, &value, &r)?;
+    delta.memory.push(MemoryDelta {
+        address,
+        request: r,
+        previous,
+        value,
+    });
+    Ok(())
+}
+fn contract(
+    i: OpaqueInvocation<'_>,
+    inputs: &[u16],
+    outputs: &[u16],
+) -> Result<(), EnvironmentError> {
+    if i.arguments.len() != inputs.len()
+        || i.arguments
+            .iter()
+            .zip(inputs)
+            .any(|(v, &bits)| v.bits() != bits)
+        || i.descriptor
+            .outputs
+            .iter()
+            .map(|v| v.bits)
+            .ne(outputs.iter().copied())
+    {
+        return Err(EnvironmentError::unsupported(
+            "AArch64 guest service",
+            "contract mismatch",
+        ));
+    }
+    Ok(())
+}
+impl State {
+    /// Maximum mutations, checked before entering a service. Limits are exact
+    /// for single accesses and conservative for the configured MOPS quota.
+    pub fn effect_bound(&self, i: OpaqueInvocation<'_>) -> Option<usize> {
+        if let Some(binding) = self.extensions.get(&(
+            i.descriptor.identity.name.clone(),
+            i.descriptor.identity.revision,
+        )) {
+            return Some(binding.max_mutations);
+        }
+        if matches!(
+            i.descriptor.identity.name.as_str(),
+            "aarch64.sve.fp.reduction.plan"
+                | "aarch64.sve.fp.quad.reduction.plan"
+                | "aarch64.sve.aes2.key_index"
+        ) {
+            return Some(0);
+        }
+        if self.mte.is_some() {
+            match i.descriptor.identity.name.as_str() {
+                "aarch64.mte.access" | "aarch64.mte.tag.controls" => return Some(0),
+                "aarch64.mte.choose_tag_or_zero" => return Some(2),
+                _ => {}
+            }
+        }
+        if self.tindex.is_some() {
+            match i.descriptor.identity.name.as_str() {
+                "aarch64.tindex.prepare" | "aarch64.tindex.synchronize" => return Some(0),
+                "aarch64.tindex.commit" => return Some(1),
+                "aarch64.tindex.enter" => return Some(3),
+                _ => {}
+            }
+        }
+        self.memory.as_ref()?;
+        if self.ls64.is_some() {
+            match i.descriptor.identity.name.as_str() {
+                "aarch64.ls64.controls" | "aarch64.ls64.load" => return Some(0),
+                "aarch64.ls64.store" | "aarch64.ls64.store_status" => return Some(1),
+                _ => {}
+            }
+        }
+        if self.mte.is_some() {
+            match i.descriptor.identity.name.as_str() {
+                "aarch64.mte.memory.setup"
+                | "aarch64.mte.address_increment"
+                | "aarch64.mte.tag.read" => return Some(0),
+                "aarch64.mte.tag.write"
+                | "aarch64.mte.data.write128"
+                | "aarch64.mte.data.write256" => return Some(1),
+                _ => {}
+            }
+        }
+        if self.atomic.is_some() {
+            match i.descriptor.identity.name.as_str() {
+                "aarch64.lsfe.controls" | "aarch64.lsfe.prepare" | "aarch64.rcw.prepare" => {
+                    return Some(0)
+                }
+                "aarch64.lsfe.finish" | "aarch64.rcw.finish" => return Some(1),
+                _ => {}
+            }
+        }
+        Some(match i.descriptor.identity.name.as_str() {
+            "aarch64.decoder_extension.memory.prepare"
+            | "aarch64.decoder_extension.memory.load"
+            | "aarch64.mops.controls"
+            | "aarch64.mops.stage_quota"
+            | "aarch64.mops.deferred_abort" => 0,
+            "aarch64.decoder_extension.memory.store" => 1,
+            "aarch64.lscp.setup" | "aarch64.lscp.load" => 0,
+            "aarch64.lscp.store" => 16,
+            "aarch64.mops.memory_stage" => {
+                let quota = i.arguments.get(6)?.low_u64();
+                usize::try_from(quota.checked_add(quota / 16)?).ok()?
+            }
+            _ => return None,
+        })
+    }
+    pub fn invoke<E: MemoryEnvironment + RegisterEnvironment + crate::ChoiceEnvironment>(
+        &mut self,
+        env: &mut E,
+        b: &archsem_arm64::guest::Bindings,
+        i: OpaqueInvocation<'_>,
+    ) -> Result<Option<OpaqueResult>, EnvironmentError> {
+        if self.effect_bound(i).is_none() {
+            return Ok(None);
+        }
+        if let Some(binding) = self.extensions.get_mut(&(
+            i.descriptor.identity.name.clone(),
+            i.descriptor.identity.revision,
+        )) {
+            contract(i, &binding.inputs, &binding.outputs)?;
+            return (binding.execute)(&mut binding.state, env, i).map(Some);
+        }
+        if i.descriptor.identity.revision != 0 {
+            return Err(EnvironmentError::unsupported(
+                "AArch64 guest service",
+                "unsupported revision",
+            ));
+        }
+        if matches!(
+            i.descriptor.identity.name.as_str(),
+            "aarch64.sve.fp.reduction.plan"
+                | "aarch64.sve.fp.quad.reduction.plan"
+                | "aarch64.sve.aes2.key_index"
+        ) {
+            let output = self.topology(i)?;
+            return Ok(Some(OpaqueResult {
+                outputs: vec![output],
+                effects: Some(StateDelta::default()),
+                fault: None,
+            }));
+        }
+        if i.descriptor.identity.name.starts_with("aarch64.tindex.") {
+            return self.transition(env, i).map(Some);
+        }
+        if i.descriptor.identity.name.starts_with("aarch64.mte.") {
+            return self.mte_service(env, b, i).map(Some);
+        }
+        if i.descriptor.identity.name.starts_with("aarch64.ls64.") {
+            return self.ls64_service(env, i).map(Some);
+        }
+        if i.descriptor.identity.name.starts_with("aarch64.rcw.")
+            || i.descriptor.identity.name.starts_with("aarch64.lsfe.")
+        {
+            return self.atomic_service(env, b, i).map(Some);
+        }
+        let p = self.memory.as_ref().unwrap().clone();
+        p.validate()?;
+        let mut delta = StateDelta::default();
+        let args = i
+            .arguments
+            .iter()
+            .map(BitVector::low_u64)
+            .collect::<Vec<_>>();
+        let name = i.descriptor.identity.name.as_str();
+        let run = (|| -> Result<Vec<BitVector>, EnvironmentError> {
+            match name {
+                "aarch64.lscp.setup" => {
+                    contract(i, &[32, 64, 64], &[64, 64, 64])?;
+                    if !b.has_feature("LSCP") {
+                        return Err(undef());
+                    }
+                    let word = args[0] as u32;
+                    let load = archsem_arm64::guest::lscp_word(word).ok_or_else(undef)?;
+                    if args[2] != 0 {
+                        return Err(undef());
+                    }
+                    if load && word & 31 == word >> 16 & 31 {
+                        return Err(undef());
+                    }
+                    if word >> 5 & 31 == 31 && p.enforce_sp_alignment && args[1] & 15 != 0 {
+                        return Err(fault(
+                            "aarch64.sp.alignment",
+                            archsem_core::FaultTrigger::Alignment,
+                        ));
+                    }
+                    let descriptor = 2 | u64::from(p.endian == MemoryEndian::Big);
+                    Ok(vec![
+                        bv(args[1] & p.address_mask, 64),
+                        bv(descriptor, 64),
+                        bv(args[1], 64),
+                    ])
+                }
+                "aarch64.lscp.load" | "aarch64.lscp.store" => {
+                    let load = name.ends_with(".load");
+                    contract(i, &[1, 64, 64, 128], if load { &[128] } else { &[] })?;
+                    if args[0] == 0 {
+                        return Ok(if load {
+                            vec![BitVector::zero(128).unwrap()]
+                        } else {
+                            vec![]
+                        });
+                    }
+                    let ordering = match &i.descriptor.memory {
+                        archsem_core::OpaqueMemoryBehavior::Events(events) => events
+                            .first()
+                            .map_or(MemoryOrdering::Unknown, |event| event.ordering),
+                        _ => MemoryOrdering::Unknown,
+                    };
+                    let r = request(AddrSpace::Data, 128, p.endian, ordering);
+                    if load {
+                        Ok(vec![env.load_memory(&bv(args[1] & p.address_mask, 64), &r)?])
+                    } else {
+                        // The pair is non-atomic. Byte events retain all stores
+                        // completed before a later architectural access fault.
+                        for n in 0..16 {
+                            let index = if p.endian == MemoryEndian::Big {
+                                15 - n
+                            } else {
+                                n
+                            };
+                            let value =
+                                i.arguments[3].extract_range(index * 8, 8).map_err(|e| {
+                                    EnvironmentError::failure("LSCP pair", e.to_string())
+                                })?;
+                            store(
+                                env,
+                                &mut delta,
+                                args[1].wrapping_add(u64::from(n)) & p.address_mask,
+                                value,
+                                request(AddrSpace::Data, 8, MemoryEndian::Little, ordering),
+                            )?;
+                        }
+                        Ok(vec![])
+                    }
+                }
+                "aarch64.decoder_extension.memory.prepare" => {
+                    contract(i, &[32, 64, 1, 1], &[64])?;
+                    let word = args[0] as u32;
+                    match archsem_arm64::decoder_extensions::Form::decode(word).ok_or_else(undef)? {
+                        archsem_arm64::decoder_extensions::Form::Table { .. } => {
+                            use archsem_arm64::sme_storage::{
+                                REQUIRE_SME2, REQUIRE_ZA, REQUIRE_ZT0,
+                            };
+                            b.storage
+                                .resolve(
+                                    REQUIRE_SME2 | REQUIRE_ZT0 | REQUIRE_ZA,
+                                    args[2] != 0,
+                                    args[3] != 0,
+                                )
+                                .map_err(|e| {
+                                    binding(archsem_arm64::guest::BindingError::Storage(e), b)
+                                })?;
+                            if p.enforce_zt_alignment && args[1] & 15 != 0 {
+                                return Err(fault(
+                                    "aarch64.zt.alignment",
+                                    archsem_core::FaultTrigger::Alignment,
+                                ));
+                            }
+                        }
+                        archsem_arm64::decoder_extensions::Form::Lane { .. } => {
+                            if !b.has_feature("LRCPC3") {
+                                return Err(undef());
+                            }
+                            b.check_simd_access().map_err(|e| binding(e, b))?;
+                        }
+                    }
+                    if word >> 5 & 31 == 31 && p.enforce_sp_alignment && args[1] & 15 != 0 {
+                        return Err(fault(
+                            "aarch64.sp.alignment",
+                            archsem_core::FaultTrigger::Alignment,
+                        ));
+                    }
+                    Ok(vec![bv(args[1] & p.address_mask, 64)])
+                }
+                "aarch64.decoder_extension.memory.load"
+                | "aarch64.decoder_extension.memory.store" => {
+                    let f = archsem_arm64::decoder_extensions::Form::decode(
+                        args.first().copied().unwrap_or(0) as u32,
+                    )
+                    .ok_or_else(undef)?;
+                    let (load, bits, ordering) = match f {
+                        archsem_arm64::decoder_extensions::Form::Table { load } => {
+                            (load, 8, MemoryOrdering::Unordered)
+                        }
+                        archsem_arm64::decoder_extensions::Form::Lane { load, .. } => (
+                            load,
+                            64,
+                            if load {
+                                MemoryOrdering::AcquirePerLocation
+                            } else {
+                                MemoryOrdering::Release
+                            },
+                        ),
+                    };
+                    contract(
+                        i,
+                        &[32, 64, 64, bits],
+                        if load {
+                            std::slice::from_ref(&bits)
+                        } else {
+                            &[]
+                        },
+                    )?;
+                    if load != name.ends_with(".load") {
+                        return Err(undef());
+                    }
+                    let address = args[1].wrapping_add(args[2]) & p.address_mask;
+                    let r = request(
+                        AddrSpace::Data,
+                        bits,
+                        if bits == 8 {
+                            MemoryEndian::Little
+                        } else {
+                            p.endian
+                        },
+                        ordering,
+                    );
+                    if load {
+                        Ok(vec![env.load_memory(&bv(address, 64), &r)?])
+                    } else {
+                        store(env, &mut delta, address, i.arguments[3].clone(), r)?;
+                        Ok(vec![])
+                    }
+                }
+                "aarch64.mops.controls" => {
+                    contract(i, &[32], &[64, 64, 64])?;
+                    if !b.has_feature("MOPS") {
+                        return Err(undef());
+                    }
+                    let policy = p.mops.ok_or_else(|| {
+                        EnvironmentError::unsupported("MOPS", "missing stage policy")
+                    })?;
+                    let (kind, _) = archsem_arm64::mops::decoded_kind_stage(args[0] as u32)
+                        .ok_or_else(undef)?;
+                    if kind >= 3 && !b.has_feature("MTE") || kind == 4 && !b.has_feature("MOPS_GO")
+                    {
+                        return Err(undef());
+                    }
+                    let (a, f) = policy.controls(args[0] as u32).map_err(|_| undef())?;
+                    Ok(vec![bv(a.into(), 64), bv(f.into(), 64), bv(0, 64)])
+                }
+                "aarch64.mops.stage_quota" => {
+                    contract(i, &[32, 64, 64, 64, 4, 1, 1, 64], &[64])?;
+                    let policy = p.mops.ok_or_else(|| {
+                        EnvironmentError::unsupported("MOPS", "missing stage policy")
+                    })?;
+                    let q = policy
+                        .quota(
+                            args[0] as u32,
+                            args[1],
+                            args[3],
+                            args[4] as u8,
+                            args[5] != 0,
+                            args[6] != 0,
+                        )
+                        .map_err(|e| match e {
+                            archsem_arm64::mops::StageError::Alignment => fault(
+                                "aarch64.mops.alignment",
+                                archsem_core::FaultTrigger::Alignment,
+                            ),
+                            _ => undef(),
+                        })?;
+                    Ok(vec![bv(q, 64)])
+                }
+                "aarch64.mops.memory_stage" => {
+                    contract(i, &[32, 64, 64, 64, 1, 1, 64, 64], &[64, 64])?;
+                    if self.deferred_mops_fault.is_some() {
+                        return Err(EnvironmentError::failure(
+                            "MOPS",
+                            "unconsumed deferred abort",
+                        ));
+                    }
+                    let (kind, _) = archsem_arm64::mops::decoded_kind_stage(args[0] as u32)
+                        .ok_or_else(undef)?;
+                    let policy = p.mops.ok_or_else(|| {
+                        EnvironmentError::unsupported("MOPS", "missing stage policy")
+                    })?;
+                    let option_a = args[4] != 0;
+                    let forward = args[5] != 0;
+                    let quota = args[6];
+                    let logical = |pointer: u64, offset: u64| {
+                        if option_a {
+                            if forward {
+                                pointer.wrapping_add(args[3]).wrapping_add(offset)
+                            } else {
+                                pointer.wrapping_add(args[3]).wrapping_sub(offset + 1)
+                            }
+                        } else if forward {
+                            pointer.wrapping_add(offset)
+                        } else {
+                            pointer.wrapping_sub(offset + 1)
+                        }
+                    };
+                    let address = |pointer, offset| logical(pointer, offset) & p.address_mask;
+                    let mut credit = 0;
+                    while credit < quota {
+                        let block = policy.block_bytes.min(quota - credit);
+                        let block_start = credit;
+                        let transfer = (|| -> Result<(), EnvironmentError> {
+                            let mut data_fault = None;
+                            if kind < 2 {
+                                // MemCpyBytes reads the whole successful prefix
+                                // of a block before writing it. A later write
+                                // fault takes priority over the captured read fault.
+                                let mut buffered = Vec::new();
+                                for n in 0..block {
+                                    let offset = block_start + n;
+                                    match env.load_memory(
+                                        &bv(address(args[2], offset), 64),
+                                        &request(
+                                            AddrSpace::Data,
+                                            8,
+                                            MemoryEndian::Little,
+                                            MemoryOrdering::Unordered,
+                                        ),
+                                    ) {
+                                        Ok(value) => buffered.push(value),
+                                        Err(
+                                            e @ (EnvironmentError::ArchitecturalFault { .. }
+                                            | EnvironmentError::ArchitecturalValueFault {
+                                                ..
+                                            }
+                                            | EnvironmentError::ArchitecturalMemoryFault {
+                                                ..
+                                            }),
+                                        ) => {
+                                            data_fault = Some(e);
+                                            break;
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
+                                }
+                                for (n, value) in buffered.into_iter().enumerate() {
+                                    store(
+                                        env,
+                                        &mut delta,
+                                        address(args[1], block_start + n as u64),
+                                        value,
+                                        request(
+                                            AddrSpace::Data,
+                                            8,
+                                            MemoryEndian::Little,
+                                            MemoryOrdering::Unordered,
+                                        ),
+                                    )?;
+                                    credit += 1;
+                                }
+                            } else if kind != 4 {
+                                for n in 0..block {
+                                    let offset = block_start + n;
+                                    let value = bv(args[2] & 255, 8);
+                                    if let Err(e) = store(
+                                        env,
+                                        &mut delta,
+                                        address(args[1], offset),
+                                        value,
+                                        request(
+                                            AddrSpace::Data,
+                                            8,
+                                            MemoryEndian::Little,
+                                            MemoryOrdering::Unordered,
+                                        ),
+                                    ) {
+                                        if !matches!(
+                                            e,
+                                            EnvironmentError::ArchitecturalFault { .. }
+                                                | EnvironmentError::ArchitecturalValueFault { .. }
+                                                | EnvironmentError::ArchitecturalMemoryFault { .. }
+                                        ) {
+                                            return Err(e);
+                                        }
+                                        data_fault = Some(e);
+                                        break;
+                                    }
+                                    if kind < 3 {
+                                        credit += 1;
+                                    }
+                                }
+                            }
+                            let mut tag_fault = None;
+                            if kind >= 3 {
+                                // MemSetTags visits granules from the high end,
+                                // including after an earlier data write abort.
+                                for n in (0..block / 16).rev().map(|n| n * 16) {
+                                    let a = address(args[1], block_start + n) & !15;
+                                    if let Err(e) = store(
+                                        env,
+                                        &mut delta,
+                                        a,
+                                        bv(logical(args[1], block_start) >> 56 & 15, 8),
+                                        request(
+                                            ALLOCATION_TAG_SPACE,
+                                            8,
+                                            MemoryEndian::Little,
+                                            MemoryOrdering::Unordered,
+                                        ),
+                                    ) {
+                                        if !matches!(
+                                            e,
+                                            EnvironmentError::ArchitecturalFault { .. }
+                                                | EnvironmentError::ArchitecturalValueFault { .. }
+                                                | EnvironmentError::ArchitecturalMemoryFault { .. }
+                                        ) {
+                                            return Err(e);
+                                        }
+                                        tag_fault = Some(e);
+                                        break;
+                                    }
+                                    credit += 16;
+                                }
+                            }
+                            if let Some(e) = data_fault.or(tag_fault) {
+                                Err(e)
+                            } else {
+                                Ok(())
+                            }
+                        })();
+                        if let Err(error) = transfer {
+                            if !matches!(
+                                error,
+                                EnvironmentError::ArchitecturalFault { .. }
+                                    | EnvironmentError::ArchitecturalValueFault { .. }
+                                    | EnvironmentError::ArchitecturalMemoryFault { .. }
+                            ) {
+                                return Err(error);
+                            }
+                            self.next_token = self.next_token.wrapping_add(1).max(1);
+                            self.deferred_mops_fault = Some((self.next_token, error));
+                            return Ok(vec![bv(credit, 64), bv(self.next_token, 64)]);
+                        }
+                    }
+                    Ok(vec![bv(credit, 64), bv(0, 64)])
+                }
+                "aarch64.mops.deferred_abort" => {
+                    contract(i, &[64, 32], &[])?;
+                    if args[0] == 0 {
+                        return Ok(vec![]);
+                    }
+                    let (token, error) = self
+                        .deferred_mops_fault
+                        .take()
+                        .ok_or_else(|| EnvironmentError::failure("MOPS", "unknown abort token"))?;
+                    if token != args[0] {
+                        self.deferred_mops_fault = Some((token, error));
+                        return Err(EnvironmentError::failure("MOPS", "abort token mismatch"));
+                    }
+                    Err(error)
+                }
+                _ => unreachable!(),
+            }
+        })();
+        match run {
+            Ok(outputs) => Ok(Some(OpaqueResult {
+                outputs,
+                effects: Some(delta),
+                fault: None,
+            })),
+            Err(
+                error @ (EnvironmentError::ArchitecturalFault { .. }
+                | EnvironmentError::ArchitecturalValueFault { .. }
+                | EnvironmentError::ArchitecturalMemoryFault { .. }),
+            ) => Ok(Some(OpaqueResult {
+                outputs: vec![],
+                effects: Some(delta),
+                fault: Some(error),
+            })),
+            Err(error) => Err(error),
+        }
+    }
+    fn topology(&self, i: OpaqueInvocation<'_>) -> Result<BitVector, EnvironmentError> {
+        let name = i.descriptor.identity.name.as_str();
+        if name == "aarch64.sve.aes2.key_index" {
+            contract(i, &[16, 16, 8], &[16])?;
+            let vl = i.arguments[0].low_u64() as u16;
+            let segment = i.arguments[1].low_u64() as u16;
+            let index = i.arguments[2].low_u64() as u8;
+            archsem_arm64::sve::VectorLength::new(vl)
+                .map_err(|e| EnvironmentError::unsupported("AES2 key geometry", e.to_string()))?;
+            if segment >= vl / 128 || index > 3 {
+                return Err(EnvironmentError::failure(
+                    "AES2 key geometry",
+                    "invalid segment or index",
+                ));
+            }
+            let selected = match vl {
+                128 => 0,
+                256 => u16::from(index & 1),
+                _ => segment / 4 * 4 + u16::from(index),
+            };
+            let selected = if selected < vl / 128 {
+                selected
+            } else {
+                *self
+                    .aes_key_indices
+                    .get(&(vl, segment, index))
+                    .ok_or_else(|| {
+                        EnvironmentError::unsupported(
+                            "AES2 key geometry",
+                            "unresolved non-power-of-two key selection",
+                        )
+                    })?
+            };
+            if selected >= vl / 128 {
+                return Err(EnvironmentError::failure(
+                    "AES2 key geometry",
+                    "binding selected unavailable key",
+                ));
+            }
+            return Ok(bv(selected.into(), 16));
+        }
+        let quad = name == "aarch64.sve.fp.quad.reduction.plan";
+        contract(i, &[8, 16, 16], if quad { &[512] } else { &[4096] })?;
+        let vl = archsem_arm64::sve::VectorLength::new(i.arguments[1].low_u64() as u16)
+            .map_err(|e| EnvironmentError::unsupported("FP reduction topology", e.to_string()))?;
+        let bits = i.arguments[2].low_u64() as u16;
+        if !matches!(bits, 16 | 32 | 64) || i.arguments[0].low_u64() > 4 {
+            return Err(EnvironmentError::failure(
+                "FP reduction topology",
+                "invalid selector or element width",
+            ));
+        }
+        let words = if quad {
+            let words = if let Some(words) = self.quad_reduction_plans.get(&vl.bits()) {
+                archsem_arm64::sve_fp_reduce::ReductionPlan::validate_quad(vl, *words)
+            } else {
+                archsem_arm64::sve_fp_reduce::ReductionPlan::quad_recursive(vl)
+            }
+            .map_err(|e| {
+                EnvironmentError::unsupported("FP quad reduction topology", e.to_string())
+            })?;
+            words.to_vec()
+        } else {
+            let plan = if let Some(plan) = self.reduction_plans.get(&(vl.bits(), bits)) {
+                plan.clone()
+            } else {
+                archsem_arm64::sve_fp_reduce::ReductionPlan::recursive(vl, bits).map_err(|e| {
+                    EnvironmentError::unsupported("FP reduction topology", e.to_string())
+                })?
+            };
+            // Revalidate against the requested geometry, even for a previously
+            // validated plan inserted under the wrong map key.
+            archsem_arm64::sve_fp_reduce::ReductionPlan::try_from_words(vl, bits, *plan.words())
+                .map_err(|e| {
+                    EnvironmentError::unsupported("FP reduction topology", e.to_string())
+                })?;
+            plan.words().to_vec()
+        };
+        let limbs = words
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u64::from(pair[0]) | u64::from(pair[1]) << 32)
+            .collect::<Vec<_>>();
+        BitVector::from_limbs(if quad { 512 } else { 4096 }, &limbs)
+            .map_err(|e| EnvironmentError::failure("FP reduction topology", e.to_string()))
+    }
+    fn ls64_service<E: MemoryEnvironment>(
+        &mut self,
+        env: &mut E,
+        i: OpaqueInvocation<'_>,
+    ) -> Result<OpaqueResult, EnvironmentError> {
+        let policy = self.ls64.as_ref().unwrap();
+        let p = self.memory.as_ref().unwrap();
+        p.validate()?;
+        let mut delta = StateDelta::default();
+        let run = (|| -> Result<Vec<BitVector>, EnvironmentError> {
+            let word = i
+                .arguments
+                .first()
+                .ok_or_else(|| EnvironmentError::failure("LS64", "missing encoding"))?
+                .low_u64() as u32;
+            let kind = archsem_arm64::guest::ls64_word(word).ok_or_else(undef)?;
+            if !policy.implemented
+                || kind == 2 && !policy.status_implemented
+                || kind == 3 && !policy.accdata_implemented
+            {
+                return Err(undef());
+            }
+            if i.descriptor.identity.name.ends_with(".controls") {
+                contract(i, &[32], &[64, 64, 64])?;
+                return Ok(vec![
+                    bv(0, 64),
+                    bv(u64::from(p.endian == MemoryEndian::Big), 64),
+                    bv(policy.accdata, 64),
+                ]);
+            }
+            contract(
+                i,
+                &[32, 64, 512, 64],
+                if kind == 0 {
+                    &[512]
+                } else if kind >= 2 {
+                    &[64]
+                } else {
+                    &[]
+                },
+            )?;
+            let address = i.arguments[1].low_u64();
+            if word >> 5 & 31 == 31 && p.enforce_sp_alignment && address & 15 != 0
+                || address & 63 != 0
+            {
+                return Err(fault(
+                    "aarch64.ls64.alignment",
+                    archsem_core::FaultTrigger::Alignment,
+                ));
+            }
+            let address = address & p.address_mask;
+            let mut r = request(
+                AddrSpace::Data,
+                512,
+                MemoryEndian::Little,
+                MemoryOrdering::Unordered,
+            );
+            r.volatility = archsem_core::MemoryVolatility::Volatile;
+            r.atomicity = archsem_core::Atomicity::Atomic(archsem_core::AtomicAccess::single(
+                archsem_core::AtomicUnit::Access,
+                archsem_core::AtomicScope::System,
+                archsem_core::AtomicDomain::FullSystem,
+            ));
+            if kind == 0 {
+                return Ok(vec![env.load_memory(&bv(address, 64), &r)?]);
+            }
+            let (commit, status) = if kind >= 2 {
+                policy.response.ok_or_else(|| {
+                    EnvironmentError::unsupported("LS64", "missing peripheral response")
+                })?(word, address)?
+            } else {
+                (true, 0)
+            };
+            if commit {
+                store(env, &mut delta, address, i.arguments[2].clone(), r)?;
+            }
+            Ok(if kind >= 2 {
+                vec![bv(status, 64)]
+            } else {
+                vec![]
+            })
+        })();
+        match run {
+            Ok(outputs) => Ok(OpaqueResult {
+                outputs,
+                effects: Some(delta),
+                fault: None,
+            }),
+            Err(
+                e @ (EnvironmentError::ArchitecturalFault { .. }
+                | EnvironmentError::ArchitecturalValueFault { .. }
+                | EnvironmentError::ArchitecturalMemoryFault { .. }),
+            ) => Ok(OpaqueResult {
+                outputs: vec![],
+                effects: Some(delta),
+                fault: Some(e),
+            }),
+            Err(e) => Err(e),
+        }
+    }
+    fn mte_service<E: MemoryEnvironment + RegisterEnvironment + crate::ChoiceEnvironment>(
+        &mut self,
+        env: &mut E,
+        b: &archsem_arm64::guest::Bindings,
+        i: OpaqueInvocation<'_>,
+    ) -> Result<OpaqueResult, EnvironmentError> {
+        let policy = self.mte.as_ref().unwrap().clone();
+        let name = i.descriptor.identity.name.as_str();
+        let a = i
+            .arguments
+            .iter()
+            .map(BitVector::low_u64)
+            .collect::<Vec<_>>();
+        let mut delta = StateDelta::default();
+        let run = (|| -> Result<Vec<BitVector>, EnvironmentError> {
+            if matches!(
+                name,
+                "aarch64.mte.tag.read"
+                    | "aarch64.mte.tag.write"
+                    | "aarch64.mte.data.write128"
+                    | "aarch64.mte.data.write256"
+            ) && a.first() == Some(&0)
+            {
+                let (load, bits) = match name {
+                    "aarch64.mte.tag.read" => (true, 4),
+                    "aarch64.mte.tag.write" => (false, 4),
+                    "aarch64.mte.data.write128" => (false, 128),
+                    _ => (false, 256),
+                };
+                let input_shape = [1, 64, 64, bits];
+                contract(
+                    i,
+                    &input_shape[..if load { 3 } else { 4 }],
+                    if load { &[4] } else { &[] },
+                )?;
+                return Ok(if load { vec![bv(0, 4)] } else { vec![] });
+            }
+            if !b.has_feature("MTE") {
+                return Err(undef());
+            }
+            if policy.current_el > 3 || policy.tag > 15 {
+                return Err(EnvironmentError::unsupported(
+                    "MTE",
+                    "invalid resolved policy",
+                ));
+            }
+            match name {
+                "aarch64.mte.access" => {
+                    contract(i, &[], &[])?;
+                    Ok(vec![])
+                }
+                "aarch64.mte.tag.controls" => {
+                    contract(i, &[], &[17])?;
+                    Ok(vec![bv(
+                        u64::from(policy.exclude) | u64::from(policy.enabled) << 16,
+                        17,
+                    )])
+                }
+                "aarch64.mte.choose_tag_or_zero" => {
+                    contract(i, &[16], &[4])?;
+                    if !policy.enabled {
+                        return Ok(vec![bv(0, 4)]);
+                    }
+                    let exclude = a[0] as u16 | policy.exclude;
+                    if policy.rrnd {
+                        if exclude == u16::MAX {
+                            return Ok(vec![bv(0, 4)]);
+                        }
+                        let entropy = env.choose(
+                            archsem_core::ChoiceSpec {
+                                id: archsem_core::ChoiceId(0xa6400001),
+                                request: archsem_core::ChoiceTemplate::new(
+                                    archsem_core::ChoiceKind::Entropy,
+                                    archsem_core::ChoiceScope::ProducedValue,
+                                    None,
+                                    archsem_core::ChoiceDomain::Any,
+                                )
+                                .resolve(4),
+                            },
+                            archsem_core::ChoiceContext::default(),
+                        )?;
+                        if entropy.bits() != 4 {
+                            return Err(EnvironmentError::failure("MTE entropy", "invalid width"));
+                        }
+                        return Ok(vec![bv(
+                            nonexcluded(entropy.low_u64() as u8, 0, exclude).into(),
+                            4,
+                        )]);
+                    }
+                    let mut seed = env
+                        .read_register(archsem_arm64::regmap::system(
+                            archsem_arm64::regmap::RGSR_SEED,
+                            16,
+                        ))
+                        .ok()
+                        .map_or(policy.seed, |v| v.low_u64() as u16);
+                    let old = env
+                        .read_register(archsem_arm64::regmap::system(
+                            archsem_arm64::regmap::RGSR_TAG,
+                            4,
+                        ))
+                        .ok()
+                        .map_or(policy.tag, |v| v.low_u64() as u8);
+                    let mut offset = 0;
+                    for n in 0..4 {
+                        let top = ((seed >> 5) ^ (seed >> 3) ^ (seed >> 2) ^ seed) & 1;
+                        seed = (seed >> 1) | (top << 15);
+                        offset |= (top as u8) << n;
+                    }
+                    let tag = nonexcluded(old, offset, exclude);
+                    write(
+                        env,
+                        &mut delta,
+                        archsem_arm64::regmap::RGSR_SEED,
+                        16,
+                        seed.into(),
+                    )?;
+                    write(
+                        env,
+                        &mut delta,
+                        archsem_arm64::regmap::RGSR_TAG,
+                        4,
+                        tag.into(),
+                    )?;
+                    Ok(vec![bv(tag.into(), 4)])
+                }
+                "aarch64.mte.memory.setup" => {
+                    contract(i, &[32, 64, 64], &[64, 64, 64, 64])?;
+                    let p = self.memory.as_ref().unwrap();
+                    p.validate()?;
+                    let word = a[0] as u32;
+                    let (kind, _, post) =
+                        archsem_arm64::guest::mte_memory_word(word).ok_or_else(undef)?;
+                    if kind >= 6 && policy.current_el == 0 {
+                        return Err(undef());
+                    }
+                    if word >> 5 & 31 == 31 && p.enforce_sp_alignment && a[1] & 15 != 0 {
+                        return Err(fault(
+                            "aarch64.sp.alignment",
+                            archsem_core::FaultTrigger::Alignment,
+                        ));
+                    }
+                    let updated = a[1].wrapping_add(a[2]);
+                    let mut address = if post { a[1] } else { updated };
+                    let bytes = if kind == 8 {
+                        policy.dczid_bytes
+                    } else {
+                        policy.gmid_bytes
+                    };
+                    let count = if kind >= 6 {
+                        let max = if kind == 8 { 8192 } else { 256 };
+                        if bytes < 16 || u32::from(bytes) > max || !bytes.is_power_of_two() {
+                            return Err(EnvironmentError::unsupported(
+                                "MTE",
+                                "invalid block geometry",
+                            ));
+                        }
+                        address &= !(u64::from(bytes) - 1);
+                        u64::from(bytes / 16)
+                    } else {
+                        if kind == 0 {
+                            address &= !15;
+                        }
+                        if matches!(kind, 3 | 4) {
+                            2
+                        } else {
+                            1
+                        }
+                    };
+                    Ok(vec![
+                        bv(address & p.address_mask, 64),
+                        bv(u64::from(p.endian == MemoryEndian::Big), 64),
+                        bv(count, 64),
+                        bv(updated, 64),
+                    ])
+                }
+                "aarch64.mte.address_increment" => {
+                    contract(i, &[64, 64, 64], &[64])?;
+                    Ok(vec![bv(
+                        a[0].wrapping_add(a[1]) & self.memory.as_ref().unwrap().address_mask,
+                        64,
+                    )])
+                }
+                "aarch64.mte.tag.read" | "aarch64.mte.tag.write" => {
+                    let load = name.ends_with(".read");
+                    contract(
+                        i,
+                        if load { &[1, 64, 64] } else { &[1, 64, 64, 4] },
+                        if load { &[4] } else { &[] },
+                    )?;
+                    if a[0] == 0 {
+                        return Ok(if load { vec![bv(0, 4)] } else { vec![] });
+                    }
+                    let address = a[1] & self.memory.as_ref().unwrap().address_mask;
+                    if !load && address & 15 != 0 {
+                        return Err(fault(
+                            "aarch64.mte.alignment",
+                            archsem_core::FaultTrigger::Alignment,
+                        ));
+                    }
+                    if !policy.enabled {
+                        return Ok(if load { vec![bv(0, 4)] } else { vec![] });
+                    }
+                    let mut r = request(
+                        ALLOCATION_TAG_SPACE,
+                        8,
+                        MemoryEndian::Little,
+                        MemoryOrdering::Unordered,
+                    );
+                    r.class = archsem_core::MemoryAccessClass::Tag;
+                    if load {
+                        let tag = env.load_memory(&bv(address & !15, 64), &r)?.low_u64();
+                        if tag > 15 {
+                            return Err(EnvironmentError::failure(
+                                "MTE tag memory",
+                                "allocation tag exceeds four bits",
+                            ));
+                        }
+                        Ok(vec![bv(tag, 4)])
+                    } else {
+                        store(env, &mut delta, address, bv(a[3], 8), r)?;
+                        Ok(vec![])
+                    }
+                }
+                "aarch64.mte.data.write128" | "aarch64.mte.data.write256" => {
+                    let bits = if name.ends_with("128") { 128 } else { 256 };
+                    contract(i, &[1, 64, 64, bits], &[])?;
+                    if a[0] == 0 {
+                        return Ok(vec![]);
+                    }
+                    let p = self.memory.as_ref().unwrap();
+                    store(
+                        env,
+                        &mut delta,
+                        a[1] & p.address_mask,
+                        i.arguments[3].clone(),
+                        request(AddrSpace::Data, bits, p.endian, MemoryOrdering::Unordered),
+                    )?;
+                    Ok(vec![])
+                }
+                _ => unreachable!(),
+            }
+        })();
+        match run {
+            Ok(outputs) => Ok(OpaqueResult {
+                outputs,
+                effects: Some(delta),
+                fault: None,
+            }),
+            Err(
+                e @ (EnvironmentError::ArchitecturalFault { .. }
+                | EnvironmentError::ArchitecturalValueFault { .. }
+                | EnvironmentError::ArchitecturalMemoryFault { .. }),
+            ) => Ok(OpaqueResult {
+                outputs: vec![],
+                effects: Some(delta),
+                fault: Some(e),
+            }),
+            Err(e) => Err(e),
+        }
+    }
+    /// Cancel scratch leases when an instruction exits before finish. In this
+    /// single-agent model there is no external lock to retain.
+    pub fn begin_instruction(&mut self) {
+        self.lease = None;
+    }
+    fn atomic_service<E: MemoryEnvironment>(
+        &mut self,
+        env: &mut E,
+        b: &archsem_arm64::guest::Bindings,
+        i: OpaqueInvocation<'_>,
+    ) -> Result<OpaqueResult, EnvironmentError> {
+        let policy = self.atomic.as_ref().unwrap().clone();
+        let p = self.memory.as_ref().unwrap();
+        p.validate()?;
+        if !policy.single_agent {
+            return Err(EnvironmentError::unsupported(
+                "atomic lease",
+                "multi-agent lock adapter required",
+            ));
+        }
+        let name = i.descriptor.identity.name.as_str();
+        let mut delta = StateDelta::default();
+        let run = (|| -> Result<Vec<BitVector>, EnvironmentError> {
+            let word = i
+                .arguments
+                .first()
+                .ok_or_else(|| EnvironmentError::failure("atomic lease", "missing encoding"))?
+                .low_u64() as u32;
+            let form = archsem_arm64::guest::atomic_word(word).ok_or_else(undef)?;
+            let bits = match form {
+                archsem_arm64::guest::AtomicForm::Rcw { bits, .. } => {
+                    if !policy.the || bits == 128 && !policy.d128 {
+                        return Err(undef());
+                    }
+                    bits
+                }
+                archsem_arm64::guest::AtomicForm::Floating { bits, bfloat } => {
+                    if !policy.lsfe
+                        || bfloat && !b.has_feature("BF16")
+                        || bits == 16 && !bfloat && !b.has_feature("FP16")
+                    {
+                        return Err(undef());
+                    }
+                    bits
+                }
+            };
+            let rcw = matches!(form, archsem_arm64::guest::AtomicForm::Rcw { .. });
+            if rcw != name.starts_with("aarch64.rcw.") {
+                return Err(undef());
+            }
+            if name.ends_with(".controls") {
+                contract(i, &[32, 32], &[32])?;
+                b.check_simd_access().map_err(|e| binding(e, b))?;
+                return Ok(vec![bv(
+                    b.effective_fpcr(i.arguments[1].low_u64() as u32).into(),
+                    32,
+                )]);
+            }
+            if name.ends_with(".prepare") {
+                let output_shape = [bits; 7];
+                contract(i, &[32, 64], &output_shape[..if rcw { 7 } else { 3 }])?;
+                if self.lease.is_some() {
+                    return Err(EnvironmentError::failure("atomic lease", "nested prepare"));
+                }
+                let base = i.arguments[1].low_u64();
+                if word >> 5 & 31 == 31 && p.enforce_sp_alignment && base & 15 != 0 {
+                    return Err(fault(
+                        "aarch64.sp.alignment",
+                        archsem_core::FaultTrigger::Alignment,
+                    ));
+                }
+                let address = base & p.address_mask;
+                if matches!(form,archsem_arm64::guest::AtomicForm::Rcw{kind,..}if kind!=0)
+                    && bits == 128
+                    && word & 31 == word >> 16 & 31
+                {
+                    return Err(undef());
+                }
+                let ordering = if word & (1 << 23) != 0 {
+                    MemoryOrdering::Acquire
+                } else {
+                    MemoryOrdering::Unordered
+                };
+                let mut r = request(AddrSpace::Data, bits, p.endian, ordering);
+                r.atomicity = archsem_core::Atomicity::Atomic(archsem_core::AtomicAccess::single(
+                    archsem_core::AtomicUnit::Access,
+                    archsem_core::AtomicScope::System,
+                    archsem_core::AtomicDomain::FullSystem,
+                ));
+                let old = env.load_memory(&bv(address, 64), &r)?;
+                self.next_token = (self.next_token.wrapping_add(1) & 0xffff).max(1);
+                self.lease = Some(Lease {
+                    word,
+                    address,
+                    bits,
+                    token: self.next_token,
+                });
+                let token = bv(self.next_token, bits);
+                if rcw {
+                    let mask = |raw: &[u64; 2]| {
+                        BitVector::from_limbs(bits, &raw[..usize::from(bits / 64)]).unwrap()
+                    };
+                    let controls = 3
+                        | u64::from(policy.protection_enabled) << 2
+                        | u64::from(policy.write_failed_cas) << 3
+                        | u64::from(p.endian == MemoryEndian::Big) << 6;
+                    Ok(vec![
+                        old,
+                        mask(&policy.rcwmask),
+                        mask(&policy.rcwsmask),
+                        bv(controls, bits),
+                        token,
+                        bv(0, bits),
+                        bv(0, bits),
+                    ])
+                } else {
+                    Ok(vec![old, token, bv(1, bits)])
+                }
+            } else {
+                let input_shape = [32, bits, bits, 1, 1, 4];
+                contract(i, &input_shape[..if rcw { 6 } else { 4 }], &[])?;
+                let active = i.arguments[if rcw { 4 } else { 3 }].low_u64() != 0;
+                if !active {
+                    return Ok(vec![]);
+                }
+                let lease = self.lease.take().ok_or_else(|| {
+                    EnvironmentError::failure("atomic lease", "finish without prepare")
+                })?;
+                if lease.word != word
+                    || lease.bits != bits
+                    || lease.token != i.arguments[1].low_u64()
+                {
+                    return Err(EnvironmentError::failure(
+                        "atomic lease",
+                        "finish token mismatch",
+                    ));
+                }
+                let must_write = !rcw || i.arguments[3].low_u64() != 0;
+                if must_write {
+                    let mut r = request(
+                        AddrSpace::Data,
+                        bits,
+                        p.endian,
+                        if word & (1 << 22) != 0 {
+                            MemoryOrdering::Release
+                        } else {
+                            MemoryOrdering::Unordered
+                        },
+                    );
+                    r.atomicity =
+                        archsem_core::Atomicity::Atomic(archsem_core::AtomicAccess::single(
+                            archsem_core::AtomicUnit::Access,
+                            archsem_core::AtomicScope::System,
+                            archsem_core::AtomicDomain::FullSystem,
+                        ));
+                    store(env, &mut delta, lease.address, i.arguments[2].clone(), r)?;
+                }
+                Ok(vec![])
+            }
+        })();
+        match run {
+            Ok(outputs) => Ok(OpaqueResult {
+                outputs,
+                effects: Some(delta),
+                fault: None,
+            }),
+            Err(
+                e @ (EnvironmentError::ArchitecturalFault { .. }
+                | EnvironmentError::ArchitecturalValueFault { .. }
+                | EnvironmentError::ArchitecturalMemoryFault { .. }),
+            ) => {
+                self.lease = None;
+                Ok(OpaqueResult {
+                    outputs: vec![],
+                    effects: Some(delta),
+                    fault: Some(e),
+                })
+            }
+            Err(e) => {
+                self.lease = None;
+                Err(e)
+            }
+        }
+    }
+    fn transition<E: RegisterEnvironment>(
+        &mut self,
+        env: &mut E,
+        i: OpaqueInvocation<'_>,
+    ) -> Result<OpaqueResult, EnvironmentError> {
+        let policy = self.tindex.as_mut().unwrap();
+        let mut delta = StateDelta::default();
+        let a = i
+            .arguments
+            .iter()
+            .map(BitVector::low_u64)
+            .collect::<Vec<_>>();
+        let run = (|| -> Result<Vec<BitVector>, EnvironmentError> {
+            match i.descriptor.identity.name.as_str() {
+                "aarch64.tindex.prepare" | "aarch64.tindex.enter" => {
+                    let enter = i.descriptor.identity.name.ends_with(".enter");
+                    contract(
+                        i,
+                        &[32, 64, 64, 64],
+                        if enter { &[64] } else { &[64, 64, 64] },
+                    )?;
+                    if let Ok(index) = env.read_register(archsem_arm64::regmap::system(
+                        archsem_arm64::regmap::TINDEX,
+                        7,
+                    )) {
+                        policy.state.index = index.low_u64() as u8;
+                    }
+                    let t = policy
+                        .state
+                        .prepare(a[0] as u32, a[1], |kind, old, new| {
+                            policy
+                                .table
+                                .get(&(kind, old, new))
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    Err(EnvironmentError::unsupported(
+                                        "TIndex",
+                                        "unresolved transition table entry",
+                                    ))
+                                })
+                        })
+                        .map_err(|e| match e {
+                            PrepareError::Table(e) => e,
+                            PrepareError::Architecture(
+                                archsem_arm64::tindex::TransitionFault::Undefined,
+                            ) => undef(),
+                            PrepareError::Architecture(_) => fault(
+                                "aarch64.tindex.illegal",
+                                archsem_core::FaultTrigger::Privileged,
+                            ),
+                        })?;
+                    if enter != (t.kind == TransitionKind::Enter) {
+                        return Err(undef());
+                    }
+                    if enter {
+                        policy.state.commit(t).map_err(|_| undef())?;
+                        write(
+                            env,
+                            &mut delta,
+                            archsem_arm64::regmap::SAVED_TINDEX,
+                            7,
+                            t.previous.into(),
+                        )?;
+                        write(
+                            env,
+                            &mut delta,
+                            archsem_arm64::regmap::TINDEX,
+                            7,
+                            t.target.into(),
+                        )?;
+                        write(
+                            env,
+                            &mut delta,
+                            archsem_arm64::regmap::TENTER_RETURN,
+                            64,
+                            a[3],
+                        )?;
+                        Ok(vec![bv(policy.enter_vector, 64)])
+                    } else {
+                        policy.prepared = Some(t);
+                        Ok(vec![
+                            bv(t.previous.into(), 64),
+                            bv(t.target.into(), 64),
+                            bv(t.speculation_barrier.into(), 64),
+                        ])
+                    }
+                }
+                "aarch64.tindex.commit" => {
+                    contract(i, &[32, 64, 64], &[])?;
+                    let t = policy.prepared.ok_or_else(|| {
+                        EnvironmentError::failure("TIndex", "commit without prepare")
+                    })?;
+                    if a[1] != u64::from(t.previous) || a[2] != u64::from(t.target) {
+                        return Err(EnvironmentError::failure(
+                            "TIndex",
+                            "prepared transition mismatch",
+                        ));
+                    }
+                    policy.state.commit(t).map_err(|_| undef())?;
+                    write(
+                        env,
+                        &mut delta,
+                        archsem_arm64::regmap::TINDEX,
+                        7,
+                        t.target.into(),
+                    )?;
+                    Ok(vec![])
+                }
+                "aarch64.tindex.synchronize" => {
+                    contract(i, &[32, 64], &[])?;
+                    let t = policy.prepared.take().ok_or_else(|| {
+                        EnvironmentError::failure("TIndex", "synchronize without prepare")
+                    })?;
+                    if a[1] != u64::from(t.speculation_barrier) {
+                        return Err(EnvironmentError::failure("TIndex", "barrier mismatch"));
+                    }
+                    // This ordered opaque event represents BalancedTIndexChange
+                    // and the requested speculation barrier in the guest trace.
+                    Ok(vec![])
+                }
+                _ => unreachable!(),
+            }
+        })();
+        match run {
+            Ok(outputs) => Ok(OpaqueResult {
+                outputs,
+                effects: Some(delta),
+                fault: None,
+            }),
+            Err(
+                e @ (EnvironmentError::ArchitecturalFault { .. }
+                | EnvironmentError::ArchitecturalValueFault { .. }
+                | EnvironmentError::ArchitecturalMemoryFault { .. }),
+            ) => Ok(OpaqueResult {
+                outputs: vec![],
+                effects: Some(delta),
+                fault: Some(e),
+            }),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn bindings() -> archsem_arm64::guest::Bindings {
+        archsem_arm64::guest::Bindings::configured(
+            384,
+            128,
+            (1u64 << 58) - 1,
+            127,
+            Some(archsem_core::FaultKind::new(
+                "test.access",
+                archsem_core::FaultTrigger::Privileged,
+                archsem_core::FaultClass::Fault,
+            )),
+        )
+        .unwrap()
+    }
+    fn descriptor(name: &str, input: &[u16], output: &[u16]) -> archsem_core::OpaqueIntrinsic {
+        let mut d =
+            archsem_core::OpaqueIntrinsic::legacy_multi(name, input.len(), output, &[], true);
+        for (v, &bits) in d.inputs.iter_mut().zip(input) {
+            v.width = archsem_core::OpaqueBitWidth::Exact(bits);
+        }
+        d
+    }
+    fn invoke<E: GuestEnvironment>(
+        s: &mut State,
+        e: &mut E,
+        name: &str,
+        args: &[(u64, u16)],
+        output: &[u16],
+    ) -> OpaqueResult {
+        let d = descriptor(name, &args.iter().map(|a| a.1).collect::<Vec<_>>(), output);
+        let a = args
+            .iter()
+            .map(|&(v, bits)| bv(v, bits))
+            .collect::<Vec<_>>();
+        s.invoke(
+            e,
+            &bindings(),
+            OpaqueInvocation {
+                execution: archsem_core::OpaqueExecutionId(0),
+                descriptor: &d,
+                arguments: &a,
+            },
+        )
+        .unwrap()
+        .unwrap()
+    }
+    fn memory() -> MemoryPolicy {
+        MemoryPolicy {
+            endian: MemoryEndian::Little,
+            enforce_sp_alignment: true,
+            enforce_zt_alignment: true,
+            address_mask: 0x00ff_ffff_ffff_ffff,
+            mops: Some(archsem_arm64::mops::StagePolicy {
+                option_a: false,
+                forward_nonoverlap: true,
+                pre_bytes: 32,
+                post_bytes: 0,
+                block_bytes: 32,
+                zero_size_check: false,
+                stage_zero_size_check: false,
+            }),
+        }
+    }
+    #[test]
+    fn setgo_writes_only_tags_in_published_descending_block_order() {
+        let mut state = State {
+            memory: Some(memory()),
+            ..Default::default()
+        };
+        let mut env = crate::ConcreteEnvironment::new();
+        env.initialize_memory_bytes(AddrSpace::Data, &bv(0x1000, 64), &[0x7f; 32])
+            .unwrap();
+        let word = 0x1ddf0020;
+        let result = invoke(
+            &mut state,
+            &mut env,
+            "aarch64.mops.memory_stage",
+            &[
+                (word, 32),
+                (0x0a00_0000_0000_1000, 64),
+                (0, 64),
+                (32, 64),
+                (0, 1),
+                (1, 1),
+                (32, 64),
+                (0, 64),
+            ],
+            &[64, 64],
+        );
+        assert_eq!(
+            result
+                .outputs
+                .iter()
+                .map(BitVector::low_u64)
+                .collect::<Vec<_>>(),
+            [32, 0]
+        );
+        let writes = result.effects.unwrap().memory;
+        assert_eq!(
+            writes
+                .iter()
+                .map(|w| w.address.low_u64())
+                .collect::<Vec<_>>(),
+            [0x1010, 0x1000]
+        );
+        assert!(writes
+            .iter()
+            .all(|w| w.request.address_space == ALLOCATION_TAG_SPACE && w.value.low_u64() == 10));
+        for n in 0..32 {
+            assert_eq!(
+                env.memory_byte(AddrSpace::Data, &bv(0x1000 + n, 64)),
+                Some(0x7f)
+            );
+        }
+    }
+    #[test]
+    fn copy_captures_each_block_before_overlapping_destination_writes() {
+        let mut state = State {
+            memory: Some(memory()),
+            ..Default::default()
+        };
+        let mut env = crate::ConcreteEnvironment::new();
+        env.initialize_memory_bytes(AddrSpace::Data, &bv(0x1000, 64), &[1, 2, 3, 4, 5, 6, 7, 8])
+            .unwrap();
+        let result = invoke(
+            &mut state,
+            &mut env,
+            "aarch64.mops.memory_stage",
+            &[
+                (0x19010440, 32),
+                (0x1001, 64),
+                (0x1000, 64),
+                (4, 64),
+                (0, 1),
+                (1, 1),
+                (4, 64),
+                (0, 64),
+            ],
+            &[64, 64],
+        );
+        assert_eq!(result.outputs[0].low_u64(), 4);
+        for (n, expected) in [1, 1, 2, 3, 4, 6, 7, 8].into_iter().enumerate() {
+            assert_eq!(
+                env.memory_byte(AddrSpace::Data, &bv(0x1000 + n as u64, 64)),
+                Some(expected)
+            );
+        }
+    }
+    #[test]
+    fn tindex_uses_explicit_tables_and_commits_before_result_register() {
+        let policy = TIndexState {
+            current_el: 1,
+            poe2_implemented: true,
+            poe2_enabled: true,
+            tev_implemented: true,
+            unique_vectors_enabled: true,
+            fine_grained_change_trap: false,
+            implemented_indices: [true; 128],
+            index: 1,
+            saved_index: 0,
+        };
+        let mut state = State::default();
+        let mut policy = TIndexPolicy::new(policy, 0x8000);
+        policy
+            .table
+            .insert((TransitionKind::Forward, 1, 2), Ok((true, true)));
+        policy
+            .table
+            .insert((TransitionKind::Forward, 2, 3), Ok((false, false)));
+        state.tindex = Some(policy);
+        let mut env = crate::ConcreteEnvironment::new();
+        let prepared = invoke(
+            &mut state,
+            &mut env,
+            "aarch64.tindex.prepare",
+            &[
+                (0xd5800000, 32),
+                (0xffff_ffff_0000_0002, 64),
+                (0x1000, 64),
+                (0x1004, 64),
+            ],
+            &[64, 64, 64],
+        );
+        assert_eq!(
+            prepared
+                .outputs
+                .iter()
+                .map(BitVector::low_u64)
+                .collect::<Vec<_>>(),
+            [1, 2, 1]
+        );
+        assert!(prepared.effects.unwrap().registers.is_empty());
+        let committed = invoke(
+            &mut state,
+            &mut env,
+            "aarch64.tindex.commit",
+            &[(0xd5800000, 32), (1, 64), (2, 64)],
+            &[],
+        );
+        assert_eq!(committed.effects.unwrap().registers.len(), 1);
+        assert_eq!(
+            env.read_register(archsem_arm64::regmap::system(
+                archsem_arm64::regmap::TINDEX,
+                7
+            ))
+            .unwrap()
+            .low_u64(),
+            2
+        );
+        assert!(invoke(
+            &mut state,
+            &mut env,
+            "aarch64.tindex.synchronize",
+            &[(0xd5800000, 32), (1, 64)],
+            &[]
+        )
+        .fault
+        .is_none());
+        let denied = invoke(
+            &mut state,
+            &mut env,
+            "aarch64.tindex.prepare",
+            &[(0xd5800000, 32), (3, 64), (0x1000, 64), (0x1004, 64)],
+            &[64, 64, 64],
+        );
+        assert!(denied.fault.is_some());
+    }
+    #[test]
+    fn seeded_mte_random_tag_updates_the_named_state_and_honors_exclusions() {
+        let mut state = State {
+            mte: Some(MtePolicy {
+                enabled: true,
+                current_el: 1,
+                exclude: 0xfffe,
+                rrnd: false,
+                seed: 1,
+                tag: 0,
+                gmid_bytes: 64,
+                dczid_bytes: 64,
+            }),
+            ..Default::default()
+        };
+        let mut env = crate::ConcreteEnvironment::new();
+        let result = invoke(
+            &mut state,
+            &mut env,
+            "aarch64.mte.choose_tag_or_zero",
+            &[(0, 16)],
+            &[4],
+        );
+        assert_eq!(result.outputs[0].low_u64(), 0);
+        assert_eq!(result.effects.unwrap().registers.len(), 2);
+        assert_eq!(
+            env.read_register(archsem_arm64::regmap::system(
+                archsem_arm64::regmap::RGSR_SEED,
+                16
+            ))
+            .unwrap()
+            .low_u64(),
+            0x1000
+        );
+    }
+}

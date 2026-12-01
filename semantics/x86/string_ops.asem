@@ -1,0 +1,1000 @@
+language asem 1.0;
+module x86.string_ops;
+import "registers.asem";
+import "choices.asem";
+
+// The handwritten streams use the decoded destination width to derive the
+// byte step.  DF=1 selects the negative step; DF=0 selects the positive step.
+//
+// The pointer and count registers are *address-size* sized, not operand-size
+// and not fixed at 64 bits: a 16-bit address size steps SI/DI and tests CX,
+// and the increment must wrap at that width. Every RSI/RDI/RCX read, write,
+// step, and count test below is therefore at `bits<addr_width>`, the same
+// idiom the LOOP family in `control_flow.asem` uses for its count register.
+// Only the moved/compared *data* is at `dst_width`.
+
+subprogram REP_COUNT_LATCH {
+    let count = read reg RCX : bits<addr_width>;
+    let zero = const 0 : bits<addr_width>;
+    let nonzero = cmp ne(count, zero);
+    finish loop_latch nonzero;
+}
+
+// REPE/REPNE CMPS/SCAS. SDM Vol. 2B, REP/REPE/REPNE: "When a fault occurs
+// during the execution of a CMPS or SCAS instruction that is prefixed with
+// REPE or REPNE, the EFLAGS value is restored to the state prior to the
+// execution of the instruction." Each iteration's termination test consumes
+// its own compare result, but those status flags become architecturally
+// visible only on the iteration that ends the instruction: an iteration that
+// continues leaves them at their pre-instruction values, which is exactly
+// what a fault in a later iteration exposes next to the committed count and
+// pointer progress of the completed iterations.
+//
+// The repeat protocol runs the body, then the latch, and only the latch sees
+// a value for its predicate. So the compare iteration lives entirely in the
+// latch (loads, compare, pointer/count update, the flags guarded by "this is
+// the last iteration", and the continuation predicate), and the body is
+// empty. Interleaving is unchanged: one iteration is one body+latch pass, and
+// the drivers commit completed iterations exactly as before.
+subprogram REP_COMPARE_ENTRY {
+    finish fallthrough;
+}
+
+// After the iteration's pointer updates: decrement the count and decide
+// whether to continue. REP/REPE continues while the compared elements are
+// equal (ZF=1), REPNE while they differ (ZF=0); `result` is the iteration's
+// difference.
+fragment rep_compare_continue(result: value) -> (continue_rep, last_iteration) {
+    let count = read reg RCX : bits<addr_width>;
+    let one = const 1 : bits<addr_width>;
+    let next_count = binop sub(count, one) : bits<addr_width>;
+    write reg RCX <- next_count : bits<addr_width>;
+    let zero_count = const 0 : bits<addr_width>;
+    let count_nonzero = cmp ne(next_count, zero_count);
+    let zero_result = const 0 : bits<dst_width>;
+    static if has_repne_prefix {
+        let zf_match = cmp ne(result, zero_result);
+    } else {
+        let zf_match = cmp eq(result, zero_result);
+    }
+    let continue_rep = binop and(count_nonzero, zf_match) : bits<1>;
+    let last_iteration = unop not(continue_rep) : bits<1>;
+}
+
+// The source DS:[rSI] of MOVS, LODS and CMPS honors a segment override: it is
+// addressed through the decoded source operand's effective address, which
+// adds an FS/GS base in 64-bit mode (and tags the segment under the
+// segmented model). rSI itself is still read for the pointer step.
+// ES:[rDI] cannot be overridden.
+//
+// CMPS reads DS:[rSI] (segment overridable) and ES:[rDI]. The order of the two
+// reads -- and so which fault is reported when both operands of one iteration
+// fault -- is not architectural; the SDM does not specify it. It is an
+// implementation-defined machine-profile choice (key 8851, Branch range):
+// 1 = ES:[rDI] is checked and read first (observed on Intel Arrow Lake),
+// 0 = DS:[rSI] first. The compared values do not depend on the order.
+fragment cmps_operands() -> (rsi, rdi, lhs, rhs, result) {
+    let rsi = read reg RSI : bits<addr_width>;
+    let rdi = read reg RDI : bits<addr_width>;
+    let es_first = choose CMPS_ES_BEFORE_DS;
+    let ds_first = unop not(es_first) : bits<1>;
+    let rhs_early = load_cond(rdi, es_first) : bits<dst_width>;
+    let src = effective_address operand 0;
+    let lhs = load(src) : bits<dst_width>;
+    let rhs_late = load_cond(rdi, ds_first) : bits<dst_width>;
+    let rhs = select(es_first, rhs_early, rhs_late);
+    let result = binop sub(lhs, rhs) : bits<dst_width>;
+}
+
+fragment cmps_advance(rsi: value, rdi: value) {
+    let direction = read reg DF : bits<1>;
+    let size = const shr(dst_width, 3) : bits<addr_width>;
+    let neg_size = const sub(0, shr(dst_width, 3)) : bits<addr_width>;
+    let step = select(direction, neg_size, size);
+    let next_rsi = binop add(rsi, step) : bits<addr_width>;
+    write reg RSI <- next_rsi : bits<addr_width>;
+    let next_rdi = binop add(rdi, step) : bits<addr_width>;
+    write reg RDI <- next_rdi : bits<addr_width>;
+}
+
+fragment scas_operands() -> (accumulator, rdi, value, result) {
+    let accumulator = read reg RAX : bits<dst_width>;
+    let rdi = read reg RDI : bits<addr_width>;
+    let value = load(rdi) : bits<dst_width>;
+    let result = binop sub(accumulator, value) : bits<dst_width>;
+}
+
+fragment scas_advance(rdi: value) {
+    let direction = read reg DF : bits<1>;
+    let size = const shr(dst_width, 3) : bits<addr_width>;
+    let neg_size = const sub(0, shr(dst_width, 3)) : bits<addr_width>;
+    let step = select(direction, neg_size, size);
+    let next_rdi = binop add(rdi, step) : bits<addr_width>;
+    write reg RDI <- next_rdi : bits<addr_width>;
+}
+
+subprogram SCAS_REP_LATCH {
+    let (accumulator, rdi, value, result) = scas_operands();
+    expand scas_advance(rdi);
+    let (continue_rep, last_iteration) = rep_compare_continue(result);
+    flags over(result: result, a: accumulator, b: value) : bits<dst_width> when last_iteration {
+        zero      <- zf;
+        sign      <- sf;
+        parity    <- pf;
+        carry     <- borrow_sub;
+        overflow  <- overflow_sub;
+        aux_carry <- aux_sub;
+    }
+    finish loop_latch continue_rep;
+}
+
+subprogram CMPS_REP_LATCH {
+    expand cmps_operands() -> (rsi, rdi, lhs, rhs, result);
+    expand cmps_advance(rsi, rdi);
+    let (continue_rep, last_iteration) = rep_compare_continue(result);
+    flags over(result: result, a: lhs, b: rhs) : bits<dst_width> when last_iteration {
+        zero      <- zf;
+        sign      <- sf;
+        parity    <- pf;
+        carry     <- borrow_sub;
+        overflow  <- overflow_sub;
+        aux_carry <- aux_sub;
+    }
+    finish loop_latch continue_rep;
+}
+
+subprogram MOVS_BODY {
+    let rsi = read reg RSI : bits<addr_width>;
+    let rdi = read reg RDI : bits<addr_width>;
+    let src = effective_address operand 1;
+    let value = load(src) : bits<dst_width>;
+    store(rdi, value);
+    let direction = read reg DF : bits<1>;
+    let size = const shr(dst_width, 3) : bits<addr_width>;
+    let neg_size = const sub(0, shr(dst_width, 3)) : bits<addr_width>;
+    let step = select(direction, neg_size, size);
+    let next_rsi = binop add(rsi, step) : bits<addr_width>;
+    write reg RSI <- next_rsi : bits<addr_width>;
+    let next_rdi = binop add(rdi, step) : bits<addr_width>;
+    write reg RDI <- next_rdi : bits<addr_width>;
+    let count = read reg RCX : bits<addr_width>;
+    let one = const 1 : bits<addr_width>;
+    let next_count = binop sub(count, one) : bits<addr_width>;
+    write reg RCX <- next_count : bits<addr_width>;
+    finish fallthrough;
+}
+
+subprogram STOS_BODY {
+    let rdi = read reg RDI : bits<addr_width>;
+    let value = read reg RAX : bits<dst_width>;
+    store(rdi, value);
+    let direction = read reg DF : bits<1>;
+    let size = const shr(dst_width, 3) : bits<addr_width>;
+    let neg_size = const sub(0, shr(dst_width, 3)) : bits<addr_width>;
+    let step = select(direction, neg_size, size);
+    let next_rdi = binop add(rdi, step) : bits<addr_width>;
+    write reg RDI <- next_rdi : bits<addr_width>;
+    let count = read reg RCX : bits<addr_width>;
+    let one = const 1 : bits<addr_width>;
+    let next_count = binop sub(count, one) : bits<addr_width>;
+    write reg RCX <- next_count : bits<addr_width>;
+    finish fallthrough;
+}
+
+subprogram LODS_BODY {
+    let rsi = read reg RSI : bits<addr_width>;
+    let src = effective_address operand 1;
+    let value = load(src) : bits<dst_width>;
+    write reg RAX <- value : bits<dst_width>;
+    let direction = read reg DF : bits<1>;
+    let size = const shr(dst_width, 3) : bits<addr_width>;
+    let neg_size = const sub(0, shr(dst_width, 3)) : bits<addr_width>;
+    let step = select(direction, neg_size, size);
+    let next_rsi = binop add(rsi, step) : bits<addr_width>;
+    write reg RSI <- next_rsi : bits<addr_width>;
+    let count = read reg RCX : bits<addr_width>;
+    let one = const 1 : bits<addr_width>;
+    let next_count = binop sub(count, one) : bits<addr_width>;
+    write reg RCX <- next_count : bits<addr_width>;
+    finish fallthrough;
+}
+
+template movs_root() {
+    static if has_rep_prefix {
+        let count = read reg RCX : bits<addr_width>;
+        let zero = const 0 : bits<addr_width>;
+        let nonzero = cmp ne(count, zero);
+        finish rep nonzero body MOVS_BODY latch REP_COUNT_LATCH;
+    } else {
+        let rsi = read reg RSI : bits<addr_width>;
+        let rdi = read reg RDI : bits<addr_width>;
+        let src = effective_address operand 1;
+        let value = load(src) : bits<dst_width>;
+        store(rdi, value);
+        let direction = read reg DF : bits<1>;
+        let size = const shr(dst_width, 3) : bits<addr_width>;
+        let neg_size = const sub(0, shr(dst_width, 3)) : bits<addr_width>;
+        let step = select(direction, neg_size, size);
+        let next_rsi = binop add(rsi, step) : bits<addr_width>;
+        write reg RSI <- next_rsi : bits<addr_width>;
+        let next_rdi = binop add(rdi, step) : bits<addr_width>;
+        write reg RDI <- next_rdi : bits<addr_width>;
+        finish fallthrough;
+    }
+}
+
+template stos_root() {
+    static if has_rep_prefix {
+        let count = read reg RCX : bits<addr_width>;
+        let zero = const 0 : bits<addr_width>;
+        let nonzero = cmp ne(count, zero);
+        finish rep nonzero body STOS_BODY latch REP_COUNT_LATCH;
+    } else {
+        let rdi = read reg RDI : bits<addr_width>;
+        let value = read reg RAX : bits<dst_width>;
+        store(rdi, value);
+        let direction = read reg DF : bits<1>;
+        let size = const shr(dst_width, 3) : bits<addr_width>;
+        let neg_size = const sub(0, shr(dst_width, 3)) : bits<addr_width>;
+        let step = select(direction, neg_size, size);
+        let next_rdi = binop add(rdi, step) : bits<addr_width>;
+        write reg RDI <- next_rdi : bits<addr_width>;
+        finish fallthrough;
+    }
+}
+
+template lods_root() {
+    static if has_rep_prefix {
+        let count = read reg RCX : bits<addr_width>;
+        let zero = const 0 : bits<addr_width>;
+        let nonzero = cmp ne(count, zero);
+        finish rep nonzero body LODS_BODY latch REP_COUNT_LATCH;
+    } else {
+        let rsi = read reg RSI : bits<addr_width>;
+        let src = effective_address operand 1;
+        let value = load(src) : bits<dst_width>;
+        write reg RAX <- value : bits<dst_width>;
+        let direction = read reg DF : bits<1>;
+        let size = const shr(dst_width, 3) : bits<addr_width>;
+        let neg_size = const sub(0, shr(dst_width, 3)) : bits<addr_width>;
+        let step = select(direction, neg_size, size);
+        let next_rsi = binop add(rsi, step) : bits<addr_width>;
+        write reg RSI <- next_rsi : bits<addr_width>;
+        finish fallthrough;
+    }
+}
+
+template scas_root() {
+    static if has_rep_prefix {
+        let count = read reg RCX : bits<addr_width>;
+        let zero = const 0 : bits<addr_width>;
+        let nonzero = cmp ne(count, zero);
+        finish rep nonzero body REP_COMPARE_ENTRY latch SCAS_REP_LATCH;
+    } else {
+        let accumulator = read reg RAX : bits<dst_width>;
+        let rdi = read reg RDI : bits<addr_width>;
+        let value = load(rdi) : bits<dst_width>;
+        let result = binop sub(accumulator, value) : bits<dst_width>;
+        emit_flags sub(result: result, a: accumulator, b: value) : bits<dst_width>;
+        let direction = read reg DF : bits<1>;
+        let size = const shr(dst_width, 3) : bits<addr_width>;
+        let neg_size = const sub(0, shr(dst_width, 3)) : bits<addr_width>;
+        let step = select(direction, neg_size, size);
+        let next_rdi = binop add(rdi, step) : bits<addr_width>;
+        write reg RDI <- next_rdi : bits<addr_width>;
+        finish fallthrough;
+    }
+}
+
+template cmps_root() {
+    static if has_rep_prefix {
+        let count = read reg RCX : bits<addr_width>;
+        let zero = const 0 : bits<addr_width>;
+        let nonzero = cmp ne(count, zero);
+        finish rep nonzero body REP_COMPARE_ENTRY latch CMPS_REP_LATCH;
+    } else {
+        expand cmps_operands() -> (rsi, rdi, lhs, rhs, result);
+        emit_flags sub(result: result, a: lhs, b: rhs) : bits<dst_width>;
+        expand cmps_advance(rsi, rdi);
+        finish fallthrough;
+    }
+}
+
+program MOVS route "MOVS" = movs_root();
+program STOS route "STOS" = stos_root();
+program LODS route "LODS" = lods_root();
+program SCAS route "SCAS" = scas_root();
+program CMPS route "CMPS" = cmps_root();
+
+form MOVSB_M8_M8 for MOVS {
+    decoder "Movsb_m8_m8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_move;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<8>;
+    implicit "DEST" memory write : bits<8>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form MOVS_B_REP for MOVS {
+    decoder "Movsb_m8_m8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_movs;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<8>;
+    implicit "DEST" memory write : bits<8>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form MOVS_W_PLAIN for MOVS {
+    decoder "Movsw_m16_m16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_movs;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<16>;
+    implicit "DEST" memory write : bits<16>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form MOVS_W_REP for MOVS {
+    decoder "Movsw_m16_m16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_movs;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<16>;
+    implicit "DEST" memory write : bits<16>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form MOVS_D_PLAIN for MOVS {
+    decoder "Movsd_m32_m32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_movs;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<32>;
+    implicit "DEST" memory write : bits<32>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form MOVS_D_REP for MOVS {
+    decoder "Movsd_m32_m32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_movs;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<32>;
+    implicit "DEST" memory write : bits<32>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form MOVS_Q_PLAIN for MOVS {
+    decoder "Movsq_m64_m64";
+    family legacy;
+    modes(64);
+    lowering string_movs;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<64>;
+    implicit "DEST" memory write : bits<64>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form MOVS_Q_REP for MOVS {
+    decoder "Movsq_m64_m64";
+    family legacy;
+    modes(64);
+    lowering string_movs;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<64>;
+    implicit "DEST" memory write : bits<64>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form STOS_B_PLAIN for STOS {
+    decoder "Stosb_m8_AL";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_stos;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<8>;
+    implicit "DF" flag read : bits<1>;
+    implicit "DEST" memory write : bits<8>;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form STOS_B_REP for STOS {
+    decoder "Stosb_m8_AL";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_stos;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<8>;
+    implicit "DF" flag read : bits<1>;
+    implicit "DEST" memory write : bits<8>;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form STOS_W_PLAIN for STOS {
+    decoder "Stosw_m16_AX";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_stos;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<16>;
+    implicit "DF" flag read : bits<1>;
+    implicit "DEST" memory write : bits<16>;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form STOS_W_REP for STOS {
+    decoder "Stosw_m16_AX";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_stos;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<16>;
+    implicit "DF" flag read : bits<1>;
+    implicit "DEST" memory write : bits<16>;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form STOS_D_PLAIN for STOS {
+    decoder "Stosd_m32_EAX";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_stos;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "DF" flag read : bits<1>;
+    implicit "DEST" memory write : bits<32>;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form STOS_D_REP for STOS {
+    decoder "Stosd_m32_EAX";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_stos;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "DF" flag read : bits<1>;
+    implicit "DEST" memory write : bits<32>;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form STOS_Q_PLAIN for STOS {
+    decoder "Stosq_m64_RAX";
+    family legacy;
+    modes(64);
+    lowering string_stos;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "DEST" memory write : bits<64>;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form STOS_Q_REP for STOS {
+    decoder "Stosq_m64_RAX";
+    family legacy;
+    modes(64);
+    lowering string_stos;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "DEST" memory write : bits<64>;
+    memory implicit "DEST" write may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form LODS_B_PLAIN for LODS {
+    decoder "Lodsb_AL_m8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_lods;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg write gpr : bits<8>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<8>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form LODS_B_REP for LODS {
+    decoder "Lodsb_AL_m8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_lods;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg write gpr : bits<8>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<8>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form LODS_W_PLAIN for LODS {
+    decoder "Lodsw_AX_m16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_lods;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg write gpr : bits<16>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<16>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form LODS_W_REP for LODS {
+    decoder "Lodsw_AX_m16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_lods;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg write gpr : bits<16>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<16>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form LODS_D_PLAIN for LODS {
+    decoder "Lodsd_EAX_m32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_lods;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg write gpr : bits<32>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<32>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form LODS_D_REP for LODS {
+    decoder "Lodsd_EAX_m32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_lods;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg write gpr : bits<32>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<32>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form LODS_Q_PLAIN for LODS {
+    decoder "Lodsq_RAX_m64";
+    family legacy;
+    modes(64);
+    lowering string_lods;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg write gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<64>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form LODS_Q_REP for LODS {
+    decoder "Lodsq_RAX_m64";
+    family legacy;
+    modes(64);
+    lowering string_lods;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg write gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<64>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form SCAS_B_PLAIN for SCAS {
+    decoder "Scasb_AL_m8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_scas;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<8>;
+    implicit "DF" flag read : bits<1>;
+    implicit "DEST" memory read : bits<8>;
+    memory implicit "DEST" read may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form SCAS_B_REP for SCAS {
+    decoder "Scasb_AL_m8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_scas;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<8>;
+    implicit "DF" flag read : bits<1>;
+    implicit "DEST" memory read : bits<8>;
+    memory implicit "DEST" read may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form SCAS_B_REPNE for SCAS {
+    decoder "Scasb_AL_m8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_scas;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<8>;
+    implicit "DF" flag read : bits<1>;
+    implicit "DEST" memory read : bits<8>;
+    memory implicit "DEST" read may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep forbidden;
+    prefix repne required;
+}
+form SCAS_W_PLAIN for SCAS {
+    decoder "Scasw_AX_m16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_scas;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<16>;
+    implicit "DF" flag read : bits<1>;
+    implicit "DEST" memory read : bits<16>;
+    memory implicit "DEST" read may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form SCAS_W_REP for SCAS {
+    decoder "Scasw_AX_m16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_scas;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<16>;
+    implicit "DF" flag read : bits<1>;
+    implicit "DEST" memory read : bits<16>;
+    memory implicit "DEST" read may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form SCAS_W_REPNE for SCAS {
+    decoder "Scasw_AX_m16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_scas;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<16>;
+    implicit "DF" flag read : bits<1>;
+    implicit "DEST" memory read : bits<16>;
+    memory implicit "DEST" read may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep forbidden;
+    prefix repne required;
+}
+form SCAS_D_PLAIN for SCAS {
+    decoder "Scasd_EAX_m32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_scas;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "DF" flag read : bits<1>;
+    implicit "DEST" memory read : bits<32>;
+    memory implicit "DEST" read may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form SCAS_D_REP for SCAS {
+    decoder "Scasd_EAX_m32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_scas;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "DF" flag read : bits<1>;
+    implicit "DEST" memory read : bits<32>;
+    memory implicit "DEST" read may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form SCAS_D_REPNE for SCAS {
+    decoder "Scasd_EAX_m32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_scas;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "DF" flag read : bits<1>;
+    implicit "DEST" memory read : bits<32>;
+    memory implicit "DEST" read may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep forbidden;
+    prefix repne required;
+}
+form SCAS_Q_PLAIN for SCAS {
+    decoder "Scasq_RAX_m64";
+    family legacy;
+    modes(64);
+    lowering string_scas;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "DEST" memory read : bits<64>;
+    memory implicit "DEST" read may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form SCAS_Q_REP for SCAS {
+    decoder "Scasq_RAX_m64";
+    family legacy;
+    modes(64);
+    lowering string_scas;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "DEST" memory read : bits<64>;
+    memory implicit "DEST" read may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form SCAS_Q_REPNE for SCAS {
+    decoder "Scasq_RAX_m64";
+    family legacy;
+    modes(64);
+    lowering string_scas;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "DEST" memory read : bits<64>;
+    memory implicit "DEST" read may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep forbidden;
+    prefix repne required;
+}
+form CMPS_B_PLAIN for CMPS {
+    decoder "Cmpsb_m8_m8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_cmps;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<8>;
+    implicit "DEST" memory read : bits<8>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" read may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form CMPS_B_REP for CMPS {
+    decoder "Cmpsb_m8_m8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_cmps;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<8>;
+    implicit "DEST" memory read : bits<8>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" read may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form CMPS_B_REPNE for CMPS {
+    decoder "Cmpsb_m8_m8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_cmps;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<8>;
+    implicit "DEST" memory read : bits<8>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" read may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep forbidden;
+    prefix repne required;
+}
+form CMPS_W_PLAIN for CMPS {
+    decoder "Cmpsw_m16_m16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_cmps;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<16>;
+    implicit "DEST" memory read : bits<16>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" read may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form CMPS_W_REP for CMPS {
+    decoder "Cmpsw_m16_m16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_cmps;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<16>;
+    implicit "DEST" memory read : bits<16>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" read may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form CMPS_W_REPNE for CMPS {
+    decoder "Cmpsw_m16_m16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_cmps;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<16>;
+    implicit "DEST" memory read : bits<16>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" read may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep forbidden;
+    prefix repne required;
+}
+form CMPS_D_PLAIN for CMPS {
+    decoder "Cmpsd_m32_m32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_cmps;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<32>;
+    implicit "DEST" memory read : bits<32>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" read may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form CMPS_D_REP for CMPS {
+    decoder "Cmpsd_m32_m32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_cmps;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<32>;
+    implicit "DEST" memory read : bits<32>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" read may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form CMPS_D_REPNE for CMPS {
+    decoder "Cmpsd_m32_m32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering string_cmps;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<32>;
+    implicit "DEST" memory read : bits<32>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" read may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep forbidden;
+    prefix repne required;
+}
+form CMPS_Q_PLAIN for CMPS {
+    decoder "Cmpsq_m64_m64";
+    family legacy;
+    modes(64);
+    lowering string_cmps;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<64>;
+    implicit "DEST" memory read : bits<64>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" read may_fault may_alias nonatomic;
+    prefix rep forbidden;
+    prefix repne forbidden;
+}
+form CMPS_Q_REP for CMPS {
+    decoder "Cmpsq_m64_m64";
+    family legacy;
+    modes(64);
+    lowering string_cmps;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<64>;
+    implicit "DEST" memory read : bits<64>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" read may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep required;
+    prefix repne forbidden;
+}
+form CMPS_Q_REPNE for CMPS {
+    decoder "Cmpsq_m64_m64";
+    family legacy;
+    modes(64);
+    lowering string_cmps;
+    implicit "RSI" reg read_write gpr : bits<64>;
+    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "DF" flag read : bits<1>;
+    implicit "SRC" memory read : bits<64>;
+    implicit "DEST" memory read : bits<64>;
+    memory implicit "SRC" read may_fault may_alias nonatomic;
+    memory implicit "DEST" read may_fault may_alias nonatomic;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    prefix rep forbidden;
+    prefix repne required;
+}

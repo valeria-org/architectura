@@ -1,0 +1,121 @@
+language asem 1.0;
+module x86.control_flow_traps;
+import "registers.asem";
+
+fault SOFTWARE_INTERRUPT = "INT" trigger software class trap;
+fault BREAKPOINT = "#BP" trigger breakpoint class trap;
+fault OVERFLOW = "#OF" trigger overflow class trap;
+
+// The one-byte INT3 encoding has an architecturally implicit breakpoint vector.
+template int3() {
+    trap BREAKPOINT payload vector implicit(3) : bits<8>;
+}
+
+// INT's imm8 is an encoded operand and is carried by the terminal trap.
+template int() {
+    trap SOFTWARE_INTERRUPT payload vector encoded_operand(0) : bits<8>;
+}
+
+// INTO reads OF before taking the conditional overflow trap.  The fallthrough
+// edge is supplied by the conditional terminal when OF is clear.
+template into() {
+    let overflow_set = read flag overflow;
+    trap OVERFLOW payload vector implicit(4) : bits<8> when overflow_set;
+}
+
+// JCXZ/JECXZ/JRCXZ branch when the count register is zero, and change nothing.
+// The count width is the address size, which the encoding pins (`Jcxz_*` is
+// a16, `Jecxz_*` a32, `Jrcxz_*` a64), so `addr_width` reads CX, ECX or RCX —
+// the same lowering LOOP uses. The taken target is the decoded near-branch
+// target, which the decoder already truncates to the operand size (`66 E3`
+// in 32-bit mode branches to a 16-bit IP).
+template jcxz() {
+    let count = read reg RCX : bits<addr_width>;
+    let zero = const 0 : bits<addr_width>;
+    let is_zero = cmp eq(count, zero);
+    branch is_zero to direct(imm_of_operand(0));
+}
+
+program INT3 route "INT3" = int3();
+program INT route "INT" = int();
+program INTO route "INTO" = into();
+program JCXZ route "JCXZ" = jcxz();
+program JECXZ route "JECXZ" = jcxz();
+program JRCXZ route "JRCXZ" = jcxz();
+
+form INT3 for INT3 {
+    decoder "Int3";
+    family legacy;
+    modes(16, 32, 64);
+    lowering trap;
+}
+form INT_IMM8 for INT {
+    decoder "Int_imm8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering trap;
+    operand 0 read imm any : bits<8>;
+}
+form INTO for INTO {
+    decoder "Into";
+    family legacy;
+    modes(16, 32);
+    lowering trap;
+}
+
+form JCXZ_REL8_16 for JCXZ {
+    decoder "Jcxz_rel8_16";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read gpr : bits<16>;
+}
+form JCXZ_REL8_32 for JCXZ {
+    decoder "Jcxz_rel8_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read gpr : bits<16>;
+}
+form JECXZ_REL8_16 for JECXZ {
+    decoder "Jecxz_rel8_16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read gpr : bits<32>;
+}
+form JECXZ_REL8_32 for JECXZ {
+    decoder "Jecxz_rel8_32";
+    family legacy;
+    modes(16, 32);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read gpr : bits<32>;
+}
+form JECXZ_REL8_64 for JECXZ {
+    decoder "Jecxz_rel8_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read gpr : bits<32>;
+}
+form JRCXZ_REL8_16 for JRCXZ {
+    decoder "Jrcxz_rel8_16";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read gpr : bits<64>;
+}
+form JRCXZ_REL8_64 for JRCXZ {
+    decoder "Jrcxz_rel8_64";
+    family legacy;
+    modes(64);
+    lowering control_transfer;
+    operand 0 read rel any : bits<8>;
+    implicit "RCX" reg read gpr : bits<64>;
+}

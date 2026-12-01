@@ -1,0 +1,235 @@
+language asem 1.0;
+module x86.compare_exchange;
+import "registers.asem";
+import "choices.asem";
+
+// The plain (non-LOCK) CMPXCHG/CMPXCHG8B/CMPXCHG16B realizations. The LOCK
+// realizations are `atomic_compare_exchange.asem` and
+// `atomic_compare_exchange_wide.asem`; these perform an ordinary load and
+// store. The processor writes a memory destination on both compare paths (the
+// old value back on failure), so the store is unconditional.
+
+// GP_UNALIGNED: CMPXCHG16B requires a 16-byte aligned operand with or without LOCK and
+// raises #GP(0) otherwise, independently of the AC alignment-check machinery.
+// CMPXCHG8B has no alignment requirement.
+
+// `CMPXCHG r/m, r`: compare the accumulator with the destination; equal stores
+// the source into the destination, unequal loads the destination into the
+// accumulator. Subtraction flags.
+//
+// The accumulator is written only on failure: a 32-bit write zero-extends, so
+// writing the equal value on success would clear RAX[63:32]. A 32-bit register
+// destination is written on success; on failure in 64-bit mode Intel writes it
+// back (`DEST := TEMP`, zero-extending bits 63:32) while AMD leaves it
+// untouched, which is implementation-defined choice key 8711 (1 = written
+// back). Outside 64-bit mode the upper half is not architecturally visible.
+// The memory destination is written before the accumulator so an address that
+// uses rAX is formed from its original value.
+template cmpxchg() {
+    let accumulator = read reg RAX : bits<dst_width>;
+    let destination = read operand 0 : bits<dst_width>;
+    let source = read operand 1 : bits<dst_width>;
+    let difference = binop sub(accumulator, destination) : bits<dst_width>;
+    let equal = cmp eq(accumulator, destination);
+    let failed = cmp ne(accumulator, destination);
+    static if operand_is_memory(0) {
+        let stored = select(equal, source, destination);
+        write operand 0 <- stored;
+    } else {
+        static if dst_width_eq(32) {
+            when equal {
+                write decoded operand 0 <- source : bits<32> parent bits<64> zero_extend;
+            }
+            static if long_mode {
+                let writes_back = choose CMPXCHG32_FAIL_WRITES_RAX;
+                let write_back = binop and(failed, writes_back) : bits<1>;
+                when write_back {
+                    write decoded operand 0 <- destination : bits<32> parent bits<64> zero_extend;
+                }
+            }
+        } else {
+            let stored = select(equal, source, destination);
+            write operand 0 <- stored;
+        }
+    }
+    emit_flags sub(result: difference, a: accumulator, b: destination) : bits<dst_width>;
+    when failed {
+        write reg RAX <- destination : bits<dst_width>;
+    }
+    finish fallthrough;
+}
+
+// `CMPXCHG8B m64`: compare EDX:EAX with the operand; equal stores ECX:EBX and
+// sets ZF, unequal loads the operand into EDX:EAX and clears ZF. Only ZF is
+// affected. On success EAX/EDX are not written at all, so their 64-bit parents
+// stay intact; on failure the 32-bit writes zero-extend.
+template cmpxchg8b() {
+    let memory = read operand 0 : bits<64>;
+    let rax = read reg RAX : bits<64>;
+    let rdx = read reg RDX : bits<64>;
+    let rbx = read reg RBX : bits<32>;
+    let rcx = read reg RCX : bits<32>;
+    let memory_low = vec_extract(memory, 0) : bits<32>;
+    let memory_high = vec_extract(memory, 1) : bits<32>;
+    let expected_low = trunc(rax) : bits<32>;
+    let expected_high = trunc(rdx) : bits<32>;
+    let low_equal = cmp eq(memory_low, expected_low);
+    let high_equal = cmp eq(memory_high, expected_high);
+    let equal = binop and(low_equal, high_equal) : bits<1>;
+    let zero = const 0 : bits<64>;
+    let desired_low = vec_insert(zero, rbx, 0);
+    let desired = vec_insert(desired_low, rcx, 1);
+    let stored = select(equal, desired, memory);
+    write operand 0 <- stored;
+    write flag zero <- equal;
+    let old_rax = zext(memory_low) : bits<64>;
+    let old_rdx = zext(memory_high) : bits<64>;
+    let result_rax = select(equal, rax, old_rax);
+    let result_rdx = select(equal, rdx, old_rdx);
+    write reg RAX <- result_rax : bits<64>;
+    write reg RDX <- result_rdx : bits<64>;
+    finish fallthrough;
+}
+
+// `CMPXCHG16B m128`: the 64-bit-halves analogue of CMPXCHG8B, plus the
+// 16-byte alignment #GP(0), raised before the operand is accessed.
+template cmpxchg16b() {
+    let address = effective_address operand 0;
+    let align_mask = const 15 : bits<addr_width>;
+    let offset_in_line = binop and(address, align_mask) : bits<addr_width>;
+    let aligned_zero = const 0 : bits<addr_width>;
+    let misaligned = cmp ne(offset_in_line, aligned_zero);
+    fault GP_UNALIGNED when misaligned;
+    let memory = read operand 0 : bits<128>;
+    let rax = read reg RAX : bits<64>;
+    let rdx = read reg RDX : bits<64>;
+    let rbx = read reg RBX : bits<64>;
+    let rcx = read reg RCX : bits<64>;
+    let memory_low = vec_extract(memory, 0) : bits<64>;
+    let memory_high = vec_extract(memory, 1) : bits<64>;
+    let low_equal = cmp eq(memory_low, rax);
+    let high_equal = cmp eq(memory_high, rdx);
+    let equal = binop and(low_equal, high_equal) : bits<1>;
+    let zero = const 0 : bits<128>;
+    let desired_low = vec_insert(zero, rbx, 0);
+    let desired = vec_insert(desired_low, rcx, 1);
+    let stored = select(equal, desired, memory);
+    write operand 0 <- stored;
+    write flag zero <- equal;
+    write reg RAX <- memory_low : bits<64>;
+    write reg RDX <- memory_high : bits<64>;
+    finish fallthrough;
+}
+
+program CMPXCHG route "CMPXCHG" = cmpxchg();
+program CMPXCHG8B route "CMPXCHG8B" = cmpxchg8b();
+program CMPXCHG16B route "CMPXCHG16B" = cmpxchg16b();
+
+form CMPXCHG_RM8_R8_PLAIN for CMPXCHG {
+    decoder "Cmpxchg_rm8_r8";
+    family legacy;
+    modes(16, 32, 64);
+    lowering integer_atomic;
+    operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<8>;
+    implicit "RAX" reg read_write gpr : bits<8>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form CMPXCHG_RM16_R16_PLAIN for CMPXCHG {
+    decoder "Cmpxchg_rm16_r16";
+    family legacy;
+    modes(16, 32, 64);
+    lowering integer_atomic;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<16>;
+    implicit "RAX" reg read_write gpr : bits<16>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form CMPXCHG_RM32_R32_PLAIN for CMPXCHG {
+    decoder "Cmpxchg_rm32_r32";
+    family legacy;
+    modes(16, 32, 64);
+    lowering integer_atomic;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg gpr : bits<32>;
+    implicit "RAX" reg read_write gpr : bits<32>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form CMPXCHG_RM64_R64_PLAIN for CMPXCHG {
+    decoder "Cmpxchg_rm64_r64";
+    family legacy;
+    modes(64);
+    lowering integer_atomic;
+    operand 0 read_write rm gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form CMPXCHG486_RM8_R8_PLAIN for CMPXCHG {
+    decoder "Cmpxchg486_rm8_r8";
+    family legacy;
+    modes(16, 32);
+    lowering integer_atomic;
+    operand 0 read_write rm gpr : bits<8> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<8>;
+    implicit "RAX" reg read_write gpr : bits<8>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form CMPXCHG486_RM16_R16_PLAIN for CMPXCHG {
+    decoder "Cmpxchg486_rm16_r16";
+    family legacy;
+    modes(16, 32);
+    lowering integer_atomic;
+    operand 0 read_write rm gpr : bits<16> parent bits<64> preserve;
+    operand 1 read reg gpr : bits<16>;
+    implicit "RAX" reg read_write gpr : bits<16>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form CMPXCHG486_RM32_R32_PLAIN for CMPXCHG {
+    decoder "Cmpxchg486_rm32_r32";
+    family legacy;
+    modes(16, 32);
+    lowering integer_atomic;
+    operand 0 read_write rm gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg gpr : bits<32>;
+    implicit "RAX" reg read_write gpr : bits<32>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form CMPXCHG8B_M64_PLAIN for CMPXCHG8B {
+    decoder "Cmpxchg8b_m64";
+    family legacy;
+    // 0F C7 /1 is gated by CPUID.CX8, not by execution mode.
+    modes(16, 32, 64);
+    features(cx8);
+    lowering integer_atomic;
+    operand 0 read_write mem any : bits<64>;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "RBX" reg read gpr : bits<32>;
+    implicit "RCX" reg read gpr : bits<32>;
+    implicit "ZF" flag write : bits<1>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
+form CMPXCHG16B_M128_PLAIN for CMPXCHG16B {
+    decoder "Cmpxchg16b_m128";
+    family legacy;
+    modes(64);
+    features(cx16);
+    lowering integer_atomic;
+    operand 0 read_write mem any : bits<128>;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RDX" reg read_write gpr : bits<64>;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read gpr : bits<64>;
+    implicit "ZF" flag write : bits<1>;
+    prefix lock forbidden;
+    memory operand 0 read_write may_fault may_alias nonatomic;
+}
