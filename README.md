@@ -189,6 +189,18 @@ Key properties of the semantic contract:
 | [`archsem-uops-info`](archsem-uops-info) | Offline `uops.info` XML snapshot importer |
 | [`archsem-examples`](archsem-examples) / [`archsem-benchmarks`](archsem-benchmarks) / [`archsem-conformance`](archsem-conformance) | Runnable target-neutral examples, deterministic pipeline baselines, and cross-component conformance suite |
 
+Instruction counts and semantic coverage are generated from the live tables, not
+maintained in this document. `cargo run -p archsem-export -- coverage x86` (or
+`arm64`) emits the versioned, deterministic JSON report; add
+`--profile <name>` for one architecture profile, and use
+`cargo run -p archsem-export -- inspect x86 4801d8` to print the resolved
+semantic program of a single encoding. Coverage schema major 10 exports, for every
+decoder route, the exact resolved program, its statically verified form contracts,
+an exclusive `implemented`/`implemented_with_opaque_boundary`/`explicit_opaque`/
+`explicit_unsupported` disposition, and the reviewed fidelity label. This is
+disposition completeness, not a claim of ISA feature parity: missing mappings stay
+visible as `explicit_unsupported` and are never counted as implemented.
+
 ---
 
 ## Platform Support & Building

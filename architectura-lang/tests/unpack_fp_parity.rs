@@ -88,14 +88,14 @@ fn expected_avx(elem_bits: i64, log2_lanes: i64, lane_mask: i64, base_offset: i6
     let lanes = ImmExprRef::Shr(&width, &log2);
     let lane = source_lane(lane_mask, base_offset);
     let then_body = [MicroOpRef::VExtract {
-        dst: 3,
+        dst: 4,
         vec: 0,
         lane,
         elem_bits: ImmExprRef::Lit(elem_bits),
     }];
     let else_body = [MicroOpRef::VExtract {
-        dst: 3,
-        vec: 1,
+        dst: 4,
+        vec: 2,
         lane,
         elem_bits: ImmExprRef::Lit(elem_bits),
     }];
@@ -106,28 +106,29 @@ fn expected_avx(elem_bits: i64, log2_lanes: i64, lane_mask: i64, base_offset: i6
             els: &else_body,
         },
         MicroOpRef::VInsert {
-            dst: 2,
-            vec: 2,
-            elem: 3,
+            dst: 3,
+            vec: 3,
+            elem: 4,
             lane: ImmExprRef::Lane,
         },
     ];
     // EVEX `{1toN}`: the rm source may be one element broadcast across the lanes.
+    // The compiler allocates the lowest free slot first, so its scalar is slot 1.
     let broadcast = [
         MicroOpRef::ReadOp {
-            dst: 4,
+            dst: 1,
             op: 2,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VBroadcast {
-            dst: 1,
-            scalar: 4,
+            dst: 2,
+            scalar: 1,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes,
         },
     ];
     let plain = [MicroOpRef::ReadOp {
-        dst: 1,
+        dst: 2,
         op: 2,
         w: width,
     }];
@@ -143,7 +144,7 @@ fn expected_avx(elem_bits: i64, log2_lanes: i64, lane_mask: i64, base_offset: i6
             els: &plain,
         },
         MicroOpRef::Const {
-            dst: 2,
+            dst: 3,
             val: ImmExprRef::Lit(0),
             w: width,
         },
@@ -153,7 +154,7 @@ fn expected_avx(elem_bits: i64, log2_lanes: i64, lane_mask: i64, base_offset: i6
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 2,
+            src: 3,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes,
         },

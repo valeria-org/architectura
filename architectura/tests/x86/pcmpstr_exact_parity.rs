@@ -36,26 +36,32 @@ fn rendered(program: &architectura_core::SemProgram) -> String {
 
 #[test]
 fn all_four_routes_resolve_to_the_checked_in_generated_streams() {
-    for (mnemonic, routed, generated) in [
+    // Slot counts are the compiler's allocation now that `pcmpstr.asem` pins
+    // none; the STRM forms do not materialize the index-only constant.
+    for (mnemonic, routed, generated, slots) in [
         (
             "PCMPESTRI",
             &programs::PCMPESTRI,
             &generated_pcmpstr::PCMPESTRI,
+            48,
         ),
         (
             "PCMPESTRM",
             &programs::PCMPESTRM,
             &generated_pcmpstr::PCMPESTRM,
+            47,
         ),
         (
             "PCMPISTRI",
             &programs::PCMPISTRI,
             &generated_pcmpstr::PCMPISTRI,
+            48,
         ),
         (
             "PCMPISTRM",
             &programs::PCMPISTRM,
             &generated_pcmpstr::PCMPISTRM,
+            47,
         ),
     ] {
         // Without this the stream comparison below would be an identity check on
@@ -65,8 +71,8 @@ fn all_four_routes_resolve_to_the_checked_in_generated_streams() {
             "{mnemonic}: the two comparands must be distinct statics, or the \
              stream comparison compares something to itself"
         );
-        assert_eq!(routed.n_slots, 64, "{mnemonic}: routed slot count");
-        assert_eq!(generated.n_slots, 64, "{mnemonic}: generated slot count");
+        assert_eq!(routed.n_slots, slots, "{mnemonic}: routed slot count");
+        assert_eq!(generated.n_slots, slots, "{mnemonic}: generated slot count");
         assert_eq!(
             rendered(routed),
             rendered(generated),

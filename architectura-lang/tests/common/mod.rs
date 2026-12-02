@@ -5,11 +5,13 @@
 //! parity test has to spell out what it expects that fragment to lower to, and
 //! five conversion families plus the lane-special family expect the same
 //! fourteen micro-ops at different slot offsets — so it is written once here,
-//! independently of the Asem source, which is the point of a parity test.
+//! independently of the Asem source, which is the point of a parity test. The
+//! same goes for the `daz(MXCSR)` qualifier's flush and for the EVEX packed
+//! lane-by-lane conversion shapes the unsigned-dword and wide units share.
 
 #![allow(dead_code)]
 
-use architectura_core::vm::{ImmExprRef, MicroOpRef, RegRef};
+use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, RegRef};
 use architectura_core::{BinOp, RegisterId};
 
 pub const MXCSR: RegisterId = RegisterId::system(512, 0);
@@ -118,14 +120,9 @@ pub fn daz_prelude(base: u16, elem_bits: i64) -> Vec<MicroOpRef<'static>> {
 }
 
 /// The per-operand DAZ flush that follows [`daz_prelude`] (same `base`): the
-/// operand in `value` is replaced by its signed zero when DAZ is set and its
-/// magnitude is below the smallest normal, using slots `base + 6 ..= base + 9`.
-pub fn daz_flush(value: u16, base: u16, elem_bits: i64) -> Vec<MicroOpRef<'static>> {
-    daz_flush_at(value, base, base + 6, elem_bits)
-}
-
-/// [`daz_flush`] whose four scratch bindings start at `first` rather than
-/// directly after the prelude.
+/// operand in `value` is replaced in place by its signed zero when DAZ is set
+/// and its magnitude is below the smallest normal, using the four scratch
+/// slots `first ..= first + 3`.
 pub fn daz_flush_at(value: u16, base: u16, first: u16, elem_bits: i64) -> Vec<MicroOpRef<'static>> {
     let (daz, magnitude_mask, min_normal) = (base + 3, base + 4, base + 5);
     let (magnitude, tiny, flush, zero) = (first, first + 1, first + 2, first + 3);
@@ -279,6 +276,100 @@ pub fn daz_flush_packed(
     ]
 }
 
+/// The read of MXCSR.DAZ the compiler emits for a `daz(MXCSR)` qualifier,
+/// binding `base ..= base + 3`: the MXCSR read, the shift count 6, the shifted
+/// word and the one-bit DAZ flag (bit 6) in `base + 3`.
+pub fn daz_bit(base: u16) -> Vec<MicroOpRef<'static>> {
+    vec![
+        MicroOpRef::ReadReg {
+            dst: base,
+            reg: RegRef::Named(MXCSR),
+            w: ImmExprRef::Lit(32),
+        },
+        u32_const(base + 1, 6),
+        u32_binop(base + 2, BinOp::LShr, base, base + 1),
+        MicroOpRef::Trunc {
+            dst: base + 3,
+            a: base + 2,
+            w: ImmExprRef::Lit(1),
+        },
+    ]
+}
+
+/// The flush a `daz(MXCSR)` qualifier applies to one binary16/32/64 operand
+/// in `value`, given the DAZ flag in `daz`. Binds `first ..= first + 6`: the
+/// magnitude mask and smallest normal (folded to literals), the magnitude, the
+/// tiny test, the flush predicate, the signed zero, and the flushed operand in
+/// `first + 6`, which the qualified operation then consumes.
+pub fn daz_qualifier_flush(
+    value: u16,
+    daz: u16,
+    first: u16,
+    elem_bits: i64,
+) -> Vec<MicroOpRef<'static>> {
+    let (magnitude_mask, min_normal) = match elem_bits {
+        16 => (0x7fff, 1 << 10),
+        32 => (0x7fff_ffff, 1 << 23),
+        64 => (i64::MAX, 1 << 52),
+        other => panic!("no binary floating-point format is {other} bits wide"),
+    };
+    let w = ImmExprRef::Lit(elem_bits);
+    vec![
+        MicroOpRef::Const {
+            dst: first,
+            val: ImmExprRef::Lit(magnitude_mask),
+            w,
+        },
+        MicroOpRef::Const {
+            dst: first + 1,
+            val: ImmExprRef::Lit(min_normal),
+            w,
+        },
+        MicroOpRef::BinOp {
+            dst: first + 2,
+            op: BinOp::And,
+            a: value,
+            b: first,
+            w,
+        },
+        MicroOpRef::Cmp {
+            dst: first + 3,
+            op: architectura_core::CmpOp::ULt,
+            a: first + 2,
+            b: first + 1,
+        },
+        MicroOpRef::BinOp {
+            dst: first + 4,
+            op: BinOp::And,
+            a: first + 3,
+            b: daz,
+            w: ImmExprRef::Lit(1),
+        },
+        MicroOpRef::BinOp {
+            dst: first + 5,
+            op: BinOp::Xor,
+            a: value,
+            b: first + 2,
+            w,
+        },
+        MicroOpRef::Select {
+            dst: first + 6,
+            cond: first + 4,
+            a: first + 5,
+            b: value,
+        },
+    ]
+}
+
+/// [`daz_bit`] then [`daz_qualifier_flush`] back to back, as a scalar
+/// `daz(MXCSR)` operation lowers: the flag at `base + 3`, the flushed operand
+/// at `base + 10`.
+pub fn daz_qualified(value: u16, base: u16, elem_bits: i64) -> Vec<MicroOpRef<'static>> {
+    let mut ops = daz_bit(base);
+    ops.extend(daz_qualifier_flush(value, base + 3, base + 4, elem_bits));
+    ops
+}
+
 use architectura_core::vm::BuildPred;
 
 fn leak(ops: Vec<MicroOpRef<'static>>) -> &'static [MicroOpRef<'static>] {
@@ -304,31 +395,37 @@ pub fn rounding_split_folding(
 }
 
 /// The `lane_status_gate` fragment of the packed conversion units: `gated`
-/// (slot 19) is the lane's `step` when bit `lane` of `write_mask` is set, else
-/// `quiet` — an element the write mask disables is not converted, so it raises
-/// nothing. The fragment pins slots 16..19.
-pub fn lane_status_gate(write_mask: u16, step: u16, quiet: u16) -> Vec<MicroOpRef<'static>> {
+/// (`first + 3`) is the lane's `step` when bit `lane` of `write_mask` is set,
+/// else `quiet` — an element the write mask disables is not converted, so it
+/// raises nothing. The fragment binds `first ..= first + 3`; its one-bit lane
+/// predicate is `first + 2`.
+pub fn lane_status_gate(
+    write_mask: u16,
+    step: u16,
+    quiet: u16,
+    first: u16,
+) -> Vec<MicroOpRef<'static>> {
     vec![
         MicroOpRef::Const {
-            dst: 16,
+            dst: first,
             val: ImmExprRef::Lane,
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 17,
+            dst: first + 1,
             op: BinOp::LShr,
             a: write_mask,
-            b: 16,
+            b: first,
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::Trunc {
-            dst: 18,
-            a: 17,
+            dst: first + 2,
+            a: first + 1,
             w: ImmExprRef::Lit(1),
         },
         MicroOpRef::Select {
-            dst: 19,
-            cond: 18,
+            dst: first + 3,
+            cond: first + 2,
             a: step,
             b: quiet,
         },
@@ -435,4 +532,388 @@ pub fn sae_guarded_fold_at(raised: u16, slots: &[u16; 9]) -> MicroOpRef<'static>
             },
         ]),
     }
+}
+
+// ───────────── EVEX packed lane-by-lane conversions ─────────────
+//
+// The unsigned-dword and wide (qword) conversion units share one lowering
+// shape per kind of route. Slots are allocated lowest-free-first and a
+// fragment's scratch slots are released when it returns, so the numbering
+// below follows binding order.
+
+fn leak_one<T>(value: T) -> &'static T {
+    Box::leak(Box::new(value))
+}
+
+/// A lane-by-lane FP conversion: `(dst, a, status, round)` to the micro-op.
+pub type Convert = fn(u16, u16, Option<u16>, architectura_core::RoundSrc) -> MicroOpRef<'static>;
+
+/// EVEX `{1toN}`: the source (slot 0) is either one `elem_bits` element
+/// (slot 1) splatted across `lanes`, or a plain read spanning exactly `lanes`
+/// elements.
+pub fn evex_broadcast_read(elem_bits: i64, lanes: ImmExprRef<'static>) -> MicroOpRef<'static> {
+    MicroOpRef::StaticIf {
+        pred: BuildPred::HasBroadcast,
+        then: leak(vec![
+            MicroOpRef::ReadOp {
+                dst: 1,
+                op: 1,
+                w: ImmExprRef::Lit(elem_bits),
+            },
+            MicroOpRef::VBroadcast {
+                dst: 0,
+                scalar: 1,
+                elem_bits: ImmExprRef::Lit(elem_bits),
+                lanes,
+            },
+        ]),
+        els: leak(vec![MicroOpRef::ReadOp {
+            dst: 0,
+            op: 1,
+            w: ImmExprRef::Mul(leak_one(ImmExprRef::Lit(elem_bits)), leak_one(lanes)),
+        }]),
+    }
+}
+
+/// The zero result (slot 2), status accumulator (3), write mask (4) and the
+/// gate's quiet zero (5) a same-width route binds before its lane loop.
+fn same_width_prelude() -> Vec<MicroOpRef<'static>> {
+    vec![
+        MicroOpRef::Const {
+            dst: 2,
+            val: ImmExprRef::Lit(0),
+            w: ImmExprRef::OperandWidth(0),
+        },
+        u32_const(3, 0),
+        MicroOpRef::ReadWriteMask {
+            dst: 4,
+            w: ImmExprRef::Lit(64),
+        },
+        u32_const(5, 0),
+    ]
+}
+
+fn same_width_tail(
+    body: Vec<MicroOpRef<'static>>,
+    elem_out: i64,
+    lanes: ImmExprRef<'static>,
+    fold: &[u16; 9],
+    slots: u16,
+    elem_in: i64,
+) -> String {
+    let mut ops = vec![evex_broadcast_read(elem_in, lanes)];
+    ops.extend(same_width_prelude());
+    ops.extend([
+        MicroOpRef::Unroll {
+            count: lanes,
+            body: leak(body),
+        },
+        MicroOpRef::WriteMasked {
+            op: 0,
+            src: 2,
+            elem_bits: ImmExprRef::Lit(elem_out),
+            lanes,
+        },
+        sae_guarded_fold_at(3, fold),
+        MicroOpRef::Return(EffectSpecRef::FallThrough),
+    ]);
+    format!(
+        "{}",
+        architectura_core::display_sem_program(&architectura_core::vm::SemProgramRef::new(
+            slots, &ops
+        ))
+    )
+}
+
+/// A same-width rounding route: per lane, the element (slot 6) converts into
+/// slot 7 by the encoded RC (`embedded`) or by MXCSR.RC; only the latter
+/// raises, and its status (8) is gated by the lane's mask bit (9..12) before it
+/// is accumulated. The fold reuses the gate's released slots 9..11 and
+/// continues past the still-bound 12.
+pub fn same_width_round(
+    convert: Convert,
+    embedded: architectura_core::RoundSrc,
+    elem_in: i64,
+    elem_out: i64,
+    lanes: ImmExprRef<'static>,
+) -> String {
+    let body = vec![
+        MicroOpRef::VExtract {
+            dst: 6,
+            vec: 0,
+            lane: ImmExprRef::Lane,
+            elem_bits: ImmExprRef::Lit(elem_in),
+        },
+        rounding_split_gated(
+            convert(7, 6, None, embedded),
+            convert(
+                7,
+                6,
+                Some(8),
+                architectura_core::RoundSrc::ControlReg(MXCSR),
+            ),
+            3,
+            lane_status_gate(4, 8, 5, 9),
+            12,
+        ),
+        MicroOpRef::VInsert {
+            dst: 2,
+            vec: 2,
+            elem: 7,
+            lane: ImmExprRef::Lane,
+        },
+    ];
+    same_width_tail(
+        body,
+        elem_out,
+        lanes,
+        &[9, 10, 11, 13, 14, 15, 16, 17, 18],
+        19,
+        elem_in,
+    )
+}
+
+/// A same-width truncating route: one exact toward-zero conversion per lane
+/// into slot 7. Its `daz(MXCSR)` qualifier flushes the element first (flag in
+/// 8..11, flushed element in 18), and the status (19) is gated by the lane's
+/// mask bit (20..23). A truncating convert has no `{er}` encoding; `{sae}`
+/// still skips the fold, which reuses the gate's released slots.
+pub fn same_width_trunc(
+    convert: Convert,
+    elem_in: i64,
+    elem_out: i64,
+    lanes: ImmExprRef<'static>,
+) -> String {
+    let mut body = vec![MicroOpRef::VExtract {
+        dst: 6,
+        vec: 0,
+        lane: ImmExprRef::Lane,
+        elem_bits: ImmExprRef::Lit(elem_in),
+    }];
+    body.extend(daz_bit(8));
+    body.extend(daz_qualifier_flush(6, 11, 12, elem_in));
+    body.push(convert(
+        7,
+        18,
+        Some(19),
+        architectura_core::RoundSrc::Static(architectura_core::RoundMode::Zero),
+    ));
+    body.extend(lane_status_gate(4, 19, 5, 20));
+    body.push(u32_binop(3, BinOp::Or, 3, 23));
+    body.push(MicroOpRef::VInsert {
+        dst: 2,
+        vec: 2,
+        elem: 7,
+        lane: ImmExprRef::Lane,
+    });
+    same_width_tail(
+        body,
+        elem_out,
+        lanes,
+        &[20, 21, 22, 24, 25, 26, 27, 28, 29],
+        30,
+        elem_in,
+    )
+}
+
+/// The merge source of a narrowing route's hand-applied `{k}` tail, in
+/// `old_dest`: zero under zeroing-masking or without a write mask, else the
+/// old destination.
+pub fn narrow_merge_source(old_dest: u16) -> MicroOpRef<'static> {
+    let zero = MicroOpRef::Const {
+        dst: old_dest,
+        val: ImmExprRef::Lit(0),
+        w: ImmExprRef::OperandWidth(0),
+    };
+    MicroOpRef::StaticIf {
+        pred: BuildPred::HasWriteMask,
+        then: leak(vec![MicroOpRef::StaticIf {
+            pred: BuildPred::MaskZeroing,
+            then: leak(vec![zero]),
+            els: leak(vec![MicroOpRef::ReadOp {
+                dst: old_dest,
+                op: 0,
+                w: ImmExprRef::OperandWidth(0),
+            }]),
+        }]),
+        els: leak(vec![zero]),
+    }
+}
+
+/// The per-lane `{k}` tail of a narrowing route: under a write mask, select
+/// the converted `value` against lane `j` of the merge source `old_dest`
+/// (extracted into `merged - 1`) under the lane predicate `active`; without
+/// one, take `value` as is. The lane lands in the zero-seeded full-width
+/// result (slot 2), so lanes at or above KL keep the seed's zero (the required
+/// unconditional zeroing).
+pub fn narrow_lane_merge(
+    value: u16,
+    old_dest: u16,
+    active: u16,
+    merged: u16,
+) -> [MicroOpRef<'static>; 2] {
+    [
+        MicroOpRef::StaticIf {
+            pred: BuildPred::HasWriteMask,
+            then: leak(vec![
+                MicroOpRef::VExtract {
+                    dst: merged - 1,
+                    vec: old_dest,
+                    lane: ImmExprRef::Lane,
+                    elem_bits: ImmExprRef::Lit(32),
+                },
+                MicroOpRef::Select {
+                    dst: merged,
+                    cond: active,
+                    a: value,
+                    b: merged - 1,
+                },
+            ]),
+            els: leak(vec![MicroOpRef::Snapshot {
+                dst: merged,
+                a: value,
+                w: ImmExprRef::Lit(32),
+            }]),
+        },
+        MicroOpRef::VInsert {
+            dst: 2,
+            vec: 2,
+            elem: merged,
+            lane: ImmExprRef::Lane,
+        },
+    ]
+}
+
+/// A narrowing (64-bit lane to 32-bit lane) rounding route: the lane's mask
+/// bit (slots 8..10) is computed before the conversion (slot 11) so its status
+/// (12) can be gated by it, then the hand-applied mask tail merges against the
+/// merge source (slot 3).
+pub fn narrow_round(
+    convert: Convert,
+    embedded: architectura_core::RoundSrc,
+    lanes: ImmExprRef<'static>,
+) -> String {
+    let mut body = vec![
+        MicroOpRef::VExtract {
+            dst: 7,
+            vec: 0,
+            lane: ImmExprRef::Lane,
+            elem_bits: ImmExprRef::Lit(64),
+        },
+        MicroOpRef::Const {
+            dst: 8,
+            val: ImmExprRef::Lane,
+            w: ImmExprRef::Lit(64),
+        },
+        MicroOpRef::BinOp {
+            dst: 9,
+            op: BinOp::LShr,
+            a: 4,
+            b: 8,
+            w: ImmExprRef::Lit(64),
+        },
+        MicroOpRef::Trunc {
+            dst: 10,
+            a: 9,
+            w: ImmExprRef::Lit(1),
+        },
+        rounding_split_gated(
+            convert(11, 7, None, embedded),
+            convert(
+                11,
+                7,
+                Some(12),
+                architectura_core::RoundSrc::ControlReg(MXCSR),
+            ),
+            5,
+            vec![MicroOpRef::Select {
+                dst: 13,
+                cond: 10,
+                a: 12,
+                b: 6,
+            }],
+            13,
+        ),
+    ];
+    body.extend(narrow_lane_merge(11, 3, 10, 15));
+    let ops = [
+        evex_broadcast_read(64, lanes),
+        MicroOpRef::Const {
+            dst: 2,
+            val: ImmExprRef::Lit(0),
+            w: ImmExprRef::OperandWidth(0),
+        },
+        narrow_merge_source(3),
+        MicroOpRef::ReadWriteMask {
+            dst: 4,
+            w: ImmExprRef::Lit(64),
+        },
+        u32_const(5, 0),
+        u32_const(6, 0),
+        MicroOpRef::Unroll {
+            count: lanes,
+            body: leak(body),
+        },
+        MicroOpRef::WriteOp { op: 0, src: 2 },
+        sae_guarded_fold(5, 16),
+        MicroOpRef::Return(EffectSpecRef::FallThrough),
+    ];
+    format!(
+        "{}",
+        architectura_core::display_sem_program(&architectura_core::vm::SemProgramRef::new(
+            25, &ops
+        ))
+    )
+}
+
+/// A narrowing truncating route: one exact conversion per lane (slot 8) of the
+/// `daz(MXCSR)`-flushed element (flag 9..12, flushed element 19), its status
+/// (20) gated by the lane's mask bit (21..24), then the hand-applied mask
+/// tail, which reuses the gate's lane predicate (23).
+pub fn narrow_trunc(convert: Convert, lanes: ImmExprRef<'static>) -> String {
+    let mut body = vec![MicroOpRef::VExtract {
+        dst: 7,
+        vec: 0,
+        lane: ImmExprRef::Lane,
+        elem_bits: ImmExprRef::Lit(64),
+    }];
+    body.extend(daz_bit(9));
+    body.extend(daz_qualifier_flush(7, 12, 13, 64));
+    body.push(convert(
+        8,
+        19,
+        Some(20),
+        architectura_core::RoundSrc::Static(architectura_core::RoundMode::Zero),
+    ));
+    body.extend(lane_status_gate(6, 20, 4, 21));
+    body.push(u32_binop(3, BinOp::Or, 3, 24));
+    body.extend(narrow_lane_merge(8, 5, 23, 26));
+    let ops = [
+        evex_broadcast_read(64, lanes),
+        MicroOpRef::Const {
+            dst: 2,
+            val: ImmExprRef::Lit(0),
+            w: ImmExprRef::OperandWidth(0),
+        },
+        u32_const(3, 0),
+        u32_const(4, 0),
+        narrow_merge_source(5),
+        MicroOpRef::ReadWriteMask {
+            dst: 6,
+            w: ImmExprRef::Lit(64),
+        },
+        MicroOpRef::Unroll {
+            count: lanes,
+            body: leak(body),
+        },
+        MicroOpRef::WriteOp { op: 0, src: 2 },
+        sae_guarded_fold(3, 27),
+        MicroOpRef::Return(EffectSpecRef::FallThrough),
+    ];
+    format!(
+        "{}",
+        architectura_core::display_sem_program(&architectura_core::vm::SemProgramRef::new(
+            36, &ops
+        ))
+    )
 }

@@ -13,176 +13,130 @@ use architectura_core::{BinOp, CmpOp, RegisterId, RoundMode, RoundSrc};
 
 mod common;
 use common::{
-    daz_flush, daz_prelude, mxcsr_fold, mxcsr_fold_at, rounding_split_folding, sae_guarded_fold,
-    sae_guarded_fold_at, u32_const,
+    daz_qualified, mxcsr_fold, rounding_split_folding, sae_guarded_fold, u32_binop, u32_const,
 };
 
 const MXCSR: RegisterId = RegisterId::system(512, 0);
 
-fn one(op: MicroOpRef<'static>) -> &'static [MicroOpRef<'static>] {
-    Box::leak(Box::new([op]))
+fn leak<T>(value: T) -> &'static T {
+    Box::leak(Box::new(value))
 }
 
-fn int_to_fp_round(
-    dst: u16,
-    a: u16,
+fn int_to_fp(
     to: i64,
     signed: bool,
-    raised: u16,
-    step: u16,
+    dst: u16,
+    a: u16,
+    status: Option<u16>,
+    round: RoundSrc,
 ) -> MicroOpRef<'static> {
-    rounding_split_folding(
-        MicroOpRef::IntToFpEx {
-            dst,
-            status: None,
-            a,
-            to: ImmExprRef::Lit(to),
-            signed,
-            round: RoundSrc::Embedded,
-        },
-        MicroOpRef::IntToFpEx {
-            dst,
-            status: Some(step),
-            a,
-            to: ImmExprRef::Lit(to),
-            signed,
-            round: RoundSrc::ControlReg(MXCSR),
-        },
-        raised,
-        step,
-    )
+    MicroOpRef::IntToFpEx {
+        dst,
+        status,
+        a,
+        to: ImmExprRef::Lit(to),
+        signed,
+        round,
+    }
 }
 
-fn scalar_int_to_fp(source_op: u8, to: i64, signed: bool) -> MicroOpRef<'static> {
-    if to == 64 {
-        MicroOpRef::StaticIf {
-            pred: BuildPred::OperandWidthGe {
-                op: source_op,
-                n: 64,
-            },
-            // A 32-bit source widens to a double exactly, so only this arm
-            // rounds — and only this arm seeds an accumulator, binds a status,
-            // and folds.
-            then: Box::leak(Box::new([
-                u32_const(5, 0),
-                int_to_fp_round(3, 1, to, signed, 5, 6),
-                // Slot 2 is free (no `@slot(2)` in this template), so the
-                // fold's first binding fills that gap before continuing at 7.
-                sae_guarded_fold_at(5, &[2, 7, 8, 9, 10, 11, 12, 13, 14]),
-            ])),
-            els: one(MicroOpRef::IntToFp {
-                dst: 3,
-                a: 1,
-                to: ImmExprRef::Lit(to),
-                signed,
-            }),
-        }
-    } else {
-        int_to_fp_round(3, 1, to, signed, 5, 6)
-    }
+/// The integer source (slot 1) converts into slot 3 by the encoded RC or by
+/// MXCSR.RC; only the latter raises (status 4) into the accumulator (2). An
+/// integer has no denormal for DAZ to flush, so the `{er}` arm names the
+/// embedded RC alone.
+fn int_to_fp_round(to: i64, signed: bool) -> MicroOpRef<'static> {
+    rounding_split_folding(
+        int_to_fp(to, signed, 3, 1, None, RoundSrc::Embedded),
+        int_to_fp(to, signed, 3, 1, Some(4), RoundSrc::ControlReg(MXCSR)),
+        2,
+        4,
+    )
 }
 
 fn expected_int_to_fp(route: &str) -> String {
     let is_vex = route.starts_with('V');
     let signed = !route.contains("USI2");
     let to = if route.ends_with("SS") { 32 } else { 64 };
-    let ops = if is_vex {
-        [
-            MicroOpRef::ReadOp {
-                dst: 0,
-                op: 1,
-                w: ImmExprRef::Lit(128),
-            },
-            MicroOpRef::ReadOp {
-                dst: 1,
-                op: 2,
-                w: ImmExprRef::OperandWidth(2),
-            },
-            scalar_int_to_fp(2, to, signed),
-            MicroOpRef::VInsert {
-                dst: 4,
-                vec: 0,
-                elem: 3,
-                lane: ImmExprRef::Lit(0),
-            },
-            MicroOpRef::WriteMasked {
-                op: 0,
-                src: 4,
-                elem_bits: ImmExprRef::Lit(128),
-                lanes: ImmExprRef::Lit(1),
-            },
-            MicroOpRef::Return(EffectSpecRef::FallThrough),
-        ]
-    } else {
-        [
-            MicroOpRef::ReadOp {
-                dst: 0,
-                op: 0,
-                w: ImmExprRef::Lit(128),
-            },
-            MicroOpRef::ReadOp {
-                dst: 1,
-                op: 1,
-                w: ImmExprRef::OperandWidth(1),
-            },
-            scalar_int_to_fp(1, to, signed),
-            MicroOpRef::VInsert {
-                dst: 4,
-                vec: 0,
-                elem: 3,
-                lane: ImmExprRef::Lit(0),
-            },
-            MicroOpRef::WriteOp { op: 0, src: 4 },
-            MicroOpRef::Return(EffectSpecRef::FallThrough),
-        ]
-    };
-    // A single-precision destination always rounds, so it seeds an
-    // accumulator before the split and folds after the write. The
-    // double-precision one folds inside its own `>= 64` arm, where
-    // `scalar_int_to_fp` already placed it.
-    let mut ops = ops.to_vec();
+    let source_op = if is_vex { 2 } else { 1 };
+    let mut ops = vec![
+        MicroOpRef::ReadOp {
+            dst: 0,
+            op: source_op - 1,
+            w: ImmExprRef::Lit(128),
+        },
+        MicroOpRef::ReadOp {
+            dst: 1,
+            op: source_op,
+            w: ImmExprRef::OperandWidth(source_op),
+        },
+    ];
     if to == 32 {
-        ops.insert(2, u32_const(5, 0));
-        ops.insert(
-            ops.len() - 1,
-            sae_guarded_fold_at(5, &[2, 7, 8, 9, 10, 11, 12, 13, 14]),
-        );
+        // A single-precision destination always rounds, so it seeds the
+        // accumulator before the split and folds after the write.
+        ops.extend([u32_const(2, 0), int_to_fp_round(to, signed)]);
+    } else {
+        ops.push(MicroOpRef::StaticIf {
+            pred: BuildPred::OperandWidthGe {
+                op: source_op,
+                n: 64,
+            },
+            // A 32-bit source widens to a double exactly, so only this arm
+            // rounds — and only this arm seeds an accumulator, binds a status,
+            // and folds (from slot 5, before the insert claims it).
+            then: leak([
+                u32_const(2, 0),
+                int_to_fp_round(to, signed),
+                sae_guarded_fold(2, 5),
+            ]),
+            els: leak([MicroOpRef::IntToFp {
+                dst: 3,
+                a: 1,
+                to: ImmExprRef::Lit(to),
+                signed,
+            }]),
+        });
     }
-    format!(
-        "{}",
-        // Both destination widths land at the same count: the
-        // single-precision route folds at the top level and the
-        // double-precision one inside its `>= 64` arm.
-        display_sem_program(&SemProgramRef::new(15, &ops))
-    )
+    ops.push(MicroOpRef::VInsert {
+        dst: 5,
+        vec: 0,
+        elem: 3,
+        lane: ImmExprRef::Lit(0),
+    });
+    ops.push(if is_vex {
+        MicroOpRef::WriteMasked {
+            op: 0,
+            src: 5,
+            elem_bits: ImmExprRef::Lit(128),
+            lanes: ImmExprRef::Lit(1),
+        }
+    } else {
+        MicroOpRef::WriteOp { op: 0, src: 5 }
+    });
+    if to == 32 {
+        ops.push(sae_guarded_fold(2, 6));
+    }
+    ops.push(MicroOpRef::Return(EffectSpecRef::FallThrough));
+    // The double-precision routes fold inside their `>= 64` arm, whose fold
+    // reuses the slots the single-precision insert and fold take after it.
+    let slots = if to == 32 { 15 } else { 14 };
+    format!("{}", display_sem_program(&SemProgramRef::new(slots, &ops)))
 }
 
-fn fp_to_int_round(signed: bool, truncating: bool, raised: u16, step: u16) -> MicroOpRef<'static> {
-    let round = if truncating {
-        RoundSrc::Static(RoundMode::Zero)
-    } else {
-        RoundSrc::ControlReg(MXCSR)
-    };
-    rounding_split_folding(
-        MicroOpRef::FpToIntEx {
-            dst: 2,
-            status: None,
-            a: 1,
-            to: ImmExprRef::DstWidth,
-            signed,
-            round: RoundSrc::Embedded,
-        },
-        MicroOpRef::FpToIntEx {
-            dst: 2,
-            status: Some(step),
-            a: 1,
-            to: ImmExprRef::DstWidth,
-            signed,
-            round,
-        },
-        raised,
-        step,
-    )
+fn fp_to_int(
+    signed: bool,
+    dst: u16,
+    a: u16,
+    status: Option<u16>,
+    round: RoundSrc,
+) -> MicroOpRef<'static> {
+    MicroOpRef::FpToIntEx {
+        dst,
+        status,
+        a,
+        to: ImmExprRef::DstWidth,
+        signed,
+        round,
+    }
 }
 
 fn expected_fp_to_int(route: &str) -> String {
@@ -195,11 +149,7 @@ fn expected_fp_to_int(route: &str) -> String {
     };
     let signed = !route.contains("USI");
     let truncating = route.contains("TT");
-    // The truncating forms name no rounding control, so their MXCSR.DAZ flush
-    // is explicit (slots 5..14); binary16 ignores DAZ, and the MXCSR.RC forms
-    // leave DAZ to the environment that resolves their dynamic rounding.
-    let flushes = truncating && from != 16;
-    let mut ops = vec![
+    let head = [
         MicroOpRef::ReadOp {
             dst: 0,
             op: 1,
@@ -212,64 +162,95 @@ fn expected_fp_to_int(route: &str) -> String {
             elem_bits: ImmExprRef::Lit(from),
         },
     ];
-    if flushes {
-        ops.extend(daz_prelude(5, from));
-        ops.extend(daz_flush(1, 5, from));
+    if truncating {
+        // Truncation is the instruction, not an encodable rounding mode:
+        // EVEX.b means `{sae}` only, so there is no `{er}` split. Every
+        // encoding converts toward zero (into slot 2) and binds its status;
+        // `{sae}` only skips the fold. The conversion names no rounding
+        // control, so its MXCSR.DAZ flush is explicit (`daz(MXCSR)`, slots
+        // 3..13); binary16 ignores DAZ.
+        let mut ops = head.to_vec();
+        let (source, status) = if from == 16 {
+            (1, 3)
+        } else {
+            ops.extend(daz_qualified(1, 3, from));
+            (13, 14)
+        };
+        ops.extend([
+            fp_to_int(
+                signed,
+                2,
+                source,
+                Some(status),
+                RoundSrc::Static(RoundMode::Zero),
+            ),
+            MicroOpRef::WriteOp { op: 0, src: 2 },
+            sae_guarded_fold(status, status + 1),
+            MicroOpRef::Return(EffectSpecRef::FallThrough),
+        ]);
+        let slots = status + 10;
+        return format!("{}", display_sem_program(&SemProgramRef::new(slots, &ops)));
     }
-    let fold_base = if flushes { 15 } else { 5 };
+    // The MXCSR.RC forms leave DAZ to the environment that resolves their
+    // dynamic rounding, and their `{er}` arm keeps naming MXCSR for it
+    // (`EmbeddedWithControlReg`). Binary16 ignores DAZ altogether.
+    let embedded = if from == 16 {
+        RoundSrc::Embedded
+    } else {
+        RoundSrc::EmbeddedWithControlReg(MXCSR)
+    };
+    let mut ops = head.to_vec();
     ops.extend([
-        u32_const(3, 0),
-        fp_to_int_round(signed, truncating, 3, 4),
-        MicroOpRef::WriteOp { op: 0, src: 2 },
-        sae_guarded_fold(3, fold_base),
+        u32_const(2, 0),
+        MicroOpRef::StaticIf {
+            pred: BuildPred::HasEmbeddedRounding,
+            then: leak([fp_to_int(signed, 3, 1, None, embedded)]),
+            els: leak([
+                fp_to_int(signed, 3, 1, Some(4), RoundSrc::ControlReg(MXCSR)),
+                u32_binop(2, BinOp::Or, 2, 4),
+            ]),
+        },
+        MicroOpRef::WriteOp { op: 0, src: 3 },
+        sae_guarded_fold(2, 5),
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ]);
-    let slots = if flushes { 24 } else { 14 };
-    format!("{}", display_sem_program(&SemProgramRef::new(slots, &ops)))
+    format!("{}", display_sem_program(&SemProgramRef::new(14, &ops)))
 }
 
-fn fp_convert_round(
-    dst: u16,
-    a: u16,
-    from: i64,
-    to: i64,
-    raised: u16,
-    step: u16,
-) -> MicroOpRef<'static> {
+/// The narrowing double-to-single conversion of the scalar in `a` into `dst`:
+/// by the encoded RC — MXCSR still naming DAZ/FTZ — or by MXCSR.RC, whose
+/// status (`step`) folds into `raised`.
+fn fp_convert_round(dst: u16, a: u16, raised: u16, step: u16) -> MicroOpRef<'static> {
+    let convert = |status, round| MicroOpRef::FpConvertEx {
+        dst,
+        status,
+        a,
+        from: ImmExprRef::Lit(64),
+        to: ImmExprRef::Lit(32),
+        round,
+    };
     rounding_split_folding(
-        MicroOpRef::FpConvertEx {
-            dst,
-            status: None,
-            a,
-            from: ImmExprRef::Lit(from),
-            to: ImmExprRef::Lit(to),
-            round: RoundSrc::Embedded,
-        },
-        MicroOpRef::FpConvertEx {
-            dst,
-            status: Some(step),
-            a,
-            from: ImmExprRef::Lit(from),
-            to: ImmExprRef::Lit(to),
-            round: RoundSrc::ControlReg(MXCSR),
-        },
+        convert(None, RoundSrc::EmbeddedWithControlReg(MXCSR)),
+        convert(Some(step), RoundSrc::ControlReg(MXCSR)),
         raised,
         step,
     )
 }
 
-fn expected_sse_fp_to_fp(from: i64, to: i64, rounded_conversion: bool) -> String {
-    let conversion = if rounded_conversion {
-        fp_convert_round(3, 2, from, to, 5, 6)
-    } else {
-        MicroOpRef::FpConvert {
-            dst: 3,
-            status: Some(5),
-            a: 2,
-            from: ImmExprRef::Lit(from),
-            to: ImmExprRef::Lit(to),
-        }
-    };
+/// The exact single-to-double widening of the scalar in `a` into `dst`, which
+/// rounds nothing but still signals into `status`.
+fn fp_widen(dst: u16, status: u16, a: u16) -> MicroOpRef<'static> {
+    MicroOpRef::FpConvert {
+        dst,
+        status: Some(status),
+        a,
+        from: ImmExprRef::Lit(32),
+        to: ImmExprRef::Lit(64),
+    }
+}
+
+fn expected_sse_fp_to_fp(rounded_conversion: bool) -> String {
+    let from = if rounded_conversion { 64 } else { 32 };
     let mut ops = vec![
         MicroOpRef::ReadOp {
             dst: 0,
@@ -287,219 +268,211 @@ fn expected_sse_fp_to_fp(from: i64, to: i64, rounded_conversion: bool) -> String
             lane: ImmExprRef::Lit(0),
             elem_bits: ImmExprRef::Lit(from),
         },
-        conversion,
-        MicroOpRef::VInsert {
-            dst: 4,
-            vec: 0,
-            elem: 3,
-            lane: ImmExprRef::Lit(0),
-        },
-        MicroOpRef::WriteOp { op: 0, src: 4 },
     ];
     if rounded_conversion {
-        ops.insert(3, u32_const(5, 0));
-        ops.push(sae_guarded_fold(5, 7));
+        ops.extend([
+            u32_const(3, 0),
+            fp_convert_round(4, 2, 3, 5),
+            MicroOpRef::VInsert {
+                dst: 6,
+                vec: 0,
+                elem: 4,
+                lane: ImmExprRef::Lit(0),
+            },
+            MicroOpRef::WriteOp { op: 0, src: 6 },
+            sae_guarded_fold(3, 7),
+        ]);
     } else {
-        // The exact widening names no rounding control, so its MXCSR.DAZ flush
-        // of the source (slots 6..15) is explicit and precedes the conversion.
-        let mut daz = daz_prelude(6, from);
-        daz.extend(daz_flush(2, 6, from));
-        let conversion_and_tail = ops.split_off(3);
-        ops.extend(daz);
-        ops.extend(conversion_and_tail);
-        // It rounds nothing but still signals, so it binds the status on the
-        // conversion itself — no accumulator to seed, and no `{sae}` encoding
-        // to guard against.
-        ops.extend(mxcsr_fold(5, 16));
+        // The exact widening names no rounding control, so its `daz(MXCSR)`
+        // flush of the source (slots 4..14) is explicit and precedes the
+        // conversion. It rounds nothing but still signals, so it binds the
+        // status on the conversion itself — no accumulator to seed, and no
+        // `{sae}` encoding to guard against.
+        ops.extend(daz_qualified(2, 4, 32));
+        ops.extend([
+            fp_widen(3, 15, 14),
+            MicroOpRef::VInsert {
+                dst: 16,
+                vec: 0,
+                elem: 3,
+                lane: ImmExprRef::Lit(0),
+            },
+            MicroOpRef::WriteOp { op: 0, src: 16 },
+        ]);
+        ops.extend(mxcsr_fold(15, 17));
     }
     ops.push(MicroOpRef::Return(EffectSpecRef::FallThrough));
-    format!(
-        "{}",
-        display_sem_program(&SemProgramRef::new(
-            if rounded_conversion { 16 } else { 25 },
-            &ops,
-        ))
-    )
+    let slots = if rounded_conversion { 16 } else { 26 };
+    format!("{}", display_sem_program(&SemProgramRef::new(slots, &ops)))
 }
 
-fn guarded_scalar(from: i64) -> MicroOpRef<'static> {
-    MicroOpRef::StaticIf {
-        pred: BuildPred::OperandIsMemory(2),
-        then: Box::leak(Box::new([
-            MicroOpRef::EffAddr { dst: 6, op: 2 },
-            MicroOpRef::LoadCond {
-                dst: 2,
-                addr: 6,
-                cond: 15,
-                w: ImmExprRef::Lit(from),
-            },
-        ])),
-        els: Box::leak(Box::new([
-            MicroOpRef::ReadOp {
-                dst: 1,
-                op: 2,
-                w: ImmExprRef::Lit(128),
-            },
-            MicroOpRef::VExtract {
-                dst: 2,
-                vec: 1,
-                lane: ImmExprRef::Lit(0),
-                elem_bits: ImmExprRef::Lit(from),
-            },
-        ])),
-    }
-}
-
-fn expected_vex_fp_to_fp(from: i64, to: i64, rounded_conversion: bool) -> String {
-    let conversion = if rounded_conversion {
-        fp_convert_round(3, 2, from, to, 19, 20)
-    } else {
-        MicroOpRef::FpConvert {
-            dst: 3,
-            status: Some(19),
-            a: 2,
-            from: ImmExprRef::Lit(from),
-            to: ImmExprRef::Lit(to),
-        }
-    };
-    let fallback_zero = Box::leak(Box::new([
-        MicroOpRef::Const {
-            dst: 16,
-            val: ImmExprRef::Lit(0),
-            w: ImmExprRef::Lit(to),
-        },
-        MicroOpRef::Select {
-            dst: 17,
-            cond: 15,
-            a: 3,
-            b: 16,
+/// The `{k}` tail of a VEX/EVEX scalar FP-width conversion: under a write mask,
+/// lane 0 selects the converted `value` against zero (zeroing-masking) or the
+/// old destination's lane 0 (`fallback`, read through `fallback + 1`) by the
+/// mask bit (slot 5); without one it takes `value` as is. The result is
+/// inserted into the upper source (slot 0) and written.
+fn vex_mask_tail(value: u16, fallback: u16, to: i64) -> [MicroOpRef<'static>; 3] {
+    let selected = fallback + 2;
+    [
+        MicroOpRef::StaticIf {
+            pred: BuildPred::HasWriteMask,
+            then: leak([
+                MicroOpRef::StaticIf {
+                    pred: BuildPred::MaskZeroing,
+                    then: leak([MicroOpRef::Const {
+                        dst: fallback,
+                        val: ImmExprRef::Lit(0),
+                        w: ImmExprRef::Lit(to),
+                    }]),
+                    els: leak([
+                        MicroOpRef::ReadOp {
+                            dst: fallback + 1,
+                            op: 0,
+                            w: ImmExprRef::Lit(128),
+                        },
+                        MicroOpRef::VExtract {
+                            dst: fallback,
+                            vec: fallback + 1,
+                            lane: ImmExprRef::Lit(0),
+                            elem_bits: ImmExprRef::Lit(to),
+                        },
+                    ]),
+                },
+                MicroOpRef::Select {
+                    dst: selected,
+                    cond: 5,
+                    a: value,
+                    b: fallback,
+                },
+            ]),
+            els: leak([MicroOpRef::Snapshot {
+                dst: selected,
+                a: value,
+                w: ImmExprRef::Lit(to),
+            }]),
         },
         MicroOpRef::VInsert {
-            dst: 18,
+            dst: selected + 1,
             vec: 0,
-            elem: 17,
+            elem: selected,
             lane: ImmExprRef::Lit(0),
         },
-        MicroOpRef::WriteOp { op: 0, src: 18 },
-    ]));
-    let fallback_merge = Box::leak(Box::new([
-        MicroOpRef::VExtract {
-            dst: 16,
-            vec: 5,
-            lane: ImmExprRef::Lit(0),
-            elem_bits: ImmExprRef::Lit(to),
-        },
-        MicroOpRef::Select {
-            dst: 17,
-            cond: 15,
-            a: 3,
-            b: 16,
-        },
-        MicroOpRef::VInsert {
-            dst: 18,
-            vec: 0,
-            elem: 17,
-            lane: ImmExprRef::Lit(0),
-        },
-        MicroOpRef::WriteOp { op: 0, src: 18 },
-    ]));
-    // The narrowing direction's gate and fold, bound before `ops` so the
-    // guard can borrow it: `{sae}`/`{er}` skip it; otherwise the accumulated
-    // status is gated by `active` (slot 15) — a masked-off lane 0 is not
-    // converted, so it raises nothing — and folded.
-    let mut rounded_fold = vec![
-        u32_const(21, 0),
-        MicroOpRef::Select {
-            dst: 19,
-            cond: 15,
-            a: 19,
-            b: 21,
-        },
-    ];
-    rounded_fold.extend(mxcsr_fold_at(19, &[4, 7, 8, 9, 10, 22, 23, 24, 25]));
-    let mut ops = vec![
-        MicroOpRef::ReadOp {
-            dst: 5,
+        MicroOpRef::WriteOp {
             op: 0,
-            w: ImmExprRef::Lit(128),
+            src: selected + 1,
         },
+    ]
+}
+
+fn expected_vex_fp_to_fp(rounded_conversion: bool) -> String {
+    let (from, to) = if rounded_conversion {
+        (64, 32)
+    } else {
+        (32, 64)
+    };
+    // The upper source, and lane 0's write-mask bit as `active` (slot 5): a
+    // masked-off lane 0 is neither loaded nor converted.
+    let mut ops = vec![
         MicroOpRef::ReadOp {
             dst: 0,
             op: 1,
             w: ImmExprRef::Lit(128),
         },
         MicroOpRef::ReadWriteMask {
-            dst: 11,
+            dst: 1,
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::Const {
-            dst: 12,
+            dst: 2,
             val: ImmExprRef::Lit(1),
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 13,
+            dst: 3,
             op: BinOp::And,
-            a: 11,
-            b: 12,
+            a: 1,
+            b: 2,
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::Const {
-            dst: 14,
+            dst: 4,
             val: ImmExprRef::Lit(0),
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::Cmp {
-            dst: 15,
+            dst: 5,
             op: CmpOp::Ne,
-            a: 13,
-            b: 14,
+            a: 3,
+            b: 4,
         },
-        guarded_scalar(from),
-        conversion,
         MicroOpRef::StaticIf {
-            pred: BuildPred::MaskZeroing,
-            then: fallback_zero,
-            els: fallback_merge,
+            pred: BuildPred::OperandIsMemory(2),
+            then: leak([
+                MicroOpRef::EffAddr { dst: 6, op: 2 },
+                MicroOpRef::LoadCond {
+                    dst: 7,
+                    addr: 6,
+                    cond: 5,
+                    w: ImmExprRef::Lit(from),
+                },
+            ]),
+            els: leak([
+                MicroOpRef::ReadOp {
+                    dst: 8,
+                    op: 2,
+                    w: ImmExprRef::Lit(128),
+                },
+                MicroOpRef::VExtract {
+                    dst: 7,
+                    vec: 8,
+                    lane: ImmExprRef::Lit(0),
+                    elem_bits: ImmExprRef::Lit(from),
+                },
+            ]),
         },
     ];
     if rounded_conversion {
-        // The fold's own bindings fill the gaps the pins left —
-        // 4, 7..10 — before continuing past the accumulator.
-        ops.insert(8, u32_const(19, 0));
+        ops.extend([u32_const(9, 0), fp_convert_round(10, 7, 9, 11)]);
+        ops.extend(vex_mask_tail(10, 12, to));
+        // `{sae}`/`{er}` skip the fold; otherwise the accumulated status is
+        // gated by `active` — a masked-off lane 0 is not converted, so it
+        // raises nothing — and folded.
+        let mut fold = vec![
+            u32_const(16, 0),
+            MicroOpRef::Select {
+                dst: 9,
+                cond: 5,
+                a: 9,
+                b: 16,
+            },
+        ];
+        fold.extend(mxcsr_fold(9, 17));
         ops.push(MicroOpRef::StaticIf {
             pred: BuildPred::SuppressAllExceptions,
             then: &[],
-            els: &rounded_fold,
+            els: leak(fold),
         });
     } else {
-        // The exact widening binds its status on the conversion itself, so it
-        // needs no accumulator — it is gated and folded immediately after,
-        // before the mask blend.
-        ops.insert(9, u32_const(20, 0));
-        ops.insert(
-            10,
+        // The exact widening's `daz(MXCSR)` flush of the loaded source
+        // (slots 10..20) precedes the conversion. It binds its status on the
+        // conversion itself, which is gated by `active` and folded before the
+        // mask blend.
+        ops.extend(daz_qualified(7, 10, 32));
+        ops.extend([
+            fp_widen(9, 21, 20),
+            u32_const(22, 0),
             MicroOpRef::Select {
-                dst: 21,
-                cond: 15,
-                a: 19,
-                b: 20,
+                dst: 23,
+                cond: 5,
+                a: 21,
+                b: 22,
             },
-        );
-        ops.insert(
-            11,
-            sae_guarded_fold_at(21, &[4, 7, 8, 9, 10, 32, 33, 34, 35]),
-        );
-        // The MXCSR.DAZ flush of the loaded source (pinned at 22..31) sits
-        // between the source selection and the conversion.
-        let mut daz = daz_prelude(22, from);
-        daz.extend(daz_flush(2, 22, from));
-        let conversion_and_tail = ops.split_off(8);
-        ops.extend(daz);
-        ops.extend(conversion_and_tail);
+            sae_guarded_fold(23, 24),
+        ]);
+        ops.extend(vex_mask_tail(9, 24, to));
     }
     ops.push(MicroOpRef::Return(EffectSpecRef::FallThrough));
-    let slots = if rounded_conversion { 26 } else { 36 };
+    let slots = if rounded_conversion { 26 } else { 33 };
     format!("{}", display_sem_program(&SemProgramRef::new(slots, &ops)))
 }
 
@@ -554,15 +527,15 @@ fn each_route_matches_the_canonical_scalar_micro_op_stream() {
     for program in &unit.programs {
         let expected = if program.route.ends_with("SS2SD") {
             if program.route.starts_with('V') {
-                expected_vex_fp_to_fp(32, 64, false)
+                expected_vex_fp_to_fp(false)
             } else {
-                expected_sse_fp_to_fp(32, 64, false)
+                expected_sse_fp_to_fp(false)
             }
         } else if program.route.ends_with("SD2SS") {
             if program.route.starts_with('V') {
-                expected_vex_fp_to_fp(64, 32, true)
+                expected_vex_fp_to_fp(true)
             } else {
-                expected_sse_fp_to_fp(64, 32, true)
+                expected_sse_fp_to_fp(true)
             }
         } else if program.route.contains("2SI") || program.route.contains("2USI") {
             expected_fp_to_int(&program.route)
@@ -624,7 +597,7 @@ fn every_supported_scalar_route_has_the_expected_shape() {
             // Both fold now: CVTSD2SS narrows and rounds, CVTSS2SD widens
             // exactly and rounds nothing but still signals on an sNaN or
             // subnormal operand, and flushes its source under MXCSR.DAZ.
-            let slots = if program.route == "CVTSD2SS" { 16 } else { 25 };
+            let slots = if program.route == "CVTSD2SS" { 16 } else { 26 };
             assert_eq!(
                 program.program.slot_count(),
                 slots,
@@ -656,19 +629,20 @@ fn every_supported_scalar_route_has_the_expected_shape() {
             );
         } else if matches!(program.route.as_str(), "VCVTSS2SD" | "VCVTSD2SS") {
             // As above: both fold, only the narrowing direction rounds, and
-            // only the widening one carries its own DAZ flush.
-            let slots = if program.route == "VCVTSD2SS" { 26 } else { 36 };
+            // only the widening one carries its own DAZ flush. Lane 0's
+            // write-mask bit gates the load, so the upper source and the mask
+            // come first and the old destination is read only for a merge.
+            let slots = if program.route == "VCVTSD2SS" { 26 } else { 33 };
             assert_eq!(
                 program.program.slot_count(),
                 slots,
                 "{} slots",
                 program.route
             );
-            assert!(matches!(ops[0], MicroOpRef::ReadOp { op: 0, .. }));
-            assert!(matches!(ops[1], MicroOpRef::ReadOp { op: 1, .. }));
-            assert!(matches!(ops[2], MicroOpRef::ReadWriteMask { .. }));
+            assert!(matches!(ops[0], MicroOpRef::ReadOp { op: 1, .. }));
+            assert!(matches!(ops[1], MicroOpRef::ReadWriteMask { .. }));
             assert!(matches!(
-                ops[7],
+                ops[6],
                 MicroOpRef::StaticIf {
                     pred: BuildPred::OperandIsMemory(2),
                     ..
@@ -686,23 +660,41 @@ fn every_supported_scalar_route_has_the_expected_shape() {
                 "{} has no conversion",
                 program.route
             );
+            // The merge source is chosen only under a write mask: zero under
+            // zeroing-masking, else the old destination.
             assert!(
                 ops.iter().any(|op| matches!(
                     op,
                     MicroOpRef::StaticIf {
-                        pred: BuildPred::MaskZeroing,
+                        pred: BuildPred::HasWriteMask,
+                        then,
                         ..
-                    }
+                    } if matches!(
+                        then[0],
+                        MicroOpRef::StaticIf {
+                            pred: BuildPred::MaskZeroing,
+                            ..
+                        }
+                    )
                 )),
                 "{} has no zeroing-mask split",
                 program.route
             );
         } else if program.route.contains("2SI") || program.route.contains("2USI") {
             // Every FP-to-integer route folds: the conversion raises Invalid
-            // and Precision whichever rounding mode it uses. The truncating
-            // binary32/64 routes add their explicit MXCSR.DAZ flush.
-            let flushes = program.route.contains("TT") && !program.route.contains("SH");
-            let slots = if flushes { 24 } else { 14 };
+            // and Precision whichever rounding mode it uses. The MXCSR.RC
+            // routes split on `{er}`; the truncating ones have no `{er}`
+            // encoding (EVEX.b is `{sae}`) and always truncate, the binary32/64
+            // ones after their explicit MXCSR.DAZ flush.
+            let truncating = program.route.contains("TT");
+            let flushes = truncating && !program.route.contains("SH");
+            let slots = if flushes {
+                24
+            } else if truncating {
+                13
+            } else {
+                14
+            };
             assert_eq!(
                 program.program.slot_count(),
                 slots,
@@ -717,7 +709,7 @@ fn every_supported_scalar_route_has_the_expected_shape() {
                     ..
                 }
             ));
-            assert!(
+            assert_eq!(
                 ops.iter().any(|op| matches!(
                     op,
                     MicroOpRef::StaticIf {
@@ -725,7 +717,8 @@ fn every_supported_scalar_route_has_the_expected_shape() {
                         ..
                     }
                 )),
-                "{} must retain the embedded-rounding decision",
+                !truncating,
+                "{}: exactly the MXCSR.RC routes carry the embedded-rounding decision",
                 program.route
             );
             assert!(
@@ -737,8 +730,19 @@ fn every_supported_scalar_route_has_the_expected_shape() {
         } else if program.route.contains("SI2") || program.route.contains("USI2") {
             // Every integer-to-FP route now carries the fold: the
             // single-precision ones always round, and the double-precision ones
-            // round on their 64-bit-source arm.
-            assert_eq!(program.program.slot_count(), 15, "{} slots", program.route);
+            // round on their 64-bit-source arm, whose fold reuses the slots
+            // the insert takes after it.
+            let slots = if program.route.ends_with("SS") {
+                15
+            } else {
+                14
+            };
+            assert_eq!(
+                program.program.slot_count(),
+                slots,
+                "{} slots",
+                program.route
+            );
             if program.route.starts_with('V') {
                 assert!(matches!(ops[0], MicroOpRef::ReadOp { op: 1, .. }));
                 assert!(matches!(ops[1], MicroOpRef::ReadOp { op: 2, .. }));
@@ -786,28 +790,7 @@ fn every_supported_scalar_route_has_the_expected_shape() {
                 );
             }
         } else {
-            assert_eq!(program.program.slot_count(), 19, "{} slots", program.route);
-            assert!(matches!(ops[0], MicroOpRef::ReadOp { op: 0, .. }));
-            assert!(matches!(ops[1], MicroOpRef::ReadOp { op: 1, .. }));
-            assert!(matches!(ops[2], MicroOpRef::ReadWriteMask { .. }));
-            assert!(matches!(
-                ops[7],
-                MicroOpRef::StaticIf {
-                    pred: BuildPred::OperandIsMemory(2),
-                    ..
-                }
-            ));
-            assert!(
-                ops.iter().any(|op| matches!(
-                    op,
-                    MicroOpRef::StaticIf {
-                        pred: BuildPred::MaskZeroing,
-                        ..
-                    }
-                )),
-                "{} has no zeroing-mask split",
-                program.route
-            );
+            unreachable!("{} is not a scalar conversion route", program.route);
         }
     }
 }
@@ -1030,38 +1013,57 @@ fn scalar_integer_destinations_preserve_source_width_and_rounding_kind() {
             program.route
         );
 
-        // The accumulator `Const` is seeded before the conversion, so the split
-        // is no longer at a fixed index.
-        let Some(MicroOpRef::StaticIf { then, els, .. }) = ops
-            .iter()
-            .find(|op| matches!(op, MicroOpRef::StaticIf { .. }))
-        else {
-            panic!("{} has no rounding split", program.route);
-        };
-        assert!(matches!(
-            then[0],
-            MicroOpRef::FpToIntEx {
-                round: RoundSrc::Embedded,
-                ..
+        fn conversions(ops: &[MicroOpRef<'_>], found: &mut Vec<RoundSrc>) {
+            for op in ops {
+                match op {
+                    MicroOpRef::FpToIntEx { round, .. } => found.push(*round),
+                    MicroOpRef::StaticIf { then, els, .. } => {
+                        conversions(then, found);
+                        conversions(els, found);
+                    }
+                    _ => {}
+                }
             }
-        ));
-        if program.route.contains("TT") {
-            assert!(matches!(
-                els[0],
-                MicroOpRef::FpToIntEx {
-                    round: RoundSrc::Static(architectura_core::RoundMode::Zero),
-                    ..
-                }
-            ));
-        } else {
-            assert!(matches!(
-                els[0],
-                MicroOpRef::FpToIntEx {
-                    round: RoundSrc::ControlReg(_),
-                    ..
-                }
-            ));
         }
+        let mut found = Vec::new();
+        conversions(ops, &mut found);
+
+        if program.route.contains("TT") {
+            // Truncation is the instruction, not an encodable rounding mode:
+            // EVEX.b means `{sae}` only, so every encoding converts toward
+            // zero through one conversion, never by an embedded RC. A
+            // binary32/64 source is flushed under MXCSR.DAZ right after the
+            // extract; binary16 ignores DAZ.
+            assert!(
+                matches!(found[..], [RoundSrc::Static(RoundMode::Zero)]),
+                "{} must truncate under every encoding: {found:?}",
+                program.route
+            );
+            assert_eq!(
+                matches!(ops[2], MicroOpRef::ReadReg { .. }),
+                expected_bits != 16,
+                "{}: the source is flushed under MXCSR.DAZ exactly when it is binary32/64",
+                program.route
+            );
+            continue;
+        }
+
+        // `{er}` overrides only MXCSR.RC. The MXCSR.RC routes keep naming MXCSR
+        // in their `{er}` arm, which still governs DAZ; binary16 ignores DAZ.
+        let rounds_by_rc_then_mxcsr = match found[..] {
+            [RoundSrc::Embedded, RoundSrc::ControlReg(dynamic)] => {
+                expected_bits == 16 && dynamic == MXCSR
+            }
+            [RoundSrc::EmbeddedWithControlReg(embedded), RoundSrc::ControlReg(dynamic)] => {
+                expected_bits != 16 && embedded == MXCSR && dynamic == MXCSR
+            }
+            _ => false,
+        };
+        assert!(
+            rounds_by_rc_then_mxcsr,
+            "{} must round by the encoded RC under `{{er}}` and by MXCSR.RC otherwise: {found:?}",
+            program.route
+        );
     }
 }
 

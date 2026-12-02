@@ -1,8 +1,8 @@
 //! Focused checks for privileged/system routes migrated into ASEM.
 //!
 //! These instructions retain their successful-path register/flag dataflow.
-//! Hidden machine state remains behind explicit opaque boundaries; STI's
-//! privilege decision and IF/VIF update are executable ASEM.
+//! Hidden machine state remains behind explicit opaque boundaries; CLI's and
+//! STI's privilege decisions and IF/VIF updates are executable ASEM.
 
 use architectura_core::opaque::{
     OpaqueFaultBehavior, OpaqueFaultBehaviorRef, OpaqueIntrinsicTemplateRef,
@@ -56,7 +56,6 @@ fn system_state_routes_are_generated_and_opaque() {
     let expected = [
         ("SWAPGS", "x86.swapgs"),
         ("CLTS", "x86.clts"),
-        ("CLI", "x86.cli"),
         ("CLAC", "x86.clac"),
         ("STAC", "x86.stac"),
         ("RDFSBASE", "x86.rdfsbase"),
@@ -79,27 +78,50 @@ fn system_state_routes_are_generated_and_opaque() {
     }
 }
 
+/// CLI/STI raise their `#GP` privilege fault and update IF/VIF in RFLAGS
+/// control as executable ASEM; the one opaque boundary that remains declares
+/// no faults of its own.
+fn assert_executable_privilege_and_flag_update(mnemonic: &str, identity: &str, why: &str) {
+    let program = architectura::x86::programs::program_for(mnemonic)
+        .unwrap_or_else(|| panic!("{mnemonic} route"));
+    let contracts = opaque_contracts(program);
+    assert_eq!(contracts, vec![(identity.to_owned(), true, false)], "{why}");
+    assert!(
+        program.ops.iter().any(
+            |operation| matches!(operation, MicroOpRef::TrapIf { kind, .. } if kind.name == "#GP")
+        ),
+        "{mnemonic} privilege fault"
+    );
+    assert!(
+        program.ops.iter().any(|operation| {
+            matches!(
+                operation,
+                MicroOpRef::WriteReg {
+                    reg: architectura_core::vm::RegRef::Named(register),
+                    ..
+                } if *register == RegisterId::system(architectura::x86::regmap::RFLAGS_CONTROL, architectura::x86::regmap::ARCH)
+            )
+        }),
+        "{mnemonic} RFLAGS control write"
+    );
+}
+
+#[test]
+fn cli_models_privilege_and_if_vif_clearing() {
+    assert_executable_privilege_and_flag_update(
+        "CLI",
+        "x86.cli",
+        "only the ordering boundary after the IF/VIF update stays opaque",
+    );
+}
+
 #[test]
 fn sti_models_privilege_and_if_vif_before_the_interrupt_shadow() {
-    let program = architectura::x86::programs::program_for("STI").expect("STI route");
-    let contracts = opaque_contracts(program);
-    assert_eq!(
-        contracts,
-        vec![("x86.sti".to_owned(), true, false)],
-        "only the interrupt-shadow update stays opaque"
+    assert_executable_privilege_and_flag_update(
+        "STI",
+        "x86.sti",
+        "only the interrupt-shadow update stays opaque",
     );
-    assert!(program.ops.iter().any(
-        |operation| matches!(operation, MicroOpRef::TrapIf { kind, .. } if kind.name == "#GP")
-    ));
-    assert!(program.ops.iter().any(|operation| {
-        matches!(
-            operation,
-            MicroOpRef::WriteReg {
-                reg: architectura_core::vm::RegRef::Named(register),
-                ..
-            } if *register == RegisterId::system(architectura::x86::regmap::RFLAGS_CONTROL, architectura::x86::regmap::ARCH)
-        )
-    }));
 
     let prefixes = generated_system_state::form_extensions_for("STI")
         .expect("STI extensions")

@@ -1,8 +1,10 @@
 //! Exact parity for the AVX packed integer unary family.
 //!
 //! The expected streams mirror `avx_packed_unop!` in
-//! `archsem-x86/src/programs.rs`: four slots, width-generic source and zero
-//! accumulator, static per-lane `clz`/`popcnt`, and masked writeback.
+//! `archsem-x86/src/programs.rs`: three slots, a width-generic (or broadcast)
+//! source, one packed `clz`/`popcnt`, and masked writeback. Slots follow the
+//! compiler's lowest-free-slot allocation: the broadcast scalar is slot 0, the
+//! source vector slot 1, and the result slot 2.
 
 use std::path::PathBuf;
 
@@ -28,19 +30,19 @@ fn expected_avx_packed_unop(op: UnOp, elem_bits: i64, log2_lanes: i64) -> String
     // template and simply never see EVEX.b set.
     let then_body = [
         MicroOpRef::ReadOp {
-            dst: 2,
+            dst: 0,
             op: 1,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VBroadcast {
-            dst: 0,
-            scalar: 2,
+            dst: 1,
+            scalar: 0,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lane_count,
         },
     ];
     let else_body = [MicroOpRef::ReadOp {
-        dst: 0,
+        dst: 1,
         op: 1,
         w: width,
     }];
@@ -53,15 +55,15 @@ fn expected_avx_packed_unop(op: UnOp, elem_bits: i64, log2_lanes: i64) -> String
             els: &else_body,
         },
         MicroOpRef::VecUnOp {
-            dst: 1,
+            dst: 2,
             op,
-            a: 0,
+            a: 1,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lane_count,
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 1,
+            src: 2,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lane_count,
         },
@@ -113,7 +115,7 @@ fn each_route_preserves_unary_operation_width_and_lane_count() {
             .find(|program| program.route == route)
             .unwrap_or_else(|| panic!("{route} present"));
         // Three slots and four ops: the lane unroll is a single packed op, and
-        // the third slot holds the embedded-broadcast scalar read.
+        // the first slot holds the embedded-broadcast scalar read.
         assert_eq!(program.program.slot_count(), 3, "{route} slot count");
         assert_eq!(program.program.ops().len(), 4, "{route} top-level op count");
         assert_eq!(

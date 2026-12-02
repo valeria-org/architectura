@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 
 use architectura_core::vm::EffectSpec;
-use architectura_core::vm::ImmExprRef::{Lane, Lit};
+use architectura_core::vm::ImmExprRef::{Add, Lane, Lit};
 use architectura_core::vm::MicroOpRef::*;
 use architectura_core::{display_sem_program, FpOp, MicroOp, SemProgram};
 
@@ -98,14 +98,42 @@ fn packed_fp_add_lowers_to_expected_unroll() {
     );
 }
 
+/// A `static for` with a nonzero start unrolls `end - start` times and offsets
+/// the loop variable by the start: the lane is `start + Lane`, not `Lane`.
 #[test]
-fn nonzero_static_for_start_is_rejected() {
+fn nonzero_static_for_start_offsets_the_lane_index() {
     let source = "language asem 1.0;\nmodule t;\npattern p {\n  let v = read operand 0 : bits<128>;\n  static for i in 1 .. 4 { let x = vec_extract(v, i) : bits<32>; }\n  finish fallthrough;\n}\n";
-    let error =
-        architectura_lang::compile("bad.asem", source).expect_err("nonzero start must fail");
-    assert!(
-        error.render().contains("must start at 0"),
-        "{}",
-        error.render()
+    let unit = architectura_lang::compile("offset.asem", source).unwrap_or_else(|diagnostics| {
+        panic!("nonzero start must compile:\n{}", diagnostics.render())
+    });
+    let program = unit
+        .programs
+        .iter()
+        .find(|p| p.symbol == "p")
+        .expect("p present");
+
+    static EXPECTED: SemProgram = SemProgram::new(
+        2,
+        &[
+            ReadOp {
+                dst: 0,
+                op: 0,
+                w: Lit(128),
+            },
+            Unroll {
+                count: Lit(3),
+                body: &[VExtract {
+                    dst: 1,
+                    vec: 0,
+                    lane: Add(&Lit(1), &Lane),
+                    elem_bits: Lit(32),
+                }],
+            },
+            Return(EffectSpec::FallThrough),
+        ],
+    );
+    assert_eq!(
+        format!("{}", display_sem_program(&program.program.as_program())),
+        format!("{}", display_sem_program(&EXPECTED)),
     );
 }

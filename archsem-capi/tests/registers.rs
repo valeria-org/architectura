@@ -106,9 +106,11 @@ fn aarch64_views_share_their_parent() {
     );
     assert!(ptr::eq(parent_of(arch, w0), x0));
     assert!(ptr::eq(parent_of(arch, x0), x0));
-    for name in ["b1", "h1", "s1", "d1"] {
+    // The SIMD&FP views are the low bits of the SVE vector: the widest cell
+    // at offset 0 is `z1`, which therefore parents `q1` as well.
+    for name in ["b1", "h1", "s1", "d1", "q1"] {
         let view = named(arch, name);
-        assert_eq!(text(parent_of(arch, view).reg.name), "q1", "{name}");
+        assert_eq!(text(parent_of(arch, view).reg.name), "z1", "{name}");
     }
     assert_ne!(
         named(arch, "sp").flags & abi::REGISTER_INFO_STACK_POINTER,

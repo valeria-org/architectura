@@ -4446,7 +4446,23 @@ mod tests {
                 // remains. No label or disposition moved; the 96 exact x87 rows
                 // and the state images now report their declared fixed fidelity
                 // record (ArchitecturalChoice, 13 choice kinds, all facets).
-                "b46d3c713e530253",
+                // Then the system/hint descriptor audit that landed in the
+                // public release without this update. Diffed against the
+                // pre-cutover export (c21cfe74): beyond the cutover's
+                // fidelity records above, exactly 14 rows move and none is
+                // added or removed. ENDBR32/ENDBR64 go `explicit_opaque`/opaque
+                // -> `implemented`/faithful as an exact fall-through
+                // (`cet_ibt.asem`; the unmodelled IBT tracker is the residual
+                // missing_architectural_state). The rest keep their opaque
+                // label and change only facets/reasons with their corrected
+                // descriptors: PAUSE and HLT carry the descriptor of their Asem
+                // program; XEND/XABORT declare the RTM abort's rollback
+                // register/memory clobber; CLI/STI model their #GP privilege
+                // check and drop missing_fault_detail; SYSEXIT/SYSEXITQ,
+                // MCOMMIT, RDPRU, LWPINS and LWPVAL drop the flags clobber
+                // their PDFs deny. Totals: 1,396 faithful, 541 opaque over
+                // 1,937 rows.
+                "2e8827a512568622",
                 // The same three rows through the decoder mapping: their nine
                 // `Sldt_*` / `Str_*` / `Smsw_*` encodings relabel opaque ->
                 // faithful. No decoder identity moved. (Prior accepted diffs:
@@ -4835,7 +4851,16 @@ mod tests {
                 // stays 5,542 and no label or disposition moves; 221 records
                 // move in `semantic_definition` (x87, MMX/3DNow!, the state
                 // images gaining a body, PAUSE and HLT).
-                "5f1c26dc0d96b0a3",
+                // Then the semantic-body changes of the public release at
+                // record grain: the record universe stays 5,542 and the
+                // decoder mapping is unchanged; records move in
+                // `semantic_definition` with the audited bodies (among them the
+                // ENDBR rows and the system descriptors above, and the
+                // qword-index gathers, whose upper-lane completion clear is now
+                // a trunc/zext instead of an upper-lane loop the verifier could
+                // not bound on vm64y/vm64z forms, and the CVTT*2SI/USI routes,
+                // which now always truncate instead of rounding by EVEX.b).
+                "b19d2b4ed0c958fb",
             ),
             (
                 "arm64",
@@ -4875,9 +4900,15 @@ mod tests {
                 // disposition change; 4,413 records move in
                 // `semantic_definition` (program bodies re-authored in Asem and
                 // the reported cache-key and element-index fixes).
+                // Then YIELD's decoder representative 0xd503203f joins the
+                // checked-in decoder corpus: its one decoder-mapping entry gains
+                // that representative's whole-row-opaque operand contract, and
+                // its one record moves from mnemonic-route grain to
+                // representative grain; label, disposition, fidelity and every
+                // count are unchanged.
                 "a9020c4c9cf72bbb",
-                "6993bd5bbc6d1583",
-                "3ae1fa5706bd1a4b",
+                "7e416ce0a70ea5c3",
+                "13e86dc35005c5af",
             ),
         ];
         for (

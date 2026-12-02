@@ -4,6 +4,8 @@
 //! VPSHUFBITQMB programs in archsem-x86/src/programs.rs.  This test covers
 //! operand order, broadcast lowering, per-byte/per-qword lane mapping, the
 //! exact scratch-slot shape, and the explicit destination-mask behavior.
+//! Slots follow the compiler's lowest-free-slot allocation; VPMULTISHIFTQB's
+//! non-broadcast source is a `read vector operand` of `64 * lanes` bits.
 
 use std::path::PathBuf;
 
@@ -27,43 +29,45 @@ fn lanes(log2_lanes: i64, operand: u8) -> ImmExprRef<'static> {
 fn expected_multishift() -> String {
     let then_body = [
         MicroOpRef::ReadOp {
-            dst: 10,
+            dst: 2,
             op: 2,
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::VBroadcast {
             dst: 1,
-            scalar: 10,
+            scalar: 2,
             elem_bits: ImmExprRef::Lit(64),
             lanes: lanes(6, 0),
         },
     ];
+    let qword_bits = ImmExprRef::Lit(64);
+    let qword_lanes = lanes(6, 0);
     let else_body = [MicroOpRef::ReadOp {
         dst: 1,
         op: 2,
-        w: ImmExprRef::OperandWidth(0),
+        w: ImmExprRef::Mul(&qword_bits, &qword_lanes),
     }];
     let body = Box::leak(Box::new([
         MicroOpRef::VExtract {
-            dst: 4,
+            dst: 5,
             vec: 0,
             lane: ImmExprRef::Lane,
             elem_bits: ImmExprRef::Lit(8),
         },
         MicroOpRef::Zext {
-            dst: 5,
-            a: 4,
+            dst: 6,
+            a: 5,
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 6,
+            dst: 7,
             op: BinOp::And,
-            a: 5,
-            b: 3,
+            a: 6,
+            b: 4,
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::VExtract {
-            dst: 7,
+            dst: 8,
             vec: 1,
             lane: ImmExprRef::Shr(
                 Box::leak(Box::new(ImmExprRef::Lane)),
@@ -72,21 +76,21 @@ fn expected_multishift() -> String {
             elem_bits: ImmExprRef::Lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 8,
+            dst: 9,
             op: BinOp::Ror,
-            a: 7,
-            b: 6,
+            a: 8,
+            b: 7,
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::Trunc {
-            dst: 9,
-            a: 8,
+            dst: 10,
+            a: 9,
             w: ImmExprRef::Lit(8),
         },
         MicroOpRef::VInsert {
-            dst: 2,
-            vec: 2,
-            elem: 9,
+            dst: 3,
+            vec: 3,
+            elem: 10,
             lane: ImmExprRef::Lane,
         },
     ]));
@@ -102,12 +106,12 @@ fn expected_multishift() -> String {
             els: &else_body,
         },
         MicroOpRef::Const {
-            dst: 2,
+            dst: 3,
             val: ImmExprRef::Lit(0),
             w: ImmExprRef::OperandWidth(0),
         },
         MicroOpRef::Const {
-            dst: 3,
+            dst: 4,
             val: ImmExprRef::Lit(63),
             w: ImmExprRef::Lit(64),
         },
@@ -117,7 +121,7 @@ fn expected_multishift() -> String {
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 2,
+            src: 3,
             elem_bits: ImmExprRef::Lit(8),
             lanes: lanes(3, 0),
         },

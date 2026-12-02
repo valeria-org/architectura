@@ -1,13 +1,17 @@
 //! Parity for VEX/EVEX scalar FP arithmetic and square-root routes.
+//!
+//! Every route gates lane 0 on its write-mask bit (`active`, slot 5): a
+//! masked-off lane 0 is neither loaded nor computed into the destination, and
+//! raises nothing. The old destination is read only when a write mask merges.
 
 use std::path::PathBuf;
 
 use architectura_core::display_sem_program;
-use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
-use architectura_core::{FpCmp, FpOp, FpUnOp};
+use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
+use architectura_core::{BinOp, CmpOp, FpCmp, FpOp, FpUnOp, RoundSrc};
 
 mod common;
-use common::mxcsr_fold_at;
+use common::{daz_flush_at, daz_prelude, mxcsr_fold_at, u32_binop, u32_const, MXCSR};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -20,434 +24,258 @@ fn leak_ops(ops: Vec<MicroOpRef<'static>>) -> &'static [MicroOpRef<'static>] {
     Box::leak(ops.into_boxed_slice())
 }
 
-fn mxcsr_round() -> architectura_core::RoundSrc {
-    architectura_core::RoundSrc::ControlReg(architectura_core::RegisterId::system(512, 0))
-}
-
-fn mask_writeback(
-    elem_bits: i64,
-    fallback: u16,
-    selected: u16,
-    result: u16,
-) -> MicroOpRef<'static> {
-    MicroOpRef::StaticIf {
-        pred: architectura_core::vm::BuildPred::MaskZeroing,
-        then: leak_ops(vec![
-            MicroOpRef::Const {
-                dst: fallback,
-                val: ImmExprRef::Lit(0),
-                w: ImmExprRef::Lit(elem_bits),
-            },
-            MicroOpRef::Select {
-                dst: selected,
-                cond: 15,
-                a: 5,
-                b: fallback,
-            },
-            MicroOpRef::VInsert {
-                dst: result,
-                vec: 1,
-                elem: selected,
-                lane: ImmExprRef::Lit(0),
-            },
-            MicroOpRef::WriteOp { op: 0, src: result },
-        ]),
-        els: leak_ops(vec![
-            MicroOpRef::VExtract {
-                dst: fallback,
-                vec: 0,
-                lane: ImmExprRef::Lit(0),
-                elem_bits: ImmExprRef::Lit(elem_bits),
-            },
-            MicroOpRef::Select {
-                dst: selected,
-                cond: 15,
-                a: 5,
-                b: fallback,
-            },
-            MicroOpRef::VInsert {
-                dst: result,
-                vec: 1,
-                elem: selected,
-                lane: ImmExprRef::Lit(0),
-            },
-            MicroOpRef::WriteOp { op: 0, src: result },
-        ]),
-    }
-}
-
-fn head(elem_bits: i64, raised: u16) -> Vec<MicroOpRef<'static>> {
-    vec![
+/// The upper source (slot 0), lane 0's write-mask bit as `active` (slot 5)
+/// and the status accumulator (slot 6), then the second source's lane 0 —
+/// loaded only when `active` — into `scalar`, through the address or vector
+/// slot before it. A binary route first extracts the first source's lane 0
+/// into slot 7.
+fn head(elem_bits: i64, binary: bool) -> (Vec<MicroOpRef<'static>>, u16) {
+    let mut ops = vec![
         MicroOpRef::ReadOp {
             dst: 0,
-            op: 0,
-            w: ImmExprRef::Lit(128),
-        },
-        MicroOpRef::ReadOp {
-            dst: 1,
             op: 1,
             w: ImmExprRef::Lit(128),
         },
         MicroOpRef::ReadWriteMask {
-            dst: 11,
+            dst: 1,
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::Const {
-            dst: 12,
+            dst: 2,
             val: ImmExprRef::Lit(1),
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 13,
-            op: architectura_core::BinOp::And,
-            a: 11,
-            b: 12,
+            dst: 3,
+            op: BinOp::And,
+            a: 1,
+            b: 2,
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::Const {
-            dst: 14,
+            dst: 4,
             val: ImmExprRef::Lit(0),
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::Cmp {
-            dst: 15,
-            op: architectura_core::CmpOp::Ne,
-            a: 13,
-            b: 14,
+            dst: 5,
+            op: CmpOp::Ne,
+            a: 3,
+            b: 4,
         },
-        MicroOpRef::Const {
-            dst: raised,
-            val: ImmExprRef::Lit(0),
-            w: ImmExprRef::Lit(32),
-        },
-        MicroOpRef::VExtract {
-            dst: 3,
-            vec: 1,
+        u32_const(6, 0),
+    ];
+    if binary {
+        ops.push(MicroOpRef::VExtract {
+            dst: 7,
+            vec: 0,
             lane: ImmExprRef::Lit(0),
             elem_bits: ImmExprRef::Lit(elem_bits),
-        },
-        MicroOpRef::StaticIf {
-            pred: architectura_core::vm::BuildPred::OperandIsMemory(2),
-            then: leak_ops(vec![
-                MicroOpRef::EffAddr { dst: 6, op: 2 },
-                MicroOpRef::LoadCond {
-                    dst: 4,
-                    addr: 6,
-                    cond: 15,
-                    w: ImmExprRef::Lit(elem_bits),
-                },
-            ]),
-            els: leak_ops(vec![
-                MicroOpRef::ReadOp {
-                    dst: 2,
-                    op: 2,
-                    w: ImmExprRef::Lit(128),
-                },
-                MicroOpRef::VExtract {
-                    dst: 4,
-                    vec: 2,
-                    lane: ImmExprRef::Lit(0),
-                    elem_bits: ImmExprRef::Lit(elem_bits),
-                },
-            ]),
-        },
-    ]
+        });
+    }
+    let address = if binary { 8 } else { 7 };
+    let scalar = address + 1;
+    ops.push(MicroOpRef::StaticIf {
+        pred: BuildPred::OperandIsMemory(2),
+        then: leak_ops(vec![
+            MicroOpRef::EffAddr {
+                dst: address,
+                op: 2,
+            },
+            MicroOpRef::LoadCond {
+                dst: scalar,
+                addr: address,
+                cond: 5,
+                w: ImmExprRef::Lit(elem_bits),
+            },
+        ]),
+        els: leak_ops(vec![
+            MicroOpRef::ReadOp {
+                dst: scalar + 1,
+                op: 2,
+                w: ImmExprRef::Lit(128),
+            },
+            MicroOpRef::VExtract {
+                dst: scalar,
+                vec: scalar + 1,
+                lane: ImmExprRef::Lit(0),
+                elem_bits: ImmExprRef::Lit(elem_bits),
+            },
+        ]),
+    });
+    (ops, scalar)
 }
 
-/// `fold_status_unless_sae`: `{sae}` and `{er}` (which implies it) leave
-/// MXCSR's sticky flags alone; otherwise `raised` is gated by `active` (slot
-/// 15, k1[0]) — a masked-off lane 0 raises nothing — and the gated status is
-/// folded. `quiet` and `gated` are the gate's slots, `fold` the fold's nine.
-fn unless_sae(raised: u16, quiet: u16, gated: u16, fold: &[u16; 9]) -> MicroOpRef<'static> {
-    let mut ops = vec![
-        MicroOpRef::Const {
-            dst: quiet,
-            val: ImmExprRef::Lit(0),
-            w: ImmExprRef::Lit(32),
-        },
+/// The `{k}` tail: under a write mask, lane 0 selects `value` against zero
+/// (zeroing-masking) or the old destination's lane 0 (`fallback`, read through
+/// `fallback + 1`) by `active`; without one it takes `value` as is. The lane
+/// is inserted into the upper source and written. Then `fold_status_unless_sae`:
+/// `{sae}` and `{er}` (which implies it) leave MXCSR's sticky flags alone;
+/// otherwise the status (slot 6) is gated by `active` — a masked-off lane 0
+/// raises nothing — and folded.
+fn tail(value: u16, fallback: u16, elem_bits: i64) -> Vec<MicroOpRef<'static>> {
+    let selected = fallback + 2;
+    let inserted = selected + 1;
+    let (quiet, gated) = (inserted + 1, inserted + 2);
+    let mut fold = vec![
+        u32_const(quiet, 0),
         MicroOpRef::Select {
             dst: gated,
-            cond: 15,
-            a: raised,
+            cond: 5,
+            a: 6,
             b: quiet,
         },
     ];
-    ops.extend(mxcsr_fold_at(gated, fold));
+    let f = gated + 1;
+    fold.extend(mxcsr_fold_at(
+        gated,
+        &[f, f + 1, f + 2, f + 3, f + 4, f + 5, f + 6, f + 7, f + 8],
+    ));
+    vec![
+        MicroOpRef::StaticIf {
+            pred: BuildPred::HasWriteMask,
+            then: leak_ops(vec![
+                MicroOpRef::StaticIf {
+                    pred: BuildPred::MaskZeroing,
+                    then: leak_ops(vec![MicroOpRef::Const {
+                        dst: fallback,
+                        val: ImmExprRef::Lit(0),
+                        w: ImmExprRef::Lit(elem_bits),
+                    }]),
+                    els: leak_ops(vec![
+                        MicroOpRef::ReadOp {
+                            dst: fallback + 1,
+                            op: 0,
+                            w: ImmExprRef::Lit(128),
+                        },
+                        MicroOpRef::VExtract {
+                            dst: fallback,
+                            vec: fallback + 1,
+                            lane: ImmExprRef::Lit(0),
+                            elem_bits: ImmExprRef::Lit(elem_bits),
+                        },
+                    ]),
+                },
+                MicroOpRef::Select {
+                    dst: selected,
+                    cond: 5,
+                    a: value,
+                    b: fallback,
+                },
+            ]),
+            els: leak_ops(vec![MicroOpRef::Snapshot {
+                dst: selected,
+                a: value,
+                w: ImmExprRef::Lit(elem_bits),
+            }]),
+        },
+        MicroOpRef::VInsert {
+            dst: inserted,
+            vec: 0,
+            elem: selected,
+            lane: ImmExprRef::Lit(0),
+        },
+        MicroOpRef::WriteOp {
+            op: 0,
+            src: inserted,
+        },
+        MicroOpRef::StaticIf {
+            pred: BuildPred::SuppressAllExceptions,
+            then: leak_ops(Vec::new()),
+            els: leak_ops(fold),
+        },
+        MicroOpRef::Return(EffectSpecRef::FallThrough),
+    ]
+}
+
+/// The `{er}` / MXCSR.RC split of a rounding op: `{er}` overrides only
+/// MXCSR.RC, so that arm still names MXCSR for DAZ/FTZ; only the MXCSR.RC arm
+/// raises into the accumulator (slot 6).
+fn rounding_split(
+    op: impl Fn(Option<u16>, RoundSrc) -> MicroOpRef<'static>,
+) -> MicroOpRef<'static> {
     MicroOpRef::StaticIf {
-        pred: architectura_core::vm::BuildPred::SuppressAllExceptions,
-        then: leak_ops(Vec::new()),
-        els: leak_ops(ops),
+        pred: BuildPred::HasEmbeddedRounding,
+        then: leak_ops(vec![op(None, RoundSrc::EmbeddedWithControlReg(MXCSR))]),
+        els: leak_ops(vec![op(Some(6), RoundSrc::ControlReg(MXCSR))]),
     }
 }
 
 fn expected_binary(op: FpOp, elem_bits: i64) -> String {
-    let mut ops = head(elem_bits, 7);
-    ops.push(MicroOpRef::StaticIf {
-        pred: architectura_core::vm::BuildPred::HasEmbeddedRounding,
-        then: leak_ops(vec![MicroOpRef::FpBinOpEx {
-            dst: 5,
-            status: None,
-            op,
-            a: 3,
-            b: 4,
-            w: ImmExprRef::Lit(elem_bits),
-            round: architectura_core::RoundSrc::Embedded,
-        }]),
-        els: leak_ops(vec![MicroOpRef::FpBinOpEx {
-            dst: 5,
-            status: Some(7),
-            op,
-            a: 3,
-            b: 4,
-            w: ImmExprRef::Lit(elem_bits),
-            round: mxcsr_round(),
-        }]),
-    });
-    ops.push(mask_writeback(elem_bits, 8, 9, 10));
-    ops.push(unless_sae(7, 16, 17, &[18, 19, 20, 21, 22, 23, 24, 25, 26]));
-    ops.push(MicroOpRef::Return(EffectSpecRef::FallThrough));
-    format!("{}", display_sem_program(&SemProgramRef::new(32, &ops)))
+    let (mut ops, scalar) = head(elem_bits, true);
+    ops.push(rounding_split(|status, round| MicroOpRef::FpBinOpEx {
+        dst: 11,
+        status,
+        op,
+        a: 7,
+        b: scalar,
+        w: ImmExprRef::Lit(elem_bits),
+        round,
+    }));
+    ops.extend(tail(11, 12, elem_bits));
+    format!("{}", display_sem_program(&SemProgramRef::new(27, &ops)))
 }
 
-/// The MXCSR.DAZ flush the MIN/MAX programs run on both sources before the
-/// compare. The prelude's unpinned bindings take the free slots 9, 10, 16..19
-/// (the write-mask pins hold 11..15); the per-operand scratch reuses 20..23.
-fn daz_minmax(elem_bits: i64) -> Vec<MicroOpRef<'static>> {
-    use architectura_core::BinOp;
-    use ImmExprRef::{Lit, Mask, Shl, Sub};
-    let (magnitude, min_normal) = match elem_bits {
-        32 => (Mask(&Sub(&Lit(32), &Lit(1))), Shl(&Lit(1), &Lit(23))),
-        64 => (Mask(&Sub(&Lit(64), &Lit(1))), Shl(&Lit(1), &Lit(52))),
-        other => panic!("no {other}-bit MIN/MAX"),
-    };
-    let w = Lit(elem_bits);
-    let mut ops = vec![
-        MicroOpRef::ReadReg {
-            dst: 9,
-            reg: architectura_core::vm::RegRef::Named(architectura_core::RegisterId::system(
-                512, 0,
-            )),
-            w: Lit(32),
-        },
-        MicroOpRef::Const {
-            dst: 10,
-            val: Lit(6),
-            w: Lit(32),
-        },
-        MicroOpRef::BinOp {
-            dst: 16,
-            op: BinOp::LShr,
-            a: 9,
-            b: 10,
-            w: Lit(32),
-        },
-        MicroOpRef::Trunc {
-            dst: 17,
-            a: 16,
-            w: Lit(1),
-        },
-        MicroOpRef::Const {
-            dst: 18,
-            val: magnitude,
-            w,
-        },
-        MicroOpRef::Const {
-            dst: 19,
-            val: min_normal,
-            w,
-        },
-    ];
-    for value in [3, 4] {
-        ops.extend([
-            MicroOpRef::BinOp {
-                dst: 20,
-                op: BinOp::And,
-                a: value,
-                b: 18,
-                w,
-            },
-            MicroOpRef::Cmp {
-                dst: 21,
-                op: architectura_core::CmpOp::ULt,
-                a: 20,
-                b: 19,
-            },
-            MicroOpRef::BinOp {
-                dst: 22,
-                op: BinOp::And,
-                a: 21,
-                b: 17,
-                w: Lit(1),
-            },
-            MicroOpRef::BinOp {
-                dst: 23,
-                op: BinOp::Xor,
-                a: value,
-                b: 20,
-                w,
-            },
-            MicroOpRef::Select {
-                dst: value,
-                cond: 22,
-                a: 23,
-                b: value,
-            },
-        ]);
-    }
-    ops
-}
-
+/// x86 MIN/MAX select an operand: the MXCSR.DAZ flush of both lanes (prelude
+/// at 11..16, scratch 17..20, each lane flushed in place), the quiet compare,
+/// the `uno` compare that supplies IE for a QNaN operand, and the select.
 fn expected_minmax(pred: FpCmp, elem_bits: i64) -> String {
-    let mut ops = head(elem_bits, 8);
-    ops.extend(daz_minmax(elem_bits));
+    let (mut ops, scalar) = head(elem_bits, true);
+    ops.extend(daz_prelude(11, elem_bits));
+    ops.extend(daz_flush_at(7, 11, 17, elem_bits));
+    ops.extend(daz_flush_at(scalar, 11, 17, elem_bits));
     ops.extend([
         MicroOpRef::FpCompare {
-            dst: 7,
-            status: Some(8),
+            dst: 21,
+            status: Some(6),
             pred,
-            a: 3,
-            b: 4,
+            a: 7,
+            b: scalar,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::FpCompare {
-            dst: 24,
-            status: Some(25),
+            dst: 22,
+            status: Some(23),
             pred: FpCmp::Uno,
-            a: 3,
-            b: 4,
+            a: 7,
+            b: scalar,
             w: ImmExprRef::Lit(elem_bits),
         },
-        MicroOpRef::BinOp {
-            dst: 8,
-            op: architectura_core::BinOp::Or,
-            a: 8,
-            b: 25,
-            w: ImmExprRef::Lit(32),
-        },
+        u32_binop(6, BinOp::Or, 6, 23),
         MicroOpRef::Trunc {
-            dst: 26,
-            a: 24,
+            dst: 24,
+            a: 22,
             w: ImmExprRef::Lit(1),
         },
         MicroOpRef::Zext {
-            dst: 27,
-            a: 26,
+            dst: 25,
+            a: 24,
             w: ImmExprRef::Lit(32),
         },
-        MicroOpRef::BinOp {
-            dst: 8,
-            op: architectura_core::BinOp::Or,
-            a: 8,
-            b: 27,
-            w: ImmExprRef::Lit(32),
-        },
+        u32_binop(6, BinOp::Or, 6, 25),
         MicroOpRef::Select {
-            dst: 5,
-            cond: 7,
-            a: 3,
-            b: 4,
+            dst: 26,
+            cond: 21,
+            a: 7,
+            b: scalar,
         },
     ]);
-    ops.push(mask_writeback(elem_bits, 28, 29, 30));
-    ops.push(unless_sae(8, 31, 32, &[33, 34, 35, 36, 37, 38, 39, 40, 41]));
-    ops.push(MicroOpRef::Return(EffectSpecRef::FallThrough));
+    ops.extend(tail(26, 27, elem_bits));
     format!("{}", display_sem_program(&SemProgramRef::new(42, &ops)))
 }
 
 fn expected_sqrt(elem_bits: i64) -> String {
-    let ops = vec![
-        MicroOpRef::ReadOp {
-            dst: 0,
-            op: 0,
-            w: ImmExprRef::Lit(128),
-        },
-        MicroOpRef::ReadOp {
-            dst: 1,
-            op: 1,
-            w: ImmExprRef::Lit(128),
-        },
-        MicroOpRef::ReadWriteMask {
-            dst: 11,
-            w: ImmExprRef::Lit(64),
-        },
-        MicroOpRef::Const {
-            dst: 12,
-            val: ImmExprRef::Lit(1),
-            w: ImmExprRef::Lit(64),
-        },
-        MicroOpRef::BinOp {
-            dst: 13,
-            op: architectura_core::BinOp::And,
-            a: 11,
-            b: 12,
-            w: ImmExprRef::Lit(64),
-        },
-        MicroOpRef::Const {
-            dst: 14,
-            val: ImmExprRef::Lit(0),
-            w: ImmExprRef::Lit(64),
-        },
-        MicroOpRef::Cmp {
-            dst: 15,
-            op: architectura_core::CmpOp::Ne,
-            a: 13,
-            b: 14,
-        },
-        MicroOpRef::Const {
-            dst: 3,
-            val: ImmExprRef::Lit(0),
-            w: ImmExprRef::Lit(32),
-        },
-        MicroOpRef::StaticIf {
-            pred: architectura_core::vm::BuildPred::OperandIsMemory(2),
-            then: leak_ops(vec![
-                MicroOpRef::EffAddr { dst: 6, op: 2 },
-                MicroOpRef::LoadCond {
-                    dst: 4,
-                    addr: 6,
-                    cond: 15,
-                    w: ImmExprRef::Lit(elem_bits),
-                },
-            ]),
-            els: leak_ops(vec![
-                MicroOpRef::ReadOp {
-                    dst: 2,
-                    op: 2,
-                    w: ImmExprRef::Lit(128),
-                },
-                MicroOpRef::VExtract {
-                    dst: 4,
-                    vec: 2,
-                    lane: ImmExprRef::Lit(0),
-                    elem_bits: ImmExprRef::Lit(elem_bits),
-                },
-            ]),
-        },
-        MicroOpRef::StaticIf {
-            pred: architectura_core::vm::BuildPred::HasEmbeddedRounding,
-            then: leak_ops(vec![MicroOpRef::FpUnaryEx {
-                dst: 5,
-                status: None,
-                op: FpUnOp::Sqrt,
-                a: 4,
-                w: ImmExprRef::Lit(elem_bits),
-                round: architectura_core::RoundSrc::Embedded,
-            }]),
-            els: leak_ops(vec![MicroOpRef::FpUnaryEx {
-                dst: 5,
-                status: Some(3),
-                op: FpUnOp::Sqrt,
-                a: 4,
-                w: ImmExprRef::Lit(elem_bits),
-                round: mxcsr_round(),
-            }]),
-        },
-        mask_writeback(elem_bits, 7, 8, 9),
-    ];
-    let mut ops = ops;
-    ops.push(unless_sae(3, 10, 16, &[17, 18, 19, 20, 21, 22, 23, 24, 25]));
-    ops.push(MicroOpRef::Return(EffectSpecRef::FallThrough));
-    format!("{}", display_sem_program(&SemProgramRef::new(32, &ops)))
+    let (mut ops, scalar) = head(elem_bits, false);
+    ops.push(rounding_split(|status, round| MicroOpRef::FpUnaryEx {
+        dst: 10,
+        status,
+        op: FpUnOp::Sqrt,
+        a: scalar,
+        w: ImmExprRef::Lit(elem_bits),
+        round,
+    }));
+    ops.extend(tail(10, 11, elem_bits));
+    format!("{}", display_sem_program(&SemProgramRef::new(26, &ops)))
 }
 
 #[test]
@@ -508,11 +336,14 @@ fn all_routes_match_the_handwritten_stream() {
             .iter()
             .find(|program| program.route == route)
             .unwrap_or_else(|| panic!("{route} present"));
-        // MIN/MAX add the MXCSR.DAZ flush of both sources.
+        // MIN/MAX add the MXCSR.DAZ flush of both sources; SQRT has no first
+        // source lane to extract.
         let slots = if route.starts_with("VMIN") || route.starts_with("VMAX") {
             42
+        } else if route.starts_with("VSQRT") {
+            26
         } else {
-            32
+            27
         };
         assert_eq!(program.program.slot_count(), slots, "{route} slot count");
         assert_eq!(

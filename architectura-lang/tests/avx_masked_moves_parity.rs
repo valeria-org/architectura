@@ -1,4 +1,8 @@
-//! Exact parity for the explicit VEX/EVEX packed move streams.
+//! Exact parity for the explicit VEX/EVEX packed move streams. Within the
+//! write-masked arm the compiler gives a binding name one slot across the
+//! store/load/register arms: the masked register move reuses the store's
+//! `source` slot (1), and the load's own bindings take fresh slots 9-14. The
+//! unmasked move reads its source into slot 0.
 
 use std::path::PathBuf;
 
@@ -42,17 +46,18 @@ fn bytes(elem_bits: i64) -> &'static ImmExprRef<'static> {
 
 /// The unmasked realization — every VEX form, and an EVEX form encoded with k0
 /// — is a single full-width access, which is what `WriteMasked` lowers to when
-/// no mask is present.
-fn unmasked(elem_bits: i64, log2_lanes: i64) -> Vec<MicroOpRef<'static>> {
+/// no mask is present. `slot` is where the source lands: 0 at the top level,
+/// 1 in the masked register-to-register arm.
+fn unmasked(elem_bits: i64, log2_lanes: i64, slot: u16) -> Vec<MicroOpRef<'static>> {
     vec![
         MicroOpRef::ReadOp {
-            dst: 0,
+            dst: slot,
             op: 1,
             w: ImmExprRef::OperandWidth(0),
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 0,
+            src: slot,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lanes(log2_lanes),
         },
@@ -127,32 +132,32 @@ fn masked_store(elem_bits: i64, log2_lanes: i64) -> Vec<MicroOpRef<'static>> {
 /// A masked load likewise fetches only the active elements.
 fn masked_load(elem_bits: i64, log2_lanes: i64) -> Vec<MicroOpRef<'static>> {
     let zeroing = ops(vec![MicroOpRef::Const {
-        dst: 10,
+        dst: 13,
         val: ImmExprRef::Lit(0),
         w: ImmExprRef::Lit(elem_bits),
     }]);
     let merging = ops(vec![MicroOpRef::VExtract {
-        dst: 10,
-        vec: 1,
+        dst: 13,
+        vec: 9,
         lane: ImmExprRef::Lane,
         elem_bits: ImmExprRef::Lit(elem_bits),
     }]);
     let body = ops(vec![
         MicroOpRef::Const {
-            dst: 4,
+            dst: 3,
             val: ImmExprRef::Lane,
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 5,
+            dst: 4,
             op: BinOp::LShr,
             a: 2,
-            b: 4,
+            b: 3,
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::Trunc {
-            dst: 6,
-            a: 5,
+            dst: 5,
+            a: 4,
             w: ImmExprRef::Lit(1),
         },
         MicroOpRef::Const {
@@ -161,16 +166,16 @@ fn masked_load(elem_bits: i64, log2_lanes: i64) -> Vec<MicroOpRef<'static>> {
             w: ImmExprRef::AddrWidth,
         },
         MicroOpRef::BinOp {
-            dst: 8,
+            dst: 11,
             op: BinOp::Add,
             a: 0,
             b: 7,
             w: ImmExprRef::AddrWidth,
         },
         MicroOpRef::LoadCond {
-            dst: 9,
-            addr: 8,
-            cond: 6,
+            dst: 12,
+            addr: 11,
+            cond: 5,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::StaticIf {
@@ -179,22 +184,22 @@ fn masked_load(elem_bits: i64, log2_lanes: i64) -> Vec<MicroOpRef<'static>> {
             els: merging,
         },
         MicroOpRef::Select {
-            dst: 11,
-            cond: 6,
-            a: 9,
-            b: 10,
+            dst: 14,
+            cond: 5,
+            a: 12,
+            b: 13,
         },
         MicroOpRef::VInsert {
-            dst: 3,
-            vec: 3,
-            elem: 11,
+            dst: 10,
+            vec: 10,
+            elem: 14,
             lane: ImmExprRef::Lane,
         },
     ]);
     vec![
         MicroOpRef::EffAddr { dst: 0, op: 1 },
         MicroOpRef::ReadOp {
-            dst: 1,
+            dst: 9,
             op: 0,
             w: ImmExprRef::OperandWidth(0),
         },
@@ -203,7 +208,7 @@ fn masked_load(elem_bits: i64, log2_lanes: i64) -> Vec<MicroOpRef<'static>> {
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::Const {
-            dst: 3,
+            dst: 10,
             val: ImmExprRef::Lit(0),
             w: ImmExprRef::OperandWidth(0),
         },
@@ -211,13 +216,13 @@ fn masked_load(elem_bits: i64, log2_lanes: i64) -> Vec<MicroOpRef<'static>> {
             count: lanes(log2_lanes),
             body,
         },
-        MicroOpRef::WriteOp { op: 0, src: 3 },
+        MicroOpRef::WriteOp { op: 0, src: 10 },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ]
 }
 
 fn expected(elem_bits: i64, log2_lanes: i64) -> String {
-    let reg_to_reg = ops(unmasked(elem_bits, log2_lanes));
+    let reg_to_reg = ops(unmasked(elem_bits, log2_lanes, 1));
     let load_or_reg = ops(vec![MicroOpRef::StaticIf {
         pred: BuildPred::OperandIsMemory(1),
         then: ops(masked_load(elem_bits, log2_lanes)),
@@ -231,9 +236,9 @@ fn expected(elem_bits: i64, log2_lanes: i64) -> String {
     let ops_top = [MicroOpRef::StaticIf {
         pred: BuildPred::HasWriteMask,
         then: masked,
-        els: ops(unmasked(elem_bits, log2_lanes)),
+        els: ops(unmasked(elem_bits, log2_lanes, 0)),
     }];
-    format!("{}", display_sem_program(&SemProgramRef::new(12, &ops_top)))
+    format!("{}", display_sem_program(&SemProgramRef::new(15, &ops_top)))
 }
 
 fn load_unit() -> architectura_lang::CompiledUnit {
@@ -280,7 +285,7 @@ fn packed_moves_match_handwritten_streams() {
             .iter()
             .find(|program| program.route == route)
             .unwrap_or_else(|| panic!("{route} present"));
-        assert_eq!(program.program.slot_count(), 12, "{route} slots");
+        assert_eq!(program.program.slot_count(), 15, "{route} slots");
         assert_eq!(program.program.ops().len(), 1, "{route} ops");
         assert_eq!(
             format!("{}", display_sem_program(&program.program.as_program())),

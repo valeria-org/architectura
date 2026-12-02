@@ -226,22 +226,24 @@ fn expected_avg(elem_bits: i64, log2_lanes: i64) -> String {
     format!("{}", display_sem_program(&SemProgramRef::new(12, ops)))
 }
 
+/// The broadcast scalar takes slot 1, the second source slot 2, and the
+/// widened result reuses slot 1 (lowest-free-slot allocation).
 fn expected_even_dword(wide_op: BinOp) -> String {
     let then_body = leak_ops(vec![
         MicroOpRef::ReadOp {
-            dst: 2,
+            dst: 1,
             op: 2,
             w: lit(64),
         },
         MicroOpRef::VBroadcast {
-            dst: 1,
-            scalar: 2,
+            dst: 2,
+            scalar: 1,
             elem_bits: lit(64),
             lanes: lanes(6),
         },
     ]);
     let else_body = leak_ops(vec![MicroOpRef::ReadOp {
-        dst: 1,
+        dst: 2,
         op: 2,
         w: width(),
     }]);
@@ -254,7 +256,7 @@ fn expected_even_dword(wide_op: BinOp) -> String {
         },
         MicroOpRef::VExtract {
             dst: 4,
-            vec: 1,
+            vec: 2,
             lane: mul(lane(), lit(2)),
             elem_bits: lit(32),
         },
@@ -266,8 +268,8 @@ fn expected_even_dword(wide_op: BinOp) -> String {
             w: lit(32),
         },
         MicroOpRef::VInsert {
-            dst: 2,
-            vec: 2,
+            dst: 1,
+            vec: 1,
             elem: 5,
             lane: lane(),
         },
@@ -284,7 +286,7 @@ fn expected_even_dword(wide_op: BinOp) -> String {
             els: else_body,
         },
         MicroOpRef::Const {
-            dst: 2,
+            dst: 1,
             val: lit(0),
             w: width(),
         },
@@ -294,7 +296,7 @@ fn expected_even_dword(wide_op: BinOp) -> String {
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 2,
+            src: 1,
             elem_bits: lit(64),
             lanes: lanes(6),
         },

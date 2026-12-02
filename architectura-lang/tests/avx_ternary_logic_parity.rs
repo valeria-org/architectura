@@ -45,44 +45,44 @@ fn immediate_bit(bit: i64) -> ImmExprRef<'static> {
 fn minterm(first_a: u16, first_b: u16, third: u16, bit: i64) -> Vec<MicroOpRef<'static>> {
     vec![
         MicroOpRef::BinOp {
-            dst: 8,
+            dst: 2,
             op: BinOp::And,
             a: first_a,
             b: first_b,
             w: width(),
         },
         MicroOpRef::BinOp {
-            dst: 9,
+            dst: 8,
             op: BinOp::And,
-            a: 8,
+            a: 2,
             b: third,
             w: width(),
         },
         MicroOpRef::Const {
-            dst: 10,
+            dst: 9,
             val: immediate_bit(bit),
             w: width(),
         },
         // The minterm mask, `0 - immediate_bit`, is one `neg` rather than a
-        // subtraction from the zero in slot 6.
+        // subtraction from a zero constant.
         MicroOpRef::UnOp {
-            dst: 11,
+            dst: 10,
             op: UnOp::Neg,
-            a: 10,
+            a: 9,
             w: width(),
         },
         MicroOpRef::BinOp {
-            dst: 12,
+            dst: 11,
             op: BinOp::And,
-            a: 9,
-            b: 11,
+            a: 8,
+            b: 10,
             w: width(),
         },
         MicroOpRef::BinOp {
             dst: 7,
             op: BinOp::Or,
             a: 7,
-            b: 12,
+            b: 11,
             w: width(),
         },
     ]
@@ -91,19 +91,19 @@ fn minterm(first_a: u16, first_b: u16, third: u16, bit: i64) -> Vec<MicroOpRef<'
 fn expected(elem_bits: i64, log2_lanes: i64) -> String {
     let broadcast_then = leak_ops(vec![
         MicroOpRef::ReadOp {
-            dst: 8,
+            dst: 2,
             op: 2,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VBroadcast {
-            dst: 2,
-            scalar: 8,
+            dst: 3,
+            scalar: 2,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lanes(log2_lanes),
         },
     ]);
     let broadcast_else = leak_ops(vec![MicroOpRef::ReadOp {
-        dst: 2,
+        dst: 3,
         op: 2,
         w: width(),
     }]);
@@ -125,21 +125,21 @@ fn expected(elem_bits: i64, log2_lanes: i64) -> String {
             els: broadcast_else,
         },
         MicroOpRef::UnOp {
-            dst: 3,
+            dst: 4,
             op: architectura_core::UnOp::Not,
             a: 0,
             w: width(),
         },
         MicroOpRef::UnOp {
-            dst: 4,
+            dst: 5,
             op: architectura_core::UnOp::Not,
             a: 1,
             w: width(),
         },
         MicroOpRef::UnOp {
-            dst: 5,
+            dst: 6,
             op: architectura_core::UnOp::Not,
-            a: 2,
+            a: 3,
             w: width(),
         },
         MicroOpRef::Const {
@@ -150,16 +150,16 @@ fn expected(elem_bits: i64, log2_lanes: i64) -> String {
     ];
 
     // The binary digits of bit i select the complemented/uncomplemented form
-    // of A, B, and C respectively.
+    // of A, B, and C respectively (A=0, B=1, C=3; their complements 4, 5, 6).
     let terms = [
-        (3, 4, 5),
-        (3, 4, 2),
-        (3, 1, 5),
-        (3, 1, 2),
-        (0, 4, 5),
-        (0, 4, 2),
-        (0, 1, 5),
-        (0, 1, 2),
+        (4, 5, 6),
+        (4, 5, 3),
+        (4, 1, 6),
+        (4, 1, 3),
+        (0, 5, 6),
+        (0, 5, 3),
+        (0, 1, 6),
+        (0, 1, 3),
     ];
     for (bit, (first_a, first_b, third)) in terms.into_iter().enumerate() {
         ops.extend(minterm(first_a, first_b, third, bit as i64));
@@ -175,9 +175,11 @@ fn expected(elem_bits: i64, log2_lanes: i64) -> String {
         MicroOpRef::Return(architectura_core::vm::EffectSpecRef::FallThrough),
     ]);
 
+    // Twelve slots: the minterm scratch reuses the broadcast scalar's slot 2,
+    // which is dead once C is splatted into slot 3.
     format!(
         "{}",
-        display_sem_program(&SemProgramRef::new(13, leak_ops(ops)))
+        display_sem_program(&SemProgramRef::new(12, leak_ops(ops)))
     )
 }
 
@@ -214,7 +216,7 @@ fn routes_preserve_the_exact_branchless_truth_table_stream() {
             .iter()
             .find(|program| program.route == route)
             .unwrap_or_else(|| panic!("{route} present"));
-        assert_eq!(program.program.slot_count(), 13, "{route} slot count");
+        assert_eq!(program.program.slot_count(), 12, "{route} slot count");
         // 57, down from 58: the zero constant that only fed the old
         // `sub(0, x)` minterm masks is gone with them.
         assert_eq!(

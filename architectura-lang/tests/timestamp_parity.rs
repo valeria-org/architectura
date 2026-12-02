@@ -88,6 +88,8 @@ static RDTSC_EXPECTED: SemProgram = SemProgram::new(
     ],
 );
 
+/// The aux choice takes the next free slot in source order (the predecessor
+/// pinned it to slot 5); the stream is otherwise unchanged.
 static RDTSCP_EXPECTED: SemProgram = SemProgram::new(
     6,
     &[
@@ -100,45 +102,45 @@ static RDTSCP_EXPECTED: SemProgram = SemProgram::new(
             request: ARCH_INPUT,
         },
         Choice {
-            dst: 5,
+            dst: 1,
             w: Lit(32),
             request: ARCH_INPUT,
         },
         Trunc {
-            dst: 1,
+            dst: 2,
             a: 0,
             w: Lit(32),
         },
         Const {
-            dst: 2,
+            dst: 3,
             val: Lit(32),
             w: Lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 3,
+            dst: 4,
             op: BinOp::LShr,
             a: 0,
-            b: 2,
+            b: 3,
             w: Lit(64),
         },
         Trunc {
-            dst: 4,
-            a: 3,
+            dst: 5,
+            a: 4,
             w: Lit(32),
         },
         WriteReg {
             reg: Named(rax()),
-            src: 1,
+            src: 2,
             w: Lit(32),
         },
         WriteReg {
             reg: Named(rdx()),
-            src: 4,
+            src: 5,
             w: Lit(32),
         },
         WriteReg {
             reg: Named(rcx()),
-            src: 5,
+            src: 1,
             w: Lit(32),
         },
         Return(EffectSpec::FallThrough),

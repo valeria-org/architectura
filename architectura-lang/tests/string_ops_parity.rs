@@ -224,15 +224,18 @@ fn string_ops_retain_exact_rep_graph_shapes() {
     assert_count_root("STOS", &programs["STOS"].program.as_program(), 10, 14, 10);
     assert_count_root("LODS", &programs["LODS"].program.as_program(), 11, 15, 11);
 
+    // The latch slot counts are the compiler's allocation now that the fragments
+    // take parameters instead of pinning slots; the SCAS latch stream is the
+    // pinned predecessor's with its slots renumbered.
     let scas = programs["SCAS"].program.as_program();
     let (body, latch) = rep_parts("SCAS", &scas, 12);
-    assert_compare_iteration("SCAS", body, latch, 49, 1);
+    assert_compare_iteration("SCAS", body, latch, 44, 1);
 
     // CMPS reads ES:[rDI] either before or after DS:[rSI] (implementation-
     // defined key 8851): one ordinary read and two complementary guarded ones.
     let cmps = programs["CMPS"].program.as_program();
     // Its `seg:[rSI]` source is addressed through the operand's effective
-    // address (FS/GS base): one more op and slot.
+    // address (FS/GS base): one more op than reading rSI as the address.
     let (body, latch) = rep_parts("CMPS", &cmps, 20);
-    assert_compare_iteration("CMPS", body, latch, 56, 3);
+    assert_compare_iteration("CMPS", body, latch, 45, 3);
 }

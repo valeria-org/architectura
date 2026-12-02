@@ -5,7 +5,9 @@
 //!   the VF*NM* product and VF*SUB addend negations skip NaN operands, which
 //!   hardware returns quieted with their own sign;
 //! - every MXCSR-rounded FMA binds its IEEE status and the program folds it into
-//!   MXCSR, while the `{er}` (implied SAE) arm binds none and leaves MXCSR alone.
+//!   MXCSR, while the `{er}` (implied SAE) arm binds none and leaves MXCSR alone;
+//! - the `{er}` FMA still names MXCSR (`EmbeddedWithControlReg`): the encoded
+//!   rounding replaces RC, but DAZ/FTZ keep governing the operation.
 
 use std::path::PathBuf;
 
@@ -29,6 +31,7 @@ struct Census {
     unbound_mxcsr_fmas: usize,
     embedded_fmas: usize,
     bound_embedded_fmas: usize,
+    embedded_fmas_without_mxcsr: usize,
     packed_fmas: usize,
     mxcsr_writes: usize,
     mxcsr_writes_in_embedded_arm: usize,
@@ -44,9 +47,12 @@ fn walk(ops: &[MicroOpRef<'_>], in_embedded_arm: bool, census: &mut Census) {
                 op: FpUnOp::Neg, ..
             } => census.sign_flip_negations += 1,
             MicroOpRef::FpFmaEx { status, round, .. } => match round {
-                RoundSrc::Embedded => {
+                RoundSrc::Embedded | RoundSrc::EmbeddedWithControlReg(_) => {
                     census.embedded_fmas += 1;
                     census.bound_embedded_fmas += usize::from(status.is_some());
+                    census.embedded_fmas_without_mxcsr += usize::from(
+                        !matches!(round, RoundSrc::EmbeddedWithControlReg(reg) if *reg == MXCSR),
+                    );
                 }
                 _ => {
                     census.mxcsr_fmas += 1;
@@ -137,6 +143,10 @@ fn every_fma_route_fuses_negation_and_folds_mxcsr_status() {
         assert_eq!(
             census.bound_embedded_fmas, 0,
             "{route}: `{{er}}` implies SAE and raises nothing"
+        );
+        assert_eq!(
+            census.embedded_fmas_without_mxcsr, 0,
+            "{route}: the `{{er}}` FMA keeps MXCSR for DAZ/FTZ"
         );
         assert_eq!(
             census.mxcsr_writes_in_embedded_arm, 0,

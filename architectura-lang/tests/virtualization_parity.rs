@@ -79,6 +79,11 @@ fn assert_fallthrough(op: &MicroOpRef<'_>) {
     assert!(matches!(op, MicroOpRef::Return(EffectSpecRef::FallThrough)));
 }
 
+/// Identities whose contract changed after their first release, at revision 1:
+/// VMCALL and VMMCALL replaced `faults: unknown` with the architectural
+/// `#UD`/`#GP` (Intel SDM VMCALL) and `#UD` (AMD APM VMMCALL) fault sets.
+const REVISED_IDENTITIES: &[&str] = &["x86.vmcall", "x86.vmmcall"];
+
 fn assert_opaque(
     op: &MicroOpRef<'_>,
     identity: &str,
@@ -111,7 +116,11 @@ fn assert_opaque(
         .materialize_with_limits(&input_bits, &output_bits, &ResourceLimits::STANDARD)
         .expect("virtualization opaque descriptor must validate");
     assert_eq!(materialized.identity.name, identity);
-    assert_eq!(materialized.identity.revision, 0);
+    assert_eq!(
+        materialized.identity.revision,
+        u32::from(REVISED_IDENTITIES.contains(&identity)),
+        "{identity} revision"
+    );
     assert_eq!(materialized.control, expected_control);
     assert!(materialized.volatile);
     assert_eq!(materialized.registers.len(), usize::from(expect_flags));
@@ -295,7 +304,7 @@ fn virtualization_asem_reproduces_checked_in_module_and_all_routes() {
             &[][..],
             OpaqueControlBehavior::Unknown,
             false,
-            &[][..],
+            &["#UD", "#GP"][..],
         ),
         (
             "VMFUNC",
@@ -325,7 +334,7 @@ fn virtualization_asem_reproduces_checked_in_module_and_all_routes() {
             &[][..],
             OpaqueControlBehavior::Unknown,
             false,
-            &[][..],
+            &["#UD"][..],
         ),
         (
             "VMLOAD",

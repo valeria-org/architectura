@@ -10,7 +10,7 @@
 
 mod x86_mmx_support;
 
-use x86_mmx_support::{assert_mmx_state, run, Setup, START_EXPONENT};
+use x86_mmx_support::{assert_mmx_state, run, Setup, START_EXPONENT, START_FSW};
 
 /// ModRM `mm1, mm2`.
 const REG_FORM: u8 = 0xca;
@@ -245,6 +245,11 @@ fn femms_empties_every_tag() {
     let setup = Setup::new();
     let out = run("FEMMS", &[0x0f, 0x0e], &setup);
     assert_eq!(out.tags, 0xffff, "FEMMS marks every register empty");
+    assert_eq!(
+        out.fsw,
+        (START_FSW & !(7 << 11)) | (out.top << 11),
+        "FEMMS keeps FSW's TOP field equal to TOP"
+    );
     assert_eq!(
         out.mm1,
         (setup.mm1, START_EXPONENT),

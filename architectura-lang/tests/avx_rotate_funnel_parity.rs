@@ -3,7 +3,9 @@
 //! The expected streams below are transcribed from the four explicit macros
 //! in `archsem-x86/src/programs.rs`. The source file is read-only ground truth
 //! for this migration: every route checks its slot capacity, top-level op
-//! count, and complete nested micro-op structure.
+//! count, and complete nested micro-op structure. Slots follow the compiler's
+//! lowest-free-slot allocation, so the EVEX broadcast scalar is allocated
+//! first and the capacity is exactly the slots the stream uses.
 
 use std::path::PathBuf;
 
@@ -29,13 +31,13 @@ fn expected_vprot(op: BinOp, elem_bits: i64, log2_lanes: i64, mask_bits: i64) ->
     // source, so the source read is a `static if has_broadcast` pair.
     let broadcast_body: &'static [MicroOpRef<'static>] = Box::leak(Box::new([
         MicroOpRef::ReadOp {
-            dst: 6,
+            dst: 0,
             op: 1,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VBroadcast {
-            dst: 0,
-            scalar: 6,
+            dst: 1,
+            scalar: 0,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: ImmExprRef::Shr(
                 Box::leak(Box::new(ImmExprRef::OperandWidth(0))),
@@ -44,7 +46,7 @@ fn expected_vprot(op: BinOp, elem_bits: i64, log2_lanes: i64, mask_bits: i64) ->
         },
     ]));
     let plain_body: &'static [MicroOpRef<'static>] = Box::leak(Box::new([MicroOpRef::ReadOp {
-        dst: 0,
+        dst: 1,
         op: 1,
         w: ImmExprRef::OperandWidth(0),
     }]));
@@ -55,39 +57,39 @@ fn expected_vprot(op: BinOp, elem_bits: i64, log2_lanes: i64, mask_bits: i64) ->
             els: plain_body,
         },
         MicroOpRef::Const {
-            dst: 1,
+            dst: 2,
             val: ImmExprRef::ImmOfOperand(2),
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::Const {
-            dst: 4,
+            dst: 3,
             val: ImmExprRef::Lit(mask_bits),
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::BinOp {
-            dst: 5,
+            dst: 4,
             op: BinOp::And,
-            a: 1,
-            b: 4,
+            a: 2,
+            b: 3,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VBroadcast {
-            dst: 2,
-            scalar: 5,
+            dst: 5,
+            scalar: 4,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes,
         },
         MicroOpRef::VecBinOp {
-            dst: 3,
+            dst: 6,
             op,
-            a: 0,
-            b: 2,
+            a: 1,
+            b: 5,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes,
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 3,
+            src: 6,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes,
         },
@@ -105,19 +107,19 @@ fn expected_rotate_var(op: BinOp, elem_bits: i64, log2_lanes: i64, mask_bits: i6
     let lanes = ImmExprRef::Shr(&vector_width, &lane_shift);
     let then_body = [
         MicroOpRef::ReadOp {
-            dst: 8,
+            dst: 1,
             op: 2,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VBroadcast {
-            dst: 1,
-            scalar: 8,
+            dst: 2,
+            scalar: 1,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes,
         },
     ];
     let else_body = [MicroOpRef::ReadOp {
-        dst: 1,
+        dst: 2,
         op: 2,
         w: ImmExprRef::OperandWidth(0),
     }];
@@ -149,13 +151,13 @@ fn expected_rotate_var(op: BinOp, elem_bits: i64, log2_lanes: i64, mask_bits: i6
         MicroOpRef::VecBinOp {
             dst: 5,
             op: BinOp::And,
-            a: 1,
+            a: 2,
             b: 4,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes,
         },
         MicroOpRef::VecBinOp {
-            dst: 2,
+            dst: 6,
             op,
             a: 0,
             b: 5,
@@ -164,13 +166,13 @@ fn expected_rotate_var(op: BinOp, elem_bits: i64, log2_lanes: i64, mask_bits: i6
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 2,
+            src: 6,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes,
         },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
-    format!("{}", display_sem_program(&SemProgramRef::new(9, &ops)))
+    format!("{}", display_sem_program(&SemProgramRef::new(7, &ops)))
 }
 
 fn expected_funnel_imm(left: bool, elem_bits: i64, log2_lanes: i64, mask_bits: i64) -> String {
@@ -184,23 +186,24 @@ fn expected_funnel_imm(left: bool, elem_bits: i64, log2_lanes: i64, mask_bits: i
     let lanes = ImmExprRef::Shr(&vector_width, &lane_shift);
     let then_body = [
         MicroOpRef::ReadOp {
-            dst: 17,
+            dst: 1,
             op: 2,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VBroadcast {
-            dst: 1,
-            scalar: 17,
+            dst: 2,
+            scalar: 1,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes,
         },
     ];
     let else_body = [MicroOpRef::ReadOp {
-        dst: 1,
+        dst: 2,
         op: 2,
         w: ImmExprRef::OperandWidth(0),
     }];
-    let (hi, lo) = if left { (0, 1) } else { (1, 0) };
+    // SRC1 is slot 0; SRC2 lands in slot 2 behind its broadcast scalar (slot 1).
+    let (hi, lo) = if left { (0, 2) } else { (2, 0) };
     let ops = [
         MicroOpRef::ReadOp {
             dst: 0,
@@ -236,7 +239,7 @@ fn expected_funnel_imm(left: bool, elem_bits: i64, log2_lanes: i64, mask_bits: i
             lanes,
         },
         MicroOpRef::VecFunnelShift {
-            dst: 2,
+            dst: 7,
             hi,
             lo,
             count: 6,
@@ -246,13 +249,13 @@ fn expected_funnel_imm(left: bool, elem_bits: i64, log2_lanes: i64, mask_bits: i
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 2,
+            src: 7,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes,
         },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
-    format!("{}", display_sem_program(&SemProgramRef::new(18, &ops)))
+    format!("{}", display_sem_program(&SemProgramRef::new(8, &ops)))
 }
 
 fn expected_funnel_var(left: bool, elem_bits: i64, log2_lanes: i64, mask_bits: i64) -> String {
@@ -264,19 +267,19 @@ fn expected_funnel_var(left: bool, elem_bits: i64, log2_lanes: i64, mask_bits: i
     let lanes = ImmExprRef::Shr(&vector_width, &lane_shift);
     let then_body = [
         MicroOpRef::ReadOp {
-            dst: 18,
+            dst: 2,
             op: 2,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VBroadcast {
-            dst: 2,
-            scalar: 18,
+            dst: 3,
+            scalar: 2,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes,
         },
     ];
     let else_body = [MicroOpRef::ReadOp {
-        dst: 2,
+        dst: 3,
         op: 2,
         w: ImmExprRef::OperandWidth(0),
     }];
@@ -311,13 +314,13 @@ fn expected_funnel_var(left: bool, elem_bits: i64, log2_lanes: i64, mask_bits: i
         MicroOpRef::VecBinOp {
             dst: 6,
             op: BinOp::And,
-            a: 2,
+            a: 3,
             b: 5,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes,
         },
         MicroOpRef::VecFunnelShift {
-            dst: 3,
+            dst: 7,
             hi,
             lo,
             count: 6,
@@ -327,13 +330,13 @@ fn expected_funnel_var(left: bool, elem_bits: i64, log2_lanes: i64, mask_bits: i
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 3,
+            src: 7,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes,
         },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
-    format!("{}", display_sem_program(&SemProgramRef::new(19, &ops)))
+    format!("{}", display_sem_program(&SemProgramRef::new(8, &ops)))
 }
 
 fn assert_route(
@@ -420,7 +423,7 @@ fn every_route_is_the_exact_explicit_rotate_or_funnel_stream() {
         assert_route(
             &unit,
             route,
-            9,
+            7,
             8,
             expected_rotate_var(op, elem_bits, log2_lanes, mask_bits),
         );
@@ -439,7 +442,7 @@ fn every_route_is_the_exact_explicit_rotate_or_funnel_stream() {
         assert_route(
             &unit,
             route,
-            18,
+            8,
             9,
             expected_funnel_imm(left, elem_bits, log2_lanes, mask_bits),
         );
@@ -457,7 +460,7 @@ fn every_route_is_the_exact_explicit_rotate_or_funnel_stream() {
         assert_route(
             &unit,
             route,
-            19,
+            8,
             9,
             expected_funnel_var(left, elem_bits, log2_lanes, mask_bits),
         );

@@ -3525,9 +3525,11 @@ mod vm_tests {
                 &generated_avx_narrow_moves_programs::VPMOVWB,
             )),
             64,
-            "32 computed lanes are rebuilt through the architectural destination"
+            "32 resized lanes are copied into the zeroed full-width destination"
         );
-        // Saturating VPMOVSDB (zmm dwords → xmm bytes): 16 lanes, clamped.
+        // Saturating VPMOVSDB (zmm dwords → xmm bytes): 16 lanes, clamped into a
+        // zeroed full-width result. Without a write mask the per-lane merge
+        // through the destination is skipped, so each lane is inserted once.
         let rec = run(
             vec![v(0, 128), v(1, 512)],
             512,
@@ -3536,8 +3538,8 @@ mod vm_tests {
         );
         assert_eq!(
             inserts(&rec),
-            32,
-            "16 narrowed lanes are rebuilt through the architectural destination"
+            16,
+            "16 narrowed lanes are inserted once into the zeroed destination"
         );
         assert!(
             rec.actions
@@ -3558,8 +3560,8 @@ mod vm_tests {
             );
             assert_eq!(
                 inserts(&rec),
-                lanes * 2,
-                "each computed lane is merged once into the full destination"
+                lanes,
+                "each computed lane is inserted once into the full destination"
             );
             assert!(
                 rec.actions.iter().any(|action| matches!(

@@ -3,7 +3,9 @@
 //! The expected streams mirror the explicit `VPERMIL*`, `VPERM2X128`,
 //! `VPERMQ`, and `VPERMD` programs in `archsem-x86/src/programs.rs`.  The
 //! immediate/vector static branches, lane-local selectors, cross-source
-//! selection, zero controls, and runtime gather streams are all checked.
+//! selection, zero controls, and runtime gather streams are all checked, with
+//! slots numbered by the compiler's lowest-free-slot allocation (an embedded
+//! broadcast scalar is slot 0).
 
 use std::path::PathBuf;
 
@@ -67,8 +69,8 @@ fn lanes(log2: i64) -> Expr {
 fn expected_vpermilps() -> String {
     let imm_body = Box::leak(Box::new([
         MicroOpRef::VExtract {
-            dst: 2,
-            vec: 0,
+            dst: 3,
+            vec: 1,
             lane: add(
                 sub(lane(), and(lane(), lit(3))),
                 and(shr(imm(2), mul(lit(2), and(lane(), lit(3)))), lit(3)),
@@ -76,66 +78,66 @@ fn expected_vpermilps() -> String {
             elem_bits: lit(32),
         },
         MicroOpRef::VInsert {
-            dst: 1,
-            vec: 1,
-            elem: 2,
+            dst: 2,
+            vec: 2,
+            elem: 3,
             lane: lane(),
         },
     ]));
     let var_body = Box::leak(Box::new([
         MicroOpRef::VExtract {
-            dst: 3,
-            vec: 1,
+            dst: 4,
+            vec: 2,
             lane: lane(),
             elem_bits: lit(32),
         },
         MicroOpRef::BinOp {
-            dst: 5,
+            dst: 6,
             op: BinOp::And,
-            a: 3,
-            b: 4,
+            a: 4,
+            b: 5,
             w: lit(32),
         },
         MicroOpRef::Zext {
-            dst: 6,
-            a: 5,
+            dst: 7,
+            a: 6,
             w: width(),
         },
         MicroOpRef::Const {
-            dst: 7,
+            dst: 8,
             val: sub(lane(), and(lane(), lit(3))),
             w: width(),
         },
         MicroOpRef::BinOp {
-            dst: 8,
+            dst: 9,
             op: BinOp::Add,
-            a: 6,
-            b: 7,
-            w: width(),
-        },
-        MicroOpRef::BinOp {
-            dst: 10,
-            op: BinOp::Shl,
-            a: 8,
-            b: 9,
+            a: 7,
+            b: 8,
             w: width(),
         },
         MicroOpRef::BinOp {
             dst: 11,
-            op: BinOp::LShr,
-            a: 0,
+            op: BinOp::Shl,
+            a: 9,
             b: 10,
             w: width(),
         },
-        MicroOpRef::Trunc {
+        MicroOpRef::BinOp {
             dst: 12,
-            a: 11,
+            op: BinOp::LShr,
+            a: 1,
+            b: 11,
+            w: width(),
+        },
+        MicroOpRef::Trunc {
+            dst: 13,
+            a: 12,
             w: lit(32),
         },
         MicroOpRef::VInsert {
-            dst: 2,
-            vec: 2,
-            elem: 12,
+            dst: 3,
+            vec: 3,
+            elem: 13,
             lane: lane(),
         },
     ]));
@@ -144,25 +146,25 @@ fn expected_vpermilps() -> String {
             pred: BuildPred::HasBroadcast,
             then: Box::leak(Box::new([
                 MicroOpRef::ReadOp {
-                    dst: 13,
+                    dst: 0,
                     op: 1,
                     w: lit(32),
                 },
                 MicroOpRef::VBroadcast {
-                    dst: 0,
-                    scalar: 13,
+                    dst: 1,
+                    scalar: 0,
                     elem_bits: lit(32),
                     lanes: lanes(5),
                 },
             ])),
             els: Box::leak(Box::new([MicroOpRef::ReadOp {
-                dst: 0,
+                dst: 1,
                 op: 1,
                 w: width(),
             }])),
         },
         MicroOpRef::Const {
-            dst: 1,
+            dst: 2,
             val: lit(0),
             w: width(),
         },
@@ -172,14 +174,14 @@ fn expected_vpermilps() -> String {
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 1,
+            src: 2,
             elem_bits: lit(32),
             lanes: lanes(5),
         },
     ]));
     let else_ops = Box::leak(Box::new([
         MicroOpRef::ReadOp {
-            dst: 0,
+            dst: 1,
             op: 1,
             w: width(),
         },
@@ -187,35 +189,35 @@ fn expected_vpermilps() -> String {
             pred: BuildPred::HasBroadcast,
             then: Box::leak(Box::new([
                 MicroOpRef::ReadOp {
-                    dst: 13,
+                    dst: 0,
                     op: 2,
                     w: lit(32),
                 },
                 MicroOpRef::VBroadcast {
-                    dst: 1,
-                    scalar: 13,
+                    dst: 2,
+                    scalar: 0,
                     elem_bits: lit(32),
                     lanes: lanes(5),
                 },
             ])),
             els: Box::leak(Box::new([MicroOpRef::ReadOp {
-                dst: 1,
+                dst: 2,
                 op: 2,
                 w: width(),
             }])),
         },
         MicroOpRef::Const {
-            dst: 2,
+            dst: 3,
             val: lit(0),
             w: width(),
         },
         MicroOpRef::Const {
-            dst: 4,
+            dst: 5,
             val: lit(3),
             w: lit(32),
         },
         MicroOpRef::Const {
-            dst: 9,
+            dst: 10,
             val: lit(5),
             w: width(),
         },
@@ -225,7 +227,7 @@ fn expected_vpermilps() -> String {
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 2,
+            src: 3,
             elem_bits: lit(32),
             lanes: lanes(5),
         },
@@ -244,8 +246,8 @@ fn expected_vpermilps() -> String {
 fn expected_vpermilpd() -> String {
     let imm_body = Box::leak(Box::new([
         MicroOpRef::VExtract {
-            dst: 2,
-            vec: 0,
+            dst: 3,
+            vec: 1,
             lane: add(
                 sub(lane(), and(lane(), lit(1))),
                 and(shr(imm(2), lane()), lit(1)),
@@ -253,73 +255,73 @@ fn expected_vpermilpd() -> String {
             elem_bits: lit(64),
         },
         MicroOpRef::VInsert {
-            dst: 1,
-            vec: 1,
-            elem: 2,
+            dst: 2,
+            vec: 2,
+            elem: 3,
             lane: lane(),
         },
     ]));
     let var_body = Box::leak(Box::new([
         MicroOpRef::VExtract {
-            dst: 3,
-            vec: 1,
+            dst: 4,
+            vec: 2,
             lane: lane(),
             elem_bits: lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 5,
+            dst: 6,
             op: BinOp::LShr,
-            a: 3,
-            b: 4,
+            a: 4,
+            b: 5,
             w: lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 7,
+            dst: 8,
             op: BinOp::And,
-            a: 5,
-            b: 6,
+            a: 6,
+            b: 7,
             w: lit(64),
         },
         MicroOpRef::Zext {
-            dst: 8,
-            a: 7,
+            dst: 9,
+            a: 8,
             w: width(),
         },
         MicroOpRef::Const {
-            dst: 9,
+            dst: 10,
             val: sub(lane(), and(lane(), lit(1))),
             w: width(),
         },
         MicroOpRef::BinOp {
-            dst: 10,
+            dst: 11,
             op: BinOp::Add,
-            a: 8,
-            b: 9,
-            w: width(),
-        },
-        MicroOpRef::BinOp {
-            dst: 12,
-            op: BinOp::Shl,
-            a: 10,
-            b: 11,
+            a: 9,
+            b: 10,
             w: width(),
         },
         MicroOpRef::BinOp {
             dst: 13,
-            op: BinOp::LShr,
-            a: 0,
+            op: BinOp::Shl,
+            a: 11,
             b: 12,
             w: width(),
         },
-        MicroOpRef::Trunc {
+        MicroOpRef::BinOp {
             dst: 14,
-            a: 13,
+            op: BinOp::LShr,
+            a: 1,
+            b: 13,
+            w: width(),
+        },
+        MicroOpRef::Trunc {
+            dst: 15,
+            a: 14,
             w: lit(64),
         },
         MicroOpRef::VInsert {
-            dst: 2,
-            vec: 2,
-            elem: 14,
+            dst: 3,
+            vec: 3,
+            elem: 15,
             lane: lane(),
         },
     ]));
@@ -328,25 +330,25 @@ fn expected_vpermilpd() -> String {
             pred: BuildPred::HasBroadcast,
             then: Box::leak(Box::new([
                 MicroOpRef::ReadOp {
-                    dst: 15,
+                    dst: 0,
                     op: 1,
                     w: lit(64),
                 },
                 MicroOpRef::VBroadcast {
-                    dst: 0,
-                    scalar: 15,
+                    dst: 1,
+                    scalar: 0,
                     elem_bits: lit(64),
                     lanes: lanes(6),
                 },
             ])),
             els: Box::leak(Box::new([MicroOpRef::ReadOp {
-                dst: 0,
+                dst: 1,
                 op: 1,
                 w: width(),
             }])),
         },
         MicroOpRef::Const {
-            dst: 1,
+            dst: 2,
             val: lit(0),
             w: width(),
         },
@@ -356,14 +358,14 @@ fn expected_vpermilpd() -> String {
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 1,
+            src: 2,
             elem_bits: lit(64),
             lanes: lanes(6),
         },
     ]));
     let else_ops = Box::leak(Box::new([
         MicroOpRef::ReadOp {
-            dst: 0,
+            dst: 1,
             op: 1,
             w: width(),
         },
@@ -371,40 +373,40 @@ fn expected_vpermilpd() -> String {
             pred: BuildPred::HasBroadcast,
             then: Box::leak(Box::new([
                 MicroOpRef::ReadOp {
-                    dst: 15,
+                    dst: 0,
                     op: 2,
                     w: lit(64),
                 },
                 MicroOpRef::VBroadcast {
-                    dst: 1,
-                    scalar: 15,
+                    dst: 2,
+                    scalar: 0,
                     elem_bits: lit(64),
                     lanes: lanes(6),
                 },
             ])),
             els: Box::leak(Box::new([MicroOpRef::ReadOp {
-                dst: 1,
+                dst: 2,
                 op: 2,
                 w: width(),
             }])),
         },
         MicroOpRef::Const {
-            dst: 2,
+            dst: 3,
             val: lit(0),
             w: width(),
         },
         MicroOpRef::Const {
-            dst: 4,
+            dst: 5,
             val: lit(1),
             w: lit(64),
         },
         MicroOpRef::Const {
-            dst: 6,
+            dst: 7,
             val: lit(1),
             w: lit(64),
         },
         MicroOpRef::Const {
-            dst: 11,
+            dst: 12,
             val: lit(6),
             w: width(),
         },
@@ -414,7 +416,7 @@ fn expected_vpermilpd() -> String {
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 2,
+            src: 3,
             elem_bits: lit(64),
             lanes: lanes(6),
         },
@@ -433,50 +435,50 @@ fn expected_vpermilpd() -> String {
 fn expected_vperm2x128() -> String {
     let body = Box::leak(Box::new([
         MicroOpRef::VExtract {
-            dst: 3,
+            dst: 5,
             vec: 0,
             lane: and(shr(imm(3), mul(lit(4), lane())), lit(1)),
             elem_bits: lit(128),
         },
         MicroOpRef::VExtract {
-            dst: 4,
+            dst: 6,
             vec: 1,
             lane: and(shr(imm(3), mul(lit(4), lane())), lit(1)),
             elem_bits: lit(128),
         },
         MicroOpRef::Const {
-            dst: 5,
+            dst: 7,
             val: and(shr(imm(3), add(mul(lit(4), lane()), lit(1))), lit(1)),
             w: lit(8),
         },
         MicroOpRef::Cmp {
-            dst: 7,
-            op: CmpOp::Ne,
-            a: 5,
-            b: 6,
-        },
-        MicroOpRef::Select {
             dst: 8,
-            cond: 7,
-            a: 4,
+            op: CmpOp::Ne,
+            a: 7,
             b: 3,
         },
-        MicroOpRef::Const {
+        MicroOpRef::Select {
             dst: 9,
+            cond: 8,
+            a: 6,
+            b: 5,
+        },
+        MicroOpRef::Const {
+            dst: 10,
             val: and(shr(imm(3), add(mul(lit(4), lane()), lit(3))), lit(1)),
             w: lit(8),
         },
         MicroOpRef::Cmp {
-            dst: 10,
+            dst: 11,
             op: CmpOp::Ne,
-            a: 9,
-            b: 6,
+            a: 10,
+            b: 3,
         },
         MicroOpRef::Select {
             dst: 12,
-            cond: 10,
-            a: 11,
-            b: 8,
+            cond: 11,
+            a: 4,
+            b: 9,
         },
         MicroOpRef::VInsert {
             dst: 2,
@@ -502,12 +504,12 @@ fn expected_vperm2x128() -> String {
             w: width(),
         },
         MicroOpRef::Const {
-            dst: 6,
+            dst: 3,
             val: lit(0),
             w: lit(8),
         },
         MicroOpRef::Const {
-            dst: 11,
+            dst: 4,
             val: lit(0),
             w: lit(128),
         },
@@ -524,8 +526,8 @@ fn expected_vperm2x128() -> String {
 fn expected_vpermq() -> String {
     let imm_body = Box::leak(Box::new([
         MicroOpRef::VExtract {
-            dst: 2,
-            vec: 0,
+            dst: 3,
+            vec: 1,
             lane: add(
                 sub(lane(), and(lane(), lit(3))),
                 and(shr(imm(2), mul(lit(2), and(lane(), lit(3)))), lit(3)),
@@ -533,54 +535,54 @@ fn expected_vpermq() -> String {
             elem_bits: lit(64),
         },
         MicroOpRef::VInsert {
-            dst: 1,
-            vec: 1,
-            elem: 2,
+            dst: 2,
+            vec: 2,
+            elem: 3,
             lane: lane(),
         },
     ]));
     let var_body = Box::leak(Box::new([
         MicroOpRef::VExtract {
-            dst: 3,
-            vec: 1,
+            dst: 4,
+            vec: 2,
             lane: lane(),
             elem_bits: lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 5,
+            dst: 6,
             op: BinOp::And,
-            a: 3,
-            b: 4,
+            a: 4,
+            b: 5,
             w: lit(64),
         },
         MicroOpRef::Zext {
-            dst: 6,
-            a: 5,
-            w: width(),
-        },
-        MicroOpRef::BinOp {
-            dst: 8,
-            op: BinOp::Shl,
+            dst: 7,
             a: 6,
-            b: 7,
             w: width(),
         },
         MicroOpRef::BinOp {
             dst: 9,
-            op: BinOp::LShr,
-            a: 0,
+            op: BinOp::Shl,
+            a: 7,
             b: 8,
             w: width(),
         },
-        MicroOpRef::Trunc {
+        MicroOpRef::BinOp {
             dst: 10,
-            a: 9,
+            op: BinOp::LShr,
+            a: 1,
+            b: 9,
+            w: width(),
+        },
+        MicroOpRef::Trunc {
+            dst: 11,
+            a: 10,
             w: lit(64),
         },
         MicroOpRef::VInsert {
-            dst: 2,
-            vec: 2,
-            elem: 10,
+            dst: 3,
+            vec: 3,
+            elem: 11,
             lane: lane(),
         },
     ]));
@@ -589,25 +591,25 @@ fn expected_vpermq() -> String {
             pred: BuildPred::HasBroadcast,
             then: Box::leak(Box::new([
                 MicroOpRef::ReadOp {
-                    dst: 11,
+                    dst: 0,
                     op: 1,
                     w: lit(64),
                 },
                 MicroOpRef::VBroadcast {
-                    dst: 0,
-                    scalar: 11,
+                    dst: 1,
+                    scalar: 0,
                     elem_bits: lit(64),
                     lanes: lanes(6),
                 },
             ])),
             els: Box::leak(Box::new([MicroOpRef::ReadOp {
-                dst: 0,
+                dst: 1,
                 op: 1,
                 w: width(),
             }])),
         },
         MicroOpRef::Const {
-            dst: 1,
+            dst: 2,
             val: lit(0),
             w: width(),
         },
@@ -617,7 +619,7 @@ fn expected_vpermq() -> String {
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 1,
+            src: 2,
             elem_bits: lit(64),
             lanes: lanes(6),
         },
@@ -627,40 +629,40 @@ fn expected_vpermq() -> String {
             pred: BuildPred::HasBroadcast,
             then: Box::leak(Box::new([
                 MicroOpRef::ReadOp {
-                    dst: 11,
+                    dst: 0,
                     op: 2,
                     w: lit(64),
                 },
                 MicroOpRef::VBroadcast {
-                    dst: 0,
-                    scalar: 11,
+                    dst: 1,
+                    scalar: 0,
                     elem_bits: lit(64),
                     lanes: lanes(6),
                 },
             ])),
             els: Box::leak(Box::new([MicroOpRef::ReadOp {
-                dst: 0,
+                dst: 1,
                 op: 2,
                 w: width(),
             }])),
         },
         MicroOpRef::ReadOp {
-            dst: 1,
+            dst: 2,
             op: 1,
             w: width(),
         },
         MicroOpRef::Const {
-            dst: 2,
+            dst: 3,
             val: lit(0),
             w: width(),
         },
         MicroOpRef::Const {
-            dst: 4,
+            dst: 5,
             val: sub(lanes(6), lit(1)),
             w: lit(64),
         },
         MicroOpRef::Const {
-            dst: 7,
+            dst: 8,
             val: lit(6),
             w: width(),
         },
@@ -670,7 +672,7 @@ fn expected_vpermq() -> String {
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 2,
+            src: 3,
             elem_bits: lit(64),
             lanes: lanes(6),
         },
@@ -689,46 +691,46 @@ fn expected_vpermq() -> String {
 fn expected_permd() -> String {
     let body = Box::leak(Box::new([
         MicroOpRef::VExtract {
-            dst: 3,
-            vec: 1,
+            dst: 4,
+            vec: 2,
             lane: lane(),
             elem_bits: lit(32),
         },
         MicroOpRef::BinOp {
-            dst: 5,
+            dst: 6,
             op: BinOp::And,
-            a: 3,
-            b: 4,
+            a: 4,
+            b: 5,
             w: lit(32),
         },
         MicroOpRef::Zext {
-            dst: 6,
-            a: 5,
-            w: width(),
-        },
-        MicroOpRef::BinOp {
-            dst: 8,
-            op: BinOp::Shl,
+            dst: 7,
             a: 6,
-            b: 7,
             w: width(),
         },
         MicroOpRef::BinOp {
             dst: 9,
-            op: BinOp::LShr,
-            a: 0,
+            op: BinOp::Shl,
+            a: 7,
             b: 8,
             w: width(),
         },
-        MicroOpRef::Trunc {
+        MicroOpRef::BinOp {
             dst: 10,
-            a: 9,
+            op: BinOp::LShr,
+            a: 1,
+            b: 9,
+            w: width(),
+        },
+        MicroOpRef::Trunc {
+            dst: 11,
+            a: 10,
             w: lit(32),
         },
         MicroOpRef::VInsert {
-            dst: 2,
-            vec: 2,
-            elem: 10,
+            dst: 3,
+            vec: 3,
+            elem: 11,
             lane: lane(),
         },
     ]));
@@ -737,41 +739,41 @@ fn expected_permd() -> String {
             pred: BuildPred::HasBroadcast,
             then: Box::leak(Box::new([
                 MicroOpRef::ReadOp {
-                    dst: 11,
+                    dst: 0,
                     op: 2,
                     w: lit(32),
                 },
                 MicroOpRef::VBroadcast {
-                    dst: 0,
-                    scalar: 11,
+                    dst: 1,
+                    scalar: 0,
                     elem_bits: lit(32),
                     lanes: lanes(5),
                 },
             ])),
             els: Box::leak(Box::new([MicroOpRef::ReadOp {
-                dst: 0,
+                dst: 1,
                 op: 2,
                 w: width(),
             }])),
         },
         MicroOpRef::ReadOp {
-            dst: 1,
+            dst: 2,
             op: 1,
             w: width(),
         },
         MicroOpRef::Const {
-            dst: 2,
+            dst: 3,
             val: lit(0),
             w: width(),
         },
         // Lane-independent, so hoisted out of the loop.
         MicroOpRef::Const {
-            dst: 4,
+            dst: 5,
             val: sub(shr(width(), lit(5)), lit(1)),
             w: lit(32),
         },
         MicroOpRef::Const {
-            dst: 7,
+            dst: 8,
             val: lit(5),
             w: width(),
         },
@@ -781,7 +783,7 @@ fn expected_permd() -> String {
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 2,
+            src: 3,
             elem_bits: lit(32),
             lanes: lanes(5),
         },

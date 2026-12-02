@@ -2,7 +2,10 @@
 //!
 //! The expected streams mirror `maskmov_implicit_rdi!`, `vmaskmov_load!`, and
 //! `vmaskmov_store!` in `archsem-x86/src/programs.rs`, including the
-//! memory-vs-register `StaticIf` dispatch and every lane-level slot.
+//! memory-vs-register `StaticIf` dispatch and every lane-level slot. A binding
+//! name keeps one slot across both arms, so the VMASKMOV load arm's
+//! arm-specific `result` vector and `loaded` element take fresh slots (9 and
+//! 10) instead of reusing slots of store-arm-only bindings.
 
 use std::path::PathBuf;
 
@@ -146,39 +149,39 @@ fn expected_vmaskmov(elem_bits: i64, log2_elem_bytes: i64, bytes: i64) -> String
     ];
     let load_body = [
         MicroOpRef::VExtract {
-            dst: 4,
+            dst: 5,
             vec: 1,
             lane: ImmExprRef::Lane,
             elem_bits: lit(elem_bits),
         },
         MicroOpRef::Cmp {
-            dst: 5,
+            dst: 6,
             op: CmpOp::SLt,
-            a: 4,
+            a: 5,
             b: 3,
         },
         MicroOpRef::Const {
-            dst: 6,
+            dst: 7,
             val: lane_offset(bytes),
             w: ImmExprRef::AddrWidth,
         },
         MicroOpRef::BinOp {
-            dst: 7,
+            dst: 8,
             op: BinOp::Add,
             a: 0,
-            b: 6,
+            b: 7,
             w: ImmExprRef::AddrWidth,
         },
         MicroOpRef::LoadCond {
-            dst: 8,
-            addr: 7,
-            cond: 5,
+            dst: 10,
+            addr: 8,
+            cond: 6,
             w: lit(elem_bits),
         },
         MicroOpRef::VInsert {
-            dst: 2,
-            vec: 2,
-            elem: 8,
+            dst: 9,
+            vec: 9,
+            elem: 10,
             lane: ImmExprRef::Lane,
         },
     ];
@@ -212,7 +215,7 @@ fn expected_vmaskmov(elem_bits: i64, log2_elem_bytes: i64, bytes: i64) -> String
             w: operand_width(0),
         },
         MicroOpRef::Const {
-            dst: 2,
+            dst: 9,
             val: lit(0),
             w: operand_width(0),
         },
@@ -225,7 +228,7 @@ fn expected_vmaskmov(elem_bits: i64, log2_elem_bytes: i64, bytes: i64) -> String
             count: lane_count(0, log2_elem_bytes),
             body: &load_body,
         },
-        MicroOpRef::WriteOp { op: 0, src: 2 },
+        MicroOpRef::WriteOp { op: 0, src: 9 },
     ];
     let ops = [
         MicroOpRef::StaticIf {
@@ -235,7 +238,7 @@ fn expected_vmaskmov(elem_bits: i64, log2_elem_bytes: i64, bytes: i64) -> String
         },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
-    format!("{}", display_sem_program(&SemProgramRef::new(9, &ops)))
+    format!("{}", display_sem_program(&SemProgramRef::new(11, &ops)))
 }
 
 #[test]

@@ -2,8 +2,10 @@
 //!
 //! The routes mirror the explicit VPSHUFD/VPSHUFB/VPSHUFLW/VPSHUFHW streams:
 //! 128-bit lane-local selection, width-generic VEX/EVEX unrolling, EVEX
-//! write-mask writeback, VPSHUFD's only applicable memory-broadcast branch,
-//! and the immediate/control operand positions.
+//! write-mask writeback, VPSHUFD's only applicable memory-broadcast branch
+//! (its scalar allocated first, in slot 0), the single source read that
+//! VPSHUFLW/VPSHUFHW copy for their pass-through words, and the
+//! immediate/control operand positions.
 
 use std::path::PathBuf;
 
@@ -62,26 +64,26 @@ fn shr(a: Expr, b: Expr) -> Expr {
 fn expected_vpshufd() -> String {
     let source_then = [
         MicroOpRef::ReadOp {
-            dst: 3,
+            dst: 0,
             op: 1,
             w: lit(32),
         },
         MicroOpRef::VBroadcast {
-            dst: 0,
-            scalar: 3,
+            dst: 1,
+            scalar: 0,
             elem_bits: lit(32),
             lanes: shr(width(), lit(5)),
         },
     ];
     let source_else = [MicroOpRef::ReadOp {
-        dst: 0,
+        dst: 1,
         op: 1,
         w: width(),
     }];
     let body = Box::leak(Box::new([
         MicroOpRef::VExtract {
-            dst: 2,
-            vec: 0,
+            dst: 3,
+            vec: 1,
             lane: add(
                 mul(shr(lane(), lit(2)), lit(4)),
                 and(shr(imm(2), mul(lit(2), and(lane(), lit(3)))), lit(3)),
@@ -89,9 +91,9 @@ fn expected_vpshufd() -> String {
             elem_bits: lit(32),
         },
         MicroOpRef::VInsert {
-            dst: 1,
-            vec: 1,
-            elem: 2,
+            dst: 2,
+            vec: 2,
+            elem: 3,
             lane: lane(),
         },
     ]));
@@ -102,7 +104,7 @@ fn expected_vpshufd() -> String {
             els: &source_else,
         },
         MicroOpRef::Const {
-            dst: 1,
+            dst: 2,
             val: lit(0),
             w: width(),
         },
@@ -112,7 +114,7 @@ fn expected_vpshufd() -> String {
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 1,
+            src: 2,
             elem_bits: lit(32),
             lanes: shr(width(), lit(5)),
         },
@@ -299,9 +301,11 @@ fn expected_vpshuf_word(word_offset: i64) -> String {
             op: 1,
             w: width(),
         },
-        MicroOpRef::ReadOp {
+        // The pass-through words are a copy of the one source read, not a
+        // second read of the operand (a memory source is loaded once).
+        MicroOpRef::Snapshot {
             dst: 1,
-            op: 1,
+            a: 0,
             w: width(),
         },
         MicroOpRef::Unroll {

@@ -15,7 +15,12 @@
 //! all present in the built graph while only one is live for a given form:
 //! `MUL_RM8` shares its program with `MUL_RM64` but writes no `RDX`. Asserting
 //! it would require evaluating build predicates per form, so the coverage
-//! direction is guarded by the weaker non-empty check instead.
+//! direction is guarded by the weaker non-empty check instead. That check does
+//! resolve the one predicate a form decides on its own — a general-purpose
+//! operand's width (`static if operand_width(i) >= n`) — so a form whose own
+//! width selects an arm with no named-register dataflow (`CVTSI2SD xmm, r/m32`
+//! converts exactly and never reaches the MXCSR-rounding arm of the program it
+//! shares with `r/m64`) is not asked to declare state it never touches.
 //!
 //! The direction check also falls back to the whole unit before failing. A
 //! routed program may delegate part of its work to an internal subprogram it
@@ -28,8 +33,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use architectura_core::vm::{MicroOpRef, RegRef, SemProgramRef};
-use architectura_core::{FormImplicitOperandKind, FormOperandAccess, RegisterId, RegisterRole};
+use architectura_core::vm::{BuildPred, MicroOpRef, RegRef, SemProgramRef};
+use architectura_core::{
+    FormImplicitOperandKind, FormOperand, FormOperandAccess, FormRegisterClass, RegisterId,
+    RegisterRole,
+};
 
 fn semantics_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -136,6 +144,17 @@ fn key(id: RegisterId) -> (RegisterRole, u32) {
 /// Collect every named register the program reads or writes, descending into
 /// `static if` and unrolled bodies.
 fn register_uses(ops: &[MicroOpRef<'_>], uses: &mut RegisterUse) {
+    form_register_uses(ops, &[], uses);
+}
+
+/// [`register_uses`] restricted to the arms live for a form with `operands`.
+///
+/// A `static if operand_width(i) >= n` over a general-purpose operand is
+/// decided by the form: a GPR has the same width as a register or as memory.
+/// A vector `r/m` operand is not — the form records its memory width while its
+/// register realization is the whole vector register — so every other
+/// predicate keeps both arms. An empty `operands` keeps every arm.
+fn form_register_uses(ops: &[MicroOpRef<'_>], operands: &[FormOperand], uses: &mut RegisterUse) {
     for op in ops {
         match op {
             MicroOpRef::ReadReg {
@@ -154,11 +173,26 @@ fn register_uses(ops: &[MicroOpRef<'_>], uses: &mut RegisterUse) {
             } => {
                 uses.written.insert(key(*id));
             }
-            MicroOpRef::StaticIf { then, els, .. } => {
-                register_uses(then, uses);
-                register_uses(els, uses);
+            MicroOpRef::StaticIf {
+                pred, then, els, ..
+            } => {
+                let decided = match pred {
+                    BuildPred::OperandWidthGe { op, n } => operands
+                        .get(usize::from(*op))
+                        .filter(|operand| {
+                            operand.register_class == FormRegisterClass::GeneralPurpose
+                        })
+                        .map(|operand| operand.bits >= *n),
+                    _ => None,
+                };
+                if decided != Some(false) {
+                    form_register_uses(then, operands, uses);
+                }
+                if decided != Some(true) {
+                    form_register_uses(els, operands, uses);
+                }
             }
-            MicroOpRef::Unroll { body, .. } => register_uses(body, uses),
+            MicroOpRef::Unroll { body, .. } => form_register_uses(body, operands, uses),
             // A rounding-bearing FP op names its control register in a
             // `RoundSrc::ControlReg` rather than in a `ReadReg`, and
             // `RoundSrc::ControlReg`'s own contract is that "the program's
@@ -167,6 +201,9 @@ fn register_uses(ops: &[MicroOpRef<'_>], uses: &mut RegisterUse) {
             // FPCW dependency in the corpus looks like no register use at all,
             // so a form declaring the implicit read would be *rejected* as
             // undeclared-by-the-program, and one omitting it would pass.
+            // `RoundSrc::EmbeddedWithControlReg` carries the same contract: the
+            // `{er}` RC replaces only the rounding field, and the effects still
+            // record a read of the register whose DAZ/FTZ bits govern the op.
             MicroOpRef::FpFmaEx { round, .. }
             | MicroOpRef::FpBinOpEx { round, .. }
             | MicroOpRef::FpUnaryEx { round, .. }
@@ -179,7 +216,9 @@ fn register_uses(ops: &[MicroOpRef<'_>], uses: &mut RegisterUse) {
             | MicroOpRef::VecFpConvertEx { round, .. }
             | MicroOpRef::VecFpToIntEx { round, .. }
             | MicroOpRef::VecIntToFpEx { round, .. } => {
-                if let architectura_core::RoundSrc::ControlReg(id) = round {
+                if let architectura_core::RoundSrc::ControlReg(id)
+                | architectura_core::RoundSrc::EmbeddedWithControlReg(id) = round
+                {
                     uses.read.insert(key(*id));
                 }
             }
@@ -494,7 +533,12 @@ fn a_form_whose_program_touches_named_registers_declares_implicit_state() {
             else {
                 continue;
             };
-            let mut uses = uses_of(&program.program.as_program());
+            let mut uses = RegisterUse::default();
+            form_register_uses(
+                program.program.as_program().ops,
+                &form.descriptor.operands,
+                &mut uses,
+            );
             opaque_register_uses(program.program.as_program().ops, &mut uses);
             if uses.read.is_empty() && uses.written.is_empty() {
                 continue;

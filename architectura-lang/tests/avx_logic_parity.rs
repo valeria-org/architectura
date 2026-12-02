@@ -7,7 +7,9 @@
 //! operands for VPANDN. The FP-logic routes (VANDPS … VANDNPD) also serve the
 //! EVEX AVX512DQ encodings, so their second-source read and destination write
 //! sit behind `HasBroadcast`/`HasWriteMask`; with neither (every VEX encoding)
-//! they resolve to that same `avx_wholereg!` stream.
+//! they resolve to the same five-micro-op shape, with the compiler's
+//! lowest-free-slot allocation placing the second source in slot 2 and the
+//! result in slot 1 (the broadcast scalar's slot).
 
 use std::path::PathBuf;
 
@@ -49,37 +51,38 @@ fn avx_whole_register_logic(op: BinOp, a: u16, b: u16) -> String {
     format!("{}", display_sem_program(&SemProgramRef::new(3, &ops)))
 }
 
-/// The FP-logic stream: the `avx_wholereg!` slots and operation, with the
-/// EVEX element broadcast of the second source (as `avx_vecbinop!`) and the
-/// EVEX element write mask selected statically.
+/// The FP-logic stream: the `avx_wholereg!` operation, with the EVEX element
+/// broadcast of the second source (as `avx_vecbinop!`) and the EVEX element
+/// write mask selected statically. The broadcast scalar takes slot 1, the
+/// second source slot 2, and the result reuses slot 1.
 fn avx_fp_logic(op: BinOp, elem_bits: i64, log2_lanes: i64, a: u16, b: u16) -> String {
     let width = ImmExprRef::OperandWidth(0);
     let log2 = ImmExprRef::Lit(log2_lanes);
     let broadcast = [
         MicroOpRef::ReadOp {
-            dst: 2,
+            dst: 1,
             op: 2,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VBroadcast {
-            dst: 1,
-            scalar: 2,
+            dst: 2,
+            scalar: 1,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: ImmExprRef::Shr(&width, &log2),
         },
     ];
     let full = [MicroOpRef::ReadOp {
-        dst: 1,
+        dst: 2,
         op: 2,
         w: ImmExprRef::OperandWidth(0),
     }];
     let masked = [MicroOpRef::WriteMasked {
         op: 0,
-        src: 2,
+        src: 1,
         elem_bits: ImmExprRef::Lit(elem_bits),
         lanes: ImmExprRef::Shr(&width, &log2),
     }];
-    let plain = [MicroOpRef::WriteOp { op: 0, src: 2 }];
+    let plain = [MicroOpRef::WriteOp { op: 0, src: 1 }];
     let ops = [
         MicroOpRef::ReadOp {
             dst: 0,
@@ -92,7 +95,7 @@ fn avx_fp_logic(op: BinOp, elem_bits: i64, log2_lanes: i64, a: u16, b: u16) -> S
             els: &full,
         },
         MicroOpRef::BinOp {
-            dst: 2,
+            dst: 1,
             op,
             a,
             b,
@@ -149,14 +152,14 @@ fn each_program_is_the_exact_avx_whole_register_logic_structure() {
         );
     }
     for (route, op, elem_bits, log2_lanes, a, b) in [
-        ("VANDPS", BinOp::And, 32, 5, 0, 1),
-        ("VANDPD", BinOp::And, 64, 6, 0, 1),
-        ("VORPS", BinOp::Or, 32, 5, 0, 1),
-        ("VORPD", BinOp::Or, 64, 6, 0, 1),
-        ("VXORPS", BinOp::Xor, 32, 5, 0, 1),
-        ("VXORPD", BinOp::Xor, 64, 6, 0, 1),
-        ("VANDNPS", BinOp::AndNot, 32, 5, 1, 0),
-        ("VANDNPD", BinOp::AndNot, 64, 6, 1, 0),
+        ("VANDPS", BinOp::And, 32, 5, 0, 2),
+        ("VANDPD", BinOp::And, 64, 6, 0, 2),
+        ("VORPS", BinOp::Or, 32, 5, 0, 2),
+        ("VORPD", BinOp::Or, 64, 6, 0, 2),
+        ("VXORPS", BinOp::Xor, 32, 5, 0, 2),
+        ("VXORPD", BinOp::Xor, 64, 6, 0, 2),
+        ("VANDNPS", BinOp::AndNot, 32, 5, 2, 0),
+        ("VANDNPD", BinOp::AndNot, 64, 6, 2, 0),
     ] {
         let program = unit
             .programs

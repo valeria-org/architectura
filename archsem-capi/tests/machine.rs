@@ -3250,9 +3250,10 @@ fn io_permission_bitmap_is_consulted_by_mode_not_by_cs_rpl() {
 #[test]
 fn outs_reads_through_a_segment_override() {
     // Only FS:[RSI] (linear 11000h) is mapped; the unprefixed DS:[RSI] (1000h)
-    // is not. The source load precedes the I/O permission check and the typed
-    // fence around the port write; the reference machine stops at that fence
-    // (a memory-model boundary), so the observable result is which load ran.
+    // is not. As in the SDM's OUTS pseudocode, the I/O permission check
+    // precedes the source load, which precedes the typed fence around the port
+    // write; the reference machine stops at that fence (a memory-model
+    // boundary), so the observable result is which load ran.
     let run = |code: &[u8]| {
         let machine = Machine::new(abi::ARCH_X86_64, abi::MACHINE_ZERO_REGISTERS);
         let mut seen: Vec<u64> = Vec::new();
@@ -3270,17 +3271,17 @@ fn outs_reads_through_a_segment_override() {
         let outcome = execute_lifted(&machine, code, 0x4000);
         (outcome, seen)
     };
-    // outsb dx, byte fs:[rsi]: the load hits 11000h and the permission
-    // check runs (CPL 0, so the bitmap is not consulted).
+    // outsb dx, byte fs:[rsi]: the permission check runs (CPL 0, so the
+    // bitmap is not consulted) and the load hits 11000h.
     let (outcome, seen) = run(&[0x64, 0x6e]);
     assert_ne!(outcome.exit, abi::EXIT_UNMAPPED, "{outcome:?}");
     assert_eq!(seen, [0], "{outcome:?}");
-    // outsb dx, byte [rsi]: DS has no base in 64-bit mode, so the load hits
-    // the unmapped 1000h before the permission check.
+    // outsb dx, byte [rsi]: DS has no base in 64-bit mode, so after the same
+    // permission check the load hits the unmapped 1000h.
     let (outcome, seen) = run(&[0x6e]);
     assert_eq!(outcome.exit, abi::EXIT_UNMAPPED, "{outcome:?}");
     assert_eq!(outcome.address, 0x1000, "{outcome:?}");
-    assert!(seen.is_empty(), "{seen:?}");
+    assert_eq!(seen, [0], "{outcome:?}");
 }
 
 /// Every environment input (MSR) reads as all ones; implementation-defined

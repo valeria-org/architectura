@@ -63,89 +63,91 @@ fn expected_conflict(elem_bits: i64, log2_lanes: i64) -> String {
     );
     let first_body = ops([
         MicroOpRef::Const {
-            dst: 3,
+            dst: 4,
             val: weight,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VInsert {
-            dst: 2,
-            vec: 2,
-            elem: 3,
+            dst: 3,
+            vec: 3,
+            elem: 4,
             lane: ImmExprRef::Lane,
         },
     ]);
     let second_body = ops([
         MicroOpRef::VExtract {
-            dst: 4,
-            vec: 0,
+            dst: 5,
+            vec: 1,
             lane: ImmExprRef::Lane,
             elem_bits: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VBroadcast {
-            dst: 5,
-            scalar: 4,
+            dst: 6,
+            scalar: 5,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lanes(log2_lanes),
         },
         MicroOpRef::VecCompare {
-            dst: 6,
+            dst: 7,
             pred: CmpOp::Eq,
-            a: 5,
-            b: 0,
+            a: 6,
+            b: 1,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lanes(log2_lanes),
         },
         MicroOpRef::VecBinOp {
-            dst: 7,
+            dst: 8,
             op: BinOp::And,
-            a: 6,
-            b: 2,
+            a: 7,
+            b: 3,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lanes(log2_lanes),
         },
         MicroOpRef::VecReduce {
-            dst: 8,
+            dst: 9,
             kind: ReduceKind::Add,
-            a: 7,
+            a: 8,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lanes(log2_lanes),
         },
         MicroOpRef::Const {
-            dst: 9,
+            dst: 10,
             val: earlier,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::BinOp {
-            dst: 10,
+            dst: 11,
             op: BinOp::And,
-            a: 8,
-            b: 9,
+            a: 9,
+            b: 10,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VInsert {
-            dst: 1,
-            vec: 1,
-            elem: 10,
+            dst: 2,
+            vec: 2,
+            elem: 11,
             lane: ImmExprRef::Lane,
         },
     ]);
     // VPCONFLICTD/Q take an EVEX embedded broadcast on their r/m source, so the
-    // source read is a `static if has_broadcast` pair.
+    // source read is a `static if has_broadcast` pair. The compiler allocates
+    // the lowest free slot first, so the broadcast scalar is slot 0 and the
+    // source vector slot 1.
     let broadcast_body = ops([
         MicroOpRef::ReadOp {
-            dst: 11,
+            dst: 0,
             op: 1,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VBroadcast {
-            dst: 0,
-            scalar: 11,
+            dst: 1,
+            scalar: 0,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lanes(log2_lanes),
         },
     ]);
     let plain_body = ops([MicroOpRef::ReadOp {
-        dst: 0,
+        dst: 1,
         op: 1,
         w: ImmExprRef::OperandWidth(0),
     }]);
@@ -156,12 +158,12 @@ fn expected_conflict(elem_bits: i64, log2_lanes: i64) -> String {
             els: plain_body,
         },
         MicroOpRef::Const {
-            dst: 1,
+            dst: 2,
             val: ImmExprRef::Lit(0),
             w: ImmExprRef::OperandWidth(0),
         },
         MicroOpRef::Const {
-            dst: 2,
+            dst: 3,
             val: ImmExprRef::Lit(0),
             w: ImmExprRef::OperandWidth(0),
         },
@@ -175,7 +177,7 @@ fn expected_conflict(elem_bits: i64, log2_lanes: i64) -> String {
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 1,
+            src: 2,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lanes(log2_lanes),
         },

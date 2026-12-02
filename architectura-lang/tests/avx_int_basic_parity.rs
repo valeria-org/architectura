@@ -1,10 +1,11 @@
 //! Structural parity for the AVX packed integer arithmetic/logic family.
 //!
-//! These routes reproduce the exact three-slot `avx_vecbinop!` streams from
-//! `archsem-x86/src/programs.rs`: a full-width first-source read, a
-//! `HasBroadcast` branch that reads the second source into scratch slot 2 and
-//! splats it into slot 1 (or reads the full vector into slot 1), one per-lane
-//! operation, masked writeback, and fallthrough.
+//! These routes keep the three-slot `avx_vecbinop!` structure from
+//! `archsem-x86/src/programs.rs` under the compiler's lowest-free-slot
+//! allocation: a full-width first-source read into slot 0, a `HasBroadcast`
+//! branch that reads the second source's scalar into slot 1 and splats it into
+//! slot 2 (or reads the full vector into slot 2), one per-lane operation into
+//! the reused scratch slot 1, masked writeback, and fallthrough.
 
 use std::path::PathBuf;
 
@@ -28,19 +29,19 @@ fn lanes(log2_lanes: i64) -> ImmExprRef<'static> {
 fn expected_avx_vecbinop(op: BinOp, elem_bits: i64, log2_lanes: i64, a: u16, b: u16) -> String {
     let then_body = [
         MicroOpRef::ReadOp {
-            dst: 2,
+            dst: 1,
             op: 2,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VBroadcast {
-            dst: 1,
-            scalar: 2,
+            dst: 2,
+            scalar: 1,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lanes(log2_lanes),
         },
     ];
     let else_body = [MicroOpRef::ReadOp {
-        dst: 1,
+        dst: 2,
         op: 2,
         w: ImmExprRef::OperandWidth(0),
     }];
@@ -56,7 +57,7 @@ fn expected_avx_vecbinop(op: BinOp, elem_bits: i64, log2_lanes: i64, a: u16, b: 
             els: &else_body,
         },
         MicroOpRef::VecBinOp {
-            dst: 2,
+            dst: 1,
             op,
             a,
             b,
@@ -65,7 +66,7 @@ fn expected_avx_vecbinop(op: BinOp, elem_bits: i64, log2_lanes: i64, a: u16, b: 
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 2,
+            src: 1,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lanes(log2_lanes),
         },
@@ -102,22 +103,22 @@ fn each_route_is_the_exact_three_slot_avx_vecbinop_structure() {
     });
 
     for (route, op, elem_bits, log2_lanes, a, b) in [
-        ("VPADDB", BinOp::Add, 8, 3, 0, 1),
-        ("VPADDW", BinOp::Add, 16, 4, 0, 1),
-        ("VPADDD", BinOp::Add, 32, 5, 0, 1),
-        ("VPADDQ", BinOp::Add, 64, 6, 0, 1),
-        ("VPSUBB", BinOp::Sub, 8, 3, 0, 1),
-        ("VPSUBW", BinOp::Sub, 16, 4, 0, 1),
-        ("VPSUBD", BinOp::Sub, 32, 5, 0, 1),
-        ("VPSUBQ", BinOp::Sub, 64, 6, 0, 1),
-        ("VPXORD", BinOp::Xor, 32, 5, 0, 1),
-        ("VPXORQ", BinOp::Xor, 64, 6, 0, 1),
-        ("VPORD", BinOp::Or, 32, 5, 0, 1),
-        ("VPORQ", BinOp::Or, 64, 6, 0, 1),
-        ("VPANDD", BinOp::And, 32, 5, 0, 1),
-        ("VPANDQ", BinOp::And, 64, 6, 0, 1),
-        ("VPANDND", BinOp::AndNot, 32, 5, 1, 0),
-        ("VPANDNQ", BinOp::AndNot, 64, 6, 1, 0),
+        ("VPADDB", BinOp::Add, 8, 3, 0, 2),
+        ("VPADDW", BinOp::Add, 16, 4, 0, 2),
+        ("VPADDD", BinOp::Add, 32, 5, 0, 2),
+        ("VPADDQ", BinOp::Add, 64, 6, 0, 2),
+        ("VPSUBB", BinOp::Sub, 8, 3, 0, 2),
+        ("VPSUBW", BinOp::Sub, 16, 4, 0, 2),
+        ("VPSUBD", BinOp::Sub, 32, 5, 0, 2),
+        ("VPSUBQ", BinOp::Sub, 64, 6, 0, 2),
+        ("VPXORD", BinOp::Xor, 32, 5, 0, 2),
+        ("VPXORQ", BinOp::Xor, 64, 6, 0, 2),
+        ("VPORD", BinOp::Or, 32, 5, 0, 2),
+        ("VPORQ", BinOp::Or, 64, 6, 0, 2),
+        ("VPANDD", BinOp::And, 32, 5, 0, 2),
+        ("VPANDQ", BinOp::And, 64, 6, 0, 2),
+        ("VPANDND", BinOp::AndNot, 32, 5, 2, 0),
+        ("VPANDNQ", BinOp::AndNot, 64, 6, 2, 0),
     ] {
         let program = unit
             .programs

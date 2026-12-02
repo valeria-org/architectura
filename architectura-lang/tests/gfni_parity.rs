@@ -55,19 +55,19 @@ fn sub(a: Expr, b: Expr) -> Expr {
 fn expected_mulb(lhs_op: u8, rhs_op: u8, vector_width: Expr, lane_count: Expr) -> String {
     let body = leak_ops(vec![
         MicroOpRef::VExtract {
-            dst: 7,
+            dst: 6,
             vec: 0,
             lane: lane(),
             elem_bits: lit(8),
         },
         MicroOpRef::VExtract {
-            dst: 8,
+            dst: 7,
             vec: 1,
             lane: lane(),
             elem_bits: lit(8),
         },
         MicroOpRef::Const {
-            dst: 9,
+            dst: 8,
             val: lit(0),
             w: lit(8),
         },
@@ -75,79 +75,79 @@ fn expected_mulb(lhs_op: u8, rhs_op: u8, vector_width: Expr, lane_count: Expr) -
             count: lit(8),
             body: leak_ops(vec![
                 MicroOpRef::BinOp {
-                    dst: 10,
+                    dst: 9,
                     op: BinOp::And,
-                    a: 8,
+                    a: 7,
                     b: 3,
                     w: lit(8),
                 },
                 // was a subtraction from a zero constant
                 MicroOpRef::UnOp {
-                    dst: 11,
+                    dst: 10,
                     op: UnOp::Neg,
-                    a: 10,
+                    a: 9,
                     w: lit(8),
                 },
                 MicroOpRef::BinOp {
-                    dst: 12,
+                    dst: 11,
                     op: BinOp::And,
-                    a: 7,
+                    a: 6,
+                    b: 10,
+                    w: lit(8),
+                },
+                MicroOpRef::BinOp {
+                    dst: 8,
+                    op: BinOp::Xor,
+                    a: 8,
                     b: 11,
                     w: lit(8),
                 },
                 MicroOpRef::BinOp {
-                    dst: 9,
-                    op: BinOp::Xor,
-                    a: 9,
-                    b: 12,
+                    dst: 12,
+                    op: BinOp::LShr,
+                    a: 6,
+                    b: 4,
                     w: lit(8),
                 },
                 MicroOpRef::BinOp {
                     dst: 13,
-                    op: BinOp::LShr,
-                    a: 7,
-                    b: 5,
-                    w: lit(8),
-                },
-                MicroOpRef::BinOp {
-                    dst: 14,
                     op: BinOp::And,
-                    a: 13,
+                    a: 12,
                     b: 3,
                     w: lit(8),
                 },
                 // was a subtraction from a zero constant
                 MicroOpRef::UnOp {
-                    dst: 15,
+                    dst: 14,
                     op: UnOp::Neg,
-                    a: 14,
+                    a: 13,
                     w: lit(8),
                 },
                 MicroOpRef::BinOp {
-                    dst: 7,
+                    dst: 6,
                     op: BinOp::Shl,
-                    a: 7,
+                    a: 6,
                     b: 3,
                     w: lit(8),
                 },
                 MicroOpRef::BinOp {
-                    dst: 16,
+                    dst: 15,
                     op: BinOp::And,
+                    a: 5,
+                    b: 14,
+                    w: lit(8),
+                },
+                MicroOpRef::BinOp {
+                    dst: 6,
+                    op: BinOp::Xor,
                     a: 6,
                     b: 15,
                     w: lit(8),
                 },
                 MicroOpRef::BinOp {
                     dst: 7,
-                    op: BinOp::Xor,
-                    a: 7,
-                    b: 16,
-                    w: lit(8),
-                },
-                MicroOpRef::BinOp {
-                    dst: 8,
                     op: BinOp::LShr,
-                    a: 8,
+                    a: 7,
                     b: 3,
                     w: lit(8),
                 },
@@ -156,7 +156,7 @@ fn expected_mulb(lhs_op: u8, rhs_op: u8, vector_width: Expr, lane_count: Expr) -
         MicroOpRef::VInsert {
             dst: 2,
             vec: 2,
-            elem: 9,
+            elem: 8,
             lane: lane(),
         },
     ]);
@@ -182,12 +182,12 @@ fn expected_mulb(lhs_op: u8, rhs_op: u8, vector_width: Expr, lane_count: Expr) -
             w: lit(8),
         },
         MicroOpRef::Const {
-            dst: 5,
+            dst: 4,
             val: lit(7),
             w: lit(8),
         },
         MicroOpRef::Const {
-            dst: 6,
+            dst: 5,
             val: lit(27),
             w: lit(8),
         },
@@ -203,7 +203,7 @@ fn expected_mulb(lhs_op: u8, rhs_op: u8, vector_width: Expr, lane_count: Expr) -
         },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ]);
-    format!("{}", display_sem_program(&SemProgramRef::new(17, ops)))
+    format!("{}", display_sem_program(&SemProgramRef::new(16, ops)))
 }
 
 fn expected_affine(
@@ -216,19 +216,19 @@ fn expected_affine(
 ) -> String {
     let then_body = leak_ops(vec![
         MicroOpRef::ReadOp {
-            dst: 2,
+            dst: 1,
             op: matrix_op,
             w: lit(64),
         },
         MicroOpRef::VBroadcast {
-            dst: 1,
-            scalar: 2,
+            dst: 2,
+            scalar: 1,
             elem_bits: lit(64),
             lanes: qword_lanes,
         },
     ]);
     let else_body = leak_ops(vec![MicroOpRef::ReadOp {
-        dst: 1,
+        dst: 2,
         op: matrix_op,
         w: vector_width,
     }]);
@@ -241,7 +241,7 @@ fn expected_affine(
         },
         MicroOpRef::VExtract {
             dst: 7,
-            vec: 1,
+            vec: 2,
             lane: shr(lane(), lit(3)),
             elem_bits: lit(64),
         },
@@ -390,26 +390,26 @@ fn expected_affineinv(
 ) -> String {
     let then_body = leak_ops(vec![
         MicroOpRef::ReadOp {
-            dst: 2,
+            dst: 1,
             op: matrix_op,
             w: lit(64),
         },
         MicroOpRef::VBroadcast {
-            dst: 1,
-            scalar: 2,
+            dst: 2,
+            scalar: 1,
             elem_bits: lit(64),
             lanes: qword_lanes,
         },
     ]);
     let else_body = leak_ops(vec![MicroOpRef::ReadOp {
-        dst: 1,
+        dst: 2,
         op: matrix_op,
         w: vector_width,
     }]);
     let affine_body = leak_ops(vec![
         MicroOpRef::VExtract {
             dst: 7,
-            vec: 1,
+            vec: 2,
             lane: shr(lane(), lit(3)),
             elem_bits: lit(64),
         },
@@ -566,7 +566,9 @@ fn expected_affineinv(
         },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ]);
-    format!("{}", display_sem_program(&SemProgramRef::new(38, ops)))
+    // Twenty slots, as for the affine form: the inverse is one table lookup,
+    // so the 38-slot capacity of the old square-and-multiply chain is gone.
+    format!("{}", display_sem_program(&SemProgramRef::new(20, ops)))
 }
 
 #[test]
@@ -591,11 +593,13 @@ fn each_route_preserves_the_exact_handwritten_stream() {
         .unwrap_or_else(|d| panic!("gfni.asem must compile and verify:\n{}", d.render()));
 
     let expected = [
-        ("GF2P8MULB", expected_mulb(0, 1, lit(128), lit(16)), 17),
+        // Sixteen slots: the compiler numbers the GF constants densely, without
+        // the unused slot 4 of the old hand-pinned layout.
+        ("GF2P8MULB", expected_mulb(0, 1, lit(128), lit(16)), 16),
         (
             "VGF2P8MULB",
             expected_mulb(1, 2, width(), shr(width(), lit(3))),
-            17,
+            16,
         ),
         (
             "GF2P8AFFINEQB",
@@ -610,12 +614,12 @@ fn each_route_preserves_the_exact_handwritten_stream() {
         (
             "GF2P8AFFINEINVQB",
             expected_affineinv(0, 1, 2, lit(128), lit(16), lit(2)),
-            38,
+            20,
         ),
         (
             "VGF2P8AFFINEINVQB",
             expected_affineinv(1, 2, 3, width(), shr(width(), lit(3)), shr(width(), lit(6))),
-            38,
+            20,
         ),
     ];
 

@@ -2,8 +2,10 @@
 //!
 //! `MMn` is the low 64 bits of x87 physical register `Rn`; the harness seeds
 //! every `Rn` with exponent field `0x4000` so an MMX write (which sets it to
-//! all ones) is visible, starts with an all-empty tag word and `TOP = 5`, and
-//! points both `RSI` and `RDI` at a 16-byte memory window.
+//! all ones) is visible, starts with an all-empty tag word and `TOP = 5`
+//! (mirrored in FSW[13:11]), the FNINIT control word (every exception masked,
+//! so no #MF is pending), and points both `RSI` and `RDI` at a 16-byte memory
+//! window.
 //!
 //! Floating point is answered by a small host-float oracle written from IEEE
 //! 754: binary32 add/sub/mul are computed exactly-enough in binary64 and then
@@ -31,6 +33,10 @@ pub const MEMORY: u64 = 0x2000;
 pub const START_TOP: u64 = 5;
 pub const START_EXPONENT: u64 = 0x4000;
 pub const MXCSR_DEFAULT: u32 = 0x1f80;
+/// The FNINIT control word: every x87 exception masked.
+pub const FCW_DEFAULT: u64 = 0x037f;
+/// A clear status word whose TOP field (bits 13:11) agrees with `START_TOP`.
+pub const START_FSW: u64 = START_TOP << 11;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Setup {
@@ -65,6 +71,8 @@ pub struct Outcome {
     pub memory: [u8; 16],
     pub tags: u64,
     pub top: u64,
+    /// FSW; MMX use keeps its TOP field equal to `top`.
+    pub fsw: u64,
     pub mxcsr: u32,
 }
 
@@ -79,6 +87,12 @@ fn fptw() -> RegisterDesc {
 }
 fn top() -> RegisterDesc {
     RegisterDesc::physical(regmap::X87_TOP, regmap::ARCH, 3)
+}
+fn fpcw() -> RegisterDesc {
+    RegisterDesc::physical(regmap::FPCW, regmap::ARCH, 16)
+}
+fn fpsw() -> RegisterDesc {
+    RegisterDesc::physical(regmap::FPSW, regmap::ARCH, 16)
 }
 fn mxcsr() -> RegisterDesc {
     RegisterDesc::new(RegisterId::system(regmap::MXCSR, regmap::ARCH), 32)
@@ -161,6 +175,10 @@ pub fn run(mnemonic: &str, bytes: &[u8], setup: &Setup) -> Outcome {
         .unwrap();
     c.set_register(top(), BitVector::from_u64(START_TOP, 3).unwrap())
         .unwrap();
+    c.set_register(fpcw(), BitVector::from_u64(FCW_DEFAULT, 16).unwrap())
+        .unwrap();
+    c.set_register(fpsw(), BitVector::from_u64(START_FSW, 16).unwrap())
+        .unwrap();
     c.set_register(
         mxcsr(),
         BitVector::from_u64(u64::from(setup.mxcsr), 32).unwrap(),
@@ -221,21 +239,28 @@ pub fn run(mnemonic: &str, bytes: &[u8], setup: &Setup) -> Outcome {
         memory,
         tags: c.register(fptw()).unwrap().low_u64(),
         top: c.register(top()).unwrap().low_u64(),
+        fsw: c.register(fpsw()).unwrap().low_u64(),
         mxcsr: c.register(mxcsr()).unwrap().low_u64() as u32,
     }
 }
 
-/// The x87 side effects of an MMX-touching instruction: TOP = 0, all tags
-/// valid.
+/// The x87 side effects of an MMX-touching instruction: TOP = 0 (in the TOP
+/// cell and FSW[13:11]), all tags valid.
 pub fn assert_mmx_state(name: &str, out: &Outcome) {
     assert_eq!(out.tags, 0, "{name}: MMX use marks every tag valid");
     assert_eq!(out.top, 0, "{name}: MMX use resets TOP");
+    assert_eq!(
+        out.fsw,
+        START_FSW & !(7 << 11),
+        "{name}: FSW's TOP field follows TOP and nothing else changes"
+    );
 }
 
 /// No x87 transition at all.
 pub fn assert_x87_untouched(name: &str, out: &Outcome) {
     assert_eq!(out.tags, 0xffff, "{name}: tag word untouched");
     assert_eq!(out.top, START_TOP, "{name}: TOP untouched");
+    assert_eq!(out.fsw, START_FSW, "{name}: FSW untouched");
 }
 
 // ───────────────────────────── FP oracle ─────────────────────────────

@@ -233,22 +233,25 @@ fn scalar_fp_minmax(pred: FpCmp, elem_bits: i64) -> String {
     // SRC1 lands in slot 14, SRC2 in slot 19.
     ops.extend(daz_flush(2, 10, elem_bits));
     ops.extend(daz_flush(3, 15, elem_bits));
+    // The flush fragment's scratch slots (4..13, 15..18) are released when it
+    // returns; only its two outputs, 14 and 19, stay bound. Everything after
+    // the flush reuses the lowest released slot first.
     ops.extend([
         // MIN/MAX round nothing — they select an operand — but an sNaN operand
         // still raises IE, and the comparison is where the operands are
         // observed. Binding the compare's status is the whole architectural
         // exception result.
         MicroOpRef::FpCompare {
-            dst: 20,
-            status: Some(21),
+            dst: 4,
+            status: Some(5),
             pred,
             a: 14,
             b: 19,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::Select {
-            dst: 22,
-            cond: 20,
+            dst: 6,
+            cond: 4,
             a: 14,
             b: 19,
         },
@@ -257,17 +260,17 @@ fn scalar_fp_minmax(pred: FpCmp, elem_bits: i64) -> String {
         // so a second `uno` comparison supplies the QNaN half; its own status
         // is merged because both comparisons see the same operands.
         MicroOpRef::FpCompare {
-            dst: 23,
-            status: Some(24),
+            dst: 7,
+            status: Some(8),
             pred: FpCmp::Uno,
             a: 14,
             b: 19,
             w: ImmExprRef::Lit(elem_bits),
         },
-        u32_binop(21, BinOp::Or, 21, 24),
+        u32_binop(5, BinOp::Or, 5, 8),
         MicroOpRef::Zext {
-            dst: 25,
-            a: 23,
+            dst: 9,
+            a: 7,
             w: ImmExprRef::Lit(32),
         },
         // Merged into the neutral `raised` set rather than into the folded
@@ -275,40 +278,41 @@ fn scalar_fp_minmax(pred: FpCmp, elem_bits: i64) -> String {
         // bit 0 to bit 0, so the two placements are the same architecturally.
         // `raised` is the one the shared `accumulate_mxcsr_status` fragment can
         // see, which is why the term goes in before the expansion.
-        u32_binop(21, BinOp::Or, 21, 25),
+        u32_binop(5, BinOp::Or, 5, 9),
         MicroOpRef::VInsert {
-            dst: 26,
+            dst: 10,
             vec: 0,
-            elem: 22,
+            elem: 6,
             lane: ImmExprRef::Lit(0),
         },
-        MicroOpRef::WriteOp { op: 0, src: 26 },
-        // The MXCSR fold, with the unordered IE term already in `raised`.
-        u32_const(27, 1),
-        u32_const(28, 4),
-        u32_const(29, 30),
-        u32_const(30, 32),
-        u32_binop(31, BinOp::And, 21, 27),
-        u32_binop(32, BinOp::And, 21, 29),
-        u32_binop(32, BinOp::Shl, 32, 27),
-        u32_binop(33, BinOp::And, 21, 30),
-        u32_binop(33, BinOp::LShr, 33, 28),
-        u32_binop(34, BinOp::Or, 31, 32),
-        u32_binop(34, BinOp::Or, 34, 33),
+        MicroOpRef::WriteOp { op: 0, src: 10 },
+        // The MXCSR fold, with the unordered IE term already in `raised`; its
+        // nine bindings fill the still-free slots 11..13, 15..18, 20, 21.
+        u32_const(11, 1),
+        u32_const(12, 4),
+        u32_const(13, 30),
+        u32_const(15, 32),
+        u32_binop(16, BinOp::And, 5, 11),
+        u32_binop(17, BinOp::And, 5, 13),
+        u32_binop(17, BinOp::Shl, 17, 11),
+        u32_binop(18, BinOp::And, 5, 15),
+        u32_binop(18, BinOp::LShr, 18, 12),
+        u32_binop(20, BinOp::Or, 16, 17),
+        u32_binop(20, BinOp::Or, 20, 18),
         MicroOpRef::ReadReg {
-            dst: 35,
+            dst: 21,
             reg: RegRef::Named(architectura_core::RegisterId::system(512, 0)),
             w: ImmExprRef::Lit(32),
         },
-        u32_binop(35, BinOp::Or, 35, 34),
+        u32_binop(21, BinOp::Or, 21, 20),
         MicroOpRef::WriteReg {
             reg: RegRef::Named(architectura_core::RegisterId::system(512, 0)),
-            src: 35,
+            src: 21,
             w: ImmExprRef::Lit(32),
         },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ]);
-    format!("{}", display_sem_program(&SemProgramRef::new(36, &ops)))
+    format!("{}", display_sem_program(&SemProgramRef::new(22, &ops)))
 }
 
 #[test]
@@ -388,8 +392,9 @@ fn each_program_is_the_hand_written_lane_zero_structure() {
             .find(|program| program.route == route)
             .unwrap_or_else(|| panic!("{route} present"));
         // The DAZ prelude and both lane flushes, the compare-and-select value
-        // path, both compare statuses, the unordered IE term, and the MXCSR fold.
-        assert_eq!(program.program.slot_count(), 36, "{route} slot count");
+        // path, both compare statuses, the unordered IE term, and the MXCSR
+        // fold — the latter reusing the flush fragment's released slots.
+        assert_eq!(program.program.slot_count(), 22, "{route} slot count");
         let got = format!("{}", display_sem_program(&program.program.as_program()));
         assert_eq!(
             got,

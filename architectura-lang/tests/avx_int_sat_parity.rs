@@ -1,4 +1,6 @@
-//! Exact parity for the EVEX packed saturating integer family.
+//! Exact parity for the EVEX packed saturating integer family, with slots as
+//! the compiler allocates them (lowest free slot first): the broadcast scalar
+//! takes slot 1, the second source slot 2, and the result reuses slot 1.
 
 use std::path::PathBuf;
 
@@ -22,19 +24,19 @@ fn lanes(log2: i64) -> ImmExprRef<'static> {
 fn expected(op: BinOp, elem_bits: i64, log2: i64) -> String {
     let then_body = [
         MicroOpRef::ReadOp {
-            dst: 2,
+            dst: 1,
             op: 2,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VBroadcast {
-            dst: 1,
-            scalar: 2,
+            dst: 2,
+            scalar: 1,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lanes(log2),
         },
     ];
     let else_body = [MicroOpRef::ReadOp {
-        dst: 1,
+        dst: 2,
         op: 2,
         w: ImmExprRef::OperandWidth(0),
     }];
@@ -50,16 +52,16 @@ fn expected(op: BinOp, elem_bits: i64, log2: i64) -> String {
             els: &else_body,
         },
         MicroOpRef::VecBinOp {
-            dst: 2,
+            dst: 1,
             op,
             a: 0,
-            b: 1,
+            b: 2,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lanes(log2),
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 2,
+            src: 1,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lanes(log2),
         },

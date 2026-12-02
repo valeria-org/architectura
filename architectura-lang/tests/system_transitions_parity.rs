@@ -58,6 +58,10 @@ fn assert_width(width: &ImmExprRef<'_>, expected: ImmExprRef<'_>) {
 }
 
 fn assert_named_write(op: &MicroOpRef<'_>, cid: u32, src: u16) {
+    assert_named_write_width(op, cid, src, ImmExprRef::AddrWidth);
+}
+
+fn assert_named_write_width(op: &MicroOpRef<'_>, cid: u32, src: u16, width: ImmExprRef<'_>) {
     let MicroOpRef::WriteReg {
         reg,
         src: actual,
@@ -71,7 +75,7 @@ fn assert_named_write(op: &MicroOpRef<'_>, cid: u32, src: u16) {
     };
     assert_eq!(register.cid, cid);
     assert_eq!(*actual, src);
-    assert_width(w, ImmExprRef::AddrWidth);
+    assert_width(w, width);
 }
 
 fn assert_read(op: &MicroOpRef<'_>, dst: u16, cid: u32) {
@@ -102,15 +106,19 @@ fn assert_jump(op: &MicroOpRef<'_>) {
     ));
 }
 
-/// A transition whose landing mode follows selector/MSR state.
-fn assert_dynamic_jump(op: &MicroOpRef<'_>) {
-    assert!(matches!(
-        op,
-        MicroOpRef::Return(EffectSpecRef::Jump(TargetSpecRef::IndirectMode(
-            0,
-            architectura_core::ModeSwitch::Dynamic
-        )))
-    ));
+/// A transition to the target in slot `target` whose landing mode follows
+/// selector/MSR state.
+fn assert_dynamic_jump(op: &MicroOpRef<'_>, target: u16) {
+    assert!(
+        matches!(
+            op,
+            MicroOpRef::Return(EffectSpecRef::Jump(TargetSpecRef::IndirectMode(
+                slot,
+                architectura_core::ModeSwitch::Dynamic
+            ))) if *slot == target
+        ),
+        "expected a mode-dynamic jump to slot {target}, got {op:?}"
+    );
 }
 
 fn opaque<'a>(
@@ -181,12 +189,14 @@ fn assert_transition_descriptor(
     assert!(descriptor.volatile);
     assert!(matches!(descriptor.faults, OpaqueFaultBehavior::Unknown));
     assert_eq!(descriptor.control, control);
-    // The condition-code flags are clobbered by every transition. Every
-    // transition but SYSEXIT additionally rewrites the *non*-condition-code
-    // RFLAGS state — SYSCALL masks it by IA32_FMASK, SYSRET reloads it from R11,
-    // AMD's legacy SYSRET sets IF, SYSENTER clears IF/VM, IRET restores the
+    // Every transition but SYSEXIT clobbers the condition-code flags and
+    // rewrites the *non*-condition-code RFLAGS state — SYSCALL masks it by
+    // IA32_FMASK, SYSRET reloads it from R11, AMD's legacy SYSRET sets IF,
+    // SYSENTER and AMD's legacy SYSCALL clear IF/VM(/RF), IRET restores the
     // stacked image — so those declare a clobber of the RFLAGS_CONTROL system
-    // cell. SYSEXIT does not touch it.
+    // cell. The FMASK mask and the R11 and stacked images also reach DF, a
+    // separate flag cell, and IRET reloads CS and SS from the stack. SYSEXIT
+    // changes no RFLAGS state at all, so it declares no register effect.
     let targets: Vec<OpaqueRegisterTarget> = descriptor
         .registers
         .iter()
@@ -195,23 +205,25 @@ fn assert_transition_descriptor(
         })
         .map(|effect| effect.target)
         .collect();
-    assert_eq!(targets.first(), Some(&OpaqueRegisterTarget::AllFlags));
-    let rewrites_rflags_control = identity != "x86.sysexit";
-    assert_eq!(
-        targets.len(),
-        if rewrites_rflags_control { 2 } else { 1 },
-        "{identity} register effects"
-    );
-    if rewrites_rflags_control {
-        assert_eq!(
-            targets[1],
-            OpaqueRegisterTarget::Slice(architectura_core::RegisterDesc {
-                id: architectura_core::RegisterId::system(513, 0),
-                bits: 64,
-            }),
-            "{identity} must declare the RFLAGS_CONTROL clobber"
-        );
-    }
+    let system = |cid, bits| {
+        OpaqueRegisterTarget::Slice(architectura_core::RegisterDesc {
+            id: architectura_core::RegisterId::system(cid, 0),
+            bits,
+        })
+    };
+    let flags = OpaqueRegisterTarget::AllFlags;
+    let df = OpaqueRegisterTarget::Flag(architectura_core::RegisterDesc {
+        id: architectura_core::RegisterId::flag(7, 0),
+        bits: 1,
+    });
+    let rflags_control = system(513, 64);
+    let expected = match identity {
+        "x86.sysexit" => vec![],
+        "x86.syscall" | "x86.sysret" => vec![flags, df, rflags_control],
+        "x86.iret" => vec![flags, df, rflags_control, system(561, 16), system(562, 16)],
+        _ => vec![flags, rflags_control],
+    };
+    assert_eq!(targets, expected, "{identity} register effects");
 }
 
 #[test]
@@ -242,7 +254,9 @@ fn system_transitions_reproduce_generated_module_and_exact_stream_shapes() {
     // SYSCALL and SYSRET split on the mode: the 64-bit arm is the Intel/AMD
     // 64-bit transition, the other arm is exactly the AMD legacy-mode route.
     let syscall = route(&unit, "SYSCALL");
-    assert_eq!(syscall.program.slot_count(), 6);
+    // Slots 0-2 are the 64-bit arm's; the legacy arm adds its real-mode check
+    // (3-5) and the 32-bit next EIP (6).
+    assert_eq!(syscall.program.slot_count(), 7);
     let syscall_all = syscall.program.ops();
     let (syscall_ops, syscall_legacy_arm) = mode_arms(syscall_all);
     let syscall_descriptor = opaque(
@@ -332,7 +346,7 @@ fn system_transitions_reproduce_generated_module_and_exact_stream_shapes() {
         &syscall_legacy_ops[1],
         &[3],
         &[],
-        ImmExprRef::AddrWidth,
+        ImmExprRef::Lit(32),
         &[],
         &[32],
     );
@@ -347,15 +361,17 @@ fn system_transitions_reproduce_generated_module_and_exact_stream_shapes() {
             mode: architectura_core::ModeSwitch::Dynamic,
         },
     );
+    // AMD legacy SYSCALL saves the 32-bit next EIP into ECX whatever the code
+    // size (APM Vol. 3, SYSCALL).
     assert!(matches!(
         syscall_legacy_ops[2],
         MicroOpRef::Const {
             dst: 4,
-            val: ImmExprRef::NextAddr,
-            w: ImmExprRef::AddrWidth,
+            val: ImmExprRef::And(&ImmExprRef::NextAddr, &ImmExprRef::Lit(0xffff_ffff)),
+            w: ImmExprRef::Lit(32),
         }
     ));
-    assert_named_write(&syscall_legacy_ops[3], 1, 4);
+    assert_named_write_width(&syscall_legacy_ops[3], 1, 4, ImmExprRef::Lit(32));
     // The real-mode check occupies slots 0-2, so the transition target is
     // slot 3, the opaque intrinsic's destination above.
     assert!(matches!(
@@ -379,12 +395,12 @@ fn system_transitions_reproduce_generated_module_and_exact_stream_shapes() {
     assert_eq!(sysret.program.slot_count(), 3);
     let sysret_all = sysret.program.ops();
     let (sysret_ops, sysret_legacy_arm) = mode_arms(sysret_all);
-    assert_read_width(&sysret_ops[0], 1, 1, ImmExprRef::Lit(32));
+    assert_read_width(&sysret_ops[0], 0, 1, ImmExprRef::Lit(32));
     assert!(matches!(
         sysret_ops[1],
         MicroOpRef::Zext {
-            dst: 0,
-            a: 1,
+            dst: 1,
+            a: 0,
             w: ImmExprRef::Lit(64)
         }
     ));
@@ -392,7 +408,7 @@ fn system_transitions_reproduce_generated_module_and_exact_stream_shapes() {
     let sysret_descriptor = opaque(
         &sysret_ops[3],
         &[],
-        &[0, 2],
+        &[1, 2],
         ImmExprRef::Lit(1),
         &[64, 64],
         &[],
@@ -411,7 +427,7 @@ fn system_transitions_reproduce_generated_module_and_exact_stream_shapes() {
             mode: architectura_core::ModeSwitch::Dynamic,
         },
     );
-    assert_dynamic_jump(&sysret_ops[4]);
+    assert_dynamic_jump(&sysret_ops[4], 1);
 
     let sysretq = route(&unit, "SYSRETQ");
     assert_eq!(sysretq.program.slot_count(), 2);
@@ -427,17 +443,17 @@ fn system_transitions_reproduce_generated_module_and_exact_stream_shapes() {
         &[],
     );
     assert_eq!(sysretq_descriptor.identity.name, "x86.sysret");
-    assert_dynamic_jump(&sysretq_ops[3]);
+    assert_dynamic_jump(&sysretq_ops[3], 0);
 
     // AMD's legacy-mode SYSRET: the return target and nothing else. The absent
     // R11 read is the point — it is what separates this program from Intel's,
     // and a copy that read R11 anyway would model a register legacy mode does
-    // not have.
+    // not have. The target is the 32-bit ECX (APM Vol. 3, SYSRET).
     let sysret_legacy = route(&unit, "SYSRET_AMD_LEGACY");
     assert_eq!(sysret_legacy.program.slot_count(), 1);
     let legacy_ops = sysret_legacy.program.ops();
     assert_eq!(legacy_ops.len(), 3, "read, transition, jump");
-    assert_read(&legacy_ops[0], 0, 1);
+    assert_read_width(&legacy_ops[0], 0, 1, ImmExprRef::Lit(32));
     let legacy_descriptor = opaque(&legacy_ops[1], &[], &[0], ImmExprRef::Lit(1), &[64], &[]);
     assert_transition_descriptor(
         &legacy_descriptor,
@@ -450,7 +466,7 @@ fn system_transitions_reproduce_generated_module_and_exact_stream_shapes() {
             mode: architectura_core::ModeSwitch::Dynamic,
         },
     );
-    assert_dynamic_jump(&legacy_ops[2]);
+    assert_dynamic_jump(&legacy_ops[2], 0);
     assert!(
         !legacy_ops.iter().any(|op| matches!(
             op,
@@ -458,12 +474,29 @@ fn system_transitions_reproduce_generated_module_and_exact_stream_shapes() {
         )),
         "AMD legacy SYSRET must not read R11"
     );
-    // SYSRET's legacy arm is the same stream.
+    // SYSRET's legacy arm is the same stream, except that its `target` shares
+    // the 64-bit arm's slot 1 (the arms are mutually exclusive) where the
+    // standalone route uses slot 0.
     assert_eq!(
-        format!("{sysret_legacy_arm:?}"),
-        format!("{legacy_ops:?}"),
+        sysret_legacy_arm.len(),
+        legacy_ops.len(),
         "SYSRET's legacy arm is the AMD legacy route"
     );
+    assert_read_width(&sysret_legacy_arm[0], 1, 1, ImmExprRef::Lit(32));
+    let legacy_arm_descriptor = opaque(
+        &sysret_legacy_arm[1],
+        &[],
+        &[1],
+        ImmExprRef::Lit(1),
+        &[64],
+        &[],
+    );
+    assert_eq!(
+        format!("{legacy_arm_descriptor:?}"),
+        format!("{legacy_descriptor:?}"),
+        "SYSRET's legacy arm runs the AMD legacy transition"
+    );
+    assert_dynamic_jump(&sysret_legacy_arm[2], 1);
 
     let sysenter = route(&unit, "SYSENTER");
     assert_eq!(sysenter.program.slot_count(), 2);
@@ -491,23 +524,40 @@ fn system_transitions_reproduce_generated_module_and_exact_stream_shapes() {
         },
     );
     assert_named_write(&sysenter_ops[1], 4, 1);
-    assert_dynamic_jump(&sysenter_ops[2]);
+    assert_dynamic_jump(&sysenter_ops[2], 0);
 
     // SYSEXIT without REX.W: RSP := ECX, RIP := EDX, zero-extended in 64-bit
     // mode; the address-size registers elsewhere. SYSEXITQ keeps RCX/RDX whole.
+    // Both arms leave the target in slot 1 and the stack pointer in slot 3.
     let sysexit = route(&unit, "SYSEXIT");
     assert_eq!(sysexit.program.slot_count(), 4);
     let sysexit_all = sysexit.program.ops();
     let (sysexit_long, sysexit_legacy) = mode_arms(&sysexit_all[..1]);
-    assert_read_width(&sysexit_long[0], 2, 2, ImmExprRef::Lit(32));
-    assert_read_width(&sysexit_long[2], 3, 1, ImmExprRef::Lit(32));
-    assert_read(&sysexit_legacy[0], 0, 2);
-    assert_read(&sysexit_legacy[1], 1, 1);
+    assert_read_width(&sysexit_long[0], 0, 2, ImmExprRef::Lit(32));
+    assert!(matches!(
+        sysexit_long[1],
+        MicroOpRef::Zext {
+            dst: 1,
+            a: 0,
+            w: ImmExprRef::Lit(64)
+        }
+    ));
+    assert_read_width(&sysexit_long[2], 2, 1, ImmExprRef::Lit(32));
+    assert!(matches!(
+        sysexit_long[3],
+        MicroOpRef::Zext {
+            dst: 3,
+            a: 2,
+            w: ImmExprRef::Lit(64)
+        }
+    ));
+    assert_read(&sysexit_legacy[0], 1, 2);
+    assert_read(&sysexit_legacy[1], 3, 1);
     let sysexit_ops = &sysexit_all[1..];
     let sysexit_descriptor = opaque(
         &sysexit_ops[0],
         &[],
-        &[0, 1],
+        &[1, 3],
         ImmExprRef::Lit(1),
         &[64, 64],
         &[],
@@ -526,8 +576,8 @@ fn system_transitions_reproduce_generated_module_and_exact_stream_shapes() {
             mode: architectura_core::ModeSwitch::Dynamic,
         },
     );
-    assert_named_write(&sysexit_ops[1], 4, 1);
-    assert_dynamic_jump(&sysexit_ops[2]);
+    assert_named_write(&sysexit_ops[1], 4, 3);
+    assert_dynamic_jump(&sysexit_ops[2], 1);
 
     let sysexitq = route(&unit, "SYSEXITQ");
     assert_eq!(sysexitq.program.slot_count(), 2);
@@ -543,7 +593,7 @@ fn system_transitions_reproduce_generated_module_and_exact_stream_shapes() {
         &[],
     );
     assert_eq!(sysexitq_descriptor.identity.name, "x86.sysexit");
-    assert_dynamic_jump(&sysexitq_ops[4]);
+    assert_dynamic_jump(&sysexitq_ops[4], 0);
 
     let iret = route(&unit, "IRET");
     assert_eq!(iret.program.slot_count(), 3);

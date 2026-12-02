@@ -1,4 +1,5 @@
-//! Exact structural parity for the AVX fixed packed shift streams.
+//! Exact structural parity for the AVX fixed packed shift streams, with slots
+//! numbered in definition order (the compiler's lowest-free-slot allocation).
 
 use std::path::PathBuf;
 
@@ -22,79 +23,79 @@ fn lanes(log2: i64) -> ImmExprRef<'static> {
 fn fixed_expected(op: BinOp, elem_bits: i64, log2_lanes: i64, fallback: u16) -> String {
     let then_body = [
         MicroOpRef::ReadOp {
-            dst: 10,
+            dst: 0,
             op: 1,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VBroadcast {
-            dst: 0,
-            scalar: 10,
+            dst: 1,
+            scalar: 0,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lanes(log2_lanes),
         },
     ];
     let else_body = [MicroOpRef::ReadOp {
-        dst: 0,
+        dst: 1,
         op: 1,
         w: ImmExprRef::OperandWidth(0),
     }];
     let count_then = [
         MicroOpRef::Const {
-            dst: 3,
+            dst: 4,
             val: ImmExprRef::ImmOfOperand(2),
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::Const {
-            dst: 14,
+            dst: 5,
             val: ImmExprRef::ImmOfOperand(2),
             w: ImmExprRef::Lit(64),
         },
     ];
     let count_else = [
         MicroOpRef::VExtract {
-            dst: 3,
-            vec: 1,
+            dst: 4,
+            vec: 2,
             lane: ImmExprRef::Lit(0),
             elem_bits: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VExtract {
-            dst: 14,
-            vec: 1,
+            dst: 5,
+            vec: 2,
             lane: ImmExprRef::Lit(0),
             elem_bits: ImmExprRef::Lit(64),
         },
     ];
     let body = [
         MicroOpRef::VExtract {
-            dst: 7,
-            vec: 0,
+            dst: 13,
+            vec: 1,
             lane: ImmExprRef::Lane,
             elem_bits: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::BinOp {
-            dst: 8,
+            dst: 14,
             op,
-            a: 7,
+            a: 13,
             b: 11,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::BinOp {
-            dst: 13,
+            dst: 15,
             op: BinOp::AShr,
-            a: 7,
+            a: 13,
             b: 12,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::Select {
-            dst: 9,
-            cond: 5,
-            a: 8,
+            dst: 16,
+            cond: 7,
+            a: 14,
             b: fallback,
         },
         MicroOpRef::VInsert {
-            dst: 2,
-            vec: 2,
-            elem: 9,
+            dst: 3,
+            vec: 3,
+            elem: 16,
             lane: ImmExprRef::Lane,
         },
     ];
@@ -105,12 +106,12 @@ fn fixed_expected(op: BinOp, elem_bits: i64, log2_lanes: i64, fallback: u16) -> 
             els: Box::leak(else_body.to_vec().into_boxed_slice()),
         },
         MicroOpRef::ReadOp {
-            dst: 1,
+            dst: 2,
             op: 2,
             w: ImmExprRef::Lit(128),
         },
         MicroOpRef::Const {
-            dst: 2,
+            dst: 3,
             val: ImmExprRef::Lit(0),
             w: ImmExprRef::OperandWidth(0),
         },
@@ -120,37 +121,37 @@ fn fixed_expected(op: BinOp, elem_bits: i64, log2_lanes: i64, fallback: u16) -> 
             els: Box::leak(count_else.to_vec().into_boxed_slice()),
         },
         MicroOpRef::Const {
-            dst: 4,
+            dst: 6,
             val: ImmExprRef::Lit(elem_bits),
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::Cmp {
-            dst: 5,
+            dst: 7,
             op: CmpOp::ULt,
-            a: 14,
-            b: 4,
+            a: 5,
+            b: 6,
         },
         MicroOpRef::Const {
-            dst: 6,
+            dst: 8,
             val: ImmExprRef::Lit(0),
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::Const {
-            dst: 15,
+            dst: 9,
             val: ImmExprRef::Lit(elem_bits),
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::Cmp {
-            dst: 16,
+            dst: 10,
             op: CmpOp::ULt,
-            a: 3,
-            b: 15,
+            a: 4,
+            b: 9,
         },
         MicroOpRef::Select {
             dst: 11,
-            cond: 16,
-            a: 3,
-            b: 6,
+            cond: 10,
+            a: 4,
+            b: 8,
         },
         MicroOpRef::Const {
             dst: 12,
@@ -163,7 +164,7 @@ fn fixed_expected(op: BinOp, elem_bits: i64, log2_lanes: i64, fallback: u16) -> 
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 2,
+            src: 3,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lanes(log2_lanes),
         },
@@ -175,27 +176,27 @@ fn fixed_expected(op: BinOp, elem_bits: i64, log2_lanes: i64, fallback: u16) -> 
 fn byte_expected(op: BinOp) -> String {
     let body = [
         MicroOpRef::VExtract {
-            dst: 3,
+            dst: 7,
             vec: 0,
             lane: ImmExprRef::Lane,
             elem_bits: ImmExprRef::Lit(128),
         },
         MicroOpRef::BinOp {
-            dst: 4,
+            dst: 8,
             op,
-            a: 3,
-            b: 8,
+            a: 7,
+            b: 5,
             w: ImmExprRef::Lit(128),
         },
         MicroOpRef::Select {
             dst: 9,
-            cond: 6,
-            a: 4,
-            b: 7,
+            cond: 3,
+            a: 8,
+            b: 4,
         },
         MicroOpRef::VInsert {
-            dst: 2,
-            vec: 2,
+            dst: 6,
+            vec: 6,
             elem: 9,
             lane: ImmExprRef::Lane,
         },
@@ -215,29 +216,29 @@ fn byte_expected(op: BinOp) -> String {
             w: ImmExprRef::Lit(128),
         },
         MicroOpRef::Const {
-            dst: 5,
+            dst: 2,
             val: ImmExprRef::Lit(128),
             w: ImmExprRef::Lit(128),
         },
         MicroOpRef::Cmp {
-            dst: 6,
+            dst: 3,
             op: CmpOp::ULt,
             a: 1,
-            b: 5,
+            b: 2,
         },
         MicroOpRef::Const {
-            dst: 7,
+            dst: 4,
             val: ImmExprRef::Lit(0),
             w: ImmExprRef::Lit(128),
         },
         MicroOpRef::Select {
-            dst: 8,
-            cond: 6,
+            dst: 5,
+            cond: 3,
             a: 1,
-            b: 7,
+            b: 4,
         },
         MicroOpRef::Const {
-            dst: 2,
+            dst: 6,
             val: ImmExprRef::Lit(0),
             w: ImmExprRef::OperandWidth(0),
         },
@@ -245,7 +246,7 @@ fn byte_expected(op: BinOp) -> String {
             count: lanes(7),
             body: Box::leak(body.to_vec().into_boxed_slice()),
         },
-        MicroOpRef::WriteOp { op: 0, src: 2 },
+        MicroOpRef::WriteOp { op: 0, src: 6 },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
     format!("{}", display_sem_program(&SemProgramRef::new(10, &ops)))
@@ -272,15 +273,15 @@ fn all_routes_preserve_the_handwritten_streams() {
             .unwrap();
     let unit = architectura_lang::compile("avx_fixed_shifts.asem", &source).unwrap();
     for (route, expected) in [
-        ("VPSLLW", fixed_expected(BinOp::Shl, 16, 4, 6)),
-        ("VPSLLD", fixed_expected(BinOp::Shl, 32, 5, 6)),
-        ("VPSLLQ", fixed_expected(BinOp::Shl, 64, 6, 6)),
-        ("VPSRLW", fixed_expected(BinOp::LShr, 16, 4, 6)),
-        ("VPSRLD", fixed_expected(BinOp::LShr, 32, 5, 6)),
-        ("VPSRLQ", fixed_expected(BinOp::LShr, 64, 6, 6)),
-        ("VPSRAW", fixed_expected(BinOp::AShr, 16, 4, 13)),
-        ("VPSRAD", fixed_expected(BinOp::AShr, 32, 5, 13)),
-        ("VPSRAQ", fixed_expected(BinOp::AShr, 64, 6, 13)),
+        ("VPSLLW", fixed_expected(BinOp::Shl, 16, 4, 8)),
+        ("VPSLLD", fixed_expected(BinOp::Shl, 32, 5, 8)),
+        ("VPSLLQ", fixed_expected(BinOp::Shl, 64, 6, 8)),
+        ("VPSRLW", fixed_expected(BinOp::LShr, 16, 4, 8)),
+        ("VPSRLD", fixed_expected(BinOp::LShr, 32, 5, 8)),
+        ("VPSRLQ", fixed_expected(BinOp::LShr, 64, 6, 8)),
+        ("VPSRAW", fixed_expected(BinOp::AShr, 16, 4, 15)),
+        ("VPSRAD", fixed_expected(BinOp::AShr, 32, 5, 15)),
+        ("VPSRAQ", fixed_expected(BinOp::AShr, 64, 6, 15)),
         ("VPSLLDQ", byte_expected(BinOp::Shl)),
         ("VPSRLDQ", byte_expected(BinOp::LShr)),
     ] {

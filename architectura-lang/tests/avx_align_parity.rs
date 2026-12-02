@@ -4,7 +4,9 @@
 //! `archsem-x86/src/programs.rs`: r/m source first, vvvv source second, zero
 //! accumulator, wrapped extraction candidates, unsigned concatenation-bound
 //! select, vector insertion, and masked writeback. A `{1toN}` memory source
-//! is one element broadcast to every lane.
+//! is one element broadcast to every lane; otherwise the r/m source is read as
+//! `elem_bits * lanes` bits (a `read vector operand`). Slots follow the
+//! compiler's lowest-free-slot allocation, so the broadcast scalar is slot 1.
 
 use std::path::PathBuf;
 
@@ -74,38 +76,38 @@ fn expected(elem_bits: i64, log2_lanes: i64) -> String {
     );
     let body = [
         MicroOpRef::Const {
-            dst: 4,
+            dst: 5,
             val: index,
             w: ImmExprRef::Lit(32),
         },
         MicroOpRef::VExtract {
-            dst: 5,
+            dst: 6,
             vec: 0,
             lane: from_src2_lane,
             elem_bits: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VExtract {
-            dst: 6,
-            vec: 1,
+            dst: 7,
+            vec: 2,
             lane: from_src1_lane,
             elem_bits: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::Cmp {
-            dst: 7,
+            dst: 8,
             op: CmpOp::ULt,
-            a: 4,
-            b: 3,
+            a: 5,
+            b: 4,
         },
         MicroOpRef::Select {
-            dst: 8,
-            cond: 7,
-            a: 5,
-            b: 6,
+            dst: 9,
+            cond: 8,
+            a: 6,
+            b: 7,
         },
         MicroOpRef::VInsert {
-            dst: 2,
-            vec: 2,
-            elem: 8,
+            dst: 3,
+            vec: 3,
+            elem: 9,
             lane: ImmExprRef::Lane,
         },
     ];
@@ -113,13 +115,13 @@ fn expected(elem_bits: i64, log2_lanes: i64) -> String {
     // EVEX.b on the memory source is `{1toN}`: one element splat to every lane.
     let broadcast = [
         MicroOpRef::ReadOp {
-            dst: 9,
+            dst: 1,
             op: 2,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VBroadcast {
             dst: 0,
-            scalar: 9,
+            scalar: 1,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lane_count(log2_lanes),
         },
@@ -127,7 +129,7 @@ fn expected(elem_bits: i64, log2_lanes: i64) -> String {
     let full = [MicroOpRef::ReadOp {
         dst: 0,
         op: 2,
-        w: ImmExprRef::OperandWidth(0),
+        w: ImmExprRef::Mul(lit(elem_bits), leaked(lane_count(log2_lanes))),
     }];
     let ops = [
         MicroOpRef::StaticIf {
@@ -136,17 +138,17 @@ fn expected(elem_bits: i64, log2_lanes: i64) -> String {
             els: &full,
         },
         MicroOpRef::ReadOp {
-            dst: 1,
+            dst: 2,
             op: 1,
             w: ImmExprRef::OperandWidth(0),
         },
         MicroOpRef::Const {
-            dst: 2,
+            dst: 3,
             val: ImmExprRef::Lit(0),
             w: ImmExprRef::OperandWidth(0),
         },
         MicroOpRef::Const {
-            dst: 3,
+            dst: 4,
             val: count,
             w: ImmExprRef::Lit(32),
         },
@@ -156,7 +158,7 @@ fn expected(elem_bits: i64, log2_lanes: i64) -> String {
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 2,
+            src: 3,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lane_count(log2_lanes),
         },

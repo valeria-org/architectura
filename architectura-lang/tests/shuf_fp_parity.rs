@@ -139,59 +139,60 @@ fn expected_avx(elem_bits: i64, log2_lanes: i64, imm_operand: u8) -> String {
     let selector = source_two_selector(elem_bits);
     let body = [
         MicroOpRef::VExtract {
-            dst: 3,
+            dst: 4,
             vec: 0,
             lane: lane1,
             elem_bits: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VExtract {
-            dst: 4,
-            vec: 1,
+            dst: 5,
+            vec: 2,
             lane: lane2,
             elem_bits: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::Const {
-            dst: 5,
+            dst: 6,
             val: selector,
             w: ImmExprRef::Lit(8),
         },
         MicroOpRef::Cmp {
-            dst: 7,
+            dst: 8,
             op: CmpOp::Ne,
-            a: 5,
-            b: 6,
+            a: 6,
+            b: 7,
         },
         MicroOpRef::Select {
-            dst: 8,
-            cond: 7,
-            a: 4,
-            b: 3,
+            dst: 9,
+            cond: 8,
+            a: 5,
+            b: 4,
         },
         MicroOpRef::VInsert {
-            dst: 2,
-            vec: 2,
-            elem: 8,
+            dst: 3,
+            vec: 3,
+            elem: 9,
             lane: ImmExprRef::Lane,
         },
     ];
     let width = ImmExprRef::OperandWidth(0);
     let lanes = ImmExprRef::Shr(leaked(width), lit(log2_lanes));
     // EVEX `{1toN}`: the rm source may be one element broadcast across the lanes.
+    // The compiler allocates the lowest free slot first, so its scalar is slot 1.
     let broadcast = [
         MicroOpRef::ReadOp {
-            dst: 9,
+            dst: 1,
             op: 2,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VBroadcast {
-            dst: 1,
-            scalar: 9,
+            dst: 2,
+            scalar: 1,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: ImmExprRef::Shr(leaked(width), lit(log2_lanes)),
         },
     ];
     let plain = [MicroOpRef::ReadOp {
-        dst: 1,
+        dst: 2,
         op: 2,
         w: width,
     }];
@@ -207,12 +208,12 @@ fn expected_avx(elem_bits: i64, log2_lanes: i64, imm_operand: u8) -> String {
             els: &plain,
         },
         MicroOpRef::Const {
-            dst: 2,
+            dst: 3,
             val: ImmExprRef::Lit(0),
             w: width,
         },
         MicroOpRef::Const {
-            dst: 6,
+            dst: 7,
             val: ImmExprRef::Lit(0),
             w: ImmExprRef::Lit(8),
         },
@@ -222,7 +223,7 @@ fn expected_avx(elem_bits: i64, log2_lanes: i64, imm_operand: u8) -> String {
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 2,
+            src: 3,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: ImmExprRef::Shr(leaked(width), lit(log2_lanes)),
         },

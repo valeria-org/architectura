@@ -95,187 +95,155 @@ fn scalar_move(elem_bits: i64) -> String {
     format!("{}", display_sem_program(&SemProgramRef::new(4, &ops)))
 }
 
+/// VMOVSS/VMOVSD/VMOVSH: lane 0's write-mask bit is `active` (slot 4). The
+/// store form writes lane 0 only when active. The load and register forms pick
+/// the upper source (the merge source in the three-operand register form, zero
+/// for the two-operand load) into slot 8 and the scalar (loaded only when
+/// active) into slot 10; then, under a write mask, lane 0 selects the scalar
+/// against zero or the old destination's lane 0 — the destination is read only
+/// for that merge — and without one takes it as is.
 fn vex_scalar_move(elem_bits: i64) -> String {
     let memory = leaked(vec![
         MicroOpRef::ReadOp {
-            dst: 0,
+            dst: 5,
             op: 1,
             w: ImmExprRef::Lit(128),
         },
         MicroOpRef::VExtract {
-            dst: 1,
-            vec: 0,
+            dst: 6,
+            vec: 5,
             lane: ImmExprRef::Lit(0),
             elem_bits: ImmExprRef::Lit(elem_bits),
         },
-        MicroOpRef::EffAddr { dst: 2, op: 0 },
+        MicroOpRef::EffAddr { dst: 7, op: 0 },
         MicroOpRef::StoreCond {
-            addr: 2,
-            src: 1,
-            cond: 15,
+            addr: 7,
+            src: 6,
+            cond: 4,
         },
         fallthrough(),
     ]);
-    let source_three_memory = leaked(vec![
-        MicroOpRef::EffAddr { dst: 4, op: 2 },
-        MicroOpRef::LoadCond {
-            dst: 2,
-            addr: 4,
-            cond: 15,
-            w: ImmExprRef::Lit(elem_bits),
-        },
-    ]);
-    let source_three_register = leaked(vec![
-        MicroOpRef::ReadOp {
-            dst: 3,
-            op: 2,
-            w: ImmExprRef::Lit(128),
-        },
-        MicroOpRef::VExtract {
-            dst: 2,
-            vec: 3,
-            lane: ImmExprRef::Lit(0),
-            elem_bits: ImmExprRef::Lit(elem_bits),
-        },
-    ]);
-    let source_two_memory = leaked(vec![
-        MicroOpRef::EffAddr { dst: 4, op: 1 },
-        MicroOpRef::LoadCond {
-            dst: 2,
-            addr: 4,
-            cond: 15,
-            w: ImmExprRef::Lit(elem_bits),
-        },
-    ]);
-    let source_two_register = leaked(vec![
-        MicroOpRef::ReadOp {
-            dst: 3,
-            op: 1,
-            w: ImmExprRef::Lit(128),
-        },
-        MicroOpRef::VExtract {
-            dst: 2,
-            vec: 3,
-            lane: ImmExprRef::Lit(0),
-            elem_bits: ImmExprRef::Lit(elem_bits),
-        },
-    ]);
-    let merge_zero = leaked(vec![
-        MicroOpRef::Const {
-            dst: 16,
-            val: ImmExprRef::Lit(0),
-            w: ImmExprRef::Lit(elem_bits),
-        },
-        MicroOpRef::Select {
-            dst: 17,
-            cond: 15,
-            a: 2,
-            b: 16,
-        },
-        MicroOpRef::VInsert {
-            dst: 18,
-            vec: 1,
-            elem: 17,
-            lane: ImmExprRef::Lit(0),
-        },
-        MicroOpRef::WriteOp { op: 0, src: 18 },
-    ]);
-    let merge_old = leaked(vec![
-        MicroOpRef::VExtract {
-            dst: 16,
-            vec: 0,
-            lane: ImmExprRef::Lit(0),
-            elem_bits: ImmExprRef::Lit(elem_bits),
-        },
-        MicroOpRef::Select {
-            dst: 17,
-            cond: 15,
-            a: 2,
-            b: 16,
-        },
-        MicroOpRef::VInsert {
-            dst: 18,
-            vec: 1,
-            elem: 17,
-            lane: ImmExprRef::Lit(0),
-        },
-        MicroOpRef::WriteOp { op: 0, src: 18 },
-    ]);
+    let scalar_source = |op: u8| MicroOpRef::StaticIf {
+        pred: BuildPred::OperandIsMemory(op),
+        then: leaked(vec![
+            MicroOpRef::EffAddr { dst: 9, op },
+            MicroOpRef::LoadCond {
+                dst: 10,
+                addr: 9,
+                cond: 4,
+                w: ImmExprRef::Lit(elem_bits),
+            },
+        ]),
+        els: leaked(vec![
+            MicroOpRef::ReadOp {
+                dst: 11,
+                op,
+                w: ImmExprRef::Lit(128),
+            },
+            MicroOpRef::VExtract {
+                dst: 10,
+                vec: 11,
+                lane: ImmExprRef::Lit(0),
+                elem_bits: ImmExprRef::Lit(elem_bits),
+            },
+        ]),
+    };
     let three_operand = leaked(vec![
         MicroOpRef::ReadOp {
-            dst: 1,
+            dst: 8,
             op: 1,
             w: ImmExprRef::Lit(128),
         },
-        MicroOpRef::StaticIf {
-            pred: BuildPred::OperandIsMemory(2),
-            then: source_three_memory,
-            els: source_three_register,
-        },
-        MicroOpRef::StaticIf {
-            pred: BuildPred::MaskZeroing,
-            then: merge_zero,
-            els: merge_old,
-        },
-        fallthrough(),
+        scalar_source(2),
     ]);
     let two_operand = leaked(vec![
         MicroOpRef::Const {
-            dst: 1,
+            dst: 8,
             val: ImmExprRef::Lit(0),
             w: ImmExprRef::Lit(128),
         },
-        MicroOpRef::StaticIf {
-            pred: BuildPred::OperandIsMemory(1),
-            then: source_two_memory,
-            els: source_two_register,
-        },
+        scalar_source(1),
+    ]);
+    let masked = leaked(vec![
         MicroOpRef::StaticIf {
             pred: BuildPred::MaskZeroing,
-            then: merge_zero,
-            els: merge_old,
+            then: leaked(vec![MicroOpRef::Const {
+                dst: 12,
+                val: ImmExprRef::Lit(0),
+                w: ImmExprRef::Lit(elem_bits),
+            }]),
+            els: leaked(vec![
+                MicroOpRef::ReadOp {
+                    dst: 5,
+                    op: 0,
+                    w: ImmExprRef::Lit(128),
+                },
+                MicroOpRef::VExtract {
+                    dst: 12,
+                    vec: 5,
+                    lane: ImmExprRef::Lit(0),
+                    elem_bits: ImmExprRef::Lit(elem_bits),
+                },
+            ]),
         },
-        fallthrough(),
+        MicroOpRef::Select {
+            dst: 13,
+            cond: 4,
+            a: 10,
+            b: 12,
+        },
     ]);
     let destination = leaked(vec![
-        MicroOpRef::ReadOp {
-            dst: 0,
-            op: 0,
-            w: ImmExprRef::Lit(128),
-        },
         MicroOpRef::StaticIf {
             pred: BuildPred::OperandCountGe(3),
             then: three_operand,
             els: two_operand,
         },
+        MicroOpRef::StaticIf {
+            pred: BuildPred::HasWriteMask,
+            then: masked,
+            els: leaked(vec![MicroOpRef::Snapshot {
+                dst: 13,
+                a: 10,
+                w: ImmExprRef::Lit(elem_bits),
+            }]),
+        },
+        MicroOpRef::VInsert {
+            dst: 14,
+            vec: 8,
+            elem: 13,
+            lane: ImmExprRef::Lit(0),
+        },
+        MicroOpRef::WriteOp { op: 0, src: 14 },
+        fallthrough(),
     ]);
     let prefix = vec![
         MicroOpRef::ReadWriteMask {
-            dst: 11,
+            dst: 0,
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::Const {
-            dst: 12,
+            dst: 1,
             val: ImmExprRef::Lit(1),
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 13,
+            dst: 2,
             op: architectura_core::BinOp::And,
-            a: 11,
-            b: 12,
+            a: 0,
+            b: 1,
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::Const {
-            dst: 14,
+            dst: 3,
             val: ImmExprRef::Lit(0),
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::Cmp {
-            dst: 15,
+            dst: 4,
             op: CmpOp::Ne,
-            a: 13,
-            b: 14,
+            a: 2,
+            b: 3,
         },
         MicroOpRef::StaticIf {
             pred: BuildPred::OperandIsMemory(0),
@@ -285,7 +253,7 @@ fn vex_scalar_move(elem_bits: i64) -> String {
     ];
     format!(
         "{}",
-        display_sem_program(&SemProgramRef::new(19, leaked(prefix)))
+        display_sem_program(&SemProgramRef::new(15, leaked(prefix)))
     )
 }
 

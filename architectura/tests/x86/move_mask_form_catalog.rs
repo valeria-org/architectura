@@ -285,7 +285,12 @@ fn every_expected_form_matches_its_declared_contract() {
             .unwrap_or_else(|error| panic!("{decoder}: form does not validate: {error:?}"));
 
         let x87_entry: &[(&str, FormOperandAccess, u16)] = match unit {
+            // The pending unmasked x87 exception check (#MF) reads FCW and
+            // FSW; entering MMX state tags every register valid and resets
+            // TOP, mirrored into FSW[13:11].
             Unit::Mmx => &[
+                ("FPCW", FormOperandAccess::Read, 16),
+                ("FPSW", FormOperandAccess::ReadWrite, 16),
                 ("FPTW", FormOperandAccess::Write, 16),
                 ("X87_TOP", FormOperandAccess::Write, 3),
             ],
@@ -294,7 +299,7 @@ fn every_expected_form_matches_its_declared_contract() {
         assert_eq!(
             unit.implicit_operands(form.name),
             x87_entry,
-            "{decoder}: an MMX source enters MMX state (tag word, TOP); a vector source touches no x87 state"
+            "{decoder}: an MMX source checks for a pending x87 exception and enters MMX state (tag word, TOP); a vector source touches no x87 state"
         );
 
         assert_eq!(form.name, expected.name, "{decoder}: form name");

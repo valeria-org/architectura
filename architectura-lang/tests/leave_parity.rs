@@ -25,20 +25,18 @@ fn rsp() -> RegisterId {
     RegisterId::physical(4, 0)
 }
 
-/// The frame pointer copied into the stack pointer, and the stack-pointer
+/// The frame pointer that becomes the stack pointer, and the stack-pointer
 /// arithmetic, are at the stack width; the popped slot, the frame-pointer write
-/// and the pointer delta are the operand size. In long mode both are 64 bits,
-/// which is the handwritten predecessor's stream.
+/// and the pointer delta are the operand size. In long mode both are 64 bits.
+/// The saved frame pointer is loaded before RBP or RSP is written, so a
+/// faulting stack read commits neither register (fault-before-commit); the
+/// handwritten predecessor's leading `RSP <- RBP` copy was redundant with the
+/// final `RSP <- RBP + slot` write and is gone.
 fn expected_leave() -> String {
     let ops = [
         MicroOpRef::ReadReg {
             dst: 0,
             reg: RegRef::Named(rbp()),
-            w: ImmExprRef::AddrWidth,
-        },
-        MicroOpRef::WriteReg {
-            reg: RegRef::Named(rsp()),
-            src: 0,
             w: ImmExprRef::AddrWidth,
         },
         MicroOpRef::Load {

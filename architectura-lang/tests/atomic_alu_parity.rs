@@ -127,7 +127,8 @@ fn expected_neg() -> String {
 
 fn expected_inc_dec(op: AtomicOp) -> String {
     // The zero constant that only fed the old `or(carry, 0)` copy is gone with
-    // it, so every slot below shifts down one.
+    // it, so every slot below shifts down one and the program needs six slots
+    // (the stale `@slots(7)` over-allocation is gone from the source).
     let ops = [
         MicroOpRef::ReadFlag {
             dst: 0,
@@ -170,7 +171,7 @@ fn expected_inc_dec(op: AtomicOp) -> String {
         },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
-    format!("{}", display_sem_program(&SemProgramRef::new(7, &ops)))
+    format!("{}", display_sem_program(&SemProgramRef::new(6, &ops)))
 }
 
 fn assert_event(event: &AtomicEventSpec, route: &str) {
@@ -261,8 +262,8 @@ fn atomic_alu_routes_match_handwritten_streams_and_event_contract() {
         ("XOR", AtomicOp::Xor, 4, 2, expected_binary(AtomicOp::Xor)),
         ("NOT", AtomicOp::Not, 3, 2, expected_not()),
         ("NEG", AtomicOp::Neg, 4, 2, expected_neg()),
-        ("INC", AtomicOp::Add, 7, 4, expected_inc_dec(AtomicOp::Add)),
-        ("DEC", AtomicOp::Sub, 7, 4, expected_inc_dec(AtomicOp::Sub)),
+        ("INC", AtomicOp::Add, 6, 4, expected_inc_dec(AtomicOp::Add)),
+        ("DEC", AtomicOp::Sub, 6, 4, expected_inc_dec(AtomicOp::Sub)),
     ];
 
     assert_eq!(unit.programs.len(), expected.len());

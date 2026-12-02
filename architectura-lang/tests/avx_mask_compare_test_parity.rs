@@ -49,32 +49,32 @@ fn vpcmp_predicate(lt: CmpOp, le: CmpOp, ge: CmpOp, gt: CmpOp) -> MicroOpRef<'st
     let gt_or_true = imm_bit(
         0,
         vec![MicroOpRef::Const {
-            dst: 5,
+            dst: 6,
             val: ImmExprRef::Lit(1),
             w: ImmExprRef::Lit(1),
         }],
-        vec![compare(5, gt, 3, 4)],
+        vec![compare(6, gt, 4, 5)],
     );
     let ge_or_ne = imm_bit(
         0,
-        vec![compare(5, ge, 3, 4)],
-        vec![compare(5, CmpOp::Ne, 3, 4)],
+        vec![compare(6, ge, 4, 5)],
+        vec![compare(6, CmpOp::Ne, 4, 5)],
     );
     let high = imm_bit(1, vec![gt_or_true], vec![ge_or_ne]);
 
     let false_or_le = imm_bit(
         0,
         vec![MicroOpRef::Const {
-            dst: 5,
+            dst: 6,
             val: ImmExprRef::Lit(0),
             w: ImmExprRef::Lit(1),
         }],
-        vec![compare(5, le, 3, 4)],
+        vec![compare(6, le, 4, 5)],
     );
     let lt_or_eq = imm_bit(
         0,
-        vec![compare(5, lt, 3, 4)],
-        vec![compare(5, CmpOp::Eq, 3, 4)],
+        vec![compare(6, lt, 4, 5)],
+        vec![compare(6, CmpOp::Eq, 4, 5)],
     );
     let low = imm_bit(1, vec![false_or_le], vec![lt_or_eq]);
     imm_bit(2, vec![high], vec![low])
@@ -90,171 +90,62 @@ fn expected_vpcmp(
 ) -> String {
     let body = leak_ops(vec![
         MicroOpRef::VExtract {
-            dst: 3,
+            dst: 4,
             vec: 0,
             lane: ImmExprRef::Lane,
             elem_bits: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VExtract {
-            dst: 4,
-            vec: 1,
+            dst: 5,
+            vec: 2,
             lane: ImmExprRef::Lane,
             elem_bits: ImmExprRef::Lit(elem_bits),
         },
         vpcmp_predicate(lt, le, ge, gt),
         MicroOpRef::Zext {
-            dst: 6,
-            a: 5,
+            dst: 7,
+            a: 6,
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::Const {
-            dst: 7,
+            dst: 8,
             val: ImmExprRef::Lane,
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 8,
-            op: architectura_core::BinOp::Shl,
-            a: 6,
-            b: 7,
-            w: ImmExprRef::Lit(64),
-        },
-        MicroOpRef::BinOp {
-            dst: 2,
-            op: architectura_core::BinOp::Or,
-            a: 2,
-            b: 8,
-            w: ImmExprRef::Lit(64),
-        },
-    ]);
-    // The D/Q forms take an EVEX embedded broadcast on their r/m source, so that
-    // read is a `static if has_broadcast` pair. The B/W forms share the template
-    // and simply never see EVEX.b set.
-    let broadcast_body = leak_ops(vec![
-        MicroOpRef::ReadOp {
-            dst: 12,
-            op: 2,
-            w: ImmExprRef::Lit(elem_bits),
-        },
-        MicroOpRef::VBroadcast {
-            dst: 1,
-            scalar: 12,
-            elem_bits: ImmExprRef::Lit(elem_bits),
-            lanes: lanes(log2_lanes),
-        },
-    ]);
-    let plain_body = leak_ops(vec![MicroOpRef::ReadOp {
-        dst: 1,
-        op: 2,
-        w: ImmExprRef::OperandWidth(1),
-    }]);
-    let ops = leak_ops(vec![
-        MicroOpRef::ReadOp {
-            dst: 0,
-            op: 1,
-            w: ImmExprRef::OperandWidth(1),
-        },
-        MicroOpRef::StaticIf {
-            pred: BuildPred::HasBroadcast,
-            then: broadcast_body,
-            els: plain_body,
-        },
-        MicroOpRef::Const {
-            dst: 2,
-            val: ImmExprRef::Lit(0),
-            w: ImmExprRef::Lit(64),
-        },
-        MicroOpRef::Unroll {
-            count: lanes(log2_lanes),
-            body,
-        },
-        MicroOpRef::ReadWriteMask {
             dst: 9,
-            w: ImmExprRef::Lit(64),
-        },
-        MicroOpRef::BinOp {
-            dst: 2,
-            op: architectura_core::BinOp::And,
-            a: 2,
-            b: 9,
-            w: ImmExprRef::Lit(64),
-        },
-        MicroOpRef::WriteOp { op: 0, src: 2 },
-        MicroOpRef::Return(EffectSpecRef::FallThrough),
-    ]);
-    format!("{}", display_sem_program(&SemProgramRef::new(13, ops)))
-}
-
-fn expected_vptest(cmp: CmpOp, elem_bits: i64, log2_lanes: i64) -> String {
-    let body = leak_ops(vec![
-        MicroOpRef::VExtract {
-            dst: 3,
-            vec: 0,
-            lane: ImmExprRef::Lane,
-            elem_bits: ImmExprRef::Lit(elem_bits),
-        },
-        MicroOpRef::VExtract {
-            dst: 4,
-            vec: 1,
-            lane: ImmExprRef::Lane,
-            elem_bits: ImmExprRef::Lit(elem_bits),
-        },
-        MicroOpRef::BinOp {
-            dst: 5,
-            op: architectura_core::BinOp::And,
-            a: 3,
-            b: 4,
-            w: ImmExprRef::Lit(elem_bits),
-        },
-        MicroOpRef::Cmp {
-            dst: 6,
-            op: cmp,
-            a: 5,
-            b: 9,
-        },
-        MicroOpRef::Zext {
-            dst: 7,
-            a: 6,
-            w: ImmExprRef::Lit(64),
-        },
-        MicroOpRef::Const {
-            dst: 8,
-            val: ImmExprRef::Lane,
-            w: ImmExprRef::Lit(64),
-        },
-        MicroOpRef::BinOp {
-            dst: 10,
             op: architectura_core::BinOp::Shl,
             a: 7,
             b: 8,
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 2,
+            dst: 3,
             op: architectura_core::BinOp::Or,
-            a: 2,
-            b: 10,
+            a: 3,
+            b: 9,
             w: ImmExprRef::Lit(64),
         },
     ]);
     // The D/Q forms take an EVEX embedded broadcast on their r/m source, so that
     // read is a `static if has_broadcast` pair. The B/W forms share the template
-    // and simply never see EVEX.b set.
+    // and simply never see EVEX.b set. The compiler allocates the lowest free
+    // slot first, so the broadcast scalar is slot 1.
     let broadcast_body = leak_ops(vec![
         MicroOpRef::ReadOp {
-            dst: 12,
+            dst: 1,
             op: 2,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VBroadcast {
-            dst: 1,
-            scalar: 12,
+            dst: 2,
+            scalar: 1,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lanes(log2_lanes),
         },
     ]);
     let plain_body = leak_ops(vec![MicroOpRef::ReadOp {
-        dst: 1,
+        dst: 2,
         op: 2,
         w: ImmExprRef::OperandWidth(1),
     }]);
@@ -270,12 +161,124 @@ fn expected_vptest(cmp: CmpOp, elem_bits: i64, log2_lanes: i64) -> String {
             els: plain_body,
         },
         MicroOpRef::Const {
+            dst: 3,
+            val: ImmExprRef::Lit(0),
+            w: ImmExprRef::Lit(64),
+        },
+        MicroOpRef::Unroll {
+            count: lanes(log2_lanes),
+            body,
+        },
+        MicroOpRef::ReadWriteMask {
+            dst: 10,
+            w: ImmExprRef::Lit(64),
+        },
+        MicroOpRef::BinOp {
+            dst: 3,
+            op: architectura_core::BinOp::And,
+            a: 3,
+            b: 10,
+            w: ImmExprRef::Lit(64),
+        },
+        MicroOpRef::WriteOp { op: 0, src: 3 },
+        MicroOpRef::Return(EffectSpecRef::FallThrough),
+    ]);
+    // Eleven slots: the dense allocation drops the two unused slots the old
+    // hand-pinned layout reserved.
+    format!("{}", display_sem_program(&SemProgramRef::new(11, ops)))
+}
+
+fn expected_vptest(cmp: CmpOp, elem_bits: i64, log2_lanes: i64) -> String {
+    let body = leak_ops(vec![
+        MicroOpRef::VExtract {
+            dst: 5,
+            vec: 0,
+            lane: ImmExprRef::Lane,
+            elem_bits: ImmExprRef::Lit(elem_bits),
+        },
+        MicroOpRef::VExtract {
+            dst: 6,
+            vec: 2,
+            lane: ImmExprRef::Lane,
+            elem_bits: ImmExprRef::Lit(elem_bits),
+        },
+        MicroOpRef::BinOp {
+            dst: 7,
+            op: architectura_core::BinOp::And,
+            a: 5,
+            b: 6,
+            w: ImmExprRef::Lit(elem_bits),
+        },
+        MicroOpRef::Cmp {
+            dst: 8,
+            op: cmp,
+            a: 7,
+            b: 4,
+        },
+        MicroOpRef::Zext {
+            dst: 9,
+            a: 8,
+            w: ImmExprRef::Lit(64),
+        },
+        MicroOpRef::Const {
+            dst: 10,
+            val: ImmExprRef::Lane,
+            w: ImmExprRef::Lit(64),
+        },
+        MicroOpRef::BinOp {
+            dst: 11,
+            op: architectura_core::BinOp::Shl,
+            a: 9,
+            b: 10,
+            w: ImmExprRef::Lit(64),
+        },
+        MicroOpRef::BinOp {
+            dst: 3,
+            op: architectura_core::BinOp::Or,
+            a: 3,
+            b: 11,
+            w: ImmExprRef::Lit(64),
+        },
+    ]);
+    // The D/Q forms take an EVEX embedded broadcast on their r/m source, so that
+    // read is a `static if has_broadcast` pair. The B/W forms share the template
+    // and simply never see EVEX.b set. The broadcast scalar is slot 1.
+    let broadcast_body = leak_ops(vec![
+        MicroOpRef::ReadOp {
+            dst: 1,
+            op: 2,
+            w: ImmExprRef::Lit(elem_bits),
+        },
+        MicroOpRef::VBroadcast {
             dst: 2,
+            scalar: 1,
+            elem_bits: ImmExprRef::Lit(elem_bits),
+            lanes: lanes(log2_lanes),
+        },
+    ]);
+    let plain_body = leak_ops(vec![MicroOpRef::ReadOp {
+        dst: 2,
+        op: 2,
+        w: ImmExprRef::OperandWidth(1),
+    }]);
+    let ops = leak_ops(vec![
+        MicroOpRef::ReadOp {
+            dst: 0,
+            op: 1,
+            w: ImmExprRef::OperandWidth(1),
+        },
+        MicroOpRef::StaticIf {
+            pred: BuildPred::HasBroadcast,
+            then: broadcast_body,
+            els: plain_body,
+        },
+        MicroOpRef::Const {
+            dst: 3,
             val: ImmExprRef::Lit(0),
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::Const {
-            dst: 9,
+            dst: 4,
             val: ImmExprRef::Lit(0),
             w: ImmExprRef::Lit(elem_bits),
         },
@@ -284,17 +287,17 @@ fn expected_vptest(cmp: CmpOp, elem_bits: i64, log2_lanes: i64) -> String {
             body,
         },
         MicroOpRef::ReadWriteMask {
-            dst: 11,
+            dst: 12,
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 2,
+            dst: 3,
             op: architectura_core::BinOp::And,
-            a: 2,
-            b: 11,
+            a: 3,
+            b: 12,
             w: ImmExprRef::Lit(64),
         },
-        MicroOpRef::WriteOp { op: 0, src: 2 },
+        MicroOpRef::WriteOp { op: 0, src: 3 },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ]);
     format!("{}", display_sem_program(&SemProgramRef::new(13, ops)))
@@ -383,7 +386,7 @@ fn every_route_preserves_the_exact_mask_stream() {
             .iter()
             .find(|program| program.route == route)
             .unwrap_or_else(|| panic!("{route} present"));
-        assert_eq!(program.program.slot_count(), 13, "{route} n_slots");
+        assert_eq!(program.program.slot_count(), 11, "{route} n_slots");
         assert_eq!(program.program.ops().len(), 8, "{route} top-level op count");
         assert_eq!(
             format!("{}", display_sem_program(&program.program.as_program())),

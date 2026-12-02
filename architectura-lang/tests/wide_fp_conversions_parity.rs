@@ -1,47 +1,121 @@
 //! Exact-stream parity for the wide AVX-512 integer/FP and F16C converts.
+//!
+//! The lane-by-lane EVEX conversion shapes are shared with the unsigned-dword
+//! unit and spelled out once in `common`.
 
 use std::path::PathBuf;
 
 use architectura_core::display_sem_program;
 use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
-use architectura_core::{RegisterId, RoundMode, RoundSrc};
+use architectura_core::{BinOp, RoundSrc};
 
 mod common;
 use common::{
-    daz_flush, daz_prelude, lane_status_gate, rounding_split_gated, sae_guarded_fold_at, u32_binop,
-    u32_const,
+    daz_qualified, lane_status_gate, narrow_round, sae_guarded_fold, sae_guarded_fold_at,
+    same_width_round, same_width_trunc, u32_binop, u32_const, MXCSR,
 };
 
-const MXCSR: RegisterId = RegisterId::system(512, 0);
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("archsem-lang is a direct workspace member")
+        .to_path_buf()
+}
+
+fn leak<T>(value: T) -> &'static T {
+    Box::leak(Box::new(value))
+}
+
+fn fp_to_i64(
+    signed: bool,
+    dst: u16,
+    a: u16,
+    status: Option<u16>,
+    round: RoundSrc,
+) -> MicroOpRef<'static> {
+    MicroOpRef::FpToIntEx {
+        dst,
+        status,
+        a,
+        to: ImmExprRef::Lit(64),
+        signed,
+        round,
+    }
+}
+
+fn fp_to_s64(dst: u16, a: u16, status: Option<u16>, round: RoundSrc) -> MicroOpRef<'static> {
+    fp_to_i64(true, dst, a, status, round)
+}
+
+fn fp_to_u64(dst: u16, a: u16, status: Option<u16>, round: RoundSrc) -> MicroOpRef<'static> {
+    fp_to_i64(false, dst, a, status, round)
+}
+
+fn i64_to_fp(
+    signed: bool,
+    to: i64,
+    dst: u16,
+    a: u16,
+    status: Option<u16>,
+    round: RoundSrc,
+) -> MicroOpRef<'static> {
+    MicroOpRef::IntToFpEx {
+        dst,
+        status,
+        a,
+        to: ImmExprRef::Lit(to),
+        signed,
+        round,
+    }
+}
+
+fn s64_to_fp64(dst: u16, a: u16, status: Option<u16>, round: RoundSrc) -> MicroOpRef<'static> {
+    i64_to_fp(true, 64, dst, a, status, round)
+}
+
+fn u64_to_fp64(dst: u16, a: u16, status: Option<u16>, round: RoundSrc) -> MicroOpRef<'static> {
+    i64_to_fp(false, 64, dst, a, status, round)
+}
+
+fn s64_to_fp32(dst: u16, a: u16, status: Option<u16>, round: RoundSrc) -> MicroOpRef<'static> {
+    i64_to_fp(true, 32, dst, a, status, round)
+}
+
+fn u64_to_fp32(dst: u16, a: u16, status: Option<u16>, round: RoundSrc) -> MicroOpRef<'static> {
+    i64_to_fp(false, 32, dst, a, status, round)
+}
 
 /// VCVTPH2PS: widening a half to a single is exact, so it rounds nothing and
-/// names no rounding source — but an sNaN operand is still invalid and a
-/// subnormal one still raises denormal, so the rounding-free conversion binds a
-/// status and folds it. Each lane's status is gated on its write-mask bit: a
-/// masked-off element is not converted, so it raises nothing.
+/// names no rounding source — but an sNaN operand is still invalid, so the
+/// rounding-free conversion binds a status and folds it. F16C and AVX-512F
+/// VCVTPH2PS never raise Denormal on a binary16 subnormal, so the status has
+/// its SUBNORMAL_INPUT bit (the hoisted constant 32 in slot 8) cleared. Each
+/// lane's status is gated on its write-mask bit (9..12): a masked-off element
+/// is not converted, so it raises nothing.
 fn ph2ps() -> String {
     let mut body = vec![
         MicroOpRef::VExtract {
-            dst: 3,
+            dst: 5,
             vec: 0,
             lane: ImmExprRef::Lane,
             elem_bits: ImmExprRef::Lit(16),
         },
         MicroOpRef::FpConvert {
-            dst: 4,
-            status: Some(5),
-            a: 3,
+            dst: 6,
+            status: Some(7),
+            a: 5,
             from: ImmExprRef::Lit(16),
             to: ImmExprRef::Lit(32),
         },
+        u32_binop(7, BinOp::AndNot, 7, 8),
     ];
-    body.extend(lane_status_gate(14, 5, 15));
+    body.extend(lane_status_gate(3, 7, 4, 9));
     body.extend([
-        u32_binop(2, architectura_core::BinOp::Or, 2, 19),
+        u32_binop(2, BinOp::Or, 2, 12),
         MicroOpRef::VInsert {
             dst: 1,
             vec: 1,
-            elem: 4,
+            elem: 6,
             lane: ImmExprRef::Lane,
         },
     ]);
@@ -58,432 +132,190 @@ fn ph2ps() -> String {
         },
         u32_const(2, 0),
         MicroOpRef::ReadWriteMask {
-            dst: 14,
+            dst: 3,
             w: ImmExprRef::Lit(64),
         },
-        u32_const(15, 0),
+        u32_const(4, 0),
+        u32_const(8, 32),
         MicroOpRef::Unroll {
             count: lanes0_5(),
             body: &body,
         },
-        masked_fp32(lanes0_5()),
-        sae_guarded_fold_at(2, &[6, 7, 8, 9, 10, 11, 12, 13, 20]),
+        MicroOpRef::WriteMasked {
+            op: 0,
+            src: 1,
+            elem_bits: ImmExprRef::Lit(32),
+            lanes: lanes0_5(),
+        },
+        sae_guarded_fold_at(2, &[9, 10, 11, 13, 14, 15, 16, 17, 18]),
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
-    format!("{}", display_sem_program(&SemProgramRef::new(21, &ops)))
+    format!("{}", display_sem_program(&SemProgramRef::new(19, &ops)))
 }
 
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("archsem-lang is a direct workspace member")
-        .to_path_buf()
-}
-
-fn one_op(op: MicroOpRef<'static>) -> &'static [MicroOpRef<'static>] {
-    Box::leak(Box::new([op]))
-}
-
-/// The `{er}` / MXCSR.RC split whose MXCSR.RC arm gates its status through
-/// `gate` (leaving it in `gated`) before folding it into `raised`.
-fn rounded_fp_to_int(
-    to: i64,
-    signed: bool,
-    raised: u16,
-    step: u16,
-    gate: Vec<MicroOpRef<'static>>,
-    gated: u16,
-) -> MicroOpRef<'static> {
-    rounding_split_gated(
-        MicroOpRef::FpToIntEx {
-            dst: 3,
-            status: None,
-            a: 2,
-            to: ImmExprRef::Lit(to),
-            signed,
-            round: RoundSrc::Embedded,
-        },
-        MicroOpRef::FpToIntEx {
-            dst: 3,
-            status: Some(step),
-            a: 2,
-            to: ImmExprRef::Lit(to),
-            signed,
-            round: RoundSrc::ControlReg(MXCSR),
-        },
-        raised,
-        gate,
-        gated,
-    )
-}
-
-fn rounded_int_to_fp(
-    to: i64,
-    signed: bool,
-    raised: u16,
-    step: u16,
-    gate: Vec<MicroOpRef<'static>>,
-    gated: u16,
-) -> MicroOpRef<'static> {
-    rounding_split_gated(
-        MicroOpRef::IntToFpEx {
-            dst: 3,
-            status: None,
-            a: 2,
-            to: ImmExprRef::Lit(to),
-            signed,
-            round: RoundSrc::Embedded,
-        },
-        MicroOpRef::IntToFpEx {
-            dst: 3,
-            status: Some(step),
-            a: 2,
-            to: ImmExprRef::Lit(to),
-            signed,
-            round: RoundSrc::ControlReg(MXCSR),
-        },
-        raised,
-        gate,
-        gated,
-    )
-}
-
-/// EVEX `{1toN}`: the qword conversions all take a broadcast-capable memory
-/// source, so their streams open with a splat branch instead of a plain read.
-fn broadcast_read(
-    scalar: u16,
-    elem_bits: i64,
-    lanes: ImmExprRef<'static>,
-    plain_width: ImmExprRef<'static>,
-) -> MicroOpRef<'static> {
-    MicroOpRef::StaticIf {
-        pred: BuildPred::HasBroadcast,
-        then: Box::leak(Box::new([
-            MicroOpRef::ReadOp {
-                dst: scalar,
-                op: 1,
-                w: ImmExprRef::Lit(elem_bits),
-            },
-            MicroOpRef::VBroadcast {
-                dst: 0,
-                scalar,
-                elem_bits: ImmExprRef::Lit(elem_bits),
-                lanes,
-            },
-        ])),
-        els: Box::leak(Box::new([MicroOpRef::ReadOp {
-            dst: 0,
-            op: 1,
-            w: plain_width,
-        }])),
-    }
-}
-
-/// A truncating convert has no `{er}` arm, but its status is still gated per
-/// lane on the write mask, so it converts lane by lane like the rounded forms.
-#[allow(clippy::too_many_arguments)]
-fn avx_truncating(
-    read_width: ImmExprRef<'static>,
-    count: ImmExprRef<'static>,
-    from: i64,
-    to: i64,
-    signed: bool,
-    write: MicroOpRef<'static>,
-    broadcast_lanes: ImmExprRef<'static>,
-) -> String {
-    let mut body = vec![MicroOpRef::VExtract {
-        dst: 4,
-        vec: 0,
-        lane: ImmExprRef::Lane,
-        elem_bits: ImmExprRef::Lit(from),
-    }];
-    // The MXCSR.DAZ flush of the element (prelude pinned at 20..=25).
-    body.extend(daz_flush(4, 20, from));
-    body.push(MicroOpRef::FpToIntEx {
-        dst: 5,
-        status: Some(6),
-        a: 4,
-        to: ImmExprRef::Lit(to),
-        signed,
-        round: RoundSrc::Static(RoundMode::Zero),
-    });
-    body.extend(lane_status_gate(14, 6, 15));
-    body.extend([
-        u32_binop(3, architectura_core::BinOp::Or, 3, 19),
-        MicroOpRef::VInsert {
-            dst: 1,
+/// Mask bit `j` of the write mask (slot 3) for the converted half in lane `j`
+/// of the result: the half in 31, the predicate in 35.
+fn half_lane_and_mask_bit() -> [MicroOpRef<'static>; 4] {
+    [
+        MicroOpRef::VExtract {
+            dst: 31,
             vec: 1,
-            elem: 5,
             lane: ImmExprRef::Lane,
+            elem_bits: ImmExprRef::Lit(16),
         },
-    ]);
-    let mut ops = vec![
-        broadcast_read(2, from, broadcast_lanes, read_width),
         MicroOpRef::Const {
-            dst: 1,
-            val: ImmExprRef::Lit(0),
-            w: ImmExprRef::OperandWidth(0),
-        },
-        u32_const(3, 0),
-        MicroOpRef::ReadWriteMask {
-            dst: 14,
-            w: ImmExprRef::Lit(64),
-        },
-        u32_const(15, 0),
-    ];
-    ops.extend(daz_prelude(20, from));
-    ops.extend([MicroOpRef::Unroll { count, body: &body }, write]);
-    // A truncating convert has no `{er}` encoding; `{sae}` still skips the fold.
-    // The DAZ pins 20..=29 push the fold's last two bindings past them.
-    ops.push(sae_guarded_fold_at(3, &[7, 8, 9, 10, 11, 12, 13, 30, 31]));
-    ops.push(MicroOpRef::Return(EffectSpecRef::FallThrough));
-    format!("{}", display_sem_program(&SemProgramRef::new(32, &ops)))
-}
-
-/// Mask bit `j` of `mask`, left in slot 9.
-fn lane_mask_bit(mask: u16) -> Vec<MicroOpRef<'static>> {
-    vec![
-        MicroOpRef::Const {
-            dst: 7,
+            dst: 32,
             val: ImmExprRef::Lane,
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 8,
-            op: architectura_core::BinOp::LShr,
-            a: mask,
-            b: 7,
+            dst: 34,
+            op: BinOp::LShr,
+            a: 3,
+            b: 32,
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::Trunc {
-            dst: 9,
-            a: 8,
+            dst: 35,
+            a: 34,
             w: ImmExprRef::Lit(1),
         },
     ]
 }
 
-/// The hand-applied `{k}` tail a narrowing conversion uses instead of
-/// `WriteMasked`: per low-KL lane, select the converted value against the merge
-/// source under mask bit `j` (slot 9), and insert into the zero-seeded
-/// full-width result. Lanes at or above KL keep the seed's zero (the required
-/// unconditional zeroing).
-fn masked_lane_tail(value: u16, old_dest: u16, to_bits: i64) -> Vec<MicroOpRef<'static>> {
-    vec![
-        MicroOpRef::StaticIf {
-            pred: BuildPred::MaskZeroing,
-            then: Box::leak(Box::new([MicroOpRef::Const {
-                dst: 10,
-                val: ImmExprRef::Lit(0),
-                w: ImmExprRef::Lit(to_bits),
-            }])),
-            els: Box::leak(Box::new([MicroOpRef::VExtract {
-                dst: 10,
-                vec: old_dest,
-                lane: ImmExprRef::Lane,
-                elem_bits: ImmExprRef::Lit(to_bits),
-            }])),
-        },
-        MicroOpRef::Select {
-            dst: 11,
-            cond: 9,
-            a: value,
-            b: 10,
-        },
-        MicroOpRef::VInsert {
-            dst: 1,
-            vec: 1,
-            elem: 11,
-            lane: ImmExprRef::Lane,
-        },
-    ]
-}
-
-/// VCVT(U)QQ2PS: a narrowing qword -> single conversion with the hand-applied
-/// mask. The mask bit is read before the conversion so the MXCSR.RC arm gates
-/// its status on it: a masked-off lane raises nothing.
-fn narrow_qq2ps(signed: bool) -> String {
-    let mut body = vec![MicroOpRef::VExtract {
-        dst: 2,
-        vec: 0,
-        lane: ImmExprRef::Lane,
-        elem_bits: ImmExprRef::Lit(64),
-    }];
-    body.extend(lane_mask_bit(6));
-    body.push(rounded_int_to_fp(
-        32,
-        signed,
-        12,
-        13,
-        vec![MicroOpRef::Select {
-            dst: 15,
-            cond: 9,
-            a: 13,
-            b: 14,
-        }],
-        15,
-    ));
-    body.extend(masked_lane_tail(3, 5, 32));
-    let ops = vec![
-        broadcast_read(4, 64, lanes1_6(), ImmExprRef::OperandWidth(1)),
-        MicroOpRef::Const {
-            dst: 1,
-            val: ImmExprRef::Lit(0),
-            w: ImmExprRef::OperandWidth(0),
-        },
-        MicroOpRef::ReadOp {
-            dst: 5,
-            op: 0,
-            w: ImmExprRef::OperandWidth(0),
-        },
-        MicroOpRef::ReadWriteMask {
-            dst: 6,
-            w: ImmExprRef::Lit(64),
-        },
-        u32_const(12, 0),
-        u32_const(14, 0),
-        MicroOpRef::Unroll {
-            count: lanes1_6(),
-            body: &body,
-        },
-        MicroOpRef::WriteOp { op: 0, src: 1 },
-        sae_guarded_fold_at(12, &[16, 17, 18, 19, 20, 21, 22, 23, 24]),
-        MicroOpRef::Return(EffectSpecRef::FallThrough),
-    ];
-    format!("{}", display_sem_program(&SemProgramRef::new(25, &ops)))
-}
-
 /// VCVTPS2PH's destination is xmm-or-memory, so it takes `vpmov_narrow`'s split:
 /// a masked lane-by-lane store, or a merge/zero into the register destination.
+/// imm8[2] chooses MXCSR.RC over imm8[1:0]; both arms round and flush the
+/// binary32 element under MXCSR.DAZ first (`daz(MXCSR)`: 7..17 and 19..29),
+/// and both bind the same status slot (18), so one write-mask gate (30..33)
+/// after the split serves either.
 fn ps2ph() -> String {
-    let mut convert_body = vec![MicroOpRef::VExtract {
-        dst: 2,
-        vec: 0,
-        lane: ImmExprRef::Lane,
-        elem_bits: ImmExprRef::Lit(32),
-    }];
-    // MXCSR.DAZ flushes the binary32 element ahead of both rounding arms
-    // (prelude pinned at 20..=25).
-    convert_body.extend(daz_flush(2, 20, 32));
-    convert_body.push(f16_round(12, 13));
-    // Both arms of the immediate split round, so one write-mask gate and fold
-    // after the chain serves either.
-    convert_body.extend(lane_status_gate(4, 13, 15));
+    let mut by_mxcsr = daz_qualified(5, 7, 32);
+    by_mxcsr.push(MicroOpRef::FpConvertEx {
+        dst: 6,
+        status: Some(18),
+        a: 17,
+        from: ImmExprRef::Lit(32),
+        to: ImmExprRef::Lit(16),
+        round: RoundSrc::ControlReg(MXCSR),
+    });
+    let mut by_imm = daz_qualified(5, 19, 32);
+    by_imm.push(MicroOpRef::FpConvertEx {
+        dst: 6,
+        status: Some(18),
+        a: 29,
+        from: ImmExprRef::Lit(32),
+        to: ImmExprRef::Lit(16),
+        round: RoundSrc::Operand(2),
+    });
+    let mut convert_body = vec![
+        MicroOpRef::VExtract {
+            dst: 5,
+            vec: 0,
+            lane: ImmExprRef::Lane,
+            elem_bits: ImmExprRef::Lit(32),
+        },
+        MicroOpRef::StaticIf {
+            pred: BuildPred::OperandImmBit { op: 2, bit: 2 },
+            then: leak(by_mxcsr),
+            els: leak(by_imm),
+        },
+    ];
+    convert_body.extend(lane_status_gate(3, 18, 4, 30));
     convert_body.extend([
-        u32_binop(12, architectura_core::BinOp::Or, 12, 19),
+        u32_binop(2, BinOp::Or, 2, 33),
         MicroOpRef::VInsert {
             dst: 1,
             vec: 1,
-            elem: 3,
+            elem: 6,
             lane: ImmExprRef::Lane,
         },
     ]);
-    let mask_bit = |source: u16| {
-        vec![
-            MicroOpRef::VExtract {
-                dst: 6,
-                vec: 1,
-                lane: ImmExprRef::Lane,
-                elem_bits: ImmExprRef::Lit(16),
-            },
-            MicroOpRef::Const {
-                dst: 7,
-                val: ImmExprRef::Lane,
-                w: ImmExprRef::Lit(64),
-            },
-            MicroOpRef::BinOp {
-                dst: 8,
-                op: architectura_core::BinOp::LShr,
-                a: source,
-                b: 7,
-                w: ImmExprRef::Lit(64),
-            },
-            MicroOpRef::Trunc {
-                dst: 9,
-                a: 8,
-                w: ImmExprRef::Lit(1),
-            },
-        ]
-    };
-    let mut store_body = mask_bit(4);
+    let mut store_body = half_lane_and_mask_bit().to_vec();
     store_body.extend([
         MicroOpRef::Const {
-            dst: 10,
-            val: ImmExprRef::Mul(
-                Box::leak(Box::new(ImmExprRef::Lane)),
-                Box::leak(Box::new(ImmExprRef::Lit(2))),
-            ),
+            dst: 36,
+            val: ImmExprRef::Mul(leak(ImmExprRef::Lane), leak(ImmExprRef::Lit(2))),
             w: ImmExprRef::AddrWidth,
         },
         MicroOpRef::BinOp {
-            dst: 11,
-            op: architectura_core::BinOp::Add,
-            a: 5,
-            b: 10,
+            dst: 37,
+            op: BinOp::Add,
+            a: 30,
+            b: 36,
             w: ImmExprRef::AddrWidth,
         },
         MicroOpRef::StoreCond {
-            addr: 11,
-            src: 6,
-            cond: 9,
+            addr: 37,
+            src: 31,
+            cond: 35,
         },
     ]);
-    let mut merge_body = mask_bit(4);
+    let mut merge_body = half_lane_and_mask_bit().to_vec();
     merge_body.extend([
-        MicroOpRef::StaticIf {
-            pred: BuildPred::MaskZeroing,
-            then: Box::leak(Box::new([MicroOpRef::Const {
-                dst: 10,
-                val: ImmExprRef::Lit(0),
-                w: ImmExprRef::Lit(16),
-            }])),
-            els: Box::leak(Box::new([MicroOpRef::VExtract {
-                dst: 10,
-                vec: 5,
-                lane: ImmExprRef::Lane,
-                elem_bits: ImmExprRef::Lit(16),
-            }])),
+        MicroOpRef::VExtract {
+            dst: 39,
+            vec: 38,
+            lane: ImmExprRef::Lane,
+            elem_bits: ImmExprRef::Lit(16),
         },
         MicroOpRef::Select {
-            dst: 11,
-            cond: 9,
-            a: 6,
-            b: 10,
+            dst: 40,
+            cond: 35,
+            a: 31,
+            b: 39,
         },
         MicroOpRef::VInsert {
             dst: 1,
             vec: 1,
-            elem: 11,
+            elem: 40,
             lane: ImmExprRef::Lane,
         },
     ]);
-    let fold = || sae_guarded_fold_at(12, &[14, 30, 31, 32, 33, 34, 35, 36, 37]);
     let store_arm = [
-        MicroOpRef::EffAddr { dst: 5, op: 0 },
+        MicroOpRef::EffAddr { dst: 30, op: 0 },
         MicroOpRef::Unroll {
             count: lanes1_5(),
-            body: &store_body,
+            body: leak(store_body),
         },
-        fold(),
+        sae_guarded_fold(2, 38),
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
-    let merge_arm = [
-        MicroOpRef::ReadOp {
-            dst: 5,
-            op: 0,
-            w: ImmExprRef::OperandWidth(0),
+    // Without a write mask every lane is written, so the converted result is
+    // the destination as is; with one, each lane merges against the old
+    // destination or zero.
+    let masked_merge = [
+        MicroOpRef::StaticIf {
+            pred: BuildPred::MaskZeroing,
+            then: leak([MicroOpRef::Const {
+                dst: 38,
+                val: ImmExprRef::Lit(0),
+                w: ImmExprRef::OperandWidth(0),
+            }]),
+            els: leak([MicroOpRef::ReadOp {
+                dst: 38,
+                op: 0,
+                w: ImmExprRef::OperandWidth(0),
+            }]),
         },
         MicroOpRef::Unroll {
             count: lanes1_5(),
-            body: &merge_body,
+            body: leak(merge_body),
+        },
+    ];
+    let merge_arm = [
+        MicroOpRef::StaticIf {
+            pred: BuildPred::HasWriteMask,
+            then: &masked_merge,
+            els: &[],
         },
         MicroOpRef::WriteOp { op: 0, src: 1 },
-        fold(),
+        sae_guarded_fold(2, 41),
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
     // The write mask is read before the conversion loop, which gates each
     // lane's status on it.
-    let mut ops = vec![
+    let ops = [
         MicroOpRef::ReadOp {
             dst: 0,
             op: 1,
@@ -494,15 +326,12 @@ fn ps2ph() -> String {
             val: ImmExprRef::Lit(0),
             w: ImmExprRef::OperandWidth(0),
         },
-        u32_const(12, 0),
+        u32_const(2, 0),
         MicroOpRef::ReadWriteMask {
-            dst: 4,
+            dst: 3,
             w: ImmExprRef::Lit(64),
         },
-        u32_const(15, 0),
-    ];
-    ops.extend(daz_prelude(20, 32));
-    ops.extend([
+        u32_const(4, 0),
         MicroOpRef::Unroll {
             count: lanes1_5(),
             body: &convert_body,
@@ -515,16 +344,19 @@ fn ps2ph() -> String {
             then: &store_arm,
             els: &merge_arm,
         },
-    ]);
-    format!("{}", display_sem_program(&SemProgramRef::new(38, &ops)))
+    ];
+    format!("{}", display_sem_program(&SemProgramRef::new(50, &ops)))
 }
 
 fn lanes0_6() -> ImmExprRef<'static> {
     ImmExprRef::Shr(&ImmExprRef::OperandWidth(0), &ImmExprRef::Lit(6))
 }
 
+/// The narrowing routes' lane count: operand 1's vector width, which stays the
+/// whole source vector even when a `{1toN}` broadcast makes its memory operand
+/// a single element.
 fn lanes1_6() -> ImmExprRef<'static> {
-    ImmExprRef::Shr(&ImmExprRef::OperandWidth(1), &ImmExprRef::Lit(6))
+    ImmExprRef::Shr(&ImmExprRef::OperandVectorWidth(1), &ImmExprRef::Lit(6))
 }
 
 fn lanes0_5() -> ImmExprRef<'static> {
@@ -533,105 +365,6 @@ fn lanes0_5() -> ImmExprRef<'static> {
 
 fn lanes1_5() -> ImmExprRef<'static> {
     ImmExprRef::Shr(&ImmExprRef::OperandWidth(1), &ImmExprRef::Lit(5))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn avx(
-    read_width: ImmExprRef<'static>,
-    result_width: ImmExprRef<'static>,
-    count: ImmExprRef<'static>,
-    elem_bits: i64,
-    conversion: MicroOpRef<'static>,
-    write: MicroOpRef<'static>,
-    broadcast: Option<(i64, ImmExprRef<'static>)>,
-) -> String {
-    let body = [
-        MicroOpRef::VExtract {
-            dst: 2,
-            vec: 0,
-            lane: ImmExprRef::Lane,
-            elem_bits: ImmExprRef::Lit(elem_bits),
-        },
-        conversion,
-        MicroOpRef::VInsert {
-            dst: 1,
-            vec: 1,
-            elem: 3,
-            lane: ImmExprRef::Lane,
-        },
-    ];
-    let read = match broadcast {
-        Some((broadcast_elem, broadcast_lanes)) => {
-            broadcast_read(4, broadcast_elem, broadcast_lanes, read_width)
-        }
-        None => MicroOpRef::ReadOp {
-            dst: 0,
-            op: 1,
-            w: read_width,
-        },
-    };
-    let ops = [
-        read,
-        MicroOpRef::Const {
-            dst: 1,
-            val: ImmExprRef::Lit(0),
-            w: result_width,
-        },
-        u32_const(5, 0),
-        MicroOpRef::ReadWriteMask {
-            dst: 14,
-            w: ImmExprRef::Lit(64),
-        },
-        u32_const(15, 0),
-        MicroOpRef::Unroll { count, body: &body },
-        write,
-        sae_guarded_fold_at(5, &[7, 8, 9, 10, 11, 12, 13, 20, 21]),
-        MicroOpRef::Return(EffectSpecRef::FallThrough),
-    ];
-    format!("{}", display_sem_program(&SemProgramRef::new(22, &ops)))
-}
-
-fn masked(write_lanes: ImmExprRef<'static>) -> MicroOpRef<'static> {
-    MicroOpRef::WriteMasked {
-        op: 0,
-        src: 1,
-        elem_bits: ImmExprRef::Lit(64),
-        lanes: write_lanes,
-    }
-}
-
-fn masked_fp32(write_lanes: ImmExprRef<'static>) -> MicroOpRef<'static> {
-    MicroOpRef::WriteMasked {
-        op: 0,
-        src: 1,
-        elem_bits: ImmExprRef::Lit(32),
-        lanes: write_lanes,
-    }
-}
-
-/// VCVTPS2PH's imm8[2] chooses MXCSR.RC over imm8[1:0]; both arms round, so
-/// both bind a status and one fold after the chain serves either.
-fn f16_round(raised: u16, step: u16) -> MicroOpRef<'static> {
-    let _ = raised;
-    MicroOpRef::StaticIf {
-        pred: BuildPred::OperandImmBit { op: 2, bit: 2 },
-        then: one_op(MicroOpRef::FpConvertEx {
-            dst: 3,
-            status: Some(step),
-            a: 2,
-            from: ImmExprRef::Lit(32),
-            to: ImmExprRef::Lit(16),
-            round: RoundSrc::ControlReg(MXCSR),
-        }),
-        els: one_op(MicroOpRef::FpConvertEx {
-            dst: 3,
-            status: Some(step),
-            a: 2,
-            from: ImmExprRef::Lit(32),
-            to: ImmExprRef::Lit(16),
-            round: RoundSrc::Operand(2),
-        }),
-    }
 }
 
 #[test]
@@ -672,129 +405,59 @@ fn each_program_is_the_exact_handwritten_wide_conversion_stream() {
     )
     .unwrap_or_else(|d| panic!("must compile:\n{}", d.render()));
 
+    // `{er}` overrides only MXCSR.RC: a float source is still flushed under
+    // MXCSR.DAZ, so the float-to-integer `{er}` arms also name MXCSR. An
+    // integer source has no denormal to flush, so its `{er}` arm does not.
+    let fp_er = RoundSrc::EmbeddedWithControlReg(MXCSR);
     let expected = [
         (
             "VCVTPS2QQ",
-            avx(
-                ImmExprRef::OperandWidth(1),
-                ImmExprRef::OperandWidth(0),
-                lanes0_6(),
-                32,
-                rounded_fp_to_int(64, true, 5, 6, lane_status_gate(14, 6, 15), 19),
-                masked(lanes0_6()),
-                Some((32, lanes0_6())),
-            ),
+            same_width_round(fp_to_s64, fp_er, 32, 64, lanes0_6()),
         ),
         (
             "VCVTTPS2QQ",
-            avx_truncating(
-                ImmExprRef::OperandWidth(1),
-                lanes0_6(),
-                32,
-                64,
-                true,
-                masked(lanes0_6()),
-                lanes0_6(),
-            ),
+            same_width_trunc(fp_to_s64, 32, 64, lanes0_6()),
         ),
         (
             "VCVTPS2UQQ",
-            avx(
-                ImmExprRef::OperandWidth(1),
-                ImmExprRef::OperandWidth(0),
-                lanes0_6(),
-                32,
-                rounded_fp_to_int(64, false, 5, 6, lane_status_gate(14, 6, 15), 19),
-                masked(lanes0_6()),
-                Some((32, lanes0_6())),
-            ),
+            same_width_round(fp_to_u64, fp_er, 32, 64, lanes0_6()),
         ),
         (
             "VCVTTPS2UQQ",
-            avx_truncating(
-                ImmExprRef::OperandWidth(1),
-                lanes0_6(),
-                32,
-                64,
-                false,
-                masked(lanes0_6()),
-                lanes0_6(),
-            ),
+            same_width_trunc(fp_to_u64, 32, 64, lanes0_6()),
         ),
         (
             "VCVTPD2QQ",
-            avx(
-                ImmExprRef::OperandWidth(0),
-                ImmExprRef::OperandWidth(0),
-                lanes0_6(),
-                64,
-                rounded_fp_to_int(64, true, 5, 6, lane_status_gate(14, 6, 15), 19),
-                masked(lanes0_6()),
-                Some((64, lanes0_6())),
-            ),
+            same_width_round(fp_to_s64, fp_er, 64, 64, lanes0_6()),
         ),
         (
             "VCVTTPD2QQ",
-            avx_truncating(
-                ImmExprRef::OperandWidth(0),
-                lanes0_6(),
-                64,
-                64,
-                true,
-                masked(lanes0_6()),
-                lanes0_6(),
-            ),
+            same_width_trunc(fp_to_s64, 64, 64, lanes0_6()),
         ),
         (
             "VCVTPD2UQQ",
-            avx(
-                ImmExprRef::OperandWidth(0),
-                ImmExprRef::OperandWidth(0),
-                lanes0_6(),
-                64,
-                rounded_fp_to_int(64, false, 5, 6, lane_status_gate(14, 6, 15), 19),
-                masked(lanes0_6()),
-                Some((64, lanes0_6())),
-            ),
+            same_width_round(fp_to_u64, fp_er, 64, 64, lanes0_6()),
         ),
         (
             "VCVTTPD2UQQ",
-            avx_truncating(
-                ImmExprRef::OperandWidth(0),
-                lanes0_6(),
-                64,
-                64,
-                false,
-                masked(lanes0_6()),
-                lanes0_6(),
-            ),
+            same_width_trunc(fp_to_u64, 64, 64, lanes0_6()),
         ),
         (
             "VCVTQQ2PD",
-            avx(
-                ImmExprRef::OperandWidth(0),
-                ImmExprRef::OperandWidth(0),
-                lanes0_6(),
-                64,
-                rounded_int_to_fp(64, true, 5, 6, lane_status_gate(14, 6, 15), 19),
-                masked(lanes0_6()),
-                Some((64, lanes0_6())),
-            ),
+            same_width_round(s64_to_fp64, RoundSrc::Embedded, 64, 64, lanes0_6()),
         ),
         (
             "VCVTUQQ2PD",
-            avx(
-                ImmExprRef::OperandWidth(0),
-                ImmExprRef::OperandWidth(0),
-                lanes0_6(),
-                64,
-                rounded_int_to_fp(64, false, 5, 6, lane_status_gate(14, 6, 15), 19),
-                masked(lanes0_6()),
-                Some((64, lanes0_6())),
-            ),
+            same_width_round(u64_to_fp64, RoundSrc::Embedded, 64, 64, lanes0_6()),
         ),
-        ("VCVTQQ2PS", narrow_qq2ps(true)),
-        ("VCVTUQQ2PS", narrow_qq2ps(false)),
+        (
+            "VCVTQQ2PS",
+            narrow_round(s64_to_fp32, RoundSrc::Embedded, lanes1_6()),
+        ),
+        (
+            "VCVTUQQ2PS",
+            narrow_round(u64_to_fp32, RoundSrc::Embedded, lanes1_6()),
+        ),
         ("VCVTPH2PS", ph2ps()),
         ("VCVTPS2PH", ps2ph()),
     ];

@@ -28,12 +28,15 @@ fn rendered(program: &architectura_core::SemProgram) -> String {
 
 #[test]
 fn all_string_routes_resolve_to_the_checked_in_generated_streams() {
+    // Slot counts are the compiler's allocation now that the source pins none:
+    // SCAS's non-REP arm no longer reuses the REP head's slots, and CMPS's
+    // non-REP arm reuses slots whose values are dead.
     for (mnemonic, routed, generated, slots) in [
         ("MOVS", &programs::MOVS, &generated_string_ops::MOVS, 13),
         ("STOS", &programs::STOS, &generated_string_ops::STOS, 10),
         ("LODS", &programs::LODS, &generated_string_ops::LODS, 11),
-        ("SCAS", &programs::SCAS, &generated_string_ops::SCAS, 9),
-        ("CMPS", &programs::CMPS, &generated_string_ops::CMPS, 19),
+        ("SCAS", &programs::SCAS, &generated_string_ops::SCAS, 12),
+        ("CMPS", &programs::CMPS, &generated_string_ops::CMPS, 14),
     ] {
         // Without this the stream comparison below would be an identity check on
         // one object, and would hold no matter what either side contained.

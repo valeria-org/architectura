@@ -3,7 +3,10 @@
 //! These routes reproduce the former `pack_body!`, `pack_sse!`, and
 //! `pack_avx!` streams from `archsem-x86/src/programs.rs`. The expected
 //! programs below intentionally spell out every `MicroOpRef`, including the
-//! 14-slot allocation (15 for the EVEX-broadcast VPACK{SS,US}DW routes), lane mapping, signed bounds, and terminal write form.
+//! 14-slot allocation (15 for the EVEX-broadcast VPACK{SS,US}DW routes), lane
+//! mapping, signed bounds, and terminal write form. Slots follow the compiler's
+//! lowest-free-slot allocation, so a broadcast route's scalar takes slot 1 and
+//! every later slot moves up by one.
 
 use std::path::PathBuf;
 
@@ -25,6 +28,8 @@ fn leak(expr: ImmExprRef<'static>) -> &'static ImmExprRef<'static> {
     Box::leak(Box::new(expr))
 }
 
+/// `$shift` moves every slot but the first source (slot 0) up: 1 for the
+/// EVEX-broadcast routes, whose scalar claims slot 1 first, otherwise 0.
 macro_rules! pack_body {
     (
         $in_eb:expr,
@@ -34,11 +39,12 @@ macro_rules! pack_body {
         $log2half:expr,
         $operand_mask:expr,
         $lower_bound:expr,
-        $upper_bound:expr
+        $upper_bound:expr,
+        $shift:expr
     ) => {
         [
             MicroOpRef::VExtract {
-                dst: 3,
+                dst: 3 + $shift,
                 vec: 0,
                 lane: ImmExprRef::Add(
                     leak(ImmExprRef::Shr(
@@ -59,8 +65,8 @@ macro_rules! pack_body {
                 elem_bits: ImmExprRef::Lit($in_eb),
             },
             MicroOpRef::VExtract {
-                dst: 4,
-                vec: 1,
+                dst: 4 + $shift,
+                vec: 1 + $shift,
                 lane: ImmExprRef::Add(
                     leak(ImmExprRef::Shr(
                         leak(ImmExprRef::Sub(
@@ -80,7 +86,7 @@ macro_rules! pack_body {
                 elem_bits: ImmExprRef::Lit($in_eb),
             },
             MicroOpRef::Const {
-                dst: 5,
+                dst: 5 + $shift,
                 val: ImmExprRef::Xor(
                     leak(ImmExprRef::Shr(
                         leak(ImmExprRef::And(
@@ -94,44 +100,44 @@ macro_rules! pack_body {
                 w: ImmExprRef::Lit(1),
             },
             MicroOpRef::Select {
-                dst: 6,
-                cond: 5,
-                a: 3,
-                b: 4,
+                dst: 6 + $shift,
+                cond: 5 + $shift,
+                a: 3 + $shift,
+                b: 4 + $shift,
             },
             MicroOpRef::Cmp {
-                dst: 8,
+                dst: 8 + $shift,
                 op: CmpOp::SGt,
-                a: 6,
-                b: 7,
+                a: 6 + $shift,
+                b: 7 + $shift,
             },
             MicroOpRef::Select {
-                dst: 9,
-                cond: 8,
-                a: 7,
-                b: 6,
+                dst: 9 + $shift,
+                cond: 8 + $shift,
+                a: 7 + $shift,
+                b: 6 + $shift,
             },
             MicroOpRef::Cmp {
-                dst: 11,
+                dst: 11 + $shift,
                 op: CmpOp::SLt,
-                a: 9,
-                b: 10,
+                a: 9 + $shift,
+                b: 10 + $shift,
             },
             MicroOpRef::Select {
-                dst: 12,
-                cond: 11,
-                a: 10,
-                b: 9,
+                dst: 12 + $shift,
+                cond: 11 + $shift,
+                a: 10 + $shift,
+                b: 9 + $shift,
             },
             MicroOpRef::Trunc {
-                dst: 13,
-                a: 12,
+                dst: 13 + $shift,
+                a: 12 + $shift,
                 w: ImmExprRef::Lit($out_eb),
             },
             MicroOpRef::VInsert {
-                dst: 2,
-                vec: 2,
-                elem: 13,
+                dst: 2 + $shift,
+                vec: 2 + $shift,
+                elem: 13 + $shift,
                 lane: ImmExprRef::Lane,
             },
         ]
@@ -175,7 +181,8 @@ fn pack_sse(request: PackShape) -> String {
         log2half,
         operand_mask,
         lower_bound,
-        upper_bound
+        upper_bound,
+        0
     );
     let ops = [
         MicroOpRef::ReadOp {
@@ -228,7 +235,8 @@ struct PackAvxShape {
     lower_bound: i64,
     upper_bound: i64,
     /// EVEX `{1toN}` routes (VPACK{SS,US}DW) read the rm source through a
-    /// `has_broadcast` split that needs a fifteenth slot for the scalar.
+    /// `has_broadcast` split that needs a fifteenth slot for the scalar; the
+    /// scalar is allocated first, at slot 1.
     broadcast: bool,
 }
 
@@ -246,6 +254,8 @@ fn pack_avx(request: PackAvxShape) -> String {
         broadcast,
     } = request;
 
+    // The broadcast scalar claims slot 1, shifting every later slot up by one.
+    let shift = u16::from(broadcast);
     let body = pack_body!(
         in_eb,
         out_eb,
@@ -254,27 +264,28 @@ fn pack_avx(request: PackAvxShape) -> String {
         log2half,
         operand_mask,
         lower_bound,
-        upper_bound
+        upper_bound,
+        shift
     );
     let lanes = ImmExprRef::Shr(
         leak(ImmExprRef::OperandWidth(0)),
         leak(ImmExprRef::Lit(log2_out_eb)),
     );
     let plain = [MicroOpRef::ReadOp {
-        dst: 1,
+        dst: 1 + shift,
         op: 2,
         w: ImmExprRef::OperandWidth(0),
     }];
     // EVEX `{1toN}`: one input-width element splat across the input lanes.
     let splat = [
         MicroOpRef::ReadOp {
-            dst: 14,
+            dst: 1,
             op: 2,
             w: ImmExprRef::Lit(in_eb),
         },
         MicroOpRef::VBroadcast {
-            dst: 1,
-            scalar: 14,
+            dst: 2,
+            scalar: 1,
             elem_bits: ImmExprRef::Lit(in_eb),
             lanes: ImmExprRef::Shr(
                 leak(ImmExprRef::OperandWidth(0)),
@@ -302,18 +313,18 @@ fn pack_avx(request: PackAvxShape) -> String {
         },
         src1,
         MicroOpRef::Const {
-            dst: 2,
+            dst: 2 + shift,
             val: ImmExprRef::Lit(0),
             w: ImmExprRef::OperandWidth(0),
         },
         // Lane-independent saturation bounds, hoisted out of the loop.
         MicroOpRef::Const {
-            dst: 7,
+            dst: 7 + shift,
             val: ImmExprRef::Lit(upper_bound),
             w: ImmExprRef::Lit(in_eb),
         },
         MicroOpRef::Const {
-            dst: 10,
+            dst: 10 + shift,
             val: ImmExprRef::Lit(lower_bound),
             w: ImmExprRef::Lit(in_eb),
         },
@@ -323,7 +334,7 @@ fn pack_avx(request: PackAvxShape) -> String {
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 2,
+            src: 2 + shift,
             elem_bits: ImmExprRef::Lit(out_eb),
             lanes,
         },

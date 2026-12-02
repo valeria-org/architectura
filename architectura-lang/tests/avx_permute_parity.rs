@@ -33,100 +33,104 @@ fn lane_mask(log2_lanes: i64) -> ImmExprRef<'static> {
 fn expected_two_source(table_a_op: u8, index_op: u8, elem_bits: i64, log2_lanes: i64) -> String {
     let body = Box::leak(Box::new([
         MicroOpRef::VExtract {
-            dst: 4,
-            vec: 2,
+            dst: 5,
+            vec: 3,
             lane: ImmExprRef::Lane,
             elem_bits: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::BinOp {
-            dst: 6,
+            dst: 7,
             op: BinOp::And,
-            a: 4,
-            b: 5,
+            a: 5,
+            b: 6,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::Zext {
-            dst: 7,
-            a: 6,
-            w: ImmExprRef::OperandWidth(0),
-        },
-        MicroOpRef::BinOp {
-            dst: 9,
-            op: BinOp::Shl,
+            dst: 8,
             a: 7,
-            b: 8,
             w: ImmExprRef::OperandWidth(0),
         },
         MicroOpRef::BinOp {
             dst: 10,
+            op: BinOp::Shl,
+            a: 8,
+            b: 9,
+            w: ImmExprRef::OperandWidth(0),
+        },
+        MicroOpRef::BinOp {
+            dst: 11,
             op: BinOp::LShr,
             a: 0,
-            b: 9,
+            b: 10,
             w: ImmExprRef::OperandWidth(0),
         },
         MicroOpRef::Trunc {
-            dst: 11,
-            a: 10,
+            dst: 12,
+            a: 11,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::BinOp {
-            dst: 12,
+            dst: 13,
             op: BinOp::LShr,
             a: 1,
-            b: 9,
+            b: 10,
             w: ImmExprRef::OperandWidth(0),
         },
         MicroOpRef::Trunc {
-            dst: 13,
-            a: 12,
+            dst: 14,
+            a: 13,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::BinOp {
-            dst: 15,
+            dst: 16,
             op: BinOp::And,
-            a: 4,
-            b: 14,
+            a: 5,
+            b: 15,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::Cmp {
-            dst: 17,
+            dst: 18,
             op: architectura_core::CmpOp::Eq,
-            a: 15,
-            b: 16,
+            a: 16,
+            b: 17,
         },
         MicroOpRef::Select {
-            dst: 18,
-            cond: 17,
-            a: 11,
-            b: 13,
+            dst: 19,
+            cond: 18,
+            a: 12,
+            b: 14,
         },
         MicroOpRef::VInsert {
-            dst: 3,
-            vec: 3,
-            elem: 18,
+            dst: 4,
+            vec: 4,
+            elem: 19,
             lane: ImmExprRef::Lane,
         },
     ]));
     // The D/Q and PS/PD forms take an EVEX embedded broadcast on their r/m
-    // table operand, so that read is a `static if has_broadcast` pair. The B/W
-    // forms share the template and simply never see EVEX.b set.
+    // table operand, so that read is a `read vector operand`: a `static if
+    // has_broadcast` pair whose plain arm reads `elem_bits * lanes` bits. The
+    // B/W forms share the template and simply never see EVEX.b set. The
+    // broadcast scalar is allocated first (slot 2), ahead of the index vector.
     let broadcast_body = Box::leak(Box::new([
         MicroOpRef::ReadOp {
-            dst: 19,
+            dst: 2,
             op: 2,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VBroadcast {
             dst: 1,
-            scalar: 19,
+            scalar: 2,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lanes(log2_lanes),
         },
     ]));
+    let table_bits = ImmExprRef::Lit(elem_bits);
+    let table_lanes = lanes(log2_lanes);
     let plain_body = Box::leak(Box::new([MicroOpRef::ReadOp {
         dst: 1,
         op: 2,
-        w: ImmExprRef::OperandWidth(0),
+        w: ImmExprRef::Mul(&table_bits, &table_lanes),
     }]));
     let ops = Box::leak(Box::new([
         MicroOpRef::ReadOp {
@@ -140,33 +144,33 @@ fn expected_two_source(table_a_op: u8, index_op: u8, elem_bits: i64, log2_lanes:
             els: plain_body,
         },
         MicroOpRef::ReadOp {
-            dst: 2,
+            dst: 3,
             op: index_op,
             w: ImmExprRef::OperandWidth(0),
         },
         MicroOpRef::Const {
-            dst: 3,
+            dst: 4,
             val: ImmExprRef::Lit(0),
             w: ImmExprRef::OperandWidth(0),
         },
         // Lane-independent, so hoisted out of the loop.
         MicroOpRef::Const {
-            dst: 5,
+            dst: 6,
             val: lane_mask(log2_lanes),
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::Const {
-            dst: 8,
+            dst: 9,
             val: ImmExprRef::Lit(log2_lanes),
             w: ImmExprRef::OperandWidth(0),
         },
         MicroOpRef::Const {
-            dst: 14,
+            dst: 15,
             val: lanes(log2_lanes),
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::Const {
-            dst: 16,
+            dst: 17,
             val: ImmExprRef::Lit(0),
             w: ImmExprRef::Lit(elem_bits),
         },
@@ -176,7 +180,7 @@ fn expected_two_source(table_a_op: u8, index_op: u8, elem_bits: i64, log2_lanes:
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 3,
+            src: 4,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lanes(log2_lanes),
         },

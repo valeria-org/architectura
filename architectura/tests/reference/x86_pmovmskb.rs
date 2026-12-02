@@ -247,6 +247,19 @@ fn execute(case: MaskCase, bytes: &[u8]) -> u64 {
     environment
         .set_register(source_register(case), source_value(case, bytes))
         .expect("source value matches the source register width");
+    if case.bank == SourceBank::Mmx {
+        // An MMX instruction first checks FCW/FSW for a pending unmasked x87
+        // exception (#MF) and then mirrors the reset TOP into FSW[13:11]:
+        // start from the FNINIT state, which has none pending.
+        for (cid, value) in [(regmap::FPCW, 0x037f), (regmap::FPSW, 0)] {
+            environment
+                .set_register(
+                    RegisterDesc::physical(cid, regmap::ARCH, 16),
+                    BitVector::from_u64(value, 16).expect("16-bit x87 control word"),
+                )
+                .expect("x87 control words are 16 bits");
+        }
+    }
 
     let mut emitter = ReferenceEmitter::new(&mut environment, ReferenceEmitterConfig::default());
     let mut state = NoState;

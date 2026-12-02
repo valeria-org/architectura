@@ -93,9 +93,11 @@ fn expected_word(word_offset: i64) -> String {
             op: 1,
             w: ImmExprRef::Lit(128),
         },
-        MicroOpRef::ReadOp {
+        // The pass-through words are a copy of the one source read, not a
+        // second read of the operand (a memory source is loaded once).
+        MicroOpRef::Snapshot {
             dst: 1,
-            op: 1,
+            a: 0,
             w: ImmExprRef::Lit(128),
         },
         MicroOpRef::Unroll {

@@ -52,8 +52,11 @@ fn has_mask_read(ops: &[MicroOpRef<'_>]) -> bool {
         .any(|op| matches!(op, MicroOpRef::ReadWriteMask { .. }))
 }
 
+/// The scalar `{k1}{z}` merge/zero split: either a top-level `MaskZeroing`
+/// branch, or one nested in the `HasWriteMask` arm (whose unmasked arm takes
+/// the computed element as is and reads no destination).
 fn has_mask_zeroing_branch(ops: &[MicroOpRef<'_>]) -> bool {
-    ops.iter().any(|op| {
+    let is_split = |op: &MicroOpRef<'_>| {
         matches!(
             op,
             MicroOpRef::StaticIf {
@@ -61,6 +64,17 @@ fn has_mask_zeroing_branch(ops: &[MicroOpRef<'_>]) -> bool {
                 ..
             }
         )
+    };
+    ops.iter().any(|op| {
+        is_split(op)
+            || matches!(
+                op,
+                MicroOpRef::StaticIf {
+                    pred: BuildPred::HasWriteMask,
+                    then,
+                    ..
+                } if then.iter().any(is_split)
+            )
     })
 }
 
@@ -480,9 +494,10 @@ fn all_special_routes_preserve_native_shape_and_opaque_contracts() {
     ] {
         // Two ops and one slot more than the raw classification: the mask
         // destination is zeroing-only, so the result is ANDed with the k1 write
-        // mask before it is written.
+        // mask before it is written. The `read vector operand` broadcast scalar
+        // has its own slot, so the count is five.
         let program = route(&unit, name);
-        assert_eq!(program.program.slot_count(), 4, "{name} slots");
+        assert_eq!(program.program.slot_count(), 5, "{name} slots");
         assert!(
             has_broadcast_branch(program.program.ops()),
             "{name} broadcast"
@@ -498,8 +513,11 @@ fn all_special_routes_preserve_native_shape_and_opaque_contracts() {
         ("VGETEXPSD", "x86.vgetexppd"),
     ] {
         let program = route(&unit, name);
-        assert_eq!(program.program.slot_count(), 19, "{name} slots");
-        assert_eq!(program.program.ops().len(), 10, "{name} op count");
+        // The destination is read only on the merge-masking arm, and the
+        // unmasked arm snapshots the computed element: two ops more, and the
+        // compiler's dense numbering needs fewer slots.
+        assert_eq!(program.program.slot_count(), 14, "{name} slots");
+        assert_eq!(program.program.ops().len(), 12, "{name} op count");
         assert!(has_mask_read(program.program.ops()), "{name} mask read");
         assert!(
             has_mask_zeroing_branch(program.program.ops()),
@@ -517,8 +535,8 @@ fn all_special_routes_preserve_native_shape_and_opaque_contracts() {
         ("VSCALEFSD", "x86.vscalefpd", 64),
     ] {
         let program = route(&unit, name);
-        assert_eq!(program.program.slot_count(), 19, "{name} slots");
-        assert_eq!(program.program.ops().len(), 11, "{name} op count");
+        assert_eq!(program.program.slot_count(), 16, "{name} slots");
+        assert_eq!(program.program.ops().len(), 13, "{name} op count");
         assert!(
             has_mask_zeroing_branch(program.program.ops()),
             "{name} merge/zero"
@@ -541,8 +559,8 @@ fn all_special_routes_preserve_native_shape_and_opaque_contracts() {
         ("VRNDSCALESD", "x86.vrndscalesd", 3),
     ] {
         let program = route(&unit, name);
-        assert_eq!(program.program.slot_count(), 19, "{name} slots");
-        assert_eq!(program.program.ops().len(), 11, "{name} op count");
+        assert_eq!(program.program.slot_count(), 15, "{name} slots");
+        assert_eq!(program.program.ops().len(), 13, "{name} op count");
         assert!(
             has_mask_zeroing_branch(program.program.ops()),
             "{name} merge/zero"
@@ -562,12 +580,12 @@ fn all_special_routes_preserve_native_shape_and_opaque_contracts() {
     }
 
     for (name, identity, slots, op_count) in [
-        ("VRANGESS", "x86.vrangeps", 19, 12),
-        ("VRANGESD", "x86.vrangepd", 19, 12),
+        ("VRANGESS", "x86.vrangeps", 16, 14),
+        ("VRANGESD", "x86.vrangepd", 16, 14),
         // Scalar VFIXUPIMM reads DEST lane 0 as a fourth opaque input, since
         // token response 0 returns DEST unchanged for an active lane.
-        ("VFIXUPIMMSS", "x86.vfixupimmss", 20, 13),
-        ("VFIXUPIMMSD", "x86.vfixupimmsd", 20, 13),
+        ("VFIXUPIMMSS", "x86.vfixupimmss", 17, 13),
+        ("VFIXUPIMMSD", "x86.vfixupimmsd", 17, 13),
     ] {
         let program = route(&unit, name);
         assert_eq!(program.program.slot_count(), slots, "{name} slots");

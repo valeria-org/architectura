@@ -3,6 +3,8 @@
 //! The expected streams mirror `vpmov_narrow!` and `vpmov_narrow_sat!` in
 //! `archsem-x86/src/programs.rs`, including the memory/register split,
 //! mask-zeroing merge, per-lane truncation/clamping, and conditional stores.
+//! A register destination only runs the per-lane mask merge when the encoding
+//! carries a write mask; unmasked, every narrowed lane is taken as is.
 
 use std::path::PathBuf;
 
@@ -90,18 +92,10 @@ fn expected_trunc(src_eb: i64, dst_eb: i64, log2_src: i64, dst_bytes: i64) -> St
         },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
-    let mask_zero = [MicroOpRef::Const {
-        dst: 9,
-        val: lit(0),
-        w: lit(dst_eb),
-    }];
-    let mask_merge = [MicroOpRef::VExtract {
-        dst: 9,
-        vec: 4,
-        lane: ImmExprRef::Lane,
-        elem_bits: lit(dst_eb),
-    }];
-    let register_body = [
+    // The register destination is rebuilt in a zeroed full-width accumulator
+    // (slot 9), so the bits above the narrowed lanes are cleared. Under a write
+    // mask each lane selects the narrowed element or its `{z}`/merge fallback.
+    let zeroing_body = [
         MicroOpRef::VExtract {
             dst: 2,
             vec: 1,
@@ -125,36 +119,130 @@ fn expected_trunc(src_eb: i64, dst_eb: i64, log2_src: i64, dst_bytes: i64) -> St
             a: 7,
             w: lit(1),
         },
-        MicroOpRef::StaticIf {
-            pred: BuildPred::MaskZeroing,
-            then: &mask_zero,
-            els: &mask_merge,
-        },
         MicroOpRef::Select {
-            dst: 10,
+            dst: 11,
             cond: 8,
             a: 2,
-            b: 9,
+            b: 10,
         },
         MicroOpRef::VInsert {
-            dst: 1,
-            vec: 1,
-            elem: 10,
+            dst: 9,
+            vec: 9,
+            elem: 11,
             lane: ImmExprRef::Lane,
         },
     ];
-    let register = [
+    let merging_body = [
+        MicroOpRef::VExtract {
+            dst: 2,
+            vec: 1,
+            lane: ImmExprRef::Lane,
+            elem_bits: lit(dst_eb),
+        },
+        MicroOpRef::Const {
+            dst: 6,
+            val: ImmExprRef::Lane,
+            w: lit(64),
+        },
+        MicroOpRef::BinOp {
+            dst: 7,
+            op: BinOp::LShr,
+            a: 5,
+            b: 6,
+            w: lit(64),
+        },
+        MicroOpRef::Trunc {
+            dst: 8,
+            a: 7,
+            w: lit(1),
+        },
+        MicroOpRef::VExtract {
+            dst: 10,
+            vec: 4,
+            lane: ImmExprRef::Lane,
+            elem_bits: lit(dst_eb),
+        },
+        MicroOpRef::Select {
+            dst: 11,
+            cond: 8,
+            a: 2,
+            b: 10,
+        },
+        MicroOpRef::VInsert {
+            dst: 9,
+            vec: 9,
+            elem: 11,
+            lane: ImmExprRef::Lane,
+        },
+    ];
+    let zeroing = [
+        MicroOpRef::Const {
+            dst: 10,
+            val: lit(0),
+            w: lit(dst_eb),
+        },
+        MicroOpRef::Unroll {
+            count,
+            body: &zeroing_body,
+        },
+    ];
+    let merging = [
         MicroOpRef::ReadOp {
             dst: 4,
             op: 0,
             w: operand_width(0),
         },
-        MicroOpRef::ReadWriteMask { dst: 5, w: lit(64) },
         MicroOpRef::Unroll {
             count,
-            body: &register_body,
+            body: &merging_body,
         },
-        MicroOpRef::WriteOp { op: 0, src: 1 },
+    ];
+    let masked = [
+        MicroOpRef::ReadWriteMask { dst: 5, w: lit(64) },
+        MicroOpRef::Const {
+            dst: 9,
+            val: lit(0),
+            w: operand_width(0),
+        },
+        MicroOpRef::StaticIf {
+            pred: BuildPred::MaskZeroing,
+            then: &zeroing,
+            els: &merging,
+        },
+        MicroOpRef::WriteOp { op: 0, src: 9 },
+    ];
+    let unmasked_body = [
+        MicroOpRef::VExtract {
+            dst: 12,
+            vec: 1,
+            lane: ImmExprRef::Lane,
+            elem_bits: lit(dst_eb),
+        },
+        MicroOpRef::VInsert {
+            dst: 9,
+            vec: 9,
+            elem: 12,
+            lane: ImmExprRef::Lane,
+        },
+    ];
+    let unmasked = [
+        MicroOpRef::Const {
+            dst: 9,
+            val: lit(0),
+            w: operand_width(0),
+        },
+        MicroOpRef::Unroll {
+            count,
+            body: &unmasked_body,
+        },
+        MicroOpRef::WriteOp { op: 0, src: 9 },
+    ];
+    let register = [
+        MicroOpRef::StaticIf {
+            pred: BuildPred::HasWriteMask,
+            then: &masked,
+            els: &unmasked,
+        },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
     let ops = [
@@ -179,7 +267,7 @@ fn expected_trunc(src_eb: i64, dst_eb: i64, log2_src: i64, dst_bytes: i64) -> St
             els: &register,
         },
     ];
-    format!("{}", display_sem_program(&SemProgramRef::new(11, &ops)))
+    format!("{}", display_sem_program(&SemProgramRef::new(13, &ops)))
 }
 
 fn expected_sat(
@@ -199,38 +287,38 @@ fn expected_sat(
     let count = lane_count(log2_src);
     let body = [
         MicroOpRef::VExtract {
-            dst: 2,
+            dst: 4,
             vec: 0,
             lane: ImmExprRef::Lane,
             elem_bits: lit(src_eb),
         },
         MicroOpRef::Cmp {
-            dst: 3,
+            dst: 5,
             op: hi_cmp,
-            a: 2,
-            b: 6,
-        },
-        MicroOpRef::Select {
-            dst: 4,
-            cond: 3,
-            a: 6,
+            a: 4,
             b: 2,
         },
+        MicroOpRef::Select {
+            dst: 6,
+            cond: 5,
+            a: 2,
+            b: 4,
+        },
         MicroOpRef::Cmp {
-            dst: 3,
+            dst: 5,
             op: lo_cmp,
-            a: 4,
-            b: 7,
+            a: 6,
+            b: 3,
         },
         MicroOpRef::Select {
-            dst: 5,
-            cond: 3,
-            a: 7,
-            b: 4,
+            dst: 7,
+            cond: 5,
+            a: 3,
+            b: 6,
         },
         MicroOpRef::Trunc {
             dst: 8,
-            a: 5,
+            a: 7,
             w: lit(dst_eb),
         },
         MicroOpRef::VInsert {
@@ -242,30 +330,30 @@ fn expected_sat(
     ];
     let memory_body = [
         MicroOpRef::Const {
-            dst: 3,
+            dst: 5,
             val: ImmExprRef::Lane,
             w: lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 4,
+            dst: 6,
             op: BinOp::LShr,
-            a: 2,
-            b: 3,
+            a: 4,
+            b: 5,
             w: lit(64),
         },
         MicroOpRef::Trunc {
-            dst: 5,
-            a: 4,
+            dst: 7,
+            a: 6,
             w: lit(1),
         },
         MicroOpRef::VExtract {
-            dst: 6,
+            dst: 2,
             vec: 1,
             lane: ImmExprRef::Lane,
             elem_bits: lit(dst_eb),
         },
         MicroOpRef::Const {
-            dst: 7,
+            dst: 3,
             val: lane_offset(dst_bytes),
             w: ImmExprRef::AddrWidth,
         },
@@ -273,36 +361,28 @@ fn expected_sat(
             dst: 8,
             op: BinOp::Add,
             a: 0,
-            b: 7,
+            b: 3,
             w: ImmExprRef::AddrWidth,
         },
         MicroOpRef::StoreCond {
             addr: 8,
-            src: 6,
-            cond: 5,
+            src: 2,
+            cond: 7,
         },
     ];
     let memory = [
         MicroOpRef::EffAddr { dst: 0, op: 0 },
-        MicroOpRef::ReadWriteMask { dst: 2, w: lit(64) },
+        MicroOpRef::ReadWriteMask { dst: 4, w: lit(64) },
         MicroOpRef::Unroll {
             count,
             body: &memory_body,
         },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
-    let mask_zero = [MicroOpRef::Const {
-        dst: 14,
-        val: lit(0),
-        w: lit(dst_eb),
-    }];
-    let mask_merge = [MicroOpRef::VExtract {
-        dst: 14,
-        vec: 9,
-        lane: ImmExprRef::Lane,
-        elem_bits: lit(dst_eb),
-    }];
-    let register_body = [
+    // The saturated lanes already sit in a zeroed full-width result (slot 1).
+    // Only a write-masked encoding rewrites each lane as the saturated element
+    // or its `{z}`/merge fallback; unmasked, the result is written as is.
+    let zeroing_body = [
         MicroOpRef::VExtract {
             dst: 8,
             vec: 1,
@@ -310,53 +390,113 @@ fn expected_sat(
             elem_bits: lit(dst_eb),
         },
         MicroOpRef::Const {
-            dst: 11,
+            dst: 10,
             val: ImmExprRef::Lane,
             w: lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 12,
+            dst: 11,
             op: BinOp::LShr,
-            a: 10,
-            b: 11,
+            a: 9,
+            b: 10,
             w: lit(64),
         },
         MicroOpRef::Trunc {
-            dst: 13,
-            a: 12,
+            dst: 12,
+            a: 11,
             w: lit(1),
         },
-        MicroOpRef::StaticIf {
-            pred: BuildPred::MaskZeroing,
-            then: &mask_zero,
-            els: &mask_merge,
-        },
         MicroOpRef::Select {
-            dst: 15,
-            cond: 13,
+            dst: 14,
+            cond: 12,
             a: 8,
-            b: 14,
+            b: 13,
         },
         MicroOpRef::VInsert {
             dst: 1,
             vec: 1,
-            elem: 15,
+            elem: 14,
             lane: ImmExprRef::Lane,
         },
     ];
-    let register = [
-        MicroOpRef::ReadOp {
-            dst: 9,
-            op: 0,
-            w: operand_width(0),
+    let merging_body = [
+        MicroOpRef::VExtract {
+            dst: 8,
+            vec: 1,
+            lane: ImmExprRef::Lane,
+            elem_bits: lit(dst_eb),
         },
-        MicroOpRef::ReadWriteMask {
+        MicroOpRef::Const {
             dst: 10,
+            val: ImmExprRef::Lane,
             w: lit(64),
+        },
+        MicroOpRef::BinOp {
+            dst: 11,
+            op: BinOp::LShr,
+            a: 9,
+            b: 10,
+            w: lit(64),
+        },
+        MicroOpRef::Trunc {
+            dst: 12,
+            a: 11,
+            w: lit(1),
+        },
+        MicroOpRef::VExtract {
+            dst: 13,
+            vec: 15,
+            lane: ImmExprRef::Lane,
+            elem_bits: lit(dst_eb),
+        },
+        MicroOpRef::Select {
+            dst: 14,
+            cond: 12,
+            a: 8,
+            b: 13,
+        },
+        MicroOpRef::VInsert {
+            dst: 1,
+            vec: 1,
+            elem: 14,
+            lane: ImmExprRef::Lane,
+        },
+    ];
+    let zeroing = [
+        MicroOpRef::Const {
+            dst: 13,
+            val: lit(0),
+            w: lit(dst_eb),
         },
         MicroOpRef::Unroll {
             count,
-            body: &register_body,
+            body: &zeroing_body,
+        },
+    ];
+    let merging = [
+        MicroOpRef::ReadOp {
+            dst: 15,
+            op: 0,
+            w: operand_width(0),
+        },
+        MicroOpRef::Unroll {
+            count,
+            body: &merging_body,
+        },
+    ];
+    let masked = [
+        MicroOpRef::ReadWriteMask { dst: 9, w: lit(64) },
+        MicroOpRef::StaticIf {
+            pred: BuildPred::MaskZeroing,
+            then: &zeroing,
+            els: &merging,
+        },
+    ];
+    let register = [
+        MicroOpRef::StaticIf {
+            pred: BuildPred::HasWriteMask,
+            then: &masked,
+            els: &[],
         },
         MicroOpRef::WriteOp { op: 0, src: 1 },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
@@ -373,12 +513,12 @@ fn expected_sat(
             w: operand_width(0),
         },
         MicroOpRef::Const {
-            dst: 6,
+            dst: 2,
             val: lit(hi),
             w: lit(src_eb),
         },
         MicroOpRef::Const {
-            dst: 7,
+            dst: 3,
             val: lit(lo),
             w: lit(src_eb),
         },
@@ -452,7 +592,7 @@ fn every_route_matches_the_handwritten_narrowing_stream() {
         assert_route(
             &unit,
             route,
-            11,
+            13,
             3,
             expected_trunc(src_eb, dst_eb, log2_src, dst_bytes),
         );

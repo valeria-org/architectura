@@ -2,7 +2,8 @@
 //!
 //! XADD is generated from `architectura/semantics/x86/xadd.asem`; this test keeps the
 //! checked-in module and its exact three-slot micro-op stream aligned with the
-//! address-safe memory writes and same-register alias ordering.
+//! address-safe memory writes and same-register alias ordering. Flags are
+//! emitted after both writes, so a faulting memory write commits no flags.
 
 use std::path::PathBuf;
 
@@ -35,13 +36,6 @@ fn xadd() -> String {
             b: 1,
             w: ImmExprRef::DstWidth,
         },
-        MicroOpRef::EmitFlags {
-            kind: architectura_core::ArithKind::Add,
-            result: 2,
-            a: 0,
-            b: 1,
-            w: ImmExprRef::DstWidth,
-        },
         MicroOpRef::StaticIf {
             pred: BuildPred::OperandIsMemory(0),
             then: &[
@@ -52,6 +46,13 @@ fn xadd() -> String {
                 MicroOpRef::WriteOp { op: 1, src: 0 },
                 MicroOpRef::WriteOp { op: 0, src: 2 },
             ],
+        },
+        MicroOpRef::EmitFlags {
+            kind: architectura_core::ArithKind::Add,
+            result: 2,
+            a: 0,
+            b: 1,
+            w: ImmExprRef::DstWidth,
         },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];

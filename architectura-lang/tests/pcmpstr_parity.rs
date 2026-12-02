@@ -90,22 +90,26 @@ fn all_routes_preserve_the_handwritten_phase_machine_shape() {
     // here too.
     assert_eq!(unit.programs.len(), 12);
 
-    for name in [
-        "PCMPESTRI",
-        "PCMPESTRM",
-        "PCMPISTRI",
-        "PCMPISTRM",
-        "VPCMPESTRI",
-        "VPCMPESTRM",
-        "VPCMPISTRI",
-        "VPCMPISTRM",
-        "PCMPESTRI64",
-        "PCMPESTRM64",
-        "VPCMPESTRI64",
-        "VPCMPESTRM64",
+    // Slot counts and numbers are the compiler's allocation now that the
+    // source pins none (the predecessor pinned 64 slots); the streams are the
+    // pinned predecessor's renumbered. Each `V` mask route adds the zero for
+    // the XMM0 upper-bit write and each `64` route its 64-bit lane constant.
+    for (name, slots) in [
+        ("PCMPESTRI", 48),
+        ("PCMPESTRM", 47),
+        ("PCMPISTRI", 48),
+        ("PCMPISTRM", 47),
+        ("VPCMPESTRI", 48),
+        ("VPCMPESTRM", 48),
+        ("VPCMPISTRI", 48),
+        ("VPCMPISTRM", 48),
+        ("PCMPESTRI64", 49),
+        ("PCMPESTRM64", 48),
+        ("VPCMPESTRI64", 49),
+        ("VPCMPESTRM64", 49),
     ] {
         let program = route(&unit, name).program.as_program();
-        assert_eq!(program.n_slots, 64, "{name}: slot count");
+        assert_eq!(program.n_slots, slots, "{name}: slot count");
         // The STRI routes lead with two constants and the STRM routes with
         // one: `v7` only ever fed the index-writing output phase, so the mask
         // forms no longer materialize it.
@@ -135,7 +139,7 @@ fn all_routes_preserve_the_handwritten_phase_machine_shape() {
         assert!(matches!(
             program.ops[2],
             MicroOpRef::Const {
-                dst: 6,
+                dst: 2,
                 val: ImmExprRef::Lit(1),
                 w: ImmExprRef::Lit(32)
             }
@@ -144,12 +148,14 @@ fn all_routes_preserve_the_handwritten_phase_machine_shape() {
             assert!(matches!(
                 program.ops[3],
                 MicroOpRef::Const {
-                    dst: 7,
+                    dst: 3,
                     val: ImmExprRef::Lit(0),
                     w: ImmExprRef::Lit(32)
                 }
             ));
         }
+        // The validity phase starts at the first slot after those constants.
+        let first_phase_slot = if family.ends_with('I') { 4 } else { 3 };
         for offset in 0..5 {
             assert!(matches!(
                 program.ops[base + offset],
@@ -167,17 +173,17 @@ fn all_routes_preserve_the_handwritten_phase_machine_shape() {
         if family.starts_with("PCMPESTR") {
             assert!(matches!(
                 validity.first(),
-                Some(MicroOpRef::ReadReg { dst: 20, reg: RegRef::Named(reg), .. })
-                    if reg.cid == 0
+                Some(MicroOpRef::ReadReg { dst, reg: RegRef::Named(reg), .. })
+                    if reg.cid == 0 && *dst == first_phase_slot
             ));
         } else {
             assert!(matches!(
                 validity.first(),
                 Some(MicroOpRef::Const {
-                    dst: 2,
+                    dst,
                     val: ImmExprRef::Lit(0),
                     w: ImmExprRef::Lit(32)
-                })
+                }) if *dst == first_phase_slot
             ));
         }
 
@@ -191,7 +197,10 @@ fn all_routes_preserve_the_handwritten_phase_machine_shape() {
         let output = phase(&program.ops[base + 3]);
         if family.ends_with('I') {
             assert_eq!(output.len(), 6, "{name}: STRI output body");
-            assert!(matches!(output[0], MicroOpRef::Cmp { dst: 20, .. }));
+            // The index compare reuses a validity-phase slot that is dead by
+            // the output phase.
+            let index_slot = if family.starts_with("PCMPESTR") { 4 } else { 6 };
+            assert!(matches!(output[0], MicroOpRef::Cmp { dst, .. } if dst == index_slot));
             assert!(matches!(
                 output.last(),
                 Some(MicroOpRef::WriteReg { reg: RegRef::Named(reg), w: ImmExprRef::Lit(64), .. })

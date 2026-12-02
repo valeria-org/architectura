@@ -5,7 +5,8 @@
 //! qword-lane extraction, 52-bit masking, widening multiplication, the
 //! LUQ/HUQ shift, truncation, masked accumulation, lane insertion, and the
 //! final masked write. The EVEX `m64bcst` multiplicand is a `has_broadcast`
-//! arm that splats one qword through the added slot 15.
+//! arm that splats one qword; with the compiler's lowest-free-slot allocation
+//! its scalar is slot 2 and the multiplicand vector slot 3.
 
 use std::path::PathBuf;
 
@@ -23,92 +24,92 @@ fn repo_root() -> PathBuf {
 fn vpmadd52(shift: i64) -> String {
     let body = [
         MicroOpRef::VExtract {
-            dst: 4,
+            dst: 5,
             vec: 0,
             lane: ImmExprRef::Lane,
             elem_bits: ImmExprRef::Lit(64),
         },
         MicroOpRef::VExtract {
-            dst: 5,
+            dst: 6,
             vec: 1,
             lane: ImmExprRef::Lane,
             elem_bits: ImmExprRef::Lit(64),
         },
         MicroOpRef::VExtract {
-            dst: 6,
-            vec: 2,
+            dst: 7,
+            vec: 3,
             lane: ImmExprRef::Lane,
             elem_bits: ImmExprRef::Lit(64),
-        },
-        MicroOpRef::BinOp {
-            dst: 8,
-            op: BinOp::And,
-            a: 5,
-            b: 7,
-            w: ImmExprRef::Lit(64),
         },
         MicroOpRef::BinOp {
             dst: 9,
             op: BinOp::And,
             a: 6,
-            b: 7,
+            b: 8,
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::BinOp {
             dst: 10,
-            op: BinOp::MulWideU,
-            a: 8,
-            b: 9,
+            op: BinOp::And,
+            a: 7,
+            b: 8,
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 12,
+            dst: 11,
+            op: BinOp::MulWideU,
+            a: 9,
+            b: 10,
+            w: ImmExprRef::Lit(64),
+        },
+        MicroOpRef::BinOp {
+            dst: 13,
             op: BinOp::LShr,
-            a: 10,
-            b: 11,
+            a: 11,
+            b: 12,
             w: ImmExprRef::Lit(128),
         },
         MicroOpRef::Trunc {
-            dst: 13,
-            a: 12,
-            w: ImmExprRef::Lit(64),
-        },
-        MicroOpRef::BinOp {
             dst: 14,
-            op: BinOp::And,
             a: 13,
-            b: 7,
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 4,
+            dst: 15,
+            op: BinOp::And,
+            a: 14,
+            b: 8,
+            w: ImmExprRef::Lit(64),
+        },
+        MicroOpRef::BinOp {
+            dst: 5,
             op: BinOp::Add,
-            a: 4,
-            b: 14,
+            a: 5,
+            b: 15,
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::VInsert {
-            dst: 3,
-            vec: 3,
-            elem: 4,
+            dst: 4,
+            vec: 4,
+            elem: 5,
             lane: ImmExprRef::Lane,
         },
     ];
     let broadcast = [
         MicroOpRef::ReadOp {
-            dst: 15,
+            dst: 2,
             op: 2,
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::VBroadcast {
-            dst: 2,
-            scalar: 15,
+            dst: 3,
+            scalar: 2,
             elem_bits: ImmExprRef::Lit(64),
             lanes: ImmExprRef::Shr(&ImmExprRef::OperandWidth(0), &ImmExprRef::Lit(6)),
         },
     ];
     let full = [MicroOpRef::ReadOp {
-        dst: 2,
+        dst: 3,
         op: 2,
         w: ImmExprRef::OperandWidth(0),
     }];
@@ -129,17 +130,17 @@ fn vpmadd52(shift: i64) -> String {
             els: &full,
         },
         MicroOpRef::Const {
-            dst: 3,
+            dst: 4,
             val: ImmExprRef::Lit(0),
             w: ImmExprRef::OperandWidth(0),
         },
         MicroOpRef::Const {
-            dst: 7,
+            dst: 8,
             val: ImmExprRef::Lit(4_503_599_627_370_495),
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::Const {
-            dst: 11,
+            dst: 12,
             val: ImmExprRef::Lit(shift),
             w: ImmExprRef::Lit(128),
         },
@@ -149,7 +150,7 @@ fn vpmadd52(shift: i64) -> String {
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 3,
+            src: 4,
             elem_bits: ImmExprRef::Lit(64),
             lanes: ImmExprRef::Shr(&ImmExprRef::OperandWidth(0), &ImmExprRef::Lit(6)),
         },

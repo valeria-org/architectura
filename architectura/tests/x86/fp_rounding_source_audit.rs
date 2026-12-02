@@ -23,7 +23,9 @@
 //! admits `{er}` is encoded with a static rounding mode, decoded and resolved
 //! exactly as lifting resolves it, and the program path that instruction takes
 //! must round by the encoded RC: each rounding FP micro-op names
-//! `RoundSrc::Embedded`, each opaque intrinsic receives the
+//! `RoundSrc::Embedded` — or `RoundSrc::EmbeddedWithControlReg(MXCSR)`, which
+//! rounds by the same encoded RC while MXCSR.DAZ/FTZ, which `{er}` does not
+//! override, keep governing the operation — each opaque intrinsic receives the
 //! `embedded_rounding` selector through a `rounding_control` input, and —
 //! since `{er}` implies SAE — nothing on the path writes MXCSR.
 
@@ -318,6 +320,9 @@ impl ErPath<'_> {
         }
         match round {
             RoundSrc::Embedded => {}
+            // `{er}` overrides only MXCSR.RC; DAZ and FTZ still apply, so
+            // naming MXCSR alongside the embedded RC is the precise contract.
+            RoundSrc::EmbeddedWithControlReg(register) if register.cid == regmap::MXCSR => {}
             RoundSrc::Static(_) => {
                 match EXACT_STATIC_ROUNDING
                     .iter()

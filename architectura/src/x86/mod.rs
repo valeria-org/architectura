@@ -3957,13 +3957,11 @@ mod iced_tests {
                 vec![(frame, linear_bits(stack), slot)],
                 "{bytes:02x?}"
             );
+            // The frame-pointer load precedes both register writes
+            // (fault-before-commit), so RSP is written once, at the end.
             assert_eq!(
                 recorded_register_writes(&rec),
-                vec![
-                    (regmap::RSP, stack),
-                    (regmap::RBP, slot),
-                    (regmap::RSP, stack)
-                ],
+                vec![(regmap::RBP, slot), (regmap::RSP, stack)],
                 "{bytes:02x?}"
             );
             assert_eq!(
@@ -5128,6 +5126,10 @@ mod iced_tests {
             assert!(writes
                 .iter()
                 .any(|r| r.id.cid == regmap::X87_TOP && r.bits == 3));
+            // FSW[13:11] mirrors the reset TOP.
+            assert!(writes
+                .iter()
+                .any(|r| r.id.cid == regmap::FPSW && r.bits == 16));
             assert!(writes.iter().all(|r| r.id.role != RegisterRole::Flag));
             assert!(!writes.iter().any(|r| regmap::is_mmx(*r)));
             if bytes[1] != 0x7e && !(bytes[0] == 0x48 && bytes[2] == 0x7e) {
@@ -5139,7 +5141,8 @@ mod iced_tests {
                 );
             }
         }
-        // EMMS empties the tag word and resets TOP while preserving data registers.
+        // EMMS empties the tag word and resets TOP (mirrored into FSW[13:11])
+        // while preserving data registers.
         for mode in [REAL16, PROT32, LONG64] {
             let (_, r) = lift_bytes_in_mode(&[0x0f, 0x77], mode);
             let writes: Vec<_> = r
@@ -5154,7 +5157,8 @@ mod iced_tests {
                 writes,
                 vec![
                     architectura_core::RegisterDesc::physical(regmap::FPTW, regmap::ARCH, 16),
-                    architectura_core::RegisterDesc::physical(regmap::X87_TOP, regmap::ARCH, 3)
+                    architectura_core::RegisterDesc::physical(regmap::X87_TOP, regmap::ARCH, 3),
+                    architectura_core::RegisterDesc::physical(regmap::FPSW, regmap::ARCH, 16)
                 ]
             );
         }
@@ -5253,7 +5257,8 @@ mod iced_tests {
         // An MMX encoding never borrows the 128-bit XMM program sharing its
         // mnemonic (the fuzzer once found `Paddq_mm_mmm64` doing that): every
         // form below writes physical x87 Rn at 80 bits, tags all registers
-        // valid and resets TOP, and never names an XMM or MMX-bank register.
+        // valid and resets TOP (and FSW[13:11] with it), and never names an
+        // XMM or MMX-bank register.
         let cases: &[(&[u8], &str)] = &[
             (&[0x0f, 0xfc, 0xc1], "PADDB"),
             (&[0x0f, 0xd4, 0xc1], "PADDQ"),
@@ -5310,13 +5315,20 @@ mod iced_tests {
             assert!(writes
                 .iter()
                 .any(|w| w.id.cid == regmap::X87_TOP && w.bits == 3));
+            assert!(
+                writes
+                    .iter()
+                    .any(|w| w.id.cid == regmap::FPSW && w.bits == 16),
+                "{mnemonic} mirrors TOP into FSW: {writes:?}"
+            );
             assert!(!writes.iter().any(|w| regmap::is_mmx(*w)), "{mnemonic}");
             assert!(
                 !writes.iter().any(|w| w.bits > 80),
                 "{mnemonic} must not write a 128-bit value"
             );
         }
-        // FEMMS is EMMS (AMD64 APM Vol. 5).
+        // FEMMS is EMMS (AMD64 APM Vol. 5): tags emptied, TOP and FSW[13:11]
+        // updated together.
         let (_, r) = lift_bytes(&[0x0f, 0x0e]);
         let writes: Vec<_> = r
             .actions
@@ -5330,7 +5342,8 @@ mod iced_tests {
             writes,
             vec![
                 architectura_core::RegisterDesc::physical(regmap::FPTW, regmap::ARCH, 16),
-                architectura_core::RegisterDesc::physical(regmap::X87_TOP, regmap::ARCH, 3)
+                architectura_core::RegisterDesc::physical(regmap::X87_TOP, regmap::ARCH, 3),
+                architectura_core::RegisterDesc::physical(regmap::FPSW, regmap::ARCH, 16)
             ]
         );
         // The SSE2 XMM form of a shared mnemonic keeps its own program.

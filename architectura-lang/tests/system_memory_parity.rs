@@ -8,7 +8,7 @@ use architectura_core::{
     MayFaultPolicy, MemoryAccessClass, MemoryEndian, MemoryEventKind, MemoryOrdering,
     MemoryVolatility, ObservableFacets, OpaqueAddressSpace, OpaqueBitWidth, OpaqueControlBehavior,
     OpaqueFaultBehavior, OpaqueIntrinsic, OpaqueMemoryBehavior, OpaqueReasonCode, OpaqueValueRef,
-    ResourceLimits, SemanticCoverage, ValidationEvidence,
+    RegisterDesc, RegisterId, ResourceLimits, SemanticCoverage, ValidationEvidence,
 };
 
 const CANONICAL_ROUTES: &[&str] = &[
@@ -140,10 +140,35 @@ fn opaque<'a>(
 ///
 /// The cache-maintenance ops genuinely touch no register, so they keep the empty
 /// list.
+///
+/// XRSTOR (revision 1) enumerates instead: every cell of the legacy-mode
+/// xstate components this register model represents (x87, MXCSR, VEC0-7, the
+/// opmasks, CET) is a conservative clobber, so a restore no longer claims GPRs,
+/// segment state, control registers or flags. The VEC8-31 and AMX tile cells
+/// that only exist in 64-bit mode are `x86.xrstor.long_state`'s.
 fn assert_registers(descriptor: &OpaqueIntrinsic, identity: &str) {
     use architectura_core::{OpaqueRegisterEffectKind, OpaqueRegisterTarget};
 
-    let restores = matches!(identity, "x86.xrstor" | "x86.xrstors");
+    if identity == "x86.xrstor" {
+        let targets = clobbered_targets(descriptor);
+        let expected = std::iter::once(system_slice(512, 32))
+            .chain((256..264).map(|vec| physical_slice(vec, 512)));
+        for target in expected {
+            assert!(
+                targets.contains(&target),
+                "{identity} must clobber {target:?}"
+            );
+        }
+        assert!(
+            targets.iter().all(|target| {
+                matches!(target, OpaqueRegisterTarget::Slice(desc)
+                    if !(0..16).any(|gpr| desc.id == RegisterId::physical(gpr, 0)))
+            }),
+            "{identity} names its xstate cells, never an aggregate or a GPR: {targets:?}"
+        );
+        return;
+    }
+    let restores = identity == "x86.xrstors";
     let saves = matches!(
         identity,
         "x86.xsave" | "x86.xsavec" | "x86.xsaveopt" | "x86.xsaves"
@@ -169,14 +194,49 @@ fn assert_registers(descriptor: &OpaqueIntrinsic, identity: &str) {
     );
 }
 
+fn physical_slice(cid: u32, bits: u16) -> architectura_core::OpaqueRegisterTarget {
+    architectura_core::OpaqueRegisterTarget::Slice(RegisterDesc {
+        id: RegisterId::physical(cid, 0),
+        bits,
+    })
+}
+
+fn system_slice(cid: u32, bits: u16) -> architectura_core::OpaqueRegisterTarget {
+    architectura_core::OpaqueRegisterTarget::Slice(RegisterDesc {
+        id: RegisterId::system(cid, 0),
+        bits,
+    })
+}
+
+/// The targets of `descriptor`'s register effects, each a conservative clobber.
+fn clobbered_targets(descriptor: &OpaqueIntrinsic) -> Vec<architectura_core::OpaqueRegisterTarget> {
+    descriptor
+        .registers
+        .iter()
+        .inspect(|effect| {
+            assert_eq!(
+                effect.effect,
+                architectura_core::OpaqueRegisterEffectKind::ConservativeClobber
+            );
+        })
+        .map(|effect| effect.target)
+        .collect()
+}
+
+/// XRSTOR's contract changed after release (revision 1): besides enumerating
+/// its register cells it names the SDM's XRSTOR exceptions instead of
+/// `faults: unknown`.
+const XRSTOR_FAULTS: &[&str] = &["#GP", "#PF", "#SS", "#NM", "#UD"];
+
 fn assert_common_descriptor(
     descriptor: &OpaqueIntrinsic,
     identity: &str,
     input_roles: &[architectura_core::OpaqueInputRole],
     facets: ObservableFacets,
 ) {
+    let xrstor = identity == "x86.xrstor";
     assert_eq!(descriptor.identity.name, identity);
-    assert_eq!(descriptor.identity.revision, 0);
+    assert_eq!(descriptor.identity.revision, u32::from(xrstor));
     assert_eq!(descriptor.reason, OpaqueReasonCode::ExternalEnvironment);
     assert_eq!(
         descriptor
@@ -189,7 +249,18 @@ fn assert_common_descriptor(
     assert!(descriptor.outputs.is_empty());
     assert_registers(descriptor, identity);
     assert!(descriptor.volatile);
-    assert!(matches!(descriptor.faults, OpaqueFaultBehavior::Unknown));
+    match &descriptor.faults {
+        OpaqueFaultBehavior::May(faults) if xrstor => {
+            let names: Vec<&str> = faults
+                .iter()
+                .map(|fault| fault.kind.name.as_str())
+                .collect();
+            assert_eq!(names, XRSTOR_FAULTS, "{identity} faults");
+            assert!(faults.iter().all(|fault| fault.condition.is_none()));
+        }
+        OpaqueFaultBehavior::Unknown if !xrstor => {}
+        other => panic!("{identity} has unexpected fault behavior {other:?}"),
+    }
     assert_eq!(descriptor.control, OpaqueControlBehavior::FallThrough);
     assert_eq!(
         descriptor.fidelity.coverage,
@@ -364,6 +435,49 @@ fn extended_state_streams_preserve_mask_slots_and_event_shapes() {
             MemoryVolatility::AddressDependent,
             MemoryOrdering::Unordered,
         );
-        assert_fallthrough(&ops[4]);
+        let tail = if route_name == "XRSTOR" {
+            assert_xrstor_long_state(&ops[4]);
+            5
+        } else {
+            4
+        };
+        assert_fallthrough(&ops[tail]);
+        assert_eq!(ops.len(), tail + 1, "{route_name} stream length");
     }
+}
+
+/// XRSTOR's 64-bit-only state (VEC8-31 and the AMX tiles) is a second boundary
+/// behind a `long_mode` split, so legacy-mode XRSTOR does not claim registers
+/// it cannot address. It takes the two state-selector halves and touches no
+/// memory: the image read is `x86.xrstor`'s event.
+fn assert_xrstor_long_state(op: &MicroOpRef<'_>) {
+    let MicroOpRef::StaticIf {
+        pred: architectura_core::vm::BuildPred::LongMode,
+        then: [state],
+        els: [],
+    } = op
+    else {
+        panic!("expected XRSTOR's long_mode state boundary, got {op:?}");
+    };
+    let descriptor = opaque(state, &[], &[1, 2], ImmExprRef::Lit(1), &[32, 32]);
+    assert_eq!(descriptor.identity.name, "x86.xrstor.long_state");
+    assert_eq!(descriptor.identity.revision, 0);
+    assert_eq!(
+        descriptor
+            .inputs
+            .iter()
+            .map(|input| input.role)
+            .collect::<Vec<_>>(),
+        [architectura_core::OpaqueInputRole::StateSelector; 2]
+    );
+    assert!(descriptor.outputs.is_empty());
+    assert!(matches!(descriptor.memory, OpaqueMemoryBehavior::None));
+    assert!(matches!(descriptor.faults, OpaqueFaultBehavior::None));
+    assert_eq!(descriptor.control, OpaqueControlBehavior::FallThrough);
+    assert!(descriptor.volatile);
+    let expected: Vec<_> = (264..288)
+        .map(|vec| physical_slice(vec, 512))
+        .chain((152..160).map(|tile| physical_slice(tile, 8192)))
+        .collect();
+    assert_eq!(clobbered_targets(&descriptor), expected);
 }

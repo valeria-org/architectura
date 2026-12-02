@@ -334,16 +334,18 @@ fn dbp_shuffled_byte(j: i64) -> Expr {
     )
 }
 
+/// Slot 4 is the shuffled-dword scratch reused for each extracted SRC1 byte,
+/// and slot 5 the per-word SAD accumulator (lowest-free-slot allocation).
 fn expected_dbp_body() -> &'static [MicroOpRef<'static>] {
     let mut body = vec![MicroOpRef::Const {
-        dst: 4,
+        dst: 5,
         val: lit(0),
         w: lit(16),
     }];
     for j in 0..4 {
         body.extend([
             MicroOpRef::VExtract {
-                dst: 5,
+                dst: 4,
                 vec: 0,
                 lane: dbp_source1_byte(j),
                 elem_bits: lit(8),
@@ -357,7 +359,7 @@ fn expected_dbp_body() -> &'static [MicroOpRef<'static>] {
             MicroOpRef::BinOp {
                 dst: 7,
                 op: BinOp::SubSatU,
-                a: 5,
+                a: 4,
                 b: 6,
                 w: lit(8),
             },
@@ -365,7 +367,7 @@ fn expected_dbp_body() -> &'static [MicroOpRef<'static>] {
                 dst: 8,
                 op: BinOp::SubSatU,
                 a: 6,
-                b: 5,
+                b: 4,
                 w: lit(8),
             },
             MicroOpRef::BinOp {
@@ -381,9 +383,9 @@ fn expected_dbp_body() -> &'static [MicroOpRef<'static>] {
                 w: lit(16),
             },
             MicroOpRef::BinOp {
-                dst: 4,
+                dst: 5,
                 op: BinOp::Add,
-                a: 4,
+                a: 5,
                 b: 10,
                 w: lit(16),
             },
@@ -392,7 +394,7 @@ fn expected_dbp_body() -> &'static [MicroOpRef<'static>] {
     body.push(MicroOpRef::VInsert {
         dst: 3,
         vec: 3,
-        elem: 4,
+        elem: 5,
         lane: lane(),
     });
     leak_ops(body)
@@ -401,7 +403,7 @@ fn expected_dbp_body() -> &'static [MicroOpRef<'static>] {
 fn expected_vdbpsadbw() -> String {
     let shuffled_body = leak_ops(vec![
         MicroOpRef::VExtract {
-            dst: 5,
+            dst: 4,
             vec: 1,
             lane: dbp_source_dword(),
             elem_bits: lit(32),
@@ -409,7 +411,7 @@ fn expected_vdbpsadbw() -> String {
         MicroOpRef::VInsert {
             dst: 2,
             vec: 2,
-            elem: 5,
+            elem: 4,
             lane: lane(),
         },
     ]);

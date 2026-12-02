@@ -1,10 +1,18 @@
 //! Golden-trace differential of every x87 arithmetic, compare, load, store and
-//! control route (`archsem-x86/semantics/x87_exact.asem`) through the reference
-//! interpreter.
+//! control route (`architectura/semantics/x86/x87_exact.asem`) through the
+//! reference interpreter.
 //!
-//! The traces were recorded from the hand-written exact provider the routes
-//! replaced (`x87_exact.rs` with its soft-float `x87_float.rs`) before it was
-//! deleted, so a mismatch is a behaviour change of the generated routes.
+//! The traces were first recorded from the hand-written exact provider the
+//! routes replaced (`x87_exact.rs` with its soft-float `x87_float.rs`), then
+//! re-recorded from the routes where they deliberately diverge from it:
+//! FSTCW/FSTSW/FLDCW/FCLEX (and their no-wait forms) and FFREE(P) keep
+//! C0..C3 (FFREE clears C1) instead of drawing the SDM's "undefined" bits as
+//! unspecified choices; FPREM/FPREM1 keep C0/C3 when no remainder is computed
+//! (NaN, unsupported, stack fault) instead of publishing quotient bits of
+//! the non-finite division; FXAM classifies an empty ST(0) as empty whatever
+//! stale denormal it holds; and FLD m32fp/m64fp of a denormal that also
+//! overflows the stack reports only IE/SF, not DE (SDM Vol. 1 §4.9.2
+//! priority). Any other mismatch is a behaviour change of the routes.
 //!
 //! Every x87 iced `Code` the default decoder (or its Cyrix / old-FPU
 //! personality) maps to an x87 row is one representative per execution mode

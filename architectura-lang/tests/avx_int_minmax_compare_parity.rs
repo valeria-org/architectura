@@ -6,7 +6,9 @@
 //! lane-by-lane extraction/compare/selection or compare/sign-extension, a
 //! masked writeback, and fallthrough. The compare routes wrap that vector
 //! stream in an `operand_width(0) >= 128` branch whose else arm is the EVEX
-//! compare-into-mask (`k` destination) stream.
+//! compare-into-mask (`k` destination) stream. Slots follow the compiler's
+//! lowest-free-slot allocation: the broadcast scalar takes slot 1, the second
+//! source slot 2, and the result/accumulator reuses slot 1.
 
 use std::path::PathBuf;
 
@@ -30,19 +32,19 @@ fn lanes(log2_lanes: i64) -> ImmExprRef<'static> {
 fn source_select(elem_bits: i64, log2_lanes: i64) -> MicroOpRef<'static> {
     let then_body = Box::leak(Box::new([
         MicroOpRef::ReadOp {
-            dst: 2,
+            dst: 1,
             op: 2,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VBroadcast {
-            dst: 1,
-            scalar: 2,
+            dst: 2,
+            scalar: 1,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lanes(log2_lanes),
         },
     ]));
     let else_body = Box::leak(Box::new([MicroOpRef::ReadOp {
-        dst: 1,
+        dst: 2,
         op: 2,
         w: ImmExprRef::OperandWidth(0),
     }]));
@@ -65,22 +67,22 @@ fn expected_minmax(op: BinOp, elem_bits: i64, log2_lanes: i64) -> String {
         // One packed min/max, where this used to be a per-lane
         // extract/extract/cmp/select/insert unroll.
         MicroOpRef::VecBinOp {
-            dst: 2,
+            dst: 1,
             op,
             a: 0,
-            b: 1,
+            b: 2,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lanes(log2_lanes),
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 2,
+            src: 1,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lanes(log2_lanes),
         },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ]));
-    format!("{}", display_sem_program(&SemProgramRef::new(7, ops)))
+    format!("{}", display_sem_program(&SemProgramRef::new(3, ops)))
 }
 
 fn expected_compare(cmp: CmpOp, elem_bits: i64, log2_lanes: i64) -> String {
@@ -94,7 +96,7 @@ fn expected_compare(cmp: CmpOp, elem_bits: i64, log2_lanes: i64) -> String {
         },
         MicroOpRef::VExtract {
             dst: 4,
-            vec: 1,
+            vec: 2,
             lane: ImmExprRef::Lane,
             elem_bits: ImmExprRef::Lit(elem_bits),
         },
@@ -110,8 +112,8 @@ fn expected_compare(cmp: CmpOp, elem_bits: i64, log2_lanes: i64) -> String {
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VInsert {
-            dst: 2,
-            vec: 2,
+            dst: 1,
+            vec: 1,
             elem: 6,
             lane: ImmExprRef::Lane,
         },
@@ -124,7 +126,7 @@ fn expected_compare(cmp: CmpOp, elem_bits: i64, log2_lanes: i64) -> String {
         },
         source,
         MicroOpRef::Const {
-            dst: 2,
+            dst: 1,
             val: ImmExprRef::Lit(0),
             w: ImmExprRef::OperandWidth(0),
         },
@@ -134,7 +136,7 @@ fn expected_compare(cmp: CmpOp, elem_bits: i64, log2_lanes: i64) -> String {
         },
         MicroOpRef::WriteMasked {
             op: 0,
-            src: 2,
+            src: 1,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: lanes(log2_lanes),
         },
@@ -149,19 +151,19 @@ fn expected_compare(cmp: CmpOp, elem_bits: i64, log2_lanes: i64) -> String {
     let source_lanes = || ImmExprRef::Shr(&source_width, &log2);
     let broadcast_arm = [
         MicroOpRef::ReadOp {
-            dst: 2,
+            dst: 1,
             op: 2,
             w: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::VBroadcast {
-            dst: 1,
-            scalar: 2,
+            dst: 2,
+            scalar: 1,
             elem_bits: ImmExprRef::Lit(elem_bits),
             lanes: source_lanes(),
         },
     ];
     let full_arm = [MicroOpRef::ReadOp {
-        dst: 1,
+        dst: 2,
         op: 2,
         w: ImmExprRef::OperandWidth(1),
     }];
@@ -174,7 +176,7 @@ fn expected_compare(cmp: CmpOp, elem_bits: i64, log2_lanes: i64) -> String {
         },
         MicroOpRef::VExtract {
             dst: 4,
-            vec: 1,
+            vec: 2,
             lane: ImmExprRef::Lane,
             elem_bits: ImmExprRef::Lit(elem_bits),
         },
@@ -202,9 +204,9 @@ fn expected_compare(cmp: CmpOp, elem_bits: i64, log2_lanes: i64) -> String {
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 2,
+            dst: 1,
             op: BinOp::Or,
-            a: 2,
+            a: 1,
             b: 10,
             w: ImmExprRef::Lit(64),
         },
@@ -221,7 +223,7 @@ fn expected_compare(cmp: CmpOp, elem_bits: i64, log2_lanes: i64) -> String {
             els: &full_arm,
         },
         MicroOpRef::Const {
-            dst: 2,
+            dst: 1,
             val: ImmExprRef::Lit(0),
             w: ImmExprRef::Lit(64),
         },
@@ -234,13 +236,13 @@ fn expected_compare(cmp: CmpOp, elem_bits: i64, log2_lanes: i64) -> String {
             w: ImmExprRef::Lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 2,
+            dst: 1,
             op: BinOp::And,
-            a: 2,
+            a: 1,
             b: 11,
             w: ImmExprRef::Lit(64),
         },
-        MicroOpRef::WriteOp { op: 0, src: 2 },
+        MicroOpRef::WriteOp { op: 0, src: 1 },
     ];
     let ops = [
         MicroOpRef::StaticIf {
@@ -306,7 +308,8 @@ fn every_route_preserves_its_exact_stream() {
             .iter()
             .find(|program| program.route == route)
             .unwrap_or_else(|| panic!("{route} present"));
-        assert_eq!(program.program.slot_count(), 7, "{route} n_slots");
+        // Three slots: the packed op leaves no per-lane scratch to number.
+        assert_eq!(program.program.slot_count(), 3, "{route} n_slots");
         // Five, down from six: the lane unroll is now a single packed op.
         assert_eq!(program.program.ops().len(), 5, "{route} op count");
         assert_eq!(
