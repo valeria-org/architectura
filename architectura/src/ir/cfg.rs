@@ -334,7 +334,7 @@ fn offset_target_value(target: &mut CfgTarget, offset: usize) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "x86"))]
 mod tests {
     use architectura_core::{ControlEffect, IrEmitter};
 

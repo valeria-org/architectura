@@ -888,7 +888,7 @@ fn scan_block<E>(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "x86"))]
 mod tests {
     use architectura_core::{
         AddrSpace, AtomicAccess, AtomicDomain, AtomicOp, AtomicScope, AtomicUnit, Atomicity,

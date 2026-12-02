@@ -181,7 +181,7 @@ pub use transaction::{
     ExceptionalMemoryState, MemoryEffectSite, MemoryMutation, MemoryMutationKind,
 };
 
-#[cfg(all(test, feature = "x86", feature = "record"))]
+#[cfg(all(test, feature = "x86"))]
 pub(crate) fn test_memory_request(data_width_bits: u16) -> architectura_core::MemoryAccessRequest {
     architectura_core::MemoryAccessRequest::new(
         architectura_core::AddrSpace::Data,
@@ -192,7 +192,7 @@ pub(crate) fn test_memory_request(data_width_bits: u16) -> architectura_core::Me
     )
 }
 
-#[cfg(all(test, feature = "x86", feature = "record"))]
+#[cfg(all(test, feature = "x86"))]
 pub(crate) fn test_decode_edge() -> architectura_core::MaterializedDecodeEdge {
     test_decode_edge_with(
         architectura_core::DecodeTransitionIntent::Preserve,
@@ -201,7 +201,7 @@ pub(crate) fn test_decode_edge() -> architectura_core::MaterializedDecodeEdge {
     )
 }
 
-#[cfg(all(test, feature = "x86", feature = "record"))]
+#[cfg(all(test, feature = "x86"))]
 pub(crate) fn test_decode_edge_with(
     intent: architectura_core::DecodeTransitionIntent,
     direct_target: Option<u64>,
@@ -228,7 +228,7 @@ pub(crate) fn test_decode_edge_with(
     .0
 }
 
-#[cfg(all(test, feature = "x86", feature = "record"))]
+#[cfg(all(test, feature = "x86"))]
 pub(crate) fn test_cfg_block(block: BlockId) -> CfgTarget {
     CfgTarget::Block {
         block,
@@ -236,7 +236,7 @@ pub(crate) fn test_cfg_block(block: BlockId) -> CfgTarget {
     }
 }
 
-#[cfg(all(test, feature = "x86", feature = "record"))]
+#[cfg(all(test, feature = "x86"))]
 pub(crate) fn test_cfg_direct(va: u64) -> CfgTarget {
     CfgTarget::Direct {
         va,

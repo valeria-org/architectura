@@ -1090,7 +1090,7 @@ fn map_control<V: Clone>(
         })
 }
 
-#[cfg(all(test, feature = "record"))]
+#[cfg(all(test, feature = "x86", feature = "record"))]
 mod tests {
     use crate::record::{ActionRecorder, RecordedEventKind, SemanticAction};
     use architectura_core::{

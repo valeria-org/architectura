@@ -1433,7 +1433,7 @@ fn fallback_rank(reason: MemoryDependencyFallbackReason) -> u8 {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "x86"))]
 mod tests {
     use architectura_core::{
         AddrSpace, ControlEffect, IrEmitter, MemoryBitPattern, MemoryEndian, RegisterDesc,

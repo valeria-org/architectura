@@ -370,7 +370,7 @@ const fn edge_origin_rank(origin: EdgeOrigin) -> u8 {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "x86"))]
 mod tests {
     use architectura_core::{BinOp, CmpOp, ControlEffect, IrEmitter, RegisterDesc, Target};
 

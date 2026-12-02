@@ -2269,7 +2269,7 @@ fn rewrite_control(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "x86"))]
 mod rewrite_api_tests {
     use architectura_core::{
         BinOp, ChoiceDomain, ChoiceKey, ChoiceKind, ChoiceScope, ChoiceTemplate, CmpOp,

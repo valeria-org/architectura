@@ -907,7 +907,7 @@ fn dependency_cycle(count: usize, endpoints: &[(Option<usize>, usize)]) -> bool 
     visited != count
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "x86"))]
 mod tests {
     use architectura_core::{
         AtomicAccess, AtomicDomain, AtomicOp, AtomicScope, AtomicUnit, Atomicity, BinOp, CmpOp,

@@ -1986,7 +1986,7 @@ impl fmt::Display for FunctionError {
 
 impl std::error::Error for FunctionError {}
 
-#[cfg(test)]
+#[cfg(all(test, feature = "x86"))]
 mod instruction_execution_tests {
     use architectura_core::{
         ChoiceDomain, ChoiceKey, ChoiceKind, ChoiceRequest, ChoiceScope, ChoiceTemplate,
@@ -2408,7 +2408,7 @@ mod instruction_execution_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "x86"))]
 mod transactional_tests {
     use architectura_core::{BinOp, ControlEffect, IrEmitter, RegisterDesc};
 
