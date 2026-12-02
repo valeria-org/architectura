@@ -1832,12 +1832,11 @@ impl Raw {
         let right = other.resize(width, signed);
         let count = raw_limb_count(width);
         let mut output = [0; LIMBS];
-        for i in 0..count {
+        for (i, &left_limb) in left.limbs[..count].iter().enumerate() {
             let mut carry = 0_u128;
-            for j in 0..(count - i) {
+            for (j, &right_limb) in right.limbs[..count - i].iter().enumerate() {
                 let slot = i + j;
-                let product =
-                    left.limbs[i] as u128 * right.limbs[j] as u128 + output[slot] as u128 + carry;
+                let product = left_limb as u128 * right_limb as u128 + output[slot] as u128 + carry;
                 output[slot] = product as u64;
                 carry = product >> 64;
             }

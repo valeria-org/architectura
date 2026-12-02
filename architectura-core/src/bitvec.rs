@@ -349,11 +349,11 @@ impl ExactBitVec {
         let right = other.resize(bits, signed);
         let count = limb_count(bits);
         let mut output = [0; LIMBS];
-        for i in 0..count {
+        for (i, &left_limb) in left.limbs[..count].iter().enumerate() {
             let mut carry = 0_u64;
-            for j in 0..(count - i) {
+            for (j, &right_limb) in right.limbs[..count - i].iter().enumerate() {
                 let slot = i + j;
-                let product = left.limbs[i] as u128 * right.limbs[j] as u128;
+                let product = left_limb as u128 * right_limb as u128;
                 let product_low = product as u64;
                 let product_high = (product >> 64) as u64;
                 let (with_output, output_carry) = product_low.overflowing_add(output[slot]);

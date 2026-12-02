@@ -6,16 +6,17 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-homepage.workspace = true
 publish = false
 readme = "README.md"
 
 [dependencies]
 architectura-core.workspace = true
 architectura = { workspace = true, features = ["ir", "simplify", "record", "symex", "x86"] }
-archsem-examples.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+archsem-examples.workspace = true
 
 [[bench]]
 name = "semantics_pipeline"
