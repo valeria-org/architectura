@@ -7,6 +7,9 @@ use architectura_core::{
     MemoryPrivilegePolicy, MemoryVolatility, ResourceLimits, SemProgramBuilder,
 };
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 #[test]
 fn authored_guest_policies_preserve_all_memory_qualifiers_and_guard_kinds() {
     for qualifier in [
@@ -69,9 +72,10 @@ fn authored_guest_policies_preserve_all_memory_qualifiers_and_guard_kinds() {
                 _ => false,
             }));
             let rust = architectura_lang::emit::render_module("policy.asem", &unit).unwrap();
-            assert!(
-                rust.contains("GuestAtomicityPolicy::new(architectura_core::Architecture(1), 19)")
-            );
+            assert!(emitted::contains(
+                &rust,
+                "GuestAtomicityPolicy::new(architectura_core::Architecture(1), 19)"
+            ));
         }
     }
 }
@@ -260,16 +264,20 @@ fn guest_atomicity_and_fixed_groups_survive_portable_programs_and_rust_emission(
         );
         let rust = architectura_lang::emit::render_module("policy.asem", &unit).unwrap();
         if let Atomicity::GuestDefined { group, .. } = atomicity {
-            assert!(
-                rust.contains("GuestAtomicityPolicy::new(architectura_core::Architecture(1), 19)")
-            );
-            assert!(rust.contains("Atomicity::GuestDefined"));
+            assert!(emitted::contains(
+                &rust,
+                "GuestAtomicityPolicy::new(architectura_core::Architecture(1), 19)"
+            ));
+            assert!(emitted::contains(&rust, "Atomicity::GuestDefined"));
             if group.is_none() {
-                assert!(rust.contains("group: None"));
+                assert!(emitted::contains(&rust, "group: None"));
             }
         }
         if !matches!(atomicity, Atomicity::GuestDefined { group: None, .. }) {
-            assert!(rust.contains("AtomicGroupId(41), member_index: 1, member_count: 2"));
+            assert!(emitted::contains(
+                &rust,
+                "AtomicGroupId(41), member_index: 1, member_count: 2"
+            ));
         }
     }
 }

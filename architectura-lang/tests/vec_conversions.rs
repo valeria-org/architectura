@@ -6,6 +6,9 @@ use architectura_core::vm::MicroOpRef::*;
 use architectura_core::{display_sem_program, SemProgram};
 use architectura_lang::ast::{Item, MetaExpr, Rvalue, Signedness, Stmt};
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const SOURCE: &str = r#"
 language asem 1.0;
 module test.vec_conversions;
@@ -204,7 +207,10 @@ fn rust_emission_names_the_exact_core_micro_ops_and_signedness() {
         "VecFpToInt { dst: 1, a: 0, elem_bits: Lit(32), lanes: Lit(4), signed: true }",
         "VecFpToInt { dst: 1, a: 0, elem_bits: Lit(32), lanes: Lit(4), signed: false }",
     ] {
-        assert!(rust.contains(expected), "missing `{expected}` in:\n{rust}");
+        assert!(
+            emitted::contains(&rust, expected),
+            "missing `{expected}` in:\n{rust}"
+        );
     }
 }
 

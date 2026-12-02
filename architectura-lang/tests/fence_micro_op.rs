@@ -6,6 +6,9 @@ use architectura_core::{
 };
 use architectura_lang::ast::{FenceRequestKind, Item, Stmt};
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const SOURCE: &str = r#"
 language asem 1.0;
 module test.fence;
@@ -132,7 +135,7 @@ fn rust_emission_preserves_the_exact_fence_request() {
         .unwrap_or_else(|d| panic!("must emit Rust:\n{}", d.render()));
     let expected = "Fence { request: architectura_core::vm::FenceSpec::Explicit(architectura_core::FenceRequest::new(architectura_core::FenceKind::Memory, architectura_core::MemoryOrdering::Acquire, architectura_core::FenceScope::System, architectura_core::FenceDomain::FullSystem, architectura_core::FenceAccess::Reads, architectura_core::FenceCompletion::CompleteAccesses)) },";
 
-    assert!(rust.contains(expected), "{rust}");
+    assert!(emitted::contains(&rust, expected), "{rust}");
 }
 
 #[test]
@@ -141,7 +144,7 @@ fn rust_emission_preserves_the_combined_fence_kind() {
         .unwrap_or_else(|d| panic!("must emit Rust:\n{}", d.render()));
     let expected = "Fence { request: architectura_core::vm::FenceSpec::Explicit(architectura_core::FenceRequest::new(architectura_core::FenceKind::Combined, architectura_core::MemoryOrdering::Acquire, architectura_core::FenceScope::System, architectura_core::FenceDomain::FullSystem, architectura_core::FenceAccess::Reads, architectura_core::FenceCompletion::CompleteAccesses)) },";
 
-    assert!(rust.contains(expected), "{rust}");
+    assert!(emitted::contains(&rust, expected), "{rust}");
 }
 
 #[test]

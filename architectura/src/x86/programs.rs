@@ -30,13 +30,8 @@ mod generated_push_pop_all_programs {
     include!(concat!(env!("OUT_DIR"), "/x86/push_pop_all_programs.rs"));
 }
 
-// PUSHF/POPF stack-image semantics are generated from `semantics/x86/flags_stack.asem`.
-// Every `#[path]` module below is emitted by archsemc and compared back
-// byte-for-byte by `archsemc build --check`. rustfmt would otherwise recurse
-// into them through these declarations and reflow tables it does not own,
-// putting the formatter and the generator in permanent disagreement. The skip
-// has to sit here rather than in the generated header: `#![rustfmt::skip]` as
-// an inner attribute is still unstable (`custom_inner_attributes`).
+// Every `generated_*` module below includes the Rust that `build.rs` renders
+// from `semantics/x86/*.asem` into `OUT_DIR`.
 #[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
 mod generated_opmask_programs {
     include!(concat!(env!("OUT_DIR"), "/x86/opmask_programs.rs"));
@@ -631,6 +626,7 @@ mod generated_vector_broadcast_programs {
     ));
 }
 
+// PUSHF/POPF stack-image semantics are generated from `semantics/x86/flags_stack.asem`.
 #[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
 mod generated_flags_stack_programs {
     include!(concat!(env!("OUT_DIR"), "/x86/flags_stack_programs.rs"));

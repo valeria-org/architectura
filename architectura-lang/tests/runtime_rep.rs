@@ -3,6 +3,9 @@
 use architectura_core::vm::{EffectSpecRef, MicroOpRef};
 use architectura_core::BuildPred;
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const SOURCE: &str = r#"
 language asem 1.0;
 module test.runtime_rep;
@@ -88,21 +91,27 @@ fn rust_emission_uses_private_static_references_and_routes_only_the_root() {
     let rust = architectura_lang::compile_to_rust("runtime-rep.asem", SOURCE)
         .unwrap_or_else(|diagnostics| panic!("must emit:\n{}", diagnostics.render()));
 
-    assert!(rust.contains("static STRING_BODY: SemProgram"), "{rust}");
     assert!(
-        rust.contains("static REP_COMPARE_LATCH: SemProgram"),
+        emitted::contains(&rust, "static STRING_BODY: SemProgram"),
         "{rust}"
     );
     assert!(
-        rust.contains("body: &STRING_BODY, latch: &REP_COMPARE_LATCH"),
+        emitted::contains(&rust, "static REP_COMPARE_LATCH: SemProgram"),
         "{rust}"
     );
     assert!(
-        rust.contains("\"STRING_ROOT\" => Some(&STRING_ROOT)"),
+        emitted::contains(&rust, "body: &STRING_BODY, latch: &REP_COMPARE_LATCH"),
         "{rust}"
     );
-    assert!(!rust.contains("\"STRING_BODY\" =>"), "{rust}");
-    assert!(!rust.contains("\"REP_COMPARE_LATCH\" =>"), "{rust}");
+    assert!(
+        emitted::contains(&rust, "\"STRING_ROOT\" => Some(&STRING_ROOT)"),
+        "{rust}"
+    );
+    assert!(!emitted::contains(&rust, "\"STRING_BODY\" =>"), "{rust}");
+    assert!(
+        !emitted::contains(&rust, "\"REP_COMPARE_LATCH\" =>"),
+        "{rust}"
+    );
 }
 
 #[test]

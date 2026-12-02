@@ -1,5 +1,8 @@
 use architectura_core::vm::MicroOpRef;
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const SOURCE: &str = r#"
 language asem 1.0;
 module x86.residual_contracts;
@@ -39,8 +42,14 @@ fn fixed_immediate_constants_are_parsed_lowered_and_emitted() {
 
     let generated = architectura_lang::compile_to_rust("residual_contracts.asem", SOURCE)
         .expect("source must emit");
-    assert!(generated.contains("FORM_IMMEDIATE_CONSTANT_CATALOG"));
-    assert!(generated.contains("FormImmediateConstantRef { operand: 1, value: 1 }"));
+    assert!(emitted::contains(
+        &generated,
+        "FORM_IMMEDIATE_CONSTANT_CATALOG"
+    ));
+    assert!(emitted::contains(
+        &generated,
+        "FormImmediateConstantRef { operand: 1, value: 1 }"
+    ));
 }
 
 #[test]
@@ -61,5 +70,5 @@ fn decoded_register_write_carries_parent_policy_into_the_core_program() {
     )));
     let generated = architectura_lang::compile_to_rust("residual_contracts.asem", SOURCE)
         .expect("source must emit");
-    assert!(generated.contains("RegRef::DecodedOperand"));
+    assert!(emitted::contains(&generated, "RegRef::DecodedOperand"));
 }

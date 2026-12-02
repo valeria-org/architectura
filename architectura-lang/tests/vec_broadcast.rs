@@ -6,6 +6,9 @@ use architectura_core::vm::MicroOpRef::*;
 use architectura_core::{display_sem_program, SemProgram};
 use architectura_lang::ast::{Item, Rvalue, Stmt};
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const SOURCE: &str = r#"
 language asem 1.0;
 module test.vec_broadcast;
@@ -72,7 +75,10 @@ fn rust_emission_names_exact_vbroadcast_fields() {
     let rust = architectura_lang::compile_to_rust("vec-broadcast.asem", SOURCE)
         .unwrap_or_else(|d| panic!("must emit Rust:\n{}", d.render()));
     assert!(
-        rust.contains("VBroadcast { dst: 1, scalar: 0, elem_bits: Lit(32), lanes: Lit(4) }"),
+        emitted::contains(
+            &rust,
+            "VBroadcast { dst: 1, scalar: 0, elem_bits: Lit(32), lanes: Lit(4) }"
+        ),
         "{rust}"
     );
 }

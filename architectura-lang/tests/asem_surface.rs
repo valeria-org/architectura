@@ -7,6 +7,9 @@ use architectura_core::vm::{ImmExprRef, MicroOpRef};
 use architectura_core::RegRef;
 use architectura_lang::package;
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const SOURCE: &str = r#"
 language asem 1.0;
 module test.surface;
@@ -210,10 +213,16 @@ fn user_tables_and_literals() {
     ));
     let rust = architectura_lang::compile_to_rust("surface.asem", SOURCE).expect("emits");
     assert!(
-        rust.contains("table: &[11, 6, 8, 15, 12, 0, 9, 14, 3, 7, 4, 5, 13, 2, 1, 10]"),
+        emitted::contains(
+            &rust,
+            "table: &[11, 6, 8, 15, 12, 0, 9, 14, 3, 7, 4, 5, 13, 2, 1, 10]"
+        ),
         "{rust}"
     );
-    assert!(rust.contains("StructuredLoad { list: 0, mem: 1, interleave: true, replicate: false }"));
+    assert!(emitted::contains(
+        &rust,
+        "StructuredLoad { list: 0, mem: 1, interleave: true, replicate: false }"
+    ));
 }
 
 #[test]
@@ -313,18 +322,24 @@ program FIRST_STACK_EFFECT route "LEGACY" = raw();
         "pub const COPY: OperandStackEffect = OperandStackEffect::Peek;",
         "pub const STORE: OperandStackEffect = OperandStackEffect::Apply { pops: 2, pushes: 0 };",
     ] {
-        assert!(metadata.contains(declaration), "{declaration}");
+        assert!(emitted::contains(metadata, declaration), "{declaration}");
     }
     // The authored program still owns the former flat constant's name and route.
     assert_eq!(program(&unit, "FIRST_STACK_EFFECT").stack_effect, None);
-    assert!(!metadata.contains("FIRST_STACK_EFFECT"));
-    assert!(rust.contains("pub static FIRST_STACK_EFFECT: SemProgram"));
-    assert!(rust.contains("\"LEGACY\" => Some(&FIRST_STACK_EFFECT)"));
+    assert!(!emitted::contains(metadata, "FIRST_STACK_EFFECT"));
+    assert!(emitted::contains(
+        &rust,
+        "pub static FIRST_STACK_EFFECT: SemProgram"
+    ));
+    assert!(emitted::contains(
+        &rust,
+        "\"LEGACY\" => Some(&FIRST_STACK_EFFECT)"
+    ));
 
     let raw = "language asem 1.0; module test.raw; pattern RAW { finish fallthrough; }";
     let raw_rust =
         architectura_lang::compile_to_rust("raw.asem", raw).expect("renders raw program");
-    assert!(!raw_rust.contains("mod stack_effects"));
+    assert!(!emitted::contains(&raw_rust, "mod stack_effects"));
 }
 
 #[test]

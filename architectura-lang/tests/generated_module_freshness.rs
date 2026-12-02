@@ -8,6 +8,9 @@
 
 use architectura_lang::emit::{module_differences, ModuleSection};
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const SOURCE: &str = r#"
 language asem 1.0;
 module x86.freshness;
@@ -58,7 +61,7 @@ fn a_features_only_form_edit_is_reported_as_a_stale_catalog() {
         "a features-only edit moves the catalog and nothing else"
     );
     assert!(
-        checked_in.contains("\"avx\", "),
+        emitted::contains(&checked_in, "\"avx\", "),
         "the checked-in catalog must carry the pre-edit feature: {checked_in}"
     );
 }

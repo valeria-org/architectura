@@ -12,6 +12,9 @@ use architectura_core::{
     VerifyErrorKind,
 };
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 struct TestInsn;
 impl InsnView for TestInsn {
     fn operand_count(&self) -> usize {
@@ -98,11 +101,11 @@ fn computed_bank_members_resolve_per_lane() {
             .unwrap_or_else(|d| panic!("must compile:\n{}", d.render())),
     ));
     let rust = architectura_lang::compile_to_rust("computed.asem", SOURCE).unwrap();
-    assert!(rust.contains("WriteRegComputed"), "{rust}");
-    assert!(rust.contains("ReadRegComputed"), "{rust}");
-    assert!(rust.contains("WriteRegCondComputed"), "{rust}");
+    assert!(emitted::contains(&rust, "WriteRegComputed"), "{rust}");
+    assert!(emitted::contains(&rust, "ReadRegComputed"), "{rust}");
+    assert!(emitted::contains(&rust, "WriteRegCondComputed"), "{rust}");
     // A constant index still names the register statically.
-    assert!(rust.contains("ReadReg { dst"), "{rust}");
+    assert!(emitted::contains(&rust, "ReadReg { dst"), "{rust}");
 
     let program = unit.programs[0].program.as_program();
     program

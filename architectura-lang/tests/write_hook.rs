@@ -13,6 +13,9 @@ use architectura_core::{
 };
 use std::sync::OnceLock;
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const VECTOR_OVERLAP: &str = r#"
 language asem 1.0;
 module arm64.write_hook_test;
@@ -297,12 +300,13 @@ fn compiled_hook_layout() {
 fn rust_emission_renders_hook_data_and_transformer() {
     let unit = architectura_lang::compile("write_hook_test.asem", VECTOR_OVERLAP).unwrap();
     let module = architectura_lang::emit::render_module("write_hook_test.asem", &unit).unwrap();
-    assert!(module.contains(
+    assert!(emitted::contains(&module,
         "pub static VECTOR_OVERLAP: architectura_core::WriteHookRef<'static> = architectura_core::WriteHookRef {"
     ));
-    assert!(module.contains("list_spill: Some(architectura_core::WriteHookListSpill { first: 9, count: 4, saved: 2, width: 2048 }),"));
-    assert!(module.contains("pub fn vector_overlap(original: &'static SemProgram, insn: &dyn architectura_core::InsnView, mnemonic: &'static str) -> Option<&'static SemProgram> {"));
-    assert!(module.contains(
+    assert!(emitted::contains(&module, "list_spill: Some(architectura_core::WriteHookListSpill { first: 9, count: 4, saved: 2, width: 2048 }),"));
+    assert!(emitted::contains(&module, "pub fn vector_overlap(original: &'static SemProgram, insn: &dyn architectura_core::InsnView, mnemonic: &'static str) -> Option<&'static SemProgram> {"));
+    assert!(emitted::contains(
+        &module,
         "architectura_core::apply_write_hook(&VECTOR_OVERLAP, original, insn, mnemonic)"
     ));
 }

@@ -20,6 +20,9 @@ use architectura_core::{
 };
 use architectura_lang::package;
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const HEADER: &str = "language asem 1.0;\nmodule test.vm_control;\n";
 
 struct EmptyInsn;
@@ -275,17 +278,21 @@ fn fidelity_annotations_lower_to_program_declarations() {
         &format!("{HEADER}register X0 = physical 0 arch 1;\n{FIDELITY_SOURCE}"),
     )
     .unwrap();
-    assert!(
-        rust.contains(".with_fidelity(architectura_core::ProgramFidelity::EXACT_WITH_ERROR_CODES)")
-    );
-    assert!(rust.contains(".with_fidelity(architectura_core::ProgramFidelity::EXACT)"));
-    assert!(rust.contains(
+    assert!(emitted::contains(
+        &rust,
+        ".with_fidelity(architectura_core::ProgramFidelity::EXACT_WITH_ERROR_CODES)"
+    ));
+    assert!(emitted::contains(
+        &rust,
+        ".with_fidelity(architectura_core::ProgramFidelity::EXACT)"
+    ));
+    assert!(emitted::contains(&rust,
         ".with_fidelity(architectura_core::ProgramFidelity::Exact { error_codes: false, reasons: architectura_core::FidelityReasons::from_bits(128) })"
     ));
-    assert!(rust.contains(
+    assert!(emitted::contains(&rust,
         ".with_fidelity(architectura_core::ProgramFidelity::Fixed(architectura_core::SemanticFidelity {"
     ));
-    assert_eq!(rust.matches(".with_fidelity(").count(), 4);
+    assert_eq!(emitted::count(&rust, ".with_fidelity("), 4);
 }
 
 #[test]
@@ -413,7 +420,7 @@ fn call_link_next_instruction_needs_no_link_write() {
     let rust =
         architectura_lang::compile_to_rust("vm_control.asem", &format!("{HEADER}{CALL_SOURCE}"))
             .unwrap();
-    assert!(rust.contains(
+    assert!(emitted::contains(&rust,
         "Return(EffectSpec::CallNextInstruction { target: architectura_core::vm::TargetSpecRef::Indirect(0), timing: architectura_core::LinkTiming::BeforeTransfer }),"
     ));
 
@@ -502,7 +509,7 @@ fn preserved_form_spells_the_pattern_opaque_descriptor() {
     let rust =
         architectura_lang::compile_to_rust("vm_control.asem", &format!("{HEADER}{PAUSE_SOURCE}"))
             .unwrap();
-    assert!(rust.contains(".with_preserved_form();"));
+    assert!(emitted::contains(&rust, ".with_preserved_form();"));
 }
 
 #[test]

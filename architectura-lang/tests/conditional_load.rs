@@ -5,6 +5,9 @@ use architectura_core::vm::ImmExprRef::Lit;
 use architectura_core::vm::MicroOpRef::*;
 use architectura_core::{display_sem_program, SemProgram};
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const SOURCE: &str = r#"
 language asem 1.0;
 module test.conditional_load;
@@ -56,7 +59,10 @@ fn lowers_to_load_cond_with_exact_slots_and_width() {
 fn rust_emitter_renders_load_cond() {
     let rust = architectura_lang::compile_to_rust("conditional_load.asem", SOURCE)
         .expect("conditional load must compile and emit");
-    assert!(rust.contains("LoadCond { dst: 2, addr: 0, cond: 1, w: Lit(128) },"));
+    assert!(emitted::contains(
+        &rust,
+        "LoadCond { dst: 2, addr: 0, cond: 1, w: Lit(128) },"
+    ));
 }
 
 #[test]

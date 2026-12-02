@@ -1,6 +1,9 @@
 use architectura_core::vm::{EffectSpecRef, MicroOpRef, TrapPayloadSpec};
 use architectura_core::TrapImmediateRole;
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const SOURCE: &str = r##"
 language asem 1.0;
 module test.trap_payloads;
@@ -79,16 +82,16 @@ fn trap_payloads_lower_on_unconditional_and_conditional_terminals() {
 #[test]
 fn trap_payloads_emit_the_existing_core_format() {
     let rust = architectura_lang::compile_to_rust("trap_payloads.asem", SOURCE).unwrap();
-    assert!(rust.contains(
+    assert!(emitted::contains(&rust,
         "TrapPayloadSpec::EncodedOperand { role: architectura_core::TrapImmediateRole::Vector, operand: 0, bits: 8 }"
     ));
-    assert!(rust.contains(
+    assert!(emitted::contains(&rust,
         "TrapPayloadSpec::Implicit { role: architectura_core::TrapImmediateRole::Vector, value: 3, bits: 8 }"
     ));
-    assert!(rust.contains(
+    assert!(emitted::contains(&rust,
         "TrapPayloadSpec::Implicit { role: architectura_core::TrapImmediateRole::Vector, value: 4, bits: 8 }"
     ));
-    assert!(rust.contains("TrapPayloadSpec::None"));
+    assert!(emitted::contains(&rust, "TrapPayloadSpec::None"));
 }
 
 #[test]

@@ -6,6 +6,9 @@ use architectura_core::vm::MicroOpRef::*;
 use architectura_core::{display_sem_program, FpOp, RoundSrc, SemProgram};
 use architectura_lang::ast::{Item, RoundSource, Rvalue, Stmt};
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const SOURCE: &str = r#"
 language asem 1.0;
 module test.fp_binop_ex;
@@ -77,7 +80,7 @@ fn lowering_discards_status_and_preserves_embedded_rounding() {
 fn rust_emission_names_the_exact_core_micro_op() {
     let rust = architectura_lang::compile_to_rust("fp-binop-ex.asem", SOURCE)
         .unwrap_or_else(|d| panic!("must emit Rust:\n{}", d.render()));
-    assert!(rust.contains(
+    assert!(emitted::contains(&rust,
         "FpBinOpEx { dst: 2, status: None, op: architectura_core::FpOp::Add, a: 0, b: 1, w: Lit(32), round: architectura_core::RoundSrc::Embedded }"
     ), "unexpected Rust emission:\n{rust}");
 }

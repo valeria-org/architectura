@@ -6,6 +6,9 @@ use architectura_core::vm::MicroOpRef::*;
 use architectura_core::{display_sem_program, SemProgram};
 use architectura_lang::lexer::{lex, TokenKind};
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const SOURCE: &str = include_str!("fixtures/signed_literals.asem");
 
 static EXPECTED: SemProgram = SemProgram::new(
@@ -64,9 +67,15 @@ fn negative_constants_lower_to_exact_literal_micro_ops() {
 fn rust_emission_preserves_negative_lit_syntax() {
     let rust = architectura_lang::compile_to_rust("signed_literals.asem", SOURCE)
         .unwrap_or_else(|diagnostics| panic!("must emit:\n{}", diagnostics.render()));
-    assert!(rust.contains("val: Lit(-128), w: Lit(32)"), "{rust}");
-    assert!(rust.contains("val: Lit(-32768), w: Lit(32)"), "{rust}");
-    assert!(!rust.contains("Sub(&Lit(0)"), "{rust}");
+    assert!(
+        emitted::contains(&rust, "val: Lit(-128), w: Lit(32)"),
+        "{rust}"
+    );
+    assert!(
+        emitted::contains(&rust, "val: Lit(-32768), w: Lit(32)"),
+        "{rust}"
+    );
+    assert!(!emitted::contains(&rust, "Sub(&Lit(0)"), "{rust}");
 }
 
 #[test]

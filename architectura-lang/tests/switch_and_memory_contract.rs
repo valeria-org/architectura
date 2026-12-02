@@ -4,6 +4,9 @@
 use architectura_core::vm::{EffectSpecRef, MicroOpRef};
 use architectura_core::{AddrSpace, MemoryOrdering, MemoryVolatility};
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const SOURCE: &str = r#"
 language asem 1.0;
 module test.extensions;
@@ -79,7 +82,10 @@ pattern STORE {{
             matches!(module.programs[1].program.ops()[2], MicroOpRef::StoreContract { contract, .. } if contract.ordering == ordering)
         );
         let rust = architectura_lang::compile_to_rust("lor.asem", &source).unwrap();
-        assert!(rust.contains(&format!("MemoryOrdering::{ordering:?}")));
+        assert!(emitted::contains(
+            &rust,
+            &format!("MemoryOrdering::{ordering:?}")
+        ));
     }
 }
 
@@ -141,9 +147,10 @@ pattern STORE {{
             assert_eq!(contract.ordering, ordering);
         }
         let generated = architectura_lang::compile_to_rust("permissions.asem", &source).unwrap();
-        assert!(
-            generated.contains("privilege: architectura_core::MemoryPrivilegePolicy::Unprivileged")
-        );
+        assert!(emitted::contains(
+            &generated,
+            "privilege: architectura_core::MemoryPrivilegePolicy::Unprivileged"
+        ));
         assert!(architectura_lang::compile(
             "missing-order.asem",
             &source.replace(qualifier, "unprivileged ordered")
@@ -185,9 +192,9 @@ fn switch_lowers_to_the_core_terminal_with_exact_cases() {
     ));
 
     let rust = architectura_lang::compile_to_rust("extensions.asem", SOURCE).unwrap();
-    assert!(rust.contains("EffectSpec::Switch"), "{rust}");
+    assert!(emitted::contains(&rust, "EffectSpec::Switch"), "{rust}");
     assert!(
-        rust.contains("ControlCaseSpecRef::u64(2, 32, ImmOfOperand(3))"),
+        emitted::contains(&rust, "ControlCaseSpecRef::u64(2, 32, ImmOfOperand(3))"),
         "{rust}"
     );
 }
@@ -239,9 +246,12 @@ fn volatile_accesses_lower_to_contracted_loads_and_stores() {
     assert_eq!(plain.atomicity, architectura_core::Atomicity::NonAtomic);
 
     let rust = architectura_lang::compile_to_rust("extensions.asem", SOURCE).unwrap();
-    assert!(rust.contains("LoadContract {"), "{rust}");
-    assert!(rust.contains("MemoryOrdering::Acquire"), "{rust}");
-    assert!(rust.contains("StoreContract {"), "{rust}");
+    assert!(emitted::contains(&rust, "LoadContract {"), "{rust}");
+    assert!(
+        emitted::contains(&rust, "MemoryOrdering::Acquire"),
+        "{rust}"
+    );
+    assert!(emitted::contains(&rust, "StoreContract {"), "{rust}");
 }
 
 #[test]
@@ -287,7 +297,10 @@ pattern STORE {
         assert_eq!(contract.ordering, ordering);
     }
     let rendered = architectura_lang::compile_to_rust("ordered.asem", source).unwrap();
-    assert!(rendered.contains("OperandRegisterIs { op: 0, id: architectura_core::RegisterId"));
+    assert!(emitted::contains(
+        &rendered,
+        "OperandRegisterIs { op: 0, id: architectura_core::RegisterId"
+    ));
     let ranged_source = source.replace(
         "operand_register_is(0, ZR)",
         "operand_register_in_range(0, ZR, 32)",
@@ -297,8 +310,10 @@ pattern STORE {
         matches!(ranged.programs[0].program.ops()[1], MicroOpRef::StaticIf { pred: architectura_core::BuildPred::OperandRegisterInRange { op: 0, first, count: 32 }, .. } if first == architectura_core::RegisterId::physical(32, 1))
     );
     let ranged_rust = architectura_lang::compile_to_rust("ranged.asem", &ranged_source).unwrap();
-    assert!(ranged_rust
-        .contains("OperandRegisterInRange { op: 0, first: architectura_core::RegisterId"));
+    assert!(emitted::contains(
+        &ranged_rust,
+        "OperandRegisterInRange { op: 0, first: architectura_core::RegisterId"
+    ));
     let overlap_source = source.replace(
         "operand_register_is(0, ZR)",
         "writeback_overlaps_register(0, 1)",
@@ -493,10 +508,10 @@ pattern LOAD {
         architectura_core::Atomicity::GuestDefined { .. }
     ));
     let rust = architectura_lang::compile_to_rust("combined-memory.asem", source).unwrap();
-    assert!(rust.contains("AddrSpace::Io"), "{rust}");
+    assert!(emitted::contains(&rust, "AddrSpace::Io"), "{rust}");
     assert!(
-        rust.contains("MemoryPrivilegePolicy::Unprivileged"),
+        emitted::contains(&rust, "MemoryPrivilegePolicy::Unprivileged"),
         "{rust}"
     );
-    assert!(rust.contains("GuestDefined"), "{rust}");
+    assert!(emitted::contains(&rust, "GuestDefined"), "{rust}");
 }

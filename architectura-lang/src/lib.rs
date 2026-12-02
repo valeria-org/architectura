@@ -4,8 +4,7 @@
 //! files. It parses Asem, type-checks and instantiates typed semantic
 //! templates, lowers each program to the canonical `archsem-core`
 //! [`architectura_core::SemProgramBuilder`] (which runs the authoritative semantic
-//! verifier), and emits verified Rust modules through [`emit`] and
-//! [`rust_builder`].
+//! verifier), and emits verified Rust modules through [`emit`].
 //!
 //! Architecture and VM crates (`archsem-x86`, `archsem-arm64`, `archsem-wasm`,
 //! `archsem-evm`, `archsem-cil`, `archsem-lua`, `archsem-python`) invoke
@@ -31,7 +30,6 @@ pub mod lower;
 #[cfg(feature = "serde")]
 pub mod package;
 pub mod parser;
-pub mod rust_builder;
 pub mod schematic;
 
 /// Compiler options controlling optional static verification passes.

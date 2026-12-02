@@ -6,6 +6,9 @@ use architectura_core::vm::{BuildPred, ImmExprRef, MicroOpRef};
 use architectura_core::{RegRef, RegisterExtendKind, RegisterShiftKind, Segment, SegmentAccess};
 use architectura_lang::package;
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const SOURCE: &str = r##"
 language asem 1.0;
 module test.x86surface;
@@ -186,7 +189,10 @@ fn x86_surface_emits_and_round_trips() {
         "kind: architectura_core::RegisterShiftKind::Lsr",
         "VecShiftVar {",
     ] {
-        assert!(rust.contains(needle), "missing {needle}:\n{rust}");
+        assert!(
+            emitted::contains(&rust, needle),
+            "missing {needle}:\n{rust}"
+        );
     }
     let unit = compile();
     let text = package::encode(&package::build_package(&unit));

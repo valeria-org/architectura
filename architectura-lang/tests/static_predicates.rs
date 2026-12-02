@@ -5,6 +5,9 @@ use architectura_core::vm::MicroOpRef;
 use architectura_core::BuildPred;
 use architectura_lang::ast::{Item, PredExpr, Stmt};
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const SOURCE: &str = r#"
 language asem 1.0;
 module test.static_predicates;
@@ -229,7 +232,10 @@ fn rust_emission_names_the_exact_build_pred_variants() {
         "BuildPred::LongMode",
         "BuildPred::LegacyMode16",
     ] {
-        assert!(rust.contains(expected), "missing `{expected}` in:\n{rust}");
+        assert!(
+            emitted::contains(&rust, expected),
+            "missing `{expected}` in:\n{rust}"
+        );
     }
 }
 
@@ -245,7 +251,10 @@ template test(field: width) {
 program TEST route "TEST" = test(1);
 "#;
     let rust = architectura_lang::compile_to_rust("binding.asem", source).unwrap();
-    assert!(rust.contains("BuildPred::OperandImmBit { op: 2, bit: 5 }"));
+    assert!(emitted::contains(
+        &rust,
+        "BuildPred::OperandImmBit { op: 2, bit: 5 }"
+    ));
 }
 
 #[test]

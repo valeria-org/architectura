@@ -4,6 +4,9 @@ use architectura_core::vm::{EffectSpec, ImmExprRef::Lit, MicroOpRef::*};
 use architectura_core::{display_sem_program, RegisterId, RoundSrc, SemProgram};
 use architectura_lang::ast::{Item, RoundSource, Rvalue, Signedness, Stmt};
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const MXCSR: RegisterId = RegisterId::system(512, 0);
 
 const SOURCE: &str = r#"
@@ -159,7 +162,7 @@ fn rust_emission_names_exact_variants_widths_and_control_register() {
         "FpConvert { dst: 1, status: None, a: 0, from: Lit(32), to: Lit(64) }",
         "FpConvertEx { dst: 1, status: None, a: 0, from: Lit(64), to: Lit(32), round: architectura_core::RoundSrc::ControlReg(architectura_core::RegisterId { cid: 512, arch: 0, offset: 0, role: architectura_core::RegisterRole::System }) }",
     ] {
-        assert!(rust.contains(expected), "missing `{expected}` in:\n{rust}");
+        assert!(emitted::contains(&rust, expected), "missing `{expected}` in:\n{rust}");
     }
 }
 

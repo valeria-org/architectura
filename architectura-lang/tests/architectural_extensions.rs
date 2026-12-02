@@ -10,6 +10,9 @@ use architectura_core::{
 };
 use architectura_lang::ast::{Item, Rvalue, Stmt};
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const ATOMICS: &str = r#"
 language asem 1.0;
 module test.atomics;
@@ -175,32 +178,45 @@ fn rust_emission_includes_atomic_and_progress_metadata() {
     let rust = architectura_lang::compile_to_rust("atomics.asem", ATOMICS)
         .unwrap_or_else(|d| panic!("must emit:\n{}", d.render()));
     assert!(
-        rust.contains("AtomicRmw { dst: 2, op: architectura_core::AtomicOp::UMax"),
+        emitted::contains(
+            &rust,
+            "AtomicRmw { dst: 2, op: architectura_core::AtomicOp::UMax"
+        ),
         "{rust}"
     );
     assert!(
-        rust.contains(
+        emitted::contains(
+            &rust,
             "MemoryOrderingSource::Explicit(architectura_core::MemoryOrdering::AcquireRelease)"
         ),
         "{rust}"
     );
     assert!(
-        rust.contains("CompareExchangeFailureOrderingSource::Instruction"),
+        emitted::contains(&rust, "CompareExchangeFailureOrderingSource::Instruction"),
         "{rust}"
     );
     assert!(
-        rust.contains("ReservationAction::TestAndClear(architectura_core::ReservationId(17))"),
+        emitted::contains(
+            &rust,
+            "ReservationAction::TestAndClear(architectura_core::ReservationId(17))"
+        ),
         "{rust}"
     );
     assert!(
-        rust.contains("Transaction { model: architectura_core::TransactionModel::Progressive }"),
+        emitted::contains(
+            &rust,
+            "Transaction { model: architectura_core::TransactionModel::Progressive }"
+        ),
         "{rust}"
     );
     assert!(
-        rust.contains("Progress { model: architectura_core::ProgressModel::Exact }"),
+        emitted::contains(
+            &rust,
+            "Progress { model: architectura_core::ProgressModel::Exact }"
+        ),
         "{rust}"
     );
-    assert!(rust.contains("Commit,"), "{rust}");
+    assert!(emitted::contains(&rust, "Commit,"), "{rust}");
 }
 
 const CONTROL: &str = r##"
@@ -280,7 +296,10 @@ fn practical_control_terminals_lower_and_emit() {
         "EffectSpec::Trap",
         "EffectSpec::ConditionalTrap",
     ] {
-        assert!(rust.contains(spelling), "missing {spelling}:\n{rust}");
+        assert!(
+            emitted::contains(&rust, spelling),
+            "missing {spelling}:\n{rust}"
+        );
     }
 }
 

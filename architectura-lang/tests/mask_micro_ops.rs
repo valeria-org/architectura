@@ -6,6 +6,9 @@ use architectura_core::vm::MicroOpRef::*;
 use architectura_core::{display_sem_program, SemProgram};
 use architectura_lang::ast::{Item, MetaExpr, Rvalue, Stmt};
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const SOURCE: &str = r#"
 language asem 1.0;
 module x86.masked;
@@ -94,15 +97,18 @@ fn mask_forms_render_to_rust() {
     let rust = architectura_lang::compile_to_rust("masked.asem", SOURCE)
         .unwrap_or_else(|diagnostics| panic!("must emit Rust:\n{}", diagnostics.render()));
     assert!(
-        rust.contains("ReadWriteMask { dst: 1, w: Lit(8) }"),
+        emitted::contains(&rust, "ReadWriteMask { dst: 1, w: Lit(8) }"),
         "{rust}"
     );
     assert!(
-        rust.contains("WriteMasked { op: 0, src: 0, elem_bits: Lit(32), lanes: Lit(4) }"),
+        emitted::contains(
+            &rust,
+            "WriteMasked { op: 0, src: 0, elem_bits: Lit(32), lanes: Lit(4) }"
+        ),
         "{rust}"
     );
     assert!(
-        rust.contains("WriteWriteMask { src: 1, w: Lit(8) }"),
+        emitted::contains(&rust, "WriteWriteMask { src: 1, w: Lit(8) }"),
         "{rust}"
     );
 }

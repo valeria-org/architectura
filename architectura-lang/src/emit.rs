@@ -1,6 +1,8 @@
 //! Back-end: render a verified [`CompiledUnit`] to Rust source.
 //!
-//! Two public entry points share one unified IR-driven renderer:
+//! Items are built as token streams with [`quote!`], parsed by [`syn`] (so the
+//! emitter, not a downstream `rustc`, reports syntactically invalid output),
+//! and printed by [`prettyplease`]. Two public entry points share one renderer:
 //!
 //! * [`render_body`] emits the bare module items (`use` declarations, choice
 //!   keys, hoisted `const OPAQUE_*` descriptors, `SemProgram` statics,
@@ -12,6 +14,7 @@
 //!   files (`archsemc build --emit rust`).
 
 use std::collections::HashMap;
+use std::fmt::Debug;
 
 use architectura_core::vm::{
     CompareExchangeFailureOrderingSource, FenceSpec, ImmExprRef, MemoryOrderingSource, MicroOpRef,
@@ -20,13 +23,11 @@ use architectura_core::vm::{
 use architectura_core::{
     CompoundInstructionSpecRef, CompoundMemberRole, EffectSpecRef, SemanticProgramRevision,
 };
+use proc_macro2::{Ident, Literal, Span, TokenStream};
+use quote::{format_ident, quote, ToTokens};
 
 use crate::ast::RouteKind;
 use crate::lower::{CompiledForm, CompiledProgram, CompiledUnit};
-use crate::rust_builder::{
-    bool_lit, int_lit, none_expr, opt_expr, path, path_variant, ref_expr, some_expr, str_lit, Expr,
-    Ident, MethodChain, RustWriter, SliceExpr, StructExpr, TupleCallExpr, TupleExpr, Visibility,
-};
 
 /// A rendering failure: an operation, expression, or form contract the emitter cannot render.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,103 +137,219 @@ pub fn module_differences(generated: &str, existing: &str) -> Vec<ModuleSection>
 /// suitable for `include!(concat!(env!("OUT_DIR"), "/..."))` inside a module.
 pub fn render_body(unit: &CompiledUnit) -> Result<String, EmitError> {
     let opaque_pool = OpaquePool::collect(unit)?;
-    let mut writer = RustWriter::new();
-
-    writer.use_decl("architectura_core::vm::ImmExprRef::*");
-    writer.use_decl("architectura_core::vm::MicroOpRef::*");
-    writer.use_decl("architectura_core::vm::{CondSrc, EffectSpec, RegRef}");
-    writer.use_decl("architectura_core::SemProgram");
-    writer.blank_line();
+    let mut chunks = vec![quote! {
+        use architectura_core::vm::ImmExprRef::*;
+        use architectura_core::vm::MicroOpRef::*;
+        use architectura_core::vm::{CondSrc, EffectSpec, RegRef};
+        use architectura_core::SemProgram;
+    }];
 
     if !unit.choice_keys.is_empty() {
-        for (name, key) in &unit.choice_keys {
-            let ident = Ident::from_asem(name);
-            let const_name = if ident.stem().ends_with("_KEY") {
-                ident
-            } else {
-                ident.with_suffix("_KEY")
-            };
-            writer.doc_comment(&format!("Correlation key for choice `{name}`."));
-            writer.const_item(Visibility::Pub, &const_name, "u64", &int_lit(*key));
-        }
-        writer.blank_line();
+        let keys = unit.choice_keys.iter().map(|(name, key)| {
+            let mut stem = ident_stem(name);
+            if !stem.ends_with("_KEY") {
+                stem.push_str("_KEY");
+            }
+            let const_name = ident(&stem);
+            let doc = doc(&format!("Correlation key for choice `{name}`."));
+            let key = lit(*key);
+            quote!(#doc pub const #const_name: u64 = #key;)
+        });
+        chunks.push(quote!(#(#keys)*));
     }
 
     for entry in &opaque_pool.entries {
-        writer.doc_comment(&format!(
-            "Opaque intrinsic {}.",
-            str_lit(&entry.identity_name).render()
-        ));
-        writer.const_item(
-            Visibility::Private,
-            &entry.ident,
-            "architectura_core::OpaqueIntrinsicTemplateRef<'static>",
-            &entry.expr,
-        );
-        writer.blank_line();
+        let doc = doc(&format!("Opaque intrinsic {:?}.", entry.identity_name));
+        let OpaqueEntry { ident, tokens, .. } = entry;
+        chunks.push(quote! {
+            #doc
+            const #ident: architectura_core::OpaqueIntrinsicTemplateRef<'static> = #tokens;
+        });
     }
 
     for program in &unit.programs {
-        render_program(&mut writer, program, &unit.program_references, &opaque_pool)?;
+        chunks.push(render_program(
+            program,
+            &unit.program_references,
+            &opaque_pool,
+        )?);
     }
 
-    render_stack_effects(&mut writer, &unit.programs);
+    chunks.extend(render_stack_effects(&unit.programs));
 
-    render_route_resolver(
-        &mut writer,
+    chunks.push(render_route_resolver(
         "Resolve a mnemonic route to its generated program.",
-        "program_for",
+        &format_ident!("program_for"),
         &unit.programs,
         RouteKind::Ordinary,
-    );
+    ));
 
     if unit
         .programs
         .iter()
         .any(|program| program.routed && program.route_kind == RouteKind::Atomic)
     {
-        writer.blank_line();
-        render_route_resolver(
-            &mut writer,
+        chunks.push(render_route_resolver(
             "Resolve an atomic/LOCK-sensitive mnemonic route.",
-            "atomic_program_for",
+            &format_ident!("atomic_program_for"),
             &unit.programs,
             RouteKind::Atomic,
-        );
+        ));
     }
 
     if !unit.forms.is_empty() {
-        render_form_catalog(&mut writer, &unit.forms)?;
+        render_form_catalog(&mut chunks, &unit.forms)?;
     }
 
     for hook in &unit.write_hooks {
         render_write_hook(
-            &mut writer,
+            &mut chunks,
             hook.hook,
             &unit.program_references,
             &opaque_pool,
         )?;
     }
 
-    Ok(writer.finish())
+    unparse(&unit.module, chunks)
 }
 
 /// Render the complete standalone generated Rust module for `unit`.
 pub fn render_module(source_name: &str, unit: &CompiledUnit) -> Result<String, EmitError> {
+    let module_doc = format!(" Generated from `{}` by archsemc.", unit.module);
+    let header = quote! {
+        #![doc = #module_doc]
+        #![allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+    };
     let mut output = provenance_banner(source_name, unit);
-    let mut header = RustWriter::new();
-    header.inner_doc(&format!("Generated from `{}` by archsemc.", unit.module));
-    header.blank_line();
-    header.inner_allow(&[
-        "clippy::all",
-        "unused_imports",
-        "dead_code",
-        "non_upper_case_globals",
-    ]);
-    header.blank_line();
-    output.push_str(&header.finish());
+    output.push_str(&unparse(&unit.module, vec![header])?);
+    output.push('\n');
     output.push_str(&render_body(unit)?);
     Ok(output)
+}
+
+// ─────────────────────────────── token helpers ───────────────────────────────
+
+/// Parse each chunk of items as a file and print it with `prettyplease`, one
+/// blank line between chunks.
+fn unparse(module: &str, chunks: Vec<TokenStream>) -> Result<String, EmitError> {
+    let mut out = String::new();
+    for (index, chunk) in chunks.into_iter().enumerate() {
+        let file: syn::File = syn::parse2(chunk.clone()).map_err(|error| EmitError {
+            symbol: module.to_owned(),
+            operation: format!("emitted Rust does not parse ({error}): {chunk}"),
+        })?;
+        if index > 0 {
+            out.push('\n');
+        }
+        out.push_str(&prettyplease::unparse(&file));
+    }
+    Ok(out)
+}
+
+/// Integers the emitter prints as unsuffixed literals (`dst: 2`, not `dst: 2u8`).
+trait UnsuffixedInt {
+    fn literal(self) -> Literal;
+}
+
+macro_rules! unsuffixed_int {
+    ($($ty:ty => $constructor:ident),* $(,)?) => {
+        $(impl UnsuffixedInt for $ty {
+            fn literal(self) -> Literal {
+                Literal::$constructor(self)
+            }
+        })*
+    };
+}
+
+unsuffixed_int!(
+    u8 => u8_unsuffixed,
+    u16 => u16_unsuffixed,
+    u32 => u32_unsuffixed,
+    u64 => u64_unsuffixed,
+    u128 => u128_unsuffixed,
+    usize => usize_unsuffixed,
+    i8 => i8_unsuffixed,
+    i16 => i16_unsuffixed,
+    i32 => i32_unsuffixed,
+    i64 => i64_unsuffixed,
+    i128 => i128_unsuffixed,
+    isize => isize_unsuffixed,
+);
+
+fn lit(value: impl UnsuffixedInt) -> Literal {
+    value.literal()
+}
+
+/// The tokens of a value's derived `Debug` form. Core enum variants are named in
+/// generated code through their `Debug` spelling (`Add`, `OperandHasWriteback(2)`);
+/// derived `Debug` output always lexes, and [`unparse`] parses the result.
+fn debug_tokens(value: impl Debug) -> TokenStream {
+    format!("{value:?}")
+        .parse()
+        .expect("derived Debug output lexes as Rust tokens")
+}
+
+/// `Some(<value>)` or `None`.
+fn opt(value: Option<impl ToTokens>) -> TokenStream {
+    match value {
+        Some(value) => quote!(Some(#value)),
+        None => quote!(None),
+    }
+}
+
+/// Outer `///` doc attributes, one per line of `text`.
+fn doc(text: &str) -> TokenStream {
+    let lines = text.lines().map(|line| {
+        if line.is_empty() {
+            String::new()
+        } else {
+            format!(" {line}")
+        }
+    });
+    quote!(#(#[doc = #lines])*)
+}
+
+const RAW_INELIGIBLE: &[&str] = &["crate", "self", "Self", "super"];
+const KEYWORDS: &[&str] = &[
+    "as", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "false", "fn",
+    "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref",
+    "return", "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe",
+    "use", "where", "while", "async", "await", "abstract", "become", "box", "do", "final", "macro",
+    "override", "priv", "typeof", "unsized", "virtual", "yield", "try", "union", "gen",
+];
+
+/// Sanitize an Asem symbol to an ASCII identifier stem: non-identifier
+/// characters become `_`, and a leading digit gains a `_` prefix.
+fn ident_stem(raw: &str) -> String {
+    let mut stem = String::with_capacity(raw.len() + 1);
+    if raw.starts_with(|ch: char| ch.is_ascii_digit()) {
+        stem.push('_');
+    }
+    stem.extend(raw.chars().map(|ch| {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            ch
+        } else {
+            '_'
+        }
+    }));
+    if stem.is_empty() || stem == "_" {
+        stem.push('_');
+    }
+    stem
+}
+
+/// The Rust identifier for an Asem symbol. Keywords become raw identifiers,
+/// except `crate`, `self`, `Self`, and `super`, which cannot be raw and gain a
+/// trailing `_`.
+fn ident(raw: &str) -> Ident {
+    let stem = ident_stem(raw);
+    if RAW_INELIGIBLE.contains(&stem.as_str()) {
+        format_ident!("{stem}_")
+    } else if KEYWORDS.contains(&stem.as_str()) {
+        Ident::new_raw(&stem, Span::call_site())
+    } else {
+        Ident::new(&stem, Span::call_site())
+    }
 }
 
 // ─────────────────────────── IR-level opaque pool ───────────────────────────
@@ -240,21 +357,22 @@ pub fn render_module(source_name: &str, unit: &CompiledUnit) -> Result<String, E
 struct OpaqueEntry {
     ident: Ident,
     identity_name: String,
-    expr: Expr,
+    tokens: TokenStream,
 }
 
 /// Interns distinct opaque intrinsic descriptors across all programs and write
 /// hooks in deterministic first-use order as `OPAQUE_0`, `OPAQUE_1`, ...
 struct OpaquePool {
     entries: Vec<OpaqueEntry>,
-    by_expr: HashMap<Expr, usize>,
+    /// Descriptor token text to its entry index.
+    by_tokens: HashMap<String, usize>,
 }
 
 impl OpaquePool {
     fn collect(unit: &CompiledUnit) -> Result<Self, EmitError> {
         let mut pool = Self {
             entries: Vec::new(),
-            by_expr: HashMap::new(),
+            by_tokens: HashMap::new(),
         };
         for program in &unit.programs {
             pool.visit_ops(&program.symbol, program.program.ops())?;
@@ -291,12 +409,12 @@ impl OpaquePool {
         symbol: &str,
         descriptor: architectura_core::OpaqueIntrinsicTemplateRef<'_>,
     ) -> Result<(), EmitError> {
-        let expr = build_opaque_descriptor(symbol, descriptor)?;
-        if self.by_expr.contains_key(&expr) {
+        let tokens = build_opaque_descriptor(symbol, descriptor)?;
+        let key = tokens.to_string();
+        if self.by_tokens.contains_key(&key) {
             return Ok(());
         }
         let idx = self.entries.len();
-        let ident = Ident::from_asem(&format!("OPAQUE_{idx}"));
         let identity_name = match descriptor {
             architectura_core::OpaqueIntrinsicTemplateRef::Borrowed(spec) => {
                 spec.identity.name.to_owned()
@@ -305,11 +423,11 @@ impl OpaquePool {
                 spec.identity.name.clone()
             }
         };
-        self.by_expr.insert(expr.clone(), idx);
+        self.by_tokens.insert(key, idx);
         self.entries.push(OpaqueEntry {
-            ident,
+            ident: format_ident!("OPAQUE_{idx}"),
             identity_name,
-            expr,
+            tokens,
         });
         Ok(())
     }
@@ -318,11 +436,11 @@ impl OpaquePool {
         &self,
         symbol: &str,
         descriptor: architectura_core::OpaqueIntrinsicTemplateRef<'_>,
-    ) -> Result<Ident, EmitError> {
-        let expr = build_opaque_descriptor(symbol, descriptor)?;
-        self.by_expr
-            .get(&expr)
-            .map(|&idx| self.entries[idx].ident.clone())
+    ) -> Result<&Ident, EmitError> {
+        let key = build_opaque_descriptor(symbol, descriptor)?.to_string();
+        self.by_tokens
+            .get(&key)
+            .map(|&idx| &self.entries[idx].ident)
             .ok_or_else(|| EmitError {
                 symbol: symbol.to_owned(),
                 operation: "opaque descriptor was not interned in OpaquePool".to_owned(),
@@ -333,162 +451,138 @@ impl OpaquePool {
 // ───────────────────────── programs & route resolvers ────────────────────────
 
 fn render_route_resolver(
-    writer: &mut RustWriter,
-    doc: &str,
-    fn_name: &str,
+    doc_text: &str,
+    name: &Ident,
     programs: &[CompiledProgram],
     kind: RouteKind,
-) {
-    writer.doc_comment(doc);
-    let name = Ident::from_asem(fn_name);
-    writer.pub_fn(
-        &name,
-        "(mnemonic: &str) -> Option<&'static SemProgram>",
-        |f| {
-            f.match_block("mnemonic", |m| {
-                for program in programs {
-                    if !program.routed || program.route_kind != kind {
-                        continue;
-                    }
-                    let sym = Ident::from_asem(&program.symbol);
-                    m.str_arm(&program.route, &some_expr(ref_expr(sym)));
-                }
-                m.wildcard(&none_expr());
-            });
-        },
-    );
+) -> TokenStream {
+    let doc = doc(doc_text);
+    let routed: Vec<&CompiledProgram> = programs
+        .iter()
+        .filter(|program| program.routed && program.route_kind == kind)
+        .collect();
+    let routes = routed.iter().map(|program| &program.route);
+    let symbols = routed.iter().map(|program| ident(&program.symbol));
+    quote! {
+        #doc
+        pub fn #name(mnemonic: &str) -> Option<&'static SemProgram> {
+            match mnemonic {
+                #(#routes => Some(&#symbols),)*
+                _ => None,
+            }
+        }
+    }
 }
 
 fn render_program(
-    writer: &mut RustWriter,
     program: &CompiledProgram,
     references: &HashMap<usize, String>,
     opaque_pool: &OpaquePool,
-) -> Result<(), EmitError> {
+) -> Result<TokenStream, EmitError> {
     let borrowed = program.program.as_program();
-    writer.doc_comment(&format!("`{}`", program.route));
+    let doc = doc(&format!("`{}`", program.route));
+    let slots = lit(program.program.slot_count());
+    let ops = build_ops(
+        &program.symbol,
+        program.program.ops(),
+        references,
+        opaque_pool,
+    )?;
 
-    let mut ops = SliceExpr::new().multiline(true);
-    for operation in program.program.ops() {
-        ops = ops.item(build_op(
-            &program.symbol,
-            *operation,
-            references,
-            opaque_pool,
-        )?);
-    }
-
-    let base = TupleCallExpr::new("SemProgram::new")
-        .multiline(true)
-        .arg(int_lit(program.program.slot_count()))
-        .arg(ops)
-        .build();
-
-    let mut chain = MethodChain::new(base);
+    let mut value = quote!(SemProgram::new(#slots, &[#(#ops),*]));
     if let Some(identity) = borrowed.explicit_identity() {
-        chain = chain.call1("with_identity", str_lit(identity));
+        value = quote!(#value.with_identity(#identity));
     }
     if let Some(fidelity) = borrowed.fidelity() {
-        chain = chain.call1("with_fidelity", build_program_fidelity(fidelity));
+        let fidelity = build_program_fidelity(fidelity);
+        value = quote!(#value.with_fidelity(#fidelity));
     }
     if borrowed.preserved_form() {
-        chain = chain.call0("with_preserved_form");
+        value = quote!(#value.with_preserved_form());
     }
     if borrowed.revision() != SemanticProgramRevision::DEFAULT {
-        chain = chain.call1(
-            "with_revision",
-            TupleCallExpr::new("architectura_core::SemanticProgramRevision::new")
-                .arg(int_lit(borrowed.revision().get()))
-                .build(),
-        );
+        let revision = lit(borrowed.revision().get());
+        value = quote! {
+            #value.with_revision(architectura_core::SemanticProgramRevision::new(#revision))
+        };
     }
     if let Some(compound) = borrowed.compound_instruction() {
-        chain = chain.call1(
-            "with_compound_members",
-            build_compound_members(&program.symbol, compound)?,
-        );
+        let members = build_compound_members(&program.symbol, compound)?;
+        value = quote!(#value.with_compound_members(#members));
     }
 
-    let value = chain.build();
-    let vis = if program.routed {
-        Visibility::Pub
-    } else {
-        Visibility::Private
-    };
-    let sym = Ident::from_asem(&program.symbol);
-    writer.static_item(vis, &sym, "SemProgram", &value);
-    writer.blank_line();
-    Ok(())
+    let vis = program.routed.then(|| quote!(pub));
+    let name = ident(&program.symbol);
+    Ok(quote!(#doc #vis static #name: SemProgram = #value;))
 }
 
 /// Keep stack contracts in their own namespace: e.g. an unrelated program
 /// named `ADD_STACK_EFFECT` must remain a valid symbol alongside `ADD`.
-fn render_stack_effects(writer: &mut RustWriter, programs: &[CompiledProgram]) {
+fn render_stack_effects(programs: &[CompiledProgram]) -> Option<TokenStream> {
     use architectura_core::OperandStackEffect;
 
-    let mut annotated = programs
+    let effects: Vec<TokenStream> = programs
         .iter()
-        .filter_map(|p| Some((&p.symbol, p.stack_effect?)))
-        .peekable();
-    if annotated.peek().is_none() {
-        return;
-    }
-    writer.doc_comment("Authored operand-stack contracts, keyed by program symbol.");
-    writer.pub_mod(&Ident::from_asem("stack_effects"), |m| {
-        m.use_decl("architectura_core::OperandStackEffect");
-        m.blank_line();
-        for (symbol, effect) in annotated {
-            let value = match effect {
+        .filter_map(|program| {
+            let value = match program.stack_effect? {
                 OperandStackEffect::Apply { pops, pushes } => {
-                    StructExpr::new("OperandStackEffect::Apply")
-                        .field("pops", int_lit(pops))
-                        .field("pushes", int_lit(pushes))
-                        .build()
+                    let (pops, pushes) = (lit(pops), lit(pushes));
+                    quote!(OperandStackEffect::Apply { pops: #pops, pushes: #pushes })
                 }
-                OperandStackEffect::Peek => path("OperandStackEffect::Peek"),
-                OperandStackEffect::Swap => path("OperandStackEffect::Swap"),
+                OperandStackEffect::Peek => quote!(OperandStackEffect::Peek),
+                OperandStackEffect::Swap => quote!(OperandStackEffect::Swap),
             };
-            m.const_item(
-                Visibility::Pub,
-                &Ident::from_asem(symbol),
-                "OperandStackEffect",
-                &value,
-            );
+            let name = ident(&program.symbol);
+            Some(quote!(pub const #name: OperandStackEffect = #value;))
+        })
+        .collect();
+    if effects.is_empty() {
+        return None;
+    }
+    Some(quote! {
+        /// Authored operand-stack contracts, keyed by program symbol.
+        pub mod stack_effects {
+            use architectura_core::OperandStackEffect;
+            #(#effects)*
         }
-    });
-    writer.blank_line();
+    })
 }
 
 fn build_compound_members(
     symbol: &str,
     compound: CompoundInstructionSpecRef<'_>,
-) -> Result<Expr, EmitError> {
-    let mut slice = SliceExpr::new();
+) -> Result<TokenStream, EmitError> {
+    let mut members = Vec::with_capacity(compound.members.len());
     for member in compound.members {
         let role = match member.role {
             CompoundMemberRole::Operation { index } => {
-                StructExpr::new("architectura_core::CompoundMemberRole::Operation")
-                    .field("index", int_lit(index))
-                    .build()
+                let index = lit(index);
+                quote!(architectura_core::CompoundMemberRole::Operation { index: #index })
             }
             CompoundMemberRole::MemoryAccess { index } => {
-                StructExpr::new("architectura_core::CompoundMemberRole::MemoryAccess")
-                    .field("index", int_lit(index))
-                    .build()
+                let index = lit(index);
+                quote!(architectura_core::CompoundMemberRole::MemoryAccess { index: #index })
             }
             CompoundMemberRole::Completion => {
-                path("architectura_core::CompoundMemberRole::Completion")
+                quote!(architectura_core::CompoundMemberRole::Completion)
             }
             unsupported => return unsupported_operation(symbol, unsupported),
         };
-        slice = slice.item(
-            TupleCallExpr::new("architectura_core::CompoundMemberSpec::new")
-                .arg(role)
-                .arg(int_lit(member.first_op))
-                .arg(int_lit(member.last_op)),
-        );
+        let (first, last) = (lit(member.first_op), lit(member.last_op));
+        members.push(quote!(architectura_core::CompoundMemberSpec::new(#role, #first, #last)));
     }
-    Ok(slice.inline_trailing_comma(true).build())
+    Ok(quote!(&[#(#members),*]))
+}
+
+fn build_ops(
+    symbol: &str,
+    ops: &[MicroOpRef<'_>],
+    references: &HashMap<usize, String>,
+    opaque_pool: &OpaquePool,
+) -> Result<Vec<TokenStream>, EmitError> {
+    ops.iter()
+        .map(|op| build_op(symbol, *op, references, opaque_pool))
+        .collect()
 }
 
 // ─────────────────────────────── write hooks ─────────────────────────────────
@@ -496,201 +590,167 @@ fn build_compound_members(
 /// Render a `write_hook` as its `WriteHookRef` data plus the dispatch-time
 /// transformer that applies it.
 fn render_write_hook(
-    writer: &mut RustWriter,
+    chunks: &mut Vec<TokenStream>,
     hook: &architectura_core::WriteHookRef<'static>,
     references: &HashMap<usize, String>,
     opaque_pool: &OpaquePool,
 ) -> Result<(), EmitError> {
-    let function = Ident::from_asem(hook.name);
-    let static_name = function.to_ascii_uppercase();
+    let function = ident(hook.name);
+    let static_name = ident(&ident_stem(hook.name).to_ascii_uppercase());
     let class = hook.class;
-
-    let class_expr = StructExpr::new("architectura_core::RegisterClassSpec")
-        .field("arch", int_lit(class.arch))
-        .field("first_cid", int_lit(class.first_cid))
-        .field("count", int_lit(class.count))
-        .build();
-
-    let spill_expr = opt_expr(hook.list_spill.map(|spill| {
-        StructExpr::new("architectura_core::WriteHookListSpill")
-            .field("first", int_lit(spill.first))
-            .field("count", int_lit(spill.count))
-            .field("saved", int_lit(spill.saved))
-            .field("width", int_lit(spill.width))
-            .build()
-    }));
-
-    let mut hook_struct = StructExpr::new("architectura_core::WriteHookRef")
-        .multiline(true)
-        .field("name", str_lit(hook.name))
-        .field("class", class_expr)
-        .field("max_bits", int_lit(hook.max_bits))
-        .field("identity", str_lit(hook.identity))
-        .field("slots", int_lit(hook.slots))
-        .field("list_spill", spill_expr);
-
-    for (field, ops) in [
-        ("prologue", hook.prologue),
-        ("before_write", hook.before_write),
-        ("after_write", hook.after_write),
-    ] {
-        let mut slice = SliceExpr::new().multiline(true);
-        for operation in ops {
-            slice = slice.item(build_op(hook.name, *operation, references, opaque_pool)?);
+    let (arch, first_cid, count) = (lit(class.arch), lit(class.first_cid), lit(class.count));
+    let list_spill = opt(hook.list_spill.map(|spill| {
+        let (first, count) = (lit(spill.first), lit(spill.count));
+        let (saved, width) = (lit(spill.saved), lit(spill.width));
+        quote! {
+            architectura_core::WriteHookListSpill {
+                first: #first,
+                count: #count,
+                saved: #saved,
+                width: #width,
+            }
         }
-        hook_struct = hook_struct.field(field, slice);
-    }
+    }));
+    let (name, identity) = (hook.name, hook.identity);
+    let (max_bits, slots) = (lit(hook.max_bits), lit(hook.slots));
+    let prologue = build_ops(hook.name, hook.prologue, references, opaque_pool)?;
+    let before_write = build_ops(hook.name, hook.before_write, references, opaque_pool)?;
+    let after_write = build_ops(hook.name, hook.after_write, references, opaque_pool)?;
 
-    writer.blank_line();
-    writer.doc_comment(&format!("Write hook `{}`.", hook.name));
-    writer.static_item(
-        Visibility::Pub,
-        &static_name,
-        "architectura_core::WriteHookRef<'static>",
-        &hook_struct.build(),
-    );
-    writer.blank_line();
-    writer.doc_comment(&format!(
+    let static_doc = doc(&format!("Write hook `{}`.", hook.name));
+    chunks.push(quote! {
+        #static_doc
+        pub static #static_name: architectura_core::WriteHookRef<'static> =
+            architectura_core::WriteHookRef {
+                name: #name,
+                class: architectura_core::RegisterClassSpec {
+                    arch: #arch,
+                    first_cid: #first_cid,
+                    count: #count,
+                },
+                max_bits: #max_bits,
+                identity: #identity,
+                slots: #slots,
+                list_spill: #list_spill,
+                prologue: &[#(#prologue),*],
+                before_write: &[#(#before_write),*],
+                after_write: &[#(#after_write),*],
+            };
+    });
+
+    let function_doc = doc(&format!(
         "Apply write hook `{}` to `original` for the decoded `insn`; see\n`architectura_core::apply_write_hook`.",
         hook.name
     ));
-    let body_call = TupleCallExpr::new("architectura_core::apply_write_hook")
-        .arg(ref_expr(static_name))
-        .arg(path("original"))
-        .arg(path("insn"))
-        .arg(path("mnemonic"))
-        .build();
-    writer.pub_fn(
-        &function,
-        "(original: &'static SemProgram, insn: &dyn architectura_core::InsnView, mnemonic: &'static str) -> Option<&'static SemProgram>",
-        |f| {
-            f.expr_line(&body_call);
-        },
-    );
+    chunks.push(quote! {
+        #function_doc
+        pub fn #function(
+            original: &'static SemProgram,
+            insn: &dyn architectura_core::InsnView,
+            mnemonic: &'static str,
+        ) -> Option<&'static SemProgram> {
+            architectura_core::apply_write_hook(&#static_name, original, insn, mnemonic)
+        }
+    });
     Ok(())
 }
 
 // ─────────────────────────────── form catalog ────────────────────────────────
 
 fn form_static_ident(name: &str, suffix: &str) -> Ident {
-    Ident::sanitize_prefixed("FORM_", &format!("{name}{suffix}"))
+    ident(&format!("FORM_{name}{suffix}"))
 }
 
 /// Render static form data without coupling generated architecture crates to a
 /// particular decoder implementation.
-fn render_form_catalog(writer: &mut RustWriter, forms: &[CompiledForm]) -> Result<(), EmitError> {
-    writer.blank_line();
-    writer.doc_comment("Legal encoded realizations supplied by this ASEM module.");
-
+fn render_form_catalog(
+    chunks: &mut Vec<TokenStream>,
+    forms: &[CompiledForm],
+) -> Result<(), EmitError> {
+    // The section heading documents the first catalog item; it is also the
+    // `FORM_CATALOG_MARKER` boundary `module_differences` splits on.
+    let mut heading = Some(quote! {
+        /// Legal encoded realizations supplied by this ASEM module.
+    });
     for form in forms {
+        let lead = heading.take();
         let operands_ident = form_static_ident(&form.descriptor.name, "_OPERANDS");
-        let mut operands_slice = SliceExpr::new().multiline(true);
-        for operand in &form.descriptor.operands {
-            let reg_write = opt_expr(operand.register_write.map(|write| {
-                StructExpr::new("architectura_core::FormRegisterWrite")
-                    .field("parent_bits", int_lit(write.parent_bits))
-                    .field(
-                        "extension",
-                        path_variant(
-                            "architectura_core::FormRegisterWriteExtension",
-                            &format!("{:?}", write.extension),
-                        ),
-                    )
-                    .build()
+        let operands = form.descriptor.operands.iter().map(|operand| {
+            let register_write = opt(operand.register_write.map(|write| {
+                let parent_bits = lit(write.parent_bits);
+                let extension = debug_tokens(write.extension);
+                quote! {
+                    architectura_core::FormRegisterWrite {
+                        parent_bits: #parent_bits,
+                        extension: architectura_core::FormRegisterWriteExtension::#extension,
+                    }
+                }
             }));
-            let op_struct = StructExpr::new("architectura_core::FormOperand")
-                .multiline(true)
-                .field(
-                    "kind",
-                    path_variant(
-                        "architectura_core::FormOperandKind",
-                        &format!("{:?}", operand.kind),
-                    ),
-                )
-                .field(
-                    "register_class",
-                    path_variant(
-                        "architectura_core::FormRegisterClass",
-                        &format!("{:?}", operand.register_class),
-                    ),
-                )
-                .field(
-                    "access",
-                    path_variant(
-                        "architectura_core::FormOperandAccess",
-                        &format!("{:?}", operand.access),
-                    ),
-                )
-                .field("bits", int_lit(operand.bits))
-                .field("value_bits", int_lit(operand.value_bits))
-                .field(
-                    "value_extension",
-                    path_variant(
-                        "architectura_core::FormValueExtension",
-                        &format!("{:?}", operand.value_extension),
-                    ),
-                )
-                .field("register_write", reg_write);
-            operands_slice = operands_slice.item(op_struct);
-        }
-        writer.static_item(
-            Visibility::Private,
-            &operands_ident,
-            "&[architectura_core::FormOperand]",
-            &operands_slice.build(),
-        );
-        writer.blank_line();
+            let kind = debug_tokens(operand.kind);
+            let register_class = debug_tokens(operand.register_class);
+            let access = debug_tokens(operand.access);
+            let (bits, value_bits) = (lit(operand.bits), lit(operand.value_bits));
+            let value_extension = debug_tokens(operand.value_extension);
+            quote! {
+                architectura_core::FormOperand {
+                    kind: architectura_core::FormOperandKind::#kind,
+                    register_class: architectura_core::FormRegisterClass::#register_class,
+                    access: architectura_core::FormOperandAccess::#access,
+                    bits: #bits,
+                    value_bits: #value_bits,
+                    value_extension: architectura_core::FormValueExtension::#value_extension,
+                    register_write: #register_write,
+                }
+            }
+        });
+        chunks.push(quote! {
+            #lead
+            static #operands_ident: &[architectura_core::FormOperand] = &[#(#operands),*];
+        });
     }
 
-    let mut catalog_slice = SliceExpr::new().multiline(true);
-    for form in forms {
+    let catalog = forms.iter().map(|form| {
         let descriptor = &form.descriptor;
-        let operands_ident = form_static_ident(&descriptor.name, "_OPERANDS");
-        let modes = SliceExpr::new()
-            .inline_trailing_comma(true)
-            .items(descriptor.modes.iter().copied().map(int_lit));
-        let features = SliceExpr::new()
-            .inline_trailing_comma(true)
-            .items(descriptor.features.iter().map(str_lit));
-        let lowering = opt_expr(descriptor.lowering.as_ref().map(str_lit));
-        let desc_struct = StructExpr::new("architectura_core::FormDescriptorRef")
-            .multiline(true)
-            .field("name", str_lit(&descriptor.name))
-            .field("semantic", str_lit(&descriptor.semantic))
-            .field("decoder", str_lit(&descriptor.decoder))
-            .field("family", str_lit(&descriptor.family))
-            .field("modes", modes)
-            .field("features", features)
-            .field("operands", operands_ident)
-            .field("lowering", lowering);
-        catalog_slice = catalog_slice.item(desc_struct);
-    }
-    writer.static_item(
-        Visibility::Pub,
-        &Ident::from_asem("FORM_CATALOG"),
-        "&[architectura_core::FormDescriptorRef<'static>]",
-        &catalog_slice.build(),
-    );
-    writer.blank_line();
+        let (name, semantic) = (&descriptor.name, &descriptor.semantic);
+        let (decoder, family) = (&descriptor.decoder, &descriptor.family);
+        let modes = descriptor.modes.iter().copied().map(lit);
+        let features = descriptor.features.iter();
+        let operands = form_static_ident(name, "_OPERANDS");
+        let lowering = opt(descriptor.lowering.as_ref());
+        quote! {
+            architectura_core::FormDescriptorRef {
+                name: #name,
+                semantic: #semantic,
+                decoder: #decoder,
+                family: #family,
+                modes: &[#(#modes),*],
+                features: &[#(#features),*],
+                operands: #operands,
+                lowering: #lowering,
+            }
+        }
+    });
+    chunks.push(quote! {
+        pub static FORM_CATALOG: &[architectura_core::FormDescriptorRef<'static>] =
+            &[#(#catalog),*];
+    });
 
-    writer.doc_comment("Find a form by its source-stable decoder identity.");
-    writer.pub_fn(
-        &Ident::from_asem("form_for_decoder"),
-        "(decoder: &str) -> Option<&'static architectura_core::FormDescriptorRef<'static>>",
-        |f| {
-            f.line("FORM_CATALOG.iter().find(|form| form.decoder == decoder)");
-        },
-    );
-    writer.blank_line();
-
-    writer.doc_comment("Iterate every legal encoded form for one semantic program.");
-    writer.pub_fn(
-        &Ident::from_asem("forms_for_semantic"),
-        "<'a>(semantic: &'a str) -> impl Iterator<Item = &'static architectura_core::FormDescriptorRef<'static>> + 'a",
-        |f| {
-            f.line("FORM_CATALOG.iter().filter(move |form| form.semantic == semantic)");
-        },
-    );
+    chunks.push(quote! {
+        /// Find a form by its source-stable decoder identity.
+        pub fn form_for_decoder(
+            decoder: &str,
+        ) -> Option<&'static architectura_core::FormDescriptorRef<'static>> {
+            FORM_CATALOG.iter().find(|form| form.decoder == decoder)
+        }
+    });
+    chunks.push(quote! {
+        /// Iterate every legal encoded form for one semantic program.
+        pub fn forms_for_semantic<'a>(
+            semantic: &'a str,
+        ) -> impl Iterator<Item = &'static architectura_core::FormDescriptorRef<'static>> + 'a {
+            FORM_CATALOG.iter().filter(move |form| form.semantic == semantic)
+        }
+    });
 
     let needs_multi_decoder_lookup = forms.iter().enumerate().any(|(index, form)| {
         forms[..index]
@@ -701,136 +761,101 @@ fn render_form_catalog(writer: &mut RustWriter, forms: &[CompiledForm]) -> Resul
         .iter()
         .any(|form| form.extensions != architectura_core::FormExtensions::default());
     if needs_multi_decoder_lookup || has_extensions {
-        writer.blank_line();
-        writer.doc_comment("Iterate every candidate form for a symbolic decoder identity.");
-        writer.pub_fn(
-            &Ident::from_asem("forms_for_decoder"),
-            "<'a>(decoder: &'a str) -> impl Iterator<Item = &'static architectura_core::FormDescriptorRef<'static>> + 'a",
-            |f| {
-                f.line("FORM_CATALOG.iter().filter(move |form| form.decoder == decoder)");
-            },
-        );
+        chunks.push(quote! {
+            /// Iterate every candidate form for a symbolic decoder identity.
+            pub fn forms_for_decoder<'a>(
+                decoder: &'a str,
+            ) -> impl Iterator<Item = &'static architectura_core::FormDescriptorRef<'static>> + 'a {
+                FORM_CATALOG.iter().filter(move |form| form.decoder == decoder)
+            }
+        });
     }
     if has_extensions {
-        render_form_extension_catalog(writer, forms)?;
+        render_form_extension_catalog(chunks, forms)?;
     }
     if forms.iter().any(|form| form.mvex.is_some()) {
-        render_form_mvex_catalog(writer, forms);
+        render_form_mvex_catalog(chunks, forms);
     }
     Ok(())
 }
 
 /// Render the Knights Corner `MVEX.SSS`/`MVEX.EH` contracts.
-fn render_form_mvex_catalog(writer: &mut RustWriter, forms: &[CompiledForm]) {
-    writer.blank_line();
-    writer.doc_comment(
-        "Knights Corner MVEX swizzle, conversion, and eviction-hint contracts for forms in `FORM_CATALOG`.",
-    );
-
+fn render_form_mvex_catalog(chunks: &mut Vec<TokenStream>, forms: &[CompiledForm]) {
+    let mut heading = Some(quote! {
+        /// Knights Corner MVEX swizzle, conversion, and eviction-hint contracts for forms in `FORM_CATALOG`.
+    });
     for form in forms {
         let Some(mvex) = &form.mvex else {
             continue;
         };
-        let mut operands_slice = SliceExpr::new().multiline(true);
+        let lead = heading.take();
+        let name = &form.descriptor.name;
+        let mut statics = TokenStream::new();
+        let mut operands = Vec::with_capacity(mvex.operands.len());
         for (index, operand) in mvex.operands.iter().enumerate() {
-            let conv_ident =
-                form_static_ident(&form.descriptor.name, &format!("_MVEX_{index}_CONVERSIONS"));
-            let mut conv_slice = SliceExpr::new().multiline(true);
-            for conversion in &operand.conversions {
-                conv_slice = conv_slice.item(
-                    StructExpr::new("architectura_core::FormMvexMemoryConversion")
-                        .field(
-                            "conversion",
-                            path_variant(
-                                "architectura_core::FormMvexConversion",
-                                &format!("{:?}", conversion.conversion),
-                            ),
-                        )
-                        .field("bits", int_lit(conversion.bits)),
-                );
-            }
-            writer.static_item(
-                Visibility::Private,
-                &conv_ident,
-                "&[architectura_core::FormMvexMemoryConversion]",
-                &conv_slice.build(),
-            );
-
-            let swiz_ident =
-                form_static_ident(&form.descriptor.name, &format!("_MVEX_{index}_SWIZZLES"));
-            let mut swiz_slice = SliceExpr::new().multiline(true);
-            for swizzle in &operand.swizzles {
-                swiz_slice = swiz_slice.item(path_variant(
-                    "architectura_core::FormMvexSwizzle",
-                    &format!("{swizzle:?}"),
-                ));
-            }
-            writer.static_item(
-                Visibility::Private,
-                &swiz_ident,
-                "&[architectura_core::FormMvexSwizzle]",
-                &swiz_slice.build(),
-            );
-
-            operands_slice = operands_slice.item(
-                StructExpr::new("architectura_core::FormMvexOperandRef")
-                    .field("operand", int_lit(operand.operand))
-                    .field("conversions", conv_ident)
-                    .field("swizzles", swiz_ident),
-            );
+            let conversions_ident = form_static_ident(name, &format!("_MVEX_{index}_CONVERSIONS"));
+            let swizzles_ident = form_static_ident(name, &format!("_MVEX_{index}_SWIZZLES"));
+            let conversions = operand.conversions.iter().map(|conversion| {
+                let bits = lit(conversion.bits);
+                let conversion = debug_tokens(conversion.conversion);
+                quote! {
+                    architectura_core::FormMvexMemoryConversion {
+                        conversion: architectura_core::FormMvexConversion::#conversion,
+                        bits: #bits,
+                    }
+                }
+            });
+            let swizzles = operand.swizzles.iter().map(debug_tokens);
+            statics.extend(quote! {
+                static #conversions_ident: &[architectura_core::FormMvexMemoryConversion] =
+                    &[#(#conversions),*];
+                static #swizzles_ident: &[architectura_core::FormMvexSwizzle] =
+                    &[#(architectura_core::FormMvexSwizzle::#swizzles),*];
+            });
+            let operand_index = lit(operand.operand);
+            operands.push(quote! {
+                architectura_core::FormMvexOperandRef {
+                    operand: #operand_index,
+                    conversions: #conversions_ident,
+                    swizzles: #swizzles_ident,
+                }
+            });
         }
-        let mvex_operands_ident = form_static_ident(&form.descriptor.name, "_MVEX_OPERANDS");
-        writer.static_item(
-            Visibility::Private,
-            &mvex_operands_ident,
-            "&[architectura_core::FormMvexOperandRef<'static>]",
-            &operands_slice.build(),
-        );
-        writer.blank_line();
+        let mvex_operands_ident = form_static_ident(name, "_MVEX_OPERANDS");
+        chunks.push(quote! {
+            #lead
+            #statics
+            static #mvex_operands_ident: &[architectura_core::FormMvexOperandRef<'static>] =
+                &[#(#operands),*];
+        });
     }
 
-    let mut mvex_catalog = SliceExpr::new().multiline(true);
-    for form in forms {
-        let Some(mvex) = &form.mvex else {
-            continue;
-        };
-        let mvex_operands_ident = form_static_ident(&form.descriptor.name, "_MVEX_OPERANDS");
-        let mvex_ref = StructExpr::new("architectura_core::FormMvexRef")
-            .field("operands", mvex_operands_ident)
-            .field(
-                "eviction_hint",
-                path_variant(
-                    "architectura_core::FormMvexEvictionHint",
-                    &format!("{:?}", mvex.eviction_hint),
-                ),
-            );
-        mvex_catalog = mvex_catalog.item(
-            TupleExpr::new()
-                .item(str_lit(&form.descriptor.name))
-                .item(mvex_ref),
-        );
-    }
-    writer.static_item(
-        Visibility::Pub,
-        &Ident::from_asem("FORM_MVEX_CATALOG"),
-        "&[(&str, architectura_core::FormMvexRef<'static>)]",
-        &mvex_catalog.build(),
-    );
-    writer.blank_line();
-    writer.doc_comment("Find a Knights Corner MVEX contract by source-stable form name.");
-    writer.pub_fn(
-        &Ident::from_asem("form_mvex_for"),
-        "(name: &str) -> Option<&'static architectura_core::FormMvexRef<'static>>",
-        |f| {
-            f.line(
-                "FORM_MVEX_CATALOG.iter().find(|(form, _)| *form == name).map(|(_, mvex)| mvex)",
-            );
-        },
-    );
+    let mvex_catalog = forms.iter().filter_map(|form| {
+        let mvex = form.mvex.as_ref()?;
+        let name = &form.descriptor.name;
+        let operands = form_static_ident(name, "_MVEX_OPERANDS");
+        let eviction_hint = debug_tokens(mvex.eviction_hint);
+        Some(quote! {
+            (#name, architectura_core::FormMvexRef {
+                operands: #operands,
+                eviction_hint: architectura_core::FormMvexEvictionHint::#eviction_hint,
+            })
+        })
+    });
+    chunks.push(quote! {
+        pub static FORM_MVEX_CATALOG: &[(&str, architectura_core::FormMvexRef<'static>)] =
+            &[#(#mvex_catalog),*];
+    });
+    chunks.push(quote! {
+        /// Find a Knights Corner MVEX contract by source-stable form name.
+        pub fn form_mvex_for(name: &str) -> Option<&'static architectura_core::FormMvexRef<'static>> {
+            FORM_MVEX_CATALOG.iter().find(|(form, _)| *form == name).map(|(_, mvex)| mvex)
+        }
+    });
 }
 
 fn render_form_extension_catalog(
-    writer: &mut RustWriter,
+    chunks: &mut Vec<TokenStream>,
     forms: &[CompiledForm],
 ) -> Result<(), EmitError> {
     let extended_forms: Vec<&CompiledForm> = forms
@@ -838,197 +863,240 @@ fn render_form_extension_catalog(
         .filter(|form| form.extensions != architectura_core::FormExtensions::default())
         .collect();
 
-    writer.blank_line();
-    writer.doc_comment(
-        "Additive decorator, prefix, and addressing contracts for forms in `FORM_CATALOG`.",
-    );
-
+    let mut heading = Some(quote! {
+        /// Additive decorator, prefix, and addressing contracts for forms in `FORM_CATALOG`.
+    });
     for form in &extended_forms {
+        let lead = heading.take();
+        chunks.push(render_form_extension_statics(form, lead)?);
+    }
+
+    let extension_entries = extended_forms.iter().map(|form| {
         let name = &form.descriptor.name;
         let extensions = &form.extensions;
-
-        let mut fixed_slice = SliceExpr::new().multiline(true);
-        for fixed in &extensions.fixed_operands {
-            fixed_slice = fixed_slice.item(
-                StructExpr::new("architectura_core::FormFixedOperandRef")
-                    .field("operand", int_lit(fixed.operand))
-                    .field("register", str_lit(&fixed.register)),
-            );
+        let mask = opt(extensions.mask.map(|mask| {
+            let (operand, bits) = (lit(mask.operand), lit(mask.bits));
+            let (availability, zeroing) =
+                (debug_tokens(mask.availability), debug_tokens(mask.zeroing));
+            quote! {
+                architectura_core::FormMaskDecorator {
+                    operand: #operand,
+                    bits: #bits,
+                    availability: architectura_core::FormDecoratorAvailability::#availability,
+                    zeroing: architectura_core::FormDecoratorAvailability::#zeroing,
+                }
+            }
+        }));
+        let sae = debug_tokens(extensions.sae);
+        let lock = debug_tokens(extensions.prefixes.lock);
+        let rep = debug_tokens(extensions.prefixes.rep);
+        let repne = debug_tokens(extensions.prefixes.repne);
+        let fixed_operands = form_static_ident(name, "_FIXED_OPERANDS");
+        let implicit_operands = form_static_ident(name, "_IMPLICIT_OPERANDS");
+        let embedded_rounding = form_static_ident(name, "_EMBEDDED_ROUNDING");
+        let vsib = form_static_ident(name, "_VSIB");
+        quote! {
+            (#name, architectura_core::FormExtensionsRef {
+                fixed_operands: #fixed_operands,
+                implicit_operands: #implicit_operands,
+                mask: #mask,
+                sae: architectura_core::FormDecoratorAvailability::#sae,
+                embedded_rounding: #embedded_rounding,
+                prefixes: architectura_core::FormPrefixes {
+                    lock: architectura_core::FormDecoratorAvailability::#lock,
+                    rep: architectura_core::FormDecoratorAvailability::#rep,
+                    repne: architectura_core::FormDecoratorAvailability::#repne,
+                },
+                vsib: #vsib,
+            })
         }
-        writer.static_item(
-            Visibility::Private,
-            &form_static_ident(name, "_FIXED_OPERANDS"),
-            "&[architectura_core::FormFixedOperandRef<'static>]",
-            &fixed_slice.build(),
-        );
+    });
+    chunks.push(quote! {
+        pub static FORM_EXTENSION_CATALOG: &[(&str, architectura_core::FormExtensionsRef<'static>)] =
+            &[#(#extension_entries),*];
+    });
 
-        let mut implicit_slice = SliceExpr::new().multiline(true);
-        for implicit in &extensions.implicit_operands {
-            implicit_slice = implicit_slice.item(
-                StructExpr::new("architectura_core::FormImplicitOperandRef")
-                    .multiline(true)
-                    .field("name", str_lit(&implicit.name))
-                    .field(
-                        "kind",
-                        path_variant(
-                            "architectura_core::FormImplicitOperandKind",
-                            &format!("{:?}", implicit.kind),
-                        ),
-                    )
-                    .field(
-                        "access",
-                        path_variant(
-                            "architectura_core::FormOperandAccess",
-                            &format!("{:?}", implicit.access),
-                        ),
-                    )
-                    .field(
-                        "register_class",
-                        path_variant(
-                            "architectura_core::FormRegisterClass",
-                            &format!("{:?}", implicit.register_class),
-                        ),
-                    )
-                    .field("bits", opt_expr(implicit.bits.map(int_lit))),
-            );
+    let legality_entries = extended_forms
+        .iter()
+        .map(|form| {
+            let name = &form.descriptor.name;
+            let evex_b = opt(form
+                .extensions
+                .evex_b
+                .map(|evex_b| build_evex_b(name, evex_b))
+                .transpose()?);
+            let immediates = form_static_ident(name, "_IMMEDIATES");
+            let upper_lane_writes = form_static_ident(name, "_UPPER_LANES");
+            let operand_alternatives = form_static_ident(name, "_ALTERNATIVES");
+            let memory_effects = form_static_ident(name, "_MEMORY_EFFECTS");
+            let addresses = form_static_ident(name, "_ADDRESSES");
+            Ok(quote! {
+                (#name, architectura_core::FormLegalityExtensionsRef {
+                    evex_b: #evex_b,
+                    immediates: #immediates,
+                    upper_lane_writes: #upper_lane_writes,
+                    operand_alternatives: #operand_alternatives,
+                    memory_effects: #memory_effects,
+                    addresses: #addresses,
+                })
+            })
+        })
+        .collect::<Result<Vec<_>, EmitError>>()?;
+    chunks.push(quote! {
+        /// Extended lowering-legality contracts for forms in `FORM_CATALOG`.
+        pub static FORM_LEGALITY_CATALOG: &[(&str, architectura_core::FormLegalityExtensionsRef<'static>)] =
+            &[#(#legality_entries),*];
+    });
+
+    let constant_entries = extended_forms
+        .iter()
+        .filter(|form| !form.extensions.immediate_constants.is_empty())
+        .map(|form| {
+            let name = &form.descriptor.name;
+            let constants = form_static_ident(name, "_IMMEDIATE_CONSTANTS");
+            quote!((#name, #constants))
+        });
+    chunks.push(quote! {
+        /// Exact fixed-value constraints for encoded immediate operands.
+        pub static FORM_IMMEDIATE_CONSTANT_CATALOG: &[(&str, &[architectura_core::FormImmediateConstantRef])] =
+            &[#(#constant_entries),*];
+    });
+
+    chunks.push(quote! {
+        /// Find exact fixed-value immediate constraints by source-stable form name.
+        pub fn form_immediate_constants_for(
+            name: &str,
+        ) -> Option<&'static [architectura_core::FormImmediateConstantRef]> {
+            FORM_IMMEDIATE_CONSTANT_CATALOG
+                .iter()
+                .find(|(form, _)| *form == name)
+                .map(|(_, constants)| *constants)
         }
-        writer.static_item(
-            Visibility::Private,
-            &form_static_ident(name, "_IMPLICIT_OPERANDS"),
-            "&[architectura_core::FormImplicitOperandRef<'static>]",
-            &implicit_slice.build(),
-        );
-
-        let mut rounding_slice = SliceExpr::new().multiline(true);
-        for rounding in &extensions.embedded_rounding {
-            rounding_slice = rounding_slice.item(path_variant(
-                "architectura_core::FormRoundingMode",
-                &format!("{rounding:?}"),
-            ));
+    });
+    chunks.push(quote! {
+        /// Find additive constraints by source-stable form name.
+        pub fn form_extensions_for(
+            name: &str,
+        ) -> Option<&'static architectura_core::FormExtensionsRef<'static>> {
+            FORM_EXTENSION_CATALOG
+                .iter()
+                .find(|(form, _)| *form == name)
+                .map(|(_, extensions)| extensions)
         }
-        writer.static_item(
-            Visibility::Private,
-            &form_static_ident(name, "_EMBEDDED_ROUNDING"),
-            "&[architectura_core::FormRoundingMode]",
-            &rounding_slice.build(),
-        );
-
-        let mut vsib_slice = SliceExpr::new().multiline(true);
-        for address in &extensions.vsib {
-            vsib_slice = vsib_slice.item(
-                StructExpr::new("architectura_core::FormVsibAddress")
-                    .field("operand", int_lit(address.operand))
-                    .field("index_bits", int_lit(address.index_bits))
-                    .field("vector_bits", int_lit(address.vector_bits)),
-            );
+    });
+    chunks.push(quote! {
+        /// Find extended lowering-legality constraints by source-stable form name.
+        pub fn form_legality_for(
+            name: &str,
+        ) -> Option<&'static architectura_core::FormLegalityExtensionsRef<'static>> {
+            FORM_LEGALITY_CATALOG
+                .iter()
+                .find(|(form, _)| *form == name)
+                .map(|(_, legality)| legality)
         }
-        writer.static_item(
-            Visibility::Private,
-            &form_static_ident(name, "_VSIB"),
-            "&[architectura_core::FormVsibAddress]",
-            &vsib_slice.build(),
-        );
-
-        let mut imm_slice = SliceExpr::new().multiline(true);
-        for immediate in &extensions.immediates {
-            imm_slice = imm_slice.item(
-                StructExpr::new("architectura_core::FormImmediateEncoding")
-                    .field("operand", int_lit(immediate.operand))
-                    .field(
-                        "domain",
-                        path_variant(
-                            "architectura_core::FormImmediateDomain",
-                            &format!("{:?}", immediate.domain),
-                        ),
-                    )
-                    .field("priority", int_lit(immediate.priority)),
-            );
+    });
+    chunks.push(quote! {
+        /// Iterate additive constraints through the base decoder-form lookup.
+        pub fn form_extensions_for_decoder<'a>(
+            decoder: &'a str,
+        ) -> impl Iterator<Item = &'static architectura_core::FormExtensionsRef<'static>> + 'a {
+            forms_for_decoder(decoder).filter_map(|form| form_extensions_for(form.name))
         }
-        writer.static_item(
-            Visibility::Private,
-            &form_static_ident(name, "_IMMEDIATES"),
-            "&[architectura_core::FormImmediateEncoding]",
-            &imm_slice.build(),
-        );
+    });
+    Ok(())
+}
 
-        let mut imm_const_slice = SliceExpr::new().multiline(true);
-        for constant in &extensions.immediate_constants {
-            imm_const_slice = imm_const_slice.item(
-                StructExpr::new("architectura_core::FormImmediateConstantRef")
-                    .field("operand", int_lit(constant.operand))
-                    .field("value", int_lit(constant.value)),
-            );
+/// The per-form statics that `FORM_EXTENSION_CATALOG` and
+/// `FORM_LEGALITY_CATALOG` reference, `lead` documenting the first.
+fn render_form_extension_statics(
+    form: &CompiledForm,
+    lead: Option<TokenStream>,
+) -> Result<TokenStream, EmitError> {
+    let name = &form.descriptor.name;
+    let extensions = &form.extensions;
+
+    let fixed_operands = extensions.fixed_operands.iter().map(|fixed| {
+        let (operand, register) = (lit(fixed.operand), &fixed.register);
+        quote!(architectura_core::FormFixedOperandRef { operand: #operand, register: #register })
+    });
+    let implicit_operands = extensions.implicit_operands.iter().map(|implicit| {
+        let implicit_name = &implicit.name;
+        let kind = debug_tokens(implicit.kind);
+        let access = debug_tokens(implicit.access);
+        let register_class = debug_tokens(implicit.register_class);
+        let bits = opt(implicit.bits.map(lit));
+        quote! {
+            architectura_core::FormImplicitOperandRef {
+                name: #implicit_name,
+                kind: architectura_core::FormImplicitOperandKind::#kind,
+                access: architectura_core::FormOperandAccess::#access,
+                register_class: architectura_core::FormRegisterClass::#register_class,
+                bits: #bits,
+            }
         }
-        writer.static_item(
-            Visibility::Private,
-            &form_static_ident(name, "_IMMEDIATE_CONSTANTS"),
-            "&[architectura_core::FormImmediateConstantRef]",
-            &imm_const_slice.build(),
-        );
-
-        let mut upper_slice = SliceExpr::new().multiline(true);
-        for write in &extensions.upper_lane_writes {
-            upper_slice = upper_slice.item(
-                StructExpr::new("architectura_core::FormUpperLaneWrite")
-                    .field("operand", int_lit(write.operand))
-                    .field("parent_bits", int_lit(write.parent_bits))
-                    .field(
-                        "behavior",
-                        path_variant(
-                            "architectura_core::FormUpperLaneBehavior",
-                            &format!("{:?}", write.behavior),
-                        ),
-                    ),
-            );
+    });
+    let embedded_rounding = extensions.embedded_rounding.iter().map(debug_tokens);
+    let vsib = extensions.vsib.iter().map(|address| {
+        let operand = lit(address.operand);
+        let (index_bits, vector_bits) = (lit(address.index_bits), lit(address.vector_bits));
+        quote! {
+            architectura_core::FormVsibAddress {
+                operand: #operand,
+                index_bits: #index_bits,
+                vector_bits: #vector_bits,
+            }
         }
-        writer.static_item(
-            Visibility::Private,
-            &form_static_ident(name, "_UPPER_LANES"),
-            "&[architectura_core::FormUpperLaneWrite]",
-            &upper_slice.build(),
-        );
-
-        let mut alt_slice = SliceExpr::new().multiline(true);
-        for alternative in &extensions.operand_alternatives {
-            alt_slice = alt_slice.item(
-                StructExpr::new("architectura_core::FormOperandEncodingAlternative")
-                    .field("operand", int_lit(alternative.operand))
-                    .field(
-                        "kind",
-                        path_variant(
-                            "architectura_core::FormOperandKind",
-                            &format!("{:?}", alternative.kind),
-                        ),
-                    )
-                    .field(
-                        "register_class",
-                        path_variant(
-                            "architectura_core::FormRegisterClass",
-                            &format!("{:?}", alternative.register_class),
-                        ),
-                    )
-                    .field("bits", int_lit(alternative.bits)),
-            );
+    });
+    let immediates = extensions.immediates.iter().map(|immediate| {
+        let (operand, priority) = (lit(immediate.operand), lit(immediate.priority));
+        let domain = debug_tokens(immediate.domain);
+        quote! {
+            architectura_core::FormImmediateEncoding {
+                operand: #operand,
+                domain: architectura_core::FormImmediateDomain::#domain,
+                priority: #priority,
+            }
         }
-        writer.static_item(
-            Visibility::Private,
-            &form_static_ident(name, "_ALTERNATIVES"),
-            "&[architectura_core::FormOperandEncodingAlternative]",
-            &alt_slice.build(),
-        );
-
-        let mut mem_slice = SliceExpr::new().multiline(true);
-        for effect in &extensions.memory_effects {
+    });
+    let immediate_constants = extensions.immediate_constants.iter().map(|constant| {
+        let (operand, value) = (lit(constant.operand), lit(constant.value));
+        quote!(architectura_core::FormImmediateConstantRef { operand: #operand, value: #value })
+    });
+    let upper_lane_writes = extensions.upper_lane_writes.iter().map(|write| {
+        let (operand, parent_bits) = (lit(write.operand), lit(write.parent_bits));
+        let behavior = debug_tokens(write.behavior);
+        quote! {
+            architectura_core::FormUpperLaneWrite {
+                operand: #operand,
+                parent_bits: #parent_bits,
+                behavior: architectura_core::FormUpperLaneBehavior::#behavior,
+            }
+        }
+    });
+    let operand_alternatives = extensions.operand_alternatives.iter().map(|alternative| {
+        let (operand, bits) = (lit(alternative.operand), lit(alternative.bits));
+        let kind = debug_tokens(alternative.kind);
+        let register_class = debug_tokens(alternative.register_class);
+        quote! {
+            architectura_core::FormOperandEncodingAlternative {
+                operand: #operand,
+                kind: architectura_core::FormOperandKind::#kind,
+                register_class: architectura_core::FormRegisterClass::#register_class,
+                bits: #bits,
+            }
+        }
+    });
+    let memory_effects = extensions
+        .memory_effects
+        .iter()
+        .map(|effect| {
             let target = match &effect.target {
                 architectura_core::FormMemoryTarget::Operand(operand) => {
-                    TupleCallExpr::new("architectura_core::FormMemoryTargetRef::Operand")
-                        .arg(int_lit(*operand))
-                        .build()
+                    let operand = lit(*operand);
+                    quote!(architectura_core::FormMemoryTargetRef::Operand(#operand))
                 }
                 architectura_core::FormMemoryTarget::Implicit(implicit) => {
-                    TupleCallExpr::new("architectura_core::FormMemoryTargetRef::Implicit")
-                        .arg(str_lit(implicit))
-                        .build()
+                    quote!(architectura_core::FormMemoryTargetRef::Implicit(#implicit))
                 }
                 unsupported => {
                     return Err(EmitError {
@@ -1037,315 +1105,129 @@ fn render_form_extension_catalog(
                     });
                 }
             };
-            mem_slice = mem_slice.item(
-                StructExpr::new("architectura_core::FormMemoryEffectRef")
-                    .field("target", target)
-                    .field(
-                        "access",
-                        path_variant(
-                            "architectura_core::FormOperandAccess",
-                            &format!("{:?}", effect.access),
-                        ),
-                    )
-                    .field(
-                        "fault",
-                        path_variant(
-                            "architectura_core::FormMemoryFault",
-                            &format!("{:?}", effect.fault),
-                        ),
-                    )
-                    .field(
-                        "alias",
-                        path_variant(
-                            "architectura_core::FormMemoryAlias",
-                            &format!("{:?}", effect.alias),
-                        ),
-                    )
-                    .field(
-                        "atomicity",
-                        path_variant(
-                            "architectura_core::FormMemoryAtomicity",
-                            &format!("{:?}", effect.atomicity),
-                        ),
-                    ),
-            );
-        }
-        writer.static_item(
-            Visibility::Private,
-            &form_static_ident(name, "_MEMORY_EFFECTS"),
-            "&[architectura_core::FormMemoryEffectRef<'static>]",
-            &mem_slice.build(),
-        );
+            let (access, fault) = (debug_tokens(effect.access), debug_tokens(effect.fault));
+            let (alias, atomicity) = (debug_tokens(effect.alias), debug_tokens(effect.atomicity));
+            Ok(quote! {
+                architectura_core::FormMemoryEffectRef {
+                    target: #target,
+                    access: architectura_core::FormOperandAccess::#access,
+                    fault: architectura_core::FormMemoryFault::#fault,
+                    alias: architectura_core::FormMemoryAlias::#alias,
+                    atomicity: architectura_core::FormMemoryAtomicity::#atomicity,
+                }
+            })
+        })
+        .collect::<Result<Vec<_>, EmitError>>()?;
 
-        for (index, address) in extensions.addresses.iter().enumerate() {
-            let sizes = SliceExpr::new()
-                .items(address.address_sizes.iter().copied().map(int_lit))
-                .build();
-            writer.static_item(
-                Visibility::Private,
-                &form_static_ident(name, &format!("_ADDRESS_{index}_SIZES")),
-                "&[u16]",
-                &sizes,
-            );
-        }
-
-        let mut addr_slice = SliceExpr::new().multiline(true);
-        for (index, address) in extensions.addresses.iter().enumerate() {
-            addr_slice = addr_slice.item(
-                StructExpr::new("architectura_core::FormAddressEncodingRef")
-                    .field("operand", int_lit(address.operand))
-                    .field(
-                        "kind",
-                        path_variant(
-                            "architectura_core::FormAddressKind",
-                            &format!("{:?}", address.kind),
-                        ),
-                    )
-                    .field(
-                        "address_sizes",
-                        form_static_ident(name, &format!("_ADDRESS_{index}_SIZES")),
-                    )
-                    .field(
-                        "override_availability",
-                        path_variant(
-                            "architectura_core::FormDecoratorAvailability",
-                            &format!("{:?}", address.override_availability),
-                        ),
-                    )
-                    .field(
-                        "displacement_bits",
-                        opt_expr(address.displacement_bits.map(int_lit)),
-                    ),
-            );
-        }
-        writer.static_item(
-            Visibility::Private,
-            &form_static_ident(name, "_ADDRESSES"),
-            "&[architectura_core::FormAddressEncodingRef<'static>]",
-            &addr_slice.build(),
-        );
-        writer.blank_line();
-    }
-
-    let mut ext_catalog = SliceExpr::new().multiline(true);
-    for form in &extended_forms {
-        let name = &form.descriptor.name;
-        let extensions = &form.extensions;
-        let mask = opt_expr(extensions.mask.map(|mask| {
-            StructExpr::new("architectura_core::FormMaskDecorator")
-                .field("operand", int_lit(mask.operand))
-                .field("bits", int_lit(mask.bits))
-                .field(
-                    "availability",
-                    path_variant(
-                        "architectura_core::FormDecoratorAvailability",
-                        &format!("{:?}", mask.availability),
-                    ),
-                )
-                .field(
-                    "zeroing",
-                    path_variant(
-                        "architectura_core::FormDecoratorAvailability",
-                        &format!("{:?}", mask.zeroing),
-                    ),
-                )
-                .build()
-        }));
-        let prefixes = StructExpr::new("architectura_core::FormPrefixes")
-            .multiline(true)
-            .field(
-                "lock",
-                path_variant(
-                    "architectura_core::FormDecoratorAvailability",
-                    &format!("{:?}", extensions.prefixes.lock),
-                ),
-            )
-            .field(
-                "rep",
-                path_variant(
-                    "architectura_core::FormDecoratorAvailability",
-                    &format!("{:?}", extensions.prefixes.rep),
-                ),
-            )
-            .field(
-                "repne",
-                path_variant(
-                    "architectura_core::FormDecoratorAvailability",
-                    &format!("{:?}", extensions.prefixes.repne),
-                ),
-            );
-        let ext_ref = StructExpr::new("architectura_core::FormExtensionsRef")
-            .multiline(true)
-            .field("fixed_operands", form_static_ident(name, "_FIXED_OPERANDS"))
-            .field(
-                "implicit_operands",
-                form_static_ident(name, "_IMPLICIT_OPERANDS"),
-            )
-            .field("mask", mask)
-            .field(
-                "sae",
-                path_variant(
-                    "architectura_core::FormDecoratorAvailability",
-                    &format!("{:?}", extensions.sae),
-                ),
-            )
-            .field(
-                "embedded_rounding",
-                form_static_ident(name, "_EMBEDDED_ROUNDING"),
-            )
-            .field("prefixes", prefixes)
-            .field("vsib", form_static_ident(name, "_VSIB"));
-        ext_catalog = ext_catalog.item(TupleExpr::new().item(str_lit(name)).item(ext_ref));
-    }
-    writer.static_item(
-        Visibility::Pub,
-        &Ident::from_asem("FORM_EXTENSION_CATALOG"),
-        "&[(&str, architectura_core::FormExtensionsRef<'static>)]",
-        &ext_catalog.build(),
-    );
-    writer.blank_line();
-
-    writer.doc_comment("Extended lowering-legality contracts for forms in `FORM_CATALOG`.");
-    let mut legality_catalog = SliceExpr::new().multiline(true);
-    for form in &extended_forms {
-        let name = &form.descriptor.name;
-        let extensions = &form.extensions;
-        let evex_b = match extensions.evex_b {
-            Some(evex_b) => {
-                let meaning = match evex_b.meaning {
-                    architectura_core::FormEvexBMeaning::Broadcast {
-                        operand,
-                        element_bits,
-                    } => StructExpr::new("architectura_core::FormEvexBMeaning::Broadcast")
-                        .field("operand", int_lit(operand))
-                        .field("element_bits", int_lit(element_bits))
-                        .build(),
-                    architectura_core::FormEvexBMeaning::BroadcastOrRegister {
-                        operand,
-                        element_bits,
-                        register,
-                    } => {
-                        StructExpr::new("architectura_core::FormEvexBMeaning::BroadcastOrRegister")
-                            .field("operand", int_lit(operand))
-                            .field("element_bits", int_lit(element_bits))
-                            .field(
-                                "register",
-                                path_variant(
-                                    "architectura_core::FormEvexBRegisterMeaning",
-                                    &format!("{register:?}"),
-                                ),
-                            )
-                            .build()
-                    }
-                    architectura_core::FormEvexBMeaning::EmbeddedRounding => {
-                        path("architectura_core::FormEvexBMeaning::EmbeddedRounding")
-                    }
-                    architectura_core::FormEvexBMeaning::SuppressAllExceptions => {
-                        path("architectura_core::FormEvexBMeaning::SuppressAllExceptions")
-                    }
-                    unsupported => {
-                        return Err(EmitError {
-                            symbol: name.clone(),
-                            operation: format!("unsupported EVEX.b meaning {unsupported:?}"),
-                        });
-                    }
-                };
-                some_expr(
-                    StructExpr::new("architectura_core::FormEvexB")
-                        .field(
-                            "availability",
-                            path_variant(
-                                "architectura_core::FormDecoratorAvailability",
-                                &format!("{:?}", evex_b.availability),
-                            ),
-                        )
-                        .field("meaning", meaning),
-                )
+    let mut address_sizes = TokenStream::new();
+    let mut addresses = Vec::with_capacity(extensions.addresses.len());
+    for (index, address) in extensions.addresses.iter().enumerate() {
+        let sizes_ident = form_static_ident(name, &format!("_ADDRESS_{index}_SIZES"));
+        let sizes = address.address_sizes.iter().copied().map(lit);
+        address_sizes.extend(quote!(static #sizes_ident: &[u16] = &[#(#sizes),*];));
+        let operand = lit(address.operand);
+        let kind = debug_tokens(address.kind);
+        let override_availability = debug_tokens(address.override_availability);
+        let displacement_bits = opt(address.displacement_bits.map(lit));
+        addresses.push(quote! {
+            architectura_core::FormAddressEncodingRef {
+                operand: #operand,
+                kind: architectura_core::FormAddressKind::#kind,
+                address_sizes: #sizes_ident,
+                override_availability: architectura_core::FormDecoratorAvailability::#override_availability,
+                displacement_bits: #displacement_bits,
             }
-            None => none_expr(),
-        };
-        let legality_ref = StructExpr::new("architectura_core::FormLegalityExtensionsRef")
-            .multiline(true)
-            .field("evex_b", evex_b)
-            .field("immediates", form_static_ident(name, "_IMMEDIATES"))
-            .field("upper_lane_writes", form_static_ident(name, "_UPPER_LANES"))
-            .field(
-                "operand_alternatives",
-                form_static_ident(name, "_ALTERNATIVES"),
-            )
-            .field("memory_effects", form_static_ident(name, "_MEMORY_EFFECTS"))
-            .field("addresses", form_static_ident(name, "_ADDRESSES"));
-        legality_catalog =
-            legality_catalog.item(TupleExpr::new().item(str_lit(name)).item(legality_ref));
+        });
     }
-    writer.static_item(
-        Visibility::Pub,
-        &Ident::from_asem("FORM_LEGALITY_CATALOG"),
-        "&[(&str, architectura_core::FormLegalityExtensionsRef<'static>)]",
-        &legality_catalog.build(),
-    );
-    writer.blank_line();
 
-    writer.doc_comment("Exact fixed-value constraints for encoded immediate operands.");
-    let mut imm_const_catalog = SliceExpr::new().multiline(true);
-    for form in &extended_forms {
-        if form.extensions.immediate_constants.is_empty() {
-            continue;
+    let fixed_ident = form_static_ident(name, "_FIXED_OPERANDS");
+    let implicit_ident = form_static_ident(name, "_IMPLICIT_OPERANDS");
+    let rounding_ident = form_static_ident(name, "_EMBEDDED_ROUNDING");
+    let vsib_ident = form_static_ident(name, "_VSIB");
+    let immediates_ident = form_static_ident(name, "_IMMEDIATES");
+    let constants_ident = form_static_ident(name, "_IMMEDIATE_CONSTANTS");
+    let upper_lanes_ident = form_static_ident(name, "_UPPER_LANES");
+    let alternatives_ident = form_static_ident(name, "_ALTERNATIVES");
+    let memory_effects_ident = form_static_ident(name, "_MEMORY_EFFECTS");
+    let addresses_ident = form_static_ident(name, "_ADDRESSES");
+    Ok(quote! {
+        #lead
+        static #fixed_ident: &[architectura_core::FormFixedOperandRef<'static>] =
+            &[#(#fixed_operands),*];
+        static #implicit_ident: &[architectura_core::FormImplicitOperandRef<'static>] =
+            &[#(#implicit_operands),*];
+        static #rounding_ident: &[architectura_core::FormRoundingMode] =
+            &[#(architectura_core::FormRoundingMode::#embedded_rounding),*];
+        static #vsib_ident: &[architectura_core::FormVsibAddress] = &[#(#vsib),*];
+        static #immediates_ident: &[architectura_core::FormImmediateEncoding] =
+            &[#(#immediates),*];
+        static #constants_ident: &[architectura_core::FormImmediateConstantRef] =
+            &[#(#immediate_constants),*];
+        static #upper_lanes_ident: &[architectura_core::FormUpperLaneWrite] =
+            &[#(#upper_lane_writes),*];
+        static #alternatives_ident: &[architectura_core::FormOperandEncodingAlternative] =
+            &[#(#operand_alternatives),*];
+        static #memory_effects_ident: &[architectura_core::FormMemoryEffectRef<'static>] =
+            &[#(#memory_effects),*];
+        #address_sizes
+        static #addresses_ident: &[architectura_core::FormAddressEncodingRef<'static>] =
+            &[#(#addresses),*];
+    })
+}
+
+fn build_evex_b(
+    name: &str,
+    evex_b: architectura_core::FormEvexB,
+) -> Result<TokenStream, EmitError> {
+    use architectura_core::FormEvexBMeaning;
+    let meaning = match evex_b.meaning {
+        FormEvexBMeaning::Broadcast {
+            operand,
+            element_bits,
+        } => {
+            let (operand, element_bits) = (lit(operand), lit(element_bits));
+            quote! {
+                architectura_core::FormEvexBMeaning::Broadcast {
+                    operand: #operand,
+                    element_bits: #element_bits,
+                }
+            }
         }
-        let name = &form.descriptor.name;
-        imm_const_catalog = imm_const_catalog.item(
-            TupleExpr::new()
-                .item(str_lit(name))
-                .item(form_static_ident(name, "_IMMEDIATE_CONSTANTS")),
-        );
-    }
-    writer.static_item(
-        Visibility::Pub,
-        &Ident::from_asem("FORM_IMMEDIATE_CONSTANT_CATALOG"),
-        "&[(&str, &[architectura_core::FormImmediateConstantRef])]",
-        &imm_const_catalog.build(),
-    );
-    writer.blank_line();
-
-    writer.doc_comment("Find exact fixed-value immediate constraints by source-stable form name.");
-    writer.pub_fn(
-        &Ident::from_asem("form_immediate_constants_for"),
-        "(name: &str) -> Option<&'static [architectura_core::FormImmediateConstantRef]>",
-        |f| {
-            f.line("FORM_IMMEDIATE_CONSTANT_CATALOG.iter().find(|(form, _)| *form == name).map(|(_, constants)| *constants)");
-        },
-    );
-    writer.blank_line();
-
-    writer.doc_comment("Find additive constraints by source-stable form name.");
-    writer.pub_fn(
-        &Ident::from_asem("form_extensions_for"),
-        "(name: &str) -> Option<&'static architectura_core::FormExtensionsRef<'static>>",
-        |f| {
-            f.line("FORM_EXTENSION_CATALOG.iter().find(|(form, _)| *form == name).map(|(_, extensions)| extensions)");
-        },
-    );
-    writer.blank_line();
-
-    writer.doc_comment("Find extended lowering-legality constraints by source-stable form name.");
-    writer.pub_fn(
-        &Ident::from_asem("form_legality_for"),
-        "(name: &str) -> Option<&'static architectura_core::FormLegalityExtensionsRef<'static>>",
-        |f| {
-            f.line("FORM_LEGALITY_CATALOG.iter().find(|(form, _)| *form == name).map(|(_, legality)| legality)");
-        },
-    );
-    writer.blank_line();
-
-    writer.doc_comment("Iterate additive constraints through the base decoder-form lookup.");
-    writer.pub_fn(
-        &Ident::from_asem("form_extensions_for_decoder"),
-        "<'a>(decoder: &'a str) -> impl Iterator<Item = &'static architectura_core::FormExtensionsRef<'static>> + 'a",
-        |f| {
-            f.line("forms_for_decoder(decoder).filter_map(|form| form_extensions_for(form.name))");
-        },
-    );
-    Ok(())
+        FormEvexBMeaning::BroadcastOrRegister {
+            operand,
+            element_bits,
+            register,
+        } => {
+            let (operand, element_bits) = (lit(operand), lit(element_bits));
+            let register = debug_tokens(register);
+            quote! {
+                architectura_core::FormEvexBMeaning::BroadcastOrRegister {
+                    operand: #operand,
+                    element_bits: #element_bits,
+                    register: architectura_core::FormEvexBRegisterMeaning::#register,
+                }
+            }
+        }
+        FormEvexBMeaning::EmbeddedRounding => {
+            quote!(architectura_core::FormEvexBMeaning::EmbeddedRounding)
+        }
+        FormEvexBMeaning::SuppressAllExceptions => {
+            quote!(architectura_core::FormEvexBMeaning::SuppressAllExceptions)
+        }
+        unsupported => {
+            return Err(EmitError {
+                symbol: name.to_owned(),
+                operation: format!("unsupported EVEX.b meaning {unsupported:?}"),
+            });
+        }
+    };
+    let availability = debug_tokens(evex_b.availability);
+    Ok(quote! {
+        architectura_core::FormEvexB {
+            availability: architectura_core::FormDecoratorAvailability::#availability,
+            meaning: #meaning,
+        }
+    })
 }
 
 // ───────────────────────────── micro-op builders ─────────────────────────────
@@ -1355,273 +1237,240 @@ fn build_op(
     op: MicroOpRef<'_>,
     references: &HashMap<usize, String>,
     opaque_pool: &OpaquePool,
-) -> Result<Expr, EmitError> {
-    let expr = match op {
-        MicroOpRef::ReadOp { dst, op, w } => StructExpr::new("ReadOp")
-            .field("dst", int_lit(dst))
-            .field("op", int_lit(op))
-            .field("w", build_imm(w))
-            .build(),
-        MicroOpRef::WriteOp { op, src } => StructExpr::new("WriteOp")
-            .field("op", int_lit(op))
-            .field("src", int_lit(src))
-            .build(),
+) -> Result<TokenStream, EmitError> {
+    let tokens = match op {
+        MicroOpRef::ReadOp { dst, op, w } => {
+            let (dst, op, w) = (lit(dst), lit(op), build_imm(w));
+            quote!(ReadOp { dst: #dst, op: #op, w: #w })
+        }
+        MicroOpRef::WriteOp { op, src } => {
+            let (op, src) = (lit(op), lit(src));
+            quote!(WriteOp { op: #op, src: #src })
+        }
         MicroOpRef::WriteMasked {
             op,
             src,
             elem_bits,
             lanes,
-        } => StructExpr::new("WriteMasked")
-            .field("op", int_lit(op))
-            .field("src", int_lit(src))
-            .field("elem_bits", build_imm(elem_bits))
-            .field("lanes", build_imm(lanes))
-            .build(),
-        MicroOpRef::ReadWriteMask { dst, w } => StructExpr::new("ReadWriteMask")
-            .field("dst", int_lit(dst))
-            .field("w", build_imm(w))
-            .build(),
-        MicroOpRef::WriteWriteMask { src, w } => StructExpr::new("WriteWriteMask")
-            .field("src", int_lit(src))
-            .field("w", build_imm(w))
-            .build(),
-        MicroOpRef::Const { dst, val, w } => StructExpr::new("Const")
-            .field("dst", int_lit(dst))
-            .field("val", build_imm(val))
-            .field("w", build_imm(w))
-            .build(),
-        MicroOpRef::EffAddr { dst, op } => StructExpr::new("EffAddr")
-            .field("dst", int_lit(dst))
-            .field("op", int_lit(op))
-            .build(),
-        MicroOpRef::EffOffset { dst, op } => StructExpr::new("EffOffset")
-            .field("dst", int_lit(dst))
-            .field("op", int_lit(op))
-            .build(),
-        MicroOpRef::MemBase { dst, op } => StructExpr::new("MemBase")
-            .field("dst", int_lit(dst))
-            .field("op", int_lit(op))
-            .build(),
-        MicroOpRef::MemIndex { dst, op } => StructExpr::new("MemIndex")
-            .field("dst", int_lit(dst))
-            .field("op", int_lit(op))
-            .build(),
-        MicroOpRef::ApplyWritebackCond { op, cond } => StructExpr::new("ApplyWritebackCond")
-            .field("op", int_lit(op))
-            .field("cond", int_lit(cond))
-            .build(),
-        MicroOpRef::WriteRegCond { reg, src, cond, w } => StructExpr::new("WriteRegCond")
-            .field("reg", build_reg(reg))
-            .field("src", int_lit(src))
-            .field("cond", int_lit(cond))
-            .field("w", build_imm(w))
-            .build(),
-        MicroOpRef::ApplyWriteback { op } => StructExpr::new("ApplyWriteback")
-            .field("op", int_lit(op))
-            .build(),
+        } => {
+            let (op, src) = (lit(op), lit(src));
+            let (elem_bits, lanes) = (build_imm(elem_bits), build_imm(lanes));
+            quote!(WriteMasked { op: #op, src: #src, elem_bits: #elem_bits, lanes: #lanes })
+        }
+        MicroOpRef::ReadWriteMask { dst, w } => {
+            let (dst, w) = (lit(dst), build_imm(w));
+            quote!(ReadWriteMask { dst: #dst, w: #w })
+        }
+        MicroOpRef::WriteWriteMask { src, w } => {
+            let (src, w) = (lit(src), build_imm(w));
+            quote!(WriteWriteMask { src: #src, w: #w })
+        }
+        MicroOpRef::Const { dst, val, w } => {
+            let (dst, val, w) = (lit(dst), build_imm(val), build_imm(w));
+            quote!(Const { dst: #dst, val: #val, w: #w })
+        }
+        MicroOpRef::EffAddr { dst, op } => {
+            let (dst, op) = (lit(dst), lit(op));
+            quote!(EffAddr { dst: #dst, op: #op })
+        }
+        MicroOpRef::EffOffset { dst, op } => {
+            let (dst, op) = (lit(dst), lit(op));
+            quote!(EffOffset { dst: #dst, op: #op })
+        }
+        MicroOpRef::MemBase { dst, op } => {
+            let (dst, op) = (lit(dst), lit(op));
+            quote!(MemBase { dst: #dst, op: #op })
+        }
+        MicroOpRef::MemIndex { dst, op } => {
+            let (dst, op) = (lit(dst), lit(op));
+            quote!(MemIndex { dst: #dst, op: #op })
+        }
+        MicroOpRef::ApplyWritebackCond { op, cond } => {
+            let (op, cond) = (lit(op), lit(cond));
+            quote!(ApplyWritebackCond { op: #op, cond: #cond })
+        }
+        MicroOpRef::WriteRegCond { reg, src, cond, w } => {
+            let (reg, src, cond, w) = (build_reg(reg), lit(src), lit(cond), build_imm(w));
+            quote!(WriteRegCond { reg: #reg, src: #src, cond: #cond, w: #w })
+        }
+        MicroOpRef::ApplyWriteback { op } => {
+            let op = lit(op);
+            quote!(ApplyWriteback { op: #op })
+        }
         MicroOpRef::StructuredLoad {
             list,
             mem,
             interleave,
             replicate,
-        } => StructExpr::new("StructuredLoad")
-            .field("list", int_lit(list))
-            .field("mem", int_lit(mem))
-            .field("interleave", int_lit(interleave))
-            .field("replicate", bool_lit(replicate))
-            .build(),
+        } => {
+            let (list, mem) = (lit(list), lit(mem));
+            quote! {
+                StructuredLoad { list: #list, mem: #mem, interleave: #interleave, replicate: #replicate }
+            }
+        }
         MicroOpRef::StructuredStore {
             list,
             mem,
             interleave,
-        } => StructExpr::new("StructuredStore")
-            .field("list", int_lit(list))
-            .field("mem", int_lit(mem))
-            .field("interleave", int_lit(interleave))
-            .build(),
+        } => {
+            let (list, mem) = (lit(list), lit(mem));
+            quote!(StructuredStore { list: #list, mem: #mem, interleave: #interleave })
+        }
         MicroOpRef::VectorTableLookup {
             dst,
             table,
             indices,
             preserve_out_of_range,
-        } => StructExpr::new("VectorTableLookup")
-            .field("dst", int_lit(dst))
-            .field("table", int_lit(table))
-            .field("indices", int_lit(indices))
-            .field("preserve_out_of_range", bool_lit(preserve_out_of_range))
-            .build(),
-        MicroOpRef::BinOp { dst, op, a, b, w } => StructExpr::new("BinOp")
-            .field("dst", int_lit(dst))
-            .field(
-                "op",
-                path_variant("architectura_core::BinOp", &format!("{op:?}")),
-            )
-            .field("a", int_lit(a))
-            .field("b", int_lit(b))
-            .field("w", build_imm(w))
-            .build(),
-        MicroOpRef::UnOp { dst, op, a, w } => StructExpr::new("UnOp")
-            .field("dst", int_lit(dst))
-            .field(
-                "op",
-                path_variant("architectura_core::UnOp", &format!("{op:?}")),
-            )
-            .field("a", int_lit(a))
-            .field("w", build_imm(w))
-            .build(),
-        MicroOpRef::Cmp { dst, op, a, b } => StructExpr::new("Cmp")
-            .field("dst", int_lit(dst))
-            .field(
-                "op",
-                path_variant("architectura_core::CmpOp", &format!("{op:?}")),
-            )
-            .field("a", int_lit(a))
-            .field("b", int_lit(b))
-            .build(),
-        MicroOpRef::Zext { dst, a, w } => StructExpr::new("Zext")
-            .field("dst", int_lit(dst))
-            .field("a", int_lit(a))
-            .field("w", build_imm(w))
-            .build(),
-        MicroOpRef::Sext { dst, a, w } => StructExpr::new("Sext")
-            .field("dst", int_lit(dst))
-            .field("a", int_lit(a))
-            .field("w", build_imm(w))
-            .build(),
-        MicroOpRef::Trunc { dst, a, w } => StructExpr::new("Trunc")
-            .field("dst", int_lit(dst))
-            .field("a", int_lit(a))
-            .field("w", build_imm(w))
-            .build(),
-        MicroOpRef::Snapshot { dst, a, w } => StructExpr::new("Snapshot")
-            .field("dst", int_lit(dst))
-            .field("a", int_lit(a))
-            .field("w", build_imm(w))
-            .build(),
-        MicroOpRef::Select { dst, cond, a, b } => StructExpr::new("Select")
-            .field("dst", int_lit(dst))
-            .field("cond", int_lit(cond))
-            .field("a", int_lit(a))
-            .field("b", int_lit(b))
-            .build(),
-        MicroOpRef::Load { dst, addr, w } => StructExpr::new("Load")
-            .field("dst", int_lit(dst))
-            .field("addr", int_lit(addr))
-            .field("w", build_imm(w))
-            .build(),
-        MicroOpRef::LoadCond { dst, addr, cond, w } => StructExpr::new("LoadCond")
-            .field("dst", int_lit(dst))
-            .field("addr", int_lit(addr))
-            .field("cond", int_lit(cond))
-            .field("w", build_imm(w))
-            .build(),
-        MicroOpRef::Store { addr, src } => StructExpr::new("Store")
-            .field("addr", int_lit(addr))
-            .field("src", int_lit(src))
-            .build(),
+        } => {
+            let (dst, table, indices) = (lit(dst), lit(table), lit(indices));
+            quote! {
+                VectorTableLookup {
+                    dst: #dst,
+                    table: #table,
+                    indices: #indices,
+                    preserve_out_of_range: #preserve_out_of_range,
+                }
+            }
+        }
+        MicroOpRef::BinOp { dst, op, a, b, w } => {
+            let (dst, op, a, b, w) = (lit(dst), debug_tokens(op), lit(a), lit(b), build_imm(w));
+            quote!(BinOp { dst: #dst, op: architectura_core::BinOp::#op, a: #a, b: #b, w: #w })
+        }
+        MicroOpRef::UnOp { dst, op, a, w } => {
+            let (dst, op, a, w) = (lit(dst), debug_tokens(op), lit(a), build_imm(w));
+            quote!(UnOp { dst: #dst, op: architectura_core::UnOp::#op, a: #a, w: #w })
+        }
+        MicroOpRef::Cmp { dst, op, a, b } => {
+            let (dst, op, a, b) = (lit(dst), debug_tokens(op), lit(a), lit(b));
+            quote!(Cmp { dst: #dst, op: architectura_core::CmpOp::#op, a: #a, b: #b })
+        }
+        MicroOpRef::Zext { dst, a, w } => {
+            let (dst, a, w) = (lit(dst), lit(a), build_imm(w));
+            quote!(Zext { dst: #dst, a: #a, w: #w })
+        }
+        MicroOpRef::Sext { dst, a, w } => {
+            let (dst, a, w) = (lit(dst), lit(a), build_imm(w));
+            quote!(Sext { dst: #dst, a: #a, w: #w })
+        }
+        MicroOpRef::Trunc { dst, a, w } => {
+            let (dst, a, w) = (lit(dst), lit(a), build_imm(w));
+            quote!(Trunc { dst: #dst, a: #a, w: #w })
+        }
+        MicroOpRef::Snapshot { dst, a, w } => {
+            let (dst, a, w) = (lit(dst), lit(a), build_imm(w));
+            quote!(Snapshot { dst: #dst, a: #a, w: #w })
+        }
+        MicroOpRef::Select { dst, cond, a, b } => {
+            let (dst, cond, a, b) = (lit(dst), lit(cond), lit(a), lit(b));
+            quote!(Select { dst: #dst, cond: #cond, a: #a, b: #b })
+        }
+        MicroOpRef::Load { dst, addr, w } => {
+            let (dst, addr, w) = (lit(dst), lit(addr), build_imm(w));
+            quote!(Load { dst: #dst, addr: #addr, w: #w })
+        }
+        MicroOpRef::LoadCond { dst, addr, cond, w } => {
+            let (dst, addr, cond, w) = (lit(dst), lit(addr), lit(cond), build_imm(w));
+            quote!(LoadCond { dst: #dst, addr: #addr, cond: #cond, w: #w })
+        }
+        MicroOpRef::Store { addr, src } => {
+            let (addr, src) = (lit(addr), lit(src));
+            quote!(Store { addr: #addr, src: #src })
+        }
         MicroOpRef::LoadContract {
             dst,
             addr,
             w,
             contract,
-        } => StructExpr::new("LoadContract")
-            .field("dst", int_lit(dst))
-            .field("addr", int_lit(addr))
-            .field("w", build_imm(w))
-            .field("contract", build_memory_contract(symbol, contract)?)
-            .build(),
+        } => {
+            let (dst, addr, w) = (lit(dst), lit(addr), build_imm(w));
+            let contract = build_memory_contract(symbol, contract)?;
+            quote!(LoadContract { dst: #dst, addr: #addr, w: #w, contract: #contract })
+        }
         MicroOpRef::StoreContract {
             addr,
             src,
             contract,
-        } => StructExpr::new("StoreContract")
-            .field("addr", int_lit(addr))
-            .field("src", int_lit(src))
-            .field("contract", build_memory_contract(symbol, contract)?)
-            .build(),
+        } => {
+            let (addr, src) = (lit(addr), lit(src));
+            let contract = build_memory_contract(symbol, contract)?;
+            quote!(StoreContract { addr: #addr, src: #src, contract: #contract })
+        }
         MicroOpRef::LoadContractCond {
             dst,
             addr,
             cond,
             w,
             contract,
-        } => StructExpr::new("LoadContractCond")
-            .field("dst", int_lit(dst))
-            .field("addr", int_lit(addr))
-            .field("cond", int_lit(cond))
-            .field("w", build_imm(w))
-            .field("contract", build_memory_contract(symbol, contract)?)
-            .build(),
+        } => {
+            let (dst, addr, cond, w) = (lit(dst), lit(addr), lit(cond), build_imm(w));
+            let contract = build_memory_contract(symbol, contract)?;
+            quote! {
+                LoadContractCond { dst: #dst, addr: #addr, cond: #cond, w: #w, contract: #contract }
+            }
+        }
         MicroOpRef::StoreContractCond {
             addr,
             src,
             cond,
             contract,
-        } => StructExpr::new("StoreContractCond")
-            .field("addr", int_lit(addr))
-            .field("src", int_lit(src))
-            .field("cond", int_lit(cond))
-            .field("contract", build_memory_contract(symbol, contract)?)
-            .build(),
+        } => {
+            let (addr, src, cond) = (lit(addr), lit(src), lit(cond));
+            let contract = build_memory_contract(symbol, contract)?;
+            quote!(StoreContractCond { addr: #addr, src: #src, cond: #cond, contract: #contract })
+        }
         MicroOpRef::LoadTry {
             dst,
             fault,
             addr,
             cond,
             w,
-        } => StructExpr::new("LoadTry")
-            .field("dst", int_lit(dst))
-            .field("fault", int_lit(fault))
-            .field("addr", int_lit(addr))
-            .field("cond", int_lit(cond))
-            .field("w", build_imm(w))
-            .build(),
-        MicroOpRef::StoreCond { addr, src, cond } => StructExpr::new("StoreCond")
-            .field("addr", int_lit(addr))
-            .field("src", int_lit(src))
-            .field("cond", int_lit(cond))
-            .build(),
-        MicroOpRef::ProbeWrite { addr, cond, w } => StructExpr::new("ProbeWrite")
-            .field("addr", int_lit(addr))
-            .field("cond", opt_expr(cond.map(int_lit)))
-            .field("w", build_imm(w))
-            .build(),
-        MicroOpRef::ReadReg { dst, reg, w } => StructExpr::new("ReadReg")
-            .field("dst", int_lit(dst))
-            .field("reg", build_reg(reg))
-            .field("w", build_imm(w))
-            .build(),
-        MicroOpRef::WriteReg { reg, src, w } => StructExpr::new("WriteReg")
-            .field("reg", build_reg(reg))
-            .field("src", int_lit(src))
-            .field("w", build_imm(w))
-            .build(),
+        } => {
+            let (dst, fault, addr, cond) = (lit(dst), lit(fault), lit(addr), lit(cond));
+            let w = build_imm(w);
+            quote!(LoadTry { dst: #dst, fault: #fault, addr: #addr, cond: #cond, w: #w })
+        }
+        MicroOpRef::StoreCond { addr, src, cond } => {
+            let (addr, src, cond) = (lit(addr), lit(src), lit(cond));
+            quote!(StoreCond { addr: #addr, src: #src, cond: #cond })
+        }
+        MicroOpRef::ProbeWrite { addr, cond, w } => {
+            let (addr, cond, w) = (lit(addr), opt(cond.map(lit)), build_imm(w));
+            quote!(ProbeWrite { addr: #addr, cond: #cond, w: #w })
+        }
+        MicroOpRef::ReadReg { dst, reg, w } => {
+            let (dst, reg, w) = (lit(dst), build_reg(reg), build_imm(w));
+            quote!(ReadReg { dst: #dst, reg: #reg, w: #w })
+        }
+        MicroOpRef::WriteReg { reg, src, w } => {
+            let (reg, src, w) = (build_reg(reg), lit(src), build_imm(w));
+            quote!(WriteReg { reg: #reg, src: #src, w: #w })
+        }
         MicroOpRef::ReadRegComputed {
             dst,
             base,
             offset,
             count,
             w,
-        } => StructExpr::new("ReadRegComputed")
-            .field("dst", int_lit(dst))
-            .field("base", build_register_id(base))
-            .field("offset", build_imm(offset))
-            .field("count", int_lit(count))
-            .field("w", build_imm(w))
-            .build(),
+        } => {
+            let (dst, base, offset) = (lit(dst), build_register_id(base), build_imm(offset));
+            let (count, w) = (lit(count), build_imm(w));
+            quote! {
+                ReadRegComputed { dst: #dst, base: #base, offset: #offset, count: #count, w: #w }
+            }
+        }
         MicroOpRef::WriteRegComputed {
             base,
             offset,
             count,
             src,
             w,
-        } => StructExpr::new("WriteRegComputed")
-            .field("base", build_register_id(base))
-            .field("offset", build_imm(offset))
-            .field("count", int_lit(count))
-            .field("src", int_lit(src))
-            .field("w", build_imm(w))
-            .build(),
+        } => {
+            let (base, offset) = (build_register_id(base), build_imm(offset));
+            let (count, src, w) = (lit(count), lit(src), build_imm(w));
+            quote! {
+                WriteRegComputed { base: #base, offset: #offset, count: #count, src: #src, w: #w }
+            }
+        }
         MicroOpRef::WriteRegCondComputed {
             base,
             offset,
@@ -1629,81 +1478,77 @@ fn build_op(
             src,
             cond,
             w,
-        } => StructExpr::new("WriteRegCondComputed")
-            .field("base", build_register_id(base))
-            .field("offset", build_imm(offset))
-            .field("count", int_lit(count))
-            .field("src", int_lit(src))
-            .field("cond", int_lit(cond))
-            .field("w", build_imm(w))
-            .build(),
-        MicroOpRef::ReadFlag { dst, flag } => StructExpr::new("ReadFlag")
-            .field("dst", int_lit(dst))
-            .field(
-                "flag",
-                path_variant("architectura_core::Flag", &format!("{flag:?}")),
-            )
-            .build(),
-        MicroOpRef::WriteFlag { flag, src } => StructExpr::new("WriteFlag")
-            .field(
-                "flag",
-                path_variant("architectura_core::Flag", &format!("{flag:?}")),
-            )
-            .field("src", int_lit(src))
-            .build(),
-        MicroOpRef::EvalCond { dst, cond } => StructExpr::new("EvalCond")
-            .field("dst", int_lit(dst))
-            .field("cond", build_cond(symbol, cond)?)
-            .build(),
-        MicroOpRef::BinOpEntry { dst, a, b, w } => StructExpr::new("BinOpEntry")
-            .field("dst", int_lit(dst))
-            .field("a", int_lit(a))
-            .field("b", int_lit(b))
-            .field("w", build_imm(w))
-            .build(),
-        MicroOpRef::UnOpEntry { dst, a, w } => StructExpr::new("UnOpEntry")
-            .field("dst", int_lit(dst))
-            .field("a", int_lit(a))
-            .field("w", build_imm(w))
-            .build(),
-        MicroOpRef::ExtendEntry { dst, a, w } => StructExpr::new("ExtendEntry")
-            .field("dst", int_lit(dst))
-            .field("a", int_lit(a))
-            .field("w", build_imm(w))
-            .build(),
-        MicroOpRef::EmitFlagsEntry { result, a, b, w } => StructExpr::new("EmitFlagsEntry")
-            .field("result", int_lit(result))
-            .field("a", int_lit(a))
-            .field("b", int_lit(b))
-            .field("w", build_imm(w))
-            .build(),
+        } => {
+            let (base, offset) = (build_register_id(base), build_imm(offset));
+            let (count, src, cond, w) = (lit(count), lit(src), lit(cond), build_imm(w));
+            quote! {
+                WriteRegCondComputed {
+                    base: #base,
+                    offset: #offset,
+                    count: #count,
+                    src: #src,
+                    cond: #cond,
+                    w: #w,
+                }
+            }
+        }
+        MicroOpRef::ReadFlag { dst, flag } => {
+            let (dst, flag) = (lit(dst), debug_tokens(flag));
+            quote!(ReadFlag { dst: #dst, flag: architectura_core::Flag::#flag })
+        }
+        MicroOpRef::WriteFlag { flag, src } => {
+            let (flag, src) = (debug_tokens(flag), lit(src));
+            quote!(WriteFlag { flag: architectura_core::Flag::#flag, src: #src })
+        }
+        MicroOpRef::EvalCond { dst, cond } => {
+            let (dst, cond) = (lit(dst), build_cond(symbol, cond)?);
+            quote!(EvalCond { dst: #dst, cond: #cond })
+        }
+        MicroOpRef::BinOpEntry { dst, a, b, w } => {
+            let (dst, a, b, w) = (lit(dst), lit(a), lit(b), build_imm(w));
+            quote!(BinOpEntry { dst: #dst, a: #a, b: #b, w: #w })
+        }
+        MicroOpRef::UnOpEntry { dst, a, w } => {
+            let (dst, a, w) = (lit(dst), lit(a), build_imm(w));
+            quote!(UnOpEntry { dst: #dst, a: #a, w: #w })
+        }
+        MicroOpRef::ExtendEntry { dst, a, w } => {
+            let (dst, a, w) = (lit(dst), lit(a), build_imm(w));
+            quote!(ExtendEntry { dst: #dst, a: #a, w: #w })
+        }
+        MicroOpRef::EmitFlagsEntry { result, a, b, w } => {
+            let (result, a, b, w) = (lit(result), lit(a), lit(b), build_imm(w));
+            quote!(EmitFlagsEntry { result: #result, a: #a, b: #b, w: #w })
+        }
         MicroOpRef::EmitFlags {
             kind,
             result,
             a,
             b,
             w,
-        } => StructExpr::new("EmitFlags")
-            .field(
-                "kind",
-                path_variant("architectura_core::ArithKind", &format!("{kind:?}")),
-            )
-            .field("result", int_lit(result))
-            .field("a", int_lit(a))
-            .field("b", int_lit(b))
-            .field("w", build_imm(w))
-            .build(),
+        } => {
+            let (kind, result, a, b) = (debug_tokens(kind), lit(result), lit(a), lit(b));
+            let w = build_imm(w);
+            quote! {
+                EmitFlags {
+                    kind: architectura_core::ArithKind::#kind,
+                    result: #result,
+                    a: #a,
+                    b: #b,
+                    w: #w,
+                }
+            }
+        }
         MicroOpRef::Lut {
             dst,
             idx,
             table,
             elem_bits,
-        } => StructExpr::new("Lut")
-            .field("dst", int_lit(dst))
-            .field("idx", int_lit(idx))
-            .field("table", build_lut_table(table))
-            .field("elem_bits", build_imm(elem_bits))
-            .build(),
+        } => {
+            let (dst, idx) = (lit(dst), lit(idx));
+            let (table, elem_bits) = (build_lut_table(symbol, table)?, build_imm(elem_bits));
+            quote!(Lut { dst: #dst, idx: #idx, table: #table, elem_bits: #elem_bits })
+        }
         MicroOpRef::VecBinOp {
             dst,
             op,
@@ -1711,57 +1556,62 @@ fn build_op(
             b,
             elem_bits,
             lanes,
-        } => StructExpr::new("VecBinOp")
-            .field("dst", int_lit(dst))
-            .field(
-                "op",
-                path_variant("architectura_core::BinOp", &format!("{op:?}")),
-            )
-            .field("a", int_lit(a))
-            .field("b", int_lit(b))
-            .field("elem_bits", build_imm(elem_bits))
-            .field("lanes", build_imm(lanes))
-            .build(),
+        } => {
+            let (dst, op, a, b) = (lit(dst), debug_tokens(op), lit(a), lit(b));
+            let (elem_bits, lanes) = (build_imm(elem_bits), build_imm(lanes));
+            quote! {
+                VecBinOp {
+                    dst: #dst,
+                    op: architectura_core::BinOp::#op,
+                    a: #a,
+                    b: #b,
+                    elem_bits: #elem_bits,
+                    lanes: #lanes,
+                }
+            }
+        }
         MicroOpRef::VecBinOpEntry {
             dst,
             a,
             b,
             elem_bits,
             lanes,
-        } => StructExpr::new("VecBinOpEntry")
-            .field("dst", int_lit(dst))
-            .field("a", int_lit(a))
-            .field("b", int_lit(b))
-            .field("elem_bits", build_imm(elem_bits))
-            .field("lanes", build_imm(lanes))
-            .build(),
+        } => {
+            let (dst, a, b) = (lit(dst), lit(a), lit(b));
+            let (elem_bits, lanes) = (build_imm(elem_bits), build_imm(lanes));
+            quote! {
+                VecBinOpEntry { dst: #dst, a: #a, b: #b, elem_bits: #elem_bits, lanes: #lanes }
+            }
+        }
         MicroOpRef::VecUnOp {
             dst,
             op,
             a,
             elem_bits,
             lanes,
-        } => StructExpr::new("VecUnOp")
-            .field("dst", int_lit(dst))
-            .field(
-                "op",
-                path_variant("architectura_core::UnOp", &format!("{op:?}")),
-            )
-            .field("a", int_lit(a))
-            .field("elem_bits", build_imm(elem_bits))
-            .field("lanes", build_imm(lanes))
-            .build(),
+        } => {
+            let (dst, op, a) = (lit(dst), debug_tokens(op), lit(a));
+            let (elem_bits, lanes) = (build_imm(elem_bits), build_imm(lanes));
+            quote! {
+                VecUnOp {
+                    dst: #dst,
+                    op: architectura_core::UnOp::#op,
+                    a: #a,
+                    elem_bits: #elem_bits,
+                    lanes: #lanes,
+                }
+            }
+        }
         MicroOpRef::VecUnOpEntry {
             dst,
             a,
             elem_bits,
             lanes,
-        } => StructExpr::new("VecUnOpEntry")
-            .field("dst", int_lit(dst))
-            .field("a", int_lit(a))
-            .field("elem_bits", build_imm(elem_bits))
-            .field("lanes", build_imm(lanes))
-            .build(),
+        } => {
+            let (dst, a) = (lit(dst), lit(a));
+            let (elem_bits, lanes) = (build_imm(elem_bits), build_imm(lanes));
+            quote!(VecUnOpEntry { dst: #dst, a: #a, elem_bits: #elem_bits, lanes: #lanes })
+        }
         MicroOpRef::VecCompare {
             dst,
             pred,
@@ -1769,76 +1619,72 @@ fn build_op(
             b,
             elem_bits,
             lanes,
-        } => StructExpr::new("VecCompare")
-            .field("dst", int_lit(dst))
-            .field(
-                "pred",
-                path_variant("architectura_core::CmpOp", &format!("{pred:?}")),
-            )
-            .field("a", int_lit(a))
-            .field("b", int_lit(b))
-            .field("elem_bits", build_imm(elem_bits))
-            .field("lanes", build_imm(lanes))
-            .build(),
+        } => {
+            let (dst, pred, a, b) = (lit(dst), debug_tokens(pred), lit(a), lit(b));
+            let (elem_bits, lanes) = (build_imm(elem_bits), build_imm(lanes));
+            quote! {
+                VecCompare {
+                    dst: #dst,
+                    pred: architectura_core::CmpOp::#pred,
+                    a: #a,
+                    b: #b,
+                    elem_bits: #elem_bits,
+                    lanes: #lanes,
+                }
+            }
+        }
         MicroOpRef::VecReduce {
             dst,
             kind,
             a,
             elem_bits,
             lanes,
-        } => StructExpr::new("VecReduce")
-            .field("dst", int_lit(dst))
-            .field(
-                "kind",
-                path_variant("architectura_core::ReduceKind", &format!("{kind:?}")),
-            )
-            .field("a", int_lit(a))
-            .field("elem_bits", build_imm(elem_bits))
-            .field("lanes", build_imm(lanes))
-            .build(),
+        } => {
+            let (dst, kind, a) = (lit(dst), debug_tokens(kind), lit(a));
+            let (elem_bits, lanes) = (build_imm(elem_bits), build_imm(lanes));
+            quote! {
+                VecReduce {
+                    dst: #dst,
+                    kind: architectura_core::ReduceKind::#kind,
+                    a: #a,
+                    elem_bits: #elem_bits,
+                    lanes: #lanes,
+                }
+            }
+        }
         MicroOpRef::VBroadcast {
             dst,
             scalar,
             elem_bits,
             lanes,
-        } => StructExpr::new("VBroadcast")
-            .field("dst", int_lit(dst))
-            .field("scalar", int_lit(scalar))
-            .field("elem_bits", build_imm(elem_bits))
-            .field("lanes", build_imm(lanes))
-            .build(),
+        } => {
+            let (dst, scalar) = (lit(dst), lit(scalar));
+            let (elem_bits, lanes) = (build_imm(elem_bits), build_imm(lanes));
+            quote!(VBroadcast { dst: #dst, scalar: #scalar, elem_bits: #elem_bits, lanes: #lanes })
+        }
         MicroOpRef::VExtract {
             dst,
             vec,
             lane,
             elem_bits,
-        } => StructExpr::new("VExtract")
-            .field("dst", int_lit(dst))
-            .field("vec", int_lit(vec))
-            .field("lane", build_imm(lane))
-            .field("elem_bits", build_imm(elem_bits))
-            .build(),
+        } => {
+            let (dst, vec) = (lit(dst), lit(vec));
+            let (lane, elem_bits) = (build_imm(lane), build_imm(elem_bits));
+            quote!(VExtract { dst: #dst, vec: #vec, lane: #lane, elem_bits: #elem_bits })
+        }
         MicroOpRef::VInsert {
             dst,
             vec,
             elem,
             lane,
-        } => StructExpr::new("VInsert")
-            .field("dst", int_lit(dst))
-            .field("vec", int_lit(vec))
-            .field("elem", int_lit(elem))
-            .field("lane", build_imm(lane))
-            .build(),
-        MicroOpRef::FpBinOp { dst, op, a, b, w } => StructExpr::new("FpBinOp")
-            .field("dst", int_lit(dst))
-            .field(
-                "op",
-                path_variant("architectura_core::FpOp", &format!("{op:?}")),
-            )
-            .field("a", int_lit(a))
-            .field("b", int_lit(b))
-            .field("w", build_imm(w))
-            .build(),
+        } => {
+            let (dst, vec, elem, lane) = (lit(dst), lit(vec), lit(elem), build_imm(lane));
+            quote!(VInsert { dst: #dst, vec: #vec, elem: #elem, lane: #lane })
+        }
+        MicroOpRef::FpBinOp { dst, op, a, b, w } => {
+            let (dst, op, a, b, w) = (lit(dst), debug_tokens(op), lit(a), lit(b), build_imm(w));
+            quote!(FpBinOp { dst: #dst, op: architectura_core::FpOp::#op, a: #a, b: #b, w: #w })
+        }
         MicroOpRef::FpBinOpEx {
             dst,
             status,
@@ -1847,18 +1693,21 @@ fn build_op(
             b,
             w,
             round,
-        } => StructExpr::new("FpBinOpEx")
-            .field("dst", int_lit(dst))
-            .field("status", opt_expr(status.map(int_lit)))
-            .field(
-                "op",
-                path_variant("architectura_core::FpOp", &format!("{op:?}")),
-            )
-            .field("a", int_lit(a))
-            .field("b", int_lit(b))
-            .field("w", build_imm(w))
-            .field("round", build_round_source(round))
-            .build(),
+        } => {
+            let (dst, status, op) = (lit(dst), opt(status.map(lit)), debug_tokens(op));
+            let (a, b, w, round) = (lit(a), lit(b), build_imm(w), build_round_source(round));
+            quote! {
+                FpBinOpEx {
+                    dst: #dst,
+                    status: #status,
+                    op: architectura_core::FpOp::#op,
+                    a: #a,
+                    b: #b,
+                    w: #w,
+                    round: #round,
+                }
+            }
+        }
         MicroOpRef::FpCompare {
             dst,
             status,
@@ -1866,24 +1715,24 @@ fn build_op(
             a,
             b,
             w,
-        } => StructExpr::new("FpCompare")
-            .field("dst", int_lit(dst))
-            .field("status", opt_expr(status.map(int_lit)))
-            .field(
-                "pred",
-                path_variant("architectura_core::FpCmp", &format!("{pred:?}")),
-            )
-            .field("a", int_lit(a))
-            .field("b", int_lit(b))
-            .field("w", build_imm(w))
-            .build(),
-        MicroOpRef::FpFma { dst, a, b, c, w } => StructExpr::new("FpFma")
-            .field("dst", int_lit(dst))
-            .field("a", int_lit(a))
-            .field("b", int_lit(b))
-            .field("c", int_lit(c))
-            .field("w", build_imm(w))
-            .build(),
+        } => {
+            let (dst, status, pred) = (lit(dst), opt(status.map(lit)), debug_tokens(pred));
+            let (a, b, w) = (lit(a), lit(b), build_imm(w));
+            quote! {
+                FpCompare {
+                    dst: #dst,
+                    status: #status,
+                    pred: architectura_core::FpCmp::#pred,
+                    a: #a,
+                    b: #b,
+                    w: #w,
+                }
+            }
+        }
+        MicroOpRef::FpFma { dst, a, b, c, w } => {
+            let (dst, a, b, c, w) = (lit(dst), lit(a), lit(b), lit(c), build_imm(w));
+            quote!(FpFma { dst: #dst, a: #a, b: #b, c: #c, w: #w })
+        }
         MicroOpRef::FpFmaEx {
             dst,
             status,
@@ -1892,28 +1741,32 @@ fn build_op(
             c,
             w,
             round,
-        } => StructExpr::new("FpFmaEx")
-            .field("dst", int_lit(dst))
-            .field("status", opt_expr(status.map(int_lit)))
-            .field("a", int_lit(a))
-            .field("b", int_lit(b))
-            .field("c", int_lit(c))
-            .field("w", build_imm(w))
-            .field("round", build_round_source(round))
-            .build(),
+        } => {
+            let (dst, status, a, b, c) = (lit(dst), opt(status.map(lit)), lit(a), lit(b), lit(c));
+            let (w, round) = (build_imm(w), build_round_source(round));
+            quote! {
+                FpFmaEx {
+                    dst: #dst,
+                    status: #status,
+                    a: #a,
+                    b: #b,
+                    c: #c,
+                    w: #w,
+                    round: #round,
+                }
+            }
+        }
         MicroOpRef::FpConvert {
             dst,
             status,
             a,
             from,
             to,
-        } => StructExpr::new("FpConvert")
-            .field("dst", int_lit(dst))
-            .field("status", opt_expr(status.map(int_lit)))
-            .field("a", int_lit(a))
-            .field("from", build_imm(from))
-            .field("to", build_imm(to))
-            .build(),
+        } => {
+            let (dst, status, a) = (lit(dst), opt(status.map(lit)), lit(a));
+            let (from, to) = (build_imm(from), build_imm(to));
+            quote!(FpConvert { dst: #dst, status: #status, a: #a, from: #from, to: #to })
+        }
         MicroOpRef::FpConvertEx {
             dst,
             status,
@@ -1921,20 +1774,24 @@ fn build_op(
             from,
             to,
             round,
-        } => StructExpr::new("FpConvertEx")
-            .field("dst", int_lit(dst))
-            .field("status", opt_expr(status.map(int_lit)))
-            .field("a", int_lit(a))
-            .field("from", build_imm(from))
-            .field("to", build_imm(to))
-            .field("round", build_round_source(round))
-            .build(),
-        MicroOpRef::FpToInt { dst, a, to, signed } => StructExpr::new("FpToInt")
-            .field("dst", int_lit(dst))
-            .field("a", int_lit(a))
-            .field("to", build_imm(to))
-            .field("signed", bool_lit(signed))
-            .build(),
+        } => {
+            let (dst, status, a) = (lit(dst), opt(status.map(lit)), lit(a));
+            let (from, to, round) = (build_imm(from), build_imm(to), build_round_source(round));
+            quote! {
+                FpConvertEx {
+                    dst: #dst,
+                    status: #status,
+                    a: #a,
+                    from: #from,
+                    to: #to,
+                    round: #round,
+                }
+            }
+        }
+        MicroOpRef::FpToInt { dst, a, to, signed } => {
+            let (dst, a, to) = (lit(dst), lit(a), build_imm(to));
+            quote!(FpToInt { dst: #dst, a: #a, to: #to, signed: #signed })
+        }
         MicroOpRef::FpToIntEx {
             dst,
             status,
@@ -1942,20 +1799,24 @@ fn build_op(
             to,
             signed,
             round,
-        } => StructExpr::new("FpToIntEx")
-            .field("dst", int_lit(dst))
-            .field("status", opt_expr(status.map(int_lit)))
-            .field("a", int_lit(a))
-            .field("to", build_imm(to))
-            .field("signed", bool_lit(signed))
-            .field("round", build_round_source(round))
-            .build(),
-        MicroOpRef::IntToFp { dst, a, to, signed } => StructExpr::new("IntToFp")
-            .field("dst", int_lit(dst))
-            .field("a", int_lit(a))
-            .field("to", build_imm(to))
-            .field("signed", bool_lit(signed))
-            .build(),
+        } => {
+            let (dst, status, a) = (lit(dst), opt(status.map(lit)), lit(a));
+            let (to, round) = (build_imm(to), build_round_source(round));
+            quote! {
+                FpToIntEx {
+                    dst: #dst,
+                    status: #status,
+                    a: #a,
+                    to: #to,
+                    signed: #signed,
+                    round: #round,
+                }
+            }
+        }
+        MicroOpRef::IntToFp { dst, a, to, signed } => {
+            let (dst, a, to) = (lit(dst), lit(a), build_imm(to));
+            quote!(IntToFp { dst: #dst, a: #a, to: #to, signed: #signed })
+        }
         MicroOpRef::IntToFpEx {
             dst,
             status,
@@ -1963,14 +1824,20 @@ fn build_op(
             to,
             signed,
             round,
-        } => StructExpr::new("IntToFpEx")
-            .field("dst", int_lit(dst))
-            .field("status", opt_expr(status.map(int_lit)))
-            .field("a", int_lit(a))
-            .field("to", build_imm(to))
-            .field("signed", bool_lit(signed))
-            .field("round", build_round_source(round))
-            .build(),
+        } => {
+            let (dst, status, a) = (lit(dst), opt(status.map(lit)), lit(a));
+            let (to, round) = (build_imm(to), build_round_source(round));
+            quote! {
+                IntToFpEx {
+                    dst: #dst,
+                    status: #status,
+                    a: #a,
+                    to: #to,
+                    signed: #signed,
+                    round: #round,
+                }
+            }
+        }
         MicroOpRef::VecFpBinOp {
             dst,
             op,
@@ -1978,17 +1845,20 @@ fn build_op(
             b,
             elem_bits,
             lanes,
-        } => StructExpr::new("VecFpBinOp")
-            .field("dst", int_lit(dst))
-            .field(
-                "op",
-                path_variant("architectura_core::FpOp", &format!("{op:?}")),
-            )
-            .field("a", int_lit(a))
-            .field("b", int_lit(b))
-            .field("elem_bits", build_imm(elem_bits))
-            .field("lanes", build_imm(lanes))
-            .build(),
+        } => {
+            let (dst, op, a, b) = (lit(dst), debug_tokens(op), lit(a), lit(b));
+            let (elem_bits, lanes) = (build_imm(elem_bits), build_imm(lanes));
+            quote! {
+                VecFpBinOp {
+                    dst: #dst,
+                    op: architectura_core::FpOp::#op,
+                    a: #a,
+                    b: #b,
+                    elem_bits: #elem_bits,
+                    lanes: #lanes,
+                }
+            }
+        }
         MicroOpRef::VecFpBinOpEx {
             dst,
             status,
@@ -1998,19 +1868,24 @@ fn build_op(
             elem_bits,
             lanes,
             round,
-        } => StructExpr::new("VecFpBinOpEx")
-            .field("dst", int_lit(dst))
-            .field("status", opt_expr(status.map(int_lit)))
-            .field(
-                "op",
-                path_variant("architectura_core::FpOp", &format!("{op:?}")),
-            )
-            .field("a", int_lit(a))
-            .field("b", int_lit(b))
-            .field("elem_bits", build_imm(elem_bits))
-            .field("lanes", build_imm(lanes))
-            .field("round", build_round_source(round))
-            .build(),
+        } => {
+            let (dst, status, op) = (lit(dst), opt(status.map(lit)), debug_tokens(op));
+            let (a, b) = (lit(a), lit(b));
+            let (elem_bits, lanes) = (build_imm(elem_bits), build_imm(lanes));
+            let round = build_round_source(round);
+            quote! {
+                VecFpBinOpEx {
+                    dst: #dst,
+                    status: #status,
+                    op: architectura_core::FpOp::#op,
+                    a: #a,
+                    b: #b,
+                    elem_bits: #elem_bits,
+                    lanes: #lanes,
+                    round: #round,
+                }
+            }
+        }
         MicroOpRef::VecFpUnaryEx {
             dst,
             status,
@@ -2019,15 +1894,22 @@ fn build_op(
             elem_bits,
             lanes,
             round,
-        } => StructExpr::new("VecFpUnaryEx")
-            .field("dst", int_lit(dst))
-            .field("status", opt_expr(status.map(int_lit)))
-            .field("op", build_fp_unop(op))
-            .field("a", int_lit(a))
-            .field("elem_bits", build_imm(elem_bits))
-            .field("lanes", build_imm(lanes))
-            .field("round", build_round_source(round))
-            .build(),
+        } => {
+            let (dst, status, op, a) = (lit(dst), opt(status.map(lit)), build_fp_unop(op), lit(a));
+            let (elem_bits, lanes) = (build_imm(elem_bits), build_imm(lanes));
+            let round = build_round_source(round);
+            quote! {
+                VecFpUnaryEx {
+                    dst: #dst,
+                    status: #status,
+                    op: #op,
+                    a: #a,
+                    elem_bits: #elem_bits,
+                    lanes: #lanes,
+                    round: #round,
+                }
+            }
+        }
         MicroOpRef::VecFpFmaEx {
             dst,
             status,
@@ -2037,16 +1919,23 @@ fn build_op(
             elem_bits,
             lanes,
             round,
-        } => StructExpr::new("VecFpFmaEx")
-            .field("dst", int_lit(dst))
-            .field("status", opt_expr(status.map(int_lit)))
-            .field("a", int_lit(a))
-            .field("b", int_lit(b))
-            .field("c", int_lit(c))
-            .field("elem_bits", build_imm(elem_bits))
-            .field("lanes", build_imm(lanes))
-            .field("round", build_round_source(round))
-            .build(),
+        } => {
+            let (dst, status, a, b, c) = (lit(dst), opt(status.map(lit)), lit(a), lit(b), lit(c));
+            let (elem_bits, lanes) = (build_imm(elem_bits), build_imm(lanes));
+            let round = build_round_source(round);
+            quote! {
+                VecFpFmaEx {
+                    dst: #dst,
+                    status: #status,
+                    a: #a,
+                    b: #b,
+                    c: #c,
+                    elem_bits: #elem_bits,
+                    lanes: #lanes,
+                    round: #round,
+                }
+            }
+        }
         MicroOpRef::VecFpConvertEx {
             dst,
             status,
@@ -2055,15 +1944,22 @@ fn build_op(
             to,
             lanes,
             round,
-        } => StructExpr::new("VecFpConvertEx")
-            .field("dst", int_lit(dst))
-            .field("status", opt_expr(status.map(int_lit)))
-            .field("a", int_lit(a))
-            .field("from", build_imm(from))
-            .field("to", build_imm(to))
-            .field("lanes", build_imm(lanes))
-            .field("round", build_round_source(round))
-            .build(),
+        } => {
+            let (dst, status, a) = (lit(dst), opt(status.map(lit)), lit(a));
+            let (from, to, lanes) = (build_imm(from), build_imm(to), build_imm(lanes));
+            let round = build_round_source(round);
+            quote! {
+                VecFpConvertEx {
+                    dst: #dst,
+                    status: #status,
+                    a: #a,
+                    from: #from,
+                    to: #to,
+                    lanes: #lanes,
+                    round: #round,
+                }
+            }
+        }
         MicroOpRef::VecFpToIntEx {
             dst,
             status,
@@ -2073,16 +1969,23 @@ fn build_op(
             lanes,
             signed,
             round,
-        } => StructExpr::new("VecFpToIntEx")
-            .field("dst", int_lit(dst))
-            .field("status", opt_expr(status.map(int_lit)))
-            .field("a", int_lit(a))
-            .field("from", build_imm(from))
-            .field("to", build_imm(to))
-            .field("lanes", build_imm(lanes))
-            .field("signed", bool_lit(signed))
-            .field("round", build_round_source(round))
-            .build(),
+        } => {
+            let (dst, status, a) = (lit(dst), opt(status.map(lit)), lit(a));
+            let (from, to, lanes) = (build_imm(from), build_imm(to), build_imm(lanes));
+            let round = build_round_source(round);
+            quote! {
+                VecFpToIntEx {
+                    dst: #dst,
+                    status: #status,
+                    a: #a,
+                    from: #from,
+                    to: #to,
+                    lanes: #lanes,
+                    signed: #signed,
+                    round: #round,
+                }
+            }
+        }
         MicroOpRef::VecIntToFpEx {
             dst,
             status,
@@ -2092,16 +1995,23 @@ fn build_op(
             lanes,
             signed,
             round,
-        } => StructExpr::new("VecIntToFpEx")
-            .field("dst", int_lit(dst))
-            .field("status", opt_expr(status.map(int_lit)))
-            .field("a", int_lit(a))
-            .field("from", build_imm(from))
-            .field("to", build_imm(to))
-            .field("lanes", build_imm(lanes))
-            .field("signed", bool_lit(signed))
-            .field("round", build_round_source(round))
-            .build(),
+        } => {
+            let (dst, status, a) = (lit(dst), opt(status.map(lit)), lit(a));
+            let (from, to, lanes) = (build_imm(from), build_imm(to), build_imm(lanes));
+            let round = build_round_source(round);
+            quote! {
+                VecIntToFpEx {
+                    dst: #dst,
+                    status: #status,
+                    a: #a,
+                    from: #from,
+                    to: #to,
+                    lanes: #lanes,
+                    signed: #signed,
+                    round: #round,
+                }
+            }
+        }
         MicroOpRef::VecResize {
             dst,
             a,
@@ -2109,14 +2019,13 @@ fn build_op(
             to,
             lanes,
             signed,
-        } => StructExpr::new("VecResize")
-            .field("dst", int_lit(dst))
-            .field("a", int_lit(a))
-            .field("from", build_imm(from))
-            .field("to", build_imm(to))
-            .field("lanes", build_imm(lanes))
-            .field("signed", bool_lit(signed))
-            .build(),
+        } => {
+            let (dst, a) = (lit(dst), lit(a));
+            let (from, to, lanes) = (build_imm(from), build_imm(to), build_imm(lanes));
+            quote! {
+                VecResize { dst: #dst, a: #a, from: #from, to: #to, lanes: #lanes, signed: #signed }
+            }
+        }
         MicroOpRef::FunnelShift {
             dst,
             hi,
@@ -2124,14 +2033,12 @@ fn build_op(
             count,
             left,
             w,
-        } => StructExpr::new("FunnelShift")
-            .field("dst", int_lit(dst))
-            .field("hi", int_lit(hi))
-            .field("lo", int_lit(lo))
-            .field("count", int_lit(count))
-            .field("left", bool_lit(left))
-            .field("w", build_imm(w))
-            .build(),
+        } => {
+            let (dst, hi, lo, count, w) = (lit(dst), lit(hi), lit(lo), lit(count), build_imm(w));
+            quote! {
+                FunnelShift { dst: #dst, hi: #hi, lo: #lo, count: #count, left: #left, w: #w }
+            }
+        }
         MicroOpRef::VecFunnelShift {
             dst,
             hi,
@@ -2140,28 +2047,34 @@ fn build_op(
             left,
             elem_bits,
             lanes,
-        } => StructExpr::new("VecFunnelShift")
-            .field("dst", int_lit(dst))
-            .field("hi", int_lit(hi))
-            .field("lo", int_lit(lo))
-            .field("count", int_lit(count))
-            .field("left", bool_lit(left))
-            .field("elem_bits", build_imm(elem_bits))
-            .field("lanes", build_imm(lanes))
-            .build(),
+        } => {
+            let (dst, hi, lo, count) = (lit(dst), lit(hi), lit(lo), lit(count));
+            let (elem_bits, lanes) = (build_imm(elem_bits), build_imm(lanes));
+            quote! {
+                VecFunnelShift {
+                    dst: #dst,
+                    hi: #hi,
+                    lo: #lo,
+                    count: #count,
+                    left: #left,
+                    elem_bits: #elem_bits,
+                    lanes: #lanes,
+                }
+            }
+        }
         MicroOpRef::VecFpUnary {
             dst,
             op,
             a,
             elem_bits,
             lanes,
-        } => StructExpr::new("VecFpUnary")
-            .field("dst", int_lit(dst))
-            .field("op", build_fp_unop(op))
-            .field("a", int_lit(a))
-            .field("elem_bits", build_imm(elem_bits))
-            .field("lanes", build_imm(lanes))
-            .build(),
+        } => {
+            let (dst, op, a) = (lit(dst), build_fp_unop(op), lit(a));
+            let (elem_bits, lanes) = (build_imm(elem_bits), build_imm(lanes));
+            quote! {
+                VecFpUnary { dst: #dst, op: #op, a: #a, elem_bits: #elem_bits, lanes: #lanes }
+            }
+        }
         MicroOpRef::VecFpFma {
             dst,
             a,
@@ -2169,40 +2082,39 @@ fn build_op(
             c,
             elem_bits,
             lanes,
-        } => StructExpr::new("VecFpFma")
-            .field("dst", int_lit(dst))
-            .field("a", int_lit(a))
-            .field("b", int_lit(b))
-            .field("c", int_lit(c))
-            .field("elem_bits", build_imm(elem_bits))
-            .field("lanes", build_imm(lanes))
-            .build(),
+        } => {
+            let (dst, a, b, c) = (lit(dst), lit(a), lit(b), lit(c));
+            let (elem_bits, lanes) = (build_imm(elem_bits), build_imm(lanes));
+            quote! {
+                VecFpFma { dst: #dst, a: #a, b: #b, c: #c, elem_bits: #elem_bits, lanes: #lanes }
+            }
+        }
         MicroOpRef::VecIntToFp {
             dst,
             a,
             elem_bits,
             lanes,
             signed,
-        } => StructExpr::new("VecIntToFp")
-            .field("dst", int_lit(dst))
-            .field("a", int_lit(a))
-            .field("elem_bits", build_imm(elem_bits))
-            .field("lanes", build_imm(lanes))
-            .field("signed", bool_lit(signed))
-            .build(),
+        } => {
+            let (dst, a) = (lit(dst), lit(a));
+            let (elem_bits, lanes) = (build_imm(elem_bits), build_imm(lanes));
+            quote! {
+                VecIntToFp { dst: #dst, a: #a, elem_bits: #elem_bits, lanes: #lanes, signed: #signed }
+            }
+        }
         MicroOpRef::VecFpToInt {
             dst,
             a,
             elem_bits,
             lanes,
             signed,
-        } => StructExpr::new("VecFpToInt")
-            .field("dst", int_lit(dst))
-            .field("a", int_lit(a))
-            .field("elem_bits", build_imm(elem_bits))
-            .field("lanes", build_imm(lanes))
-            .field("signed", bool_lit(signed))
-            .build(),
+        } => {
+            let (dst, a) = (lit(dst), lit(a));
+            let (elem_bits, lanes) = (build_imm(elem_bits), build_imm(lanes));
+            quote! {
+                VecFpToInt { dst: #dst, a: #a, elem_bits: #elem_bits, lanes: #lanes, signed: #signed }
+            }
+        }
         MicroOpRef::VecFpCompare {
             dst,
             status,
@@ -2211,24 +2123,26 @@ fn build_op(
             b,
             elem_bits,
             lanes,
-        } => StructExpr::new("VecFpCompare")
-            .field("dst", int_lit(dst))
-            .field("status", opt_expr(status.map(int_lit)))
-            .field(
-                "pred",
-                path_variant("architectura_core::FpCmp", &format!("{pred:?}")),
-            )
-            .field("a", int_lit(a))
-            .field("b", int_lit(b))
-            .field("elem_bits", build_imm(elem_bits))
-            .field("lanes", build_imm(lanes))
-            .build(),
-        MicroOpRef::FpUnary { dst, op, a, w } => StructExpr::new("FpUnary")
-            .field("dst", int_lit(dst))
-            .field("op", build_fp_unop(op))
-            .field("a", int_lit(a))
-            .field("w", build_imm(w))
-            .build(),
+        } => {
+            let (dst, status, pred) = (lit(dst), opt(status.map(lit)), debug_tokens(pred));
+            let (a, b) = (lit(a), lit(b));
+            let (elem_bits, lanes) = (build_imm(elem_bits), build_imm(lanes));
+            quote! {
+                VecFpCompare {
+                    dst: #dst,
+                    status: #status,
+                    pred: architectura_core::FpCmp::#pred,
+                    a: #a,
+                    b: #b,
+                    elem_bits: #elem_bits,
+                    lanes: #lanes,
+                }
+            }
+        }
+        MicroOpRef::FpUnary { dst, op, a, w } => {
+            let (dst, op, a, w) = (lit(dst), build_fp_unop(op), lit(a), build_imm(w));
+            quote!(FpUnary { dst: #dst, op: #op, a: #a, w: #w })
+        }
         MicroOpRef::FpUnaryEx {
             dst,
             status,
@@ -2236,19 +2150,17 @@ fn build_op(
             a,
             w,
             round,
-        } => StructExpr::new("FpUnaryEx")
-            .field("dst", int_lit(dst))
-            .field("status", opt_expr(status.map(int_lit)))
-            .field("op", build_fp_unop(op))
-            .field("a", int_lit(a))
-            .field("w", build_imm(w))
-            .field("round", build_round_source(round))
-            .build(),
-        MicroOpRef::Choice { dst, w, request } => StructExpr::new("Choice")
-            .field("dst", int_lit(dst))
-            .field("w", build_imm(w))
-            .field("request", build_choice(symbol, request)?)
-            .build(),
+        } => {
+            let (dst, status, op, a) = (lit(dst), opt(status.map(lit)), build_fp_unop(op), lit(a));
+            let (w, round) = (build_imm(w), build_round_source(round));
+            quote! {
+                FpUnaryEx { dst: #dst, status: #status, op: #op, a: #a, w: #w, round: #round }
+            }
+        }
+        MicroOpRef::Choice { dst, w, request } => {
+            let (dst, w, request) = (lit(dst), build_imm(w), build_choice(symbol, request)?);
+            quote!(Choice { dst: #dst, w: #w, request: #request })
+        }
         MicroOpRef::AtomicRmw {
             dst,
             op,
@@ -2256,38 +2168,34 @@ fn build_op(
             val,
             w,
             event,
-        } => StructExpr::new("AtomicRmw")
-            .field("dst", int_lit(dst))
-            .field("op", build_atomic_op(op))
-            .field("addr", int_lit(addr))
-            .field("val", int_lit(val))
-            .field("w", build_imm(w))
-            .field("event", build_atomic_event(event))
-            .build(),
+        } => {
+            let (dst, op, addr, val) = (lit(dst), build_atomic_op(op), lit(addr), lit(val));
+            let (w, event) = (build_imm(w), build_atomic_event(event));
+            quote! {
+                AtomicRmw { dst: #dst, op: #op, addr: #addr, val: #val, w: #w, event: #event }
+            }
+        }
         MicroOpRef::LoadExcl {
             dst,
             addr,
             w,
             event,
-        } => StructExpr::new("LoadExcl")
-            .field("dst", int_lit(dst))
-            .field("addr", int_lit(addr))
-            .field("w", build_imm(w))
-            .field("event", build_atomic_event(event))
-            .build(),
+        } => {
+            let (dst, addr, w, event) =
+                (lit(dst), lit(addr), build_imm(w), build_atomic_event(event));
+            quote!(LoadExcl { dst: #dst, addr: #addr, w: #w, event: #event })
+        }
         MicroOpRef::StoreExcl {
             dst,
             addr,
             src,
             w,
             event,
-        } => StructExpr::new("StoreExcl")
-            .field("dst", int_lit(dst))
-            .field("addr", int_lit(addr))
-            .field("src", int_lit(src))
-            .field("w", build_imm(w))
-            .field("event", build_atomic_event(event))
-            .build(),
+        } => {
+            let (dst, addr, src) = (lit(dst), lit(addr), lit(src));
+            let (w, event) = (build_imm(w), build_atomic_event(event));
+            quote!(StoreExcl { dst: #dst, addr: #addr, src: #src, w: #w, event: #event })
+        }
         MicroOpRef::AtomicCmpxchg {
             old,
             ok,
@@ -2297,63 +2205,65 @@ fn build_op(
             w,
             event,
             failure_ordering,
-        } => StructExpr::new("AtomicCmpxchg")
-            .field("old", int_lit(old))
-            .field("ok", int_lit(ok))
-            .field("addr", int_lit(addr))
-            .field("expected", int_lit(expected))
-            .field("desired", int_lit(desired))
-            .field("w", build_imm(w))
-            .field("event", build_atomic_event(event))
-            .field("failure_ordering", build_failure_ordering(failure_ordering))
-            .build(),
-        MicroOpRef::Transaction { model } => StructExpr::new("Transaction")
-            .field(
-                "model",
-                path_variant("architectura_core::TransactionModel", &format!("{model:?}")),
-            )
-            .build(),
-        MicroOpRef::Progress { model } => StructExpr::new("Progress")
-            .field(
-                "model",
-                path_variant("architectura_core::ProgressModel", &format!("{model:?}")),
-            )
-            .build(),
-        MicroOpRef::Commit => path("Commit"),
+        } => {
+            let (old, ok, addr) = (lit(old), lit(ok), lit(addr));
+            let (expected, desired, w) = (lit(expected), lit(desired), build_imm(w));
+            let event = build_atomic_event(event);
+            let failure_ordering = build_failure_ordering(failure_ordering);
+            quote! {
+                AtomicCmpxchg {
+                    old: #old,
+                    ok: #ok,
+                    addr: #addr,
+                    expected: #expected,
+                    desired: #desired,
+                    w: #w,
+                    event: #event,
+                    failure_ordering: #failure_ordering,
+                }
+            }
+        }
+        MicroOpRef::Transaction { model } => {
+            let model = debug_tokens(model);
+            quote!(Transaction { model: architectura_core::TransactionModel::#model })
+        }
+        MicroOpRef::Progress { model } => {
+            let model = debug_tokens(model);
+            quote!(Progress { model: architectura_core::ProgressModel::#model })
+        }
+        MicroOpRef::Commit => quote!(Commit),
         MicroOpRef::Fence {
             request: FenceSpec::Explicit(request),
-        } => StructExpr::new("Fence")
-            .field(
-                "request",
-                TupleCallExpr::new("architectura_core::vm::FenceSpec::Explicit")
-                    .arg(build_fence_request(request)),
-            )
-            .build(),
+        } => {
+            let request = build_fence_request(request);
+            quote!(Fence { request: architectura_core::vm::FenceSpec::Explicit(#request) })
+        }
         MicroOpRef::Fence {
             request: FenceSpec::Instruction { fallback },
-        } => StructExpr::new("Fence")
-            .field(
-                "request",
-                StructExpr::new("architectura_core::vm::FenceSpec::Instruction")
-                    .field("fallback", build_fence_request(fallback)),
-            )
-            .build(),
-        MicroOpRef::TrapIf { cond, kind } => StructExpr::new("TrapIf")
-            .field("cond", int_lit(cond))
-            .field("kind", build_fault(kind))
-            .build(),
-        MicroOpRef::Fault { kind } => StructExpr::new("Fault")
-            .field("kind", build_fault(kind))
-            .build(),
-        MicroOpRef::TrapIfCode { cond, kind, code } => StructExpr::new("TrapIfCode")
-            .field("cond", int_lit(cond))
-            .field("kind", build_fault(kind))
-            .field("code", int_lit(code))
-            .build(),
-        MicroOpRef::Require { cond, reason } => StructExpr::new("Require")
-            .field("cond", int_lit(cond))
-            .field("reason", str_lit(reason))
-            .build(),
+        } => {
+            let fallback = build_fence_request(fallback);
+            quote! {
+                Fence {
+                    request: architectura_core::vm::FenceSpec::Instruction { fallback: #fallback },
+                }
+            }
+        }
+        MicroOpRef::TrapIf { cond, kind } => {
+            let (cond, kind) = (lit(cond), build_fault(kind));
+            quote!(TrapIf { cond: #cond, kind: #kind })
+        }
+        MicroOpRef::Fault { kind } => {
+            let kind = build_fault(kind);
+            quote!(Fault { kind: #kind })
+        }
+        MicroOpRef::TrapIfCode { cond, kind, code } => {
+            let (cond, kind, code) = (lit(cond), build_fault(kind), lit(code));
+            quote!(TrapIfCode { cond: #cond, kind: #kind, code: #code })
+        }
+        MicroOpRef::Require { cond, reason } => {
+            let cond = lit(cond);
+            quote!(Require { cond: #cond, reason: #reason })
+        }
         MicroOpRef::SegmentAddress {
             dst,
             segment,
@@ -2364,50 +2274,51 @@ fn build_op(
             guard,
             code,
             w,
-        } => StructExpr::new("SegmentAddress")
-            .field("dst", int_lit(dst))
-            .field(
-                "segment",
-                path_variant("architectura_core::Segment", &format!("{segment:?}")),
-            )
-            .field("offset", int_lit(offset))
-            .field("data", build_imm(data))
-            .field(
-                "access",
-                path_variant("architectura_core::SegmentAccess", &format!("{access:?}")),
-            )
-            .field("stack", bool_lit(stack))
-            .field("guard", opt_expr(guard.map(int_lit)))
-            .field("code", opt_expr(code.map(int_lit)))
-            .field("w", build_imm(w))
-            .build(),
-        MicroOpRef::LoadLinear { dst, addr, cond, w } => StructExpr::new("LoadLinear")
-            .field("dst", int_lit(dst))
-            .field("addr", int_lit(addr))
-            .field("cond", opt_expr(cond.map(int_lit)))
-            .field("w", build_imm(w))
-            .build(),
-        MicroOpRef::StoreLinear { addr, src, cond } => StructExpr::new("StoreLinear")
-            .field("addr", int_lit(addr))
-            .field("src", int_lit(src))
-            .field("cond", opt_expr(cond.map(int_lit)))
-            .build(),
+        } => {
+            let (dst, segment, offset) = (lit(dst), debug_tokens(segment), lit(offset));
+            let (data, access) = (build_imm(data), debug_tokens(access));
+            let (guard, code, w) = (opt(guard.map(lit)), opt(code.map(lit)), build_imm(w));
+            quote! {
+                SegmentAddress {
+                    dst: #dst,
+                    segment: architectura_core::Segment::#segment,
+                    offset: #offset,
+                    data: #data,
+                    access: architectura_core::SegmentAccess::#access,
+                    stack: #stack,
+                    guard: #guard,
+                    code: #code,
+                    w: #w,
+                }
+            }
+        }
+        MicroOpRef::LoadLinear { dst, addr, cond, w } => {
+            let (dst, addr, cond, w) = (lit(dst), lit(addr), opt(cond.map(lit)), build_imm(w));
+            quote!(LoadLinear { dst: #dst, addr: #addr, cond: #cond, w: #w })
+        }
+        MicroOpRef::StoreLinear { addr, src, cond } => {
+            let (addr, src, cond) = (lit(addr), lit(src), opt(cond.map(lit)));
+            quote!(StoreLinear { addr: #addr, src: #src, cond: #cond })
+        }
         MicroOpRef::OperandGuestBase {
             dst,
             op,
             bytes,
             access,
             w,
-        } => StructExpr::new("OperandGuestBase")
-            .field("dst", int_lit(dst))
-            .field("op", int_lit(op))
-            .field("bytes", build_imm(bytes))
-            .field(
-                "access",
-                path_variant("architectura_core::SegmentAccess", &format!("{access:?}")),
-            )
-            .field("w", build_imm(w))
-            .build(),
+        } => {
+            let (dst, op, bytes) = (lit(dst), lit(op), build_imm(bytes));
+            let (access, w) = (debug_tokens(access), build_imm(w));
+            quote! {
+                OperandGuestBase {
+                    dst: #dst,
+                    op: #op,
+                    bytes: #bytes,
+                    access: architectura_core::SegmentAccess::#access,
+                    w: #w,
+                }
+            }
+        }
         MicroOpRef::VecShiftVar {
             dst,
             a,
@@ -2415,167 +2326,138 @@ fn build_op(
             signed,
             elem_bits,
             lanes,
-        } => StructExpr::new("VecShiftVar")
-            .field("dst", int_lit(dst))
-            .field("a", int_lit(a))
-            .field("count", int_lit(count))
-            .field("signed", bool_lit(signed))
-            .field("elem_bits", build_imm(elem_bits))
-            .field("lanes", build_imm(lanes))
-            .build(),
-        MicroOpRef::ClearReservation { reservation } => StructExpr::new("ClearReservation")
-            .field(
-                "reservation",
-                TupleCallExpr::new("architectura_core::ReservationId").arg(int_lit(reservation.0)),
-            )
-            .build(),
+        } => {
+            let (dst, a, count) = (lit(dst), lit(a), lit(count));
+            let (elem_bits, lanes) = (build_imm(elem_bits), build_imm(lanes));
+            quote! {
+                VecShiftVar {
+                    dst: #dst,
+                    a: #a,
+                    count: #count,
+                    signed: #signed,
+                    elem_bits: #elem_bits,
+                    lanes: #lanes,
+                }
+            }
+        }
+        MicroOpRef::ClearReservation { reservation } => {
+            let reservation = lit(reservation.0);
+            quote! {
+                ClearReservation { reservation: architectura_core::ReservationId(#reservation) }
+            }
+        }
         MicroOpRef::OpaqueIntrinsic {
             dsts,
             args,
             w,
             descriptor,
         } => {
-            let ident = opaque_pool.lookup(symbol, descriptor)?;
-            StructExpr::new("OpaqueIntrinsic")
-                .field(
-                    "dsts",
-                    SliceExpr::new().items(dsts.iter().copied().map(int_lit)),
-                )
-                .field(
-                    "args",
-                    SliceExpr::new().items(args.iter().copied().map(int_lit)),
-                )
-                .field("w", build_imm(w))
-                .field("descriptor", ident)
-                .build()
+            let descriptor = opaque_pool.lookup(symbol, descriptor)?;
+            let (dsts, args) = (dsts.iter().copied().map(lit), args.iter().copied().map(lit));
+            let w = build_imm(w);
+            quote! {
+                OpaqueIntrinsic {
+                    dsts: &[#(#dsts),*],
+                    args: &[#(#args),*],
+                    w: #w,
+                    descriptor: #descriptor,
+                }
+            }
         }
         MicroOpRef::StaticIf { pred, then, els } => {
-            let mut then_slice = SliceExpr::new().multiline(true);
-            for inner in then {
-                then_slice = then_slice.item(build_op(symbol, *inner, references, opaque_pool)?);
-            }
-            let mut else_slice = SliceExpr::new().multiline(true);
-            for inner in els {
-                else_slice = else_slice.item(build_op(symbol, *inner, references, opaque_pool)?);
-            }
-            StructExpr::new("StaticIf")
-                .multiline(true)
-                .field("pred", build_pred(pred))
-                .field("then", then_slice)
-                .field("els", else_slice)
-                .build()
+            let pred = build_pred(pred);
+            let then = build_ops(symbol, then, references, opaque_pool)?;
+            let els = build_ops(symbol, els, references, opaque_pool)?;
+            quote!(StaticIf { pred: #pred, then: &[#(#then),*], els: &[#(#els),*] })
         }
         MicroOpRef::Unroll { count, body } => {
-            let mut body_slice = SliceExpr::new().multiline(true);
-            for inner in body {
-                body_slice = body_slice.item(build_op(symbol, *inner, references, opaque_pool)?);
-            }
-            StructExpr::new("Unroll")
-                .multiline(true)
-                .field("count", build_imm(count))
-                .field("body", body_slice)
-                .build()
+            let count = build_imm(count);
+            let body = build_ops(symbol, body, references, opaque_pool)?;
+            quote!(Unroll { count: #count, body: &[#(#body),*] })
         }
         MicroOpRef::Return(effect) => {
-            let effect_expr = build_effect(symbol, effect, references)?;
-            TupleCallExpr::new("Return").arg(effect_expr).build()
+            let effect = build_effect(symbol, effect, references)?;
+            quote!(Return(#effect))
         }
         unsupported => return unsupported_operation(symbol, unsupported),
     };
-    Ok(expr)
+    Ok(tokens)
 }
 
-fn build_fence_request(request: architectura_core::FenceRequest) -> Expr {
-    TupleCallExpr::new("architectura_core::FenceRequest::new")
-        .arg(path_variant(
-            "architectura_core::FenceKind",
-            &format!("{:?}", request.kind),
-        ))
-        .arg(path_variant(
-            "architectura_core::MemoryOrdering",
-            &format!("{:?}", request.ordering),
-        ))
-        .arg(path_variant(
-            "architectura_core::FenceScope",
-            &format!("{:?}", request.scope),
-        ))
-        .arg(path_variant(
-            "architectura_core::FenceDomain",
-            &format!("{:?}", request.domain),
-        ))
-        .arg(path_variant(
-            "architectura_core::FenceAccess",
-            &format!("{:?}", request.access),
-        ))
-        .arg(path_variant(
-            "architectura_core::FenceCompletion",
-            &format!("{:?}", request.completion),
-        ))
-        .build()
+fn build_fence_request(request: architectura_core::FenceRequest) -> TokenStream {
+    let (kind, ordering) = (debug_tokens(request.kind), debug_tokens(request.ordering));
+    let (scope, domain) = (debug_tokens(request.scope), debug_tokens(request.domain));
+    let (access, completion) = (
+        debug_tokens(request.access),
+        debug_tokens(request.completion),
+    );
+    quote! {
+        architectura_core::FenceRequest::new(
+            architectura_core::FenceKind::#kind,
+            architectura_core::MemoryOrdering::#ordering,
+            architectura_core::FenceScope::#scope,
+            architectura_core::FenceDomain::#domain,
+            architectura_core::FenceAccess::#access,
+            architectura_core::FenceCompletion::#completion,
+        )
+    }
 }
 
-fn build_pred(pred: architectura_core::vm::BuildPred) -> Expr {
+fn build_pred(pred: architectura_core::vm::BuildPred) -> TokenStream {
     use architectura_core::vm::BuildPred;
     match pred {
         BuildPred::OperandRegisterIs { op, id } => {
-            StructExpr::new("architectura_core::vm::BuildPred::OperandRegisterIs")
-                .field("op", int_lit(op))
-                .field("id", build_register_id(id))
-                .build()
+            let (op, id) = (lit(op), build_register_id(id));
+            quote!(architectura_core::vm::BuildPred::OperandRegisterIs { op: #op, id: #id })
         }
         BuildPred::OperandRegisterInRange { op, first, count } => {
-            StructExpr::new("architectura_core::vm::BuildPred::OperandRegisterInRange")
-                .field("op", int_lit(op))
-                .field("first", build_register_id(first))
-                .field("count", int_lit(count))
-                .build()
+            let (op, first, count) = (lit(op), build_register_id(first), lit(count));
+            quote! {
+                architectura_core::vm::BuildPred::OperandRegisterInRange {
+                    op: #op,
+                    first: #first,
+                    count: #count,
+                }
+            }
         }
         BuildPred::Mvex(architectura_core::MvexPred::Transform(transform)) => {
-            TupleCallExpr::new("architectura_core::vm::BuildPred::Mvex")
-                .arg(
-                    TupleCallExpr::new("architectura_core::MvexPred::Transform").arg(path_variant(
-                        "architectura_core::MvexTransform",
-                        &format!("{transform:?}"),
-                    )),
+            let transform = debug_tokens(transform);
+            quote! {
+                architectura_core::vm::BuildPred::Mvex(
+                    architectura_core::MvexPred::Transform(architectura_core::MvexTransform::#transform),
                 )
-                .build()
+            }
         }
-        BuildPred::Mvex(mvex) => TupleCallExpr::new("architectura_core::vm::BuildPred::Mvex")
-            .arg(path_variant(
-                "architectura_core::MvexPred",
-                &format!("{mvex:?}"),
-            ))
-            .build(),
+        BuildPred::Mvex(mvex) => {
+            let mvex = debug_tokens(mvex);
+            quote!(architectura_core::vm::BuildPred::Mvex(architectura_core::MvexPred::#mvex))
+        }
         BuildPred::OperandRegisterShiftIs { op, kind } => {
-            StructExpr::new("architectura_core::vm::BuildPred::OperandRegisterShiftIs")
-                .field("op", int_lit(op))
-                .field(
-                    "kind",
-                    path_variant("architectura_core::RegisterShiftKind", &format!("{kind:?}")),
-                )
-                .build()
+            let (op, kind) = (lit(op), debug_tokens(kind));
+            quote! {
+                architectura_core::vm::BuildPred::OperandRegisterShiftIs {
+                    op: #op,
+                    kind: architectura_core::RegisterShiftKind::#kind,
+                }
+            }
         }
         BuildPred::OperandRegisterExtendIs { op, kind } => {
-            StructExpr::new("architectura_core::vm::BuildPred::OperandRegisterExtendIs")
-                .field("op", int_lit(op))
-                .field(
-                    "kind",
-                    path_variant(
-                        "architectura_core::RegisterExtendKind",
-                        &format!("{kind:?}"),
-                    ),
-                )
-                .build()
+            let (op, kind) = (lit(op), debug_tokens(kind));
+            quote! {
+                architectura_core::vm::BuildPred::OperandRegisterExtendIs {
+                    op: #op,
+                    kind: architectura_core::RegisterExtendKind::#kind,
+                }
+            }
         }
         BuildPred::PredicateIs(cond) => {
-            TupleCallExpr::new("architectura_core::vm::BuildPred::PredicateIs")
-                .arg(path_variant(
-                    "architectura_core::Cond",
-                    &format!("{cond:?}"),
-                ))
-                .build()
+            let cond = debug_tokens(cond);
+            quote!(architectura_core::vm::BuildPred::PredicateIs(architectura_core::Cond::#cond))
         }
-        other => path_variant("architectura_core::vm::BuildPred", &format!("{other:?}")),
+        other => {
+            let other = debug_tokens(other);
+            quote!(architectura_core::vm::BuildPred::#other)
+        }
     }
 }
 
@@ -2583,110 +2465,103 @@ fn build_effect(
     symbol: &str,
     effect: EffectSpecRef<'_>,
     references: &HashMap<usize, String>,
-) -> Result<Expr, EmitError> {
-    let expr = match effect {
-        EffectSpecRef::FallThrough => path("EffectSpec::FallThrough"),
-        EffectSpecRef::Jump(target) => TupleCallExpr::new("EffectSpec::Jump")
-            .arg(build_target(symbol, target)?)
-            .build(),
+) -> Result<TokenStream, EmitError> {
+    let tokens = match effect {
+        EffectSpecRef::FallThrough => quote!(EffectSpec::FallThrough),
+        EffectSpecRef::Jump(target) => {
+            let target = build_target(symbol, target)?;
+            quote!(EffectSpec::Jump(#target))
+        }
         EffectSpecRef::Switch {
             value,
             cases,
             default,
         } => {
-            let mut cases_slice = SliceExpr::new().inline_trailing_comma(true);
-            for case in cases.iter() {
+            let cases = cases.iter().map(|case| {
                 let limbs = case.value_limbs();
-                let target = build_imm(case.target());
-                let item = if let [single] = limbs.as_slice() {
-                    TupleCallExpr::new("architectura_core::vm::ControlCaseSpecRef::u64")
-                        .arg(int_lit(*single))
-                        .arg(int_lit(case.bits()))
-                        .arg(target)
-                        .build()
+                let (bits, target) = (lit(case.bits()), build_imm(case.target()));
+                if let [single] = limbs.as_slice() {
+                    let single = lit(*single);
+                    quote!(architectura_core::vm::ControlCaseSpecRef::u64(#single, #bits, #target))
                 } else {
-                    let limb_slice = SliceExpr::new().items(limbs.iter().copied().map(int_lit));
-                    TupleCallExpr::new("architectura_core::vm::ControlCaseSpecRef::limbs")
-                        .arg(int_lit(case.bits()))
-                        .arg(limb_slice)
-                        .arg(target)
-                        .build()
-                };
-                cases_slice = cases_slice.item(item);
-            }
-            StructExpr::new("EffectSpec::Switch")
-                .field("value", int_lit(value))
-                .field("cases", cases_slice)
-                .field("default", build_imm(default))
-                .build()
+                    let limbs = limbs.iter().copied().map(lit);
+                    quote! {
+                        architectura_core::vm::ControlCaseSpecRef::limbs(#bits, &[#(#limbs),*], #target)
+                    }
+                }
+            });
+            let (value, default) = (lit(value), build_imm(default));
+            quote!(EffectSpec::Switch { value: #value, cases: &[#(#cases),*], default: #default })
         }
         EffectSpecRef::Branch {
             cond,
             taken,
             delay_slots,
             annul,
-        } => StructExpr::new("EffectSpec::Branch")
-            .field("cond", int_lit(cond))
-            .field("taken", build_target(symbol, taken)?)
-            .field("delay_slots", int_lit(delay_slots))
-            .field(
-                "annul",
-                path_variant("architectura_core::AnnulRule", &format!("{annul:?}")),
-            )
-            .build(),
+        } => {
+            let (cond, taken) = (lit(cond), build_target(symbol, taken)?);
+            let (delay_slots, annul) = (lit(delay_slots), debug_tokens(annul));
+            quote! {
+                EffectSpec::Branch {
+                    cond: #cond,
+                    taken: #taken,
+                    delay_slots: #delay_slots,
+                    annul: architectura_core::AnnulRule::#annul,
+                }
+            }
+        }
         EffectSpecRef::Call {
             target,
             link,
             timing,
-        } => StructExpr::new("EffectSpec::Call")
-            .field("target", build_target(symbol, target)?)
-            .field("link", int_lit(link))
-            .field(
-                "timing",
-                path_variant("architectura_core::LinkTiming", &format!("{timing:?}")),
-            )
-            .build(),
-        EffectSpecRef::CallNextInstruction { target, timing } => {
-            StructExpr::new("EffectSpec::CallNextInstruction")
-                .field("target", build_target(symbol, target)?)
-                .field(
-                    "timing",
-                    path_variant("architectura_core::LinkTiming", &format!("{timing:?}")),
-                )
-                .build()
+        } => {
+            let (target, link) = (build_target(symbol, target)?, lit(link));
+            let timing = debug_tokens(timing);
+            quote! {
+                EffectSpec::Call {
+                    target: #target,
+                    link: #link,
+                    timing: architectura_core::LinkTiming::#timing,
+                }
+            }
         }
-        EffectSpecRef::Ret(target) => TupleCallExpr::new("EffectSpec::Ret")
-            .arg(opt_expr(target.map(int_lit)))
-            .build(),
-        EffectSpecRef::RetMode(target, mode) => TupleCallExpr::new("EffectSpec::RetMode")
-            .arg(int_lit(target))
-            .arg(path_variant(
-                "architectura_core::ModeSwitch",
-                &format!("{mode:?}"),
-            ))
-            .build(),
-        EffectSpecRef::Trap { kind, payload } => StructExpr::new("EffectSpec::Trap")
-            .field("kind", build_fault(kind))
-            .field("payload", build_trap_payload(payload))
-            .build(),
+        EffectSpecRef::CallNextInstruction { target, timing } => {
+            let (target, timing) = (build_target(symbol, target)?, debug_tokens(timing));
+            quote! {
+                EffectSpec::CallNextInstruction {
+                    target: #target,
+                    timing: architectura_core::LinkTiming::#timing,
+                }
+            }
+        }
+        EffectSpecRef::Ret(target) => {
+            let target = opt(target.map(lit));
+            quote!(EffectSpec::Ret(#target))
+        }
+        EffectSpecRef::RetMode(target, mode) => {
+            let (target, mode) = (lit(target), debug_tokens(mode));
+            quote!(EffectSpec::RetMode(#target, architectura_core::ModeSwitch::#mode))
+        }
+        EffectSpecRef::Trap { kind, payload } => {
+            let (kind, payload) = (build_fault(kind), build_trap_payload(payload));
+            quote!(EffectSpec::Trap { kind: #kind, payload: #payload })
+        }
         EffectSpecRef::ConditionalTrap {
             cond,
             kind,
             payload,
-        } => StructExpr::new("EffectSpec::ConditionalTrap")
-            .field("cond", int_lit(cond))
-            .field("kind", build_fault(kind))
-            .field("payload", build_trap_payload(payload))
-            .build(),
-        EffectSpecRef::LoopLatch { cond } => StructExpr::new("EffectSpec::LoopLatch")
-            .field("cond", int_lit(cond))
-            .build(),
-        EffectSpecRef::Stop(reason) => TupleCallExpr::new("EffectSpec::Stop")
-            .arg(path_variant(
-                "architectura_core::ControlStopReason",
-                &format!("{reason:?}"),
-            ))
-            .build(),
+        } => {
+            let (cond, kind, payload) = (lit(cond), build_fault(kind), build_trap_payload(payload));
+            quote!(EffectSpec::ConditionalTrap { cond: #cond, kind: #kind, payload: #payload })
+        }
+        EffectSpecRef::LoopLatch { cond } => {
+            let cond = lit(cond);
+            quote!(EffectSpec::LoopLatch { cond: #cond })
+        }
+        EffectSpecRef::Stop(reason) => {
+            let reason = debug_tokens(reason);
+            quote!(EffectSpec::Stop(architectura_core::ControlStopReason::#reason))
+        }
         EffectSpecRef::Rep { cond, body, latch } => {
             let body_key = body as *const _ as usize;
             let latch_key = latch as *const _ as usize;
@@ -2698,31 +2573,29 @@ fn build_effect(
                 symbol: symbol.to_owned(),
                 operation: "REP latch does not name a compiled Asem subprogram".to_owned(),
             })?;
-            StructExpr::new("EffectSpec::Rep")
-                .field("cond", int_lit(cond))
-                .field("body", ref_expr(Ident::from_asem(body_symbol)))
-                .field("latch", ref_expr(Ident::from_asem(latch_symbol)))
-                .build()
+            let (cond, body, latch) = (lit(cond), ident(body_symbol), ident(latch_symbol));
+            quote!(EffectSpec::Rep { cond: #cond, body: &#body, latch: &#latch })
         }
         unsupported => return unsupported_operation(symbol, unsupported),
     };
-    Ok(expr)
+    Ok(tokens)
 }
 
 /// Render a `Lut` micro-op's table: the Rust path of a builtin table, identified
 /// by pointer identity against the builtin registry, or else an inline literal slice.
-fn build_lut_table(table: &[u8]) -> Expr {
-    crate::lower::BUILTIN_LUT_TABLES
+fn build_lut_table(symbol: &str, table: &[u8]) -> Result<TokenStream, EmitError> {
+    let builtin = crate::lower::BUILTIN_LUT_TABLES
         .iter()
-        .find(|(_, candidate, _)| std::ptr::eq(candidate.as_ptr(), table.as_ptr()))
-        .map_or_else(
-            || {
-                SliceExpr::new()
-                    .items(table.iter().copied().map(int_lit))
-                    .build()
-            },
-            |(_, _, builtin_path)| ref_expr(path(*builtin_path)),
-        )
+        .find(|(_, candidate, _)| std::ptr::eq(candidate.as_ptr(), table.as_ptr()));
+    let Some((_, _, rust_path)) = builtin else {
+        let bytes = table.iter().copied().map(lit);
+        return Ok(quote!(&[#(#bytes),*]));
+    };
+    let path: syn::Path = syn::parse_str(rust_path).map_err(|error| EmitError {
+        symbol: symbol.to_owned(),
+        operation: format!("builtin LUT path `{rust_path}` is not a Rust path: {error}"),
+    })?;
+    Ok(quote!(&#path))
 }
 
 // ─────────────────────────── opaque spec builders ────────────────────────────
@@ -2730,7 +2603,7 @@ fn build_lut_table(table: &[u8]) -> Expr {
 fn build_opaque_descriptor(
     symbol: &str,
     descriptor: architectura_core::OpaqueIntrinsicTemplateRef<'_>,
-) -> Result<Expr, EmitError> {
+) -> Result<TokenStream, EmitError> {
     use architectura_core::OpaqueIntrinsicTemplateRef::{Borrowed, Owned};
     match descriptor {
         Borrowed(spec) => build_opaque_spec(
@@ -2781,148 +2654,129 @@ fn build_opaque_spec(
     default_output: architectura_core::OpaqueOutputContract,
     outputs: &[architectura_core::OpaqueOutputContract],
     registers: &[architectura_core::OpaqueRegisterEffect],
-    memory: Expr,
-    faults: Expr,
+    memory: TokenStream,
+    faults: TokenStream,
     control: architectura_core::OpaqueControlBehavior,
     choices: &[architectura_core::OpaqueChoice],
     volatile: bool,
     fidelity: architectura_core::SemanticFidelity,
-) -> Result<Expr, EmitError> {
-    let input_roles =
-        SliceExpr::new().items(input_roles.iter().copied().map(build_opaque_input_role));
-    let outputs = SliceExpr::new().items(outputs.iter().copied().map(build_opaque_output));
-    let mut reg_slice = SliceExpr::new();
-    for effect in registers {
-        reg_slice = reg_slice.item(build_opaque_register(symbol, *effect)?);
-    }
-    let choices_slice = SliceExpr::new().items(choices.iter().map(|choice| {
-        StructExpr::new("architectura_core::OpaqueChoice")
-            .field("value", build_opaque_value_ref(choice.value))
-            .field(
-                "kind",
-                path_variant(
-                    "architectura_core::ChoiceKind",
-                    &format!("{:?}", choice.kind),
-                ),
-            )
-            .field(
-                "scope",
-                path_variant(
-                    "architectura_core::ChoiceScope",
-                    &format!("{:?}", choice.scope),
-                ),
-            )
-            .build()
-    }));
-
-    let spec = StructExpr::new("architectura_core::OpaqueIntrinsicSpecRef")
-        .field(
-            "identity",
-            StructExpr::new("architectura_core::OpaqueIntrinsicIdentityRef")
-                .field("name", str_lit(identity))
-                .field("revision", int_lit(revision)),
-        )
-        .field(
-            "reason",
-            path_variant(
-                "architectura_core::OpaqueReasonCode",
-                &format!("{reason:?}"),
-            ),
-        )
-        .field(
-            "default_input_role",
-            build_opaque_input_role(default_input_role),
-        )
-        .field("input_roles", input_roles)
-        .field("default_output", build_opaque_output(default_output))
-        .field("outputs", outputs)
-        .field("registers", reg_slice)
-        .field("memory", memory)
-        .field("faults", faults)
-        .field("control", build_opaque_control(control))
-        .field("choices", choices_slice)
-        .field("volatile", bool_lit(volatile))
-        .field("fidelity", build_fidelity(fidelity));
-
-    Ok(
-        TupleCallExpr::new("architectura_core::OpaqueIntrinsicTemplateRef::Borrowed")
-            .arg(spec)
-            .build(),
-    )
+) -> Result<TokenStream, EmitError> {
+    let input_roles = input_roles.iter().copied().map(build_opaque_input_role);
+    let outputs = outputs.iter().copied().map(build_opaque_output);
+    let registers = registers
+        .iter()
+        .map(|effect| build_opaque_register(symbol, *effect))
+        .collect::<Result<Vec<_>, _>>()?;
+    let choices = choices.iter().map(|choice| {
+        let value = build_opaque_value_ref(choice.value);
+        let (kind, scope) = (debug_tokens(choice.kind), debug_tokens(choice.scope));
+        quote! {
+            architectura_core::OpaqueChoice {
+                value: #value,
+                kind: architectura_core::ChoiceKind::#kind,
+                scope: architectura_core::ChoiceScope::#scope,
+            }
+        }
+    });
+    let (revision, reason) = (lit(revision), debug_tokens(reason));
+    let default_input_role = build_opaque_input_role(default_input_role);
+    let default_output = build_opaque_output(default_output);
+    let (control, fidelity) = (build_opaque_control(control), build_fidelity(fidelity));
+    Ok(quote! {
+        architectura_core::OpaqueIntrinsicTemplateRef::Borrowed(architectura_core::OpaqueIntrinsicSpecRef {
+            identity: architectura_core::OpaqueIntrinsicIdentityRef {
+                name: #identity,
+                revision: #revision,
+            },
+            reason: architectura_core::OpaqueReasonCode::#reason,
+            default_input_role: #default_input_role,
+            input_roles: &[#(#input_roles),*],
+            default_output: #default_output,
+            outputs: &[#(#outputs),*],
+            registers: &[#(#registers),*],
+            memory: #memory,
+            faults: #faults,
+            control: #control,
+            choices: &[#(#choices),*],
+            volatile: #volatile,
+            fidelity: #fidelity,
+        })
+    })
 }
 
-fn build_opaque_input_role(role: architectura_core::OpaqueInputRole) -> Expr {
+fn build_opaque_input_role(role: architectura_core::OpaqueInputRole) -> TokenStream {
     match role {
         architectura_core::OpaqueInputRole::Custom(value) => {
-            TupleCallExpr::new("architectura_core::OpaqueInputRole::Custom")
-                .arg(int_lit(value))
-                .build()
+            let value = lit(value);
+            quote!(architectura_core::OpaqueInputRole::Custom(#value))
         }
-        other => path_variant("architectura_core::OpaqueInputRole", &format!("{other:?}")),
+        other => {
+            let other = debug_tokens(other);
+            quote!(architectura_core::OpaqueInputRole::#other)
+        }
     }
 }
 
-fn build_opaque_output(output: architectura_core::OpaqueOutputContract) -> Expr {
+fn build_opaque_output(output: architectura_core::OpaqueOutputContract) -> TokenStream {
     let role = match output.role {
         architectura_core::OpaqueOutputRole::Custom(value) => {
-            TupleCallExpr::new("architectura_core::OpaqueOutputRole::Custom")
-                .arg(int_lit(value))
-                .build()
+            let value = lit(value);
+            quote!(architectura_core::OpaqueOutputRole::Custom(#value))
         }
-        other => path_variant("architectura_core::OpaqueOutputRole", &format!("{other:?}")),
+        other => {
+            let other = debug_tokens(other);
+            quote!(architectura_core::OpaqueOutputRole::#other)
+        }
     };
     let state = match output.state {
         architectura_core::OpaqueOutputState::Choice { kind, scope } => {
-            StructExpr::new("architectura_core::OpaqueOutputState::Choice")
-                .field(
-                    "kind",
-                    path_variant("architectura_core::ChoiceKind", &format!("{kind:?}")),
-                )
-                .field(
-                    "scope",
-                    path_variant("architectura_core::ChoiceScope", &format!("{scope:?}")),
-                )
-                .build()
+            let (kind, scope) = (debug_tokens(kind), debug_tokens(scope));
+            quote! {
+                architectura_core::OpaqueOutputState::Choice {
+                    kind: architectura_core::ChoiceKind::#kind,
+                    scope: architectura_core::ChoiceScope::#scope,
+                }
+            }
         }
-        other => path_variant(
-            "architectura_core::OpaqueOutputState",
-            &format!("{other:?}"),
-        ),
+        other => {
+            let other = debug_tokens(other);
+            quote!(architectura_core::OpaqueOutputState::#other)
+        }
     };
-    StructExpr::new("architectura_core::OpaqueOutputContract")
-        .field("role", role)
-        .field("state", state)
-        .build()
+    quote!(architectura_core::OpaqueOutputContract { role: #role, state: #state })
 }
 
 fn build_opaque_register(
     symbol: &str,
     effect: architectura_core::OpaqueRegisterEffect,
-) -> Result<Expr, EmitError> {
+) -> Result<TokenStream, EmitError> {
     use architectura_core::OpaqueRegisterTarget as T;
     let target = match effect.target {
-        T::AllRegisters => path("architectura_core::OpaqueRegisterTarget::AllRegisters"),
-        T::AllFlags => path("architectura_core::OpaqueRegisterTarget::AllFlags"),
+        T::AllRegisters => quote!(architectura_core::OpaqueRegisterTarget::AllRegisters),
+        T::AllFlags => quote!(architectura_core::OpaqueRegisterTarget::AllFlags),
         T::AllArchitecturalState => {
-            path("architectura_core::OpaqueRegisterTarget::AllArchitecturalState")
+            quote!(architectura_core::OpaqueRegisterTarget::AllArchitecturalState)
         }
-        T::Slice(desc) => TupleCallExpr::new("architectura_core::OpaqueRegisterTarget::Slice")
-            .arg(
-                StructExpr::new("architectura_core::RegisterDesc")
-                    .field("id", build_register_id(desc.id))
-                    .field("bits", int_lit(desc.bits)),
-            )
-            .build(),
-        T::Flag(desc) => TupleCallExpr::new("architectura_core::OpaqueRegisterTarget::Flag")
-            .arg(
-                StructExpr::new("architectura_core::RegisterDesc")
-                    .field("id", build_register_id(desc.id))
-                    .field("bits", int_lit(desc.bits)),
-            )
-            .build(),
-        T::Storage(id) => TupleCallExpr::new("architectura_core::OpaqueRegisterTarget::Storage")
-            .arg(build_register_id(id))
-            .build(),
+        T::Slice(desc) => {
+            let (id, bits) = (build_register_id(desc.id), lit(desc.bits));
+            quote! {
+                architectura_core::OpaqueRegisterTarget::Slice(
+                    architectura_core::RegisterDesc { id: #id, bits: #bits },
+                )
+            }
+        }
+        T::Flag(desc) => {
+            let (id, bits) = (build_register_id(desc.id), lit(desc.bits));
+            quote! {
+                architectura_core::OpaqueRegisterTarget::Flag(
+                    architectura_core::RegisterDesc { id: #id, bits: #bits },
+                )
+            }
+        }
+        T::Storage(id) => {
+            let id = build_register_id(id);
+            quote!(architectura_core::OpaqueRegisterTarget::Storage(#id))
+        }
         unsupported => {
             return Err(EmitError {
                 symbol: symbol.to_owned(),
@@ -2932,16 +2786,16 @@ fn build_opaque_register(
     };
     let kind = match effect.effect {
         architectura_core::OpaqueRegisterEffectKind::Read => {
-            path("architectura_core::OpaqueRegisterEffectKind::Read")
+            quote!(architectura_core::OpaqueRegisterEffectKind::Read)
         }
         architectura_core::OpaqueRegisterEffectKind::Preserved => {
-            path("architectura_core::OpaqueRegisterEffectKind::Preserved")
+            quote!(architectura_core::OpaqueRegisterEffectKind::Preserved)
         }
         architectura_core::OpaqueRegisterEffectKind::Undefined => {
-            path("architectura_core::OpaqueRegisterEffectKind::Undefined")
+            quote!(architectura_core::OpaqueRegisterEffectKind::Undefined)
         }
         architectura_core::OpaqueRegisterEffectKind::ConservativeClobber => {
-            path("architectura_core::OpaqueRegisterEffectKind::ConservativeClobber")
+            quote!(architectura_core::OpaqueRegisterEffectKind::ConservativeClobber)
         }
         unsupported => {
             return Err(EmitError {
@@ -2950,23 +2804,18 @@ fn build_opaque_register(
             });
         }
     };
-    Ok(StructExpr::new("architectura_core::OpaqueRegisterEffect")
-        .field("target", target)
-        .field("effect", kind)
-        .build())
+    Ok(quote!(architectura_core::OpaqueRegisterEffect { target: #target, effect: #kind }))
 }
 
-fn build_opaque_value_ref(value: architectura_core::OpaqueValueRef) -> Expr {
+fn build_opaque_value_ref(value: architectura_core::OpaqueValueRef) -> TokenStream {
     match value {
         architectura_core::OpaqueValueRef::Input(index) => {
-            TupleCallExpr::new("architectura_core::OpaqueValueRef::Input")
-                .arg(int_lit(index))
-                .build()
+            let index = lit(index);
+            quote!(architectura_core::OpaqueValueRef::Input(#index))
         }
         architectura_core::OpaqueValueRef::Output(index) => {
-            TupleCallExpr::new("architectura_core::OpaqueValueRef::Output")
-                .arg(int_lit(index))
-                .build()
+            let index = lit(index);
+            quote!(architectura_core::OpaqueValueRef::Output(#index))
         }
     }
 }
@@ -2974,21 +2823,18 @@ fn build_opaque_value_ref(value: architectura_core::OpaqueValueRef) -> Expr {
 fn build_opaque_width(
     symbol: &str,
     width: architectura_core::OpaqueBitWidth,
-) -> Result<Expr, EmitError> {
+) -> Result<TokenStream, EmitError> {
     Ok(match width {
         architectura_core::OpaqueBitWidth::Exact(bits) => {
-            TupleCallExpr::new("architectura_core::OpaqueBitWidth::Exact")
-                .arg(int_lit(bits))
-                .build()
+            let bits = lit(bits);
+            quote!(architectura_core::OpaqueBitWidth::Exact(#bits))
         }
         architectura_core::OpaqueBitWidth::Range { min, max } => {
-            StructExpr::new("architectura_core::OpaqueBitWidth::Range")
-                .field("min", int_lit(min))
-                .field("max", int_lit(max))
-                .build()
+            let (min, max) = (lit(min), lit(max));
+            quote!(architectura_core::OpaqueBitWidth::Range { min: #min, max: #max })
         }
         architectura_core::OpaqueBitWidth::Unknown => {
-            path("architectura_core::OpaqueBitWidth::Unknown")
+            quote!(architectura_core::OpaqueBitWidth::Unknown)
         }
         unsupported => {
             return Err(EmitError {
@@ -3002,24 +2848,20 @@ fn build_opaque_width(
 fn build_opaque_memory(
     symbol: &str,
     memory: &architectura_core::OpaqueMemoryBehavior,
-) -> Result<Expr, EmitError> {
+) -> Result<TokenStream, EmitError> {
     match memory {
         architectura_core::OpaqueMemoryBehavior::None => {
-            Ok(path("architectura_core::OpaqueMemoryBehaviorRef::None"))
+            Ok(quote!(architectura_core::OpaqueMemoryBehaviorRef::None))
         }
         architectura_core::OpaqueMemoryBehavior::Unknown => {
-            Ok(path("architectura_core::OpaqueMemoryBehaviorRef::Unknown"))
+            Ok(quote!(architectura_core::OpaqueMemoryBehaviorRef::Unknown))
         }
         architectura_core::OpaqueMemoryBehavior::Events(events) => {
-            let mut slice = SliceExpr::new();
-            for event in events {
-                slice = slice.item(build_opaque_memory_event(symbol, event)?);
-            }
-            Ok(
-                TupleCallExpr::new("architectura_core::OpaqueMemoryBehaviorRef::Events")
-                    .arg(slice)
-                    .build(),
-            )
+            let events = events
+                .iter()
+                .map(|event| build_opaque_memory_event(symbol, event))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(quote!(architectura_core::OpaqueMemoryBehaviorRef::Events(&[#(#events),*])))
         }
         unsupported => Err(EmitError {
             symbol: symbol.to_owned(),
@@ -3031,24 +2873,20 @@ fn build_opaque_memory(
 fn build_opaque_memory_ref(
     symbol: &str,
     memory: architectura_core::OpaqueMemoryBehaviorRef<'_>,
-) -> Result<Expr, EmitError> {
+) -> Result<TokenStream, EmitError> {
     match memory {
         architectura_core::OpaqueMemoryBehaviorRef::None => {
-            Ok(path("architectura_core::OpaqueMemoryBehaviorRef::None"))
+            Ok(quote!(architectura_core::OpaqueMemoryBehaviorRef::None))
         }
         architectura_core::OpaqueMemoryBehaviorRef::Unknown => {
-            Ok(path("architectura_core::OpaqueMemoryBehaviorRef::Unknown"))
+            Ok(quote!(architectura_core::OpaqueMemoryBehaviorRef::Unknown))
         }
         architectura_core::OpaqueMemoryBehaviorRef::Events(events) => {
-            let mut slice = SliceExpr::new();
-            for event in events {
-                slice = slice.item(build_opaque_memory_event_ref(symbol, event)?);
-            }
-            Ok(
-                TupleCallExpr::new("architectura_core::OpaqueMemoryBehaviorRef::Events")
-                    .arg(slice)
-                    .build(),
-            )
+            let events = events
+                .iter()
+                .map(|event| build_opaque_memory_event_ref(symbol, event))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(quote!(architectura_core::OpaqueMemoryBehaviorRef::Events(&[#(#events),*])))
         }
     }
 }
@@ -3056,7 +2894,7 @@ fn build_opaque_memory_ref(
 fn build_opaque_memory_event(
     symbol: &str,
     event: &architectura_core::OpaqueMemoryEvent,
-) -> Result<Expr, EmitError> {
+) -> Result<TokenStream, EmitError> {
     build_opaque_memory_event_fields(
         symbol,
         event.kind,
@@ -3078,7 +2916,7 @@ fn build_opaque_memory_event(
 fn build_opaque_memory_event_ref(
     symbol: &str,
     event: &architectura_core::OpaqueMemoryEventRef<'_>,
-) -> Result<Expr, EmitError> {
+) -> Result<TokenStream, EmitError> {
     build_opaque_memory_event_fields(
         symbol,
         event.kind,
@@ -3113,21 +2951,17 @@ fn build_opaque_memory_event_fields(
     ordering: architectura_core::MemoryOrdering,
     atomicity: architectura_core::Atomicity,
     may_fault: architectura_core::MayFaultPolicy,
-) -> Result<Expr, EmitError> {
-    let address_expr = opt_expr(address.map(build_opaque_value_ref));
-    let data_expr = SliceExpr::new().items(data.iter().copied().map(build_opaque_value_ref));
-    let result_expr = opt_expr(result.map(int_lit));
-    let address_space_expr = match address_space {
+) -> Result<TokenStream, EmitError> {
+    let address = opt(address.map(build_opaque_value_ref));
+    let data = data.iter().copied().map(build_opaque_value_ref);
+    let result = opt(result.map(lit));
+    let address_space = match address_space {
         architectura_core::OpaqueAddressSpace::Unknown => {
-            path("architectura_core::OpaqueAddressSpace::Unknown")
+            quote!(architectura_core::OpaqueAddressSpace::Unknown)
         }
         architectura_core::OpaqueAddressSpace::Exact(space) => {
-            TupleCallExpr::new("architectura_core::OpaqueAddressSpace::Exact")
-                .arg(path_variant(
-                    "architectura_core::AddrSpace",
-                    &format!("{space:?}"),
-                ))
-                .build()
+            let space = debug_tokens(space);
+            quote!(architectura_core::OpaqueAddressSpace::Exact(architectura_core::AddrSpace::#space))
         }
         unsupported => {
             return Err(EmitError {
@@ -3136,77 +2970,56 @@ fn build_opaque_memory_event_fields(
             });
         }
     };
-    let atomicity_expr = build_atomicity(symbol, atomicity)?;
-    Ok(StructExpr::new("architectura_core::OpaqueMemoryEventRef")
-        .field(
-            "kind",
-            path_variant("architectura_core::MemoryEventKind", &format!("{kind:?}")),
-        )
-        .field("address", address_expr)
-        .field("data", data_expr)
-        .field("result", result_expr)
-        .field("address_space", address_space_expr)
-        .field("address_width", build_opaque_width(symbol, address_width)?)
-        .field("data_width", build_opaque_width(symbol, data_width)?)
-        .field(
-            "endian",
-            path_variant("architectura_core::MemoryEndian", &format!("{endian:?}")),
-        )
-        .field(
-            "class",
-            path_variant(
-                "architectura_core::MemoryAccessClass",
-                &format!("{class:?}"),
-            ),
-        )
-        .field(
-            "volatility",
-            path_variant(
-                "architectura_core::MemoryVolatility",
-                &format!("{volatility:?}"),
-            ),
-        )
-        .field(
-            "ordering",
-            path_variant(
-                "architectura_core::MemoryOrdering",
-                &format!("{ordering:?}"),
-            ),
-        )
-        .field("atomicity", atomicity_expr)
-        .field(
-            "may_fault",
-            path_variant(
-                "architectura_core::MayFaultPolicy",
-                &format!("{may_fault:?}"),
-            ),
-        )
-        .build())
+    let atomicity = build_atomicity(symbol, atomicity)?;
+    let address_width = build_opaque_width(symbol, address_width)?;
+    let data_width = build_opaque_width(symbol, data_width)?;
+    let (kind, endian, class) = (
+        debug_tokens(kind),
+        debug_tokens(endian),
+        debug_tokens(class),
+    );
+    let (volatility, ordering) = (debug_tokens(volatility), debug_tokens(ordering));
+    let may_fault = debug_tokens(may_fault);
+    Ok(quote! {
+        architectura_core::OpaqueMemoryEventRef {
+            kind: architectura_core::MemoryEventKind::#kind,
+            address: #address,
+            data: &[#(#data),*],
+            result: #result,
+            address_space: #address_space,
+            address_width: #address_width,
+            data_width: #data_width,
+            endian: architectura_core::MemoryEndian::#endian,
+            class: architectura_core::MemoryAccessClass::#class,
+            volatility: architectura_core::MemoryVolatility::#volatility,
+            ordering: architectura_core::MemoryOrdering::#ordering,
+            atomicity: #atomicity,
+            may_fault: architectura_core::MayFaultPolicy::#may_fault,
+        }
+    })
 }
 
 fn build_opaque_faults(
     symbol: &str,
     faults: &architectura_core::OpaqueFaultBehavior,
-) -> Result<Expr, EmitError> {
+) -> Result<TokenStream, EmitError> {
     Ok(match faults {
         architectura_core::OpaqueFaultBehavior::None => {
-            path("architectura_core::OpaqueFaultBehaviorRef::None")
+            quote!(architectura_core::OpaqueFaultBehaviorRef::None)
         }
         architectura_core::OpaqueFaultBehavior::Unknown => {
-            path("architectura_core::OpaqueFaultBehaviorRef::Unknown")
+            quote!(architectura_core::OpaqueFaultBehaviorRef::Unknown)
         }
         architectura_core::OpaqueFaultBehavior::May(faults) => {
-            let slice = SliceExpr::new().items(faults.iter().map(|fault| {
+            let faults = faults.iter().map(|fault| {
                 build_opaque_fault(
                     &fault.kind.name,
                     fault.kind.trigger,
                     fault.kind.class,
                     fault.condition,
                 )
-            }));
-            TupleCallExpr::new("architectura_core::OpaqueFaultBehaviorRef::May")
-                .arg(slice)
-                .build()
+            });
+            quote!(architectura_core::OpaqueFaultBehaviorRef::May(&[#(#faults),*]))
         }
         unsupported => {
             return Err(EmitError {
@@ -3217,26 +3030,24 @@ fn build_opaque_faults(
     })
 }
 
-fn build_opaque_faults_ref(faults: architectura_core::OpaqueFaultBehaviorRef<'_>) -> Expr {
+fn build_opaque_faults_ref(faults: architectura_core::OpaqueFaultBehaviorRef<'_>) -> TokenStream {
     match faults {
         architectura_core::OpaqueFaultBehaviorRef::None => {
-            path("architectura_core::OpaqueFaultBehaviorRef::None")
+            quote!(architectura_core::OpaqueFaultBehaviorRef::None)
         }
         architectura_core::OpaqueFaultBehaviorRef::Unknown => {
-            path("architectura_core::OpaqueFaultBehaviorRef::Unknown")
+            quote!(architectura_core::OpaqueFaultBehaviorRef::Unknown)
         }
         architectura_core::OpaqueFaultBehaviorRef::May(faults) => {
-            let slice = SliceExpr::new().items(faults.iter().map(|fault| {
+            let faults = faults.iter().map(|fault| {
                 build_opaque_fault(
                     fault.kind.name,
                     fault.kind.trigger,
                     fault.kind.class,
                     fault.condition,
                 )
-            }));
-            TupleCallExpr::new("architectura_core::OpaqueFaultBehaviorRef::May")
-                .arg(slice)
-                .build()
+            });
+            quote!(architectura_core::OpaqueFaultBehaviorRef::May(&[#(#faults),*]))
         }
     }
 }
@@ -3246,97 +3057,70 @@ fn build_opaque_fault(
     trigger: architectura_core::FaultTrigger,
     class: architectura_core::FaultClass,
     condition: Option<architectura_core::OpaqueValueRef>,
-) -> Expr {
-    StructExpr::new("architectura_core::OpaqueFaultRef")
-        .field(
-            "kind",
-            StructExpr::new("architectura_core::OpaqueFaultKindRef")
-                .field("name", str_lit(name))
-                .field(
-                    "trigger",
-                    path_variant("architectura_core::FaultTrigger", &format!("{trigger:?}")),
-                )
-                .field(
-                    "class",
-                    path_variant("architectura_core::FaultClass", &format!("{class:?}")),
-                ),
-        )
-        .field("condition", opt_expr(condition.map(build_opaque_value_ref)))
-        .build()
-}
-
-fn build_opaque_control(control: architectura_core::OpaqueControlBehavior) -> Expr {
-    use architectura_core::OpaqueControlBehavior as C;
-    match control {
-        C::FallThrough => path("architectura_core::OpaqueControlBehavior::FallThrough"),
-        C::Unknown => path("architectura_core::OpaqueControlBehavior::Unknown"),
-        C::NoReturn => path("architectura_core::OpaqueControlBehavior::NoReturn"),
-        C::IndirectJump { target, mode } => {
-            StructExpr::new("architectura_core::OpaqueControlBehavior::IndirectJump")
-                .field("target", build_opaque_value_ref(target))
-                .field(
-                    "mode",
-                    path_variant("architectura_core::ModeSwitch", &format!("{mode:?}")),
-                )
-                .build()
+) -> TokenStream {
+    let (trigger, class) = (debug_tokens(trigger), debug_tokens(class));
+    let condition = opt(condition.map(build_opaque_value_ref));
+    quote! {
+        architectura_core::OpaqueFaultRef {
+            kind: architectura_core::OpaqueFaultKindRef {
+                name: #name,
+                trigger: architectura_core::FaultTrigger::#trigger,
+                class: architectura_core::FaultClass::#class,
+            },
+            condition: #condition,
         }
-        C::Return { target } => StructExpr::new("architectura_core::OpaqueControlBehavior::Return")
-            .field("target", opt_expr(target.map(build_opaque_value_ref)))
-            .build(),
-        other => path_variant(
-            "architectura_core::OpaqueControlBehavior",
-            &format!("{other:?}"),
-        ),
     }
 }
 
-fn build_fidelity(fidelity: architectura_core::SemanticFidelity) -> Expr {
-    StructExpr::new("architectura_core::SemanticFidelity")
-        .field(
-            "coverage",
-            path_variant(
-                "architectura_core::SemanticCoverage",
-                &format!("{:?}", fidelity.coverage),
-            ),
-        )
-        .field(
-            "determinism",
-            path_variant(
-                "architectura_core::DeterminismClass",
-                &format!("{:?}", fidelity.determinism),
-            ),
-        )
-        .field(
-            "choice_kinds",
-            TupleCallExpr::new("architectura_core::ChoiceKinds::from_bits")
-                .arg(int_lit(fidelity.choice_kinds.bits())),
-        )
-        .field(
-            "facets",
-            TupleCallExpr::new("architectura_core::ObservableFacets::from_bits")
-                .arg(int_lit(fidelity.facets.bits())),
-        )
-        .field(
-            "approximation",
-            path_variant(
-                "architectura_core::ApproximationDirection",
-                &format!("{:?}", fidelity.approximation),
-            ),
-        )
-        .field(
-            "evidence",
-            TupleCallExpr::new("architectura_core::ValidationEvidence::from_bits")
-                .arg(int_lit(fidelity.evidence.bits())),
-        )
-        .field(
-            "reasons",
-            TupleCallExpr::new("architectura_core::FidelityReasons::from_bits")
-                .arg(int_lit(fidelity.reasons.bits())),
-        )
-        .build()
+fn build_opaque_control(control: architectura_core::OpaqueControlBehavior) -> TokenStream {
+    use architectura_core::OpaqueControlBehavior as C;
+    match control {
+        C::FallThrough => quote!(architectura_core::OpaqueControlBehavior::FallThrough),
+        C::Unknown => quote!(architectura_core::OpaqueControlBehavior::Unknown),
+        C::NoReturn => quote!(architectura_core::OpaqueControlBehavior::NoReturn),
+        C::IndirectJump { target, mode } => {
+            let (target, mode) = (build_opaque_value_ref(target), debug_tokens(mode));
+            quote! {
+                architectura_core::OpaqueControlBehavior::IndirectJump {
+                    target: #target,
+                    mode: architectura_core::ModeSwitch::#mode,
+                }
+            }
+        }
+        C::Return { target } => {
+            let target = opt(target.map(build_opaque_value_ref));
+            quote!(architectura_core::OpaqueControlBehavior::Return { target: #target })
+        }
+        other => {
+            let other = debug_tokens(other);
+            quote!(architectura_core::OpaqueControlBehavior::#other)
+        }
+    }
 }
 
-fn build_program_fidelity(fidelity: architectura_core::ProgramFidelity) -> Expr {
+fn build_fidelity(fidelity: architectura_core::SemanticFidelity) -> TokenStream {
+    let coverage = debug_tokens(fidelity.coverage);
+    let determinism = debug_tokens(fidelity.determinism);
+    let approximation = debug_tokens(fidelity.approximation);
+    let (choice_kinds, facets) = (
+        lit(fidelity.choice_kinds.bits()),
+        lit(fidelity.facets.bits()),
+    );
+    let (evidence, reasons) = (lit(fidelity.evidence.bits()), lit(fidelity.reasons.bits()));
+    quote! {
+        architectura_core::SemanticFidelity {
+            coverage: architectura_core::SemanticCoverage::#coverage,
+            determinism: architectura_core::DeterminismClass::#determinism,
+            choice_kinds: architectura_core::ChoiceKinds::from_bits(#choice_kinds),
+            facets: architectura_core::ObservableFacets::from_bits(#facets),
+            approximation: architectura_core::ApproximationDirection::#approximation,
+            evidence: architectura_core::ValidationEvidence::from_bits(#evidence),
+            reasons: architectura_core::FidelityReasons::from_bits(#reasons),
+        }
+    }
+}
+
+fn build_program_fidelity(fidelity: architectura_core::ProgramFidelity) -> TokenStream {
     use architectura_core::ProgramFidelity;
     match fidelity {
         ProgramFidelity::Exact {
@@ -3344,26 +3128,26 @@ fn build_program_fidelity(fidelity: architectura_core::ProgramFidelity) -> Expr 
             reasons,
         } if reasons.is_empty() => {
             if error_codes {
-                path("architectura_core::ProgramFidelity::EXACT_WITH_ERROR_CODES")
+                quote!(architectura_core::ProgramFidelity::EXACT_WITH_ERROR_CODES)
             } else {
-                path("architectura_core::ProgramFidelity::EXACT")
+                quote!(architectura_core::ProgramFidelity::EXACT)
             }
         }
         ProgramFidelity::Exact {
             error_codes,
             reasons,
-        } => StructExpr::new("architectura_core::ProgramFidelity::Exact")
-            .field("error_codes", bool_lit(error_codes))
-            .field(
-                "reasons",
-                TupleCallExpr::new("architectura_core::FidelityReasons::from_bits")
-                    .arg(int_lit(reasons.bits())),
-            )
-            .build(),
+        } => {
+            let reasons = lit(reasons.bits());
+            quote! {
+                architectura_core::ProgramFidelity::Exact {
+                    error_codes: #error_codes,
+                    reasons: architectura_core::FidelityReasons::from_bits(#reasons),
+                }
+            }
+        }
         ProgramFidelity::Fixed(fixed) => {
-            TupleCallExpr::new("architectura_core::ProgramFidelity::Fixed")
-                .arg(build_fidelity(fixed))
-                .build()
+            let fixed = build_fidelity(fixed);
+            quote!(architectura_core::ProgramFidelity::Fixed(#fixed))
         }
     }
 }
@@ -3373,68 +3157,55 @@ fn build_program_fidelity(fidelity: architectura_core::ProgramFidelity) -> Expr 
 fn build_memory_contract(
     symbol: &str,
     contract: architectura_core::vm::MemoryContractSpec,
-) -> Result<Expr, EmitError> {
+) -> Result<TokenStream, EmitError> {
     let space = match contract.space {
         architectura_core::AddrSpace::Vendor(id) => {
-            TupleCallExpr::new("architectura_core::AddrSpace::Vendor")
-                .arg(int_lit(id))
-                .build()
+            let id = lit(id);
+            quote!(architectura_core::AddrSpace::Vendor(#id))
         }
-        other => path_variant("architectura_core::AddrSpace", &format!("{other:?}")),
+        other => {
+            let other = debug_tokens(other);
+            quote!(architectura_core::AddrSpace::#other)
+        }
     };
     let atomicity = build_atomicity(symbol, contract.atomicity)?;
-    Ok(StructExpr::new("architectura_core::vm::MemoryContractSpec")
-        .field("space", space)
-        .field(
-            "volatility",
-            path_variant(
-                "architectura_core::MemoryVolatility",
-                &format!("{:?}", contract.volatility),
-            ),
-        )
-        .field(
-            "ordering",
-            path_variant(
-                "architectura_core::MemoryOrdering",
-                &format!("{:?}", contract.ordering),
-            ),
-        )
-        .field("atomicity", atomicity)
-        .field(
-            "privilege",
-            path_variant(
-                "architectura_core::MemoryPrivilegePolicy",
-                &format!("{:?}", contract.privilege),
-            ),
-        )
-        .build())
+    let volatility = debug_tokens(contract.volatility);
+    let ordering = debug_tokens(contract.ordering);
+    let privilege = debug_tokens(contract.privilege);
+    Ok(quote! {
+        architectura_core::vm::MemoryContractSpec {
+            space: #space,
+            volatility: architectura_core::MemoryVolatility::#volatility,
+            ordering: architectura_core::MemoryOrdering::#ordering,
+            atomicity: #atomicity,
+            privilege: architectura_core::MemoryPrivilegePolicy::#privilege,
+        }
+    })
 }
 
 fn build_atomicity(
     symbol: &str,
     atomicity: architectura_core::Atomicity,
-) -> Result<Expr, EmitError> {
+) -> Result<TokenStream, EmitError> {
     Ok(match atomicity {
-        architectura_core::Atomicity::NonAtomic => path("architectura_core::Atomicity::NonAtomic"),
-        architectura_core::Atomicity::Unknown => path("architectura_core::Atomicity::Unknown"),
+        architectura_core::Atomicity::NonAtomic => quote!(architectura_core::Atomicity::NonAtomic),
+        architectura_core::Atomicity::Unknown => quote!(architectura_core::Atomicity::Unknown),
         architectura_core::Atomicity::Atomic(access) => {
-            TupleCallExpr::new("architectura_core::Atomicity::Atomic")
-                .arg(build_atomic_access(access))
-                .build()
+            let access = build_atomic_access(access);
+            quote!(architectura_core::Atomicity::Atomic(#access))
         }
         architectura_core::Atomicity::GuestDefined { policy, group } => {
-            StructExpr::new("architectura_core::Atomicity::GuestDefined")
-                .field(
-                    "policy",
-                    TupleCallExpr::new("architectura_core::GuestAtomicityPolicy::new")
-                        .arg(
-                            TupleCallExpr::new("architectura_core::Architecture")
-                                .arg(int_lit(policy.architecture.0)),
-                        )
-                        .arg(int_lit(policy.selector)),
-                )
-                .field("group", build_atomic_group(group))
-                .build()
+            let (architecture, selector) = (lit(policy.architecture.0), lit(policy.selector));
+            let group = build_atomic_group(group);
+            quote! {
+                architectura_core::Atomicity::GuestDefined {
+                    policy: architectura_core::GuestAtomicityPolicy::new(
+                        architectura_core::Architecture(#architecture),
+                        #selector,
+                    ),
+                    group: #group,
+                }
+            }
         }
         other => {
             return Err(EmitError {
@@ -3445,204 +3216,164 @@ fn build_atomicity(
     })
 }
 
-fn build_atomic_access(access: architectura_core::AtomicAccess) -> Expr {
-    StructExpr::new("architectura_core::AtomicAccess")
-        .field(
-            "unit",
-            path_variant(
-                "architectura_core::AtomicUnit",
-                &format!("{:?}", access.unit),
-            ),
-        )
-        .field(
-            "scope",
-            path_variant(
-                "architectura_core::AtomicScope",
-                &format!("{:?}", access.scope),
-            ),
-        )
-        .field(
-            "domain",
-            path_variant(
-                "architectura_core::AtomicDomain",
-                &format!("{:?}", access.domain),
-            ),
-        )
-        .field("group", build_atomic_group(access.group))
-        .field(
-            "interleaving",
-            path_variant(
-                "architectura_core::AtomicInterleaving",
-                &format!("{:?}", access.interleaving),
-            ),
-        )
-        .build()
+fn build_atomic_access(access: architectura_core::AtomicAccess) -> TokenStream {
+    let (unit, scope) = (debug_tokens(access.unit), debug_tokens(access.scope));
+    let (domain, interleaving) = (
+        debug_tokens(access.domain),
+        debug_tokens(access.interleaving),
+    );
+    let group = build_atomic_group(access.group);
+    quote! {
+        architectura_core::AtomicAccess {
+            unit: architectura_core::AtomicUnit::#unit,
+            scope: architectura_core::AtomicScope::#scope,
+            domain: architectura_core::AtomicDomain::#domain,
+            group: #group,
+            interleaving: architectura_core::AtomicInterleaving::#interleaving,
+        }
+    }
 }
 
-fn build_atomic_group(group: Option<architectura_core::AtomicGroupMembership>) -> Expr {
-    opt_expr(group.map(|group| {
-        StructExpr::new("architectura_core::AtomicGroupMembership")
-            .field(
-                "group",
-                TupleCallExpr::new("architectura_core::AtomicGroupId").arg(int_lit(group.group.0)),
-            )
-            .field("member_index", int_lit(group.member_index))
-            .field("member_count", int_lit(group.member_count))
-            .build()
+fn build_atomic_group(group: Option<architectura_core::AtomicGroupMembership>) -> TokenStream {
+    opt(group.map(|group| {
+        let id = lit(group.group.0);
+        let (member_index, member_count) = (lit(group.member_index), lit(group.member_count));
+        quote! {
+            architectura_core::AtomicGroupMembership {
+                group: architectura_core::AtomicGroupId(#id),
+                member_index: #member_index,
+                member_count: #member_count,
+            }
+        }
     }))
 }
 
-fn build_atomic_op(op: architectura_core::AtomicOp) -> Expr {
+fn build_atomic_op(op: architectura_core::AtomicOp) -> TokenStream {
     match op {
         architectura_core::AtomicOp::CompareAdd(cond) => {
-            TupleCallExpr::new("architectura_core::AtomicOp::CompareAdd")
-                .arg(path_variant(
-                    "architectura_core::Cond",
-                    &format!("{cond:?}"),
-                ))
-                .build()
+            let cond = debug_tokens(cond);
+            quote!(architectura_core::AtomicOp::CompareAdd(architectura_core::Cond::#cond))
         }
-        other => path_variant("architectura_core::AtomicOp", &format!("{other:?}")),
+        other => {
+            let other = debug_tokens(other);
+            quote!(architectura_core::AtomicOp::#other)
+        }
     }
 }
 
-fn build_atomic_event(event: architectura_core::vm::AtomicEventSpec) -> Expr {
+fn build_reservation_id(id: architectura_core::ReservationId) -> TokenStream {
+    let id = lit(id.0);
+    quote!(architectura_core::ReservationId(#id))
+}
+
+fn build_atomic_event(event: architectura_core::vm::AtomicEventSpec) -> TokenStream {
+    use architectura_core::ReservationAction;
     let ordering = match event.ordering {
         MemoryOrderingSource::Instruction => {
-            path("architectura_core::vm::MemoryOrderingSource::Instruction")
+            quote!(architectura_core::vm::MemoryOrderingSource::Instruction)
         }
         MemoryOrderingSource::Explicit(ordering) => {
-            TupleCallExpr::new("architectura_core::vm::MemoryOrderingSource::Explicit")
-                .arg(path_variant(
-                    "architectura_core::MemoryOrdering",
-                    &format!("{ordering:?}"),
-                ))
-                .build()
+            let ordering = debug_tokens(ordering);
+            quote! {
+                architectura_core::vm::MemoryOrderingSource::Explicit(
+                    architectura_core::MemoryOrdering::#ordering,
+                )
+            }
         }
     };
     let reservation = match event.reservation {
-        architectura_core::ReservationAction::None => {
-            path("architectura_core::ReservationAction::None")
+        ReservationAction::None => quote!(architectura_core::ReservationAction::None),
+        ReservationAction::Establish(id) => {
+            let id = build_reservation_id(id);
+            quote!(architectura_core::ReservationAction::Establish(#id))
         }
-        architectura_core::ReservationAction::Establish(id) => {
-            TupleCallExpr::new("architectura_core::ReservationAction::Establish")
-                .arg(TupleCallExpr::new("architectura_core::ReservationId").arg(int_lit(id.0)))
-                .build()
+        ReservationAction::TestAndClear(id) => {
+            let id = build_reservation_id(id);
+            quote!(architectura_core::ReservationAction::TestAndClear(#id))
         }
-        architectura_core::ReservationAction::TestAndClear(id) => {
-            TupleCallExpr::new("architectura_core::ReservationAction::TestAndClear")
-                .arg(TupleCallExpr::new("architectura_core::ReservationId").arg(int_lit(id.0)))
-                .build()
+        ReservationAction::Clear(id) => {
+            let id = build_reservation_id(id);
+            quote!(architectura_core::ReservationAction::Clear(#id))
         }
-        architectura_core::ReservationAction::Clear(id) => {
-            TupleCallExpr::new("architectura_core::ReservationAction::Clear")
-                .arg(TupleCallExpr::new("architectura_core::ReservationId").arg(int_lit(id.0)))
-                .build()
+        ReservationAction::Test(id) => {
+            let id = build_reservation_id(id);
+            quote!(architectura_core::ReservationAction::Test(#id))
         }
-        architectura_core::ReservationAction::Test(id) => {
-            TupleCallExpr::new("architectura_core::ReservationAction::Test")
-                .arg(TupleCallExpr::new("architectura_core::ReservationId").arg(int_lit(id.0)))
-                .build()
+        ReservationAction::Unknown { reservation } => {
+            let reservation = opt(reservation.map(build_reservation_id));
+            quote!(architectura_core::ReservationAction::Unknown { reservation: #reservation })
         }
-        architectura_core::ReservationAction::Unknown { reservation } => {
-            StructExpr::new("architectura_core::ReservationAction::Unknown")
-                .field(
-                    "reservation",
-                    opt_expr(reservation.map(|id| {
-                        TupleCallExpr::new("architectura_core::ReservationId")
-                            .arg(int_lit(id.0))
-                            .build()
-                    })),
-                )
-                .build()
-        }
-        _ => path("architectura_core::ReservationAction::None"),
+        _ => quote!(architectura_core::ReservationAction::None),
     };
-    let base = TupleCallExpr::new("architectura_core::vm::AtomicEventSpec::new")
-        .arg(int_lit(event.memory_operand))
-        .arg(ordering)
-        .arg(build_atomic_access(event.access))
-        .arg(reservation)
-        .build();
+    let (memory_operand, access) = (lit(event.memory_operand), build_atomic_access(event.access));
+    let base = quote! {
+        architectura_core::vm::AtomicEventSpec::new(#memory_operand, #ordering, #access, #reservation)
+    };
     if event.privilege == architectura_core::MemoryPrivilegePolicy::Current {
         base
     } else {
-        MethodChain::new(base)
-            .call1(
-                "with_privilege",
-                path_variant(
-                    "architectura_core::MemoryPrivilegePolicy",
-                    &format!("{:?}", event.privilege),
-                ),
-            )
-            .build()
+        let privilege = debug_tokens(event.privilege);
+        quote!(#base.with_privilege(architectura_core::MemoryPrivilegePolicy::#privilege))
     }
 }
 
-fn build_failure_ordering(source: CompareExchangeFailureOrderingSource) -> Expr {
+fn build_failure_ordering(source: CompareExchangeFailureOrderingSource) -> TokenStream {
+    use architectura_core::CompareExchangeFailureOrdering;
     match source {
         CompareExchangeFailureOrderingSource::Instruction => {
-            path("architectura_core::vm::CompareExchangeFailureOrderingSource::Instruction")
+            quote!(architectura_core::vm::CompareExchangeFailureOrderingSource::Instruction)
         }
         CompareExchangeFailureOrderingSource::Explicit(ordering) => {
             let inner = match ordering {
-                architectura_core::CompareExchangeFailureOrdering::Explicit(ordering) => {
-                    TupleCallExpr::new(
-                        "architectura_core::CompareExchangeFailureOrdering::Explicit",
-                    )
-                    .arg(path_variant(
-                        "architectura_core::MemoryOrdering",
-                        &format!("{ordering:?}"),
-                    ))
-                    .build()
+                CompareExchangeFailureOrdering::Explicit(ordering) => {
+                    let ordering = debug_tokens(ordering);
+                    quote! {
+                        architectura_core::CompareExchangeFailureOrdering::Explicit(
+                            architectura_core::MemoryOrdering::#ordering,
+                        )
+                    }
                 }
-                architectura_core::CompareExchangeFailureOrdering::NotApplicable => {
-                    path("architectura_core::CompareExchangeFailureOrdering::NotApplicable")
+                CompareExchangeFailureOrdering::NotApplicable => {
+                    quote!(architectura_core::CompareExchangeFailureOrdering::NotApplicable)
                 }
-                architectura_core::CompareExchangeFailureOrdering::SameAsEvent => {
-                    path("architectura_core::CompareExchangeFailureOrdering::SameAsEvent")
+                CompareExchangeFailureOrdering::SameAsEvent => {
+                    quote!(architectura_core::CompareExchangeFailureOrdering::SameAsEvent)
                 }
-                _ => path("architectura_core::CompareExchangeFailureOrdering::Unknown"),
+                _ => quote!(architectura_core::CompareExchangeFailureOrdering::Unknown),
             };
-            TupleCallExpr::new(
-                "architectura_core::vm::CompareExchangeFailureOrderingSource::Explicit",
-            )
-            .arg(inner)
-            .build()
+            quote!(architectura_core::vm::CompareExchangeFailureOrderingSource::Explicit(#inner))
         }
     }
 }
 
-fn build_target(symbol: &str, target: TargetSpecRef<'_>) -> Result<Expr, EmitError> {
+fn build_target(symbol: &str, target: TargetSpecRef<'_>) -> Result<TokenStream, EmitError> {
     match target {
-        TargetSpecRef::Direct(target) => Ok(TupleCallExpr::new(
-            "architectura_core::vm::TargetSpecRef::Direct",
-        )
-        .arg(build_imm(target))
-        .build()),
-        TargetSpecRef::Indirect(slot) => Ok(TupleCallExpr::new(
-            "architectura_core::vm::TargetSpecRef::Indirect",
-        )
-        .arg(int_lit(slot))
-        .build()),
-        TargetSpecRef::DirectMode(target, mode) => Ok(TupleCallExpr::new(
-            "architectura_core::vm::TargetSpecRef::DirectMode",
-        )
-        .arg(build_imm(target))
-        .arg(path_variant(
-            "architectura_core::ModeSwitch",
-            &format!("{mode:?}"),
-        ))
-        .build()),
-        TargetSpecRef::IndirectMode(slot, mode) => Ok(TupleCallExpr::new(
-            "architectura_core::vm::TargetSpecRef::IndirectMode",
-        )
-        .arg(int_lit(slot))
-        .arg(path_variant(
-            "architectura_core::ModeSwitch",
-            &format!("{mode:?}"),
-        ))
-        .build()),
+        TargetSpecRef::Direct(target) => {
+            let target = build_imm(target);
+            Ok(quote!(architectura_core::vm::TargetSpecRef::Direct(#target)))
+        }
+        TargetSpecRef::Indirect(slot) => {
+            let slot = lit(slot);
+            Ok(quote!(architectura_core::vm::TargetSpecRef::Indirect(#slot)))
+        }
+        TargetSpecRef::DirectMode(target, mode) => {
+            let (target, mode) = (build_imm(target), debug_tokens(mode));
+            Ok(quote! {
+                architectura_core::vm::TargetSpecRef::DirectMode(
+                    #target,
+                    architectura_core::ModeSwitch::#mode,
+                )
+            })
+        }
+        TargetSpecRef::IndirectMode(slot, mode) => {
+            let (slot, mode) = (lit(slot), debug_tokens(mode));
+            Ok(quote! {
+                architectura_core::vm::TargetSpecRef::IndirectMode(
+                    #slot,
+                    architectura_core::ModeSwitch::#mode,
+                )
+            })
+        }
         other => Err(EmitError {
             symbol: symbol.to_owned(),
             operation: format!("unsupported control target {other:?}"),
@@ -3650,191 +3381,196 @@ fn build_target(symbol: &str, target: TargetSpecRef<'_>) -> Result<Expr, EmitErr
     }
 }
 
-fn build_trap_payload(payload: TrapPayloadSpec) -> Expr {
+fn build_trap_payload(payload: TrapPayloadSpec) -> TokenStream {
     match payload {
-        TrapPayloadSpec::None => path("architectura_core::vm::TrapPayloadSpec::None"),
+        TrapPayloadSpec::None => quote!(architectura_core::vm::TrapPayloadSpec::None),
         TrapPayloadSpec::Implicit { role, value, bits } => {
-            StructExpr::new("architectura_core::vm::TrapPayloadSpec::Implicit")
-                .field(
-                    "role",
-                    path_variant("architectura_core::TrapImmediateRole", &format!("{role:?}")),
-                )
-                .field("value", int_lit(value))
-                .field("bits", int_lit(bits))
-                .build()
+            let (role, value, bits) = (debug_tokens(role), lit(value), lit(bits));
+            quote! {
+                architectura_core::vm::TrapPayloadSpec::Implicit {
+                    role: architectura_core::TrapImmediateRole::#role,
+                    value: #value,
+                    bits: #bits,
+                }
+            }
         }
         TrapPayloadSpec::EncodedOperand {
             role,
             operand,
             bits,
-        } => StructExpr::new("architectura_core::vm::TrapPayloadSpec::EncodedOperand")
-            .field(
-                "role",
-                path_variant("architectura_core::TrapImmediateRole", &format!("{role:?}")),
-            )
-            .field("operand", int_lit(operand))
-            .field("bits", int_lit(bits))
-            .build(),
-        _ => path("architectura_core::vm::TrapPayloadSpec::None"),
+        } => {
+            let (role, operand, bits) = (debug_tokens(role), lit(operand), lit(bits));
+            quote! {
+                architectura_core::vm::TrapPayloadSpec::EncodedOperand {
+                    role: architectura_core::TrapImmediateRole::#role,
+                    operand: #operand,
+                    bits: #bits,
+                }
+            }
+        }
+        _ => quote!(architectura_core::vm::TrapPayloadSpec::None),
     }
 }
 
 /// Render an emit-time expression. Leaf variants render under `use ImmExprRef::*`;
 /// binary/unary containers take `'static` references via const-promotion.
-fn build_imm(expr: ImmExprRef<'_>) -> Expr {
-    let bin = |name: &str, a: &ImmExprRef<'_>, b: &ImmExprRef<'_>| -> Expr {
-        TupleCallExpr::new(name)
-            .arg(ref_expr(build_imm(*a)))
-            .arg(ref_expr(build_imm(*b)))
-            .build()
+fn build_imm(expr: ImmExprRef<'_>) -> TokenStream {
+    let binary = |variant: TokenStream, a: &ImmExprRef<'_>, b: &ImmExprRef<'_>| {
+        let (a, b) = (build_imm(*a), build_imm(*b));
+        quote!(#variant(&#a, &#b))
     };
     match expr {
-        ImmExprRef::Add(a, b) => bin("Add", a, b),
-        ImmExprRef::Sub(a, b) => bin("Sub", a, b),
-        ImmExprRef::Mul(a, b) => bin("Mul", a, b),
-        ImmExprRef::Shl(a, b) => bin("Shl", a, b),
-        ImmExprRef::Shr(a, b) => bin("Shr", a, b),
-        ImmExprRef::And(a, b) => bin("And", a, b),
-        ImmExprRef::Xor(a, b) => bin("Xor", a, b),
-        ImmExprRef::Div(a, b) => bin("Div", a, b),
-        ImmExprRef::Mask(a) => TupleCallExpr::new("Mask")
-            .arg(ref_expr(build_imm(*a)))
-            .build(),
+        ImmExprRef::Add(a, b) => binary(quote!(Add), a, b),
+        ImmExprRef::Sub(a, b) => binary(quote!(Sub), a, b),
+        ImmExprRef::Mul(a, b) => binary(quote!(Mul), a, b),
+        ImmExprRef::Shl(a, b) => binary(quote!(Shl), a, b),
+        ImmExprRef::Shr(a, b) => binary(quote!(Shr), a, b),
+        ImmExprRef::And(a, b) => binary(quote!(And), a, b),
+        ImmExprRef::Xor(a, b) => binary(quote!(Xor), a, b),
+        ImmExprRef::Div(a, b) => binary(quote!(Div), a, b),
+        ImmExprRef::Mask(a) => {
+            let a = build_imm(*a);
+            quote!(Mask(&#a))
+        }
         // Leaf variants: Debug is valid Rust with `use ImmExprRef::*`.
-        leaf => path(format!("{leaf:?}")),
+        leaf => debug_tokens(leaf),
     }
 }
 
-fn build_reg(reg: RegRef) -> Expr {
+fn build_reg(reg: RegRef) -> TokenStream {
     match reg {
-        RegRef::StackPointer => path("RegRef::StackPointer"),
-        RegRef::Named(id) => TupleCallExpr::new("RegRef::Named")
-            .arg(build_register_id(id))
-            .build(),
+        RegRef::StackPointer => quote!(RegRef::StackPointer),
+        RegRef::Named(id) => {
+            let id = build_register_id(id);
+            quote!(RegRef::Named(#id))
+        }
         RegRef::Indexed {
             base,
             index,
             count,
             index_bits,
-        } => StructExpr::new("RegRef::Indexed")
-            .field("base", build_register_id(base))
-            .field("index", int_lit(index))
-            .field("count", int_lit(count))
-            .field("index_bits", int_lit(index_bits))
-            .build(),
+        } => {
+            let (base, index) = (build_register_id(base), lit(index));
+            let (count, index_bits) = (lit(count), lit(index_bits));
+            quote! {
+                RegRef::Indexed { base: #base, index: #index, count: #count, index_bits: #index_bits }
+            }
+        }
         RegRef::DecodedOperand {
             operand,
             parent_bits,
             extension,
-        } => StructExpr::new("RegRef::DecodedOperand")
-            .field("operand", int_lit(operand))
-            .field("parent_bits", int_lit(parent_bits))
-            .field(
-                "extension",
-                path_variant(
-                    "architectura_core::FormRegisterWriteExtension",
-                    &format!("{extension:?}"),
-                ),
-            )
-            .build(),
+        } => {
+            let (operand, parent_bits) = (lit(operand), lit(parent_bits));
+            let extension = debug_tokens(extension);
+            quote! {
+                RegRef::DecodedOperand {
+                    operand: #operand,
+                    parent_bits: #parent_bits,
+                    extension: architectura_core::FormRegisterWriteExtension::#extension,
+                }
+            }
+        }
         RegRef::RebasedOperand {
             operand,
             base,
             from_cid,
             count,
             xor,
-        } => StructExpr::new("RegRef::RebasedOperand")
-            .field("operand", int_lit(operand))
-            .field("base", build_register_id(base))
-            .field("from_cid", int_lit(from_cid))
-            .field("count", int_lit(count))
-            .field("xor", int_lit(xor))
-            .build(),
-        RegRef::Raw(id) => TupleCallExpr::new("RegRef::Raw")
-            .arg(build_register_id(id))
-            .build(),
-        _ => path("RegRef::StackPointer"),
+        } => {
+            let (operand, base, from_cid) = (lit(operand), build_register_id(base), lit(from_cid));
+            let (count, xor) = (lit(count), lit(xor));
+            quote! {
+                RegRef::RebasedOperand {
+                    operand: #operand,
+                    base: #base,
+                    from_cid: #from_cid,
+                    count: #count,
+                    xor: #xor,
+                }
+            }
+        }
+        RegRef::Raw(id) => {
+            let id = build_register_id(id);
+            quote!(RegRef::Raw(#id))
+        }
+        _ => quote!(RegRef::StackPointer),
     }
 }
 
-fn build_register_id(id: architectura_core::RegisterId) -> Expr {
+fn build_register_id(id: architectura_core::RegisterId) -> TokenStream {
     if id.offset == 0 {
         return build_register_id_struct(id);
     }
-
     let constructor = match id.role {
-        architectura_core::RegisterRole::Physical => "architectura_core::RegisterId::physical",
-        architectura_core::RegisterRole::Flag => "architectura_core::RegisterId::flag",
-        architectura_core::RegisterRole::System => "architectura_core::RegisterId::system",
+        architectura_core::RegisterRole::Physical => quote!(physical),
+        architectura_core::RegisterRole::Flag => quote!(flag),
+        architectura_core::RegisterRole::System => quote!(system),
         _ => return build_register_id_struct(id),
     };
-    MethodChain::new(
-        TupleCallExpr::new(constructor)
-            .arg(int_lit(id.cid))
-            .arg(int_lit(id.arch)),
-    )
-    .call1("at_offset", int_lit(id.offset))
-    .build()
+    let (cid, arch, offset) = (lit(id.cid), lit(id.arch), lit(id.offset));
+    quote!(architectura_core::RegisterId::#constructor(#cid, #arch).at_offset(#offset))
 }
 
-fn build_register_id_struct(id: architectura_core::RegisterId) -> Expr {
-    StructExpr::new("architectura_core::RegisterId")
-        .field("cid", int_lit(id.cid))
-        .field("arch", int_lit(id.arch))
-        .field("offset", int_lit(id.offset))
-        .field(
-            "role",
-            path_variant("architectura_core::RegisterRole", &format!("{:?}", id.role)),
-        )
-        .build()
-}
-
-fn build_round_source(round: RoundSrc) -> Expr {
-    match round {
-        RoundSrc::Static(mode) => TupleCallExpr::new("architectura_core::RoundSrc::Static")
-            .arg(path_variant(
-                "architectura_core::RoundMode",
-                &format!("{mode:?}"),
-            ))
-            .build(),
-        RoundSrc::ControlReg(register) => {
-            TupleCallExpr::new("architectura_core::RoundSrc::ControlReg")
-                .arg(build_register_id_struct(register))
-                .build()
-        }
-        RoundSrc::Operand(operand) => TupleCallExpr::new("architectura_core::RoundSrc::Operand")
-            .arg(int_lit(operand))
-            .build(),
-        RoundSrc::Embedded => path("architectura_core::RoundSrc::Embedded"),
-        RoundSrc::EmbeddedWithControlReg(register) => {
-            TupleCallExpr::new("architectura_core::RoundSrc::EmbeddedWithControlReg")
-                .arg(build_register_id_struct(register))
-                .build()
+fn build_register_id_struct(id: architectura_core::RegisterId) -> TokenStream {
+    let (cid, arch, offset) = (lit(id.cid), lit(id.arch), lit(id.offset));
+    let role = debug_tokens(id.role);
+    quote! {
+        architectura_core::RegisterId {
+            cid: #cid,
+            arch: #arch,
+            offset: #offset,
+            role: architectura_core::RegisterRole::#role,
         }
     }
 }
 
-fn build_fp_unop(op: architectura_core::FpUnOp) -> Expr {
+fn build_round_source(round: RoundSrc) -> TokenStream {
+    match round {
+        RoundSrc::Static(mode) => {
+            let mode = debug_tokens(mode);
+            quote!(architectura_core::RoundSrc::Static(architectura_core::RoundMode::#mode))
+        }
+        RoundSrc::ControlReg(register) => {
+            let register = build_register_id_struct(register);
+            quote!(architectura_core::RoundSrc::ControlReg(#register))
+        }
+        RoundSrc::Operand(operand) => {
+            let operand = lit(operand);
+            quote!(architectura_core::RoundSrc::Operand(#operand))
+        }
+        RoundSrc::Embedded => quote!(architectura_core::RoundSrc::Embedded),
+        RoundSrc::EmbeddedWithControlReg(register) => {
+            let register = build_register_id_struct(register);
+            quote!(architectura_core::RoundSrc::EmbeddedWithControlReg(#register))
+        }
+    }
+}
+
+fn build_fp_unop(op: architectura_core::FpUnOp) -> TokenStream {
     match op {
         architectura_core::FpUnOp::Round(mode) => {
-            TupleCallExpr::new("architectura_core::FpUnOp::Round")
-                .arg(path_variant(
-                    "architectura_core::RoundMode",
-                    &format!("{mode:?}"),
-                ))
-                .build()
+            let mode = debug_tokens(mode);
+            quote!(architectura_core::FpUnOp::Round(architectura_core::RoundMode::#mode))
         }
-        other => path_variant("architectura_core::FpUnOp", &format!("{other:?}")),
+        other => {
+            let other = debug_tokens(other);
+            quote!(architectura_core::FpUnOp::#other)
+        }
     }
 }
 
-fn build_cond(symbol: &str, cond: architectura_core::vm::CondSrc) -> Result<Expr, EmitError> {
+fn build_cond(
+    symbol: &str,
+    cond: architectura_core::vm::CondSrc,
+) -> Result<TokenStream, EmitError> {
     use architectura_core::vm::CondSrc;
     Ok(match cond {
-        CondSrc::InsnPredicate => path("CondSrc::InsnPredicate"),
-        CondSrc::Operand(index) => TupleCallExpr::new("CondSrc::Operand")
-            .arg(int_lit(index))
-            .build(),
+        CondSrc::InsnPredicate => quote!(CondSrc::InsnPredicate),
+        CondSrc::Operand(index) => {
+            let index = lit(index);
+            quote!(CondSrc::Operand(#index))
+        }
         other => {
             return Err(EmitError {
                 symbol: symbol.to_owned(),
@@ -3844,41 +3580,31 @@ fn build_cond(symbol: &str, cond: architectura_core::vm::CondSrc) -> Result<Expr
     })
 }
 
-fn build_fault(kind: architectura_core::FaultKindRef<'_>) -> Expr {
-    StructExpr::new("architectura_core::FaultKind")
-        .field("name", str_lit(kind.name))
-        .field(
-            "trigger",
-            path_variant(
-                "architectura_core::FaultTrigger",
-                &format!("{:?}", kind.trigger),
-            ),
-        )
-        .field(
-            "class",
-            path_variant(
-                "architectura_core::FaultClass",
-                &format!("{:?}", kind.class),
-            ),
-        )
-        .build()
+fn build_fault(kind: architectura_core::FaultKindRef<'_>) -> TokenStream {
+    let name = kind.name;
+    let (trigger, class) = (debug_tokens(kind.trigger), debug_tokens(kind.class));
+    quote! {
+        architectura_core::FaultKind {
+            name: #name,
+            trigger: architectura_core::FaultTrigger::#trigger,
+            class: architectura_core::FaultClass::#class,
+        }
+    }
 }
 
 fn build_choice(
     symbol: &str,
     request: architectura_core::ChoiceTemplateRef<'_>,
-) -> Result<Expr, EmitError> {
+) -> Result<TokenStream, EmitError> {
     use architectura_core::ChoiceDomainRef;
     let domain = match request.domain {
-        ChoiceDomainRef::Any => path("architectura_core::ChoiceDomain::Any"),
+        ChoiceDomainRef::Any => quote!(architectura_core::ChoiceDomain::Any),
         ChoiceDomainRef::Finite(values) => {
-            let slice = SliceExpr::new().items(values.iter().map(|value| {
-                TupleCallExpr::new("architectura_core::ChoiceAlternative::new")
-                    .arg(SliceExpr::new().items(value.limbs.iter().copied().map(int_lit)))
-            }));
-            TupleCallExpr::new("architectura_core::ChoiceDomain::Finite")
-                .arg(slice)
-                .build()
+            let alternatives = values.iter().map(|value| {
+                let limbs = value.limbs.iter().copied().map(lit);
+                quote!(architectura_core::ChoiceAlternative::new(&[#(#limbs),*]))
+            });
+            quote!(architectura_core::ChoiceDomain::Finite(&[#(#alternatives),*]))
         }
         other => {
             return Err(EmitError {
@@ -3887,23 +3613,19 @@ fn build_choice(
             });
         }
     };
-    let correlation = opt_expr(request.correlation.map(|key| {
-        TupleCallExpr::new("architectura_core::ChoiceKey::new")
-            .arg(int_lit(key.0))
-            .build()
+    let correlation = opt(request.correlation.map(|key| {
+        let key = lit(key.0);
+        quote!(architectura_core::ChoiceKey::new(#key))
     }));
-    Ok(TupleCallExpr::new("architectura_core::ChoiceTemplate::new")
-        .arg(path_variant(
-            "architectura_core::ChoiceKind",
-            &format!("{:?}", request.kind),
-        ))
-        .arg(path_variant(
-            "architectura_core::ChoiceScope",
-            &format!("{:?}", request.scope),
-        ))
-        .arg(correlation)
-        .arg(domain)
-        .build())
+    let (kind, scope) = (debug_tokens(request.kind), debug_tokens(request.scope));
+    Ok(quote! {
+        architectura_core::ChoiceTemplate::new(
+            architectura_core::ChoiceKind::#kind,
+            architectura_core::ChoiceScope::#scope,
+            #correlation,
+            #domain,
+        )
+    })
 }
 
 fn unsupported_operation<T: core::fmt::Debug, R>(
@@ -3924,6 +3646,12 @@ mod tests {
         AtomicScope, AtomicUnit, MemoryOrdering, ReservationAction,
     };
 
+    /// Token text with all whitespace removed, so assertions do not depend on
+    /// token spacing.
+    fn squashed(tokens: &TokenStream) -> String {
+        tokens.to_string().split_whitespace().collect()
+    }
+
     #[test]
     fn atomic_event_rust_emission_preserves_compound_group_membership() {
         let event = architectura_core::vm::AtomicEventSpec::new(
@@ -3942,10 +3670,18 @@ mod tests {
             },
             ReservationAction::None,
         );
-        let rust = build_atomic_event(event).render();
-        assert!(rust.contains("AtomicGroupId(41), member_index: 1, member_count: 2"));
+        let rust = squashed(&build_atomic_event(event));
+        assert!(rust.contains("AtomicGroupId(41),member_index:1,member_count:2"));
         assert!(rust.contains("AtomicInterleaving::GroupIndivisible"));
-        assert!(!rust.contains("group: None"));
+        assert!(!rust.contains("group:None"));
+    }
+
+    #[test]
+    fn keywords_and_non_identifier_symbols_become_valid_identifiers() {
+        assert_eq!(ident("move").to_string(), "r#move");
+        assert_eq!(ident("self").to_string(), "self_");
+        assert_eq!(ident("1st.op").to_string(), "_1st_op");
+        assert_eq!(ident("_").to_string(), "__");
     }
 
     #[test]
@@ -4026,7 +3762,7 @@ program P2 route "P2" = use_helper();
             },
             mvex: None,
         };
-        let mut w = RustWriter::new();
-        assert!(render_form_catalog(&mut w, &[bad_form]).is_ok());
+        let mut chunks = Vec::new();
+        assert!(render_form_catalog(&mut chunks, &[bad_form]).is_ok());
     }
 }

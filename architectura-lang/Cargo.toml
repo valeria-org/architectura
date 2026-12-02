@@ -26,6 +26,10 @@ serde = ["dep:serde", "dep:serde_json", "architectura-core/serde"]
 architectura-core = { workspace = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+proc-macro2.workspace = true
+quote.workspace = true
+syn.workspace = true
+prettyplease.workspace = true
 
 [dev-dependencies]
 architectura = { path = "../architectura", features = ["arm64", "ir", "reference"] }

@@ -3,6 +3,9 @@
 use architectura_core::vm::{ImmExprRef, MicroOpRef, RegRef};
 use architectura_core::{RegisterId, RegisterRole};
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const AH_PROGRAM: &str = r#"
 language asem 1.0;
 module x86.ah;
@@ -54,7 +57,7 @@ fn offset_register_emits_at_offset_for_both_operations() {
         .unwrap_or_else(|diagnostics| panic!("must emit:\n{}", diagnostics.render()));
     let register = "RegRef::Named(architectura_core::RegisterId::physical(0, 1).at_offset(8))";
 
-    assert_eq!(rust.matches(register).count(), 2, "{rust}");
+    assert_eq!(emitted::count(&rust, register), 2, "{rust}");
 }
 
 #[test]

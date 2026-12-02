@@ -61,6 +61,12 @@ iced-x86 = { version = "1.21", features = ["mvex"] }
 farm64 = { package = "fARM64", version = "0.1.0", features = ["std", "full"] }
 quick-xml = "0.41"
 bumpalo = "3"
+proc-macro2 = "1.0.106"
+quote = "1.0.46"
+syn = { version = "3", default-features = false, features = ["full", "parsing", "printing"] }
+# Exact pin: generated modules are compared byte for byte (`archsemc build
+# --check`), so a formatter update must be a deliberate regeneration.
+prettyplease = "=0.3.0"
 
 # `cargo test` builds with this profile.
 [profile.dev]

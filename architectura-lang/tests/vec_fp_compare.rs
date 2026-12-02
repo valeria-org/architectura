@@ -6,6 +6,9 @@ use architectura_core::vm::MicroOpRef::*;
 use architectura_core::{display_sem_program, FpCmp, SemProgram};
 use architectura_lang::ast::{Item, Rvalue, Stmt};
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const SOURCE: &str = r#"
 language asem 1.0;
 module test.vec_fp_compare;
@@ -79,7 +82,7 @@ fn rust_emission_names_the_exact_core_micro_op() {
     let rust = architectura_lang::compile_to_rust("vec-fp-compare.asem", SOURCE)
         .unwrap_or_else(|d| panic!("must emit Rust:\n{}", d.render()));
     assert!(
-        rust.contains("VecFpCompare { dst: 2, status: None, pred: architectura_core::FpCmp::Oeq, a: 0, b: 1, elem_bits: Lit(32), lanes: Lit(2) }"),
+        emitted::contains(&rust, "VecFpCompare { dst: 2, status: None, pred: architectura_core::FpCmp::Oeq, a: 0, b: 1, elem_bits: Lit(32), lanes: Lit(2) }"),
         "{rust}"
     );
 }

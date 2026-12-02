@@ -8,11 +8,8 @@
 use architectura_core::vm::SemProgram;
 use architectura_core::{ChoiceKey, FaultClass, FaultKind, FaultTrigger};
 
-// Every module declared `#[rustfmt::skip]` below is emitted by archsemc in its
-// compact layout and compared back byte-for-byte by `archsemc build --check`
-// and `archsem-lang/tests/generated_arm64_drift.rs`; rustfmt would otherwise
-// reflow tables it does not own. The skip sits on the declaration because
-// `#![rustfmt::skip]` as an inner attribute is still unstable.
+// Every module below includes the Rust that `build.rs` renders from
+// `semantics/arm64/*.asem` into `OUT_DIR`.
 #[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
 mod exclusive_ldst {
     include!(concat!(env!("OUT_DIR"), "/arm64/exclusive_ldst.rs"));

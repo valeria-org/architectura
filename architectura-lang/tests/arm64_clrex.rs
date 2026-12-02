@@ -20,6 +20,9 @@ use architectura_core::{
     OperandView, RegisterDesc, RegisterWritePolicy, ReservationId, ResourceLimits, SemanticControl,
 };
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const SOURCE: &str = include_str!("../../architectura/semantics/arm64/system_barriers.asem");
 const MONITOR: ReservationId = ReservationId(0);
 
@@ -315,7 +318,10 @@ fn portable_program_preserves_typed_monitor_and_verifier_preflight_requirement()
         [MONITOR]
     );
     let rust = architectura_lang::compile_to_rust("system_barriers.asem", SOURCE).unwrap();
-    assert!(rust.contains("ClearReservation { reservation: architectura_core::ReservationId(0) }"));
+    assert!(emitted::contains(
+        &rust,
+        "ClearReservation { reservation: architectura_core::ReservationId(0) }"
+    ));
 }
 
 #[test]

@@ -8,6 +8,9 @@ use architectura_core::{
 };
 use std::sync::OnceLock;
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 fn authored() -> &'static SemProgram {
     static PROGRAM: OnceLock<SemProgram> = OnceLock::new();
     PROGRAM.get_or_init(|| {
@@ -125,11 +128,12 @@ fn stilp_source_retains_policies_and_writeback_predicate_in_portable_and_rust_ou
         architectura_lang::package::load_package(&wire, &ResourceLimits::STANDARD).unwrap();
     assert_eq!(loaded.len(), 2);
     let rust = architectura_lang::emit::render_module("rcpc_pair.asem", &unit).unwrap();
-    assert!(rust.contains("OperandHasWriteback(2)"));
+    assert!(emitted::contains(&rust, "OperandHasWriteback(2)"));
     for selector in [1380122625u32, 1380122626] {
-        assert!(rust.contains(&format!(
-            "GuestAtomicityPolicy::new(architectura_core::Architecture(1), {selector})"
-        )));
+        assert!(emitted::contains(
+            &rust,
+            &format!("GuestAtomicityPolicy::new(architectura_core::Architecture(1), {selector})")
+        ));
     }
     for width in [32, 64] {
         for pre in [false, true] {
@@ -1216,8 +1220,11 @@ fn ldiapp_portable_and_rust_output_preserve_finite_choices_and_register_predicat
     let loaded =
         architectura_lang::package::load_package(&wire, &ResourceLimits::STANDARD).unwrap();
     let rust = architectura_lang::emit::render_module("pair.asem", &unit).unwrap();
-    assert!(rust.contains("OperandsSameRegister { left: 0, right: 1 }"));
-    assert!(rust.contains("ChoiceDomain::Finite"));
+    assert!(emitted::contains(
+        &rust,
+        "OperandsSameRegister { left: 0, right: 1 }"
+    ));
+    assert!(emitted::contains(&rust, "ChoiceDomain::Finite"));
     for width in [32, 64] {
         for post in [false, true] {
             for (n, t, t2) in [(2, 0, 1), (0, 0, 1), (0, 0, 0), (2, 0, 0), (31, 31, 31)] {

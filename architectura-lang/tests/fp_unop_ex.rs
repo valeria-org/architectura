@@ -6,6 +6,9 @@ use architectura_core::vm::MicroOpRef::*;
 use architectura_core::{display_sem_program, FpUnOp, RoundMode, RoundSrc, SemProgram};
 use architectura_lang::ast::{Item, RoundMode as AstRoundMode, RoundSource, Rvalue, Stmt};
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const SOURCE: &str = include_str!("fixtures/fp_unop_ex_embedded.asem");
 
 static EXPECTED: SemProgram = SemProgram::new(
@@ -84,7 +87,7 @@ fn lowering_preserves_fp_unary_ex_and_embedded_rounding() {
 fn rust_emission_names_the_exact_core_micro_op() {
     let rust = architectura_lang::compile_to_rust("fp-unop-ex.asem", SOURCE)
         .unwrap_or_else(|d| panic!("must emit Rust:\n{}", d.render()));
-    assert!(rust.contains(
+    assert!(emitted::contains(&rust,
         "FpUnaryEx { dst: 1, status: None, op: architectura_core::FpUnOp::Sqrt, a: 0, w: Lit(64), round: architectura_core::RoundSrc::Embedded }"
     ), "unexpected Rust emission:\n{rust}");
 }

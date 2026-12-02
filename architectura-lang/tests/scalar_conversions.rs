@@ -8,6 +8,9 @@ use architectura_lang::ast::{
     Item, RoundMode as AstRoundMode, RoundSource, Rvalue, Signedness, Stmt,
 };
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const SOURCE: &str = r#"
 language asem 1.0;
 module test.scalar_conversions;
@@ -189,7 +192,7 @@ fn rust_emission_uses_exact_variants_and_round_source() {
         "IntToFp { dst: 1, a: 0, to: Lit(64), signed: true }",
         "IntToFp { dst: 1, a: 0, to: Lit(32), signed: false }",
     ] {
-        assert!(rust.contains(expected), "missing `{expected}` in:\n{rust}");
+        assert!(emitted::contains(&rust, expected), "missing `{expected}` in:\n{rust}");
     }
 }
 

@@ -6,6 +6,9 @@ use architectura_core::vm::MicroOpRef::*;
 use architectura_core::{display_sem_program, RoundMode, RoundSrc, SemProgram};
 use architectura_lang::ast::{Item, RoundMode as AstRoundMode, RoundSource, Rvalue, Stmt};
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const SOURCE: &str = r#"
 language asem 1.0;
 module test.fp_fma;
@@ -203,7 +206,7 @@ fn rust_emission_uses_exact_fma_and_round_variants() {
         "FpFmaEx { dst: 3, status: None, a: 0, b: 1, c: 2, w: Lit(32), round: architectura_core::RoundSrc::Embedded }",
         "VecFpFma { dst: 3, a: 0, b: 1, c: 2, elem_bits: Lit(32), lanes: Lit(4) }",
     ] {
-        assert!(rust.contains(expected), "missing `{expected}` in:\n{rust}");
+        assert!(emitted::contains(&rust, expected), "missing `{expected}` in:\n{rust}");
     }
 }
 

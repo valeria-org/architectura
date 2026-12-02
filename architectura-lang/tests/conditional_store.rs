@@ -5,6 +5,9 @@ use architectura_core::vm::ImmExprRef::Lit;
 use architectura_core::vm::MicroOpRef::*;
 use architectura_core::{display_sem_program, SemProgram};
 
+#[path = "support/emitted.rs"]
+mod emitted;
+
 const SOURCE: &str = r#"
 language asem 1.0;
 module test.conditional_store;
@@ -59,7 +62,10 @@ fn lowers_directly_to_store_cond_with_exact_slots() {
 fn rust_emitter_renders_store_cond() {
     let rust = architectura_lang::compile_to_rust("conditional_store.asem", SOURCE)
         .expect("conditional store must compile and emit");
-    assert!(rust.contains("StoreCond { addr: 0, src: 1, cond: 2 },"));
+    assert!(emitted::contains(
+        &rust,
+        "StoreCond { addr: 0, src: 1, cond: 2 },"
+    ));
 }
 
 #[test]
