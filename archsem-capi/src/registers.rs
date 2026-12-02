@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use archsem_core::{ArchManifest, Flag, RegisterDesc, RegisterId, RegisterRole};
+use architectura_core::{ArchManifest, Flag, RegisterDesc, RegisterId, RegisterRole};
 
 use crate::abi;
 use crate::lift::Isa;
@@ -130,7 +130,7 @@ fn cells(isa: Isa, manifest: &ArchManifest) -> Vec<Cell> {
     };
     match isa {
         Isa::X86 => {
-            use archsem_x86::regmap as r;
+            use architectura::x86::regmap as r;
             for n in 0..8 {
                 extra("x87", RegisterId::physical(r::ST_BASE + n, r::ARCH), 80);
             }
@@ -161,7 +161,7 @@ fn cells(isa: Isa, manifest: &ArchManifest) -> Vec<Cell> {
             }
         }
         Isa::Aarch64 => {
-            use archsem_arm64::regmap as r;
+            use architectura::arm64::regmap as r;
             cells.push(Cell {
                 bank: "zero",
                 id: RegisterId::physical(r::XZR, r::ARCH),
@@ -175,8 +175,8 @@ fn cells(isa: Isa, manifest: &ArchManifest) -> Vec<Cell> {
 
 fn build(isa: Isa) -> RegisterTable {
     let manifest: &'static ArchManifest = match isa {
-        Isa::X86 => &archsem_x86::X86_MANIFEST,
-        Isa::Aarch64 => &archsem_arm64::ARM64_MANIFEST,
+        Isa::X86 => &architectura::x86::X86_MANIFEST,
+        Isa::Aarch64 => &architectura::arm64::ARM64_MANIFEST,
     };
     let namer = isa.namer();
     let file = &manifest.register_file;
@@ -228,7 +228,7 @@ fn build(isa: Isa) -> RegisterTable {
             }
             None if isa == Isa::X86
                 && cell.id.role == RegisterRole::Flag
-                && cell.id.cid == archsem_x86::regmap::DF =>
+                && cell.id.cid == architectura::x86::regmap::DF =>
             {
                 abi::CPU_FLAG_DIRECTION
             }

@@ -2,14 +2,14 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::error::Error;
 
-use archsem_core::{ChoiceTemplate, ControlEffect, IrEmitter};
-use archsem_examples::{toy_cfg_block, TOY_MANIFEST};
-use archsem_ir::{BasicBlock, BlockId, BlockValue, Function, RtlEmitter, Terminator};
-use archsem_symex::{
+use architectura::ir::{BasicBlock, BlockId, BlockValue, Function, RtlEmitter, Terminator};
+use architectura::symex::{
     build_symbolic_program, execute, ExecutionConfig, ProofExecutionEvent,
     ProofExpressionStatistics, ProofFault, ProofInput, ProofObligation, ProofObligationArtifact,
     ProofObligationLimits, ProofObligationSink, ProofRoot, ProofTerm,
 };
+use architectura_core::{ChoiceTemplate, ControlEffect, IrEmitter};
+use archsem_examples::{toy_cfg_block, TOY_MANIFEST};
 
 #[derive(Default)]
 struct TypedCounts {

@@ -11,28 +11,20 @@ rust-version = "1.88"
 cargo-fuzz = true
 
 [dependencies]
-archsem-arm64 = { path = "../archsem-arm64", features = ["farm64"], optional = true }
-archsem-cil = { path = "../archsem-cil", features = ["cil"], optional = true }
-archsem-evm = { path = "../archsem-evm", features = ["evm"], optional = true }
-archsem-core = { path = "../archsem-core", features = ["serde"] }
-archsem-ir = { path = "../archsem-ir" }
-archsem-simplify = { path = "../archsem-simplify" }
-archsem-symex = { path = "../archsem-symex", features = ["serde"], optional = true }
-archsem-lang = { path = "../archsem-lang" }
-archsem-x86 = { path = "../archsem-x86", features = ["iced"] }
+architectura-core = { path = "../architectura-core", features = ["serde"] }
+architectura-lang = { path = "../architectura-lang" }
+architectura = { path = "../architectura", features = ["ir", "simplify", "x86"] }
 libfuzzer-sys = "0.4"
 ron = "0.8"
 serde_json = "1"
 
 [features]
 default = []
-aarch64-target = ["dep:archsem-arm64"]
-cil-target = ["dep:archsem-cil"]
-evm-target = ["dep:archsem-evm"]
-symex-target = ["dep:archsem-symex"]
-# Check every rewrite the optimization targets make with bitwright (see
-# `archsem_symex::check_fragment_transform`); a refuted rewrite ends the run.
-transform-check = ["dep:archsem-symex", "archsem-symex/transform-check"]
+aarch64-target = ["architectura/arm64"]
+cil-target = ["architectura/cil"]
+evm-target = ["architectura/evm"]
+symex-target = ["architectura/symex", "architectura/serde"]
+transform-check = ["symex-target", "architectura/transform-check"]
 
 [workspace]
 members = ["."]

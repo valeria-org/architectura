@@ -1,6 +1,6 @@
-# Neutral RTL & Function CFG (`archsem-ir`)
+# Neutral RTL & Function CFG (`architectura::ir`)
 
-`archsem-ir` sits between architecture lifting and downstream consumers (simplifiers, symbolic engines, decompilers, or LLVM/native code generators). It captures `IrEmitter` streams as validated, backend-neutral SSA RTL (`Fragment`) and whole-function CFGs (`Function`).
+`architectura::ir` (enabled by default via the `ir` feature) sits between architecture lifting and downstream consumers (simplifiers, symbolic engines, decompilers, or LLVM/native code generators). It captures `IrEmitter` streams as validated, backend-neutral SSA RTL (`Fragment`) and whole-function CFGs (`Function`).
 
 ```text
 decode + arch lift ─▶ RtlEmitter ─▶ Fragment (instruction-local RTL + EventGraph + OriginGraph)
@@ -28,7 +28,7 @@ decode + arch lift ─▶ RtlEmitter ─▶ Fragment (instruction-local RTL + Ev
 ### `Fragment::optimize`
 
 `Fragment::optimize(OptimizeConfig)` runs a strict instruction-local pass performing:
-- Width-aware constant folding (`1..=512` bits, sharing `archsem_core::bitvec` exact evaluation, never folding partial-operation UB into constants)
+- Width-aware constant folding (`1..=512` bits, sharing `architectura::core::bitvec` exact evaluation, never folding partial-operation UB into constants)
 - Copy/identity propagation and commutative canonicalization
 - Conservative GVN (never commoning `Load`, `ReadReg`, `Fp*`, `Opaque*`, or distinct `Choice` identities; pure expressions reusing one stable produced choice are eligible)
 - False-predicate memory simplification (converting a statically false `LoadCond` to `Const(0)` and dropping a statically false `StoreCond` / `TrapIf` / `WriteRegCond`)
@@ -69,7 +69,7 @@ Every value, effect, and terminal in a `Fragment` resolves to a stable `OriginId
 - Ordered bundle membership (`OrderedBundleMember` for delay slots and compound instructions)
 - Derived values, local transforms, aliases/merges, and explicit truncation markers (`OriginTruncationReason`)
 
-Optimization passes (`Fragment::optimize`, `archsem-simplify`, CFG passes) return explicit transformation mappings (`FragmentTransformMappings`, `FunctionTransformMappings`) instead of silently dropping provenance.
+Optimization passes (`Fragment::optimize`, `architectura::simplify`, CFG passes) return explicit transformation mappings (`FragmentTransformMappings`, `FunctionTransformMappings`) instead of silently dropping provenance.
 
 ### `SemanticFidelity` & `FidelityAnalysis`
 
@@ -79,14 +79,14 @@ Each `Fragment` carries a declared `SemanticFidelity` (coverage, determinism, ch
 
 `lift_reachable_stateless` and `lift_reachable_stateful` discover reachable basic blocks starting from an entry address using a `Decoder` and `ImageReader`:
 
-- **State-keyed discovery:** `lift_reachable_stateful` keys blocks by `(address, CpuMode, DiscoveryState::Key)`. `ContextualDiscoveryState<S, K>` lets consumers compose a caller-owned key (such as a code epoch or virtual-PC context) without exposing dispatcher or unpacking heuristics to `archsem`.
+- **State-keyed discovery:** `lift_reachable_stateful` keys blocks by `(address, CpuMode, DiscoveryState::Key)`. `ContextualDiscoveryState<S, K>` lets consumers compose a caller-owned key (such as a code epoch or virtual-PC context) without exposing dispatcher or unpacking heuristics to Architectura.
 - **Bounds & Incompleteness (`Completion`):** `CfgLiftConfig` bounds `address_range`, `extra_ranges`, `additional_entries`, `max_instruction_bytes`, `max_instructions`, `max_blocks`, `max_total_bytes`, `max_switch_cases`, and `decode_limits`. If discovery hits a decode failure, unsupported instruction, or resource limit, it attaches a bounded `IncompletenessRecord` and returns a `CfgLiftFailure` containing the partial `Function` (`Completion::Incomplete`). Destructive transforms and executable replay reject incomplete functions until explicitly valid and marked complete (`mark_complete`).
 - **Ordered Bundles & Repeat Loops:** Non-annulled straight-line delay slots and compound instructions remain grouped via `OrderedBundle` / `TransactionRegionId`; taken-only annulled slots clone blocks as needed; `REP` instructions lower into `Root`, `RepeatBody`, and `RepeatLatch` `InstructionExecutionGroup` fragments.
 - **Function Normalization (`Function::optimize_function` & `canonicalize_cfg`):** Supports fragment simplification, expression forwarding across blocks, register SCCP (`RegisterSccpStats`), architecture-aware bit-granular register DCE (`RegisterDceConfig`, `ExitLivenessPolicy`, `ExceptionalStateRoots`), constant branch/switch folding, unreachable-block pruning, and optional empty-trampoline threading / linear block coalescing (`Function::canonicalize_cfg`).
 
 ## Register SSA & Memory SSA
 
-`archsem-ir` provides three validated CFG-level SSA products, each independently reconstructible and verifiable via `ssa_validation`:
+`architectura::ir` provides three validated CFG-level SSA products, each independently reconstructible and verifiable via `ssa_validation`:
 
 1. **`RegisterSsa::build(&function, &arch)`**
    Promotes architectural parent registers (`ParentReg`) into SSA values with block-entry `RegisterPhi`s across diamonds and loops. Understands x86 nested GPR slices (`AL`/`AH`/`AX`/`EAX`/`RAX`), AArch64 `Wn`→`Xn` zero-extension, and vector parent clearing/merging policies.
@@ -104,4 +104,4 @@ Each `Fragment` carries a declared `SemanticFidelity` (coverage, determinism, ch
 
 - **`Fragment::replay(&mut emitter)`:** Replays an instruction fragment into any `IrEmitter`, predeclaring persistent choices and installing per-event and terminal `SemanticSite`s.
 - **`Function::replay_cfg(&mut sink)`:** Replays raw blocks, transaction regions, grouped repeat roles, and prioritized `ExceptionalEdge`s with `ExceptionalMemoryState` visibility descriptors into a `FunctionReplaySink`.
-- **`Function::replay_register_ssa(&mut sink)` / `replay_register_ssa_with_calls`:** Lowers sparse live-in block parameters (`ParentReg`), edge-parallel `EdgeAssignment` batches, partial-parent reconstruction, and injected `CallSummary`s into an executable `RegisterSsaReplaySink` (such as `archsem-llvm`). Before mutating backend state, replay checks `ReplayCapabilities` against the function's `ReplayRequirements`.
+- **`Function::replay_register_ssa(&mut sink)` / `replay_register_ssa_with_calls`:** Lowers sparse live-in block parameters (`ParentReg`), edge-parallel `EdgeAssignment` batches, partial-parent reconstruction, and injected `CallSummary`s into an executable `RegisterSsaReplaySink` (such as `architectura::llvm`). Before mutating backend state, replay checks `ReplayCapabilities` against the function's `ReplayRequirements`.

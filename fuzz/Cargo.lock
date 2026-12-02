@@ -9,27 +9,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d036a3c4ab069c7b410a2ce876bd74808d2d0888a82667669f8e783a898bf1"
 
 [[package]]
-name = "archsem-arm64"
+name = "architectura"
 version = "0.1.0"
 dependencies = [
- "archsem-core",
- "archsem-lang",
- "fARM64",
-]
-
-[[package]]
-name = "archsem-cil"
-version = "0.1.0"
-dependencies = [
- "archsem-core",
- "archsem-ir",
- "archsem-lang",
+ "architectura-core",
+ "architectura-lang",
+ "bitwright",
  "cildec",
+ "evm-disassembler",
+ "fARM64",
  "fNET",
+ "iced-x86",
+ "ron",
+ "serde",
+ "serde_json",
+ "sha2",
+ "smallvec",
 ]
 
 [[package]]
-name = "archsem-core"
+name = "architectura-core"
 version = "0.1.0"
 dependencies = [
  "bumpalo",
@@ -40,79 +39,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "archsem-evm"
+name = "architectura-lang"
 version = "0.1.0"
 dependencies = [
- "archsem-core",
- "archsem-ir",
- "archsem-lang",
- "evm-disassembler",
+ "architectura-core",
 ]
 
 [[package]]
 name = "archsem-fuzz"
 version = "0.0.0"
 dependencies = [
- "archsem-arm64",
- "archsem-cil",
- "archsem-core",
- "archsem-evm",
- "archsem-ir",
- "archsem-lang",
- "archsem-simplify",
- "archsem-symex",
- "archsem-x86",
+ "architectura",
+ "architectura-core",
+ "architectura-lang",
  "libfuzzer-sys",
  "ron",
  "serde_json",
-]
-
-[[package]]
-name = "archsem-ir"
-version = "0.1.0"
-dependencies = [
- "archsem-core",
- "sha2",
- "smallvec",
-]
-
-[[package]]
-name = "archsem-lang"
-version = "0.1.0"
-dependencies = [
- "archsem-core",
-]
-
-[[package]]
-name = "archsem-simplify"
-version = "0.1.0"
-dependencies = [
- "archsem-core",
- "archsem-ir",
-]
-
-[[package]]
-name = "archsem-symex"
-version = "0.1.0"
-dependencies = [
- "archsem-core",
- "archsem-ir",
- "archsem-simplify",
- "bitwright",
- "ron",
- "serde",
- "serde_json",
- "sha2",
- "smallvec",
-]
-
-[[package]]
-name = "archsem-x86"
-version = "0.1.0"
-dependencies = [
- "archsem-core",
- "archsem-lang",
- "iced-x86",
 ]
 
 [[package]]

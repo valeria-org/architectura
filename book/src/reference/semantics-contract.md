@@ -1,6 +1,6 @@
 # Normative Semantics Contract
 
-This chapter distills the normative rules from `SEMANTICS.md`. In Architectura, semantic conformance is defined by this contract; Rust types and `.asem` syntax are implementations of it.
+This chapter distills the normative rules from `SEMANTICS.md`. In Architectura, semantic conformance is defined by this contract; Rust types (`architectura-core` / `architectura`) and `.asem` syntax (`architectura-lang`) are implementations of it.
 
 ## 1. Semantic Objects & Behavior Sets
 
@@ -72,7 +72,7 @@ A `Choice` is a typed, domain-constrained source of allowed behaviors—never ba
 
 ## 6. Faults, Unsupported Boundaries & Malformed Semantics
 
-- **Architectural Faults/Traps** belong to the behavior set (carrying kind, class, priority, and visible prefix; OS exception dispatch is outside `archsem`).
+- **Architectural Faults/Traps** belong to the behavior set (carrying kind, class, priority, and visible prefix; OS exception dispatch is outside Architectura).
 - **Unsupported Dispositions** (`UnsupportedSemantics`, `BackendCapabilityError`) fail closed before destination mutation—never silently becoming no-ops or unconstrained values.
 - **Malformed Semantics** (width mismatch, uninitialized slot, unhandled partial op, invalid domain, cycle, incoherent transaction) are rejected by validation before emission.
 - **Incompleteness Metadata:** Partial CFGs carry explicit `IncompletenessState` (`Absent`, `Complete`, `Unknown`, `Unresolved`) and finite `IncompletenessRecord`s; unknown/unresolved functions cannot be marked `Complete` and are rejected by destructive transforms and executable replay.

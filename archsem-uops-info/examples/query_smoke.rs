@@ -7,15 +7,15 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use archsem_core::{CostBound, CyclesPerInstruction, InstructionPerformance, Rational};
-use archsem_uops_info::load_x86_performance_database_from_path;
-use archsem_x86::decode::IcedInsn;
-use archsem_x86::form::resolve_iced_form;
-use archsem_x86::performance::{
+use architectura::x86::decode::IcedInsn;
+use architectura::x86::form::resolve_iced_form;
+use architectura::x86::performance::{
     performance_candidates_for_form_in, performance_for_instruction_in, x86_microarchitecture_id,
     X86Microarchitecture, X86PerformanceDatabase, X86PerformanceQueryResult,
     X86UnknownMeasurementReason,
 };
+use architectura_core::{CostBound, CyclesPerInstruction, InstructionPerformance, Rational};
+use archsem_uops_info::load_x86_performance_database_from_path;
 use iced_x86::{Decoder, DecoderOptions};
 
 fn main() -> ExitCode {

@@ -4,12 +4,12 @@ This chapter summarizes Architectura's public API evolution rules (`docs/api-sta
 
 ## Public API Stability Policy
 
-Architectura is currently **pre-0.2**: semantic and artifact contracts are versioned and validated, while deliberate public API refinements remain permitted until 0.2 is cut (monitored via `cargo-semver-checks` on portable libraries in CI).
+Architectura is currently **pre-0.2**: semantic and artifact contracts are versioned and validated, while deliberate public API refinements remain permitted until 0.2 is cut (monitored via `cargo-semver-checks` on the three published libraries in CI).
 
 ### Closed Vocabulary vs. Extensible Boundaries
 
-- **Closed Semantic Vocabulary (Exhaustive Matching):** Representation-bearing types that *are* the portable semantic language—`archsem_core::IrEmitter`, `SemProgram`, `MicroOp`, control/memory/fault/choice/decode contracts, `archsem_record::SemanticAction`, and `archsem_ir` RTL `Node`s, events, origins, and SSA records—may be matched exhaustively. Adding a primitive is a semantic language change so consumers are never silently incomplete.
-- **Open-Ended Results (`#[non_exhaustive]`):** Failures, resource/boundary reasons, evidence classifications, and backend capability outcomes use `#[non_exhaustive]` so callers fail closed or preserve unknown future cases. Analysis-internal arena indices (e.g., `archsem-symex` expression nodes) are opaque behind typed accessors.
+- **Closed Semantic Vocabulary (Exhaustive Matching):** Representation-bearing types that *are* the portable semantic language—`architectura::core::IrEmitter`, `SemProgram`, `MicroOp`, control/memory/fault/choice/decode contracts, `architectura::record::SemanticAction`, and `architectura::ir` RTL `Node`s, events, origins, and SSA records—may be matched exhaustively. Adding a primitive is a semantic language change so consumers are never silently incomplete.
+- **Open-Ended Results (`#[non_exhaustive]`):** Failures, resource/boundary reasons, evidence classifications, and backend capability outcomes use `#[non_exhaustive]` so callers fail closed or preserve unknown future cases. Analysis-internal arena indices (e.g., `architectura::symex` expression nodes) are opaque behind typed accessors.
 
 ### Extension-Point Taxonomy
 
@@ -26,11 +26,11 @@ Public extension points follow six explicit roles:
 
 ## External Formal Oracle Sidecar Protocol (`archsem-conformance::external_oracle`)
 
-To validate semantics against independently installed formal ISA models (Arm ASL, K x86-64, ACL2 `x86isa`) without embedding external toolchains, licenses, or command execution into `archsem`, `archsem-conformance::external_oracle` defines a bounded JSON/RON exchange protocol:
+To validate semantics against independently installed formal ISA models (Arm ASL, K x86-64, ACL2 `x86isa`) without embedding external toolchains, licenses, or command execution into `architectura`, `archsem-conformance::external_oracle` defines a bounded JSON/RON exchange protocol:
 
 ```text
-archsem process                     independently managed sidecar
----------------                     -----------------------------
+architectura process                independently managed sidecar
+--------------------                -----------------------------
 ExternalOracleRequest  ──────────▶  translate & execute ASL / K / ACL2
 ExternalOracleResponse ◀──────────  observed / unsupported / unavailable
 compare_external_result()
@@ -73,26 +73,21 @@ cargo bench --locked -p archsem-benchmarks --bench semantics_pipeline
 
 ```bash
 cargo fmt --all -- --check
-cargo test --locked --workspace --all-targets --all-features --exclude archsem-llvm
+cargo test --locked --workspace --features architectura/full,architectura-core/serde,architectura-lang/serde,archsem-capi/symex
 
-cargo check --locked --target wasm32-unknown-unknown --all-targets --all-features \
-  -p archsem-core -p archsem-record -p archsem-ir -p archsem-simplify \
-  -p archsem-symex -p archsem-ref -p archsem-conformance -p archsem-x86 -p archsem-arm64
+cargo check --locked --target wasm32-unknown-unknown -p architectura-core -p architectura \
+  --features architectura-core/serde,architectura/ir,architectura/simplify,architectura/record,architectura/reference,architectura/symex,architectura/x86-semantics,architectura/arm64-semantics,architectura/serde
 
-cargo check --locked --target wasm32-wasip1 --all-targets --all-features \
-  -p archsem-core -p archsem-record -p archsem-ir -p archsem-simplify \
-  -p archsem-symex -p archsem-ref -p archsem-conformance -p archsem-x86 -p archsem-arm64
+cargo check --locked --target wasm32-wasip1 -p architectura-core -p architectura \
+  --features architectura-core/serde,architectura/ir,architectura/simplify,architectura/record,architectura/reference,architectura/symex,architectura/x86-semantics,architectura/arm64-semantics,architectura/serde
 ```
 
 ### Staged Dependency Order
 
-Publish portable crates in topological order, verifying each archive (`cargo package --locked -p <crate>` and `cargo publish --locked -p <crate> --dry-run`) and waiting for index visibility before packaging the next layer:
+Publish the **three `crates.io` libraries** in topological order, verifying each archive (`cargo package --locked -p <crate>` and `cargo publish --locked -p <crate> --dry-run`) and waiting for index visibility before packaging the next crate:
 
-1. `archsem-core`
-2. `archsem-lang` (build-time `.asem` compiler dependency for the ISA/VM crates)
-3. `archsem-record`, `archsem-arm64`, `archsem-x86`
-4. `archsem-ir`, `archsem-conformance`
-5. `archsem-simplify`
-6. `archsem-symex`, `archsem-ref` (plus bytecode frontends `archsem-wasm`, `archsem-evm`, `archsem-cil`, `archsem-lua`)
+1. `architectura-core` (zero-IR foundation)
+2. `architectura-lang` (build-time `.asem` compiler and `SemanticsBuild` driver)
+3. `architectura` (unified user-facing library containing IR, simplification, recording, reference/symbolic/LLVM backends, and all ISA/VM frontends)
 
-Host-only tools (`archsemc`, `archsem-lsp`, `archsem-export`, `archsem-uops-info`, `archsem-llvm`) and the native `archsem-capi` library remain `publish = false`. `archsem-lang` is published to `crates.io` (`publish = ["crates-io"]` via `publish.workspace = true`) so downstream ISA/VM crates can invoke `SemanticsBuild` from `build.rs`.
+Host-only tools (`archsemc`, `archsem-lsp`, `archsem-export`, `archsem-uops-info`), internal test/benchmark harnesses (`archsem-conformance`, `archsem-examples`, `archsem-benchmarks`), and the native `archsem-capi` library remain `publish = false`.

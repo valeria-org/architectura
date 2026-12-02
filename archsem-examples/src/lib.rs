@@ -5,7 +5,8 @@
 
 use std::fmt;
 
-use archsem_core::{
+use architectura::ir::{CfgLiftConfig, CfgTarget, RtlEmitter, ValueId};
+use architectura_core::{
     materialize_decode_edge, AddrSpace, AddressSpaceAliasGroup, AddressSpaceDesc, AddressingModel,
     ArchManifest, Architecture, ControlEffect, ControlMaterializationError, ControlValidationError,
     CpuMode, DecodeContext, DecodeContextError, DecodeContextTransition, DecodeOutcome,
@@ -15,7 +16,6 @@ use archsem_core::{
     RegisterDesc, RegisterFile, ResourceLimits, SemanticControl, SemanticFidelity, StackDirection,
     StackModel, WriteRules, WritebackKind,
 };
-use archsem_ir::{CfgLiftConfig, CfgTarget, RtlEmitter, ValueId};
 
 /// Tight, finite limits used at every example trust boundary.
 pub const EXAMPLE_LIMITS: ResourceLimits = ResourceLimits {
@@ -111,8 +111,8 @@ pub fn toy_decode_context() -> Result<DecodeContext<NoDecodeState>, DecodeContex
     )
 }
 
-pub fn toy_decode_edge() -> Result<archsem_core::MaterializedDecodeEdge, ControlMaterializationError>
-{
+pub fn toy_decode_edge(
+) -> Result<architectura_core::MaterializedDecodeEdge, ControlMaterializationError> {
     let context = toy_decode_context()?;
     materialize_decode_edge(
         &context,
@@ -126,7 +126,9 @@ pub fn toy_decode_edge() -> Result<archsem_core::MaterializedDecodeEdge, Control
     .map(|(edge, _)| edge)
 }
 
-pub fn toy_cfg_block(block: archsem_ir::BlockId) -> Result<CfgTarget, ControlMaterializationError> {
+pub fn toy_cfg_block(
+    block: architectura::ir::BlockId,
+) -> Result<CfgTarget, ControlMaterializationError> {
     Ok(CfgTarget::Block {
         block,
         context: toy_decode_edge()?,
@@ -302,17 +304,17 @@ pub fn lift_toy_instruction(
         ToyMnemonic::Branch => {
             let condition = context
                 .emitter
-                .choice(archsem_core::ChoiceTemplate::unspecified().resolve(1));
+                .choice(architectura_core::ChoiceTemplate::unspecified().resolve(1));
             ControlEffect::Branch {
                 cond: condition,
-                taken: archsem_core::Target::direct(instruction.address() + 2),
+                taken: architectura_core::Target::direct(instruction.address() + 2),
                 fallthrough: instruction.address() + 1,
                 delay_slots: 0,
-                annul: archsem_core::AnnulRule::None,
+                annul: architectura_core::AnnulRule::None,
             }
         }
         ToyMnemonic::Stop => ControlEffect::Trap {
-            kind: archsem_core::FaultKind::software("archsem.examples.stop"),
+            kind: architectura_core::FaultKind::software("archsem.examples.stop"),
         },
     };
     effect

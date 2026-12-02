@@ -1,3 +1,13 @@
+use architectura::reference::{
+    BitVector, ConcreteEnvironment, ReferenceCompletion, ReferenceEmitter, ReferenceEmitterConfig,
+};
+use architectura::x86::decode::{sem_index, IcedX86Decoder};
+use architectura::x86::{profile_of, regmap, LONG64, X86_MANIFEST, X86_SEMANTICS};
+use architectura_core::{
+    lookup, BinaryMode, ControlDestination, ControlTarget, ControlTransferKind, DecodeContext,
+    DecodeFeature, Decoder, EnabledFeatures, InsnView, LiftCtx, NoDecodeState, NoState,
+    RegisterDesc, ResourceLimits,
+};
 use archsem_conformance::external_oracle::{
     compare_external_result, ExternalOracleComparison, ExternalOracleRequest,
     ExternalOracleRequestPayload, ExternalOracleResponse, ExternalOracleResult,
@@ -9,16 +19,6 @@ use archsem_conformance::oracle::{
     OracleStateDelta,
 };
 use archsem_conformance::CORE_LIMITS;
-use archsem_core::{
-    lookup, BinaryMode, ControlDestination, ControlTarget, ControlTransferKind, DecodeContext,
-    DecodeFeature, Decoder, EnabledFeatures, InsnView, LiftCtx, NoDecodeState, NoState,
-    RegisterDesc, ResourceLimits,
-};
-use archsem_ref::{
-    BitVector, ConcreteEnvironment, ReferenceCompletion, ReferenceEmitter, ReferenceEmitterConfig,
-};
-use archsem_x86::decode::{sem_index, IcedX86Decoder};
-use archsem_x86::{profile_of, regmap, LONG64, X86_MANIFEST, X86_SEMANTICS};
 
 const ADDRESS: u64 = 0x1000;
 const BYTES: &[u8] = &[0x48, 0x89, 0xd8];
@@ -199,7 +199,7 @@ fn execute_archsem() -> OracleObservation {
             binary_mode: BinaryMode::Image,
             arch_state: &mut state,
         };
-        archsem_x86::lift(&mut context, &instruction, entry)
+        architectura::x86::lift(&mut context, &instruction, entry)
     };
     let execution = emitter.finish_vm(control);
     let Ok(ReferenceCompletion::Control(control)) = &execution.completion else {

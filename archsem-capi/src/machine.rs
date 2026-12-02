@@ -4,7 +4,7 @@
 //! `archsem-ref` deliberately keeps every register descriptor an independent
 //! cell. An emulator cannot: writing `AL` must be visible through `RAX`. The
 //! machine therefore stores each register under the parent the manifest's
-//! sub-register map declares (`archsem_ir::register_view`) and applies each
+//! sub-register map declares (`architectura::ir::register_view`) and applies each
 //! write's policy (merge, zero-extend, replace). The one rule the manifest does
 //! not state is AArch64's vector bank: `Bn`/`Hn`/`Sn`/`Dn`/`Qn` share a `cid`
 //! and, architecturally, a narrower write zeroes the rest of `Vn`, so the
@@ -17,19 +17,19 @@
 use std::collections::BTreeMap;
 use std::ptr;
 
-use archsem_core::ops::{FpCmp, FpUnOp, RoundMode};
-use archsem_core::{
-    AddrSpace, AddressableUnitWidth, ArchManifest, ChoiceContext, ChoiceDomainRef, ChoiceSpec,
-    ControlDestination, ControlGuard, ControlTarget, ControlTransferInner, GuardPolicy,
-    MemoryAccessRequest, MemoryEndian, RegisterDesc, RegisterId, RegisterRole, RegisterWritePolicy,
-    ReservationAction, TransferMask,
-};
-use archsem_ir::{register_view, Fragment, ParentReg, RegisterView, WriteKind};
-use archsem_ref::{
+use architectura::ir::{register_view, Fragment, ParentReg, RegisterView, WriteKind};
+use architectura::reference::{
     ArchitecturallyVisibleState, BitVector, ChoiceEnvironment, ConcreteEnvironment,
     EnvironmentError, FloatingPointEnvironment, FloatingPointRequest, MemoryEnvironment,
     OpaqueEnvironment, OpaqueInvocation, ReferenceCompletion, ReferenceEmitter,
     ReferenceEmitterConfig, RegisterEnvironment, StateDelta,
+};
+use architectura_core::ops::{FpCmp, FpUnOp, RoundMode};
+use architectura_core::{
+    AddrSpace, AddressableUnitWidth, ArchManifest, ChoiceContext, ChoiceDomainRef, ChoiceSpec,
+    ControlDestination, ControlGuard, ControlTarget, ControlTransferInner, GuardPolicy,
+    MemoryAccessRequest, MemoryEndian, RegisterDesc, RegisterId, RegisterRole, RegisterWritePolicy,
+    ReservationAction, TransferMask,
 };
 
 use crate::abi;
@@ -45,11 +45,11 @@ const MAX_REPEAT_ITERATIONS: u64 = 1 << 20;
 /// finite.
 fn execution_config() -> ReferenceEmitterConfig {
     ReferenceEmitterConfig {
-        execution: archsem_ref::ExecutionConfig {
+        execution: architectura::reference::ExecutionConfig {
             max_steps: 1 << 26,
             max_events: 1 << 24,
             max_state_deltas: 1 << 24,
-            ..archsem_ref::ExecutionConfig::STANDARD
+            ..architectura::reference::ExecutionConfig::STANDARD
         },
         // Single agent: an atomic read-modify-write is exactly a
         // load-modify-store.
@@ -146,13 +146,13 @@ pub struct Machine {
     pub(crate) guest_service: Option<GuestServiceHandler>,
     pub(crate) guest_service_bound: usize,
     pub(crate) named_guest_services: BTreeMap<(String, u32), (GuestServiceHandler, usize)>,
-    pub(crate) arm64_bindings: Option<archsem_arm64::guest::Bindings>,
+    pub(crate) arm64_bindings: Option<architectura::arm64::guest::Bindings>,
     pub(crate) apple_amx: Option<(
-        archsem_arm64::apple::Generation,
-        archsem_arm64::apple::amx::State,
+        architectura::arm64::apple::Generation,
+        architectura::arm64::apple::amx::State,
     )>,
     arm64_fp_trace: Vec<(FloatingPointRequest, u32)>,
-    pub(crate) arm64_services: archsem_ref::aarch64_guest::State,
+    pub(crate) arm64_services: architectura::reference::aarch64_guest::State,
     /// The `ARCHSEM_ARCH_*` a lifter must match to step this machine; `None`
     /// for a machine made for a lifted function of another platform.
     arch: Option<u32>,
@@ -276,7 +276,7 @@ impl Machine {
             guest_service_bound: 0,
             named_guest_services: BTreeMap::new(),
             arm64_bindings: None,
-            arm64_services: archsem_ref::aarch64_guest::State::default(),
+            arm64_services: architectura::reference::aarch64_guest::State::default(),
             apple_amx: None,
             arm64_fp_trace: Vec::new(),
             arch,
@@ -324,8 +324,8 @@ impl Machine {
     fn view(&self, reg: RegisterDesc, policy: RegisterWritePolicy) -> RegisterView {
         let mut view = if self.platform == Platform::Aarch64
             && reg.id.role == RegisterRole::Physical
-            && reg.id.arch == archsem_arm64::regmap::ARCH
-            && (archsem_arm64::regmap::VEC_BASE..archsem_arm64::regmap::VEC_BASE + 32)
+            && reg.id.arch == architectura::arm64::regmap::ARCH
+            && (architectura::arm64::regmap::VEC_BASE..architectura::arm64::regmap::VEC_BASE + 32)
                 .contains(&reg.id.cid)
             && reg.bits <= 128
         {
@@ -481,7 +481,7 @@ impl Machine {
         request: &MemoryAccessRequest,
         address: &BitVector,
     ) -> Result<(u8, u16, u64, usize, u64), EnvironmentError> {
-        if request.privilege != archsem_core::MemoryPrivilegePolicy::Current {
+        if request.privilege != architectura_core::MemoryPrivilegePolicy::Current {
             return Err(EnvironmentError::unsupported(
                 "memory privilege",
                 "unprivileged or unknown access policies require a guest permission model",
@@ -615,7 +615,7 @@ impl Machine {
     pub(crate) fn run_fragment(
         &mut self,
         fragment: &Fragment,
-    ) -> Result<archsem_ref::ConcreteControl, Exit> {
+    ) -> Result<architectura::reference::ConcreteControl, Exit> {
         // Kept separate from `run_fragment_values`: resolving the control needs
         // the settled execution, not just its values.
         self.journal = Some(Vec::new());
@@ -666,8 +666,8 @@ impl Machine {
     /// visible state.
     fn settle(
         &mut self,
-        execution: archsem_ref::ReferenceExecution,
-    ) -> Result<archsem_ref::ConcreteControl, Exit> {
+        execution: architectura::reference::ReferenceExecution,
+    ) -> Result<architectura::reference::ConcreteControl, Exit> {
         let visible_delta = |visible: &ArchitecturallyVisibleState| -> Option<StateDelta> {
             match visible {
                 ArchitecturallyVisibleState::Exact(delta)
@@ -708,11 +708,10 @@ impl Machine {
                     name: exit.kind.name.to_string(),
                     error_code: exit.error_code,
                     value: execution.trace.iter().rev().find_map(|event| match event {
-                        archsem_ref::ReferenceTraceEvent::FaultWithValue { kind, value }
-                            if *kind == exit.kind =>
-                        {
-                            Some(value.clone())
-                        }
+                        architectura::reference::ReferenceTraceEvent::FaultWithValue {
+                            kind,
+                            value,
+                        } if *kind == exit.kind => Some(value.clone()),
                         _ => None,
                     }),
                 })
@@ -768,8 +767,8 @@ impl Machine {
     /// Returns the exit and the number of fragments completed.
     pub(crate) fn run_function(
         &mut self,
-        function: &archsem_ir::Function,
-        start: Option<archsem_ir::BlockId>,
+        function: &architectura::ir::Function,
+        start: Option<architectura::ir::BlockId>,
         max_blocks: u64,
     ) -> (Exit, u64) {
         let mut block_id = start.unwrap_or_else(|| function.entry());
@@ -798,16 +797,16 @@ impl Machine {
                 }
                 completed += 1;
             }
-            let value_of = |value: &archsem_ir::BlockValue| -> Option<BitVector> {
+            let value_of = |value: &architectura::ir::BlockValue| -> Option<BitVector> {
                 values
                     .get(value.fragment)
                     .and_then(|fragment| fragment.get(value.value.0 as usize).cloned().flatten())
             };
-            let resolve = |target: &archsem_ir::CfgTarget| -> Result<Option<u64>, Exit> {
+            let resolve = |target: &architectura::ir::CfgTarget| -> Result<Option<u64>, Exit> {
                 match target {
-                    archsem_ir::CfgTarget::Block { .. } => Ok(None),
-                    archsem_ir::CfgTarget::Direct { va, .. } => Ok(Some(*va)),
-                    archsem_ir::CfgTarget::Indirect { value, .. } => value
+                    architectura::ir::CfgTarget::Block { .. } => Ok(None),
+                    architectura::ir::CfgTarget::Direct { va, .. } => Ok(Some(*va)),
+                    architectura::ir::CfgTarget::Indirect { value, .. } => value
                         .as_ref()
                         .and_then(value_of)
                         .map(|value| Some(value.low_u64()))
@@ -827,7 +826,7 @@ impl Machine {
                         Err(exit) => return (exit, completed),
                     };
                     let resume = continuation.and_then(|continuation| match continuation {
-                        archsem_ir::CfgTarget::Block { block, .. } => Some(block.0),
+                        architectura::ir::CfgTarget::Block { block, .. } => Some(block.0),
                         _ => None,
                     });
                     if let Some(address) = callee {
@@ -852,7 +851,7 @@ impl Machine {
                 }
             };
             match target {
-                archsem_ir::CfgTarget::Block { block, .. } => block_id = *block,
+                architectura::ir::CfgTarget::Block { block, .. } => block_id = *block,
                 other => {
                     return match resolve(other) {
                         Ok(Some(address)) => {
@@ -884,7 +883,7 @@ impl Machine {
         self.unmapped = None;
         let mut emitter = ReferenceEmitter::new(&mut *self, execution_config())
             .with_segmentation_model(lifter.segmentation_model());
-        let taken = |value: &archsem_ref::ReferenceValue| {
+        let taken = |value: &architectura::reference::ReferenceValue| {
             value.as_bitvector().map(|value| !value.is_zero())
         };
         let direct =
@@ -895,7 +894,7 @@ impl Machine {
                 drop(emitter);
                 self.rollback();
                 let truncated =
-                    failure.decoder == Some(archsem_core::DecoderFailureKind::TruncatedInput);
+                    failure.decoder == Some(architectura_core::DecoderFailureKind::TruncatedInput);
                 return if truncated && fetched < lifter.max_instruction_bytes() {
                     // The instruction continues into unmapped memory. Any
                     // other decode failure is about the bytes that were read:
@@ -939,25 +938,25 @@ impl Machine {
 
 /// Where a block's terminator sends control.
 enum Step<'a> {
-    Follow(&'a archsem_ir::CfgTarget),
+    Follow(&'a architectura::ir::CfgTarget),
     Call {
-        target: &'a archsem_ir::CfgTarget,
-        continuation: Option<&'a archsem_ir::CfgTarget>,
+        target: &'a architectura::ir::CfgTarget,
+        continuation: Option<&'a architectura::ir::CfgTarget>,
     },
     Exit(Exit),
 }
 
 fn next_target<'a>(
-    terminator: &'a archsem_ir::Terminator,
-    value_of: &dyn Fn(&archsem_ir::BlockValue) -> Option<BitVector>,
+    terminator: &'a architectura::ir::Terminator,
+    value_of: &dyn Fn(&architectura::ir::BlockValue) -> Option<BitVector>,
 ) -> Step<'a> {
-    use archsem_ir::Terminator;
+    use architectura::ir::Terminator;
     let unknown = |what: &str| {
         Step::Exit(Exit::Boundary {
             reason: format!("{what} value is unknown"),
         })
     };
-    let condition = |value: Option<&archsem_ir::BlockValue>| {
+    let condition = |value: Option<&architectura::ir::BlockValue>| {
         value.and_then(value_of).map(|value| !value.is_zero())
     };
     match terminator {
@@ -1043,7 +1042,7 @@ fn guard_holds(guard: &ControlGuard<BitVector>, taken_default: bool) -> Option<b
     }
 }
 
-fn resolve_control(control: &archsem_ref::ConcreteControl, next: Option<u64>) -> Exit {
+fn resolve_control(control: &architectura::reference::ConcreteControl, next: Option<u64>) -> Exit {
     let destination = |destination: &ControlDestination<ControlTarget<BitVector>>| match destination
     {
         ControlDestination::Target(ControlTarget::NextInstruction) => match next {
@@ -1225,16 +1224,16 @@ impl ChoiceEnvironment for Machine {
         let mut owned: Vec<Vec<u64>> = Vec::new();
         let mut request = abi::ChoiceRequest {
             kind: match spec.request.kind {
-                archsem_core::ChoiceKind::Unspecified => abi::CHOICE_KIND_UNSPECIFIED,
-                archsem_core::ChoiceKind::ConstrainedUnpredictable => {
+                architectura_core::ChoiceKind::Unspecified => abi::CHOICE_KIND_UNSPECIFIED,
+                architectura_core::ChoiceKind::ConstrainedUnpredictable => {
                     abi::CHOICE_KIND_CONSTRAINED_UNPREDICTABLE
                 }
-                archsem_core::ChoiceKind::ImplementationDefined => {
+                architectura_core::ChoiceKind::ImplementationDefined => {
                     abi::CHOICE_KIND_IMPLEMENTATION_DEFINED
                 }
-                archsem_core::ChoiceKind::Environment => abi::CHOICE_KIND_ENVIRONMENT,
-                archsem_core::ChoiceKind::Entropy => abi::CHOICE_KIND_ENTROPY,
-                archsem_core::ChoiceKind::Uninitialized => abi::CHOICE_KIND_UNINITIALIZED,
+                architectura_core::ChoiceKind::Environment => abi::CHOICE_KIND_ENVIRONMENT,
+                architectura_core::ChoiceKind::Entropy => abi::CHOICE_KIND_ENTROPY,
+                architectura_core::ChoiceKind::Uninitialized => abi::CHOICE_KIND_UNINITIALIZED,
                 #[allow(unreachable_patterns)]
                 _ => abi::CHOICE_KIND_OTHER,
             },
@@ -1302,7 +1301,7 @@ impl ChoiceEnvironment for Machine {
             return ConcreteEnvironment::new().choose(spec, context);
         }
         mask_top(&mut chosen, bits);
-        let candidate = archsem_core::ChoiceBits::new(bits, &chosen)
+        let candidate = architectura_core::ChoiceBits::new(bits, &chosen)
             .map_err(|error| EnvironmentError::failure("choice", format!("{error:?}")))?;
         match spec.accepts(&candidate) {
             Ok(true) => bitvector(&chosen, bits, "choice"),
@@ -1315,7 +1314,7 @@ impl ChoiceEnvironment for Machine {
 }
 
 struct AmxMemory<'a>(&'a mut Machine);
-impl archsem_arm64::apple::amx::Memory for AmxMemory<'_> {
+impl architectura::arm64::apple::amx::Memory for AmxMemory<'_> {
     type Error = EnvironmentError;
     fn read(&mut self, address: u64) -> Result<[u8; 64], Self::Error> {
         let address = BitVector::from_u64(address, 64).expect("64-bit address");
@@ -1367,7 +1366,7 @@ impl Machine {
     fn invoke_guest_service(
         &mut self,
         i: OpaqueInvocation<'_>,
-    ) -> Result<archsem_ref::OpaqueResult, EnvironmentError> {
+    ) -> Result<architectura::reference::OpaqueResult, EnvironmentError> {
         let (handler, bound) = self
             .selected_guest_service(i)
             .expect("installed guest service");
@@ -1466,7 +1465,7 @@ impl Machine {
         } else {
             let bits = report_v2.fault_bits;
             if report.fault == 0
-                || !(1..=archsem_ref::MAX_VALUE_BITS).contains(&bits)
+                || !(1..=architectura::reference::MAX_VALUE_BITS).contains(&bits)
                 || report_v2.fault_limb_count as usize != limbs_for(bits)
                 || report_v2.fault_value.is_null()
             {
@@ -1484,19 +1483,25 @@ impl Machine {
             }
             None
         } else {
-            if matches!(d.faults, archsem_core::OpaqueFaultBehavior::None) {
+            if matches!(d.faults, architectura_core::OpaqueFaultBehavior::None) {
                 return Err(fail("descriptor does not admit faults"));
             }
             let (name, trigger) = match report.fault {
-                1 => ("guest.undefined", archsem_core::FaultTrigger::Undefined),
-                2 => ("guest.access", archsem_core::FaultTrigger::Privileged),
-                3 => ("guest.alignment", archsem_core::FaultTrigger::Alignment),
-                4 => ("guest.memory", archsem_core::FaultTrigger::Page),
+                1 => (
+                    "guest.undefined",
+                    architectura_core::FaultTrigger::Undefined,
+                ),
+                2 => ("guest.access", architectura_core::FaultTrigger::Privileged),
+                3 => (
+                    "guest.alignment",
+                    architectura_core::FaultTrigger::Alignment,
+                ),
+                4 => ("guest.memory", architectura_core::FaultTrigger::Page),
                 5 => (
                     "guest.floating_point",
-                    archsem_core::FaultTrigger::FloatingPoint,
+                    architectura_core::FaultTrigger::FloatingPoint,
                 ),
-                6 => ("guest.software", archsem_core::FaultTrigger::Software),
+                6 => ("guest.software", architectura_core::FaultTrigger::Software),
                 abi::GUEST_FAULT_LUA_ERROR | abi::GUEST_FAULT_LUA_GC_ERROR
                     if matches!(handler, GuestServiceHandler::V2(_))
                         && report.fault_class == 1
@@ -1508,18 +1513,18 @@ impl Machine {
                         } else {
                             "LUA_GC_ERROR"
                         },
-                        archsem_core::FaultTrigger::Software,
+                        architectura_core::FaultTrigger::Software,
                     )
                 }
                 _ => return Err(fail("unknown fault kind")),
             };
             let class = match report.fault_class {
-                0 => archsem_core::FaultClass::Fault,
-                1 => archsem_core::FaultClass::Trap,
-                2 => archsem_core::FaultClass::Abort,
+                0 => architectura_core::FaultClass::Fault,
+                1 => architectura_core::FaultClass::Trap,
+                2 => architectura_core::FaultClass::Abort,
                 _ => return Err(fail("unknown fault class")),
             };
-            let kind = archsem_core::FaultKind::new(name, trigger, class);
+            let kind = architectura_core::FaultKind::new(name, trigger, class);
             Some(match value {
                 Some(value) => EnvironmentError::architectural_fault_with_value(kind, value),
                 None => EnvironmentError::architectural_fault(kind),
@@ -1565,7 +1570,7 @@ impl Machine {
                 r.reg.bits,
             );
             if reg.bits == 0
-                || reg.bits > archsem_ref::MAX_VALUE_BITS
+                || reg.bits > architectura::reference::MAX_VALUE_BITS
                 || r.limb_count as usize != limbs_for(reg.bits)
                 || r.value.is_null()
                 || r.reserved != 0
@@ -1574,7 +1579,7 @@ impl Machine {
                 return Err(fail("invalid register mutation"));
             }
             let admitted = d.registers.iter().any(|e| {
-                use archsem_core::{OpaqueRegisterEffectKind as K, OpaqueRegisterTarget as T};
+                use architectura_core::{OpaqueRegisterEffectKind as K, OpaqueRegisterTarget as T};
                 !matches!(e.effect, K::Read | K::Preserved)
                     && match e.target {
                         T::AllArchitecturalState => true,
@@ -1607,7 +1612,7 @@ impl Machine {
         for m in memory_records {
             if m.reserved != 0
                 || m.size == 0
-                || m.size > u32::from(archsem_ref::MAX_VALUE_BITS / 8)
+                || m.size > u32::from(architectura::reference::MAX_VALUE_BITS / 8)
                 || m.bytes.is_null()
             {
                 return Err(fail("invalid memory mutation"));
@@ -1653,24 +1658,26 @@ impl Machine {
                 .transpose()?;
             Machine::write_register(self, reg, value.limbs(), RegisterWritePolicy::Default)
                 .map_err(|e| EnvironmentError::failure("guest register commit", e))?;
-            effects.registers.push(archsem_ref::RegisterDelta {
-                register: reg,
-                previous,
-                value,
-                policy: RegisterWritePolicy::Default,
-            });
+            effects
+                .registers
+                .push(architectura::reference::RegisterDelta {
+                    register: reg,
+                    previous,
+                    value,
+                    policy: RegisterWritePolicy::Default,
+                });
         }
         for (address, value, request) in memory {
             let address = BitVector::from_u64(address, 64).unwrap();
             let previous = MemoryEnvironment::store_memory(self, &address, &value, &request)?;
-            effects.memory.push(archsem_ref::MemoryDelta {
+            effects.memory.push(architectura::reference::MemoryDelta {
                 address,
                 request,
                 previous,
                 value,
             });
         }
-        Ok(archsem_ref::OpaqueResult {
+        Ok(architectura::reference::OpaqueResult {
             outputs,
             effects: Some(effects),
             fault,
@@ -1715,7 +1722,7 @@ impl OpaqueEnvironment for Machine {
     fn invoke_opaque_with_effects(
         &mut self,
         invocation: OpaqueInvocation<'_>,
-    ) -> Result<archsem_ref::OpaqueResult, EnvironmentError> {
+    ) -> Result<architectura::reference::OpaqueResult, EnvironmentError> {
         if self.selected_guest_service(invocation).is_some() {
             return self.invoke_guest_service(invocation);
         }
@@ -1730,13 +1737,13 @@ impl OpaqueEnvironment for Machine {
             }
         }
         if self.opaque_effect_bound(invocation)?.is_none() {
-            return self
-                .invoke_opaque(invocation)
-                .map(|outputs| archsem_ref::OpaqueResult {
+            return self.invoke_opaque(invocation).map(|outputs| {
+                architectura::reference::OpaqueResult {
                     outputs,
                     effects: None,
                     fault: None,
-                });
+                }
+            });
         }
         let start = self.journal.as_ref().map_or(0, Vec::len);
         let owned_journal = self.journal.is_none();
@@ -1745,7 +1752,7 @@ impl OpaqueEnvironment for Machine {
         }
         let result = self.invoke_opaque(invocation);
         let entries = self.journal.as_ref().expect("guest mutation journal")[start..].to_vec();
-        let mut effects = archsem_ref::StateDelta::default();
+        let mut effects = architectura::reference::StateDelta::default();
         for (index, entry) in entries.iter().enumerate() {
             match entry {
                 Undo::Register(parent, old) => {
@@ -1766,17 +1773,23 @@ impl OpaqueEnvironment for Machine {
                                 "partly unknown register parent",
                             ));
                         }
-                        effects.registers.push(archsem_ref::RegisterDelta {
-                            register: RegisterDesc::new(parent.id, parent.bits),
-                            previous: old
-                                .as_ref()
-                                .map(|old| {
-                                    bitvector(&old.value, parent.bits, "previous guest register")
-                                })
-                                .transpose()?,
-                            value: bitvector(&next.value, parent.bits, "guest register")?,
-                            policy: RegisterWritePolicy::Default,
-                        });
+                        effects
+                            .registers
+                            .push(architectura::reference::RegisterDelta {
+                                register: RegisterDesc::new(parent.id, parent.bits),
+                                previous: old
+                                    .as_ref()
+                                    .map(|old| {
+                                        bitvector(
+                                            &old.value,
+                                            parent.bits,
+                                            "previous guest register",
+                                        )
+                                    })
+                                    .transpose()?,
+                                value: bitvector(&next.value, parent.bits, "guest register")?,
+                                policy: RegisterWritePolicy::Default,
+                            });
                     }
                 }
                 Undo::Memory(key, old) => {
@@ -1788,7 +1801,7 @@ impl OpaqueEnvironment for Machine {
                         })
                         .unwrap_or_else(|| self.memory.get(key).copied());
                     if let Some(next) = next {
-                        effects.memory.push(archsem_ref::MemoryDelta {
+                        effects.memory.push(architectura::reference::MemoryDelta {
                             address: BitVector::from_u64(key.2, 64).expect("64-bit address"),
                             request: MemoryAccessRequest::new(
                                 match key.0 {
@@ -1814,7 +1827,7 @@ impl OpaqueEnvironment for Machine {
             self.journal = None;
         }
         match result {
-            Ok(outputs) => Ok(archsem_ref::OpaqueResult {
+            Ok(outputs) => Ok(architectura::reference::OpaqueResult {
                 outputs,
                 effects: Some(effects),
                 fault: None,
@@ -1823,7 +1836,7 @@ impl OpaqueEnvironment for Machine {
                 error @ (EnvironmentError::ArchitecturalFault { .. }
                 | EnvironmentError::ArchitecturalValueFault { .. }
                 | EnvironmentError::ArchitecturalMemoryFault { .. }),
-            ) => Ok(archsem_ref::OpaqueResult {
+            ) => Ok(architectura::reference::OpaqueResult {
                 outputs: Vec::new(),
                 effects: Some(effects),
                 fault: Some(error),
@@ -1841,7 +1854,9 @@ impl OpaqueEnvironment for Machine {
             if name.ends_with(".effects")
                 && let Some(mut bindings) = self.arm64_bindings.clone()
             {
-                if let Ok(sm) = Machine::read_register(self, archsem_arm64::regmap::REG_STREAMING) {
+                if let Ok(sm) =
+                    Machine::read_register(self, architectura::arm64::regmap::REG_STREAMING)
+                {
                     bindings.scalable.streaming = sm[0] != 0;
                 }
                 bindings.check_simd_access().map_err(|error| {
@@ -1851,10 +1866,10 @@ impl OpaqueEnvironment for Machine {
                         EnvironmentError::unsupported("AArch64 FP access", error.to_string())
                     }
                 })?;
-                let fpcr = Machine::read_register(self, archsem_arm64::regmap::REG_FPCR)
+                let fpcr = Machine::read_register(self, architectura::arm64::regmap::REG_FPCR)
                     .ok()
                     .map_or(bindings.fpcr, |v| v[0] as u32);
-                if let Some(effect) = archsem_ref::aarch64::fp_effects(
+                if let Some(effect) = architectura::reference::aarch64::fp_effects(
                     invocation,
                     bindings.effective_fpcr(fpcr),
                     bindings.scalable.streaming
@@ -1864,21 +1879,22 @@ impl OpaqueEnvironment for Machine {
                     self.arm64_fp_trace.clear();
                     if effect.enabled.is_some() {
                         return Err(EnvironmentError::architectural_fault(
-                            archsem_core::FaultKind::new(
+                            architectura_core::FaultKind::new(
                                 "aarch64.floating_point",
-                                archsem_core::FaultTrigger::FloatingPoint,
-                                archsem_core::FaultClass::Fault,
+                                architectura_core::FaultTrigger::FloatingPoint,
+                                architectura_core::FaultClass::Fault,
                             ),
                         ));
                     }
                     if effect.commit_status && effect.mask != 0 {
-                        let old = Machine::read_register(self, archsem_arm64::regmap::REG_FPSR)
-                            .map_err(|error| {
-                                EnvironmentError::unsupported("AArch64 FPSR", error)
-                            })?;
+                        let old =
+                            Machine::read_register(self, architectura::arm64::regmap::REG_FPSR)
+                                .map_err(|error| {
+                                    EnvironmentError::unsupported("AArch64 FPSR", error)
+                                })?;
                         Machine::write_register(
                             self,
-                            archsem_arm64::regmap::REG_FPSR,
+                            architectura::arm64::regmap::REG_FPSR,
                             &[old[0] | u64::from(effect.mask)],
                             RegisterWritePolicy::Default,
                         )
@@ -1897,14 +1913,23 @@ impl OpaqueEnvironment for Machine {
                 // Named architectural storage is authoritative after API
                 // writes and fragment rollback; the kernel is scratch state.
                 for (base, rows) in [
-                    (archsem_arm64::regmap::AMX_X_BASE, state.x.as_mut_slice()),
-                    (archsem_arm64::regmap::AMX_Y_BASE, state.y.as_mut_slice()),
-                    (archsem_arm64::regmap::AMX_Z_BASE, state.z.as_mut_slice()),
+                    (
+                        architectura::arm64::regmap::AMX_X_BASE,
+                        state.x.as_mut_slice(),
+                    ),
+                    (
+                        architectura::arm64::regmap::AMX_Y_BASE,
+                        state.y.as_mut_slice(),
+                    ),
+                    (
+                        architectura::arm64::regmap::AMX_Z_BASE,
+                        state.z.as_mut_slice(),
+                    ),
                 ] {
                     for (n, row) in rows.iter_mut().enumerate() {
                         if let Ok(limbs) = Machine::read_register(
                             self,
-                            archsem_arm64::regmap::system(base + n as u32, 512),
+                            architectura::arm64::regmap::system(base + n as u32, 512),
                         ) {
                             for (chunk, limb) in row.as_chunks_mut::<8>().0.iter_mut().zip(limbs) {
                                 chunk.copy_from_slice(&limb.to_le_bytes());
@@ -1914,7 +1939,10 @@ impl OpaqueEnvironment for Machine {
                 }
                 if let Ok(enabled) = Machine::read_register(
                     self,
-                    archsem_arm64::regmap::system(archsem_arm64::regmap::AMX_ENABLED, 1),
+                    architectura::arm64::regmap::system(
+                        architectura::arm64::regmap::AMX_ENABLED,
+                        1,
+                    ),
                 ) {
                     state.enabled = enabled[0] != 0;
                 }
@@ -1930,8 +1958,8 @@ impl OpaqueEnvironment for Machine {
                         ));
                     }
                     let word = invocation.arguments[0].low_u64() as u32;
-                    let Some(archsem_arm64::apple::Operation::Amx(op)) =
-                        archsem_arm64::apple::Operation::decode(word)
+                    let Some(architectura::arm64::apple::Operation::Amx(op)) =
+                        architectura::arm64::apple::Operation::decode(word)
                     else {
                         return Err(EnvironmentError::unsupported(
                             "Apple AMX binding",
@@ -1940,7 +1968,7 @@ impl OpaqueEnvironment for Machine {
                     };
                     let expected = format!(
                         "aarch64.apple.{}.binding",
-                        archsem_arm64::apple::Operation::Amx(op)
+                        architectura::arm64::apple::Operation::Amx(op)
                             .mnemonic(word)
                             .to_ascii_lowercase()
                     );
@@ -1958,25 +1986,27 @@ impl OpaqueEnvironment for Machine {
                     state
                         .execute(generation, op, value, &mut AmxMemory(self))
                         .map_err(|error| match error {
-                            archsem_arm64::apple::amx::Error::Memory(error) => error,
-                            archsem_arm64::apple::amx::Error::Alignment => {
-                                EnvironmentError::architectural_fault(archsem_core::FaultKind::new(
-                                    "aarch64.apple.amx.alignment",
-                                    archsem_core::FaultTrigger::Alignment,
-                                    archsem_core::FaultClass::Fault,
-                                ))
+                            architectura::arm64::apple::amx::Error::Memory(error) => error,
+                            architectura::arm64::apple::amx::Error::Alignment => {
+                                EnvironmentError::architectural_fault(
+                                    architectura_core::FaultKind::new(
+                                        "aarch64.apple.amx.alignment",
+                                        architectura_core::FaultTrigger::Alignment,
+                                        architectura_core::FaultClass::Fault,
+                                    ),
+                                )
                             }
                             _ => EnvironmentError::architectural_fault(
-                                archsem_arm64::programs::AARCH64_UNDEFINED_INSTRUCTION,
+                                architectura::arm64::programs::AARCH64_UNDEFINED_INSTRUCTION,
                             ),
                         })?;
                     for (base, rows) in [
-                        (archsem_arm64::regmap::AMX_X_BASE, state.x.as_slice()),
-                        (archsem_arm64::regmap::AMX_Y_BASE, state.y.as_slice()),
-                        (archsem_arm64::regmap::AMX_Z_BASE, state.z.as_slice()),
+                        (architectura::arm64::regmap::AMX_X_BASE, state.x.as_slice()),
+                        (architectura::arm64::regmap::AMX_Y_BASE, state.y.as_slice()),
+                        (architectura::arm64::regmap::AMX_Z_BASE, state.z.as_slice()),
                     ] {
                         for (n, row) in rows.iter().enumerate() {
-                            let reg = archsem_arm64::regmap::system(base + n as u32, 512);
+                            let reg = architectura::arm64::regmap::system(base + n as u32, 512);
                             let limbs = row
                                 .as_chunks::<8>()
                                 .0
@@ -1998,7 +2028,10 @@ impl OpaqueEnvironment for Machine {
                     }
                     Machine::write_register(
                         self,
-                        archsem_arm64::regmap::system(archsem_arm64::regmap::AMX_ENABLED, 1),
+                        architectura::arm64::regmap::system(
+                            architectura::arm64::regmap::AMX_ENABLED,
+                            1,
+                        ),
                         &[u64::from(state.enabled)],
                         RegisterWritePolicy::Default,
                     )
@@ -2012,7 +2045,7 @@ impl OpaqueEnvironment for Machine {
                 return result.map(|()| Vec::new());
             }
             if let Some(mut bindings) = self.arm64_bindings.clone() {
-                if let Ok(sm) = self.read_register(archsem_arm64::regmap::REG_STREAMING) {
+                if let Ok(sm) = self.read_register(architectura::arm64::regmap::REG_STREAMING) {
                     bindings.scalable.streaming = sm.low_u64() != 0;
                 }
                 if invocation.arguments.iter().all(|a| a.bits() <= 64) {
@@ -2124,8 +2157,10 @@ impl Machine {
     fn fp_control(&self, bits: u16) -> Option<(Isa, u64)> {
         let isa = self.platform.isa()?;
         let register = match isa {
-            Isa::X86 if bits != 80 => archsem_x86::regmap::system(archsem_x86::regmap::MXCSR, 32),
-            Isa::Aarch64 => archsem_arm64::regmap::REG_FPCR,
+            Isa::X86 if bits != 80 => {
+                architectura::x86::regmap::system(architectura::x86::regmap::MXCSR, 32)
+            }
+            Isa::Aarch64 => architectura::arm64::regmap::REG_FPCR,
             Isa::X86 => return None,
         };
         Machine::read_register(self, register)
@@ -2333,11 +2368,13 @@ impl Machine {
     ) -> Result<(BitVector, u32), EnvironmentError> {
         let Some(handler) = self.fp else {
             if let Some(bindings) = &self.arm64_bindings {
-                let fpcr = Machine::read_register(self, archsem_arm64::regmap::REG_FPCR)
+                let fpcr = Machine::read_register(self, architectura::arm64::regmap::REG_FPCR)
                     .ok()
                     .map_or(bindings.fpcr, |value| value[0] as u32);
-                let result =
-                    archsem_ref::aarch64::evaluate_fp(request, bindings.effective_fpcr(fpcr))?;
+                let result = architectura::reference::aarch64::evaluate_fp(
+                    request,
+                    bindings.effective_fpcr(fpcr),
+                )?;
                 self.arm64_fp_trace.push((request.clone(), result.1));
                 return Ok(result);
             }
@@ -2440,7 +2477,7 @@ mod guest_service_tests {
                     cid: 0,
                     offset: 0,
                     bits: 64,
-                    bank: archsem_arm64::regmap::ARCH,
+                    bank: architectura::arm64::regmap::ARCH,
                     role: abi::REGISTER_ROLE_PHYSICAL,
                     reserved: [0; 6],
                     name: ptr::null(),
@@ -2459,12 +2496,12 @@ mod guest_service_tests {
             },
         }
     }
-    fn descriptor() -> archsem_core::OpaqueIntrinsic {
-        archsem_core::OpaqueIntrinsic::legacy_multi(
+    fn descriptor() -> architectura_core::OpaqueIntrinsic {
+        architectura_core::OpaqueIntrinsic::legacy_multi(
             "aarch64.test.guest",
             0,
             &[64],
-            &[archsem_arm64::regmap::gpr(0, 64).id],
+            &[architectura::arm64::regmap::gpr(0, 64).id],
             true,
         )
     }
@@ -2479,13 +2516,13 @@ mod guest_service_tests {
         machine.guest_service_bound = 2;
         let d = descriptor();
         let i = OpaqueInvocation {
-            execution: archsem_core::OpaqueExecutionId(0),
+            execution: architectura_core::OpaqueExecutionId(0),
             descriptor: &d,
             arguments: &[],
         };
         let result = machine.invoke_opaque_with_effects(i).unwrap();
         assert!(
-            matches!(result.fault,Some(EnvironmentError::ArchitecturalFault{kind})if kind.class==archsem_core::FaultClass::Trap)
+            matches!(result.fault,Some(EnvironmentError::ArchitecturalFault{kind})if kind.class==architectura_core::FaultClass::Trap)
         );
         assert!(result.outputs.is_empty());
         let effects = result.effects.unwrap();
@@ -2497,7 +2534,7 @@ mod guest_service_tests {
         );
         assert_eq!(
             machine
-                .read_register(archsem_arm64::regmap::gpr(0, 64))
+                .read_register(architectura::arm64::regmap::gpr(0, 64))
                 .unwrap(),
             [47]
         );
@@ -2510,7 +2547,7 @@ mod guest_service_tests {
         context.invalid = true;
         machine
             .write_register(
-                archsem_arm64::regmap::gpr(0, 64),
+                architectura::arm64::regmap::gpr(0, 64),
                 &[11],
                 RegisterWritePolicy::Default,
             )
@@ -2523,14 +2560,14 @@ mod guest_service_tests {
         let d = descriptor();
         assert!(machine
             .invoke_opaque_with_effects(OpaqueInvocation {
-                execution: archsem_core::OpaqueExecutionId(0),
+                execution: architectura_core::OpaqueExecutionId(0),
                 descriptor: &d,
                 arguments: &[]
             })
             .is_err());
         assert_eq!(
             machine
-                .read_register(archsem_arm64::regmap::gpr(0, 64))
+                .read_register(architectura::arm64::regmap::gpr(0, 64))
                 .unwrap(),
             [11]
         );
@@ -2546,13 +2583,13 @@ mod guest_service_tests {
         }));
         machine.guest_service_bound = 2;
         let d = descriptor();
-        let config = archsem_ref::ExecutionConfig {
+        let config = architectura::reference::ExecutionConfig {
             max_state_deltas: 1,
             ..Default::default()
         };
-        let mut session = archsem_ref::ExecutionSession::new(&mut machine, config);
+        let mut session = architectura::reference::ExecutionSession::new(&mut machine, config);
         assert!(session
-            .invoke_opaque(archsem_core::OpaqueExecutionId(0), &d, &[])
+            .invoke_opaque(architectura_core::OpaqueExecutionId(0), &d, &[])
             .is_err());
         drop(session);
         assert_eq!(context.calls, 0);

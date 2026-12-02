@@ -9,13 +9,13 @@
 
 use std::collections::BTreeSet;
 
-use archsem_core::{ArchManifest, RegisterDesc};
-use archsem_ir::{
+use architectura::ir::{
     register_view, CallMemoryEffect, CallSummary, Completion, ExceptionalStateRoots, ExitLiveness,
     ExitLivenessPolicy, ExitRoots, ExpressionForwardConfig, Fragment, Function,
     FunctionOptimizeConfig, FunctionOptimizePasses, MemoryObservationRoots, OptimizeConfig,
     ParentReg, RegisterDceConfig,
 };
+use architectura_core::{ArchManifest, RegisterDesc};
 
 use crate::lift::Failure;
 use crate::platform::Platform;
@@ -260,7 +260,7 @@ impl OptimizeSettings {
     /// Run the instruction-local passes over one fragment.
     pub(crate) fn optimize_fragment(&self, fragment: &mut Fragment) -> Result<(), Failure> {
         if self.fragment_simplify {
-            archsem_simplify::simplify_fragment(fragment).map_err(lift_failed)?;
+            architectura::simplify::simplify_fragment(fragment).map_err(lift_failed)?;
         }
         if any_fragment_pass(&self.fragment) {
             fragment.optimize(self.fragment).map_err(lift_failed)?;
@@ -279,7 +279,8 @@ impl OptimizeSettings {
             return Ok(());
         }
         if self.function_simplify {
-            archsem_simplify::simplify_function_unsummarized(function).map_err(lift_failed)?;
+            architectura::simplify::simplify_function_unsummarized(function)
+                .map_err(lift_failed)?;
         }
         if self.fragment_local && any_fragment_pass(&self.fragment) {
             function

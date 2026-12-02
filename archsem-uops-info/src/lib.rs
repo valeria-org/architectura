@@ -13,17 +13,17 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::str;
 
-use archsem_core::{
+use architectura::x86::form::{
+    resolve_iced_symbolic_form, x86_form_catalog, ResolvedX86Form, X86ExecutionMode,
+};
+use architectura::x86::performance::{x86_microarchitecture_id, X86PerformanceDatabase};
+use architectura_core::{
     AddressingPredicate, CostBound, Cycles, CyclesPerInstruction, DependencyKind, Flag,
     InstructionFormId, InstructionPerformance, LatencyEdge, MicroarchitectureId, OperandRole,
     PerformanceField, PerformanceFieldProvenance, PerformanceProvenance, PipelineUopCounts,
     ProvenanceKind, Rational, ResourceAlternative, ResourceId, ResourceUsage, ScenarioFact,
     ScenarioOperandKind, ScenarioPredicate, ThroughputCosts,
 };
-use archsem_x86::form::{
-    resolve_iced_symbolic_form, x86_form_catalog, ResolvedX86Form, X86ExecutionMode,
-};
-use archsem_x86::performance::{x86_microarchitecture_id, X86PerformanceDatabase};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 use serde::{Deserialize, Serialize};
@@ -1983,11 +1983,14 @@ fn build_scenario(
     }
 
     let decorators = [
-        ("mask", archsem_core::DecoratorKind::Mask),
-        ("zeroing", archsem_core::DecoratorKind::Zeroing),
-        ("bcast", archsem_core::DecoratorKind::Broadcast),
-        ("sae", archsem_core::DecoratorKind::SuppressAllExceptions),
-        ("roundc", archsem_core::DecoratorKind::EmbeddedRounding),
+        ("mask", architectura_core::DecoratorKind::Mask),
+        ("zeroing", architectura_core::DecoratorKind::Zeroing),
+        ("bcast", architectura_core::DecoratorKind::Broadcast),
+        (
+            "sae",
+            architectura_core::DecoratorKind::SuppressAllExceptions,
+        ),
+        ("roundc", architectura_core::DecoratorKind::EmbeddedRounding),
     ];
     for (attribute, kind) in decorators {
         if let Some(value) = instruction.attributes.get(attribute) {
@@ -2698,8 +2701,8 @@ fn parse_rational(value: &str) -> Option<Rational> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use archsem_x86::decode::IcedInsn;
-    use archsem_x86::performance::{
+    use architectura::x86::decode::IcedInsn;
+    use architectura::x86::performance::{
         performance_for_instruction_in, X86Microarchitecture, X86PerformanceQueryResult,
     };
     use iced_x86::{Decoder, DecoderOptions};

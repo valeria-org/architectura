@@ -9,79 +9,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a4385e2e34eb35d6b3efe798b9eb88096925d87726c0798709bf56d9ed84af3"
 
 [[package]]
-name = "archsem-arm64"
+name = "architectura"
 version = "0.1.0"
 dependencies = [
- "archsem-core",
- "archsem-ir",
- "archsem-lang",
- "archsem-record",
- "fARM64",
-]
-
-[[package]]
-name = "archsem-benchmarks"
-version = "0.1.0"
-dependencies = [
- "archsem-core",
- "archsem-examples",
- "archsem-ir",
- "archsem-record",
- "archsem-simplify",
- "archsem-symex",
- "archsem-x86",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "archsem-capi"
-version = "0.1.0"
-dependencies = [
- "archsem-arm64",
- "archsem-cil",
- "archsem-core",
- "archsem-evm",
- "archsem-ir",
- "archsem-lua",
- "archsem-record",
- "archsem-ref",
- "archsem-simplify",
- "archsem-symex",
- "archsem-wasm",
- "archsem-x86",
- "fARM64",
- "iced-x86",
- "serde_json",
-]
-
-[[package]]
-name = "archsem-cil"
-version = "0.1.0"
-dependencies = [
- "archsem-core",
- "archsem-ir",
- "archsem-lang",
- "archsem-record",
+ "architectura-core",
+ "architectura-lang",
+ "archsem-conformance",
+ "bitwright",
  "cildec",
+ "evm-disassembler",
+ "fARM64",
+ "fLUA",
  "fNET",
-]
-
-[[package]]
-name = "archsem-conformance"
-version = "0.1.0"
-dependencies = [
- "archsem-core",
- "archsem-ref",
- "archsem-x86",
+ "fWASM",
+ "iced-x86",
+ "libc",
+ "llvm-sys",
  "ron",
  "serde",
  "serde_json",
  "sha2",
+ "smallvec",
 ]
 
 [[package]]
-name = "archsem-core"
+name = "architectura-core"
 version = "0.1.0"
 dependencies = [
  "bumpalo",
@@ -92,25 +44,56 @@ dependencies = [
 ]
 
 [[package]]
-name = "archsem-evm"
+name = "architectura-lang"
 version = "0.1.0"
 dependencies = [
- "archsem-core",
- "archsem-ir",
- "archsem-lang",
- "archsem-ref",
- "evm-disassembler",
+ "architectura",
+ "architectura-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "archsem-benchmarks"
+version = "0.1.0"
+dependencies = [
+ "architectura",
+ "architectura-core",
+ "archsem-examples",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "archsem-capi"
+version = "0.1.0"
+dependencies = [
+ "architectura",
+ "architectura-core",
+ "cc",
+ "fARM64",
+ "iced-x86",
+ "serde_json",
+]
+
+[[package]]
+name = "archsem-conformance"
+version = "0.1.0"
+dependencies = [
+ "architectura",
+ "architectura-core",
+ "ron",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
 name = "archsem-examples"
 version = "0.1.0"
 dependencies = [
- "archsem-core",
- "archsem-ir",
- "archsem-record",
- "archsem-simplify",
- "archsem-symex",
+ "architectura",
+ "architectura-core",
  "serde_json",
 ]
 
@@ -118,56 +101,18 @@ dependencies = [
 name = "archsem-export"
 version = "0.1.0"
 dependencies = [
- "archsem-arm64",
- "archsem-core",
- "archsem-x86",
+ "architectura",
+ "architectura-core",
  "fARM64",
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "archsem-ir"
-version = "0.1.0"
-dependencies = [
- "archsem-core",
- "archsem-record",
- "archsem-x86",
- "sha2",
- "smallvec",
-]
-
-[[package]]
-name = "archsem-lang"
-version = "0.1.0"
-dependencies = [
- "archsem-arm64",
- "archsem-core",
- "archsem-ir",
- "archsem-lang",
- "archsem-ref",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "archsem-llvm"
-version = "0.1.0"
-dependencies = [
- "archsem-arm64",
- "archsem-conformance",
- "archsem-core",
- "archsem-ir",
- "archsem-x86",
- "llvm-sys",
- "smallvec",
-]
-
-[[package]]
 name = "archsem-lsp"
 version = "0.1.0"
 dependencies = [
- "archsem-lang",
+ "architectura-lang",
  "crossbeam-channel",
  "idna_adapter",
  "lsp-server",
@@ -177,89 +122,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "archsem-lua"
-version = "0.1.0"
-dependencies = [
- "archsem-core",
- "archsem-ir",
- "archsem-lang",
- "archsem-record",
- "archsem-ref",
- "fLUA",
- "serde_json",
-]
-
-[[package]]
-name = "archsem-python"
-version = "0.1.0"
-dependencies = [
- "archsem-core",
- "archsem-lang",
- "archsem-ref",
-]
-
-[[package]]
-name = "archsem-record"
-version = "0.1.0"
-dependencies = [
- "archsem-core",
- "serde",
- "serde_json",
- "smallvec",
-]
-
-[[package]]
-name = "archsem-ref"
-version = "0.1.0"
-dependencies = [
- "archsem-arm64",
- "archsem-conformance",
- "archsem-core",
- "archsem-ir",
- "archsem-record",
- "archsem-simplify",
- "archsem-symex",
- "archsem-x86",
- "iced-x86",
- "libc",
- "ron",
- "serde_json",
- "smallvec",
-]
-
-[[package]]
-name = "archsem-simplify"
-version = "0.1.0"
-dependencies = [
- "archsem-conformance",
- "archsem-core",
- "archsem-ir",
- "archsem-ref",
- "archsem-x86",
-]
-
-[[package]]
-name = "archsem-symex"
-version = "0.1.0"
-dependencies = [
- "archsem-core",
- "archsem-ir",
- "archsem-simplify",
- "archsem-x86",
- "bitwright",
- "ron",
- "serde",
- "serde_json",
- "sha2",
- "smallvec",
-]
-
-[[package]]
 name = "archsem-uops-info"
 version = "0.1.0"
 dependencies = [
- "archsem-core",
- "archsem-x86",
+ "architectura",
+ "architectura-core",
  "iced-x86",
  "quick-xml",
  "serde",
@@ -268,34 +135,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "archsem-wasm"
-version = "0.1.0"
-dependencies = [
- "archsem-core",
- "archsem-ir",
- "archsem-lang",
- "archsem-record",
- "archsem-ref",
- "fWASM",
-]
-
-[[package]]
-name = "archsem-x86"
-version = "0.1.0"
-dependencies = [
- "archsem-core",
- "archsem-lang",
- "archsem-record",
- "archsem-x86",
- "iced-x86",
- "smallvec",
-]
-
-[[package]]
 name = "archsemc"
 version = "0.1.0"
 dependencies = [
- "archsem-lang",
+ "architectura-lang",
  "serde_json",
 ]
 

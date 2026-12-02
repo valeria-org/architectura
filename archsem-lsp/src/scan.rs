@@ -1,6 +1,6 @@
 //! A lossless, never-failing re-scan of Asem source.
 //!
-//! [`archsem_lang::lexer`] is the normative tokenizer, but it discards comments
+//! [`architectura_lang::lexer`] is the normative tokenizer, but it discards comments
 //! and stops at the first lexical error — neither is acceptable for an editor,
 //! which must classify a half-typed buffer. This scanner mirrors the lexer's
 //! rules exactly for the tokens they share, adds comment tokens, and recovers

@@ -10,18 +10,18 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use archsem_core::{
+use architectura::ir::{
+    lift_reachable_stateless, ArchitectureIdentity, CfgLiftConfig, CfgLiftError, Fragment,
+    Function, InstructionOrigin, OriginOptional, RtlEmitter,
+};
+use architectura::x86::decode::IcedX86DecoderWithOptions;
+use architectura_core::{
     AnnulRule, ArchManifest, BinOp, BinaryMode, CmpOp, ControlEffect, CpuMode, DecodeContext,
     DecodeFeature, DecodedInsn, Decoder, DecoderFailure, DecoderFailureKind, EnabledFeatures,
     FlowClass, ImageReader, InsnView, IrEmitter, LiftCtx, LiftError, NoDecodeState, NoState,
     ResourceLimits, SegmentationModel, SemanticControl, SemanticFidelity, Target,
     UnsupportedSemanticsReason, ValidatedInsn,
 };
-use archsem_ir::{
-    lift_reachable_stateless, ArchitectureIdentity, CfgLiftConfig, CfgLiftError, Fragment,
-    Function, InstructionOrigin, OriginOptional, RtlEmitter,
-};
-use archsem_x86::decode::IcedX86DecoderWithOptions;
 
 use crate::abi;
 use crate::optimize::OptimizeSettings;
@@ -91,7 +91,7 @@ pub(crate) struct InsnMeta {
     /// Architecture-profile names, comma-separated.
     pub profiles: String,
     /// The semantic program, when the row has one.
-    pub program: Option<&'static archsem_core::SemProgram>,
+    pub program: Option<&'static architectura_core::SemProgram>,
 }
 
 pub(crate) fn flow_code(flow: FlowClass) -> u32 {
@@ -110,8 +110,8 @@ pub(crate) fn flow_code(flow: FlowClass) -> u32 {
     }
 }
 
-fn coverage_code(coverage: archsem_core::SemanticCoverage) -> u32 {
-    use archsem_core::SemanticCoverage as C;
+fn coverage_code(coverage: architectura_core::SemanticCoverage) -> u32 {
+    use architectura_core::SemanticCoverage as C;
     match coverage {
         C::Exact => abi::COVERAGE_EXACT,
         C::ConservativeOverapproximation => abi::COVERAGE_CONSERVATIVE_OVERAPPROXIMATION,
@@ -130,11 +130,11 @@ fn catalog(
     meta: &mut InsnMeta,
     manifest: &ArchManifest,
     flow: FlowClass,
-    index: Option<archsem_core::SemIndex>,
-    table: &'static [archsem_core::SemEntry],
-    program_for: fn(&str) -> Option<&'static archsem_core::SemProgram>,
-    audit: fn(&archsem_core::SemEntry) -> SemanticFidelity,
-    profiles: &[archsem_core::ArchitectureProfileId],
+    index: Option<architectura_core::SemIndex>,
+    table: &'static [architectura_core::SemEntry],
+    program_for: fn(&str) -> Option<&'static architectura_core::SemProgram>,
+    audit: fn(&architectura_core::SemEntry) -> SemanticFidelity,
+    profiles: &[architectura_core::ArchitectureProfileId],
 ) {
     meta.flow = flow_code(flow);
     meta.profiles = profiles
@@ -169,7 +169,7 @@ fn catalog(
         ("architecture-program", Some(program))
     } else if let Some(program) = entry.program {
         ("entry-program", Some(program))
-    } else if matches!(entry.pattern, archsem_core::Pattern::Opaque) {
+    } else if matches!(entry.pattern, architectura_core::Pattern::Opaque) {
         ("structured-opaque", None)
     } else {
         ("unsupported", None)
@@ -339,7 +339,7 @@ impl Lifter {
         let (meta, mut fragment) = match self.isa {
             Isa::X86 => self.lift_one(&self.x86_decoder, bytes, address, lift_x86, describe_x86)?,
             Isa::Aarch64 => self.lift_one(
-                &archsem_arm64::decode::Farm64Decoder,
+                &architectura::arm64::decode::Farm64Decoder,
                 bytes,
                 address,
                 lift_aarch64,
@@ -447,7 +447,7 @@ impl Lifter {
                 describe_x86,
             ),
             Isa::Aarch64 => self.discover(
-                &archsem_arm64::decode::Farm64Decoder,
+                &architectura::arm64::decode::Farm64Decoder,
                 image,
                 entry,
                 config,
@@ -563,7 +563,7 @@ impl Lifter {
                 max_iterations,
             ),
             Isa::Aarch64 => self.direct(
-                &archsem_arm64::decode::Farm64Decoder,
+                &architectura::arm64::decode::Farm64Decoder,
                 bytes,
                 address,
                 emitter,
@@ -646,9 +646,9 @@ impl Lifter {
                 ));
             }
             iterations += 1;
-            let body = archsem_core::run_repeat_program_with_limits(
+            let body = architectura_core::run_repeat_program_with_limits(
                 program.body,
-                archsem_core::RepeatProgramPart::Body,
+                architectura_core::RepeatProgramPart::Body,
                 &parent,
                 &mut ctx,
                 &insn,
@@ -656,8 +656,8 @@ impl Lifter {
                 &limits,
             );
             match body {
-                Ok(control) if control.kind() == archsem_core::ControlTransferKind::Fallthrough => {
-                }
+                Ok(control)
+                    if control.kind() == architectura_core::ControlTransferKind::Fallthrough => {}
                 other => {
                     return Ok(DirectExecution {
                         length,
@@ -665,9 +665,9 @@ impl Lifter {
                     })
                 }
             }
-            let latch = archsem_core::run_repeat_program_with_limits(
+            let latch = architectura_core::run_repeat_program_with_limits(
                 program.latch,
-                archsem_core::RepeatProgramPart::Latch,
+                architectura_core::RepeatProgramPart::Latch,
                 &parent,
                 &mut ctx,
                 &insn,
@@ -676,7 +676,7 @@ impl Lifter {
             );
             let again = match &latch {
                 Ok(control) => match control.inner() {
-                    archsem_core::ControlTransferInner::LoopLatch(latch) => {
+                    architectura_core::ControlTransferInner::LoopLatch(latch) => {
                         taken(latch.condition())
                     }
                     _ => None,
@@ -701,10 +701,10 @@ impl Lifter {
         }
     }
 
-    fn profile(&self) -> Result<archsem_core::ModeProfile, Failure> {
+    fn profile(&self) -> Result<architectura_core::ModeProfile, Failure> {
         let profile = match self.isa {
-            Isa::X86 => archsem_x86::profile_of(self.mode),
-            Isa::Aarch64 => archsem_arm64::profile_of(self.mode),
+            Isa::X86 => architectura::x86::profile_of(self.mode),
+            Isa::Aarch64 => architectura::arm64::profile_of(self.mode),
         };
         profile.ok_or_else(|| Failure::new(abi::STATUS_INTERNAL, "mode has no profile"))
     }
@@ -762,13 +762,25 @@ impl ImageReader for CallbackImage {
 /// The ISA, manifest, and mode an `ARCHSEM_ARCH_*` value selects.
 pub(crate) fn architecture(arch: u32) -> Option<(Isa, &'static ArchManifest, CpuMode)> {
     Some(match arch {
-        abi::ARCH_X86_64 => (Isa::X86, &archsem_x86::X86_MANIFEST, archsem_x86::LONG64),
-        abi::ARCH_X86_32 => (Isa::X86, &archsem_x86::X86_MANIFEST, archsem_x86::PROT32),
-        abi::ARCH_X86_16 => (Isa::X86, &archsem_x86::X86_MANIFEST, archsem_x86::REAL16),
+        abi::ARCH_X86_64 => (
+            Isa::X86,
+            &architectura::x86::X86_MANIFEST,
+            architectura::x86::LONG64,
+        ),
+        abi::ARCH_X86_32 => (
+            Isa::X86,
+            &architectura::x86::X86_MANIFEST,
+            architectura::x86::PROT32,
+        ),
+        abi::ARCH_X86_16 => (
+            Isa::X86,
+            &architectura::x86::X86_MANIFEST,
+            architectura::x86::REAL16,
+        ),
         abi::ARCH_AARCH64 => (
             Isa::Aarch64,
-            &archsem_arm64::ARM64_MANIFEST,
-            archsem_arm64::A64,
+            &architectura::arm64::ARM64_MANIFEST,
+            architectura::arm64::A64,
         ),
         _ => return None,
     })
@@ -776,7 +788,7 @@ pub(crate) fn architecture(arch: u32) -> Option<(Isa, &'static ArchManifest, Cpu
 
 // ─── x86 ─────────────────────────────────────────────────────────────────
 
-fn describe_x86(insn: &archsem_x86::decode::IcedInsn) -> InsnMeta {
+fn describe_x86(insn: &architectura::x86::decode::IcedInsn) -> InsnMeta {
     use iced_x86::Formatter as _;
 
     let native = insn.instruction();
@@ -792,35 +804,35 @@ fn describe_x86(insn: &archsem_x86::decode::IcedInsn) -> InsnMeta {
     };
     catalog(
         &mut meta,
-        &archsem_x86::X86_MANIFEST,
+        &architectura::x86::X86_MANIFEST,
         insn.flow_control(),
-        archsem_x86::decode::sem_index(native),
-        archsem_x86::X86_SEMANTICS,
-        archsem_x86::programs::program_for,
-        archsem_x86::coverage::audited_fidelity,
-        &archsem_x86::decode::architecture_profiles_for_code(native.code()),
+        architectura::x86::decode::sem_index(native),
+        architectura::x86::X86_SEMANTICS,
+        architectura::x86::programs::program_for,
+        architectura::x86::coverage::audited_fidelity,
+        &architectura::x86::decode::architecture_profiles_for_code(native.code()),
     );
     meta
 }
 
 fn lift_x86<E: IrEmitter>(
-    insn: &archsem_x86::decode::IcedInsn,
+    insn: &architectura::x86::decode::IcedInsn,
     ctx: &mut LiftCtx<'_, E>,
 ) -> Result<SemanticControl<E::Value>, LiftError> {
     let native = insn.instruction();
-    let index = archsem_x86::decode::sem_index(native).ok_or_else(|| {
+    let index = architectura::x86::decode::sem_index(native).ok_or_else(|| {
         LiftError::unsupported(
             format!("{:?}", native.mnemonic()).to_uppercase(),
             UnsupportedSemanticsReason::MissingProgram,
         )
     })?;
-    let entry = archsem_core::lookup_checked(archsem_x86::X86_SEMANTICS, index)?;
-    archsem_x86::lift(ctx, insn, entry)
+    let entry = architectura_core::lookup_checked(architectura::x86::X86_SEMANTICS, index)?;
+    architectura::x86::lift(ctx, insn, entry)
 }
 
 // ─── AArch64 ─────────────────────────────────────────────────────────────
 
-fn describe_aarch64(insn: &archsem_arm64::decode::FarmInsn) -> InsnMeta {
+fn describe_aarch64(insn: &architectura::arm64::decode::FarmInsn) -> InsnMeta {
     use farm64::format::{BufSink, FmtFormatter, Formatter as _};
 
     let native = insn.instruction();
@@ -830,34 +842,34 @@ fn describe_aarch64(insn: &archsem_arm64::decode::FarmInsn) -> InsnMeta {
     let mut meta = InsnMeta {
         length: native.len() as u32,
         mnemonic: insn.mnemonic_name().to_uppercase(),
-        disassembly: archsem_arm64::decoder_extensions::Form::decode(native.word())
+        disassembly: architectura::arm64::decoder_extensions::Form::decode(native.word())
             .map(|form| form.disassembly(native.word()))
             .unwrap_or_else(|| sink.as_str().to_string()),
         ..InsnMeta::default()
     };
     catalog(
         &mut meta,
-        &archsem_arm64::ARM64_MANIFEST,
+        &architectura::arm64::ARM64_MANIFEST,
         insn.flow_control(),
-        archsem_arm64::decode::sem_index(native),
-        archsem_arm64::ARM64_SEMANTICS,
-        archsem_arm64::programs::program_for,
-        archsem_arm64::coverage::audited_fidelity,
-        &archsem_arm64::decode::architecture_profiles_for_instruction(native),
+        architectura::arm64::decode::sem_index(native),
+        architectura::arm64::ARM64_SEMANTICS,
+        architectura::arm64::programs::program_for,
+        architectura::arm64::coverage::audited_fidelity,
+        &architectura::arm64::decode::architecture_profiles_for_instruction(native),
     );
     meta
 }
 
 fn lift_aarch64<E: IrEmitter>(
-    insn: &archsem_arm64::decode::FarmInsn,
+    insn: &architectura::arm64::decode::FarmInsn,
     ctx: &mut LiftCtx<'_, E>,
 ) -> Result<SemanticControl<E::Value>, LiftError> {
-    use archsem_arm64::decode::{conditional_branch_metadata, ConditionalBranchPredicate};
+    use architectura::arm64::decode::{conditional_branch_metadata, ConditionalBranchPredicate};
 
     let native = insn.instruction();
-    if let Some(index) = archsem_arm64::decode::sem_index(native) {
-        let entry = archsem_core::lookup_checked(archsem_arm64::ARM64_SEMANTICS, index)?;
-        return archsem_arm64::lift(ctx, insn, entry);
+    if let Some(index) = architectura::arm64::decode::sem_index(native) {
+        let entry = architectura_core::lookup_checked(architectura::arm64::ARM64_SEMANTICS, index)?;
+        return architectura::arm64::lift(ctx, insn, entry);
     }
 
     let unsupported = || {

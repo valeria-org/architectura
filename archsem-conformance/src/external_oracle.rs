@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::fmt::Write as _;
 
-use archsem_core::{
+use architectura_core::{
     CanonicalEncoder, CanonicalError, LimitExceeded, ResourceKind, ResourceLimits,
     CORE_CANONICAL_WIRE_REVISION,
 };

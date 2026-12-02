@@ -1,13 +1,13 @@
-# AArch64 / ARM64 (`archsem-arm64`)
+# AArch64 / ARM64 (`architectura::arm64`)
 
-`archsem-arm64` provides the AArch64 architecture manifest (`ARM64_MANIFEST`), register map (`regmap`), semantic table (`ARM64_SEMANTICS`), Asem-generated instruction programs, and—behind the `farm64` feature—the `fARM64` decoder adapter and form catalogs.
+`architectura::arm64` provides the AArch64 architecture manifest (`ARM64_MANIFEST`), register map (`regmap`), semantic table (`ARM64_SEMANTICS`), Asem-generated instruction programs, and—behind the `arm64` feature—the `fARM64` decoder adapter and form catalogs.
 
 ```toml
-# Pure data only:
-archsem-arm64 = "0.1"
+# Pure semantic data only (no decoder dependency):
+architectura = { version = "0.1", default-features = false, features = ["arm64-semantics"] }
 
-# With fARM64 decoder adapter:
-archsem-arm64 = { version = "0.1", features = ["farm64"] }
+# With fARM64 decoder adapter and default IR/simplify/record/reference modules:
+architectura = { version = "0.1", features = ["arm64"] }
 ```
 
 ## Execution Mode & NZCV Carry Polarity
@@ -19,7 +19,7 @@ archsem-arm64 = { version = "0.1", features = ["farm64"] }
 - **GPRs (`0..32`):** `X0`–`X30` (`X30` = `LR`) plus dedicated `SP` (`cid = 31`). Writing `Wn` (`32` bits) uses `SubRegMap::ArmLowHalf` (`ZeroExtendParent` into `Xn`). `XZR`/`WZR` (`cid = 32`) is a sentinel outside the GPR bank that reads as `imm(0)` and ignores writes.
 - **NZCV Flags (`0x80..0x83`) & Inverted Carry Polarity:** `ARM64_MANIFEST` sets `carry_polarity: CarryPolarity::BorrowClear`. Unlike x86 (where `SUB` sets `CF` on borrow, `ULt`), ARM64 `SUBS` sets `C` on **no-borrow** (`UGe`). The shared flag engine (`emit_flags`) and Asem `flags` recipes derive both polarities automatically from the manifest.
 
-## `Farm64Decoder` (`farm64` Feature)
+## `Farm64Decoder` (`arm64` Feature)
 
 `Farm64Decoder` (`Decoder<Insn = FarmInsn, State = NoDecodeState>`) wraps `fARM64` and enforces canonical `EnabledFeatures` gating (`neon`, `fp`, `lse`):
 
@@ -40,6 +40,6 @@ archsem-arm64 = { version = "0.1", features = ["farm64"] }
 | **MOPS, LS64, RCW/RCWS, FEAT_LOR, Unprivileged** | Ordered copy/set/tag stages with deferred abort delivery (`MOPS`); single-copy 512-bit `LD64B`/`ST64B*` (`LS64`); lease-scoped `RCW`/`RCWS` (`guest_atomicity`); `AcquirePerLocation` (`RCpc`); `*_LimitedRegion` (`FEAT_LOR`); and `unprivileged` (`LDTR`/`STTR`) memory policies. |
 | **Apple AMX & GXF** | Explicit M1–M4 AMX `X`/`Y`/`Z` (`0x600+n`, `0x608+n`, `0x620+n`) matrix storage and integer/FP kernels (`AMX_ENABLED` `0x660`), plus `GXF` (`TINDEX`/`SAVED_TINDEX`/`TENTER_RETURN` `0x670..0x672`) with vendor guest callbacks. |
 
-## Executable Guest Bindings (`archsem-ref/arm64-guest`)
+## Executable Guest Bindings (`arm64-guest` Feature)
 
-When running AArch64 semantics concretely in `archsem-ref` (with `features = ["arm64-guest"]`), `ConcreteEnvironment::with_arm64_bindings` and `with_arm64_services` provide exact integer IEEE FP arithmetic/status traces, effective `VL`/`SVL` feature access checks, and byte-level `MOPS`, `MTE`, single-agent `RCW`/`LSFE`, `LS64`, and `TIndex` policies—while keeping OS exception routing, address translation, and multi-agent locking as explicit caller contracts.
+When running AArch64 semantics concretely in `architectura::reference` (with `features = ["arm64-guest"]`), `ConcreteEnvironment::with_arm64_bindings` and `with_arm64_services` provide exact integer IEEE FP arithmetic/status traces, effective `VL`/`SVL` feature access checks, and byte-level `MOPS`, `MTE`, single-agent `RCW`/`LSFE`, `LS64`, and `TIndex` policies—while keeping OS exception routing, address translation, and multi-agent locking as explicit caller contracts.

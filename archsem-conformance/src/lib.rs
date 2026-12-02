@@ -12,14 +12,14 @@ pub mod hazards;
 pub mod minimize;
 pub mod oracle;
 
-use archsem_core::{
+use architectura::x86::{profile_of, LONG64, X86_MANIFEST};
+use architectura_core::{
     run_program_with_limits, BinOp, BinaryMode, ChoiceDomain, ChoiceKey, ChoiceKind, ChoiceKinds,
     ChoiceScope, ChoiceTemplate, CmpOp, DeterminismClass, EffectSpec, FaultClass, FaultKind,
     FaultTrigger, FlowClass, ImmExpr, InsnView, IrEmitter, LiftCtx, LiftError, MicroOp, NoState,
     ObservableFacets, OperandView, ProgressModel, RegRef, ResourceLimits, SemEntry, SemProgram,
     SemanticControl, SemanticFidelity, TransactionModel,
 };
-use archsem_x86::{profile_of, LONG64, X86_MANIFEST};
 
 /// Shared finite admission policy. Every participating stage must either
 /// execute within these bounds or return its typed resource boundary.

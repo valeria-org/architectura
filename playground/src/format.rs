@@ -1,12 +1,12 @@
 use std::fmt::Write as _;
 
-use archsem_core::known_bits::KnownBits;
-use archsem_core::{
+use architectura::ir::{ConvertKind, FpUnaryKind, Fragment, Node, ValueId};
+use architectura::simplify::DemandMask;
+use architectura_core::known_bits::KnownBits;
+use architectura_core::{
     ControlDestination, ControlGuard, ControlLinkValue, ControlTarget, ControlTransferInner,
     RegisterWritePolicy, SemanticControl,
 };
-use archsem_ir::{ConvertKind, FpUnaryKind, Fragment, Node, ValueId};
-use archsem_simplify::DemandMask;
 
 use crate::names::{register_name, ArchFamily};
 

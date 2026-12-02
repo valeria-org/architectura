@@ -1,21 +1,20 @@
 [package]
 name = "archsem-benchmarks"
 version = "0.1.0"
-description = "Deterministic performance baselines for the archsem provider pipeline"
+description = "Deterministic performance baselines for the Architectura provider pipeline"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
 publish = false
+readme = "README.md"
 
-[dev-dependencies]
-archsem-core.workspace = true
+[dependencies]
+architectura-core.workspace = true
+architectura = { workspace = true, features = ["ir", "simplify", "record", "symex", "x86"] }
 archsem-examples.workspace = true
-archsem-ir.workspace = true
-archsem-record.workspace = true
-archsem-simplify.workspace = true
-archsem-symex.workspace = true
-archsem-x86 = { workspace = true, features = ["iced"] }
-serde = { workspace = true, features = ["derive"] }
+serde.workspace = true
 serde_json.workspace = true
 
 [[bench]]

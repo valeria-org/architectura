@@ -1,3 +1,4 @@
+use architectura_core::ResourceLimits;
 use archsem_conformance::external_oracle::{
     compare_external_result, ExternalOracleComparison, ExternalOracleError, ExternalOracleRequest,
     ExternalOracleRequestPayload, ExternalOracleResponse, ExternalOracleResult,
@@ -8,7 +9,6 @@ use archsem_conformance::oracle::{
     InstructionContext, MemoryBits, NamedBits, OracleArtifactError, OracleCompletion, OracleEvent,
     OracleEventKind, OracleIdentity, OracleObservation, OracleStateDelta, SuppliedChoice,
 };
-use archsem_core::ResourceLimits;
 
 fn bits(value: u64, width: u16) -> ArtifactBits {
     ArtifactBits::from_u64(value, width)

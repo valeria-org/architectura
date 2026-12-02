@@ -1,10 +1,10 @@
 use std::error::Error;
 
-use archsem_core::{BinOp, ControlEffect, IrEmitter};
+use architectura::ir::RtlEmitter;
+use architectura::record::{ActionRecorder, ValueRef};
+use architectura::simplify::{simplify_fragment, SimplifyOutcome};
+use architectura_core::{BinOp, ControlEffect, IrEmitter};
 use archsem_examples::TOY_REGISTER;
-use archsem_ir::RtlEmitter;
-use archsem_record::{ActionRecorder, ValueRef};
-use archsem_simplify::{simplify_fragment, SimplifyOutcome};
 
 fn emit_redundant_add<E: IrEmitter>(emitter: &mut E) {
     let input = emitter.temp(64);

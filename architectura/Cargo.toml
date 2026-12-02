@@ -1,0 +1,298 @@
+[package]
+name = "architectura"
+version = "0.1.0"
+description = "Standalone, IR-agnostic instruction semantics for lifting, executing, simplifying, and verifying machine code and VM bytecode."
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/architectura"
+exclude = [
+    "tests/**",
+    "benches/**",
+    "examples/**",
+    "tools/evm/**",
+    "tools/cil/**",
+]
+autotests = false
+autoexamples = false
+autobenches = false
+
+[package.metadata.docs.rs]
+features = ["full"]
+
+[features]
+default = ["ir", "simplify", "record", "reference"]
+ir = ["dep:sha2"]
+simplify = ["ir"]
+record = []
+reference = []
+arm64-guest = ["reference", "arm64"]
+x86-semantics = []
+x86 = ["x86-semantics", "dep:iced-x86"]
+arm64-semantics = []
+arm64 = ["arm64-semantics", "dep:farm64"]
+wasm = ["ir", "dep:fwasm"]
+evm = ["ir", "dep:evm-disassembler"]
+cil = ["ir", "dep:cildec", "dep:fnet"]
+lua = ["ir", "dep:flua"]
+lua-runtime = ["lua", "reference"]
+python = []
+symex = ["ir", "simplify", "dep:bitwright"]
+transform-check = ["symex"]
+llvm = ["ir", "dep:llvm-sys"]
+serde = [
+    "architectura-core/serde",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:ron",
+    "dep:sha2",
+]
+full = [
+    "ir",
+    "simplify",
+    "record",
+    "reference",
+    "arm64-guest",
+    "x86",
+    "arm64",
+    "wasm",
+    "evm",
+    "cil",
+    "lua",
+    "lua-runtime",
+    "python",
+    "symex",
+    "serde",
+]
+
+[dependencies]
+architectura-core = { workspace = true }
+smallvec = { workspace = true }
+sha2 = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+ron = { workspace = true, optional = true }
+bitwright = { workspace = true, optional = true }
+iced-x86 = { workspace = true, optional = true }
+farm64 = { workspace = true, optional = true }
+fwasm = { workspace = true, optional = true }
+evm-disassembler = { workspace = true, optional = true }
+cildec = { workspace = true, optional = true }
+fnet = { workspace = true, optional = true }
+flua = { workspace = true, optional = true }
+llvm-sys = { version = "211", features = ["disable-alltargets-init"], optional = true }
+
+[build-dependencies]
+architectura-lang = { workspace = true }
+
+[dev-dependencies]
+archsem-conformance = { path = "../archsem-conformance" }
+iced-x86 = { workspace = true }
+libc = "0.2"
+ron = { workspace = true }
+serde_json = { workspace = true }
+
+# --- Examples ---
+[[example]]
+name = "arm64_code_sweep"
+path = "examples/arm64_code_sweep.rs"
+required-features = ["arm64", "ir", "record"]
+
+[[example]]
+name = "arm64_semantic_probe"
+path = "examples/arm64_semantic_probe.rs"
+required-features = ["arm64", "ir", "record"]
+
+# --- Benchmarks ---
+[[bench]]
+name = "simplify_baseline"
+path = "benches/simplify_baseline.rs"
+harness = false
+required-features = ["simplify", "reference", "x86"]
+
+# --- Integration Tests ---
+[[test]]
+name = "ir_fused_multiply_add"
+path = "tests/ir/fused_multiply_add.rs"
+required-features = ["ir", "record", "x86"]
+
+[[test]]
+name = "ir_lift_produces_valid_rtl"
+path = "tests/ir/lift_produces_valid_rtl.rs"
+required-features = ["ir", "record", "x86"]
+
+[[test]]
+name = "ir_typed_fp"
+path = "tests/ir/typed_fp.rs"
+required-features = ["ir", "record", "x86"]
+
+[[test]]
+name = "simplify_consumer_semantic_corpus"
+path = "tests/simplify/consumer_semantic_corpus.rs"
+required-features = ["simplify", "reference", "x86"]
+
+[[test]]
+name = "simplify_demanded_bits_reference"
+path = "tests/simplify/demanded_bits_reference.rs"
+required-features = ["simplify", "reference", "x86"]
+
+[[test]]
+name = "simplify_rewrite_properties"
+path = "tests/simplify/rewrite_properties.rs"
+required-features = ["simplify", "reference", "x86"]
+
+[[test]]
+name = "simplify_write_facts_reference"
+path = "tests/simplify/write_facts_reference.rs"
+required-features = ["simplify", "reference", "x86"]
+
+[[test]]
+name = "reference_suite"
+path = "tests/reference/suite.rs"
+required-features = ["ir", "simplify", "record", "reference", "arm64-guest", "symex", "x86", "arm64", "serde"]
+
+[[test]]
+name = "x86_host_cpu_fuzz"
+path = "tests/reference/x86_host_cpu_fuzz.rs"
+required-features = ["reference", "x86", "serde"]
+
+[[test]]
+name = "x86_host_cpu_fuzz_32"
+path = "tests/reference/x86_host_cpu_fuzz_32.rs"
+required-features = ["reference", "x86", "serde"]
+
+[[test]]
+name = "x86_host_mmx_fuzz"
+path = "tests/reference/x86_host_mmx_fuzz.rs"
+required-features = ["reference", "x86", "serde"]
+
+[[test]]
+name = "llvm_shared_conformance"
+path = "tests/llvm/shared_conformance.rs"
+required-features = ["llvm", "x86", "arm64"]
+
+[[test]]
+name = "x86_suite"
+path = "tests/x86/suite.rs"
+required-features = ["x86", "record"]
+
+[[test]]
+name = "wasm_cfg_support"
+path = "tests/wasm/cfg_support.rs"
+required-features = ["wasm", "record", "reference"]
+
+[[test]]
+name = "wasm_conditions"
+path = "tests/wasm/conditions.rs"
+required-features = ["wasm", "record", "reference"]
+
+[[test]]
+name = "wasm_large_immediates"
+path = "tests/wasm/large_immediates.rs"
+required-features = ["wasm", "record", "reference"]
+
+[[test]]
+name = "wasm_module_support"
+path = "tests/wasm/module_support.rs"
+required-features = ["wasm", "record", "reference"]
+
+[[test]]
+name = "wasm_name_section"
+path = "tests/wasm/name_section.rs"
+required-features = ["wasm", "record", "reference"]
+
+[[test]]
+name = "wasm_trapping_arithmetic"
+path = "tests/wasm/trapping_arithmetic.rs"
+required-features = ["wasm", "record", "reference"]
+
+[[test]]
+name = "evm_cfg_support"
+path = "tests/evm/cfg_support.rs"
+required-features = ["evm", "reference"]
+
+[[test]]
+name = "evm_code_support"
+path = "tests/evm/code_support.rs"
+required-features = ["evm", "reference"]
+
+[[test]]
+name = "evm_function_stack_graph"
+path = "tests/evm/function_stack_graph.rs"
+required-features = ["evm", "reference"]
+
+[[test]]
+name = "evm_lift_support"
+path = "tests/evm/lift_support.rs"
+required-features = ["evm", "reference"]
+
+[[test]]
+name = "cil_cfg_support"
+path = "tests/cil/cfg_support.rs"
+required-features = ["cil", "record"]
+
+[[test]]
+name = "cil_disassembly_support"
+path = "tests/cil/disassembly_support.rs"
+required-features = ["cil", "record"]
+
+[[test]]
+name = "cil_lift_support"
+path = "tests/cil/lift_support.rs"
+required-features = ["cil", "record"]
+
+[[test]]
+name = "cil_module_support"
+path = "tests/cil/module_support.rs"
+required-features = ["cil", "record"]
+
+[[test]]
+name = "cil_normalize_support"
+path = "tests/cil/normalize_support.rs"
+required-features = ["cil", "record"]
+
+[[test]]
+name = "cil_object_support"
+path = "tests/cil/object_support.rs"
+required-features = ["cil", "record"]
+
+[[test]]
+name = "lua_support"
+path = "tests/lua/lua_support.rs"
+required-features = ["lua", "record", "reference", "serde"]
+
+[[test]]
+name = "lua_numeric_text"
+path = "tests/lua/numeric_text.rs"
+required-features = ["lua-runtime", "record", "reference", "serde"]
+
+[[test]]
+name = "lua_scalar_semantics"
+path = "tests/lua/scalar_semantics.rs"
+required-features = ["lua", "record", "reference", "serde"]
+
+[[test]]
+name = "lua_verification"
+path = "tests/lua/verification.rs"
+required-features = ["lua", "record", "reference", "serde"]
+
+[[test]]
+name = "lua_runtime"
+path = "tests/lua/runtime.rs"
+required-features = ["lua-runtime", "record", "serde"]
+
+[[test]]
+name = "lua_calls"
+path = "tests/lua/calls.rs"
+required-features = ["lua-runtime", "record", "serde"]
+
+[[test]]
+name = "python_handlers"
+path = "tests/python/handlers.rs"
+required-features = ["python", "reference"]

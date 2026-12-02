@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use archsem_core::{
+use architectura_core::{
     DecodeContext, Decoder, EnabledFeatures, InsnView, NoDecodeState, ResourceLimits,
 };
 
@@ -49,11 +49,12 @@ fn main() {
     // generator exists to reach. The harness's mode and feature bytes are each
     // one mutation away from a narrower choice.
     let context = DecodeContext::for_manifest(
-        &archsem_x86::X86_MANIFEST,
-        archsem_x86::LONG64,
+        &architectura::x86::X86_MANIFEST,
+        architectura::x86::LONG64,
         EnabledFeatures::try_from_iter(
-            (0..archsem_x86::X86_MANIFEST.extensions.len())
-                .map(|id| archsem_core::DecodeFeature(u16::try_from(id).expect("small manifest"))),
+            (0..architectura::x86::X86_MANIFEST.extensions.len()).map(|id| {
+                architectura_core::DecodeFeature(u16::try_from(id).expect("small manifest"))
+            }),
             &ResourceLimits::STANDARD,
         )
         .expect("every manifest extension is a valid feature"),
@@ -74,7 +75,8 @@ fn main() {
     let mut seen_mnemonics: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
     for candidate in candidates() {
-        let Ok(outcome) = archsem_x86::decode::IcedX86Decoder.decode(&candidate, 0x1000, &context)
+        let Ok(outcome) =
+            architectura::x86::decode::IcedX86Decoder.decode(&candidate, 0x1000, &context)
         else {
             undecodable += 1;
             continue;
@@ -87,11 +89,11 @@ fn main() {
             partial += 1;
             continue;
         }
-        let Some(index) = archsem_x86::decode::sem_index(instruction.instruction()) else {
+        let Some(index) = architectura::x86::decode::sem_index(instruction.instruction()) else {
             unmapped += 1;
             continue;
         };
-        let Some(entry) = archsem_x86::X86_SEMANTICS.get(usize::from(index.get())) else {
+        let Some(entry) = architectura::x86::X86_SEMANTICS.get(usize::from(index.get())) else {
             unmapped += 1;
             continue;
         };

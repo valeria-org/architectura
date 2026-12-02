@@ -3,17 +3,17 @@
 use std::ffi::{CStr, CString};
 use std::ptr;
 
-#[path = "../../archsem-lua/tests/support/jit_debug_chunk.rs"]
+#[path = "../../architectura/tests/lua/support/jit_debug_chunk.rs"]
 mod jit_debug_fixture;
-#[path = "../../archsem-lua/tests/support/debug_chunk.rs"]
+#[path = "../../architectura/tests/lua/support/debug_chunk.rs"]
 mod lua_debug_fixture;
 
 #[test]
 fn lua54_newtable_invalid_extraarg_is_rejected_by_c_api() {
-    use archsem_lua::flua::{self, Code, Version};
+    use architectura::lua::flua::{self, Code, Version};
 
-    let source = include_bytes!("../../archsem-lua/tests/fixtures/common54.luac");
-    let parsed = archsem_lua::LuaModule::parse(source).unwrap();
+    let source = include_bytes!("../../architectura/tests/lua/fixtures/common54.luac");
+    let parsed = architectura::lua::LuaModule::parse(source).unwrap();
     let root = parsed.root_index();
     let prototype = &parsed.prototypes()[root];
     let offset = prototype.code_offset() + usize::from(prototype.is_vararg) * 4;
@@ -54,24 +54,24 @@ fn lua54_newtable_invalid_extraarg_is_rejected_by_c_api() {
 
 #[test]
 fn legacy_newtable_capacity_overflow_is_rejected_by_c_api() {
-    use archsem_lua::flua::{self, Code, Version};
+    use architectura::lua::flua::{self, Code, Version};
 
     let fixtures = [
         (
             Version::Lua51,
-            include_bytes!("../../archsem-lua/tests/fixtures/common51.luac").as_slice(),
+            include_bytes!("../../architectura/tests/lua/fixtures/common51.luac").as_slice(),
         ),
         (
             Version::Lua52,
-            include_bytes!("../../archsem-lua/tests/fixtures/common52.luac").as_slice(),
+            include_bytes!("../../architectura/tests/lua/fixtures/common52.luac").as_slice(),
         ),
         (
             Version::Lua53,
-            include_bytes!("../../archsem-lua/tests/fixtures/common53.luac").as_slice(),
+            include_bytes!("../../architectura/tests/lua/fixtures/common53.luac").as_slice(),
         ),
     ];
     for (version, source) in fixtures {
-        let parsed = archsem_lua::LuaModule::parse(source).unwrap();
+        let parsed = architectura::lua::LuaModule::parse(source).unwrap();
         let root = parsed.root_index();
         let offset = parsed.prototypes()[root].code_offset();
         for (array, hash, detail) in [
@@ -113,7 +113,7 @@ fn legacy_newtable_capacity_overflow_is_rejected_by_c_api() {
 
 #[test]
 fn lua_binary32_modulo_and_numeric_loop_lift_through_c_api() {
-    use archsem_lua::flua::{self, Code, Version};
+    use architectura::lua::flua::{self, Code, Version};
     fn word(version: Version, code: Code, fields: &[i64]) -> u32 {
         let mut raw =
             flua::decode_word(version, u32::from(code.op_code(version).unwrap().opcode), 0);
@@ -227,7 +227,7 @@ fn lua_binary32_modulo_and_numeric_loop_lift_through_c_api() {
 
 #[test]
 fn jit_debug_rejects_unterminated_child_names_before_module_publication() {
-    use archsem_lua::flua::{Endianness, Version};
+    use architectura::lua::flua::{Endianness, Version};
     use jit_debug_fixture::{chunk, Prototype};
     for v in [Version::LuaJit21, Version::LuaJit21BitOps] {
         for o in [Endianness::Little, Endianness::Big] {
@@ -240,7 +240,7 @@ fn jit_debug_rejects_unterminated_child_names_before_module_publication() {
                     ..Prototype::default()
                 };
                 let bytes = chunk(v, o, fr2, false, &p);
-                archsem_lua::flua::Chunk::decode(&bytes).unwrap();
+                architectura::lua::flua::Chunk::decode(&bytes).unwrap();
                 let mut module = ptr::null_mut();
                 let mut error = ptr::null_mut();
                 assert_eq!(
@@ -264,9 +264,9 @@ fn jit_debug_rejects_unterminated_child_names_before_module_publication() {
 #[test]
 fn native_jit_debug_line_widths_are_admitted_and_lifted_through_the_c_api() {
     for bytes in [
-        include_bytes!("../../archsem-lua/tests/fixtures/debug-jit8.luac").as_slice(),
-        include_bytes!("../../archsem-lua/tests/fixtures/debug-jit16.luac").as_slice(),
-        include_bytes!("../../archsem-lua/tests/fixtures/debug-jit32.luac").as_slice(),
+        include_bytes!("../../architectura/tests/lua/fixtures/debug-jit8.luac").as_slice(),
+        include_bytes!("../../architectura/tests/lua/fixtures/debug-jit16.luac").as_slice(),
+        include_bytes!("../../architectura/tests/lua/fixtures/debug-jit32.luac").as_slice(),
     ] {
         let mut module = ptr::null_mut();
         let mut error = ptr::null_mut();
@@ -299,10 +299,11 @@ fn native_jit_debug_line_widths_are_admitted_and_lifted_through_the_c_api() {
 
 #[test]
 fn patched_luajit_snapshot_restores_and_lifts_through_the_c_api() {
-    use archsem_lua::flua::{self, Code};
-    let mut bytes = include_bytes!("../../archsem-lua/tests/fixtures/common-luajit.luac").to_vec();
+    use architectura::lua::flua::{self, Code};
+    let mut bytes =
+        include_bytes!("../../architectura/tests/lua/fixtures/common-luajit.luac").to_vec();
     let (version, root, start, count, string, frame, vararg) = {
-        let parsed = archsem_lua::LuaModule::parse(&bytes).unwrap();
+        let parsed = architectura::lua::LuaModule::parse(&bytes).unwrap();
         let version = parsed.header().version;
         let root = parsed.root_index();
         let prototype = &parsed.prototypes()[root];
@@ -311,7 +312,7 @@ fn patched_luajit_snapshot_restores_and_lifts_through_the_c_api() {
             .unwrap()
             .values
             .iter()
-            .position(|value| matches!(value, archsem_lua::LuaConstant::String(_)))
+            .position(|value| matches!(value, architectura::lua::LuaConstant::String(_)))
             .unwrap() as i64;
         (
             version,
@@ -478,7 +479,7 @@ fn patched_luajit_snapshot_restores_and_lifts_through_the_c_api() {
 
 #[test]
 fn lua_debug_admission_rejects_malformed_nested_records_before_module_publication() {
-    use archsem_lua::flua::{Endianness, Version};
+    use architectura::lua::flua::{Endianness, Version};
     use lua_debug_fixture::{chunk, Prototype};
     for v in [
         Version::Lua51,
@@ -498,7 +499,7 @@ fn lua_debug_admission_rejects_malformed_nested_records_before_module_publicatio
                     ..Prototype::default()
                 },
             );
-            archsem_lua::flua::Chunk::decode(&bytes).unwrap();
+            architectura::lua::flua::Chunk::decode(&bytes).unwrap();
             let mut module = ptr::null_mut();
             let mut error = ptr::null_mut();
             assert_eq!(
@@ -515,7 +516,7 @@ fn lua_debug_admission_rejects_malformed_nested_records_before_module_publicatio
 
 #[test]
 fn lua_chunks_own_their_bytes_and_lift_all_nested_functions() {
-    let mut bytes = include_bytes!("../../archsem-lua/tests/fixtures/common54.luac").to_vec();
+    let mut bytes = include_bytes!("../../architectura/tests/lua/fixtures/common54.luac").to_vec();
     let original = bytes.clone();
     let mut module = ptr::null_mut();
     let mut error = ptr::null_mut();
@@ -572,14 +573,14 @@ fn lua_chunks_own_their_bytes_and_lift_all_nested_functions() {
 
 #[test]
 fn lua_tail_dispatch_exports_its_revision_and_early_close_order() {
-    use archsem_lua::flua::{self, Code, Version};
+    use architectura::lua::flua::{self, Code, Version};
     for source in [
-        include_bytes!("../../archsem-lua/tests/fixtures/numbers51.luac").as_slice(),
-        include_bytes!("../../archsem-lua/tests/fixtures/numbers52.luac").as_slice(),
-        include_bytes!("../../archsem-lua/tests/fixtures/numbers53.luac").as_slice(),
-        include_bytes!("../../archsem-lua/tests/fixtures/numbers54.luac").as_slice(),
+        include_bytes!("../../architectura/tests/lua/fixtures/numbers51.luac").as_slice(),
+        include_bytes!("../../architectura/tests/lua/fixtures/numbers52.luac").as_slice(),
+        include_bytes!("../../architectura/tests/lua/fixtures/numbers53.luac").as_slice(),
+        include_bytes!("../../architectura/tests/lua/fixtures/numbers54.luac").as_slice(),
     ] {
-        let m = archsem_lua::LuaModule::parse(source).unwrap();
+        let m = architectura::lua::LuaModule::parse(source).unwrap();
         let v = m.header().version;
         let root = m.root_index();
         let p = &m.prototypes()[root];
@@ -670,7 +671,7 @@ fn lua_tail_dispatch_exports_its_revision_and_early_close_order() {
 
 #[test]
 fn lua54_scope_rows_export_typed_services_and_iterator_registration() {
-    let bytes = include_bytes!("../../archsem-lua/tests/fixtures/scopes54.luac");
+    let bytes = include_bytes!("../../architectura/tests/lua/fixtures/scopes54.luac");
     unsafe {
         let mut module = ptr::null_mut();
         let mut error = ptr::null_mut();
@@ -736,7 +737,7 @@ fn lua54_scope_rows_export_typed_services_and_iterator_registration() {
 
 #[test]
 fn lua54_immediate_table_rows_export_boxed_integer_keys() {
-    let bytes = include_bytes!("../../archsem-lua/tests/fixtures/shutdown-scopes54.luac");
+    let bytes = include_bytes!("../../architectura/tests/lua/fixtures/shutdown-scopes54.luac");
     unsafe {
         let mut module = ptr::null_mut();
         let mut error = ptr::null_mut();
@@ -788,70 +789,74 @@ fn lua54_immediate_table_rows_export_boxed_integer_keys() {
 fn native_vm_error_chunks_keep_lines_when_named_and_remain_liftable_when_stripped() {
     for (source, stripped) in [
         (
-            include_bytes!("../../archsem-lua/tests/fixtures/vm-errors54.luac").as_slice(),
+            include_bytes!("../../architectura/tests/lua/fixtures/vm-errors54.luac").as_slice(),
             false,
         ),
         (
-            include_bytes!("../../archsem-lua/tests/fixtures/vm-errors54-stripped.luac").as_slice(),
-            true,
-        ),
-        (
-            include_bytes!("../../archsem-lua/tests/fixtures/vm-errors-puc51.luac").as_slice(),
-            false,
-        ),
-        (
-            include_bytes!("../../archsem-lua/tests/fixtures/vm-errors-puc51-stripped.luac")
+            include_bytes!("../../architectura/tests/lua/fixtures/vm-errors54-stripped.luac")
                 .as_slice(),
             true,
         ),
         (
-            include_bytes!("../../archsem-lua/tests/fixtures/vm-errors-puc52.luac").as_slice(),
+            include_bytes!("../../architectura/tests/lua/fixtures/vm-errors-puc51.luac").as_slice(),
             false,
         ),
         (
-            include_bytes!("../../archsem-lua/tests/fixtures/vm-errors-puc52-stripped.luac")
+            include_bytes!("../../architectura/tests/lua/fixtures/vm-errors-puc51-stripped.luac")
                 .as_slice(),
             true,
         ),
         (
-            include_bytes!("../../archsem-lua/tests/fixtures/vm-errors-puc53.luac").as_slice(),
+            include_bytes!("../../architectura/tests/lua/fixtures/vm-errors-puc52.luac").as_slice(),
             false,
         ),
         (
-            include_bytes!("../../archsem-lua/tests/fixtures/vm-errors-puc53-stripped.luac")
+            include_bytes!("../../architectura/tests/lua/fixtures/vm-errors-puc52-stripped.luac")
                 .as_slice(),
             true,
         ),
         (
-            include_bytes!("../../archsem-lua/tests/fixtures/vm-errors-jit.luac").as_slice(),
+            include_bytes!("../../architectura/tests/lua/fixtures/vm-errors-puc53.luac").as_slice(),
             false,
         ),
         (
-            include_bytes!("../../archsem-lua/tests/fixtures/vm-errors-jit-stripped.luac")
+            include_bytes!("../../architectura/tests/lua/fixtures/vm-errors-puc53-stripped.luac")
                 .as_slice(),
             true,
         ),
         (
-            include_bytes!("../../archsem-lua/tests/fixtures/vm-errors-jit-bit.luac").as_slice(),
+            include_bytes!("../../architectura/tests/lua/fixtures/vm-errors-jit.luac").as_slice(),
             false,
         ),
         (
-            include_bytes!("../../archsem-lua/tests/fixtures/vm-errors-jit-bit-stripped.luac")
+            include_bytes!("../../architectura/tests/lua/fixtures/vm-errors-jit-stripped.luac")
                 .as_slice(),
             true,
         ),
         (
-            include_bytes!("../../archsem-lua/tests/fixtures/vm-errors-jit-bit-fr1.luac")
+            include_bytes!("../../architectura/tests/lua/fixtures/vm-errors-jit-bit.luac")
                 .as_slice(),
             false,
         ),
         (
-            include_bytes!("../../archsem-lua/tests/fixtures/vm-errors-jit-bit-fr1-stripped.luac")
+            include_bytes!("../../architectura/tests/lua/fixtures/vm-errors-jit-bit-stripped.luac")
                 .as_slice(),
+            true,
+        ),
+        (
+            include_bytes!("../../architectura/tests/lua/fixtures/vm-errors-jit-bit-fr1.luac")
+                .as_slice(),
+            false,
+        ),
+        (
+            include_bytes!(
+                "../../architectura/tests/lua/fixtures/vm-errors-jit-bit-fr1-stripped.luac"
+            )
+            .as_slice(),
             true,
         ),
     ] {
-        let decoded = archsem_lua::LuaModule::parse(source).unwrap();
+        let decoded = architectura::lua::LuaModule::parse(source).unwrap();
         let mut bytes = source.to_vec();
         unsafe {
             let mut module = ptr::null_mut();
@@ -883,9 +888,9 @@ fn native_vm_error_chunks_keep_lines_when_named_and_remain_liftable_when_strippe
 
 #[test]
 fn lua_object_comparisons_export_typed_predicates_and_string_constant_resolution() {
-    use archsem_lua::flua::{self, Code, Version};
-    let source = include_bytes!("../../archsem-lua/tests/fixtures/numbers54.luac");
-    let m = archsem_lua::LuaModule::parse(source).unwrap();
+    use architectura::lua::flua::{self, Code, Version};
+    let source = include_bytes!("../../architectura/tests/lua/fixtures/numbers54.luac");
+    let m = architectura::lua::LuaModule::parse(source).unwrap();
     let root = m.root_index();
     let p = &m.prototypes()[root];
     let k = m
@@ -893,7 +898,7 @@ fn lua_object_comparisons_export_typed_predicates_and_string_constant_resolution
         .unwrap()
         .values
         .iter()
-        .position(|c| matches!(c, archsem_lua::LuaConstant::String(s) if *s == b"short"))
+        .position(|c| matches!(c, architectura::lua::LuaConstant::String(s) if *s == b"short"))
         .unwrap() as i64;
     let word = |code: Code, fields: &[i64]| {
         let mut raw = flua::decode_word(
@@ -1009,9 +1014,9 @@ fn lua_c_api_null_and_malformed_inputs_have_defined_results() {
 
 #[test]
 fn lua_c_api_reports_instruction_verification_failures_without_a_partial_function() {
-    use archsem_lua::flua::{self, Code, Version};
-    let source = include_bytes!("../../archsem-lua/tests/fixtures/numbers54.luac");
-    let parsed = archsem_lua::LuaModule::parse(source).unwrap();
+    use architectura::lua::flua::{self, Code, Version};
+    let source = include_bytes!("../../architectura/tests/lua/fixtures/numbers54.luac");
+    let parsed = architectura::lua::LuaModule::parse(source).unwrap();
     let root = parsed.root_index();
     let p = &parsed.prototypes()[root];
     let word = |code: Code, fields: &[i64]| {
@@ -1105,23 +1110,23 @@ fn lua_c_api_reports_instruction_verification_failures_without_a_partial_functio
 
 #[test]
 fn legacy_open_setlist_overflow_is_rejected_by_c_api() {
-    use archsem_lua::flua::{self, Code, Version};
+    use architectura::lua::flua::{self, Code, Version};
 
     for (version, source) in [
         (
             Version::Lua51,
-            include_bytes!("../../archsem-lua/tests/fixtures/common51.luac").as_slice(),
+            include_bytes!("../../architectura/tests/lua/fixtures/common51.luac").as_slice(),
         ),
         (
             Version::Lua52,
-            include_bytes!("../../archsem-lua/tests/fixtures/common52.luac").as_slice(),
+            include_bytes!("../../architectura/tests/lua/fixtures/common52.luac").as_slice(),
         ),
         (
             Version::Lua53,
-            include_bytes!("../../archsem-lua/tests/fixtures/common53.luac").as_slice(),
+            include_bytes!("../../architectura/tests/lua/fixtures/common53.luac").as_slice(),
         ),
     ] {
-        let parsed = archsem_lua::LuaModule::parse(source).unwrap();
+        let parsed = architectura::lua::LuaModule::parse(source).unwrap();
         let root = parsed.root_index();
         let prototype = &parsed.prototypes()[root];
         assert!(prototype.instructions().len() >= 3);
@@ -1176,13 +1181,13 @@ fn legacy_open_setlist_overflow_is_rejected_by_c_api() {
 
 #[test]
 fn lua_c_api_rejects_inconsistent_inherited_capture_metadata() {
-    let source = include_bytes!("../../archsem-lua/tests/fixtures/common54.luac");
-    let parsed = archsem_lua::LuaModule::parse(source).unwrap();
+    let source = include_bytes!("../../architectura/tests/lua/fixtures/common54.luac");
+    let parsed = architectura::lua::LuaModule::parse(source).unwrap();
     let (child, capture) = (0..parsed.prototypes().len())
         .filter(|&index| parsed.parent_index(index).is_some())
         .find_map(|index| {
             parsed.captures(index)?.iter().find_map(|capture| {
-                matches!(capture.source, archsem_lua::CaptureSource::Parent(_))
+                matches!(capture.source, architectura::lua::CaptureSource::Parent(_))
                     .then_some((index, *capture))
             })
         })
@@ -1211,7 +1216,7 @@ fn lua_c_api_rejects_inconsistent_inherited_capture_metadata() {
 
 #[test]
 fn lua_c_api_rejects_return_that_skips_a_live_local_capture() {
-    use archsem_lua::flua::{self, Code, Endianness, Version};
+    use architectura::lua::flua::{self, Code, Endianness, Version};
     let mut bytes = lua_debug_fixture::chunk(
         Version::Lua54,
         Endianness::Little,
@@ -1220,7 +1225,7 @@ fn lua_c_api_rejects_return_that_skips_a_live_local_capture() {
             ..Default::default()
         },
     );
-    let parsed = archsem_lua::LuaModule::parse(&bytes).unwrap();
+    let parsed = architectura::lua::LuaModule::parse(&bytes).unwrap();
     let root = parsed.root_index();
     let offset = parsed.prototypes()[root].code_offset();
     let word = |code: Code, fields: &[i64]| {
@@ -1271,11 +1276,11 @@ fn lua_c_api_rejects_return_that_skips_a_live_local_capture() {
 
 #[test]
 fn lua_c_api_rejects_luajit_return_with_an_open_local_capture() {
-    use archsem_lua::{
+    use architectura::lua::{
         flua::{self, Code, Version},
         CaptureSource, LuaConstant, LuaModule,
     };
-    let source = include_bytes!("../../archsem-lua/tests/fixtures/common-luajit.luac");
+    let source = include_bytes!("../../architectura/tests/lua/fixtures/common-luajit.luac");
     let parsed = LuaModule::parse(source).unwrap();
     let root = parsed.root_index();
     let constant = parsed
@@ -1358,9 +1363,9 @@ fn lua_c_api_rejects_luajit_return_with_an_open_local_capture() {
 
 #[test]
 fn lua_numeric_dispatch_and_comparisons_are_visible_through_the_c_api() {
-    use archsem_lua::flua::{self, Code, Version};
-    let mut bytes = include_bytes!("../../archsem-lua/tests/fixtures/common54.luac").to_vec();
-    let module = archsem_lua::LuaModule::parse(&bytes).unwrap();
+    use architectura::lua::flua::{self, Code, Version};
+    let mut bytes = include_bytes!("../../architectura/tests/lua/fixtures/common54.luac").to_vec();
+    let module = architectura::lua::LuaModule::parse(&bytes).unwrap();
     let root = module.root_index();
     let base = module.prototypes()[root].code_offset();
     let count = module.prototypes()[root].instructions().len();
@@ -1528,9 +1533,9 @@ fn lua_numeric_dispatch_and_comparisons_are_visible_through_the_c_api() {
 
 #[test]
 fn lua_legacy_arithmetic_coercion_contract_survives_native_export() {
-    use archsem_lua::flua::{self, Code, Version};
-    let mut bytes = include_bytes!("../../archsem-lua/tests/fixtures/numbers53.luac").to_vec();
-    let parsed = archsem_lua::LuaModule::parse(&bytes).unwrap();
+    use architectura::lua::flua::{self, Code, Version};
+    let mut bytes = include_bytes!("../../architectura/tests/lua/fixtures/numbers53.luac").to_vec();
+    let parsed = architectura::lua::LuaModule::parse(&bytes).unwrap();
     let root = parsed.root_index();
     let base = parsed.prototypes()[root].code_offset();
     let mut instruction = flua::decode_word(
@@ -1589,17 +1594,17 @@ use archsem::*;
 #[test]
 fn native_lua_line_lookup_owns_metadata_and_checks_original_instruction_bounds() {
     for source in [
-        include_bytes!("../../archsem-lua/tests/fixtures/locations51.luac").as_slice(),
-        include_bytes!("../../archsem-lua/tests/fixtures/locations52.luac"),
-        include_bytes!("../../archsem-lua/tests/fixtures/locations53.luac"),
-        include_bytes!("../../archsem-lua/tests/fixtures/locations54.luac"),
-        include_bytes!("../../archsem-lua/tests/fixtures/locations-luajit.luac"),
-        include_bytes!("../../archsem-lua/tests/fixtures/debug-jit16.luac"),
-        include_bytes!("../../archsem-lua/tests/fixtures/debug-jit32.luac"),
-        include_bytes!("../../archsem-lua/tests/fixtures/debug-names-jit.luac"),
-        include_bytes!("../../archsem-lua/tests/fixtures/debug-names-jit-stripped.luac"),
+        include_bytes!("../../architectura/tests/lua/fixtures/locations51.luac").as_slice(),
+        include_bytes!("../../architectura/tests/lua/fixtures/locations52.luac"),
+        include_bytes!("../../architectura/tests/lua/fixtures/locations53.luac"),
+        include_bytes!("../../architectura/tests/lua/fixtures/locations54.luac"),
+        include_bytes!("../../architectura/tests/lua/fixtures/locations-luajit.luac"),
+        include_bytes!("../../architectura/tests/lua/fixtures/debug-jit16.luac"),
+        include_bytes!("../../architectura/tests/lua/fixtures/debug-jit32.luac"),
+        include_bytes!("../../architectura/tests/lua/fixtures/debug-names-jit.luac"),
+        include_bytes!("../../architectura/tests/lua/fixtures/debug-names-jit-stripped.luac"),
     ] {
-        let module = archsem_lua::LuaModule::parse(source).unwrap();
+        let module = architectura::lua::LuaModule::parse(source).unwrap();
         let mut bytes = source.to_vec();
         let mut native = ptr::null_mut();
         let mut error = ptr::null_mut();
@@ -1654,7 +1659,7 @@ fn native_lua_line_lookup_owns_metadata_and_checks_original_instruction_bounds()
 
 #[test]
 fn c_line_lookup_distinguishes_zero_from_missing_and_resolves_puc_source_inheritance() {
-    use archsem_lua::flua::{Endianness, Version};
+    use architectura::lua::flua::{Endianness, Version};
     use lua_debug_fixture::{chunk, Prototype};
     for v in [
         Version::Lua51,
@@ -1677,7 +1682,7 @@ fn c_line_lookup_distinguishes_zero_from_missing_and_resolves_puc_source_inherit
                         ..Prototype::default()
                     },
                 );
-                let module = archsem_lua::LuaModule::parse(&bytes).unwrap();
+                let module = architectura::lua::LuaModule::parse(&bytes).unwrap();
                 let child = module.prototypes()[module.root_index()].children()[0];
                 let mut native = ptr::null_mut();
                 let mut error = ptr::null_mut();
@@ -1715,12 +1720,12 @@ fn c_line_lookup_distinguishes_zero_from_missing_and_resolves_puc_source_inherit
 
 #[test]
 fn lua_object_services_survive_native_cfg_export_with_explicit_rows() {
-    use archsem_lua::flua::{self, Code};
+    use architectura::lua::flua::{self, Code};
     for source in [
-        include_bytes!("../../archsem-lua/tests/fixtures/numbers54.luac").as_slice(),
-        include_bytes!("../../archsem-lua/tests/fixtures/numbers-luajit.luac").as_slice(),
+        include_bytes!("../../architectura/tests/lua/fixtures/numbers54.luac").as_slice(),
+        include_bytes!("../../architectura/tests/lua/fixtures/numbers-luajit.luac").as_slice(),
     ] {
-        let parsed = archsem_lua::LuaModule::parse(source).unwrap();
+        let parsed = architectura::lua::LuaModule::parse(source).unwrap();
         let root = parsed.root_index();
         let p = &parsed.prototypes()[root];
         let v = parsed.header().version;
@@ -1872,11 +1877,11 @@ fn lua_object_services_survive_native_cfg_export_with_explicit_rows() {
 #[test]
 fn lua_closure_upvalue_and_template_services_export_across_compiler_dialects() {
     for source in [
-        include_bytes!("../../archsem-lua/tests/fixtures/common51.luac").as_slice(),
-        include_bytes!("../../archsem-lua/tests/fixtures/common52.luac").as_slice(),
-        include_bytes!("../../archsem-lua/tests/fixtures/common53.luac").as_slice(),
-        include_bytes!("../../archsem-lua/tests/fixtures/common54.luac").as_slice(),
-        include_bytes!("../../archsem-lua/tests/fixtures/common-luajit.luac").as_slice(),
+        include_bytes!("../../architectura/tests/lua/fixtures/common51.luac").as_slice(),
+        include_bytes!("../../architectura/tests/lua/fixtures/common52.luac").as_slice(),
+        include_bytes!("../../architectura/tests/lua/fixtures/common53.luac").as_slice(),
+        include_bytes!("../../architectura/tests/lua/fixtures/common54.luac").as_slice(),
+        include_bytes!("../../architectura/tests/lua/fixtures/common-luajit.luac").as_slice(),
     ] {
         let mut module = ptr::null_mut();
         let mut error = ptr::null_mut();
@@ -1923,9 +1928,9 @@ fn lua_closure_upvalue_and_template_services_export_across_compiler_dialects() {
 
 #[test]
 fn lua_bitwise_coercion_and_luajit_routes_survive_c_api_cfg_export() {
-    use archsem_lua::flua::{self, Code, Version};
-    let mut puc = include_bytes!("../../archsem-lua/tests/fixtures/numbers54.luac").to_vec();
-    let parsed = archsem_lua::LuaModule::parse(&puc).unwrap();
+    use architectura::lua::flua::{self, Code, Version};
+    let mut puc = include_bytes!("../../architectura/tests/lua/fixtures/numbers54.luac").to_vec();
+    let parsed = architectura::lua::LuaModule::parse(&puc).unwrap();
     let base = parsed.prototypes()[parsed.root_index()].code_offset() + 4;
     for (i, (code, fields)) in [(Code::Band, [0, 1, 2, 0]), (Code::Mmbin, [1, 2, 13, 0])]
         .into_iter()
@@ -1948,7 +1953,7 @@ fn lua_bitwise_coercion_and_luajit_routes_survive_c_api_cfg_export() {
             &["INTEGER_COERCE_GUARD", "COERCED_AND", "INT_AND"][..],
         ),
         (
-            include_bytes!("../../archsem-lua/tests/fixtures/bitops-luajit.luac").as_slice(),
+            include_bytes!("../../architectura/tests/lua/fixtures/bitops-luajit.luac").as_slice(),
             &[
                 "JIT_NOT", "JIT_AND", "JIT_OR", "JIT_XOR", "JIT_SHL", "JIT_SHR",
             ][..],
@@ -2024,7 +2029,7 @@ fn lua_bitwise_coercion_and_luajit_routes_survive_c_api_cfg_export() {
 fn lua_loop_semantics_are_exported_for_real_compiler_chunks() {
     for (bytes, expected) in [
         (
-            include_bytes!("../../archsem-lua/tests/fixtures/common51.luac").as_slice(),
+            include_bytes!("../../architectura/tests/lua/fixtures/common51.luac").as_slice(),
             &[
                 "LOOP_LEGACY_PREP",
                 "LOOP_FLOAT_STEP",
@@ -2032,7 +2037,7 @@ fn lua_loop_semantics_are_exported_for_real_compiler_chunks() {
             ][..],
         ),
         (
-            include_bytes!("../../archsem-lua/tests/fixtures/common52.luac").as_slice(),
+            include_bytes!("../../architectura/tests/lua/fixtures/common52.luac").as_slice(),
             &[
                 "LOOP_LEGACY_PREP",
                 "LOOP_FLOAT_STEP",
@@ -2041,7 +2046,7 @@ fn lua_loop_semantics_are_exported_for_real_compiler_chunks() {
             ][..],
         ),
         (
-            include_bytes!("../../archsem-lua/tests/fixtures/common53.luac").as_slice(),
+            include_bytes!("../../architectura/tests/lua/fixtures/common53.luac").as_slice(),
             &[
                 "LOOP_INT_PREP53",
                 "LOOP_INT_STEP53",
@@ -2050,7 +2055,7 @@ fn lua_loop_semantics_are_exported_for_real_compiler_chunks() {
             ][..],
         ),
         (
-            include_bytes!("../../archsem-lua/tests/fixtures/common54.luac").as_slice(),
+            include_bytes!("../../architectura/tests/lua/fixtures/common54.luac").as_slice(),
             &[
                 "LOOP_INT_PREP54",
                 "LOOP_INT_STEP54",
@@ -2059,7 +2064,7 @@ fn lua_loop_semantics_are_exported_for_real_compiler_chunks() {
             ][..],
         ),
         (
-            include_bytes!("../../archsem-lua/tests/fixtures/common-luajit.luac").as_slice(),
+            include_bytes!("../../architectura/tests/lua/fixtures/common-luajit.luac").as_slice(),
             &["LOOP_JIT_PREP", "LOOP_JIT_STEP", "LOOP_ITERATOR_CHECK"][..],
         ),
     ] {
@@ -2165,9 +2170,9 @@ fn lua_loop_semantics_are_exported_for_real_compiler_chunks() {
 
 #[test]
 fn lua_iterator_calls_export_the_luajit_fr2_row_and_call_contract() {
-    use archsem_lua::flua::Code;
-    let bytes = include_bytes!("../../archsem-lua/tests/fixtures/common-luajit.luac");
-    let parsed = archsem_lua::LuaModule::parse(bytes).unwrap();
+    use architectura::lua::flua::Code;
+    let bytes = include_bytes!("../../architectura/tests/lua/fixtures/common-luajit.luac");
+    let parsed = architectura::lua::LuaModule::parse(bytes).unwrap();
     assert!(parsed
         .prototypes()
         .iter()
@@ -2207,12 +2212,12 @@ fn lua_iterator_calls_export_the_luajit_fr2_row_and_call_contract() {
 
 #[test]
 fn lua_c_api_rejects_patched_jfori_without_a_partial_function() {
-    use archsem_lua::flua::Code;
+    use architectura::lua::flua::Code;
     for source in [
-        include_bytes!("../../archsem-lua/tests/fixtures/common-luajit.luac").as_slice(),
-        include_bytes!("../../archsem-lua/tests/fixtures/bitops-luajit.luac").as_slice(),
+        include_bytes!("../../architectura/tests/lua/fixtures/common-luajit.luac").as_slice(),
+        include_bytes!("../../architectura/tests/lua/fixtures/bitops-luajit.luac").as_slice(),
     ] {
-        let parsed = archsem_lua::LuaModule::parse(source).unwrap();
+        let parsed = architectura::lua::LuaModule::parse(source).unwrap();
         let version = parsed.header().version;
         let root = parsed.root_index();
         let mut bytes = source.to_vec();
@@ -2241,15 +2246,15 @@ fn lua_c_api_rejects_patched_jfori_without_a_partial_function() {
 
 #[test]
 fn lua_c_api_rejects_unpaired_numeric_loop_without_a_partial_function() {
-    use archsem_core::InsnView;
-    use archsem_lua::flua::{self, Code, Version};
+    use architectura::lua::flua::{self, Code, Version};
+    use architectura_core::InsnView;
     for source in [
-        include_bytes!("../../archsem-lua/tests/fixtures/common51.luac").as_slice(),
-        include_bytes!("../../archsem-lua/tests/fixtures/common52.luac").as_slice(),
-        include_bytes!("../../archsem-lua/tests/fixtures/common53.luac").as_slice(),
-        include_bytes!("../../archsem-lua/tests/fixtures/common54.luac").as_slice(),
+        include_bytes!("../../architectura/tests/lua/fixtures/common51.luac").as_slice(),
+        include_bytes!("../../architectura/tests/lua/fixtures/common52.luac").as_slice(),
+        include_bytes!("../../architectura/tests/lua/fixtures/common53.luac").as_slice(),
+        include_bytes!("../../architectura/tests/lua/fixtures/common54.luac").as_slice(),
     ] {
-        let parsed = archsem_lua::LuaModule::parse(source).unwrap();
+        let parsed = architectura::lua::LuaModule::parse(source).unwrap();
         let (index, word_index) = parsed
             .prototypes()
             .iter()
@@ -2315,10 +2320,10 @@ fn lua_c_api_rejects_unpaired_numeric_loop_without_a_partial_function() {
 
 #[test]
 fn lua_c_api_rejects_iterator_preparation_with_a_wrong_backedge() {
-    use archsem_core::InsnView;
-    use archsem_lua::flua::{self, Code, Version};
-    let source = include_bytes!("../../archsem-lua/tests/fixtures/common54.luac");
-    let parsed = archsem_lua::LuaModule::parse(source).unwrap();
+    use architectura::lua::flua::{self, Code, Version};
+    use architectura_core::InsnView;
+    let source = include_bytes!("../../architectura/tests/lua/fixtures/common54.luac");
+    let parsed = architectura::lua::LuaModule::parse(source).unwrap();
     let (index, word_index) = parsed
         .prototypes()
         .iter()
@@ -2370,9 +2375,9 @@ fn lua_c_api_rejects_iterator_preparation_with_a_wrong_backedge() {
 
 #[test]
 fn lua_c_api_tracks_physical_top_through_an_intervening_move() {
-    use archsem_lua::flua::{self, Code, Version};
-    let source = include_bytes!("../../archsem-lua/tests/fixtures/common54.luac");
-    let parsed = archsem_lua::LuaModule::parse(source).unwrap();
+    use architectura::lua::flua::{self, Code, Version};
+    let source = include_bytes!("../../architectura/tests/lua/fixtures/common54.luac");
+    let parsed = architectura::lua::LuaModule::parse(source).unwrap();
     let index = parsed.root_index();
     let prototype = &parsed.prototypes()[index];
     assert!(prototype.is_vararg);
@@ -2474,9 +2479,9 @@ fn lua_c_api_tracks_physical_top_through_an_intervening_move() {
 
 #[test]
 fn lua_c_api_accepts_legacy_open_return_after_dynamic_result_call() {
-    use archsem_lua::flua::{self, Code, Version};
-    let source = include_bytes!("../../archsem-lua/tests/fixtures/common53.luac");
-    let parsed = archsem_lua::LuaModule::parse(source).unwrap();
+    use architectura::lua::flua::{self, Code, Version};
+    let source = include_bytes!("../../architectura/tests/lua/fixtures/common53.luac");
+    let parsed = architectura::lua::LuaModule::parse(source).unwrap();
     let index = parsed.root_index();
     let prototype = &parsed.prototypes()[index];
     assert!(prototype.max_stack_size >= 2);
@@ -2529,9 +2534,9 @@ fn lua_c_api_accepts_legacy_open_return_after_dynamic_result_call() {
 
 #[test]
 fn lua_c_api_rejects_iterator_step_without_its_call() {
-    use archsem_lua::flua::{self, Code};
-    let source = include_bytes!("../../archsem-lua/tests/fixtures/common53.luac");
-    let parsed = archsem_lua::LuaModule::parse(source).unwrap();
+    use architectura::lua::flua::{self, Code};
+    let source = include_bytes!("../../architectura/tests/lua/fixtures/common53.luac");
+    let parsed = architectura::lua::LuaModule::parse(source).unwrap();
     let (index, word_index) = parsed
         .prototypes()
         .iter()
@@ -2576,10 +2581,10 @@ fn lua_c_api_rejects_iterator_step_without_its_call() {
 
 #[test]
 fn lua_c_api_rejects_unpaired_luajit_numeric_loop() {
-    use archsem_core::InsnView;
-    use archsem_lua::flua::{self, Code};
-    let source = include_bytes!("../../archsem-lua/tests/fixtures/common-luajit.luac");
-    let parsed = archsem_lua::LuaModule::parse(source).unwrap();
+    use architectura::lua::flua::{self, Code};
+    use architectura_core::InsnView;
+    let source = include_bytes!("../../architectura/tests/lua/fixtures/common-luajit.luac");
+    let parsed = architectura::lua::LuaModule::parse(source).unwrap();
     let (index, word_index) = parsed
         .prototypes()
         .iter()
@@ -2634,10 +2639,10 @@ fn lua_c_api_rejects_unpaired_luajit_numeric_loop() {
 
 #[test]
 fn lua_c_api_rejects_broken_luajit_specialized_iterator() {
-    use archsem_core::InsnView;
-    use archsem_lua::flua::Code;
-    let source = include_bytes!("../../archsem-lua/tests/fixtures/common-luajit.luac");
-    let parsed = archsem_lua::LuaModule::parse(source).unwrap();
+    use architectura::lua::flua::Code;
+    use architectura_core::InsnView;
+    let source = include_bytes!("../../architectura/tests/lua/fixtures/common-luajit.luac");
+    let parsed = architectura::lua::LuaModule::parse(source).unwrap();
     let (index, word_index) = parsed
         .prototypes()
         .iter()
@@ -2691,9 +2696,9 @@ fn lua_c_api_rejects_broken_luajit_specialized_iterator() {
 
 #[test]
 fn lua_c_api_rejects_specialized_iterator_without_isnext() {
-    use archsem_lua::flua::Code;
-    let source = include_bytes!("../../archsem-lua/tests/fixtures/common-luajit.luac");
-    let parsed = archsem_lua::LuaModule::parse(source).unwrap();
+    use architectura::lua::flua::Code;
+    let source = include_bytes!("../../architectura/tests/lua/fixtures/common-luajit.luac");
+    let parsed = architectura::lua::LuaModule::parse(source).unwrap();
     let (index, word_index) = parsed
         .prototypes()
         .iter()
@@ -2830,7 +2835,7 @@ fn evm_bytecode_lifts_to_a_cfg_with_resolved_jumps() {
 fn cil_methods_are_listed_and_lift_with_their_handlers() {
     let image = std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../archsem-cil/tests/fixtures/Features.dll"
+        "/../architectura/tests/cil/fixtures/Features.dll"
     ))
     .unwrap();
     let mut module = ptr::null_mut();

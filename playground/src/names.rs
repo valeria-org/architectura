@@ -1,4 +1,4 @@
-use archsem_core::{RegisterDesc, RegisterRole};
+use architectura_core::{RegisterDesc, RegisterRole};
 
 /// Architecture family for human-readable register naming.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,7 +39,7 @@ fn generic_name(reg: RegisterDesc) -> String {
 }
 
 fn x86_name(reg: RegisterDesc) -> Option<String> {
-    use archsem_x86::regmap as r;
+    use architectura::x86::regmap as r;
 
     if reg.id.arch != r::ARCH {
         return None;
@@ -127,7 +127,7 @@ fn x86_name(reg: RegisterDesc) -> Option<String> {
 }
 
 fn x87_control(cid: u32) -> Option<String> {
-    use archsem_x86::regmap as r;
+    use architectura::x86::regmap as r;
     match cid {
         r::FPCW => Some("FPCW".into()),
         r::FPSW => Some("FPSW".into()),
@@ -138,7 +138,7 @@ fn x87_control(cid: u32) -> Option<String> {
 }
 
 fn aarch64_name(reg: RegisterDesc) -> Option<String> {
-    use archsem_arm64::regmap as r;
+    use architectura::arm64::regmap as r;
 
     if reg.id.arch != r::ARCH || reg.id.offset != 0 {
         return None;
@@ -213,14 +213,14 @@ fn evm_name(reg: RegisterDesc) -> Option<String> {
         "basefee",
         "blobbasefee",
     ];
-    if reg.id == archsem_evm::EVM_SP.id {
+    if reg.id == architectura::evm::EVM_SP.id {
         Some("sp".to_string())
-    } else if reg.id == archsem_evm::EVM_MSIZE.id {
+    } else if reg.id == architectura::evm::EVM_MSIZE.id {
         Some("msize".to_string())
-    } else if reg.id == archsem_evm::EVM_RETURNDATASIZE.id {
+    } else if reg.id == architectura::evm::EVM_RETURNDATASIZE.id {
         Some("returndatasize".to_string())
     } else {
-        archsem_evm::ENVIRONMENT_REGISTERS
+        architectura::evm::ENVIRONMENT_REGISTERS
             .iter()
             .position(|env| env.id == reg.id)
             .map(|index| ENVIRONMENT[index].to_string())
@@ -228,7 +228,7 @@ fn evm_name(reg: RegisterDesc) -> Option<String> {
 }
 
 fn wasm_name(reg: RegisterDesc) -> Option<String> {
-    use archsem_wasm as w;
+    use architectura::wasm as w;
     let slot = |base: u32, prefix: &str| {
         (reg.id.cid >= base && reg.id.cid < base + 0x1000)
             .then(|| format!("{prefix}{}", reg.id.cid - base))

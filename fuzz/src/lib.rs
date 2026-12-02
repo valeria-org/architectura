@@ -2,7 +2,8 @@
 
 use std::sync::OnceLock;
 
-use archsem_core::{
+use architectura::ir::{Fragment, OptimizeConfig, RtlEmitter};
+use architectura_core::{
     load_decode_table_json, load_decode_table_ron, load_program_json, load_program_ron,
     run_program_with_limits, verify_program_ref_with_limits, ArtifactEnvelope, BinOp, BinaryMode,
     CmpOp, ControlEffect, CpuMode, DecodeContext, Decoder, DecoderModeId, EffectSpec,
@@ -10,7 +11,6 @@ use archsem_core::{
     MicroOp, NoDecodeState, NoState, OperandView, OwnedTableDecoder, ResourceLimits, SemEntry,
     SemProgram, SemProgramBuilder, SemProgramRef, UnOp,
 };
-use archsem_ir::{Fragment, OptimizeConfig, RtlEmitter};
 
 /// Harness-local caps deliberately stay below the production defaults. A fuzz
 /// input must not be able to turn one iteration into a denial of service.
@@ -222,9 +222,10 @@ pub fn fuzz_sem_program(data: &[u8]) {
     let entry = SemEntry::nop("FUZZ").program(program);
     let mut context = LiftCtx {
         emitter: &mut emitter,
-        arch: &archsem_x86::X86_MANIFEST,
-        mode: archsem_x86::LONG64,
-        profile: archsem_x86::profile_of(archsem_x86::LONG64).expect("long mode profile is static"),
+        arch: &architectura::x86::X86_MANIFEST,
+        mode: architectura::x86::LONG64,
+        profile: architectura::x86::profile_of(architectura::x86::LONG64)
+            .expect("long mode profile is static"),
         insn_va: 0x1000,
         next_va: 0x1001,
         image: None,
@@ -329,7 +330,7 @@ pub fn fuzz_decode_table(data: &[u8]) {
 
 fn validate_lifted_fragment(
     emitter: RtlEmitter,
-    control: archsem_core::SemanticControl<archsem_ir::ValueId>,
+    control: architectura_core::SemanticControl<architectura::ir::ValueId>,
 ) {
     let mut fragment = emitter.finish(control);
     fragment
@@ -349,7 +350,7 @@ fn validate_lifted_fragment(
         // Real instructions are the directed simplifier's workload too.
         let mut simplified = lifted.clone();
         if let Ok(report) =
-            archsem_simplify::SimplifyContext::default().simplify_fragment(&mut simplified)
+            architectura::simplify::SimplifyContext::default().simplify_fragment(&mut simplified)
         {
             check_transform(
                 "directed simplification",
@@ -368,13 +369,13 @@ fn check_transform(
     stage: &str,
     before: &Fragment,
     after: &Fragment,
-    mappings: &archsem_ir::FragmentTransformMappings,
+    mappings: &architectura::ir::FragmentTransformMappings,
 ) {
-    let report = archsem_symex::check_fragment_transform(
+    let report = architectura::symex::check_fragment_transform(
         before,
         after,
         mappings,
-        &archsem_symex::TransformCheckConfig::default(),
+        &architectura::symex::TransformCheckConfig::default(),
     );
     assert!(
         report.refuted.is_empty(),
@@ -406,7 +407,7 @@ pub fn fuzz_asem_compile(data: &[u8]) {
     if source.len() > 8 * 1024 {
         return;
     }
-    let Ok(unit) = archsem_lang::compile("fuzz.asem", source) else {
+    let Ok(unit) = architectura_lang::compile("fuzz.asem", source) else {
         return;
     };
     // `compile` already verifies against `STANDARD`, so re-verifying proves
@@ -416,7 +417,7 @@ pub fn fuzz_asem_compile(data: &[u8]) {
     // differ between runs while every parity test still passed on each one.
     // Compiling twice and comparing the rendered programs is the property worth
     // holding, and it is cheap.
-    let Ok(again) = archsem_lang::compile("fuzz.asem", source) else {
+    let Ok(again) = architectura_lang::compile("fuzz.asem", source) else {
         panic!("a source that compiled once must compile again");
     };
     assert_eq!(
@@ -432,11 +433,11 @@ pub fn fuzz_asem_compile(data: &[u8]) {
         assert_eq!(
             format!(
                 "{}",
-                archsem_core::display_sem_program(&first.program.as_program())
+                architectura_core::display_sem_program(&first.program.as_program())
             ),
             format!(
                 "{}",
-                archsem_core::display_sem_program(&second.program.as_program())
+                architectura_core::display_sem_program(&second.program.as_program())
             ),
             "compiling the same source twice produced a different program for {}",
             first.route
@@ -452,9 +453,9 @@ pub fn fuzz_x86_decode_lift(data: &[u8]) {
         return;
     }
     let mode = match data[0] % 3 {
-        0 => archsem_x86::REAL16,
-        1 => archsem_x86::PROT32,
-        _ => archsem_x86::LONG64,
+        0 => architectura::x86::REAL16,
+        1 => architectura::x86::PROT32,
+        _ => architectura::x86::LONG64,
     };
     // The enabled feature set is input-derived, not fixed.
     //
@@ -468,14 +469,14 @@ pub fn fuzz_x86_decode_lift(data: &[u8]) {
     // gate, which an unconditional "enable everything" would stop testing.
     let feature_mask = data[1];
     let features = EnabledFeatures::try_from_iter(
-        (0..archsem_x86::X86_MANIFEST.extensions.len())
+        (0..architectura::x86::X86_MANIFEST.extensions.len())
             .filter(|id| *id >= 8 || feature_mask & (1 << id) != 0)
-            .map(|id| archsem_core::DecodeFeature(u16::try_from(id).unwrap_or(u16::MAX))),
+            .map(|id| architectura_core::DecodeFeature(u16::try_from(id).unwrap_or(u16::MAX))),
         &FUZZ_LIMITS,
     )
     .expect("the manifest's extension count is within the identifier budget");
     let context = DecodeContext::for_manifest(
-        &archsem_x86::X86_MANIFEST,
+        &architectura::x86::X86_MANIFEST,
         mode,
         features,
         NoDecodeState,
@@ -483,14 +484,15 @@ pub fn fuzz_x86_decode_lift(data: &[u8]) {
     )
     .expect("a built-in x86 mode must form a valid decode context");
     let bytes = &data[2..data.len().min(18)];
-    let Ok(outcome) = archsem_x86::decode::IcedX86Decoder.decode(bytes, 0x1000, &context) else {
+    let Ok(outcome) = architectura::x86::decode::IcedX86Decoder.decode(bytes, 0x1000, &context)
+    else {
         return;
     };
     let instruction = outcome.instruction;
-    let Some(index) = archsem_x86::decode::sem_index(instruction.instruction()) else {
+    let Some(index) = architectura::x86::decode::sem_index(instruction.instruction()) else {
         return;
     };
-    let Some(entry) = archsem_x86::X86_SEMANTICS.get(usize::from(index.get())) else {
+    let Some(entry) = architectura::x86::X86_SEMANTICS.get(usize::from(index.get())) else {
         panic!("decoder returned an out-of-range x86 semantic index")
     };
 
@@ -498,16 +500,17 @@ pub fn fuzz_x86_decode_lift(data: &[u8]) {
     let mut state = NoState;
     let mut lift = LiftCtx {
         emitter: &mut emitter,
-        arch: &archsem_x86::X86_MANIFEST,
+        arch: &architectura::x86::X86_MANIFEST,
         mode,
-        profile: archsem_x86::profile_of(mode).expect("built-in x86 mode has a profile"),
+        profile: architectura::x86::profile_of(mode).expect("built-in x86 mode has a profile"),
         insn_va: instruction.address(),
         next_va: instruction.next_address(),
         image: None,
         binary_mode: BinaryMode::Image,
         arch_state: &mut state,
     };
-    if let Ok(control) = archsem_x86::lift_with_limits(&mut lift, &instruction, entry, &FUZZ_LIMITS)
+    if let Ok(control) =
+        architectura::x86::lift_with_limits(&mut lift, &instruction, entry, &FUZZ_LIMITS)
     {
         validate_lifted_fragment(emitter, control);
     }
@@ -519,21 +522,22 @@ pub fn fuzz_x86_decode_lift(data: &[u8]) {
 pub fn fuzz_aarch64_decode_lift(data: &[u8]) {
     let bytes = &data[..data.len().min(8)];
     let context = DecodeContext::for_manifest(
-        &archsem_arm64::ARM64_MANIFEST,
-        archsem_arm64::A64,
+        &architectura::arm64::ARM64_MANIFEST,
+        architectura::arm64::A64,
         EnabledFeatures::empty(),
         NoDecodeState,
         &FUZZ_LIMITS,
     )
     .expect("the built-in A64 mode must form a valid decode context");
-    let Ok(outcome) = archsem_arm64::decode::Farm64Decoder.decode(bytes, 0x2000, &context) else {
+    let Ok(outcome) = architectura::arm64::decode::Farm64Decoder.decode(bytes, 0x2000, &context)
+    else {
         return;
     };
     let instruction = outcome.instruction;
-    let Some(index) = archsem_arm64::decode::sem_index(instruction.instruction()) else {
+    let Some(index) = architectura::arm64::decode::sem_index(instruction.instruction()) else {
         return;
     };
-    let Some(entry) = archsem_arm64::ARM64_SEMANTICS.get(usize::from(index.get())) else {
+    let Some(entry) = architectura::arm64::ARM64_SEMANTICS.get(usize::from(index.get())) else {
         panic!("decoder returned an out-of-range AArch64 semantic index")
     };
 
@@ -541,9 +545,10 @@ pub fn fuzz_aarch64_decode_lift(data: &[u8]) {
     let mut state = NoState;
     let mut lift = LiftCtx {
         emitter: &mut emitter,
-        arch: &archsem_arm64::ARM64_MANIFEST,
-        mode: archsem_arm64::A64,
-        profile: archsem_arm64::profile_of(archsem_arm64::A64).expect("the A64 mode has a profile"),
+        arch: &architectura::arm64::ARM64_MANIFEST,
+        mode: architectura::arm64::A64,
+        profile: architectura::arm64::profile_of(architectura::arm64::A64)
+            .expect("the A64 mode has a profile"),
         insn_va: instruction.address(),
         next_va: instruction.next_address(),
         image: None,
@@ -551,7 +556,7 @@ pub fn fuzz_aarch64_decode_lift(data: &[u8]) {
         arch_state: &mut state,
     };
     if let Ok(control) =
-        archsem_arm64::lift_with_limits(&mut lift, &instruction, entry, &FUZZ_LIMITS)
+        architectura::arm64::lift_with_limits(&mut lift, &instruction, entry, &FUZZ_LIMITS)
     {
         validate_lifted_fragment(emitter, control);
     }
@@ -601,7 +606,7 @@ pub fn generated_rtl_fragment(data: &[u8]) -> Fragment {
         std::cmp::Ordering::Greater => emitter.trunc(current, 64),
     };
     emitter.write_reg(
-        archsem_x86::X86_MANIFEST.register_file.stack_pointer,
+        architectura::x86::X86_MANIFEST.register_file.stack_pointer,
         output,
     );
     emitter.finish_legacy(ControlEffect::FallThrough)
@@ -636,7 +641,7 @@ pub fn fuzz_rtl_optimize(data: &[u8]) {
     #[cfg(feature = "transform-check")]
     check_transform("optimization", &generated, &fragment, &_stats.mappings);
 
-    let simplify = archsem_simplify::SimplifyConfig {
+    let simplify = architectura::simplify::SimplifyConfig {
         max_iterations: usize::from(data.get(1).copied().unwrap_or(8) & 0x0f),
         max_node_visits: usize::from(data.get(2).copied().unwrap_or(64)).saturating_mul(64),
         fold_constants: flags & 0x01 != 0,
@@ -645,7 +650,7 @@ pub fn fuzz_rtl_optimize(data: &[u8]) {
         simplify_structural: flags & 0x08 != 0,
         eliminate_dead_pure: flags & 0x04 != 0,
     };
-    let mut context = archsem_simplify::SimplifyContext::new(simplify);
+    let mut context = architectura::simplify::SimplifyContext::new(simplify);
     #[cfg(feature = "transform-check")]
     let optimized = fragment.clone();
     let _report = context
@@ -667,9 +672,9 @@ pub fn fuzz_rtl_optimize(data: &[u8]) {
 /// writes, branches, switches, and back edges are chosen by the input bytes. The shapes are the
 /// ones the function passes rewrite: values written in one fragment and read in a later one,
 /// constants flowing across blocks, and branches on values those constants decide.
-pub fn generated_function(data: &[u8]) -> archsem_ir::Function {
-    use archsem_core::RegisterDesc;
-    use archsem_ir::{BasicBlock, BlockId, BlockValue, CfgTarget, Terminator};
+pub fn generated_function(data: &[u8]) -> architectura::ir::Function {
+    use architectura::ir::{BasicBlock, BlockId, BlockValue, CfgTarget, Terminator};
+    use architectura_core::RegisterDesc;
 
     let mut bytes = data.iter().copied();
     let mut next = move |bound: u8| bytes.next().map_or(0, |byte| byte % bound);
@@ -679,20 +684,20 @@ pub fn generated_function(data: &[u8]) -> archsem_ir::Function {
         context: edge.clone(),
     };
     let registers = [
-        archsem_x86::regmap::RAX,
-        archsem_x86::regmap::RBX,
-        archsem_x86::regmap::RCX,
+        architectura::x86::regmap::RAX,
+        architectura::x86::regmap::RBX,
+        architectura::x86::regmap::RCX,
     ];
     let register = |index: u8, bits| {
         RegisterDesc::physical(
             registers[usize::from(index)],
-            archsem_x86::regmap::ARCH,
+            architectura::x86::regmap::ARCH,
             bits,
         )
     };
 
     let blocks = 2 + next(7);
-    let mut function = archsem_ir::Function::new(BlockId(0));
+    let mut function = architectura::ir::Function::new(BlockId(0));
     for id in 0..blocks {
         let mut block = BasicBlock::new(BlockId(u32::from(id)), 0x1000 + u64::from(id) * 0x10);
         let mut last = None;
@@ -769,7 +774,7 @@ pub fn generated_function(data: &[u8]) -> archsem_ir::Function {
                     }),
                     cases: (0..next(3) + 1)
                         .map(|case| {
-                            let constant = archsem_core::ControlCaseConstant::try_new(
+                            let constant = architectura_core::ControlCaseConstant::try_new(
                                 8,
                                 &[u64::from(case)],
                                 &FUZZ_LIMITS,
@@ -806,22 +811,22 @@ pub fn generated_function(data: &[u8]) -> archsem_ir::Function {
     function
 }
 
-fn decode_edge() -> archsem_core::MaterializedDecodeEdge {
+fn decode_edge() -> architectura_core::MaterializedDecodeEdge {
     let current = DecodeContext::for_manifest(
-        &archsem_x86::X86_MANIFEST,
-        archsem_x86::LONG64,
+        &architectura::x86::X86_MANIFEST,
+        architectura::x86::LONG64,
         EnabledFeatures::empty(),
         NoDecodeState,
         &FUZZ_LIMITS,
     )
     .expect("the x86 long-mode decode context is valid");
-    archsem_core::materialize_decode_edge(
+    architectura_core::materialize_decode_edge(
         &current,
-        &archsem_core::DecodeContextTransition::default(),
-        archsem_core::DecodeTransitionIntent::Preserve,
+        &architectura_core::DecodeContextTransition::default(),
+        architectura_core::DecodeTransitionIntent::Preserve,
         None,
         None,
-        &archsem_x86::X86_MANIFEST,
+        &architectura::x86::X86_MANIFEST,
         &FUZZ_LIMITS,
     )
     .expect("a preserving decode edge materializes")
@@ -831,17 +836,18 @@ fn decode_edge() -> archsem_core::MaterializedDecodeEdge {
 /// Run register-expression forwarding, register constant propagation, and constant control-flow
 /// folding over an input-shaped function. A pass may refuse a function (it then leaves it
 /// unchanged); a pass that accepts one must keep it valid. With `transform-check`, every rewrite
-/// is also checked with bitwright (see `archsem_symex::check_function_transform`).
+/// is also checked with bitwright (see `architectura::symex::check_function_transform`).
 pub fn fuzz_function_passes(data: &[u8]) {
     let data = &data[..data.len().min(FUZZ_LIMITS.input_bytes as usize)];
-    let arch = &archsem_x86::X86_MANIFEST;
+    let arch = &architectura::x86::X86_MANIFEST;
     let mut function = generated_function(data);
 
     #[cfg(feature = "transform-check")]
     let before = function.clone();
-    if let Ok(_stats) = function
-        .forward_pure_register_expressions(arch, &archsem_ir::ExpressionForwardConfig::strict())
-    {
+    if let Ok(_stats) = function.forward_pure_register_expressions(
+        arch,
+        &architectura::ir::ExpressionForwardConfig::strict(),
+    ) {
         function
             .validate()
             .expect("forwarding must preserve function validity");
@@ -874,16 +880,16 @@ pub fn fuzz_function_passes(data: &[u8]) {
 #[cfg(feature = "transform-check")]
 fn check_function_transform(
     stage: &str,
-    before: &archsem_ir::Function,
-    after: &archsem_ir::Function,
-    mappings: &archsem_ir::FunctionTransformMappings,
+    before: &architectura::ir::Function,
+    after: &architectura::ir::Function,
+    mappings: &architectura::ir::FunctionTransformMappings,
 ) {
-    let report = archsem_symex::check_function_transform(
+    let report = architectura::symex::check_function_transform(
         before,
         after,
         mappings,
-        &archsem_x86::X86_MANIFEST,
-        &archsem_symex::TransformCheckConfig::default(),
+        &architectura::x86::X86_MANIFEST,
+        &architectura::symex::TransformCheckConfig::default(),
     );
     assert!(
         report.refuted.is_empty(),
@@ -893,12 +899,12 @@ fn check_function_transform(
 }
 
 #[cfg(feature = "symex-target")]
-fn generated_single_block_function(data: &[u8]) -> archsem_ir::Function {
+fn generated_single_block_function(data: &[u8]) -> architectura::ir::Function {
     let fragment = generated_rtl_fragment(data);
-    let mut block = archsem_ir::BasicBlock::new(archsem_ir::BlockId(0), 0x1000);
+    let mut block = architectura::ir::BasicBlock::new(architectura::ir::BlockId(0), 0x1000);
     block.fragments.push(fragment);
-    block.terminator = archsem_ir::Terminator::Return { target: None };
-    let mut function = archsem_ir::Function::new(archsem_ir::BlockId(0));
+    block.terminator = architectura::ir::Terminator::Return { target: None };
+    let mut function = architectura::ir::Function::new(architectura::ir::BlockId(0));
     function.insert_block(block);
     function
         .mark_complete()
@@ -913,7 +919,7 @@ fn generated_single_block_function(data: &[u8]) -> archsem_ir::Function {
 pub fn fuzz_symex_budgets(data: &[u8]) {
     use std::collections::HashMap;
 
-    use archsem_symex::{
+    use architectura::symex::{
         build_symbolic_program_with_budget, execute, DiagnosticBudgets, ExecutionConfig,
         ExpressionBudgets, MemoryBudgets, PathBudgets, RecursionBudgets, SimplificationBudgets,
         SubstitutionBudgets,
@@ -955,10 +961,16 @@ pub fn fuzz_symex_budgets(data: &[u8]) {
         },
     };
     let function = generated_single_block_function(data.get(12..).unwrap_or_default());
-    let first =
-        build_symbolic_program_with_budget(&function, &archsem_x86::X86_MANIFEST, node_budget);
-    let second =
-        build_symbolic_program_with_budget(&function, &archsem_x86::X86_MANIFEST, node_budget);
+    let first = build_symbolic_program_with_budget(
+        &function,
+        &architectura::x86::X86_MANIFEST,
+        node_budget,
+    );
+    let second = build_symbolic_program_with_budget(
+        &function,
+        &architectura::x86::X86_MANIFEST,
+        node_budget,
+    );
     match (first, second) {
         (Ok(mut first), Ok(mut second)) => {
             let bindings = HashMap::new();
@@ -986,7 +998,7 @@ pub fn fuzz_symex_budgets(data: &[u8]) {
 /// of its modes and every joining rule are reached.
 #[cfg(feature = "evm-target")]
 pub fn fuzz_evm_decode_lift(data: &[u8]) {
-    use archsem_evm::{AnalysisLimits, EvmCode, EvmFork, EvmFunction};
+    use architectura::evm::{AnalysisLimits, EvmCode, EvmFork, EvmFunction};
 
     let Some((&selector, code)) = data.split_first() else {
         return;
@@ -1002,18 +1014,18 @@ pub fn fuzz_evm_decode_lift(data: &[u8]) {
         work_budget: if selector & 0x10 != 0 { 0 } else { 1 << 16 },
     };
     let function = EvmFunction::normalize_with_limits(&code, &limits);
-    let profile = archsem_evm::evm_profile();
+    let profile = architectura::evm::evm_profile();
     // `FUZZ_LIMITS` is sized for x86. EVM instructions are up to 33 bytes, a
     // jump-table step has 66 operands, and `EXP` unrolls 256 rounds, so the
     // EVM routes run under the standard limits a real lift uses.
-    let lift_limits = archsem_core::ResourceLimits::STANDARD;
+    let lift_limits = architectura_core::ResourceLimits::STANDARD;
     for insn in function.instructions() {
         let mut emitter = RtlEmitter::new();
         let mut state = NoState;
         let mut lift = LiftCtx {
             emitter: &mut emitter,
-            arch: &archsem_evm::EVM_MANIFEST,
-            mode: archsem_evm::EVM,
+            arch: &architectura::evm::EVM_MANIFEST,
+            mode: architectura::evm::EVM,
             profile,
             insn_va: insn.address(),
             next_va: insn.next_address(),
@@ -1021,7 +1033,7 @@ pub fn fuzz_evm_decode_lift(data: &[u8]) {
             binary_mode: BinaryMode::Image,
             arch_state: &mut state,
         };
-        match archsem_evm::lift_with_limits(&mut lift, insn, &lift_limits) {
+        match architectura::evm::lift_with_limits(&mut lift, insn, &lift_limits) {
             Ok(control) => validate_lifted_fragment(emitter, control),
             Err(error) => panic!(
                 "a normalized EVM instruction must lift: {} at 0x{:x}: {error}",
@@ -1030,7 +1042,7 @@ pub fn fuzz_evm_decode_lift(data: &[u8]) {
             ),
         }
     }
-    if let Err(error) = archsem_evm::lift_code_cfg_with(&code, &lift_limits, &limits) {
+    if let Err(error) = architectura::evm::lift_code_cfg_with(&code, &lift_limits, &limits) {
         panic!("EVM code must lift to a CFG: {error}");
     }
 }
@@ -1045,9 +1057,9 @@ pub fn fuzz_evm_decode_lift(data: &[u8]) {
 /// outcome (unbalanced stacks, bad targets), not a crash.
 #[cfg(feature = "cil-target")]
 pub fn fuzz_cil_decode_lift(data: &[u8]) {
-    use archsem_cil::{CilFunction, CilModule};
+    use architectura::cil::{CilFunction, CilModule};
 
-    static IMAGE: &[u8] = include_bytes!("../../archsem-cil/tests/fixtures/IlFeatures.dll");
+    static IMAGE: &[u8] = include_bytes!("../../architectura/tests/cil/fixtures/IlFeatures.dll");
     static MODULE: OnceLock<CilModule<'static>> = OnceLock::new();
     let module = MODULE.get_or_init(|| CilModule::parse(IMAGE).expect("the fixture parses"));
 
@@ -1061,9 +1073,9 @@ pub fn fuzz_cil_decode_lift(data: &[u8]) {
         return;
     };
     let mode = if data.len() % 2 == 0 {
-        archsem_cil::CIL64
+        architectura::cil::CIL64
     } else {
-        archsem_cil::CIL32
+        architectura::cil::CIL32
     };
     let Ok(mut body) = module.method_body(rid, mode) else {
         return;
@@ -1072,21 +1084,23 @@ pub fn fuzz_cil_decode_lift(data: &[u8]) {
     bytes.push(((code.len() as u8) << 2) | 0x2);
     bytes.extend_from_slice(code);
     let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-    let Ok(parsed) = archsem_cil::cildec::MethodBody::parse(leaked, body.body.code_rva) else {
+    let Ok(parsed) = architectura::cil::cildec::MethodBody::parse(leaked, body.body.code_rva)
+    else {
         return;
     };
     body.body = parsed;
     let Ok(function) = CilFunction::normalize(module, &body) else {
         return;
     };
-    let profile =
-        archsem_core::ModeProfile::flat(archsem_cil::pointer_bits(mode).expect("declared mode"));
+    let profile = architectura_core::ModeProfile::flat(
+        architectura::cil::pointer_bits(mode).expect("declared mode"),
+    );
     for insn in function.instructions() {
         let mut emitter = RtlEmitter::new();
         let mut state = NoState;
         let mut lift = LiftCtx {
             emitter: &mut emitter,
-            arch: &archsem_cil::CIL_MANIFEST,
+            arch: &architectura::cil::CIL_MANIFEST,
             mode,
             profile,
             insn_va: insn.address(),
@@ -1095,7 +1109,7 @@ pub fn fuzz_cil_decode_lift(data: &[u8]) {
             binary_mode: BinaryMode::Image,
             arch_state: &mut state,
         };
-        match archsem_cil::lift_with_limits(&mut lift, insn, &FUZZ_LIMITS) {
+        match architectura::cil::lift_with_limits(&mut lift, insn, &FUZZ_LIMITS) {
             Ok(control) => validate_lifted_fragment(emitter, control),
             Err(error) => panic!(
                 "a normalized CIL instruction must lift: {} at IL_{:04x}: {error}",
@@ -1148,8 +1162,8 @@ mod tests {
                 .collect();
             fuzz_function_passes(&input);
             let mut function = generated_function(&input);
-            let arch = &archsem_x86::X86_MANIFEST;
-            let config = archsem_ir::ExpressionForwardConfig::strict();
+            let arch = &architectura::x86::X86_MANIFEST;
+            let config = architectura::ir::ExpressionForwardConfig::strict();
             rewrites += function
                 .forward_pure_register_expressions(arch, &config)
                 .map_or(0, |stats| stats.register_reads_replaced);

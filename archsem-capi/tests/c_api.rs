@@ -1391,7 +1391,7 @@ fn arm64_frint_forms_expose_integer_values_ordered_traces_and_sticky_writes() {
 fn arm64_fp_mask_comparisons_expose_all_shapes_ordered_traces_and_parent_writes() {
     // Independently assembled H/S/D, scalar/short/full vectors and zero forms.
     mod forms {
-        include!("../../archsem-lang/tests/fixtures/arm64_fp_mask_compare_forms.rs");
+        include!("../../architectura-lang/tests/fixtures/arm64_fp_mask_compare_forms.rs");
         pub fn all() -> &'static [(usize, u16, Option<u16>, bool, u32)] {
             FORMS
         }
@@ -1499,7 +1499,7 @@ fn arm64_fp_sign_operations_expose_only_bit_graphs_and_guest_controls() {
 #[test]
 fn arm64_fp_minmax_exposes_integer_results_sme_underflow_queries_and_ordered_trace() {
     mod forms {
-        include!("../../archsem-lang/tests/fixtures/arm64_fp_minmax_forms.rs");
+        include!("../../architectura-lang/tests/fixtures/arm64_fp_minmax_forms.rs");
         pub fn all() -> &'static [(usize, u16, Option<u16>, bool, u32)] {
             FORMS
         }
@@ -1567,7 +1567,7 @@ fn arm64_fp_minmax_exposes_integer_results_sme_underflow_queries_and_ordered_tra
 #[test]
 fn arm64_fp_minmax_reduce_exposes_integer_results_sme_underflow_queries_and_ordered_trace() {
     mod forms {
-        include!("../../archsem-lang/tests/fixtures/arm64_fp_minmax_reduce_forms.rs");
+        include!("../../architectura-lang/tests/fixtures/arm64_fp_minmax_reduce_forms.rs");
         pub fn all() -> &'static [(usize, u16, u16, bool, u32)] {
             FORMS
         }

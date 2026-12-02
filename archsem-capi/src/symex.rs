@@ -165,20 +165,20 @@ mod imp {
     use std::ptr;
     use std::sync::OnceLock;
 
-    use archsem_core::{
-        AddrSpace, AddressableUnitWidth, BinOp, MemoryAccessRequest, MemoryEndian, RegisterDesc,
-        ReservationAction, TransferMask,
-    };
-    use archsem_ir::{ParentReg, SsaTarget};
-    use archsem_symex::{
+    use architectura::ir::{ParentReg, SsaTarget};
+    use architectura::symex::{
         build_symbolic_program, execute_with_context, ExecutionConfig, ExecutionContext, ExprArena,
         ExprId, ExprView, MemoryLoad, MemoryLoadDecision, MemoryPolicy, MemoryStore,
         MemoryStoreDecision, PathExit, PolicyError, SymbolicProgram, SymbolicStateDelta,
         UnsupportedCallPolicy, UnsupportedEffectPolicy, UnsupportedIntrinsicPolicy,
         UnsupportedMemoryPolicy,
     };
-    use archsem_symex::{
+    use architectura::symex::{
         CallDecision, CallPolicy, IntrinsicCall, IntrinsicDecision, IntrinsicPolicy, SummaryCall,
+    };
+    use architectura_core::{
+        AddrSpace, AddressableUnitWidth, BinOp, MemoryAccessRequest, MemoryEndian, RegisterDesc,
+        ReservationAction, TransferMask,
     };
 
     use crate::abi::{self, NO_VALUE};
@@ -710,7 +710,7 @@ mod imp {
                 detail: ptr::null(),
             };
             let target = |record: &mut abi::SymPath,
-                          target: &archsem_symex::SymbolicTarget,
+                          target: &architectura::symex::SymbolicTarget,
                           builder: &mut Builder<'_>| {
                 match target {
                     SsaTarget::Direct { va, .. } => {
@@ -757,7 +757,7 @@ mod imp {
                 }
                 // A call the executor did not cross (no call policy): the
                 // path ends at the call, with its state there.
-                PathExit::Unsupported(archsem_symex::UnsupportedReason::Call {
+                PathExit::Unsupported(architectura::symex::UnsupportedReason::Call {
                     target: to,
                     ..
                 }) => {
@@ -765,7 +765,9 @@ mod imp {
                     target(&mut record, to, &mut builder);
                     Some("the call was not crossed (no call policy)".to_string())
                 }
-                PathExit::Unsupported(archsem_symex::UnsupportedReason::Requirement { reason }) => {
+                PathExit::Unsupported(architectura::symex::UnsupportedReason::Requirement {
+                    reason,
+                }) => {
                     record.exit = abi::PATH_REQUIREMENT;
                     Some((*reason).to_string())
                 }
@@ -828,7 +830,7 @@ mod imp {
         intrinsics: Option<HavocIntrinsics>,
         calls: Option<HavocCalls>,
         bindings: &HashMap<ExprId, ExprId>,
-    ) -> archsem_symex::ExecutionReport {
+    ) -> architectura::symex::ExecutionReport {
         match intrinsics {
             Some(intrinsics) => explore_calls(program, config, memory, intrinsics, calls, bindings),
             None => explore_calls(
@@ -849,7 +851,7 @@ mod imp {
         intrinsics: I,
         calls: Option<HavocCalls>,
         bindings: &HashMap<ExprId, ExprId>,
-    ) -> archsem_symex::ExecutionReport {
+    ) -> architectura::symex::ExecutionReport {
         match calls {
             Some(calls) => {
                 let context = ExecutionContext::new(
@@ -905,7 +907,7 @@ mod imp {
             };
             if !matches!(
                 call.summary.memory,
-                archsem_ir::CallMemoryEffect::None | archsem_ir::CallMemoryEffect::Read
+                architectura::ir::CallMemoryEffect::None | architectura::ir::CallMemoryEffect::Read
             ) {
                 M::clobber(memory_state);
             }
@@ -951,12 +953,18 @@ mod imp {
         ) -> Result<IntrinsicDecision, PolicyError> {
             let descriptor = call.descriptor;
             let effect_free = descriptor.registers.is_empty()
-                && matches!(descriptor.memory, archsem_core::OpaqueMemoryBehavior::None)
+                && matches!(
+                    descriptor.memory,
+                    architectura_core::OpaqueMemoryBehavior::None
+                )
                 && (self.assume_no_faults
-                    || matches!(descriptor.faults, archsem_core::OpaqueFaultBehavior::None))
+                    || matches!(
+                        descriptor.faults,
+                        architectura_core::OpaqueFaultBehavior::None
+                    ))
                 && matches!(
                     descriptor.control,
-                    archsem_core::OpaqueControlBehavior::FallThrough
+                    architectura_core::OpaqueControlBehavior::FallThrough
                 );
             if !effect_free {
                 return Ok(IntrinsicDecision::Unsupported);
@@ -979,11 +987,12 @@ mod imp {
     /// Each register's initial symbol: the prologue's edge arguments.
     fn prologue_arguments(program: &SymbolicProgram) -> BTreeMap<ParentReg, ExprId> {
         match program
-            .block(archsem_symex::SymbolicBlockId::Prologue)
+            .block(architectura::symex::SymbolicBlockId::Prologue)
             .map(|block| &block.terminator)
         {
-            Some(archsem_symex::SymbolicTerminator::Jump(SsaTarget::Block {
-                arguments, ..
+            Some(architectura::symex::SymbolicTerminator::Jump(SsaTarget::Block {
+                arguments,
+                ..
             })) => arguments
                 .assignments
                 .iter()
@@ -997,7 +1006,7 @@ mod imp {
     /// are exactly the initial register symbols.
     fn bind_registers(
         program: &mut SymbolicProgram,
-        manifest: &archsem_core::ArchManifest,
+        manifest: &architectura_core::ArchManifest,
         values: &[abi::SymRegisterValue],
         bindings: &mut HashMap<ExprId, ExprId>,
     ) -> Result<(), Failure> {
@@ -1013,7 +1022,7 @@ mod imp {
             let desc = platform
                 .register_by_name(&name)
                 .map_err(|message| crate::invalid(&message))?;
-            let parent = archsem_ir::register_view(desc, &manifest.register_file).parent;
+            let parent = architectura::ir::register_view(desc, &manifest.register_file).parent;
             if desc.id.offset != 0 || parent.bits != desc.bits || parent.id != desc.id {
                 return Err(crate::invalid(&format!(
                     "bind the full register, not the {name:?} slice"

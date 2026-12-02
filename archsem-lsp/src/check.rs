@@ -5,7 +5,7 @@
 //! what `archsemc check` would reject. That compiler is a *batch* tool, and two
 //! of its properties make it unsuitable to call in-process on every keystroke:
 //!
-//! * `archsem_lang::lower` leaks the op arrays of every program it builds into
+//! * `architectura_lang::lower` leaks the op arrays of every program it builds into
 //!   process-lifetime storage (`Box::leak`), which is correct for a one-shot CLI
 //!   and unbounded growth for a server that recompiles a buffer for hours.
 //! * A batch compiler is allowed to panic on input no author would write; a
@@ -157,9 +157,9 @@ pub fn run_check_mode(name: &str) -> i32 {
 /// `name` is the buffer's file path when it has one: its `import`s resolve
 /// relative to it, against the files on disk.
 fn compile_to_result(name: &str, source: &str) -> CheckResult {
-    let loader = archsem_lang::FileLoader::new(name, std::path::Path::new(name));
-    let registers = archsem_lang::RegisterEnv::new();
-    match archsem_lang::compile_with_loader(name, source, &registers, &loader) {
+    let loader = architectura_lang::FileLoader::new(name, std::path::Path::new(name));
+    let registers = architectura_lang::RegisterEnv::new();
+    match architectura_lang::compile_with_loader(name, source, &registers, &loader) {
         Ok(unit) => CheckResult {
             ok: true,
             module: unit.module.clone(),

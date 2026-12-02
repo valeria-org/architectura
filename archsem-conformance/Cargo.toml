@@ -1,26 +1,22 @@
 [package]
 name = "archsem-conformance"
 version = "0.1.0"
-description = "Shared executable semantic corpus and VM harness for archsem component conformance"
+description = "Shared executable semantic corpus and VM harness for Architectura component conformance"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
-keywords.workspace = true
-categories.workspace = true
 publish = false
 readme = "README.md"
-documentation = "https://docs.rs/archsem-conformance"
 
 [dependencies]
-archsem-core = { workspace = true, features = ["serde"] }
-archsem-x86.workspace = true
+architectura-core = { workspace = true, features = ["serde"] }
+architectura = { path = "../architectura", default-features = false, features = ["x86-semantics"] }
 serde.workspace = true
 serde_json.workspace = true
 ron.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
-archsem-ref.workspace = true
-archsem-x86 = { workspace = true, features = ["iced"] }
+architectura = { workspace = true, features = ["reference", "x86"] }

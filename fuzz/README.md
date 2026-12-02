@@ -1,16 +1,16 @@
-# archsem fuzz targets
+# Architectura fuzz targets
 
 These bounded, public-API harnesses cover the trust boundaries named in the
 release roadmap:
 
-- Asem source compilation, from text to verified `SemProgram`s;
-- semantic-program construction, canonical verification, and interpretation;
+- Asem source compilation (`architectura-lang`), from text to verified `SemProgram`s;
+- semantic-program construction, canonical verification, and interpretation (`architectura-core`);
 - owned JSON/RON program and decode-table admission;
-- x86 byte and AArch64 word decode-to-lift paths;
-- neutral RTL validation, optimization, and directed simplification;
+- x86 byte and AArch64 word decode-to-lift paths (`architectura`);
+- neutral RTL validation, optimization, and directed simplification (`architectura::ir` / `architectura::simplify`);
 - register expression forwarding, register constant propagation, and constant
   control-flow folding over multi-block functions; and
-- symbolic-execution resource budgets.
+- symbolic-execution resource budgets (`architectura::symex`).
 
 Install `cargo-fuzz`, then run a target from the repository root, for example:
 
@@ -39,7 +39,7 @@ What is suppressed is iced-x86 deserializing its opcode handler tables once into
 a `lazy_static` it never drops — 12 allocations, 552 bytes, reached from
 `Decoder::try_with_ip`, so any target that decodes at all allocates them. It is
 constant, not growth: the same 12 allocations appear after 20 executions and
-after 722,502. Detection stays *on*, so a real leak in `archsem-*` still ends
+after 722,502. Detection stays *on*, so a real leak in `architectura*` still ends
 the run.
 
 Note that this is the opposite call from `asem_compile` below, and deliberately
@@ -66,7 +66,7 @@ on the first valid unit.
 
 The `transform-check` feature checks every rewrite the `rtl_optimize` target and
 the decode-and-lift targets make: the neutral optimizer's and the directed
-simplifier's (see `archsem_symex::check_fragment_transform`). A rewrite bitwright
+simplifier's (see `architectura::symex::check_fragment_transform`). A rewrite bitwright
 refutes, one that changes a value or where it is invalid, ends the run; one it
 cannot decide passes. It costs a translation and a proof per rewritten value, so
 it is off unless asked for:
@@ -76,7 +76,7 @@ cargo fuzz run --fuzz-dir fuzz rtl_optimize --features transform-check
 ```
 
 With the feature, the `function_passes` target also checks the function passes
-it runs (see `archsem_symex::check_function_transform`): each block must compute
+it runs (see `architectura::symex::check_function_transform`): each block must compute
 the paired values, end with the same registers, and leave for the same
 successor.
 
@@ -106,10 +106,10 @@ regenerated rather than committed; only findings are kept in the corpus.
 `asem_compile` seeds from the real semantics:
 
 ```text
-cp archsem-x86/semantics/*.asem archsem-arm64/semantics/*.asem fuzz/corpus/asem_compile/
+cp architectura/semantics/x86/*.asem architectura/semantics/arm64/*.asem fuzz/corpus/asem_compile/
 ```
 
-Every harness caps input-derived work before invoking archsem. Rejection is a
+Every harness caps input-derived work before invoking Architectura. Rejection is a
 valid result; a panic, accepted malformed artifact, invalid successful RTL, or
 budget escape is a finding. Minimized findings belong in
 `fuzz/corpus/<target>/` and in the matching normal regression suite.

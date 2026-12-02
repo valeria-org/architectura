@@ -22,14 +22,14 @@
 //! `--source-label` names the source in the provenance banner (default: the
 //! file name):
 //! ```text
-//! archsemc build --emit rust --source-label archsem-arm64/semantics/<n>.asem \
-//!   --out <out.rs> --write archsem-arm64/semantics/<n>.asem
+//! archsemc build --emit rust --source-label architectura/semantics/arm64/<n>.asem \
+//!   --out <out.rs> --write architectura/semantics/arm64/<n>.asem
 //! ```
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use archsem_lang::{emit, package, schematic};
+use architectura_lang::{emit, package, schematic};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -121,8 +121,12 @@ fn command_check(args: &[String]) -> Result<(), String> {
     }
     let file = input.ok_or_else(|| "expected a source file".to_string())?;
     let (name, source) = read_source(&file)?;
-    match compile_source_with_options(&file, &name, &source, archsem_lang::CompileOptions { lint })
-    {
+    match compile_source_with_options(
+        &file,
+        &name,
+        &source,
+        architectura_lang::CompileOptions { lint },
+    ) {
         Ok(unit) => {
             println!(
                 "ok: {} — {} program(s) verified in module `{}`",
@@ -283,16 +287,20 @@ fn command_build(args: &[String]) -> Result<(), String> {
     let file = input.ok_or_else(|| "build: expected a source file".to_string())?;
     let path = PathBuf::from(&file);
     let (name, source) = read_source(&path)?;
-    let unit =
-        compile_source_with_options(&path, &name, &source, archsem_lang::CompileOptions { lint })
-            .map_err(|diagnostics| diagnostics.render())?;
+    let unit = compile_source_with_options(
+        &path,
+        &name,
+        &source,
+        architectura_lang::CompileOptions { lint },
+    )
+    .map_err(|diagnostics| diagnostics.render())?;
 
     if emit_kind == "asemc" {
         return emit_asemc(&name, &unit, &sink, out.as_deref());
     }
 
     // The provenance banner names the source as given by `--source-label`
-    // (e.g. repo-relative `archsem-arm64/semantics/<n>.asem`), else by its
+    // (e.g. repo-relative `architectura/semantics/arm64/<n>.asem`), else by its
     // file name.
     let label = source_label.as_deref().unwrap_or(&name);
     let module = emit::render_module(label, &unit).map_err(|error| error.to_string())?;
@@ -344,7 +352,7 @@ fn command_build(args: &[String]) -> Result<(), String> {
 /// Emit a `.asemc` package (a portable, re-verifiable artifact) for the unit.
 fn emit_asemc(
     name: &str,
-    unit: &archsem_lang::CompiledUnit,
+    unit: &architectura_lang::CompiledUnit,
     sink: &BuildSink,
     out: Option<&Path>,
 ) -> Result<(), String> {
@@ -391,21 +399,26 @@ fn compile_source(
     path: &Path,
     name: &str,
     source: &str,
-) -> Result<archsem_lang::CompiledUnit, archsem_lang::Diagnostics> {
-    compile_source_with_options(path, name, source, archsem_lang::CompileOptions::default())
+) -> Result<architectura_lang::CompiledUnit, architectura_lang::Diagnostics> {
+    compile_source_with_options(
+        path,
+        name,
+        source,
+        architectura_lang::CompileOptions::default(),
+    )
 }
 
 fn compile_source_with_options(
     path: &Path,
     name: &str,
     source: &str,
-    options: archsem_lang::CompileOptions,
-) -> Result<archsem_lang::CompiledUnit, archsem_lang::Diagnostics> {
-    archsem_lang::compile_with_options(
+    options: architectura_lang::CompileOptions,
+) -> Result<architectura_lang::CompiledUnit, architectura_lang::Diagnostics> {
+    architectura_lang::compile_with_options(
         name,
         source,
-        &archsem_lang::RegisterEnv::new(),
-        &archsem_lang::FileLoader::new(name, path),
+        &architectura_lang::RegisterEnv::new(),
+        &architectura_lang::FileLoader::new(name, path),
         options,
     )
 }
@@ -472,7 +485,7 @@ fn command_schematic(args: &[String]) -> Result<(), String> {
     let unit = compile_source(&path, &name, &source).map_err(|diagnostics| diagnostics.render())?;
     let naming = schematic::Naming::for_unit(&unit);
 
-    let programs: Vec<&archsem_lang::CompiledProgram> = unit
+    let programs: Vec<&architectura_lang::CompiledProgram> = unit
         .programs
         .iter()
         .filter(|program| match &selected {

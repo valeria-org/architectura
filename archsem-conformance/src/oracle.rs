@@ -9,7 +9,7 @@
 
 use std::fmt;
 
-use archsem_core::{
+use architectura_core::{
     checked_cost, LimitExceeded, ResourceKind, ResourceLimits, SchemaVersion,
     CORE_CANONICAL_WIRE_REVISION,
 };

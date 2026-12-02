@@ -6,7 +6,7 @@
 - **Header-only C++17 wrapper:** `archsem-capi/include/archsem.hpp`
 - **CMake target:** `archsem::archsem`
 
-`archsem-capi` links `archsem-x86` (`iced`), `archsem-arm64` (`farm64`), `archsem-evm`, `archsem-cil`, `archsem-wasm`, `archsem-lua`, and `archsem-ref` (`arm64-guest`) into a single native library (`libarchsem` / `archsem.lib` / `archsem.dll`).
+`archsem-capi` links `architectura` (with `x86`, `arm64`, `arm64-guest`, `evm`, `cil`, `wasm`, `lua`, `ir`, `simplify`, `record`, and `reference`) into a single native library (`libarchsem` / `archsem.lib` / `archsem.dll`).
 
 ## Building with CMake
 

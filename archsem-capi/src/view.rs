@@ -11,16 +11,16 @@ use std::fmt::Write as _;
 use std::ptr;
 use std::sync::OnceLock;
 
-use archsem_core::{
+use architectura::ir::{
+    BasicBlock, CfgTarget, Completion, ConvertKind, Fragment, Function, Node, Terminator, ValueId,
+};
+use architectura::record::ActionRecorder;
+use architectura_core::{
     AddrSpace, AtomicOp, BinOp, CmpOp, ControlDestination, ControlGuard, ControlSuccessor,
     ControlSuccessorRole, ControlTarget, ControlTransferInner, ControlTransferKind,
     DecodeTransitionIntent, FpOp, MayFaultPolicy, MemoryAccessRequest, MemoryEndian, RegisterDesc,
     RegisterRole, RegisterWritePolicy, SemanticControl, UnOp,
 };
-use archsem_ir::{
-    BasicBlock, CfgTarget, Completion, ConvertKind, Fragment, Function, Node, Terminator, ValueId,
-};
-use archsem_record::ActionRecorder;
 
 use crate::abi::{self, ValueIndex, NO_VALUE};
 use crate::lift::{InsnMeta, LiftedFunction, LiftedInstruction};
@@ -79,7 +79,7 @@ pub struct FragmentView {
     /// Typed per-node records, computed on first use.
     details: OnceLock<crate::details::NodeDetails>,
     records: OnceLock<crate::records::NodeRecords>,
-    program: Option<&'static archsem_core::SemProgram>,
+    program: Option<&'static architectura_core::SemProgram>,
     semantics: OnceLock<CString>,
     info: abi::FragmentInfo,
     nodes: Box<[abi::Node]>,
@@ -226,7 +226,7 @@ impl FragmentView {
         self.semantics
             .get_or_init(|| {
                 let text = self.program.map_or_else(String::new, |program| {
-                    archsem_core::display_sem_program(program).to_string()
+                    architectura_core::display_sem_program(program).to_string()
                 });
                 CString::new(text.replace('\0', "\u{FFFD}")).expect("NULs were replaced")
             })
@@ -592,9 +592,11 @@ fn memory(request: &MemoryAccessRequest, strings: &mut Strings) -> abi::Memory {
             _ => abi::ENDIAN_OTHER,
         },
         privilege: match request.privilege {
-            archsem_core::MemoryPrivilegePolicy::Current => abi::MEMORY_PRIVILEGE_CURRENT,
-            archsem_core::MemoryPrivilegePolicy::Unprivileged => abi::MEMORY_PRIVILEGE_UNPRIVILEGED,
-            archsem_core::MemoryPrivilegePolicy::Unknown => abi::MEMORY_PRIVILEGE_UNKNOWN,
+            architectura_core::MemoryPrivilegePolicy::Current => abi::MEMORY_PRIVILEGE_CURRENT,
+            architectura_core::MemoryPrivilegePolicy::Unprivileged => {
+                abi::MEMORY_PRIVILEGE_UNPRIVILEGED
+            }
+            architectura_core::MemoryPrivilegePolicy::Unknown => abi::MEMORY_PRIVILEGE_UNKNOWN,
             _ => abi::MEMORY_PRIVILEGE_OTHER,
         },
         reserved: [0; 6],
@@ -665,9 +667,12 @@ pub(crate) fn cmp_code(op: CmpOp) -> u32 {
     }
 }
 
-fn fp_unary_name(kind: archsem_ir::FpUnaryKind, round: Option<archsem_core::RoundMode>) -> String {
-    use archsem_core::{FpUnOp, RoundMode};
-    use archsem_ir::FpUnaryKind;
+fn fp_unary_name(
+    kind: architectura::ir::FpUnaryKind,
+    round: Option<architectura_core::RoundMode>,
+) -> String {
+    use architectura::ir::FpUnaryKind;
+    use architectura_core::{FpUnOp, RoundMode};
     let (name, default) = match kind {
         FpUnaryKind::Unary(op) => (
             match op {
@@ -749,7 +754,9 @@ fn atomic_code(op: AtomicOp) -> u32 {
 
 // ─── instruction-terminal control ────────────────────────────────────────
 
-pub(crate) fn control_kind<V, T, C, R>(control: &archsem_core::ControlTransfer<V, T, C, R>) -> u32 {
+pub(crate) fn control_kind<V, T, C, R>(
+    control: &architectura_core::ControlTransfer<V, T, C, R>,
+) -> u32 {
     match control.kind() {
         ControlTransferKind::Fallthrough => abi::CONTROL_FALLTHROUGH,
         ControlTransferKind::Jump => abi::CONTROL_JUMP,
@@ -1096,7 +1103,7 @@ pub struct FunctionView {
     /// The lifted function and its architecture, for analyses that consume
     /// the whole function (symbolic execution).
     #[allow(dead_code)]
-    pub(crate) source: (Function, &'static archsem_core::ArchManifest),
+    pub(crate) source: (Function, &'static architectura_core::ArchManifest),
     #[allow(dead_code)]
     pub(crate) namer: Namer,
     #[allow(dead_code)]
@@ -1224,7 +1231,7 @@ impl FunctionView {
     }
 }
 
-fn block_value(value: Option<&archsem_ir::BlockValue>) -> abi::BlockValue {
+fn block_value(value: Option<&architectura::ir::BlockValue>) -> abi::BlockValue {
     value.map_or(abi::BlockValue::NONE, |value| abi::BlockValue {
         fragment: count(value.fragment),
         value: value.value.0,
@@ -1351,8 +1358,8 @@ fn flatten_terminator(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use archsem_core::{ControlEffect, IrEmitter};
-    use archsem_ir::RtlEmitter;
+    use architectura::ir::RtlEmitter;
+    use architectura_core::{ControlEffect, IrEmitter};
 
     fn request(bits: u16) -> MemoryAccessRequest {
         MemoryAccessRequest::new(AddrSpace::Data, 64, bits, 8, MemoryEndian::Little)
@@ -1410,13 +1417,13 @@ mod tests {
 #[cfg(test)]
 mod guarded_register_tests {
     use super::*;
-    use archsem_core::{ControlEffect, IrEmitter};
-    use archsem_ir::RtlEmitter;
+    use architectura::ir::RtlEmitter;
+    use architectura_core::{ControlEffect, IrEmitter};
 
     #[test]
     fn clear_reservation_exports_appended_node_kind_and_exact_monitor_without_memory() {
         let mut emitter = RtlEmitter::new();
-        emitter.clear_reservation(archsem_core::ReservationId(u32::MAX));
+        emitter.clear_reservation(architectura_core::ReservationId(u32::MAX));
         let view = FragmentView::build(
             |_| "unused".to_string(),
             None,
@@ -1438,7 +1445,7 @@ mod guarded_register_tests {
     #[test]
     fn guarded_node_exports_value_then_one_bit_predicate_without_changing_layout() {
         let mut emitter = RtlEmitter::new();
-        let reg = archsem_arm64::regmap::gpr(0, 64);
+        let reg = architectura::arm64::regmap::gpr(0, 64);
         let value = emitter.imm(7, 64);
         let predicate = emitter.imm(0, 1);
         emitter.write_reg_cond_with_policy(reg, value, predicate, RegisterWritePolicy::ZeroUpper);

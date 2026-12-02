@@ -6,7 +6,8 @@
 //! Every pointer they hold points into storage this struct owns and never
 //! moves: boxed slices and interned C strings.
 
-use archsem_core::{
+use architectura::ir::{Fragment, Node, ValueId};
+use architectura_core::{
     AddrSpace, AlignmentUnit, AtomicDomain, AtomicScope, Atomicity, ChoiceDomainRef, ChoiceKind,
     ChoiceScope, FalseGuardEffect, FalseLoadValue, FaultClass, FaultTrigger, FenceAccess,
     FenceCompletion, FenceDomain, FenceKind, FenceRequest, FenceScope, GuardPolicy, MayFaultPolicy,
@@ -16,7 +17,6 @@ use archsem_core::{
     OpaqueRegisterEffectKind, OpaqueRegisterTarget, OpaqueValueRef, RegisterDesc,
     RegisterWritePolicy, ReservationAction, TransferMask,
 };
-use archsem_ir::{Fragment, Node, ValueId};
 
 use crate::abi::{self, ValueIndex, NO_VALUE};
 use crate::names::Namer;
@@ -166,7 +166,7 @@ impl NodeRecords {
         }
     }
 
-    fn choice_info(&mut self, spec: &archsem_core::ChoiceSpec) -> abi::ChoiceInfo {
+    fn choice_info(&mut self, spec: &architectura_core::ChoiceSpec) -> abi::ChoiceInfo {
         let request = &spec.request;
         let bits = request.bits;
         let limbs = usize::from(bits).div_ceil(64).max(1);

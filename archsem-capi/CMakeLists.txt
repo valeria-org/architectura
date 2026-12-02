@@ -116,7 +116,7 @@ if(ARCHSEM_BUILD_EXAMPLES)
     target_link_libraries(archsem-emulate PRIVATE archsem::archsem)
     add_executable(archsem-smoke tests/cpp/smoke.cpp)
     target_compile_definitions(archsem-smoke PRIVATE
-        ARCHSEM_CIL_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/../archsem-cil/tests/fixtures/Features.dll")
+        ARCHSEM_CIL_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/../architectura/tests/cil/fixtures/Features.dll")
     target_link_libraries(archsem-smoke PRIVATE archsem::archsem Threads::Threads)
 
     add_test(NAME archsem.smoke COMMAND archsem-smoke)

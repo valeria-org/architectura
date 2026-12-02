@@ -1,7 +1,7 @@
 //! The Asem language vocabulary, with a one-paragraph explanation per entry.
 //!
 //! This is the only hand-maintained catalog in the server. It exists because the
-//! compiler's keywords are *contextual* — `archsem_lang::lexer` emits every
+//! compiler's keywords are *contextual* — `architectura_lang::lexer` emits every
 //! keyword as a plain identifier and the parser recognizes it by position — so
 //! there is no table inside the compiler an editor could read. Entries are kept
 //! in step with `archsem-lang/ASEM_SPEC.md` and `archsem-lang/src/parser.rs`; the

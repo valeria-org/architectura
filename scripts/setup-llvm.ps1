@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Optional setup for building the archsem-llvm backend on Windows.
 
@@ -62,14 +62,14 @@ param(
 
     # ── The LLVM version llvm-sys expects ──
     $repo = Split-Path -Parent $PSScriptRoot
-    $manifest = Join-Path $repo 'archsem-llvm\Cargo.toml'
+    $manifest = Join-Path $repo 'architectura\Cargo.toml'
     $match = Select-String -Path $manifest -Pattern 'llvm-sys\s*=\s*\{[^}]*version\s*=\s*"(\d+)"' |
         Select-Object -First 1
     if (-not $match) { Stop-Setup "cannot find the llvm-sys version in $manifest" }
     $sysVersion = $match.Matches[0].Groups[1].Value       # e.g. 211 = LLVM 21.1
     $major = [string][math]::Floor([int]$sysVersion / 10)
     $prefixVar = "LLVM_SYS_${sysVersion}_PREFIX"
-    Write-Step "archsem-llvm uses llvm-sys $sysVersion (LLVM $major); prefix variable $prefixVar"
+    Write-Step "architectura (llvm feature) uses llvm-sys $sysVersion (LLVM $major); prefix variable $prefixVar"
 
     # ── Find the install ──
     # An explicit -Prefix is the only candidate; otherwise search.
@@ -203,5 +203,5 @@ param(
     Write-Host "  $prefixVar = $root"
     if ($shimNeeded) { Write-Host "  LIB          += $ShimDir" }
     Write-Host ''
-    Write-Host 'Ready in this session:  cargo +1.88.0 test --locked -p archsem-llvm'
+    Write-Host 'Ready in this session:  cargo +1.88.0 test --locked -p architectura --features llvm,x86,arm64 --test llvm_shared_conformance'
 }

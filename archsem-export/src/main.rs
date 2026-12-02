@@ -24,7 +24,7 @@ mod inspect;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use archsem_core::{
+use architectura_core::{
     infer_program_effects_for_insn, program_coverage_features, AddrSpace, ArchManifest,
     Architecture, ArchitectureProfileId, CanonicalEncode, CanonicalEncoder, Cond, CoverageLabel,
     FlowClass, InsnView, MemoryEventKind, MemoryView, OpaqueIntrinsic, OperandView, Pattern,
@@ -328,7 +328,7 @@ struct CoverageEntry {
     opaque_contract: Option<OpaqueIntrinsic>,
     disposition: ImplementationDisposition,
     label: CoverageLabel,
-    fidelity: archsem_core::SemanticFidelity,
+    fidelity: architectura_core::SemanticFidelity,
 }
 
 /// Major version of the coverage and profile-coverage report schemas.
@@ -459,19 +459,19 @@ enum CoverageError {
     DuplicateMnemonic(&'static str),
     InvalidProgram {
         mnemonic: &'static str,
-        source: archsem_core::VerifyErrors,
+        source: architectura_core::VerifyErrors,
     },
     InvalidFidelity {
         mnemonic: &'static str,
-        source: archsem_core::FidelityValidationError,
+        source: architectura_core::FidelityValidationError,
     },
     InvalidOpaque {
         mnemonic: &'static str,
-        source: archsem_core::OpaqueValidationError,
+        source: architectura_core::OpaqueValidationError,
     },
     InvalidCoverageLabel {
         mnemonic: &'static str,
-        source: archsem_core::CoverageLabelError,
+        source: architectura_core::CoverageLabelError,
     },
     InvalidModeledOpaqueBoundary {
         mnemonic: &'static str,
@@ -649,17 +649,17 @@ fn coverage(
             })?;
 
         match fidelity.coverage {
-            archsem_core::SemanticCoverage::Exact => counts.exact += 1,
-            archsem_core::SemanticCoverage::ConservativeOverapproximation => {
+            architectura_core::SemanticCoverage::Exact => counts.exact += 1,
+            architectura_core::SemanticCoverage::ConservativeOverapproximation => {
                 counts.conservative_overapproximation += 1;
             }
-            archsem_core::SemanticCoverage::Underapproximation => {
+            architectura_core::SemanticCoverage::Underapproximation => {
                 counts.underapproximation += 1;
             }
-            archsem_core::SemanticCoverage::MixedPartial => counts.mixed_partial += 1,
-            archsem_core::SemanticCoverage::OpaqueDataflow => counts.opaque_dataflow += 1,
-            archsem_core::SemanticCoverage::Unsupported => counts.unsupported += 1,
-            archsem_core::SemanticCoverage::Unknown => counts.unknown_fidelity += 1,
+            architectura_core::SemanticCoverage::MixedPartial => counts.mixed_partial += 1,
+            architectura_core::SemanticCoverage::OpaqueDataflow => counts.opaque_dataflow += 1,
+            architectura_core::SemanticCoverage::Unsupported => counts.unsupported += 1,
+            architectura_core::SemanticCoverage::Unknown => counts.unknown_fidelity += 1,
             _ => counts.unknown_fidelity += 1,
         }
         match disposition {
@@ -861,8 +861,8 @@ fn semantic_target<'report>(
 fn record_fidelity(report: &CoverageReport, entry: &DecoderCoverageEntry) -> SemanticFidelity {
     if entry.disposition == ImplementationDisposition::ExplicitUnsupported {
         return SemanticFidelity::unsupported(
-            archsem_core::ObservableFacets::NONE,
-            archsem_core::FidelityReasons::UNSUPPORTED_FORM,
+            architectura_core::ObservableFacets::NONE,
+            architectura_core::FidelityReasons::UNSUPPORTED_FORM,
         );
     }
     if let Some(target) = semantic_target(report, entry) {
@@ -870,16 +870,16 @@ fn record_fidelity(report: &CoverageReport, entry: &DecoderCoverageEntry) -> Sem
     }
     match entry.route {
         DecoderRoute::ControlFlowMetadata => SemanticFidelity::exact(
-            archsem_core::ObservableFacets::CONTROL,
-            archsem_core::DeterminismClass::Deterministic,
+            architectura_core::ObservableFacets::CONTROL,
+            architectura_core::DeterminismClass::Deterministic,
         )
         .with_evidence(ValidationEvidence::SPECIFICATION_REVIEW),
         DecoderRoute::Unsupported
         | DecoderRoute::NotAnInstruction
         | DecoderRoute::UndocumentedReservedEncoding
         | DecoderRoute::SemanticTable => SemanticFidelity::unsupported(
-            archsem_core::ObservableFacets::NONE,
-            archsem_core::FidelityReasons::UNSUPPORTED_FORM,
+            architectura_core::ObservableFacets::NONE,
+            architectura_core::FidelityReasons::UNSUPPORTED_FORM,
         ),
     }
 }
@@ -962,16 +962,16 @@ fn record_definition(
 
 fn arm64_scalable_form_program(
     forms: &[DecoderFormContract],
-) -> Option<&'static archsem_core::SemProgram> {
+) -> Option<&'static architectura_core::SemProgram> {
     let representative = forms.first()?.representative.as_deref()?;
     let word = u32::from_str_radix(representative.strip_prefix("0x")?, 16).ok()?;
     let bytes = word.to_le_bytes();
     let mut decoder = farm64::Decoder::new(&bytes, 0x1000, farm64::DecoderOptions::NONE);
     let decoded = decoder.decode();
-    archsem_arm64::scalable::program_for(&decoded)
+    architectura::arm64::scalable::program_for(&decoded)
 }
 
-fn program_body_fingerprint(program: &archsem_core::SemProgram) -> String {
+fn program_body_fingerprint(program: &architectura_core::SemProgram) -> String {
     const MAX_STATIC_PROGRAM_ENCODING: usize = 64 * 1024 * 1024;
     let mut encoder = CanonicalEncoder::new(MAX_STATIC_PROGRAM_ENCODING)
         .expect("static program encoding limit is nonzero");
@@ -1117,11 +1117,11 @@ fn build_semantic_records(
                         .flatten(),
                     fidelity: if form_rejected {
                         SemanticFidelity::unsupported(
-                            archsem_core::ObservableFacets::NONE,
-                            archsem_core::FidelityReasons::UNSUPPORTED_FORM,
+                            architectura_core::ObservableFacets::NONE,
+                            architectura_core::FidelityReasons::UNSUPPORTED_FORM,
                         )
                     } else if scalable_form {
-                        archsem_arm64::sve_integer::program_fidelity(
+                        architectura::arm64::sve_integer::program_fidelity(
                             arm64_scalable_form_program(&forms).unwrap(),
                         )
                     } else {
@@ -1169,8 +1169,8 @@ fn build_semantic_records(
                 candidate_semantic_mnemonic: None,
                 semantic_definition: None,
                 fidelity: SemanticFidelity::unsupported(
-                    archsem_core::ObservableFacets::NONE,
-                    archsem_core::FidelityReasons::UNSUPPORTED_FORM,
+                    architectura_core::ObservableFacets::NONE,
+                    architectura_core::FidelityReasons::UNSUPPORTED_FORM,
                 ),
                 required_evidence: ValidationEvidence::NONE,
                 reason: Some("encoding_inventory_requires_concrete_form"),
@@ -1253,7 +1253,7 @@ fn attach_profile_coverage(
     manifest: &'static ArchManifest,
 ) -> Result<(), CoverageError> {
     manifest
-        .validate_architecture_profiles(&archsem_core::ResourceLimits::STANDARD)
+        .validate_architecture_profiles(&architectura_core::ResourceLimits::STANDARD)
         .map_err(|source| CoverageError::DecoderContract {
             identity: format!("{} architecture profiles", manifest.name),
             reason: source.to_string(),
@@ -1306,9 +1306,9 @@ struct ContractInsn {
     operand_shifts: Vec<Option<u32>>,
     byte_len: usize,
     address: u64,
-    atomic_ordering: archsem_core::MemoryOrdering,
-    compare_exchange_failure_ordering: archsem_core::CompareExchangeFailureOrdering,
-    fence_request: Option<archsem_core::FenceRequest>,
+    atomic_ordering: architectura_core::MemoryOrdering,
+    compare_exchange_failure_ordering: architectura_core::CompareExchangeFailureOrdering,
+    fence_request: Option<architectura_core::FenceRequest>,
 }
 
 impl InsnView for ContractInsn {
@@ -1360,15 +1360,17 @@ impl InsnView for ContractInsn {
         self.operand_shifts.get(index).copied().flatten()
     }
 
-    fn atomic_ordering(&self) -> archsem_core::MemoryOrdering {
+    fn atomic_ordering(&self) -> architectura_core::MemoryOrdering {
         self.atomic_ordering
     }
 
-    fn compare_exchange_failure_ordering(&self) -> archsem_core::CompareExchangeFailureOrdering {
+    fn compare_exchange_failure_ordering(
+        &self,
+    ) -> architectura_core::CompareExchangeFailureOrdering {
         self.compare_exchange_failure_ordering
     }
 
-    fn fence_request(&self) -> Option<archsem_core::FenceRequest> {
+    fn fence_request(&self) -> Option<architectura_core::FenceRequest> {
         self.fence_request
     }
 }
@@ -1411,7 +1413,7 @@ fn contract_operand_view(index: usize, operand: &ContractOperand) -> OperandView
             OperandView::Register(contract_register(index, operand.bits))
         }
         ContractOperandKind::Immediate => OperandView::Immediate(
-            archsem_core::DecodedImmediate::try_from_u64(0, operand.bits)
+            architectura_core::DecodedImmediate::try_from_u64(0, operand.bits)
                 .expect("decoder contract immediate width is valid"),
         ),
         ContractOperandKind::Memory => OperandView::Memory(MemoryView {
@@ -1433,7 +1435,7 @@ fn contract_operand_view(index: usize, operand: &ContractOperand) -> OperandView
                 .collect(),
         ),
         ContractOperandKind::SystemRegister => OperandView::SystemRegister(
-            archsem_core::SystemRegisterSelector::try_new(
+            architectura_core::SystemRegisterSelector::try_new(
                 Architecture(u16::from(CONTRACT_ARCH)),
                 0,
                 operand.bits,
@@ -1487,9 +1489,9 @@ fn synthetic_contract_insn(
         operand_shifts: vec![None; form.operands.len()],
         byte_len: 1,
         address: 0x1000,
-        atomic_ordering: archsem_core::MemoryOrdering::SequentiallyConsistent,
+        atomic_ordering: architectura_core::MemoryOrdering::SequentiallyConsistent,
         compare_exchange_failure_ordering:
-            archsem_core::CompareExchangeFailureOrdering::SameAsEvent,
+            architectura_core::CompareExchangeFailureOrdering::SameAsEvent,
         fence_request: None,
     }
 }
@@ -1506,7 +1508,7 @@ fn validate_decoder_form(
     // An MMX register operand is decoded in the MMX bank, which the program's
     // x87-aliased (rebased) register access requires of it.
     if identity.contains("mm") {
-        for (operand, register) in archsem_x86::decode::mmx_operand_registers(identity)
+        for (operand, register) in architectura::x86::decode::mmx_operand_registers(identity)
             .into_iter()
             .enumerate()
         {
@@ -1577,7 +1579,7 @@ fn infer_contract_operand_roles(
             }
             _ => continue,
         };
-        let always = effect.certainty == archsem_core::EffectCertainty::Always;
+        let always = effect.certainty == architectura_core::EffectCertainty::Always;
         match effect.kind {
             ProgramRegisterEffectKind::Read | ProgramRegisterEffectKind::Preserved => {
                 roles[index].read = true;
@@ -1602,7 +1604,7 @@ fn infer_contract_operand_roles(
             continue;
         };
         role.address = true;
-        let always = effect.certainty == archsem_core::EffectCertainty::Always;
+        let always = effect.certainty == architectura_core::EffectCertainty::Always;
         match effect.kind {
             MemoryEventKind::Read | MemoryEventKind::LoadExclusive => {
                 role.read = true;
@@ -1839,16 +1841,18 @@ fn validate_decoder_form_with_insn(
     Ok(form)
 }
 
-fn x86_operand_kind(kind: archsem_x86::decode::DecoderOperandKind) -> ContractOperandKind {
+fn x86_operand_kind(kind: architectura::x86::decode::DecoderOperandKind) -> ContractOperandKind {
     match kind {
-        archsem_x86::decode::DecoderOperandKind::Register => ContractOperandKind::Register,
-        archsem_x86::decode::DecoderOperandKind::Immediate => ContractOperandKind::Immediate,
-        archsem_x86::decode::DecoderOperandKind::Memory => ContractOperandKind::Memory,
+        architectura::x86::decode::DecoderOperandKind::Register => ContractOperandKind::Register,
+        architectura::x86::decode::DecoderOperandKind::Immediate => ContractOperandKind::Immediate,
+        architectura::x86::decode::DecoderOperandKind::Memory => ContractOperandKind::Memory,
     }
 }
 
-fn x86_operand_access(access: archsem_x86::decode::DecoderOperandAccess) -> ContractOperandAccess {
-    use archsem_x86::decode::DecoderOperandAccess as Access;
+fn x86_operand_access(
+    access: architectura::x86::decode::DecoderOperandAccess,
+) -> ContractOperandAccess {
+    use architectura::x86::decode::DecoderOperandAccess as Access;
     match access {
         Access::None => ContractOperandAccess::None,
         Access::Read => ContractOperandAccess::Read,
@@ -1862,7 +1866,7 @@ fn x86_operand_access(access: archsem_x86::decode::DecoderOperandAccess) -> Cont
 }
 
 fn x86_form_contracts(
-    decoded: &archsem_x86::decode::DecoderCatalogEntry,
+    decoded: &architectura::x86::decode::DecoderCatalogEntry,
     evidence: DecoderContractEvidence,
 ) -> Vec<DecoderFormContract> {
     decoded
@@ -1896,7 +1900,7 @@ fn x86_decoder_coverage(report: &CoverageReport) -> Result<DecoderCoverageReport
     let mut seen = BTreeSet::new();
     let mut reachable = vec![false; report.entries.len()];
     let mut entries = Vec::new();
-    for decoded in archsem_x86::decode::decoder_catalog() {
+    for decoded in architectura::x86::decode::decoder_catalog() {
         if !seen.insert(decoded.encoding.clone()) {
             return Err(CoverageError::DuplicateDecoderIdentity(decoded.encoding));
         }
@@ -1950,7 +1954,7 @@ fn x86_decoder_coverage(report: &CoverageReport) -> Result<DecoderCoverageReport
         } else if let Some(index) = decoded.semantic_index {
             let target = decoder_target(report, &decoded.encoding, index.get())?;
             reachable[usize::from(index.get())] = true;
-            let table_entry = &archsem_x86::X86_SEMANTICS[usize::from(index.get())];
+            let table_entry = &architectura::x86::X86_SEMANTICS[usize::from(index.get())];
             let has_predicate = decoded
                 .operand_profiles
                 .first()
@@ -2139,7 +2143,7 @@ fn normalized_arm64_contract_insn(insn: &dyn InsnView) -> ContractInsn {
 }
 
 fn arm64_form_contract(
-    decoded: &archsem_arm64::decode::DecoderFormCatalogEntry,
+    decoded: &architectura::arm64::decode::DecoderFormCatalogEntry,
     table_entry: &SemEntry,
     target: &CoverageEntry,
 ) -> Result<DecoderFormContract, CoverageError> {
@@ -2162,7 +2166,7 @@ fn arm64_form_contract(
             reason: None,
         });
     }
-    let Some(program) = archsem_arm64::scalable::program_for(decoded.insn.instruction())
+    let Some(program) = architectura::arm64::scalable::program_for(decoded.insn.instruction())
         .or(target.resolved_program)
     else {
         return Err(CoverageError::DecoderContract {
@@ -2235,7 +2239,7 @@ fn arm64_form_contract(
 }
 
 fn arm64_unsupported_form_contract(
-    decoded: &archsem_arm64::decode::DecoderFormCatalogEntry,
+    decoded: &architectura::arm64::decode::DecoderFormCatalogEntry,
 ) -> DecoderFormContract {
     let operands = (0..decoded.insn.operand_count())
         .map(|index| {
@@ -2268,7 +2272,7 @@ fn arm64_unsupported_form_contract(
 fn arm64_decoder_coverage(report: &CoverageReport) -> Result<DecoderCoverageReport, CoverageError> {
     const CONTROL_ONLY: &[&str] = &["B", "BC", "CBZ", "CBNZ", "TBZ", "TBNZ"];
 
-    let mnemonic_catalog = archsem_arm64::decode::decoder_mnemonic_catalog();
+    let mnemonic_catalog = architectura::arm64::decode::decoder_mnemonic_catalog();
     if mnemonic_catalog
         .first()
         .is_none_or(|entry| !entry.mnemonic.is_empty())
@@ -2295,7 +2299,7 @@ fn arm64_decoder_coverage(report: &CoverageReport) -> Result<DecoderCoverageRepo
         mnemonic_routes.insert(decoded.mnemonic.clone(), decoded.semantic_index);
     }
 
-    let code_catalog = archsem_arm64::decode::decoder_code_catalog();
+    let code_catalog = architectura::arm64::decode::decoder_code_catalog();
     if code_catalog
         .first()
         .is_none_or(|entry| entry.encoding != "Invalid" || !entry.canonical_mnemonic.is_empty())
@@ -2354,7 +2358,7 @@ fn arm64_decoder_coverage(report: &CoverageReport) -> Result<DecoderCoverageRepo
     }
 
     let mut forms_by_mnemonic = BTreeMap::<String, Vec<_>>::new();
-    for form in archsem_arm64::decode::decoder_form_catalog().map_err(|source| {
+    for form in architectura::arm64::decode::decoder_form_catalog().map_err(|source| {
         CoverageError::DecoderContract {
             identity: "farm64 representative corpus".to_string(),
             reason: source.to_string(),
@@ -2395,12 +2399,12 @@ fn arm64_decoder_coverage(report: &CoverageReport) -> Result<DecoderCoverageRepo
             // with no Code identity and no observed decoded representative.
             // There is no executable form from which to infer a narrower
             // family, so retain it in the explicit unknown-extension selector.
-            profiles.push(archsem_arm64::ARM64_PROFILE_UNKNOWN_EXTENSION);
+            profiles.push(architectura::arm64::ARM64_PROFILE_UNKNOWN_EXTENSION);
         }
         let entry = if let Some(index) = decoded.semantic_index {
             let target = decoder_target(report, &decoded.mnemonic, index.get())?;
             reachable[usize::from(index.get())] = true;
-            let table_entry = &archsem_arm64::ARM64_SEMANTICS[usize::from(index.get())];
+            let table_entry = &architectura::arm64::ARM64_SEMANTICS[usize::from(index.get())];
             let form_entries = forms_by_mnemonic
                 .remove(&decoded.mnemonic)
                 .unwrap_or_default();
@@ -2416,7 +2420,7 @@ fn arm64_decoder_coverage(report: &CoverageReport) -> Result<DecoderCoverageRepo
                         ),
                         reason: format!(
                             "representative maps to row {:?}, mnemonic catalog maps to row {}",
-                            form.semantic_index.map(archsem_core::SemIndex::get),
+                            form.semantic_index.map(architectura_core::SemIndex::get),
                             index.get()
                         ),
                     });
@@ -2534,30 +2538,30 @@ fn coverage_for(architecture: &str) -> Result<CoverageReport, String> {
         "arm64" | "aarch64" => {
             let mut report = coverage(
                 "aarch64",
-                archsem_arm64::ARM64_SEMANTICS,
-                archsem_arm64::programs::program_for,
-                archsem_arm64::coverage::audited_fidelity,
-                archsem_arm64::coverage::modeled_with_opaque_boundary,
+                architectura::arm64::ARM64_SEMANTICS,
+                architectura::arm64::programs::program_for,
+                architectura::arm64::coverage::audited_fidelity,
+                architectura::arm64::coverage::modeled_with_opaque_boundary,
             )
             .map_err(|error| error.to_string())?;
             report.decoder =
                 Some(arm64_decoder_coverage(&report).map_err(|error| error.to_string())?);
-            attach_profile_coverage(&mut report, &archsem_arm64::ARM64_MANIFEST)
+            attach_profile_coverage(&mut report, &architectura::arm64::ARM64_MANIFEST)
                 .map_err(|error| error.to_string())?;
             Ok(report)
         }
         "x86" | "x86-64" | "amd64" => {
             let mut report = coverage(
                 "x86-64",
-                archsem_x86::X86_SEMANTICS,
-                archsem_x86::programs::program_for,
-                archsem_x86::coverage::audited_fidelity,
-                archsem_x86::coverage::modeled_with_opaque_boundary,
+                architectura::x86::X86_SEMANTICS,
+                architectura::x86::programs::program_for,
+                architectura::x86::coverage::audited_fidelity,
+                architectura::x86::coverage::modeled_with_opaque_boundary,
             )
             .map_err(|error| error.to_string())?;
             report.decoder =
                 Some(x86_decoder_coverage(&report).map_err(|error| error.to_string())?);
-            attach_profile_coverage(&mut report, &archsem_x86::X86_MANIFEST)
+            attach_profile_coverage(&mut report, &architectura::x86::X86_MANIFEST)
                 .map_err(|error| error.to_string())?;
             Ok(report)
         }
@@ -2666,12 +2670,12 @@ fn main() {
     } else {
         match first.as_str() {
             "arm64" | "aarch64" => export(
-                archsem_arm64::ARM64_SEMANTICS,
-                archsem_arm64::coverage::audited_fidelity,
+                architectura::arm64::ARM64_SEMANTICS,
+                architectura::arm64::coverage::audited_fidelity,
             ),
             "x86" | "x86-64" | "amd64" => export(
-                archsem_x86::X86_SEMANTICS,
-                archsem_x86::coverage::audited_fidelity,
+                architectura::x86::X86_SEMANTICS,
+                architectura::x86::coverage::audited_fidelity,
             ),
             other => {
                 eprintln!("unknown command or architecture {other:?}");
@@ -2689,8 +2693,8 @@ mod tests {
     /// A modeled fixture row's program: a bare fall-through.
     static FALL_THROUGH: SemProgram = SemProgram::new(
         0,
-        &[archsem_core::vm::MicroOp::Return(
-            archsem_core::vm::EffectSpec::FallThrough,
+        &[architectura_core::vm::MicroOp::Return(
+            architectura_core::vm::EffectSpec::FallThrough,
         )],
     );
 
@@ -2728,8 +2732,8 @@ mod tests {
         entry.fidelity
     }
 
-    fn assert_no_legacy_intrinsic(mnemonic: &str, ops: &[archsem_core::vm::MicroOpRef<'_>]) {
-        use archsem_core::vm::{EffectSpecRef, MicroOpRef};
+    fn assert_no_legacy_intrinsic(mnemonic: &str, ops: &[architectura_core::vm::MicroOpRef<'_>]) {
+        use architectura_core::vm::{EffectSpecRef, MicroOpRef};
 
         for op in ops {
             match op {
@@ -2978,11 +2982,11 @@ mod tests {
         assert!(ffree.resolved_program.is_some());
         assert_eq!(
             ffree.fidelity.coverage,
-            archsem_core::SemanticCoverage::Exact
+            architectura_core::SemanticCoverage::Exact
         );
         assert_eq!(
             ffree.fidelity.reasons,
-            archsem_core::FidelityReasons::MISSING_FAULT_DETAIL
+            architectura_core::FidelityReasons::MISSING_FAULT_DETAIL
         );
         assert_eq!(ffree.disposition, ImplementationDisposition::Implemented);
         assert_eq!(ffree.label, CoverageLabel::Faithful);
@@ -3005,7 +3009,7 @@ mod tests {
 
     #[test]
     fn unreviewed_and_drifted_coverage_claims_are_rejected() {
-        use archsem_core::FidelityReasons;
+        use architectura_core::FidelityReasons;
 
         static UNKNOWN: [SemEntry; 1] = [SemEntry::nop("UNKNOWN")];
         assert!(matches!(
@@ -3017,7 +3021,7 @@ mod tests {
                 no_modeled_opaque_boundary,
             ),
             Err(CoverageError::InvalidCoverageLabel {
-                source: archsem_core::CoverageLabelError::UnreviewedCoverage,
+                source: architectura_core::CoverageLabelError::UnreviewedCoverage,
                 ..
             })
         ));
@@ -3038,7 +3042,7 @@ mod tests {
                 no_modeled_opaque_boundary,
             ),
             Err(CoverageError::InvalidCoverageLabel {
-                source: archsem_core::CoverageLabelError::DispositionMismatch { .. },
+                source: architectura_core::CoverageLabelError::DispositionMismatch { .. },
                 ..
             })
         ));
@@ -3058,7 +3062,7 @@ mod tests {
                 no_modeled_opaque_boundary,
             ),
             Err(CoverageError::InvalidCoverageLabel {
-                source: archsem_core::CoverageLabelError::DispositionMismatch { .. },
+                source: architectura_core::CoverageLabelError::DispositionMismatch { .. },
                 ..
             })
         ));
@@ -3066,7 +3070,7 @@ mod tests {
 
     #[test]
     fn modeled_opaque_boundary_metadata_is_structurally_checked() {
-        use archsem_core::FidelityReasons;
+        use architectura_core::FidelityReasons;
 
         static MODELED: [SemEntry; 1] = [SemEntry::nop("MODELED").program(&FALL_THROUGH).fidelity(
             SemanticFidelity::coverage_claim(CoverageLabel::Faithful, FidelityReasons::NONE),
@@ -3264,7 +3268,7 @@ mod tests {
     fn x86_state_image_decoder_forms_validate_against_generated_programs() {
         let report = coverage_for("x86").expect("x86 coverage");
         assert_eq!(report.counts.native_handlers, 0);
-        for &mnemonic in archsem_x86::x87_projection::STATE_IMAGE_ROWS {
+        for &mnemonic in architectura::x86::x87_projection::STATE_IMAGE_ROWS {
             let entry = report
                 .entries
                 .iter()
@@ -3282,7 +3286,7 @@ mod tests {
             let Some(mnemonic) = entry.semantic_mnemonic else {
                 continue;
             };
-            if !archsem_x86::x87_projection::owns(mnemonic) {
+            if !architectura::x86::x87_projection::owns(mnemonic) {
                 continue;
             }
             assert_eq!(entry.disposition, ImplementationDisposition::Implemented);
@@ -3296,10 +3300,11 @@ mod tests {
             }
             validated.insert(mnemonic);
         }
-        let owned: std::collections::BTreeSet<&str> = archsem_x86::x87_projection::STATE_IMAGE_ROWS
-            .iter()
-            .copied()
-            .collect();
+        let owned: std::collections::BTreeSet<&str> =
+            architectura::x86::x87_projection::STATE_IMAGE_ROWS
+                .iter()
+                .copied()
+                .collect();
         assert_eq!(validated, owned);
     }
 
@@ -3723,20 +3728,21 @@ mod tests {
     fn decoder_form_contracts_reject_count_kind_width_and_role_mutations() {
         let x86_report = coverage(
             "x86-64",
-            archsem_x86::X86_SEMANTICS,
-            archsem_x86::programs::program_for,
-            archsem_x86::coverage::audited_fidelity,
-            archsem_x86::coverage::modeled_with_opaque_boundary,
+            architectura::x86::X86_SEMANTICS,
+            architectura::x86::programs::program_for,
+            architectura::x86::coverage::audited_fidelity,
+            architectura::x86::coverage::modeled_with_opaque_boundary,
         )
         .expect("x86 row coverage");
-        let decoded = archsem_x86::decode::decoder_catalog()
+        let decoded = architectura::x86::decode::decoder_catalog()
             .into_iter()
             .find(|decoded| {
                 decoded.mnemonic == "ADD"
                     && decoded.operand_profiles.iter().any(|profile| {
                         profile.operands.len() == 2
                             && profile.operands.iter().all(|operand| {
-                                operand.kind == archsem_x86::decode::DecoderOperandKind::Register
+                                operand.kind
+                                    == architectura::x86::decode::DecoderOperandKind::Register
                                     && operand.bits == 64
                             })
                     })
@@ -3744,7 +3750,7 @@ mod tests {
             .expect("64-bit register ADD decoder form");
         let index = decoded.semantic_index.expect("ADD semantic row");
         let target = decoder_target(&x86_report, &decoded.encoding, index.get()).unwrap();
-        let table_entry = &archsem_x86::X86_SEMANTICS[usize::from(index.get())];
+        let table_entry = &architectura::x86::X86_SEMANTICS[usize::from(index.get())];
         let form = x86_form_contracts(&decoded, DecoderContractEvidence::Validated)
             .into_iter()
             .find(|form| {
@@ -3812,13 +3818,13 @@ mod tests {
 
         let arm_report = coverage(
             "aarch64",
-            archsem_arm64::ARM64_SEMANTICS,
-            archsem_arm64::programs::program_for,
-            archsem_arm64::coverage::audited_fidelity,
-            archsem_arm64::coverage::modeled_with_opaque_boundary,
+            architectura::arm64::ARM64_SEMANTICS,
+            architectura::arm64::programs::program_for,
+            architectura::arm64::coverage::audited_fidelity,
+            architectura::arm64::coverage::modeled_with_opaque_boundary,
         )
         .expect("AArch64 row coverage");
-        let decoded = archsem_arm64::decode::decoder_form_catalog()
+        let decoded = architectura::arm64::decode::decoder_form_catalog()
             .expect("AArch64 form corpus")
             .into_iter()
             .find(|decoded| {
@@ -3832,7 +3838,7 @@ mod tests {
             .expect("fixed-width AArch64 register ADD form");
         let index = decoded.semantic_index.expect("ADD semantic row");
         let target = decoder_target(&arm_report, &decoded.encoding, index.get()).unwrap();
-        let table_entry = &archsem_arm64::ARM64_SEMANTICS[usize::from(index.get())];
+        let table_entry = &architectura::arm64::ARM64_SEMANTICS[usize::from(index.get())];
         let form = arm64_form_contract(&decoded, table_entry, target).expect("valid ARM form");
         let original = normalized_arm64_contract_insn(&decoded.insn);
         let mut count = form.clone();
@@ -3886,11 +3892,11 @@ mod tests {
     fn decoded_parent_operand_roles_also_validate_x86_cet() {
         // Exercise the shared inference without the unrelated whole-x86
         // FXRSTOR coverage-label failure preventing this regression check.
-        let entry = archsem_x86::X86_SEMANTICS
+        let entry = architectura::x86::X86_SEMANTICS
             .iter()
             .find(|entry| entry.mnemonic == "RDSSPD")
             .unwrap();
-        let program = archsem_x86::programs::program_for("RDSSPD").unwrap();
+        let program = architectura::x86::programs::program_for("RDSSPD").unwrap();
         let form = DecoderFormContract {
             encoding: None,
             representative: None,
@@ -3960,10 +3966,12 @@ mod tests {
         assert!(matches!(
             entry.resolved_program.unwrap().ops,
             [
-                archsem_core::vm::MicroOp::ClearReservation {
-                    reservation: archsem_core::ReservationId(0)
+                architectura_core::vm::MicroOp::ClearReservation {
+                    reservation: architectura_core::ReservationId(0)
                 },
-                archsem_core::vm::MicroOp::Return(archsem_core::vm::EffectSpec::FallThrough)
+                architectura_core::vm::MicroOp::Return(
+                    architectura_core::vm::EffectSpec::FallThrough
+                )
             ]
         ));
         let route = report
@@ -3999,18 +4007,20 @@ mod tests {
         assert_eq!(entry.label, CoverageLabel::Partial);
         assert_eq!(
             entry.fidelity.reasons,
-            archsem_core::FidelityReasons::MISSING_ARCHITECTURAL_STATE
-                .union(archsem_core::FidelityReasons::MISSING_FAULT_DETAIL)
+            architectura_core::FidelityReasons::MISSING_ARCHITECTURAL_STATE
+                .union(architectura_core::FidelityReasons::MISSING_FAULT_DETAIL)
         );
         let program = entry.resolved_program.unwrap();
-        let [archsem_core::vm::MicroOp::Return(archsem_core::vm::EffectSpec::Trap { kind, payload })] =
-            program.ops
+        let [architectura_core::vm::MicroOp::Return(architectura_core::vm::EffectSpec::Trap {
+            kind,
+            payload,
+        })] = program.ops
         else {
             panic!("UDF must retain a single terminal exception");
         };
-        assert_eq!(kind.trigger, archsem_core::FaultTrigger::Undefined);
-        assert_eq!(kind.class, archsem_core::FaultClass::Fault);
-        assert_eq!(*payload, archsem_core::vm::TrapPayloadSpec::None);
+        assert_eq!(kind.trigger, architectura_core::FaultTrigger::Undefined);
+        assert_eq!(kind.class, architectura_core::FaultClass::Fault);
+        assert_eq!(*payload, architectura_core::vm::TrapPayloadSpec::None);
         let route = report
             .decoder
             .as_ref()
@@ -4030,12 +4040,10 @@ mod tests {
 
     #[test]
     fn aarch64_fp_value_plus_state_markers_are_hybrid_not_whole_row_opaque() {
-        assert!(archsem_arm64::coverage::modeled_with_opaque_boundary(
+        assert!(architectura::arm64::coverage::modeled_with_opaque_boundary(
             "SCVTF"
         ));
-        assert!(!archsem_arm64::coverage::modeled_with_opaque_boundary(
-            "PRFM"
-        ));
+        assert!(!architectura::arm64::coverage::modeled_with_opaque_boundary("PRFM"));
         let report = coverage_for("arm64").expect("AArch64 coverage");
         let scvtf = report
             .entries
@@ -4100,7 +4108,7 @@ mod tests {
         assert_eq!(crypto.selected_profile.name, "x86.crypto");
         assert_eq!(
             crypto.profiles.len(),
-            archsem_x86::X86_MANIFEST.profiles.len()
+            architectura::x86::X86_MANIFEST.profiles.len()
         );
         assert!(!crypto.semantic_records.is_empty());
         assert!(crypto
@@ -4171,7 +4179,7 @@ mod tests {
             .as_mut()
             .expect("x86 semantic record carries an encoding")
             .push_str("_DRIFT");
-        let changed = build_profile_milestones(&archsem_x86::X86_MANIFEST, &records);
+        let changed = build_profile_milestones(&architectura::x86::X86_MANIFEST, &records);
         for (before, after) in report.profile_milestones.iter().zip(changed) {
             if before.profile_id == target_profile {
                 assert_ne!(before.record_fingerprint, after.record_fingerprint);
@@ -5025,7 +5033,7 @@ mod tests {
         let program = cpuid.resolved_program.expect("CPUID resolved program");
         let json = serde_json::to_string(program).unwrap();
         assert!(json.contains("OpaqueIntrinsic"));
-        let owned: archsem_core::OwnedProgram = serde_json::from_str(&json).unwrap();
+        let owned: architectura_core::OwnedProgram = serde_json::from_str(&json).unwrap();
         assert_eq!(json, serde_json::to_string(&owned).unwrap());
     }
 

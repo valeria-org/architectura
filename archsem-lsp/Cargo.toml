@@ -16,15 +16,10 @@ name = "archsem-lsp"
 path = "src/main.rs"
 
 [dependencies]
-archsem-lang = { workspace = true, features = ["serde"] }
+architectura-lang = { workspace = true, features = ["serde"] }
 crossbeam-channel = "0.5"
 lsp-server = "0.7"
-# 0.95 is the last release whose `Url` still exposes `to_file_path`; 0.97
-# swaps in a `Uri` newtype with no filesystem conversion, which every
-# workspace-scoped feature here needs.
 lsp-types = "=0.95.1"
-serde = { workspace = true }
+serde.workspace = true
 serde_json.workspace = true
-# Not used directly: selects idna's unicode-rs backend (idna_adapter 1.1) rather
-# than the ICU crates that idna_adapter 1.2 pulls in via `lsp-types` -> `url`.
 idna_adapter = "~1.1"

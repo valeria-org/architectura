@@ -1,4 +1,4 @@
-use archsem_core::{
+use architectura_core::{
     display_sem_program, ArchManifest, DecodeContext, DecodeFeature, Decoder, EnabledFeatures,
     InsnView, NoDecodeState, ResourceLimits, SemEntry, SemIndex, SemProgram,
 };
@@ -34,7 +34,7 @@ fn all_features(manifest: &ArchManifest) -> Result<EnabledFeatures, String> {
 
 fn context(
     manifest: &ArchManifest,
-    mode: archsem_core::CpuMode,
+    mode: architectura_core::CpuMode,
 ) -> Result<DecodeContext<NoDecodeState>, String> {
     DecodeContext::for_manifest(
         manifest,
@@ -50,11 +50,11 @@ fn inspect_x86(bytes: &[u8], address: u64) -> Result<String, String> {
     if bytes.is_empty() {
         return Err("x86 inspection requires at least one instruction byte".to_string());
     }
-    let decoded = archsem_x86::decode::IcedX86Decoder
+    let decoded = architectura::x86::decode::IcedX86Decoder
         .decode(
             bytes,
             address,
-            &context(&archsem_x86::X86_MANIFEST, archsem_x86::LONG64)?,
+            &context(&architectura::x86::X86_MANIFEST, architectura::x86::LONG64)?,
         )
         .map_err(|error| error.to_string())?
         .instruction;
@@ -67,10 +67,10 @@ fn inspect_x86(bytes: &[u8], address: u64) -> Result<String, String> {
     }
     let encoding = format!("{:?}", native.code());
     let mnemonic = format!("{:?}", native.mnemonic()).to_uppercase();
-    let semantic_index = archsem_x86::decode::sem_index(native);
+    let semantic_index = architectura::x86::decode::sem_index(native);
     let profiles = profile_names(
-        &archsem_x86::X86_MANIFEST,
-        &archsem_x86::decode::architecture_profiles_for_code(native.code()),
+        &architectura::x86::X86_MANIFEST,
+        &architectura::x86::decode::architecture_profiles_for_code(native.code()),
     )?;
     inspect_decoded(
         "x86-64",
@@ -81,28 +81,31 @@ fn inspect_x86(bytes: &[u8], address: u64) -> Result<String, String> {
         &profiles,
         &decoded,
         semantic_index,
-        archsem_x86::X86_SEMANTICS,
-        archsem_x86::programs::program_for,
-        archsem_x86::coverage::audited_fidelity,
+        architectura::x86::X86_SEMANTICS,
+        architectura::x86::programs::program_for,
+        architectura::x86::coverage::audited_fidelity,
     )
 }
 
 fn inspect_arm64(bytes: [u8; 4], address: u64) -> Result<String, String> {
-    let decoded = archsem_arm64::decode::Farm64Decoder
+    let decoded = architectura::arm64::decode::Farm64Decoder
         .decode(
             &bytes,
             address,
-            &context(&archsem_arm64::ARM64_MANIFEST, archsem_arm64::A64)?,
+            &context(
+                &architectura::arm64::ARM64_MANIFEST,
+                architectura::arm64::A64,
+            )?,
         )
         .map_err(|error| error.to_string())?
         .instruction;
     let native = decoded.instruction();
     let encoding = format!("{:?}", native.code());
     let mnemonic = native.mnemonic().name().to_uppercase();
-    let semantic_index = archsem_arm64::decode::sem_index(native);
+    let semantic_index = architectura::arm64::decode::sem_index(native);
     let profiles = profile_names(
-        &archsem_arm64::ARM64_MANIFEST,
-        &archsem_arm64::decode::architecture_profiles_for_instruction(native),
+        &architectura::arm64::ARM64_MANIFEST,
+        &architectura::arm64::decode::architecture_profiles_for_instruction(native),
     )?;
     inspect_decoded(
         "aarch64",
@@ -113,9 +116,9 @@ fn inspect_arm64(bytes: [u8; 4], address: u64) -> Result<String, String> {
         &profiles,
         &decoded,
         semantic_index,
-        archsem_arm64::ARM64_SEMANTICS,
-        archsem_arm64::programs::program_for,
-        archsem_arm64::coverage::audited_fidelity,
+        architectura::arm64::ARM64_SEMANTICS,
+        architectura::arm64::programs::program_for,
+        architectura::arm64::coverage::audited_fidelity,
     )
 }
 
@@ -131,7 +134,7 @@ fn inspect_decoded(
     semantic_index: Option<SemIndex>,
     table: &'static [SemEntry],
     program_for: fn(&str) -> Option<&'static SemProgram>,
-    audit: fn(&SemEntry) -> archsem_core::SemanticFidelity,
+    audit: fn(&SemEntry) -> architectura_core::SemanticFidelity,
 ) -> Result<String, String> {
     use core::fmt::Write as _;
 
@@ -165,7 +168,7 @@ fn inspect_decoded(
         ("architecture-program", Some(program))
     } else if let Some(program) = entry.program {
         ("entry-program", Some(program))
-    } else if matches!(entry.pattern, archsem_core::Pattern::Opaque) {
+    } else if matches!(entry.pattern, architectura_core::Pattern::Opaque) {
         ("structured-opaque", None)
     } else {
         ("unsupported", None)
@@ -186,7 +189,7 @@ fn inspect_decoded(
 
 fn profile_names<'manifest>(
     manifest: &'manifest ArchManifest,
-    profiles: &[archsem_core::ArchitectureProfileId],
+    profiles: &[architectura_core::ArchitectureProfileId],
 ) -> Result<Vec<&'manifest str>, String> {
     profiles
         .iter()

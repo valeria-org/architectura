@@ -1,6 +1,6 @@
 use std::error::Error;
 
-use archsem_core::{
+use architectura_core::{
     load_program_json, ArtifactEnvelope, ArtifactLoadError, Decoder, EffectSpec, ImmExpr, MicroOp,
     OwnedProgram, SemEntry, SemProgram,
 };

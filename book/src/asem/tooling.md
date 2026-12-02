@@ -1,10 +1,10 @@
 # Compiler, LSP & Exporters
 
-Architectura compiles `.asem` sources at build time via `archsem-lang` (`SemanticsBuild` in each ISA/VM crate's `build.rs`, generating Rust directly into `OUT_DIR`), while keeping authoring-time CLI, editor, and exporter tools separate: `archsemc`, `archsem-lsp`, `archsem-export`, and `archsem-uops-info` are host-only tools and are **never** dependencies of `archsem-core`, `archsem-x86`, or `archsem-arm64`.
+Architectura compiles `.asem` sources at build time via `architectura-lang` (`SemanticsBuild` in `architectura/build.rs`, generating Rust directly into `OUT_DIR`), while keeping authoring-time CLI, editor, and exporter tools separate: `archsemc`, `archsem-lsp`, `archsem-export`, and `archsem-uops-info` are host-only tools and are **never** runtime dependencies of `architectura-core` or `architectura`.
 
 ## `archsemc`: The Asem Compiler CLI
 
-`archsemc` drives `archsem-lang` to type-check, verify, format, inspect, and emit standalone Rust modules or portable `.asemc` packages from `.asem` sources (useful for fast standalone checking without running a full crate build).
+`archsemc` drives `architectura-lang` to type-check, verify, format, inspect, and emit standalone Rust modules or portable `.asemc` packages from `.asem` sources (useful for fast standalone checking without running a full crate build).
 
 ### Commands & Flags
 
@@ -16,12 +16,12 @@ archsemc check [--lint] [--deny-dead-values] <file.asem>
 archsemc build --emit rust <file.asem>
 
 # Write or check a standalone generated Rust file (--out <path> is REQUIRED with --write or --check)
-archsemc build --emit rust --out <out.rs> --write archsem-x86/semantics/opmask.asem
-archsemc build --emit rust --out <out.rs> --check archsem-x86/semantics/opmask.asem
+archsemc build --emit rust --out <out.rs> --write architectura/semantics/x86/opmask.asem
+archsemc build --emit rust --out <out.rs> --check architectura/semantics/x86/opmask.asem
 
 # Use --source-label to override the provenance banner path
-archsemc build --emit rust --source-label archsem-arm64/semantics/<name>.asem \
-  --out <out.rs> --write archsem-arm64/semantics/<name>.asem
+archsemc build --emit rust --source-label architectura/semantics/arm64/<name>.asem \
+  --out <out.rs> --write architectura/semantics/arm64/<name>.asem
 
 # Emit a portable, re-verifiable .asemc package
 archsemc build --emit asemc --out path/to/output.asemc --write <file.asem>
@@ -39,7 +39,7 @@ archsemc fmt --write <file.asem>
 `archsemc schematic` reconstructs a verified program into folded, architecturally named expressions (using the file's `register` declarations and ISA flag spellings):
 
 ```bash
-archsemc schematic archsem-arm64/semantics/conditional_ops.asem --program CCMP
+archsemc schematic architectura/semantics/arm64/conditional_ops.asem --program CCMP
 ```
 
 ```text
@@ -59,7 +59,7 @@ program CCMP    route "CCMP"    arm64.conditional_ops · 22 slot(s), 27 top-leve
   end fall-through
 ```
 
-Pass `--emit dot` for Graphviz DOT or `--emit json` for machine-readable dataflow graphs (`--internal` includes non-routed `subprogram`s; `--out <path>` writes to disk). The `archsem-lang` test suite enforces `render complete` across every `<crate>/semantics/*.asem` file.
+Pass `--emit dot` for Graphviz DOT or `--emit json` for machine-readable dataflow graphs (`--internal` includes non-routed `subprogram`s; `--out <path>` writes to disk). The `architectura-lang` test suite enforces `render complete` across every `architectura/semantics/<arch>/*.asem` file.
 
 ## `archsem-lsp` & the Zed Extension (`editors/zed/asem`)
 
@@ -71,7 +71,7 @@ archsem-lsp --check-json NAME     # Compile stdin and emit JSON diagnostics (iso
 ```
 
 It provides:
-- Live diagnostics from the canonical `archsem-core` verifier (including imported declarations)
+- Live diagnostics from the canonical `architectura-core` verifier (including imported declarations)
 - Hover information showing verified slot and top-level micro-op counts
 - Inlay hints displaying allocated `@slot` numbers on `let` bindings
 - Completion and full semantic token highlighting (Asem has no tree-sitter grammar; highlighting is driven by LSP semantic tokens)
@@ -107,4 +107,4 @@ archsem-uops-info \
   [--dataset-version LABEL] [--dataset-date YYYY-MM-DD]
 ```
 
-It validates exact case-sensitive `iced` `Code` spellings and execution modes (`16`, `32`, `64`), hashes the input XML with SHA-256 for provenance, and emits `archsem-x86::performance` dataset artifacts and coverage reports.
+It validates exact case-sensitive `iced` `Code` spellings and execution modes (`16`, `32`, `64`), hashes the input XML with SHA-256 for provenance, and emits `architectura::x86::performance` dataset artifacts and coverage reports.

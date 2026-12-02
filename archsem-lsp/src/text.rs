@@ -68,7 +68,7 @@ impl LineIndex {
 
     /// Convert a compiler byte span into an LSP range.
     #[must_use]
-    pub fn range(&self, text: &str, span: archsem_lang::Span) -> lsp_types::Range {
+    pub fn range(&self, text: &str, span: architectura_lang::Span) -> lsp_types::Range {
         // A zero-length span (`Span::point`) renders as an empty range, which
         // some clients drop; widen it to one character so the squiggle shows.
         let end = if span.end > span.start {

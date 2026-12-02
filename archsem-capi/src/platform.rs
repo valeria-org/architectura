@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use archsem_core::{ArchManifest, RegisterDesc, RegisterId};
+use architectura_core::{ArchManifest, RegisterDesc, RegisterId};
 
 use crate::lift::Isa;
 use crate::names::{cil_name, evm_name, lua_name, wasm_name, Namer};
@@ -22,12 +22,12 @@ pub(crate) enum Platform {
 impl Platform {
     pub(crate) fn manifest(self) -> &'static ArchManifest {
         match self {
-            Self::X86 => &archsem_x86::X86_MANIFEST,
-            Self::Aarch64 => &archsem_arm64::ARM64_MANIFEST,
-            Self::Evm => &archsem_evm::EVM_MANIFEST,
-            Self::Cil => &archsem_cil::CIL_MANIFEST,
-            Self::Wasm => &archsem_wasm::WASM_MANIFEST,
-            Self::Lua => &archsem_lua::LUA_MANIFEST,
+            Self::X86 => &architectura::x86::X86_MANIFEST,
+            Self::Aarch64 => &architectura::arm64::ARM64_MANIFEST,
+            Self::Evm => &architectura::evm::EVM_MANIFEST,
+            Self::Cil => &architectura::cil::CIL_MANIFEST,
+            Self::Wasm => &architectura::wasm::WASM_MANIFEST,
+            Self::Lua => &architectura::lua::LUA_MANIFEST,
         }
     }
 
@@ -75,12 +75,12 @@ impl Platform {
     /// The register-identity bank byte of this platform's registers.
     fn register_arch(self) -> u8 {
         match self {
-            Self::X86 => archsem_x86::regmap::ARCH,
-            Self::Aarch64 => archsem_arm64::regmap::ARCH,
-            Self::Evm => archsem_evm::EVM_SP.id.arch,
-            Self::Cil => archsem_cil::CIL_STACK_POINTER.id.arch,
-            Self::Wasm => archsem_wasm::WASM_LINK.id.arch,
-            Self::Lua => archsem_lua::LUA_FRAME.id.arch,
+            Self::X86 => architectura::x86::regmap::ARCH,
+            Self::Aarch64 => architectura::arm64::regmap::ARCH,
+            Self::Evm => architectura::evm::EVM_SP.id.arch,
+            Self::Cil => architectura::cil::CIL_STACK_POINTER.id.arch,
+            Self::Wasm => architectura::wasm::WASM_LINK.id.arch,
+            Self::Lua => architectura::lua::LUA_FRAME.id.arch,
         }
     }
 
@@ -159,7 +159,7 @@ impl Platform {
         };
         match self {
             Self::X86 => {
-                use archsem_x86::regmap as r;
+                use architectura::x86::regmap as r;
                 for cid in 0..4 {
                     exact(RegisterDesc::new(
                         RegisterId::physical(cid, r::ARCH).at_offset(8),
@@ -171,12 +171,12 @@ impl Platform {
                 }
             }
             Self::Aarch64 => {
-                use archsem_arm64::regmap as r;
+                use architectura::arm64::regmap as r;
                 exact(r::gpr(r::XZR, 64));
                 exact(r::gpr(r::XZR, 32));
             }
             Self::Evm => {
-                use archsem_evm as e;
+                use architectura::evm as e;
                 for desc in [e::EVM_SP, e::EVM_MSIZE, e::EVM_RETURNDATASIZE]
                     .into_iter()
                     .chain(e::ENVIRONMENT_REGISTERS)
@@ -185,7 +185,7 @@ impl Platform {
                 }
             }
             Self::Cil => {
-                use archsem_cil as c;
+                use architectura::cil as c;
                 for desc in [
                     c::CIL_STACK_POINTER,
                     c::CIL_EXCEPTION,
@@ -196,17 +196,17 @@ impl Platform {
                 }
             }
             Self::Wasm => {
-                exact(archsem_wasm::WASM_LINK);
-                exact(archsem_wasm::WASM_STACK_POINTER);
+                exact(architectura::wasm::WASM_LINK);
+                exact(architectura::wasm::WASM_STACK_POINTER);
             }
             Self::Lua => {
-                exact(archsem_lua::LUA_FRAME);
-                exact(archsem_lua::LUA_LINK);
-                exact(archsem_lua::LUA_LIMIT_TEMP);
-                exact(archsem_lua::LUA_MOD_TEMP);
-                exact(archsem_lua::LUA_POWER_TEMP);
-                exact(archsem_lua::LUA_COMPARE_TEMP);
-                exact(archsem_lua::LUA_COMPARE_ROUND);
+                exact(architectura::lua::LUA_FRAME);
+                exact(architectura::lua::LUA_LINK);
+                exact(architectura::lua::LUA_LIMIT_TEMP);
+                exact(architectura::lua::LUA_MOD_TEMP);
+                exact(architectura::lua::LUA_POWER_TEMP);
+                exact(architectura::lua::LUA_COMPARE_TEMP);
+                exact(architectura::lua::LUA_COMPARE_ROUND);
             }
         }
         for candidates in table.values_mut() {
@@ -232,13 +232,13 @@ mod tests {
     fn names_resolve_with_optional_widths() {
         assert_eq!(
             Platform::X86.register_by_name("RAX").unwrap(),
-            archsem_x86::regmap::gpr(archsem_x86::regmap::RAX, 64)
+            architectura::x86::regmap::gpr(architectura::x86::regmap::RAX, 64)
         );
         assert_eq!(Platform::X86.register_by_name("rax:64").unwrap().bits, 64);
         assert!(Platform::X86.register_by_name("rax:32").is_err());
         assert_eq!(
             Platform::Evm.register_by_name("caller").unwrap(),
-            archsem_evm::EVM_CALLER
+            architectura::evm::EVM_CALLER
         );
         let error = Platform::Wasm.register_by_name("local0").unwrap_err();
         assert!(error.contains("local0:"), "{error}");
@@ -248,7 +248,7 @@ mod tests {
         );
         assert_eq!(Platform::Cil.register_by_name("arg1:64").unwrap().bits, 64);
         assert_eq!(
-            Platform::of_manifest(&archsem_wasm::WASM_MANIFEST),
+            Platform::of_manifest(&architectura::wasm::WASM_MANIFEST),
             Some(Platform::Wasm)
         );
     }

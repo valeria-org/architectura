@@ -1,6 +1,6 @@
-# The Core Semantic Model (`archsem-core`)
+# The Core Semantic Model (`architectura-core` / `architectura::core`)
 
-`archsem-core` is the standalone foundation of Architectura. It has **zero dependencies on any target IR** (`archsem-ir`, LLVM, etc.) and **zero dependencies on any instruction decoder** (`iced-x86`, `fARM64`, etc.). Every architecture definition and consumer communicates exclusively through its neutral vocabulary.
+`architectura-core` (re-exported as `architectura::core`) is the standalone foundation of Architectura. It has **zero dependencies on any target IR** (`architectura::ir`, LLVM, etc.) and **zero dependencies on any instruction decoder** (`iced-x86`, `fARM64`, etc.). Every architecture definition and consumer communicates exclusively through its neutral vocabulary.
 
 ## `IrEmitter`: Required Core vs. Provided Extensions
 

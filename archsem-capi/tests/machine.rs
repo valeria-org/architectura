@@ -2862,16 +2862,16 @@ fn set_system(machine: &Machine, cid: u32, value: u64) {
     // GDTR/IDTR limits are 16 bits and the LDTR/TR cache limits and
     // attributes 32. LDTR and TR (the selector halves) sit outside the banks
     // at 16 bits.
-    use archsem_x86::regmap as r;
+    use architectura::x86::regmap as r;
     let bits = match cid {
         r::GDTR_LIMIT | r::IDTR_LIMIT | r::LDTR | r::TR => 16,
         r::LDTR_LIMIT | r::LDTR_ATTR | r::TR_LIMIT | r::TR_ATTR => 32,
-        _ => archsem_x86::X86_MANIFEST
+        _ => architectura::x86::X86_MANIFEST
             .register_file
             .banks
             .iter()
             .find(|bank| {
-                bank.role == archsem_core::RegisterRole::System
+                bank.role == architectura_core::RegisterRole::System
                     && (bank.base_cid..bank.base_cid + u32::from(bank.count)).contains(&cid)
             })
             .map(|bank| *bank.widths.iter().max().unwrap())
@@ -2881,7 +2881,7 @@ fn set_system(machine: &Machine, cid: u32, value: u64) {
         cid,
         offset: 0,
         bits,
-        bank: archsem_x86::regmap::ARCH,
+        bank: architectura::x86::regmap::ARCH,
         role: abi::REGISTER_ROLE_SYSTEM,
         reserved: [0; 6],
         name: ptr::null(),
@@ -2928,7 +2928,7 @@ const TSS: u64 = 0x5000;
 /// present, 28 busy 32-bit TSS at 5000h (TR), 30 ring-3 call gate to
 /// 08:00402000, 38 ring-3 code, 40 ring-3 data.
 fn protected_machine() -> Machine {
-    use archsem_x86::regmap as r;
+    use architectura::x86::regmap as r;
     let machine = Machine::with_lifter(
         abi::ARCH_X86_32,
         abi::MACHINE_ZERO_REGISTERS | abi::MACHINE_ZERO_MEMORY,
@@ -3058,7 +3058,7 @@ fn architectural_mov_ds_faults_deliver_the_selector_error_code() {
 
 #[test]
 fn architectural_far_call_through_a_call_gate_switches_to_the_inner_stack() {
-    use archsem_x86::regmap as r;
+    use architectura::x86::regmap as r;
     let ring3 = |cr4: u64| {
         move || {
             let machine = protected_machine();
@@ -3307,7 +3307,7 @@ unsafe extern "C" fn msrs_ones_profile(
 /// (so real-address mode for 16/32-bit code), 64 KiB CS/SS/DS limits, the
 /// stack at 8000h, and the MSR choice handler under `profile`.
 fn architectural(arch: u32, profile: &mut u64) -> Machine {
-    use archsem_x86::regmap as r;
+    use architectura::x86::regmap as r;
     let machine = Machine::with_lifter(
         arch,
         abi::MACHINE_ZERO_REGISTERS | abi::MACHINE_ZERO_MEMORY,
@@ -3492,7 +3492,11 @@ fn architectural_syscall_saves_rf_in_r11_by_machine_profile() {
     // clears RF in the saved copy. RFLAGS itself leaves with RF clear.
     for (mut profile, r11) in [(0u64, 0x1_0202u64), (1, 0x0202)] {
         let machine = architectural(abi::ARCH_X86_64, &mut profile);
-        set_system(&machine, archsem_x86::regmap::RFLAGS_CONTROL, 0x1_0202);
+        set_system(
+            &machine,
+            architectura::x86::regmap::RFLAGS_CONTROL,
+            0x1_0202,
+        );
         machine.load(0x1000, &[0x0f, 0x05]); // syscall
         let outcome = machine.step();
         assert_eq!(outcome.exit, abi::EXIT_NEXT, "{profile}: {outcome:?}");
@@ -3525,7 +3529,11 @@ fn architectural_virtual_8086_iretd_loads_rf() {
     let mut profile = 1;
     let machine = architectural(abi::ARCH_X86_16, &mut profile);
     machine.set("cr0:64", 1);
-    set_system(&machine, archsem_x86::regmap::RFLAGS_CONTROL, 0x2_3002);
+    set_system(
+        &machine,
+        architectura::x86::regmap::RFLAGS_CONTROL,
+        0x2_3002,
+    );
     let mut stack = Vec::new();
     for slot in [0x2000u32, 0, 0x1_8228] {
         stack.extend_from_slice(&slot.to_le_bytes());

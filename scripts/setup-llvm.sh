@@ -16,14 +16,14 @@
 _archsem_llvm_setup() {
     _repo=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE:-$0}")/.." && pwd) || return 1
     _sys=$(sed -n 's/^llvm-sys *= *{[^}]*version *= *"\([0-9][0-9]*\)".*/\1/p' \
-        "$_repo/archsem-llvm/Cargo.toml" | head -n 1)
+        "$_repo/architectura/Cargo.toml" | head -n 1)
     if [ -z "$_sys" ]; then
-        echo "setup-llvm: cannot find the llvm-sys version in archsem-llvm/Cargo.toml" >&2
+        echo "setup-llvm: cannot find the llvm-sys version in architectura/Cargo.toml" >&2
         return 1
     fi
     _major=$((_sys / 10))
     _var="LLVM_SYS_${_sys}_PREFIX"
-    echo "==> archsem-llvm uses llvm-sys $_sys (LLVM $_major); prefix variable $_var"
+    echo "==> architectura (llvm feature) uses llvm-sys $_sys (LLVM $_major); prefix variable $_var"
 
     _candidates=""
     if [ -n "$1" ]; then
@@ -85,7 +85,7 @@ _archsem_llvm_setup() {
     echo
     echo "  $_var=$_root"
     echo
-    echo "Ready in this shell:  cargo +1.88.0 test --locked -p archsem-llvm"
+    echo "Ready in this shell:  cargo +1.88.0 test --locked -p architectura --features llvm,x86,arm64 --test llvm_shared_conformance"
 }
 
 _archsem_llvm_setup "$@"

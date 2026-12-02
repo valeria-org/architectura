@@ -1,10 +1,10 @@
 use std::error::Error;
 
+use architectura::ir::{lift_reachable_stateless, Completion};
 use archsem_examples::{
     bounded_cfg_config, lift_toy_instruction, toy_decode_context, SliceImage, ToyDecoder,
     TOY_BRANCH, TOY_MANIFEST, TOY_STOP,
 };
-use archsem_ir::{lift_reachable_stateless, Completion};
 
 pub fn main() -> Result<(), Box<dyn Error>> {
     let base = 0x1000;

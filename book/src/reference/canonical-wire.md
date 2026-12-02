@@ -2,10 +2,10 @@
 
 Architectura defines two complementary serialization contracts:
 
-1. **Canonical Semantic Wire (`archsem_core::canonical`):** A deterministic, `serde`-independent binary encoding used for content-addressed semantic fingerprints (fragment and whole-function dual fingerprints).
-2. **Versioned Artifact Envelopes (`archsem_core::artifact`, `archsem-ir`, `archsem-symex`, `archsem-conformance`):** Self-identifying, resource-bounded JSON/RON envelopes for runtime-loaded semantic programs, decode tables, symbolic execution reports, proof obligations, and oracle exchanges.
+1. **Canonical Semantic Wire (`architectura::core::canonical`):** A deterministic, `serde`-independent binary encoding used for content-addressed semantic fingerprints (fragment and whole-function dual fingerprints).
+2. **Versioned Artifact Envelopes (`architectura::core::artifact`, `architectura::ir`, `architectura::symex`, `archsem-conformance`):** Self-identifying, resource-bounded JSON/RON envelopes for runtime-loaded semantic programs, decode tables, symbolic execution reports, proof obligations, and oracle exchanges.
 
-## Canonical Binary Wire (`archsem_core::canonical`)
+## Canonical Binary Wire (`architectura::core::canonical`)
 
 Defined normatively in `CANONICAL_WIRE.md`, `CanonicalEncode` requires every encoded struct field and enum variant to be named explicitly—adding a Rust enum variant never silently assigns a wire tag.
 
@@ -27,7 +27,7 @@ Recursive semantic-program encoding is bounded by `MAX_CANONICAL_NESTING` and th
 
 ### Dual Fingerprints (Definition vs. Lift Instance)
 
-`archsem-ir` fragments and complete `Function`s expose two SHA-256 canonical projections (current core canonical wire revision **2**, embedded by neutral fragment schema **2.2** and neutral function schema **2.2**):
+`architectura::ir` fragments and complete `Function`s expose two SHA-256 canonical projections (current core canonical wire revision **2**, embedded by neutral fragment schema **2.2** and neutral function schema **2.2**):
 
 | Projection | Retained | Redacted |
 | --- | --- | --- |
@@ -39,7 +39,7 @@ Recursive semantic-program encoding is bounded by `MAX_CANONICAL_NESTING` and th
 
 ## Versioned JSON & RON Artifact Envelopes
 
-Runtime-loaded programs and decode tables cross an explicit trust boundary in `archsem_core::artifact` (`serde` feature):
+Runtime-loaded programs and decode tables cross an explicit trust boundary in `architectura::core::artifact` (`serde` feature):
 
 - **Envelope:** `ArtifactEnvelope<T>` carries:
   - `schema`: `"archsem.semantic-artifact"` (`ARCHSEM_ARTIFACT_SCHEMA`)
@@ -54,6 +54,6 @@ Runtime-loaded programs and decode tables cross an explicit trust boundary in `a
 - **Legacy `Undef` Rejection:** Artifacts containing removed pre-v0.2 `Undef` encodings are rejected at admission rather than silently mapped to `Choice`.
 
 Other versioned bounded artifacts in the workspace follow the same hostile-input admission pattern:
-- `archsem-symex`: `ExecutionReportArtifact`, `ConcolicExecutionArtifact`, `ProofObligationArtifact`, `InstructionValidationArtifact`, `InstructionCounterexampleArtifact`
+- `architectura::symex` (`serde` feature): `ExecutionReportArtifact`, `ConcolicExecutionArtifact`, `ProofObligationArtifact`, `InstructionValidationArtifact`, `InstructionCounterexampleArtifact`
 - `archsem-conformance`: `ExternalOracleRequest` / `ExternalOracleResponse`, `OracleDisagreementArtifact`
-- `archsem-lang` / `archsemc`: `.asemc` portable semantic packages
+- `architectura-lang` / `archsemc`: `.asemc` portable semantic packages

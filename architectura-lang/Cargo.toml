@@ -1,0 +1,38 @@
+[package]
+name = "architectura-lang"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/architectura-lang"
+keywords.workspace = true
+categories.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Asem: the Architectura Semantics source language compiler and build.rs driver."
+exclude = ["tests/**", "benches/**", "examples/**"]
+# Integration tests build as one binary; see tests/suite.rs.
+autotests = false
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+serde = ["dep:serde", "dep:serde_json", "architectura-core/serde"]
+
+[dependencies]
+architectura-core = { workspace = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+
+[dev-dependencies]
+architectura = { path = "../architectura", features = ["arm64", "ir", "reference"] }
+serde_json.workspace = true
+
+[[test]]
+name = "suite"
+path = "tests/suite.rs"
+required-features = ["serde"]

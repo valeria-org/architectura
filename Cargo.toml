@@ -1,54 +1,35 @@
-# archsem — a standalone, IR-agnostic instruction-semantics framework.
+# Architectura — a standalone, IR-agnostic instruction-semantics framework.
 #
-# The core library (`archsem-core`) has ZERO dependencies on any target IR; every
-# consumer touches it only through the `IrEmitter` trait. IR backends (neutral RTL,
-# LLVM) and architecture definitions (x86, arm64) live in their own crates.
+# Published crates on crates.io (3 total):
+#   - `architectura-core`: zero-IR foundation (IrEmitter, SemProgram, manifests)
+#   - `architectura-lang`: .asem compiler & parallel build.rs driver
+#   - `architectura`: unified user-facing library (IR, simplify, record, reference,
+#     symex, llvm, and all native ISA / bytecode VM frontends behind features)
 [workspace]
 resolver = "2"
 members = [
-    "archsem-core",     # the framework — no IR, no decoder deps
-    "archsem-record",   # action-stream recorder (a third IrEmitter impl)
-    "archsem-ir",       # typed neutral RTL/SSA capture + normalization
-    "archsem-simplify", # typed, effect-aware integer simplification
-    "archsem-symex",    # bounded native symbolic execution
-    "archsem-ref",      # independent concrete reference execution
-    "archsem-conformance", # shared executable cross-component corpus
-    "archsem-examples", # runnable, target-neutral public API examples
-    "archsem-benchmarks", # deterministic provider-pipeline performance baselines
-    "archsem-lang",     # Asem source-language compiler front/middle/back
-    "archsemc",         # host-only Asem compiler CLI (`archsemc`)
-    "archsem-lsp",      # host-only Asem language server (editor integration)
-    "archsem-uops-info", # host-only offline uops.info importer/generator
-    "archsem-x86",      # x86-64 architecture definition (manifest + table)
-    "archsem-arm64",    # AArch64 architecture definition
-    "archsem-wasm",     # WebAssembly module/function decoder and ASEM lifter
-    "archsem-lua",      # Lua/LuaJIT chunk decoder and ASEM lifter
-    "archsem-python",   # CPython 3.11.9 baseline wordcode decoder and ASEM lifter
-    "archsem-cil",      # ECMA-335 (.NET CIL) method-body decoder and ASEM lifter
-    "archsem-evm",      # Ethereum Virtual Machine (Solidity/Vyper bytecode) decoder and ASEM lifter
-    "archsem-llvm",     # LLVM IR adapter via llvm-sys
-    "archsem-export",   # machine-readable JSON export of the semantic tables
-    "archsem-capi",     # C ABI + header-only C++ wrapper (links iced-x86 / farm64)
+    "architectura-core",
+    "architectura-lang",
+    "architectura",
+    "archsem-conformance",
+    "archsem-examples",
+    "archsem-benchmarks",
+    "archsemc",
+    "archsem-lsp",
+    "archsem-uops-info",
+    "archsem-export",
+    "archsem-capi",
 ]
 
-# The Zed extension is a `wasm32-wasip2` cdylib built by Zed's own extension
-# builder, not by this workspace. It declares its own `[workspace]`; excluding
-# the directory keeps a stray `cargo` invocation from reaching into it.
 exclude = ["editors", "fuzz", "playground"]
 
-# A bare `cargo build` / `cargo check` operates on default-members only. Only
-# MIT-licensed, environment-independent crates are in the default set, so a plain
-# check never pulls LLVM (`archsem-llvm`), decoders (`iced-x86` / `farm64`), or
-# noncommercial solver dependencies (`archsem-symex`).
+# A bare `cargo build` / `cargo check` operates on default-members only:
+# pure-MIT, environment-independent crates without external decoders, LLVM, or
+# solver dependencies.
 default-members = [
-    "archsem-core",
-    "archsem-record",
-    "archsem-ir",
-    "archsem-simplify",
-    "archsem-ref",
-    "archsem-conformance",
-    "archsem-x86",
-    "archsem-arm64",
+    "architectura-core",
+    "architectura-lang",
+    "architectura",
 ]
 
 [workspace.package]
@@ -62,35 +43,22 @@ categories = ["development-tools", "emulators"]
 publish = ["crates-io"]
 
 [workspace.dependencies]
-archsem-core = { version = "0.1.0", path = "archsem-core" }
-archsem-record = { version = "0.1.0", path = "archsem-record" }
-archsem-ir = { version = "0.1.0", path = "archsem-ir" }
-archsem-simplify = { version = "0.1.0", path = "archsem-simplify" }
-archsem-symex = { version = "0.1.0", path = "archsem-symex" }
-bitwright = { version = "0.11", default-features = false, features = ["mba", "eqsat"] }
-archsem-ref = { version = "0.1.0", path = "archsem-ref" }
+architectura-core = { version = "0.1.0", path = "architectura-core" }
+architectura-lang = { version = "0.1.0", path = "architectura-lang" }
+architectura = { version = "0.1.0", path = "architectura" }
 archsem-conformance = { version = "0.1.0", path = "archsem-conformance" }
-archsem-x86 = { version = "0.1.0", path = "archsem-x86" }
-archsem-arm64 = { version = "0.1.0", path = "archsem-arm64" }
-archsem-wasm = { version = "0.1.0", path = "archsem-wasm" }
+archsem-examples = { version = "0.1.0", path = "archsem-examples" }
+bitwright = { version = "0.11", default-features = false, features = ["mba", "eqsat"] }
 fwasm = { package = "fWASM", version = "0.1.1" }
-archsem-lua = { version = "0.1.0", path = "archsem-lua" }
 flua = { package = "fLUA", version = "0.1", features = ["std"] }
-archsem-python = { version = "0.1.0", path = "archsem-python" }
-archsem-cil = { version = "0.1.0", path = "archsem-cil" }
 cildec = "0.1"
 fnet = { package = "fNET", version = "0.1" }
-archsem-evm = { version = "0.1.0", path = "archsem-evm" }
 evm-disassembler = "0.6"
-archsem-examples = { version = "0.1.0", path = "archsem-examples" }
-archsem-lang = { version = "0.1.0", path = "archsem-lang" }
 smallvec = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 sha2 = "0.10"
 ron = "0.8"
-# `mvex` adds the Knights Corner (Intel MIC) MVEX tables and decorator
-# accessors; decoding them still requires `DecoderOptions::KNC`.
 iced-x86 = { version = "1.21", features = ["mvex"] }
 farm64 = { package = "fARM64", version = "0.1.0", features = ["std", "full"] }
 quick-xml = "0.41"
@@ -98,29 +66,19 @@ bumpalo = "3"
 
 # `cargo test` builds with this profile.
 [profile.dev]
-# Line tables keep file:line in panics and backtraces. Full debuginfo for the
-# ~1.2M lines of x86/AArch64 tables made each test binary 1.7 times larger
-# (archsem-ref's suite: 473 MB vs 279 MB) and cost a quarter of the build's
-# CPU time. Set CARGO_PROFILE_DEV_DEBUG=full when a debugger needs locals.
 debug = "line-tables-only"
-# No ThinLTO pass across one crate's codegen units. rustc runs that pass for
-# any crate above opt-level 0 (here only archsem-core), and with incremental
-# compilation it can reuse a unit whose promoted local symbols no longer match
-# the recompiled ones; the link then fails with undefined `anon.*.llvm.*`
-# symbols (rust-lang/rust#69798). That happened here after an archsem-core
-# edit. `incremental = false` would not be enough: `build.incremental` and
-# CARGO_INCREMENTAL override it.
 lto = "off"
 
-# The micro-op VM and its verifier are the hot loop of every exhaustive
-# reference sweep; at opt-level 0 those sweeps took most of the test run.
-# Debug assertions and overflow checks stay on. archsem-ref is left at
-# opt-level 0 on purpose: an override also applies to its 55K-line test suite,
-# which then took five times longer to compile on every test edit.
-[profile.dev.package.archsem-core]
+[profile.dev.package.architectura-core]
 opt-level = 1
 
-# Build scripts compile ~320 `.asem` modules via `archsem-lang`; `opt-level = 1`
-# speeds up lowering and canonical verification ~4x on cold workspace builds.
+# Build-time `.asem` compilation runs on host threads during `cargo build`/`test`.
+# `opt-level = 1` speeds up `architectura-lang` execution ~4-6x in dev builds for
+# negligible extra host compile time.
 [profile.dev.build-override]
 opt-level = 1
+
+# Keep the optimization fuzzer / property suites responsive even in unoptimized
+# test runs (`cargo test` builds dependencies with `dev`).
+[profile.dev.package.bitwright]
+opt-level = 2

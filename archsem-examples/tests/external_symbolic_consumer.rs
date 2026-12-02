@@ -1,18 +1,11 @@
 use std::collections::{BTreeMap, HashMap};
 
-use archsem_core::{
-    AddrSpace, BinOp, ChoiceKind, ChoiceKinds, ChoiceScope, ChoiceTemplate, CmpOp, ControlEffect,
-    DeterminismClass, IrEmitter, MayFaultPolicy, MemoryAccessRequest, MemoryEndian,
-    ObservableFacets, RegisterId, ResourceLimits, SemanticFidelity, SemanticPathElement,
-    SemanticProgramIdentity, SemanticProgramRevision, SemanticSite, UnOp, ValidationEvidence,
-};
-use archsem_examples::{toy_cfg_block, TOY_MANIFEST, TOY_REGISTER};
-use archsem_ir::{
+use architectura::ir::{
     BasicBlock, BlockId, BlockValue, EventSite, Function, FunctionEventMapping,
     FunctionTransformMappings, FunctionValueMapping, FunctionValueSite, InstructionOrigin, Node,
     OriginId, OriginNodeKind, OriginOptional, RtlEmitter, Terminator,
 };
-use archsem_symex::{
+use architectura::symex::{
     build_symbolic_program, execute_concolic, ConcolicExecutionArtifact,
     ConcolicExecutionArtifactLimits, ConcolicLimits, ConcolicObservation, ConcolicTrace,
     ConcolicValue, ExecutionConfig, InstructionCounterexampleArtifact,
@@ -29,6 +22,13 @@ use archsem_symex::{
     ProofObligation, ProofObligationArtifact, ProofObligationBuilder, ProofObligationLimits,
     ProofOutputKind, ProofRootKind, ProofTermName, ProofTermOp, SymbolicOrigin,
 };
+use architectura_core::{
+    AddrSpace, BinOp, ChoiceKind, ChoiceKinds, ChoiceScope, ChoiceTemplate, CmpOp, ControlEffect,
+    DeterminismClass, IrEmitter, MayFaultPolicy, MemoryAccessRequest, MemoryEndian,
+    ObservableFacets, RegisterId, ResourceLimits, SemanticFidelity, SemanticPathElement,
+    SemanticProgramIdentity, SemanticProgramRevision, SemanticSite, UnOp, ValidationEvidence,
+};
+use archsem_examples::{toy_cfg_block, TOY_MANIFEST, TOY_REGISTER};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConsumerRootKind {
@@ -700,7 +700,7 @@ fn instruction_validation_artifact_retains_real_memory_control_and_state_contrac
             if matches!(event.operation, ProofMemoryOperation::Load { .. })
                 && event.address.is_some()
                 && event.result.is_some()
-                && event.visibility == archsem_symex::EventVisibility::Visible
+                && event.visibility == architectura::symex::EventVisibility::Visible
     ));
     assert!(matches!(
         received.payload.state_delta,

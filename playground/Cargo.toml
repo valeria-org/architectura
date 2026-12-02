@@ -14,14 +14,17 @@ description = "Interactive WebAssembly playground backend for Architectura"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-archsem-core = { path = "../archsem-core", features = ["serde"] }
-archsem-ir = { path = "../archsem-ir" }
-archsem-simplify = { path = "../archsem-simplify" }
-archsem-record = { path = "../archsem-record", features = ["serde"] }
-archsem-x86 = { path = "../archsem-x86", features = ["iced"] }
-archsem-arm64 = { path = "../archsem-arm64", features = ["farm64"] }
-archsem-evm = { path = "../archsem-evm", features = ["evm"] }
-archsem-wasm = { path = "../archsem-wasm", features = ["wasm"] }
+architectura-core = { path = "../architectura-core", features = ["serde"] }
+architectura = { path = "../architectura", default-features = false, features = [
+    "ir",
+    "simplify",
+    "record",
+    "x86",
+    "arm64",
+    "evm",
+    "wasm",
+    "serde",
+] }
 iced-x86 = { version = "1.21", features = ["mvex"] }
 farm64 = { package = "fARM64", version = "0.1.0", features = ["std", "full"] }
 serde = { version = "1", features = ["derive"] }

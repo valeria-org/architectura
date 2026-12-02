@@ -1,7 +1,7 @@
 //! The Language Server Protocol front end.
 //!
 //! One rule shapes the whole design: *the compiler is the authority*. Anything
-//! that can be answered by parsing with `archsem_lang` is answered that way, and
+//! that can be answered by parsing with `architectura_lang` is answered that way, and
 //! anything that requires lowering and verification is delegated to a child
 //! process running the real compiler (see [`crate::check`]). The server's own
 //! logic is limited to what no compiler stage exposes — locating the construct
@@ -110,7 +110,7 @@ impl Document {
         self.lines.offset(&self.text, position)
     }
 
-    fn range(&self, span: archsem_lang::Span) -> Range {
+    fn range(&self, span: architectura_lang::Span) -> Range {
         self.lines.range(&self.text, span)
     }
 
@@ -129,8 +129,8 @@ impl Document {
 /// disappears on one is worse than one that degrades.
 fn parse_index(text: &str, tokens: &[RawTok]) -> Index {
     let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let lexed = archsem_lang::lexer::lex(text).ok()?;
-        let file = archsem_lang::parser::parse(&lexed).ok()?;
+        let lexed = architectura_lang::lexer::lex(text).ok()?;
+        let file = architectura_lang::parser::parse(&lexed).ok()?;
         Some(index::build(&file, text, tokens))
     }));
     parsed
@@ -525,7 +525,7 @@ impl ServerState {
                 kind: MarkupKind::Markdown,
                 value: markdown,
             }),
-            range: Some(document.range(archsem_lang::Span::new(token.start, token.end))),
+            range: Some(document.range(architectura_lang::Span::new(token.start, token.end))),
         })
     }
 
@@ -793,7 +793,7 @@ fn diagnostics_for(document: &Document, result: &CheckResult) -> Vec<Diagnostic>
     // would render as a clean file, which is the one thing it is not.
     if let Some(failure) = &result.failure {
         return vec![Diagnostic {
-            range: document.range(archsem_lang::Span::new(0, 0)),
+            range: document.range(architectura_lang::Span::new(0, 0)),
             severity: Some(DiagnosticSeverity::WARNING),
             source: Some("asem".to_string()),
             message: format!("the Asem compiler could not check this file: {failure}"),
@@ -804,7 +804,7 @@ fn diagnostics_for(document: &Document, result: &CheckResult) -> Vec<Diagnostic>
         .diagnostics
         .iter()
         .map(|item| Diagnostic {
-            range: document.range(archsem_lang::Span::new(item.start, item.end)),
+            range: document.range(architectura_lang::Span::new(item.start, item.end)),
             severity: Some(DiagnosticSeverity::ERROR),
             source: Some("asem".to_string()),
             message: if item.notes.is_empty() {
@@ -848,11 +848,11 @@ fn is_identifier(name: &str) -> bool {
 
 /// Every occurrence of the word under the cursor, scoped the way the language
 /// scopes it: a top-level name across the file, a binding inside its own body.
-fn occurrences(document: &Document, offset: usize) -> Option<Vec<archsem_lang::Span>> {
+fn occurrences(document: &Document, offset: usize) -> Option<Vec<architectura_lang::Span>> {
     let token = document.word_at(offset)?;
     let word = token.text(&document.text);
     let scope = if document.index.symbol(word).is_some() {
-        archsem_lang::Span::new(0, document.text.len())
+        architectura_lang::Span::new(0, document.text.len())
     } else {
         let owner = document.index.symbol_at(offset)?;
         if !owner.bindings.iter().any(|binding| binding.name == word)
@@ -872,7 +872,7 @@ fn occurrences(document: &Document, offset: usize) -> Option<Vec<archsem_lang::S
                     && candidate.end <= scope.end
                     && candidate.text(&document.text) == word
             })
-            .map(|candidate| archsem_lang::Span::new(candidate.start, candidate.end))
+            .map(|candidate| architectura_lang::Span::new(candidate.start, candidate.end))
             .collect(),
     )
 }

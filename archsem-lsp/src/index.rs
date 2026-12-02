@@ -1,6 +1,6 @@
 //! The per-document symbol index, derived from the compiler's own AST.
 //!
-//! Everything here is computed from [`archsem_lang::parser::parse`], so the
+//! Everything here is computed from [`architectura_lang::parser::parse`], so the
 //! server never maintains a second grammar. Only two things are re-derived: the
 //! *source text* of a construct (sliced out of the buffer with the AST's spans,
 //! which reads better in a hover than a `Debug` rendering) and the sequential
@@ -9,8 +9,8 @@
 
 use std::collections::HashMap;
 
-use archsem_lang::ast::{File, ForSource, Item, Stmt};
-use archsem_lang::Span;
+use architectura_lang::ast::{File, ForSource, Item, Stmt};
+use architectura_lang::Span;
 
 use crate::scan::{RawKind, RawTok};
 
@@ -113,7 +113,7 @@ pub struct Binding {
 ///
 /// The lookups are indexed rather than scanned. Semantic tokens classify every
 /// identifier in the buffer, and the largest checked-in source
-/// (`archsem-wasm/semantics/core.asem`) holds 2,600 items and 330,000 tokens, so a
+/// (`architectura/semantics/wasm/core.asem`) holds 2,600 items and 330,000 tokens, so a
 /// linear scan per token is the difference between a highlight pass that takes
 /// a fifth of a second and one that takes several.
 #[derive(Clone, Debug, Default)]
@@ -852,8 +852,8 @@ program RORX route "RORX" = shift_to_dest<ror>();
 
     fn index_of(source: &str) -> Index {
         let tokens = crate::scan::scan(source);
-        let lexed = archsem_lang::lexer::lex(source).expect("lexes");
-        let file = archsem_lang::parser::parse(&lexed).expect("parses");
+        let lexed = architectura_lang::lexer::lex(source).expect("lexes");
+        let file = architectura_lang::parser::parse(&lexed).expect("parses");
         build(&file, source, &tokens)
     }
 

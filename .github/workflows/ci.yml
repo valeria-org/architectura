@@ -95,10 +95,9 @@ jobs:
       - name: Check portable crates with all supported features
         working-directory: architectura
         run: >-
-          cargo check --locked --target ${{ matrix.target }} --all-targets
-          --all-features -p archsem-core -p archsem-record -p archsem-ir
-          -p archsem-simplify -p archsem-symex -p archsem-ref
-          -p archsem-conformance -p archsem-x86 -p archsem-arm64
+          cargo check --locked --target ${{ matrix.target }}
+          -p architectura-core -p architectura
+          --features architectura-core/serde,architectura/ir,architectura/simplify,architectura/record,architectura/reference,architectura/symex,architectura/x86-semantics,architectura/arm64-semantics,architectura/serde
 
   offline:
     name: ${{ matrix.name }}
@@ -108,23 +107,25 @@ jobs:
       matrix:
         include:
           - name: Core and recorder serde
-            command: cargo test --locked -p archsem-core -p archsem-record --all-features
+            command: cargo test --locked -p architectura-core --all-features && cargo test --locked -p architectura --lib --features record,serde
           - name: iced-x86 adapter
-            command: cargo test --locked -p archsem-x86 --features iced
+            command: cargo test --locked -p architectura --features x86,record --lib --test x86_suite
           - name: fARM64 adapter
-            command: cargo test --locked -p archsem-arm64 --features farm64
+            command: cargo test --locked -p architectura --features arm64,ir,record --lib
           - name: fNET CIL adapter
-            command: cargo test --locked -p archsem-cil --features cil
+            command: cargo test --locked -p architectura --features cil,record --test cil_cfg_support --test cil_disassembly_support --test cil_lift_support --test cil_module_support --test cil_normalize_support --test cil_object_support
           - name: fLUA Lua bytecode adapter
-            command: cargo test --locked -p archsem-lua --features lua
+            command: cargo test --locked -p architectura --features lua-runtime,record,serde --test lua_support --test lua_numeric_text --test lua_scalar_semantics --test lua_verification --test lua_runtime --test lua_calls
           - name: evm-disassembler adapter
-            command: cargo test --locked -p archsem-evm --features evm
+            command: cargo test --locked -p architectura --features evm,reference --test evm_cfg_support --test evm_code_support --test evm_function_stack_graph --test evm_lift_support
           - name: CPython 3.11.9 wordcode adapter
-            command: cargo test --locked -p archsem-python --features python
-          - name: Offline all-feature workspace
-            command: ARCHSEM_REQUIRE_CXX=1 cargo test --locked --workspace --all-targets --all-features --exclude archsem-llvm
+            command: cargo test --locked -p architectura --features python,reference --test python_handlers
+          - name: WebAssembly adapter
+            command: cargo test --locked -p architectura --features wasm,record,reference --test wasm_cfg_support --test wasm_conditions --test wasm_large_immediates --test wasm_module_support --test wasm_name_section --test wasm_trapping_arithmetic
+          - name: Offline full-feature workspace
+            command: ARCHSEM_REQUIRE_CXX=1 cargo test --locked --workspace --features architectura/full,architectura-core/serde,architectura-lang/serde,archsem-capi/symex
           - name: fARM64 observed-form coverage
-            command: cargo run --locked -p archsem-arm64 --features farm64 --example code_sweep -- --check
+            command: cargo run --locked -p architectura --features arm64,ir,record --example arm64_code_sweep -- --check
     steps:
       - name: Check out architectura
         uses: actions/checkout@v6
@@ -153,8 +154,9 @@ jobs:
       - name: Lint every environment-independent target
         working-directory: architectura
         run: >-
-          cargo clippy --locked --workspace --all-targets --all-features
-          --exclude archsem-llvm -- -D warnings
+          cargo clippy --locked --workspace --all-targets
+          --features architectura/full,architectura-core/serde,architectura-lang/serde,archsem-capi/symex
+          -- -D warnings
 
   cmake-consumer:
     name: C/C++ consumer (CMake, ${{ matrix.name }})
@@ -246,8 +248,8 @@ jobs:
       - name: Build environment-independent documentation
         working-directory: architectura
         run: >-
-          cargo doc --locked --workspace --all-features --no-deps
-          --exclude archsem-llvm
+          cargo doc --locked --workspace --no-deps
+          --features architectura/full,architectura-core/serde,architectura-lang/serde
 
   semver:
     name: Public API compatibility
@@ -268,8 +270,8 @@ jobs:
         with:
           manifest-path: architectura/Cargo.toml
           baseline-rev: ${{ github.event.pull_request.base.sha }}
-          feature-group: all-features
-          package: archsem-core, archsem-lang, archsem-record, archsem-ir, archsem-simplify, archsem-symex, archsem-ref, archsem-x86, archsem-arm64, archsem-wasm, archsem-evm, archsem-cil, archsem-lua
+          feature-group: default-features
+          package: architectura-core, architectura-lang, architectura
 
   llvm:
     name: LLVM 21 backend
@@ -293,7 +295,7 @@ jobs:
           sudo apt-get install --yes libedit-dev libffi-dev libpolly-21-dev libxml2-dev libzstd-dev zlib1g-dev
       - name: Test the LLVM adapter
         working-directory: architectura
-        run: cargo test --locked -p archsem-llvm
+        run: cargo test --locked -p architectura --features llvm,x86,arm64 --test llvm_shared_conformance
       - name: Lint the LLVM adapter
         working-directory: architectura
-        run: cargo clippy --locked -p archsem-llvm --all-targets -- -D warnings
+        run: cargo clippy --locked -p architectura --features llvm,x86,arm64 --lib --test llvm_shared_conformance -- -D warnings

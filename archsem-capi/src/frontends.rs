@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::ffi::{c_char, CString};
 use std::ptr;
 
-use archsem_core::{InsnView, ResourceLimits};
-use archsem_ir::Function;
+use architectura::ir::Function;
+use architectura_core::{InsnView, ResourceLimits};
 
 use crate::abi;
 use crate::lift::{flow_code, Failure, InsnMeta, LiftedFunction};
@@ -21,9 +21,9 @@ use crate::{bytes, guarded, invalid, Error, FunctionView};
 /// malformed function streams remain inventory entries with a lift diagnostic.
 pub struct LuaModuleHandle {
     bytes: Vec<u8>,
-    functions: Vec<Result<archsem_lua::LuaFunction, String>>,
+    functions: Vec<Result<architectura::lua::LuaFunction, String>>,
     sources: Vec<CString>,
-    lines: Vec<(u64, archsem_lua::LuaDebugInfo)>,
+    lines: Vec<(u64, architectura::lua::LuaDebugInfo)>,
     root: u32,
 }
 
@@ -56,10 +56,10 @@ pub unsafe extern "C" fn archsem_lua_module_open(
         // SAFETY: guaranteed by the caller.
         let data = unsafe { bytes(bytes_ptr, len) }?;
         ResourceLimits::STANDARD
-            .check(archsem_core::ResourceKind::InputBytes, len as u64)
+            .check(architectura_core::ResourceKind::InputBytes, len as u64)
             .map_err(|e| Failure::new(abi::STATUS_DECODE_FAILED, e.to_string()))?;
         let data = data.to_vec();
-        let module = archsem_lua::LuaModule::parse(&data)
+        let module = architectura::lua::LuaModule::parse(&data)
             .map_err(|e| Failure::new(abi::STATUS_DECODE_FAILED, e.to_string()))?;
         let root = module.root_index() as u32;
         let sources = module
@@ -244,7 +244,10 @@ pub unsafe extern "C" fn archsem_lift_lua_function_restored(
             return Err(invalid("unknown function flags"));
         }
         ResourceLimits::STANDARD
-            .check(archsem_core::ResourceKind::DecodeRows, trace_count as u64)
+            .check(
+                architectura_core::ResourceKind::DecodeRows,
+                trace_count as u64,
+            )
             .map_err(|e| Failure::new(abi::STATUS_DECODE_FAILED, e.to_string()))?;
         if trace_count != 0 && traces.is_null() {
             return Err(invalid("null trace start table"));
@@ -261,7 +264,7 @@ pub unsafe extern "C" fn archsem_lift_lua_function_restored(
             .collect();
         // SAFETY: caller contract.
         let module = unsafe { module.as_ref() }.ok_or_else(|| invalid("null module"))?;
-        let parsed = archsem_lua::LuaModule::parse(&module.bytes)
+        let parsed = architectura::lua::LuaModule::parse(&module.bytes)
             .map_err(|e| Failure::new(abi::STATUS_DECODE_FAILED, e.to_string()))?;
         let function = parsed
             .decode_function_restored(index as usize, &starts)
@@ -297,7 +300,10 @@ pub unsafe extern "C" fn archsem_lift_lua_function_restored_with_header(
             return Err(invalid("unknown function flags"));
         }
         ResourceLimits::STANDARD
-            .check(archsem_core::ResourceKind::DecodeRows, trace_count as u64)
+            .check(
+                architectura_core::ResourceKind::DecodeRows,
+                trace_count as u64,
+            )
             .map_err(|e| Failure::new(abi::STATUS_DECODE_FAILED, e.to_string()))?;
         if trace_count != 0 && traces.is_null() {
             return Err(invalid("null trace start table"));
@@ -314,7 +320,7 @@ pub unsafe extern "C" fn archsem_lift_lua_function_restored_with_header(
             .collect();
         // SAFETY: caller contract.
         let module = unsafe { module.as_ref() }.ok_or_else(|| invalid("null module"))?;
-        let parsed = archsem_lua::LuaModule::parse(&module.bytes)
+        let parsed = architectura::lua::LuaModule::parse(&module.bytes)
             .map_err(|e| Failure::new(abi::STATUS_DECODE_FAILED, e.to_string()))?;
         let function = parsed
             .decode_function_restored_with_header(index as usize, header_word, &starts)
@@ -324,51 +330,53 @@ pub unsafe extern "C" fn archsem_lift_lua_function_restored_with_header(
 }
 
 fn lift_lua_decoded(
-    function: &archsem_lua::LuaFunction,
+    function: &architectura::lua::LuaFunction,
     flags: u32,
     out: *mut *mut FunctionView,
 ) -> Result<(), Failure> {
     let lifted = |function: Function, meta| LiftedFunction {
         namer: lua_name,
-        manifest: &archsem_lua::LUA_MANIFEST,
+        manifest: &architectura::lua::LUA_MANIFEST,
         isa: None,
         function,
         meta,
     };
-    let result =
-        match archsem_lua::lift_decoded_function_cfg(function.clone(), &ResourceLimits::STANDARD) {
-            Ok(done) => {
-                let metas = done
-                    .function
-                    .instructions()
-                    .iter()
-                    .map(|insn| {
-                        let (address, mut record) = meta(
-                            insn,
-                            insn.instruction().mnemonic().as_str().to_uppercase(),
-                            insn.route().as_str().to_string(),
+    let result = match architectura::lua::lift_decoded_function_cfg(
+        function.clone(),
+        &ResourceLimits::STANDARD,
+    ) {
+        Ok(done) => {
+            let metas = done
+                .function
+                .instructions()
+                .iter()
+                .map(|insn| {
+                    let (address, mut record) = meta(
+                        insn,
+                        insn.instruction().mnemonic().as_str().to_uppercase(),
+                        insn.route().as_str().to_string(),
+                    );
+                    if insn.is_synthetic() {
+                        record.disassembly = format!(
+                            "{} ; synthetic for {:#x}",
+                            record.disassembly,
+                            insn.origin_address()
                         );
-                        if insn.is_synthetic() {
-                            record.disassembly = format!(
-                                "{} ; synthetic for {:#x}",
-                                record.disassembly,
-                                insn.origin_address()
-                            );
-                        }
-                        (address, record)
-                    })
-                    .collect();
-                Ok(lifted(done.outcome.function, metas))
-            }
-            Err(archsem_lua::CfgError::Driver(failure)) => {
-                let failure = *failure;
-                let message = format!("cfg driver: {:?}", failure.error);
-                let partial = (flags & abi::FUNCTION_KEEP_PARTIAL != 0)
-                    .then(|| Box::new(lifted(failure.function, BTreeMap::new())));
-                Err((Failure::new(abi::STATUS_INCOMPLETE, message), partial))
-            }
-            Err(e) => Err((Failure::new(abi::STATUS_LIFT_FAILED, e.to_string()), None)),
-        };
+                    }
+                    (address, record)
+                })
+                .collect();
+            Ok(lifted(done.outcome.function, metas))
+        }
+        Err(architectura::lua::CfgError::Driver(failure)) => {
+            let failure = *failure;
+            let message = format!("cfg driver: {:?}", failure.error);
+            let partial = (flags & abi::FUNCTION_KEEP_PARTIAL != 0)
+                .then(|| Box::new(lifted(failure.function, BTreeMap::new())));
+            Err((Failure::new(abi::STATUS_INCOMPLETE, message), partial))
+        }
+        Err(e) => Err((Failure::new(abi::STATUS_LIFT_FAILED, e.to_string()), None)),
+    };
     publish(out, result, flags)
 }
 
@@ -426,8 +434,8 @@ fn publish(
 
 // ─── EVM ─────────────────────────────────────────────────────────────────
 
-fn evm_fork(fork: u32) -> Option<archsem_evm::EvmFork> {
-    use archsem_evm::EvmFork as F;
+fn evm_fork(fork: u32) -> Option<architectura::evm::EvmFork> {
+    use architectura::evm::EvmFork as F;
     Some(match fork {
         abi::EVM_FORK_FRONTIER => F::Frontier,
         abi::EVM_FORK_HOMESTEAD => F::Homestead,
@@ -451,7 +459,7 @@ fn lift_evm(
 ) -> Result<LiftedFunction, (Failure, Option<Box<LiftedFunction>>)> {
     let fork =
         evm_fork(fork).ok_or_else(|| (invalid(&format!("unknown EVM fork {fork}")), None))?;
-    let code = archsem_evm::EvmCode::parse(code, fork).map_err(|error| {
+    let code = architectura::evm::EvmCode::parse(code, fork).map_err(|error| {
         (
             Failure::new(abi::STATUS_DECODE_FAILED, error.to_string()),
             None,
@@ -459,12 +467,12 @@ fn lift_evm(
     })?;
     let lifted = |function: Function, meta| LiftedFunction {
         namer: evm_name,
-        manifest: &archsem_evm::EVM_MANIFEST,
+        manifest: &architectura::evm::EVM_MANIFEST,
         isa: None,
         function,
         meta,
     };
-    match archsem_evm::lift_code_cfg(&code, &ResourceLimits::STANDARD) {
+    match architectura::evm::lift_code_cfg(&code, &ResourceLimits::STANDARD) {
         Ok(lifted_code) => {
             let metas = lifted_code
                 .function
@@ -479,7 +487,7 @@ fn lift_evm(
                 .collect();
             Ok(lifted(lifted_code.outcome.function, metas))
         }
-        Err(archsem_evm::CfgError::Driver(failure)) => {
+        Err(architectura::evm::CfgError::Driver(failure)) => {
             let failure = *failure;
             let message = format!("cfg driver: {:?}", failure.error);
             let partial = keep_partial.then(|| Box::new(lifted(failure.function, BTreeMap::new())));
@@ -543,8 +551,8 @@ fn cil_failure(error: impl std::fmt::Display) -> Failure {
     Failure::new(abi::STATUS_DECODE_FAILED, error.to_string())
 }
 
-fn default_mode(module: &archsem_cil::CilModule<'_>) -> archsem_core::CpuMode {
-    module.forced_mode().unwrap_or(archsem_cil::CIL64)
+fn default_mode(module: &architectura::cil::CilModule<'_>) -> architectura_core::CpuMode {
+    module.forced_mode().unwrap_or(architectura::cil::CIL64)
 }
 
 /// Open a .NET PE image (`.dll`/`.exe`). The bytes are copied.
@@ -568,7 +576,7 @@ pub unsafe extern "C" fn archsem_cil_module_open(
         unsafe { *out = ptr::null_mut() };
         // SAFETY: guaranteed by the caller.
         let image = unsafe { bytes(image, len) }?.to_vec();
-        let module = archsem_cil::CilModule::parse(&image).map_err(cil_failure)?;
+        let module = architectura::cil::CilModule::parse(&image).map_err(cil_failure)?;
         let mode = default_mode(&module);
         let names = module
             .methods()
@@ -695,52 +703,53 @@ pub unsafe extern "C" fn archsem_lift_cil_method(
         if id == 0 || id as usize > handle.names.len() {
             return Err(invalid(&format!("no method with id {id}")));
         }
-        let module = archsem_cil::CilModule::parse(&handle.image).map_err(cil_failure)?;
+        let module = architectura::cil::CilModule::parse(&handle.image).map_err(cil_failure)?;
         let mode = match pointer_bits {
             0 => default_mode(&module),
-            32 => archsem_cil::CIL32,
-            64 => archsem_cil::CIL64,
+            32 => architectura::cil::CIL32,
+            64 => architectura::cil::CIL64,
             other => return Err(invalid(&format!("pointer width {other} is not 32 or 64"))),
         };
         let body = module
-            .method_body(archsem_cil::cildec::Rid::new(id), mode)
+            .method_body(architectura::cil::cildec::Rid::new(id), mode)
             .map_err(|error| Failure::new(abi::STATUS_UNSUPPORTED, error.to_string()))?;
         let keep_partial = flags & abi::FUNCTION_KEEP_PARTIAL != 0;
-        let result = match archsem_cil::lift_method_cfg(&module, &body, &ResourceLimits::STANDARD) {
-            Ok(lifted) => {
-                let metas = cil_metas(lifted.function.instructions());
-                Ok(LiftedFunction {
-                    namer: cil_name,
-                    manifest: &archsem_cil::CIL_MANIFEST,
-                    isa: None,
-                    function: lifted.outcome.function,
-                    meta: metas,
-                })
-            }
-            Err(archsem_cil::CfgError::Driver(failure)) => {
-                let failure = *failure;
-                let message = format!("cfg driver: {:?}", failure.error);
-                let partial = keep_partial.then(|| {
-                    Box::new(LiftedFunction {
+        let result =
+            match architectura::cil::lift_method_cfg(&module, &body, &ResourceLimits::STANDARD) {
+                Ok(lifted) => {
+                    let metas = cil_metas(lifted.function.instructions());
+                    Ok(LiftedFunction {
                         namer: cil_name,
-                        manifest: &archsem_cil::CIL_MANIFEST,
+                        manifest: &architectura::cil::CIL_MANIFEST,
                         isa: None,
-                        function: failure.function,
-                        meta: BTreeMap::new(),
+                        function: lifted.outcome.function,
+                        meta: metas,
                     })
-                });
-                Err((Failure::new(abi::STATUS_INCOMPLETE, message), partial))
-            }
-            Err(error) => Err((
-                Failure::new(abi::STATUS_UNSUPPORTED, error.to_string()),
-                None,
-            )),
-        };
+                }
+                Err(architectura::cil::CfgError::Driver(failure)) => {
+                    let failure = *failure;
+                    let message = format!("cfg driver: {:?}", failure.error);
+                    let partial = keep_partial.then(|| {
+                        Box::new(LiftedFunction {
+                            namer: cil_name,
+                            manifest: &architectura::cil::CIL_MANIFEST,
+                            isa: None,
+                            function: failure.function,
+                            meta: BTreeMap::new(),
+                        })
+                    });
+                    Err((Failure::new(abi::STATUS_INCOMPLETE, message), partial))
+                }
+                Err(error) => Err((
+                    Failure::new(abi::STATUS_UNSUPPORTED, error.to_string()),
+                    None,
+                )),
+            };
         publish(out, result, flags)
     })
 }
 
-fn cil_metas(instructions: &[archsem_cil::CilInsn]) -> BTreeMap<u64, InsnMeta> {
+fn cil_metas(instructions: &[architectura::cil::CilInsn]) -> BTreeMap<u64, InsnMeta> {
     instructions
         .iter()
         .map(|insn| {
@@ -758,7 +767,7 @@ fn cil_metas(instructions: &[archsem_cil::CilInsn]) -> BTreeMap<u64, InsnMeta> {
 
 /// Opaque WebAssembly module handle (validated, owning its bytes).
 pub struct WasmModuleHandle {
-    module: archsem_wasm::WasmModule,
+    module: architectura::wasm::WasmModule,
     names: Vec<CString>,
 }
 
@@ -784,7 +793,7 @@ pub unsafe extern "C" fn archsem_wasm_module_open(
         unsafe { *out = ptr::null_mut() };
         // SAFETY: guaranteed by the caller.
         let data = unsafe { bytes(bytes_ptr, len) }?;
-        let module = archsem_wasm::WasmModule::parse(data)
+        let module = architectura::wasm::WasmModule::parse(data)
             .map_err(|error| Failure::new(abi::STATUS_DECODE_FAILED, error.to_string()))?;
         let names = module
             .functions()
@@ -884,45 +893,47 @@ pub unsafe extern "C" fn archsem_lift_wasm_function(
         let keep_partial = flags & abi::FUNCTION_KEEP_PARTIAL != 0;
         let lifted = |function: Function, meta| LiftedFunction {
             namer: wasm_name,
-            manifest: &archsem_wasm::WASM_MANIFEST,
+            manifest: &architectura::wasm::WASM_MANIFEST,
             isa: None,
             function,
             meta,
         };
-        let result =
-            match archsem_wasm::lift_function_cfg(&handle.module, index, &ResourceLimits::STANDARD)
-            {
-                Ok(done) => {
-                    let metas = done
-                        .function
-                        .instructions()
-                        .iter()
-                        .map(|insn| {
-                            meta(
-                                insn,
-                                insn.mnemonic_id().as_str().to_uppercase(),
-                                insn.mnemonic_id().as_str().to_string(),
-                            )
-                        })
-                        .collect();
-                    Ok(lifted(done.outcome.function, metas))
-                }
-                Err(archsem_wasm::CfgError::Decode(error)) => Err((
-                    Failure::new(abi::STATUS_INVALID_ARGUMENT, error.to_string()),
-                    None,
-                )),
-                Err(archsem_wasm::CfgError::Driver(failure)) => {
-                    let failure = *failure;
-                    let message = format!("cfg driver: {:?}", failure.error);
-                    let partial =
-                        keep_partial.then(|| Box::new(lifted(failure.function, BTreeMap::new())));
-                    Err((Failure::new(abi::STATUS_INCOMPLETE, message), partial))
-                }
-                Err(error) => Err((
-                    Failure::new(abi::STATUS_LIFT_FAILED, error.to_string()),
-                    None,
-                )),
-            };
+        let result = match architectura::wasm::lift_function_cfg(
+            &handle.module,
+            index,
+            &ResourceLimits::STANDARD,
+        ) {
+            Ok(done) => {
+                let metas = done
+                    .function
+                    .instructions()
+                    .iter()
+                    .map(|insn| {
+                        meta(
+                            insn,
+                            insn.mnemonic_id().as_str().to_uppercase(),
+                            insn.mnemonic_id().as_str().to_string(),
+                        )
+                    })
+                    .collect();
+                Ok(lifted(done.outcome.function, metas))
+            }
+            Err(architectura::wasm::CfgError::Decode(error)) => Err((
+                Failure::new(abi::STATUS_INVALID_ARGUMENT, error.to_string()),
+                None,
+            )),
+            Err(architectura::wasm::CfgError::Driver(failure)) => {
+                let failure = *failure;
+                let message = format!("cfg driver: {:?}", failure.error);
+                let partial =
+                    keep_partial.then(|| Box::new(lifted(failure.function, BTreeMap::new())));
+                Err((Failure::new(abi::STATUS_INCOMPLETE, message), partial))
+            }
+            Err(error) => Err((
+                Failure::new(abi::STATUS_LIFT_FAILED, error.to_string()),
+                None,
+            )),
+        };
         publish(out, result, flags)
     })
 }

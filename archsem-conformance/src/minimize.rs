@@ -24,7 +24,7 @@
 
 use core::fmt;
 
-use archsem_core::ResourceLimits;
+use architectura_core::ResourceLimits;
 
 use crate::oracle::{
     ArtifactBits, EnvironmentInput, EnvironmentValue, InitialState, InstructionContext,
@@ -716,7 +716,7 @@ fn bits_at_candidate_mut(
 mod tests {
     use std::convert::Infallible;
 
-    use archsem_core::ResourceLimits;
+    use architectura_core::ResourceLimits;
 
     use super::*;
     use crate::oracle::{

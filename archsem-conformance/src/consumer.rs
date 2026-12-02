@@ -7,18 +7,18 @@
 //! program with explicit provenance inputs, architectural state seeds, and
 //! fault/transaction metadata.
 
-use archsem_core::vm::ImmExprRef::Lit;
-use archsem_core::vm::MicroOpRef::{
+use architectura::x86::regmap;
+use architectura_core::vm::ImmExprRef::Lit;
+use architectura_core::vm::MicroOpRef::{
     BinOp as VmBinOp, Cmp, Commit, Const, Load, OpaqueIntrinsic, ReadFlag, ReadReg, Return, Store,
     Transaction, WriteFlag, WriteReg,
 };
-use archsem_core::vm::{EffectSpec, RegRef, SemProgram, TargetSpec};
-use archsem_core::{
+use architectura_core::vm::{EffectSpec, RegRef, SemProgram, TargetSpec};
+use architectura_core::{
     AnnulRule, BinOp, CmpOp, DeterminismClass, FaultClass, FaultKind, FaultTrigger, Flag,
     ObservableFacets, OpaqueIntrinsicSpecRef, OpaqueIntrinsicTemplateRef, ProgressModel,
     RegisterDesc, RegisterId, SemanticFidelity, TransactionModel,
 };
-use archsem_x86::regmap;
 
 /// Stable page-fault identity used by fault-injected consumer fixtures.
 pub static CONSUMER_PAGE_FAULT: FaultKind =
@@ -172,7 +172,7 @@ static FLAG_RECONSTRUCTION: SemProgram = SemProgram::new(
             val: Lit(0),
             w: Lit(64),
         },
-        archsem_core::MicroOp::Select {
+        architectura_core::MicroOp::Select {
             dst: 6,
             cond: 3,
             a: 4,
@@ -629,7 +629,7 @@ static FAULTING_GATHER_RESTART: SemProgram = SemProgram::new(
         Transaction {
             model: TransactionModel::Progressive,
         },
-        archsem_core::MicroOp::Progress {
+        architectura_core::MicroOp::Progress {
             model: ProgressModel::CanonicalPrefix,
         },
         Const {
@@ -673,7 +673,7 @@ static FAULTING_SCATTER_RESTART: SemProgram = SemProgram::new(
         Transaction {
             model: TransactionModel::Progressive,
         },
-        archsem_core::MicroOp::Progress {
+        architectura_core::MicroOp::Progress {
             model: ProgressModel::CanonicalPrefix,
         },
         Const {

@@ -1,29 +1,29 @@
 # Execution, Recording & Lowering
 
-Architectura provides four execution and backend consumers alongside `archsem-ir`:
+Architectura provides four execution and backend modules inside `architectura` alongside `architectura::ir`:
 
-1. **`archsem-ref`** — Independent bounded concrete reference oracle
-2. **`archsem-symex`** — Self-contained bounded symbolic & concolic execution and proof obligations
-3. **`archsem-record`** — Action-stream recorder (`IrEmitter` → serializable `RecordedInstruction`)
-4. **`archsem-llvm`** — Reference LLVM IR emitter and Register-SSA lowering backend
+1. **`architectura::reference`** *(feature `reference`, default)* — Independent bounded concrete reference oracle
+2. **`architectura::symex`** *(feature `symex`)* — Self-contained bounded symbolic & concolic execution and proof obligations
+3. **`architectura::record`** *(feature `record`, default)* — Action-stream recorder (`IrEmitter` → serializable `RecordedInstruction`)
+4. **`architectura::llvm`** *(feature `llvm`)* — Reference LLVM IR emitter and Register-SSA lowering backend
 
-## Concrete Reference Execution (`archsem-ref`)
+## Concrete Reference Execution (`architectura::reference`)
 
-`archsem-ref` is an independent concrete interpreter (`#![forbid(unsafe_code)]`) used as a common-mode-failure oracle against `archsem-simplify`, `archsem-symex`, and `archsem-llvm`. It deliberately maintains its own 1–512-bit `BitVector` evaluator rather than sharing evaluation code with `archsem-simplify` or `archsem-symex`.
+`architectura::reference` is an independent concrete interpreter (`#[forbid(unsafe_code)]`) used as a common-mode-failure oracle against `architectura::simplify`, `architectura::symex`, and `architectura::llvm`. It deliberately maintains its own 1–512-bit `BitVector` evaluator rather than sharing evaluation code with `architectura::simplify` or `architectura::symex`.
 
 - **Definedness:** Raw shifts/rotates with count `>= width`, division/remainder by zero, `INT_MIN / -1`, and invalid lane indices return `PartialOperation` instead of panicking or inheriting host overflow.
 - **Pluggable Environment (`ReferenceEnvironment`):** Composes `RegisterEnvironment`, `MemoryEnvironment`, `ChoiceEnvironment`, `FloatingPointEnvironment`, and `OpaqueEnvironment`.
   - The stock `ConcreteEnvironment` stores exact `(RegisterId, bits)` cells and byte-addressed sparse memory keyed by `(AddrSpace, BitVector)`.
   - Optional `arm64-guest` feature connects `ConcreteEnvironment::with_arm64_bindings` and `with_arm64_services` to exact AArch64 FP, SVE/SME VL/SVL, MOPS, MTE, RCW/LSFE, LS64, and TIndex policies.
 - **Fault Visibility (`ReferenceExecution::visible_state`):** `ReferenceExecution` separates raw environment mutations (`outcome: ExecutionOutcome`) from `ArchitecturallyVisibleState` (`Exact`, `CanonicalPrefix`, `PermittedMemorySubset`, or `Unsupported(ReferenceVisibilityBoundary)` when an eager environment cannot roll back a `Restartable` fault).
-- **Suspensible Opaque Execution:** `ReferenceEmitter::suspend()` / `ReferenceEmitterState::resume()` allows embeddings (such as `archsem-lua/runtime`) to complete reentrant guest services without losing session counters, choices, or transaction state.
+- **Suspensible Opaque Execution:** `ReferenceEmitter::suspend()` / `ReferenceEmitterState::resume()` allows embeddings (such as `architectura` with `features = ["lua-runtime"]`) to complete reentrant guest services without losing session counters, choices, or transaction state.
 
-## Bounded Symbolic & Concolic Execution (`archsem-symex`)
+## Bounded Symbolic & Concolic Execution (`architectura::symex`)
 
-`archsem-symex` lowers a complete `Function` via `RegisterSsa` into `SymbolicProgram` block templates and explores paths deterministically within explicit `ExecutionConfig` budgets—without requiring LLVM or an external SMT solver.
+`architectura::symex` (enabled via `features = ["symex"]`) lowers a complete `Function` via `RegisterSsa` into `SymbolicProgram` block templates and explores paths deterministically within explicit `ExecutionConfig` budgets—without requiring LLVM or an external SMT solver.
 
 > [!WARNING]
-> **Licensing:** `archsem-symex` depends on `bitwright` (`PolyForm-Noncommercial-1.0.0`). Noncommercial use is free; commercial use requires a license from `bitwright`'s licensor.
+> **Licensing:** Enabling `symex` depends on `bitwright` (`PolyForm-Noncommercial-1.0.0`). Noncommercial use is free; commercial use requires a license from `bitwright`'s licensor.
 
 ### Symbolic Engine & `bitwright` Integration
 
@@ -43,16 +43,16 @@ Architectura provides four execution and backend consumers alongside `archsem-ir
 - **`InstructionValidationObligation` & `InstructionCounterexampleArtifact`:** Packages a complete instruction/case validation handoff (inputs, choices, preconditions, observable roots, faults, register deltas, rewrite mappings, and bounds). External solver models can be replayed against `InstructionCounterexampleArtifact` to verify mismatches and map them backward through rewrite provenance.
 - **Rewrite Checking (`transform-check` feature):** `check_fragment_transform` and `check_function_transform` provide translation-validation checks for fragment/function rewrites during fuzzing and testing.
 
-## Action Recording (`archsem-record`)
+## Action Recording (`architectura::record`)
 
 `ActionRecorder` implements `IrEmitter<Value = ValueRef>` to record every emitted semantic action as a self-typed `SemanticAction` trace without committing to any compiler IR:
 
 - `ActionRecorder::finish(control)` validates definition order, widths (`1..=512`), choice identities, memory contracts, transaction/progress placement, and terminal consistency, returning a `RecordedInstruction` with stable `EventId`s, interned `SemanticSite`s, and `RecordedControlEffect`.
-- With the `serde` feature enabled, `RecordedInstruction` serializes cleanly to JSON for inspection, cross-architecture diffing, or external transpilation.
+- With `features = ["serde"]` enabled on `architectura`, `RecordedInstruction` serializes cleanly to JSON for inspection, cross-architecture diffing, or external transpilation.
 
-## Reference LLVM Backend (`archsem-llvm`)
+## Reference LLVM Backend (`architectura::llvm`)
 
-`archsem-llvm` (`publish = false`, host-only, linking LLVM 21.1 via `llvm-sys`) provides `LlvmEmitter`, proving the framework's IR-agnostic design on a production compiler IR:
+`architectura::llvm` (opt-in `features = ["llvm"]`, host-only, linking LLVM 21.1 via `llvm-sys`) provides `LlvmEmitter`, proving the framework's IR-agnostic design on a production compiler IR:
 
 - **Uniform Integer Values:** Every `IrEmitter::Value` is an LLVM integer of exact bit width (`1..=512`); registers use width-typed `alloca`s in the prologue initialized with `freeze undef` (never raw per-use `undef` or poison); floating-point ops `bitcast` across `float`/`double`.
 - **Choice Bindings:** `LlvmEmitter::new` accepts non-persistent choices; `LlvmEmitter::new_with_choice_bindings` takes a `ChoiceBindingEnvironment` to declare and load immutable external symbols for persistent scopes (`ExecutionSession`, `MachineProfile`, `ExternallySupplied`).

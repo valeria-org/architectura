@@ -7,13 +7,13 @@
 //! preceded by explicit fault predicates, and ordered/progressive effects stay
 //! visible as events.
 
-use archsem_core::{
+use architectura::x86::regmap;
+use architectura_core::{
     AnnulRule, BinOp, ChoiceKey, ChoiceKinds, ChoiceTemplate, CmpOp, DeterminismClass, EffectSpec,
     FaultClass, FaultKind, FaultTrigger, Flag, FlowClass, FpOp, ImmExpr, InsnView, IrEmitter,
     LiftError, MicroOp, ObservableFacets, OperandView, RegRef, RegisterId, RoundMode, RoundSrc,
     SemProgram, SemanticControl, SemanticFidelity, TargetSpec,
 };
-use archsem_x86::regmap;
 
 use crate::{adversarial, fixture, run_program_case};
 
@@ -534,7 +534,7 @@ impl InsnView for HazardInsn {
 
     fn operand(&self, index: usize) -> OperandView {
         assert_eq!(index, 0, "hazard fixtures expose only memory operand zero");
-        OperandView::Memory(archsem_core::MemoryView::base(
+        OperandView::Memory(architectura_core::MemoryView::base(
             regmap::gpr(regmap::RAX, 64),
             64,
         ))
@@ -579,7 +579,7 @@ pub fn run_hazard<E: IrEmitter>(
 mod tests {
     use std::collections::BTreeSet;
 
-    use archsem_core::{
+    use architectura_core::{
         ChoiceDomain, ChoiceKind, ChoiceScope, MemoryOrdering, MemoryOrderingSource, ProgressModel,
         ResourceLimits, TransactionModel,
     };
@@ -724,7 +724,7 @@ mod tests {
                     assert!(case.program.ops.iter().any(|op| matches!(
                         op,
                         MicroOp::AtomicRmw {
-                            event: archsem_core::AtomicEventSpec {
+                            event: architectura_core::AtomicEventSpec {
                                 ordering: MemoryOrderingSource::Explicit(
                                     MemoryOrdering::SequentiallyConsistent
                                 ),

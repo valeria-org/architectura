@@ -5,7 +5,7 @@
 //! which is exact. A register this table does not know gets a generic,
 //! still-unique spelling rather than a guess.
 
-use archsem_core::{RegisterDesc, RegisterRole};
+use architectura_core::{RegisterDesc, RegisterRole};
 
 use crate::lift::Isa;
 
@@ -39,14 +39,14 @@ pub(crate) fn evm_name(reg: RegisterDesc) -> String {
         "basefee",
         "blobbasefee",
     ];
-    let named = if reg.id == archsem_evm::EVM_SP.id {
+    let named = if reg.id == architectura::evm::EVM_SP.id {
         Some("sp".to_string())
-    } else if reg.id == archsem_evm::EVM_MSIZE.id {
+    } else if reg.id == architectura::evm::EVM_MSIZE.id {
         Some("msize".to_string())
-    } else if reg.id == archsem_evm::EVM_RETURNDATASIZE.id {
+    } else if reg.id == architectura::evm::EVM_RETURNDATASIZE.id {
         Some("returndatasize".to_string())
     } else {
-        archsem_evm::ENVIRONMENT_REGISTERS
+        architectura::evm::ENVIRONMENT_REGISTERS
             .iter()
             .position(|env| env.id == reg.id)
             .map(|index| ENVIRONMENT[index].to_string())
@@ -56,7 +56,7 @@ pub(crate) fn evm_name(reg: RegisterDesc) -> String {
 
 /// CIL: the runtime registers and the evaluation-stack/argument/local slots.
 pub(crate) fn cil_name(reg: RegisterDesc) -> String {
-    use archsem_cil as c;
+    use architectura::cil as c;
     let slot = |base: u32, prefix: &str| {
         (reg.id.cid >= base && reg.id.cid < base + u32::from(c::SLOT_REGISTER_COUNT))
             .then(|| format!("{prefix}{}", reg.id.cid - base))
@@ -98,7 +98,7 @@ fn generic(reg: RegisterDesc) -> String {
 }
 
 fn x86(reg: RegisterDesc) -> Option<String> {
-    use archsem_x86::regmap as r;
+    use architectura::x86::regmap as r;
 
     if reg.id.arch != r::ARCH {
         return None;
@@ -180,7 +180,7 @@ fn x86(reg: RegisterDesc) -> Option<String> {
 }
 
 fn x87_control(cid: u32) -> Option<String> {
-    use archsem_x86::regmap as r;
+    use architectura::x86::regmap as r;
     match cid {
         r::FPCW => Some("fpcw".into()),
         r::FPSW => Some("fpsw".into()),
@@ -191,7 +191,7 @@ fn x87_control(cid: u32) -> Option<String> {
 }
 
 fn aarch64(reg: RegisterDesc) -> Option<String> {
-    use archsem_arm64::regmap as r;
+    use architectura::arm64::regmap as r;
 
     if reg.id.arch != r::ARCH || reg.id.offset != 0 {
         return None;
@@ -250,7 +250,7 @@ fn aarch64(reg: RegisterDesc) -> Option<String> {
 
 /// WebAssembly: operand-stack slots, locals (parameters first), globals.
 pub(crate) fn wasm_name(reg: RegisterDesc) -> String {
-    use archsem_wasm as w;
+    use architectura::wasm as w;
     let slot = |base: u32, prefix: &str| {
         (reg.id.cid >= base && reg.id.cid < base + 0x1000)
             .then(|| format!("{prefix}{}", reg.id.cid - base))
@@ -271,19 +271,19 @@ pub(crate) fn wasm_name(reg: RegisterDesc) -> String {
 
 /// Lua's activation and compiler-owned helper registers. Guest slots are memory.
 pub(crate) fn lua_name(reg: RegisterDesc) -> String {
-    if reg.id == archsem_lua::LUA_FRAME.id {
+    if reg.id == architectura::lua::LUA_FRAME.id {
         "frame".to_string()
-    } else if reg.id == archsem_lua::LUA_LINK.id {
+    } else if reg.id == architectura::lua::LUA_LINK.id {
         "link".to_string()
-    } else if reg.id == archsem_lua::LUA_LIMIT_TEMP.id {
+    } else if reg.id == architectura::lua::LUA_LIMIT_TEMP.id {
         "loop_limit".to_string()
-    } else if reg.id == archsem_lua::LUA_MOD_TEMP.id {
+    } else if reg.id == architectura::lua::LUA_MOD_TEMP.id {
         "modulo".to_string()
-    } else if reg.id == archsem_lua::LUA_POWER_TEMP.id {
+    } else if reg.id == architectura::lua::LUA_POWER_TEMP.id {
         "power".to_string()
-    } else if reg.id == archsem_lua::LUA_COMPARE_TEMP.id {
+    } else if reg.id == architectura::lua::LUA_COMPARE_TEMP.id {
         "compare".to_string()
-    } else if reg.id == archsem_lua::LUA_COMPARE_ROUND.id {
+    } else if reg.id == architectura::lua::LUA_COMPARE_ROUND.id {
         "compare_round".to_string()
     } else {
         generic(reg)
@@ -296,14 +296,14 @@ mod tests {
 
     #[test]
     fn x86_names_follow_intel_spelling() {
-        use archsem_x86::regmap as r;
+        use architectura::x86::regmap as r;
         let name = |reg| (Isa::X86.namer())(reg);
         assert_eq!(name(r::gpr(r::RAX, 64)), "rax");
         assert_eq!(name(r::gpr(r::RAX, 32)), "eax");
         assert_eq!(name(r::gpr(r::RAX, 8)), "al");
         assert_eq!(
             name(RegisterDesc::new(
-                archsem_core::RegisterId::physical(r::RBX, r::ARCH).at_offset(8),
+                architectura_core::RegisterId::physical(r::RBX, r::ARCH).at_offset(8),
                 8
             )),
             "bh"
@@ -317,7 +317,7 @@ mod tests {
 
     #[test]
     fn aarch64_names_and_generic_fallback() {
-        use archsem_arm64::regmap as r;
+        use architectura::arm64::regmap as r;
         let name = |reg| (Isa::Aarch64.namer())(reg);
         assert_eq!(name(r::gpr(3, 64)), "x3");
         assert_eq!(name(r::gpr(3, 32)), "w3");

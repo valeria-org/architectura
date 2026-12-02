@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::ffi::{c_char, CStr, CString};
 use std::ptr;
 
-use archsem_ir::{
+use architectura::ir::{
     BlockId, ConservativeMemoryError, ConservativeMemorySsa, DependencyKind, DependencySource,
     EdgeOrigin, EventId, EventSite, ExceptionalMemorySsaState, ExplicitInstanceField,
     ExternalOriginIdentity, FingerprintLimits, Fragment, FunctionFragmentSite, FunctionInstanceKey,
@@ -68,7 +68,7 @@ fn dependency_kind(kind: DependencyKind) -> (u32, ValueIndexOrReg) {
 
 enum ValueIndexOrReg {
     Value(ValueId),
-    Reg(archsem_core::RegisterDesc),
+    Reg(architectura_core::RegisterDesc),
     None,
 }
 
@@ -258,7 +258,7 @@ pub unsafe extern "C" fn archsem_fragment_fingerprint(
         }
         let fingerprint = view
             .fragment()
-            .semantic_definition_fingerprint(archsem_ir::FingerprintLimits::STANDARD)
+            .semantic_definition_fingerprint(architectura::ir::FingerprintLimits::STANDARD)
             .map_err(fingerprint_failure)?;
         // SAFETY: the caller provides 32 writable bytes.
         unsafe { ptr::copy_nonoverlapping(fingerprint.as_bytes().as_ptr(), out, 32) };
@@ -286,7 +286,7 @@ pub unsafe extern "C" fn archsem_function_fingerprint(
         let fingerprint = view
             .source
             .0
-            .semantic_definition_fingerprint(archsem_ir::FingerprintLimits::STANDARD)
+            .semantic_definition_fingerprint(architectura::ir::FingerprintLimits::STANDARD)
             .map_err(fingerprint_failure)?;
         // SAFETY: the caller provides 32 writable bytes.
         unsafe { ptr::copy_nonoverlapping(fingerprint.as_bytes().as_ptr(), out, 32) };
@@ -296,7 +296,7 @@ pub unsafe extern "C" fn archsem_function_fingerprint(
 
 /// The caller's half of a lift-instance key.
 struct InstanceKeyParts {
-    specification: archsem_ir::SpecificationRevision,
+    specification: architectura::ir::SpecificationRevision,
     code_epoch: ExplicitInstanceField<ExternalOriginIdentity>,
 }
 
@@ -313,7 +313,7 @@ unsafe fn instance_key_parts(key: *const abi::InstanceKey) -> Result<InstanceKey
     let name = unsafe { CStr::from_ptr(key.specification) }
         .to_str()
         .map_err(|_| invalid("specification is not UTF-8"))?;
-    let specification = archsem_ir::SpecificationRevision::try_new(
+    let specification = architectura::ir::SpecificationRevision::try_new(
         name,
         key.specification_revision,
         FingerprintLimits::STANDARD,
@@ -506,7 +506,7 @@ pub unsafe extern "C" fn archsem_function_register_ssa(
 }
 
 /// The node index of an event site (`nodes.len()` for the terminal event).
-fn node_index(function: &archsem_ir::Function, site: EventSite) -> u32 {
+fn node_index(function: &architectura::ir::Function, site: EventSite) -> u32 {
     function
         .block(site.block)
         .and_then(|block| block.fragments.get(site.fragment))
@@ -547,7 +547,7 @@ fn phi_input(incoming: &SsaIncoming, value: u32) -> abi::SsaPhiInput {
 
 fn build_ssa(
     view: &FunctionView,
-    function: &archsem_ir::Function,
+    function: &architectura::ir::Function,
     ssa: &RegisterSsa,
 ) -> RegisterSsaView {
     let mut strings = Strings::default();
@@ -565,7 +565,7 @@ fn build_ssa(
         .values
         .iter()
         .map(|info| {
-            let reg = archsem_core::RegisterDesc::new(info.reg.id, info.reg.bits);
+            let reg = architectura_core::RegisterDesc::new(info.reg.id, info.reg.bits);
             let (kind, block, fragment, node) = match info.site {
                 SsaDefSite::Root(block) => (abi::SSA_DEF_ENTRY, block.0, u32::MAX, u32::MAX),
                 SsaDefSite::ResetEdge(edge) => (abi::SSA_DEF_RESET, edge.to.0, u32::MAX, u32::MAX),
@@ -722,7 +722,7 @@ pub struct MemorySsaView {
 
 /// A caller partition, answered by the C classifier.
 struct CallerPartition<'a> {
-    function: &'a archsem_ir::Function,
+    function: &'a architectura::ir::Function,
     label: String,
     classes: Vec<MemoryClassId>,
     classify: Option<abi::MemoryClassifyFn>,
@@ -839,7 +839,10 @@ pub unsafe extern "C" fn archsem_function_memory_ssa(
     })
 }
 
-fn build_memory_ssa(function: &archsem_ir::Function, ssa: &ConservativeMemorySsa) -> MemorySsaView {
+fn build_memory_ssa(
+    function: &architectura::ir::Function,
+    ssa: &ConservativeMemorySsa,
+) -> MemorySsaView {
     let at = |site: EventSite| {
         (
             site.block.0,

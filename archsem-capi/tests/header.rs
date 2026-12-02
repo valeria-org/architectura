@@ -120,7 +120,7 @@ fn cpp_guest_fault_values_are_owned_across_executions_and_machine_lifetime() {
     run(&mut build);
     let mut execute = Command::new(binary);
     execute.arg(manifest_path(
-        "../archsem-lua/tests/fixtures/numbers54.luac",
+        "../architectura/tests/lua/fixtures/numbers54.luac",
     ));
     if cfg!(windows) {
         let mut paths = vec![library];

@@ -3,7 +3,7 @@
 use std::ffi::{c_char, CStr, CString};
 use std::ptr;
 
-use archsem_core::{RegisterDesc, RegisterId, RegisterRole, RegisterWritePolicy};
+use architectura_core::{RegisterDesc, RegisterId, RegisterRole, RegisterWritePolicy};
 
 use crate::abi;
 use crate::lift::Failure;
@@ -21,7 +21,7 @@ pub struct MachineHandle {
     detail: CString,
     register_writes: Vec<abi::RegisterWrite>,
     memory_writes: Vec<abi::MemoryWrite>,
-    fault_value: Option<archsem_ref::BitVector>,
+    fault_value: Option<architectura::reference::BitVector>,
     strings: Strings,
 }
 
@@ -823,7 +823,7 @@ pub unsafe extern "C" fn archsem_machine_set_named_guest_service_handler_v2(
 }
 
 /// Install explicit effective AArch64 numeric/scalable-state policy. Feature
-/// positions are `archsem_arm64::guest::FEATURE_NAMES`; permissions select
+/// positions are `architectura::arm64::guest::FEATURE_NAMES`; permissions select
 /// SVE/SME/SIMD/FA64/ZT0/halted/IsSVEEnabled in bits 0..6. An installed opaque
 /// handler takes priority. Other system/memory services use that handler.
 ///
@@ -843,15 +843,15 @@ pub unsafe extern "C" fn archsem_machine_bind_arm64(
         if handle.machine.platform() != Platform::Aarch64 {
             return Err(invalid("AArch64 bindings require an AArch64 machine"));
         }
-        let policy = archsem_arm64::guest::Bindings::configured(
+        let policy = architectura::arm64::guest::Bindings::configured(
             vl,
             svl,
             features,
             permissions,
-            Some(archsem_core::FaultKind::new(
+            Some(architectura_core::FaultKind::new(
                 "aarch64.access_trap",
-                archsem_core::FaultTrigger::Privileged,
-                archsem_core::FaultClass::Fault,
+                architectura_core::FaultTrigger::Privileged,
+                architectura_core::FaultClass::Fault,
             )),
         )
         .map_err(|error| invalid(&error.to_string()))?;
@@ -876,13 +876,16 @@ pub unsafe extern "C" fn archsem_machine_bind_apple_amx(
             return Err(invalid("AMX bindings require AArch64"));
         }
         let generation = match generation {
-            1 => archsem_arm64::apple::Generation::M1,
-            2 => archsem_arm64::apple::Generation::M2,
-            3 => archsem_arm64::apple::Generation::M3,
-            4 => archsem_arm64::apple::Generation::M4,
+            1 => architectura::arm64::apple::Generation::M1,
+            2 => architectura::arm64::apple::Generation::M2,
+            3 => architectura::arm64::apple::Generation::M3,
+            4 => architectura::arm64::apple::Generation::M4,
             _ => return Err(invalid("AMX generation must be 1..4")),
         };
-        handle.machine.apple_amx = Some((generation, archsem_arm64::apple::amx::State::default()));
+        handle.machine.apple_amx = Some((
+            generation,
+            architectura::arm64::apple::amx::State::default(),
+        ));
         Ok(())
     })
 }
@@ -910,16 +913,16 @@ pub unsafe extern "C" fn archsem_machine_bind_arm64_memory(
         if flags & 128 != 0 && (block_bytes == 0 || block_bytes > 65536) {
             return Err(invalid("MOPS block size must be 1..65536"));
         }
-        let policy = archsem_ref::aarch64_guest::MemoryPolicy {
+        let policy = architectura::reference::aarch64_guest::MemoryPolicy {
             endian: if flags & 1 != 0 {
-                archsem_core::MemoryEndian::Big
+                architectura_core::MemoryEndian::Big
             } else {
-                archsem_core::MemoryEndian::Little
+                architectura_core::MemoryEndian::Little
             },
             enforce_sp_alignment: flags & 2 != 0,
             enforce_zt_alignment: flags & 4 != 0,
             address_mask,
-            mops: (flags & 128 != 0).then_some(archsem_arm64::mops::StagePolicy {
+            mops: (flags & 128 != 0).then_some(architectura::arm64::mops::StagePolicy {
                 option_a: flags & 8 != 0,
                 forward_nonoverlap: flags & 16 != 0,
                 pre_bytes,
@@ -953,16 +956,17 @@ pub unsafe extern "C" fn archsem_machine_bind_arm64_atomic(
         if handle.machine.platform() != Platform::Aarch64 || flags & !31 != 0 {
             return Err(invalid("invalid AArch64 atomic policy"));
         }
-        handle.machine.arm64_services.atomic = Some(archsem_ref::aarch64_guest::AtomicPolicy {
-            single_agent: true,
-            the: flags & 1 != 0,
-            d128: flags & 2 != 0,
-            lsfe: flags & 4 != 0,
-            protection_enabled: flags & 8 != 0,
-            write_failed_cas: flags & 16 != 0,
-            rcwmask: [rcwmask_lo, rcwmask_hi],
-            rcwsmask: [rcwsmask_lo, rcwsmask_hi],
-        });
+        handle.machine.arm64_services.atomic =
+            Some(architectura::reference::aarch64_guest::AtomicPolicy {
+                single_agent: true,
+                the: flags & 1 != 0,
+                d128: flags & 2 != 0,
+                lsfe: flags & 4 != 0,
+                protection_enabled: flags & 8 != 0,
+                write_failed_cas: flags & 16 != 0,
+                rcwmask: [rcwmask_lo, rcwmask_hi],
+                rcwsmask: [rcwsmask_lo, rcwsmask_hi],
+            });
         Ok(())
     })
 }
@@ -1001,7 +1005,7 @@ pub unsafe extern "C" fn archsem_machine_bind_arm64_tindex(
                 implemented_hi >> (n - 64) & 1 != 0
             };
         }
-        let state = archsem_arm64::tindex::TIndexState {
+        let state = architectura::arm64::tindex::TIndexState {
             current_el,
             poe2_implemented: flags & 1 != 0,
             poe2_enabled: flags & 2 != 0,
@@ -1015,7 +1019,7 @@ pub unsafe extern "C" fn archsem_machine_bind_arm64_tindex(
         handle
             .machine
             .write_register(
-                archsem_arm64::regmap::system(archsem_arm64::regmap::TINDEX, 7),
+                architectura::arm64::regmap::system(architectura::arm64::regmap::TINDEX, 7),
                 &[index.into()],
                 RegisterWritePolicy::Default,
             )
@@ -1023,15 +1027,14 @@ pub unsafe extern "C" fn archsem_machine_bind_arm64_tindex(
         handle
             .machine
             .write_register(
-                archsem_arm64::regmap::system(archsem_arm64::regmap::SAVED_TINDEX, 7),
+                architectura::arm64::regmap::system(architectura::arm64::regmap::SAVED_TINDEX, 7),
                 &[saved_index.into()],
                 RegisterWritePolicy::Default,
             )
             .map_err(|e| invalid(&e))?;
-        handle.machine.arm64_services.tindex = Some(archsem_ref::aarch64_guest::TIndexPolicy::new(
-            state,
-            enter_vector,
-        ));
+        handle.machine.arm64_services.tindex = Some(
+            architectura::reference::aarch64_guest::TIndexPolicy::new(state, enter_vector),
+        );
         Ok(())
     })
 }
@@ -1054,9 +1057,9 @@ pub unsafe extern "C" fn archsem_machine_arm64_tindex_entry(
             return Err(invalid("invalid transition entry"));
         }
         let kind = match kind {
-            0 => archsem_arm64::tindex::TransitionKind::Forward,
-            1 => archsem_arm64::tindex::TransitionKind::Backward,
-            2 => archsem_arm64::tindex::TransitionKind::Enter,
+            0 => architectura::arm64::tindex::TransitionKind::Forward,
+            1 => architectura::arm64::tindex::TransitionKind::Backward,
+            2 => architectura::arm64::tindex::TransitionKind::Enter,
             _ => return Err(invalid("invalid transition kind")),
         };
         let policy = handle
@@ -1104,7 +1107,7 @@ pub unsafe extern "C" fn archsem_machine_bind_arm64_mte(
         handle
             .machine
             .write_register(
-                archsem_arm64::regmap::system(archsem_arm64::regmap::RGSR_SEED, 16),
+                architectura::arm64::regmap::system(architectura::arm64::regmap::RGSR_SEED, 16),
                 &[seed.into()],
                 RegisterWritePolicy::Default,
             )
@@ -1112,28 +1115,29 @@ pub unsafe extern "C" fn archsem_machine_bind_arm64_mte(
         handle
             .machine
             .write_register(
-                archsem_arm64::regmap::system(archsem_arm64::regmap::RGSR_TAG, 4),
+                architectura::arm64::regmap::system(architectura::arm64::regmap::RGSR_TAG, 4),
                 &[tag.into()],
                 RegisterWritePolicy::Default,
             )
             .map_err(|e| invalid(&e))?;
-        handle.machine.arm64_services.mte = Some(archsem_ref::aarch64_guest::MtePolicy {
-            enabled: flags & 1 != 0,
-            rrnd: flags & 2 != 0,
-            current_el,
-            exclude,
-            seed,
-            tag,
-            gmid_bytes,
-            dczid_bytes,
-        });
+        handle.machine.arm64_services.mte =
+            Some(architectura::reference::aarch64_guest::MtePolicy {
+                enabled: flags & 1 != 0,
+                rrnd: flags & 2 != 0,
+                current_el,
+                exclude,
+                seed,
+                tag,
+                gmid_bytes,
+                dczid_bytes,
+            });
         Ok(())
     })
 }
 fn ls64_oracle_response(
     _word: u32,
     _address: u64,
-) -> Result<(bool, u64), archsem_ref::EnvironmentError> {
+) -> Result<(bool, u64), architectura::reference::EnvironmentError> {
     Ok((true, 0))
 }
 /// Select the single-agent LS64 memory oracle. flags bit0 LS64, bit1 LS64_V,
@@ -1153,13 +1157,14 @@ pub unsafe extern "C" fn archsem_machine_bind_arm64_ls64(
         if handle.machine.platform() != Platform::Aarch64 || flags & !7 != 0 {
             return Err(invalid("invalid LS64 policy"));
         }
-        handle.machine.arm64_services.ls64 = Some(archsem_ref::aarch64_guest::Ls64Policy {
-            implemented: flags & 1 != 0,
-            status_implemented: flags & 2 != 0,
-            accdata_implemented: flags & 4 != 0,
-            accdata,
-            response: Some(ls64_oracle_response),
-        });
+        handle.machine.arm64_services.ls64 =
+            Some(architectura::reference::aarch64_guest::Ls64Policy {
+                implemented: flags & 1 != 0,
+                status_implemented: flags & 2 != 0,
+                accdata_implemented: flags & 4 != 0,
+                accdata,
+                response: Some(ls64_oracle_response),
+            });
         Ok(())
     })
 }
@@ -1255,7 +1260,7 @@ pub unsafe extern "C" fn archsem_machine_run_function(
         let start = if start_block == abi::ENTRY_BLOCK {
             None
         } else {
-            let id = archsem_ir::BlockId(start_block);
+            let id = architectura::ir::BlockId(start_block);
             if lifted.block(id).is_none() {
                 return Err(invalid(&format!("no block {start_block}")));
             }

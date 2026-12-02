@@ -1,7 +1,7 @@
 [package]
 name = "archsem-export"
 version = "0.1.0"
-description = "Machine-readable export of archsem semantic tables, resolved programs, implementation dispositions, and decoder-catalog coverage."
+description = "Machine-readable export of Architectura semantic tables, resolved programs, implementation dispositions, and decoder-catalog coverage."
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -10,10 +10,8 @@ homepage.workspace = true
 publish = false
 
 [dependencies]
-# Enable serde on archsem-core so SemEntry (and the op/flag enums) serialize.
-archsem-core = { workspace = true, features = ["serde"] }
-archsem-x86 = { workspace = true, features = ["iced"] }
-archsem-arm64 = { workspace = true, features = ["farm64"] }
+architectura-core = { workspace = true, features = ["serde"] }
+architectura = { path = "../architectura", default-features = false, features = ["x86", "arm64"] }
 farm64.workspace = true
 serde.workspace = true
 serde_json.workspace = true

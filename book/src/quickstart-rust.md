@@ -4,25 +4,23 @@ This chapter walks through four complete, runnable Rust workflows using Architec
 
 1. Decoding, lifting, and simplifying a single x86-64 instruction (`add rax, rbx`).
 2. Discovering and lifting a reachable control-flow graph (`lift_reachable_stateless` / `Function`).
-3. Executing an instruction concretely against the independent reference oracle (`archsem-ref`).
-4. One-call CFG lifting for WebAssembly (`archsem-wasm`) and EVM (`archsem-evm`).
+3. Executing an instruction concretely against the independent reference oracle (`architectura::reference`).
+4. One-call CFG lifting for WebAssembly (`architectura::wasm`) and EVM (`architectura::evm`).
 
 > [!IMPORTANT]
 > **MSRV & Feature Flags:** Architectura requires **Rust 1.88+** (Edition 2024).
-> - `archsem-x86` keeps its decoder adapter behind the `iced` feature (`features = ["iced"]`).
-> - `archsem-arm64` keeps its decoder adapter behind the `farm64` feature (`features = ["farm64"]`).
-> - Bytecode crates (`archsem-wasm`, `archsem-evm`, `archsem-cil`, `archsem-lua`) enable their default frontend features out of the box.
+> - `architectura`'s default features enable `ir`, `simplify`, `record`, and `reference` (plus `architectura::core`, which is always available).
+> - `features = ["x86"]` enables x86 semantics + the `iced-x86` decoder (`x86-semantics` provides decoder-free tables).
+> - `features = ["arm64"]` enables AArch64 semantics + the `fARM64` decoder (`arm64-semantics` provides decoder-free tables; `arm64-guest` enables concrete AArch64 guest services).
+> - Bytecode VM frontends are opt-in features on `architectura`: `wasm`, `evm`, `cil`, `lua` (`lua-runtime`), and `python`.
 
 ## 1. Lift and Simplify a Single x86-64 Instruction
 
-Add `archsem-core`, `archsem-ir`, `archsem-simplify`, and `archsem-x86` (with `iced`) to `Cargo.toml`:
+Add `architectura` (with `x86`) to `Cargo.toml`:
 
 ```toml
 [dependencies]
-archsem-core = "0.1"
-archsem-ir = "0.1"
-archsem-simplify = "0.1"
-archsem-x86 = { version = "0.1", features = ["iced"] }
+architectura = { version = "0.1", features = ["x86"] }
 ```
 
 The bytes `[0x48, 0x01, 0xd8]` encode `add rax, rbx` in 64-bit mode:
@@ -30,14 +28,14 @@ The bytes `[0x48, 0x01, 0xd8]` encode `add rax, rbx` in 64-bit mode:
 ```rust
 use std::error::Error;
 
-use archsem_core::{
+use architectura::core::{
     lookup, BinaryMode, DecodeContext, Decoder, EnabledFeatures, LiftCtx, NoDecodeState, NoState,
     ResourceLimits,
 };
-use archsem_ir::RtlEmitter;
-use archsem_simplify::{simplify_fragment, SimplifyOutcome};
-use archsem_x86::decode::{sem_index, IcedX86Decoder};
-use archsem_x86::{profile_of, LONG64, X86_MANIFEST, X86_SEMANTICS};
+use architectura::ir::RtlEmitter;
+use architectura::simplify::{simplify_fragment, SimplifyOutcome};
+use architectura::x86::decode::{sem_index, IcedX86Decoder};
+use architectura::x86::{profile_of, LONG64, X86_MANIFEST, X86_SEMANTICS};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let bytes = [0x48, 0x01, 0xd8]; // add rax, rbx
@@ -72,7 +70,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             binary_mode: BinaryMode::Image,
             arch_state: &mut arch_state,
         };
-        archsem_x86::lift(&mut lift_ctx, &decoded, entry)?
+        architectura::x86::lift(&mut lift_ctx, &decoded, entry)?
     };
 
     let mut fragment = rtl.finish(control);
@@ -97,18 +95,18 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 ## 2. Reachable CFG Lifting (`lift_reachable_stateless`)
 
-To discover and lift a complete function CFG from an in-memory image, implement `archsem_core::ImageReader` and pass it to `archsem_ir::lift_reachable_stateless`:
+To discover and lift a complete function CFG from an in-memory image, implement `architectura::core::ImageReader` and pass it to `architectura::ir::lift_reachable_stateless`:
 
 ```rust
 use std::error::Error;
 
-use archsem_core::{
+use architectura::core::{
     lookup, DecodeContext, EnabledFeatures, ImageReader, InsnView, LiftError, NoDecodeState,
     ResourceLimits, UnsupportedSemanticsReason,
 };
-use archsem_ir::{lift_reachable_stateless, CfgLiftConfig, Completion};
-use archsem_x86::decode::{sem_index, IcedX86Decoder};
-use archsem_x86::{LONG64, X86_MANIFEST, X86_SEMANTICS};
+use architectura::ir::{lift_reachable_stateless, CfgLiftConfig, Completion};
+use architectura::x86::decode::{sem_index, IcedX86Decoder};
+use architectura::x86::{LONG64, X86_MANIFEST, X86_SEMANTICS};
 
 struct SliceImage<'a> {
     base: u64,
@@ -169,7 +167,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let entry = lookup(X86_SEMANTICS, idx).ok_or_else(|| {
                 LiftError::unsupported("unknown", UnsupportedSemanticsReason::ExplicitlyUnsupported)
             })?;
-            archsem_x86::lift(ctx, insn, entry)
+            architectura::x86::lift(ctx, insn, entry)
         },
     )
     .map_err(|failure| failure.error)?;
@@ -185,22 +183,22 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 Once lifted, you can run function-level normalization (`outcome.function.optimize(...)`), build register SSA (`outcome.function.register_ssa(&X86_MANIFEST)`), or replay into a backend (`outcome.function.replay_register_ssa(...)`).
 
-## 3. Concrete Reference Execution (`archsem-ref`)
+## 3. Concrete Reference Execution (`architectura::reference`)
 
-`archsem-ref` provides an independent, bounded concrete evaluator. You drive it using `ConcreteEnvironment` and `ReferenceEmitter`:
+`architectura::reference` (enabled by default) provides an independent, bounded concrete evaluator. You drive it using `ConcreteEnvironment` and `ReferenceEmitter`:
 
 ```rust
 use std::error::Error;
 
-use archsem_core::{
+use architectura::core::{
     lookup, BinaryMode, DecodeContext, Decoder, EnabledFeatures, LiftCtx, NoDecodeState, NoState,
     ResourceLimits,
 };
-use archsem_ref::{
+use architectura::reference::{
     BitVector, ConcreteEnvironment, ReferenceCompletion, ReferenceEmitter, ReferenceEmitterConfig,
 };
-use archsem_x86::decode::{sem_index, IcedX86Decoder};
-use archsem_x86::{profile_of, regmap, LONG64, X86_MANIFEST, X86_SEMANTICS};
+use architectura::x86::decode::{sem_index, IcedX86Decoder};
+use architectura::x86::{profile_of, regmap, LONG64, X86_MANIFEST, X86_SEMANTICS};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let bytes = [0x48, 0x01, 0xd8]; // add rax, rbx
@@ -236,7 +234,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             binary_mode: BinaryMode::Image,
             arch_state: &mut arch_state,
         };
-        archsem_x86::lift(&mut lift_ctx, &decoded, entry)
+        architectura::x86::lift(&mut lift_ctx, &decoded, entry)
     };
 
     let execution = emitter.finish_vm(vm_result);
@@ -251,14 +249,14 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 ## 4. One-Call Bytecode CFG Lifting (Wasm & EVM)
 
-Unlike native byte streams, bytecode frontends expose one-call whole-function or whole-contract CFG lifting helpers.
+Unlike native byte streams, bytecode frontends expose one-call whole-function or whole-contract CFG lifting helpers (enable `features = ["wasm", "evm"]`).
 
-### WebAssembly (`archsem-wasm`)
+### WebAssembly (`architectura::wasm`)
 
 ```rust
-use archsem_core::ResourceLimits;
-use archsem_ir::Completion;
-use archsem_wasm::{lift_function_cfg, WasmModule};
+use architectura::core::ResourceLimits;
+use architectura::ir::Completion;
+use architectura::wasm::{lift_function_cfg, WasmModule};
 
 fn lift_wasm_fn(wasm_bytes: &[u8], fn_index: u32) -> Result<(), Box<dyn std::error::Error>> {
     let module = WasmModule::parse(wasm_bytes)?;
@@ -269,12 +267,12 @@ fn lift_wasm_fn(wasm_bytes: &[u8], fn_index: u32) -> Result<(), Box<dyn std::err
 }
 ```
 
-### Ethereum Virtual Machine (`archsem-evm`)
+### Ethereum Virtual Machine (`architectura::evm`)
 
 ```rust
-use archsem_core::ResourceLimits;
-use archsem_evm::{lift_code_cfg, EvmCode, EvmFork};
-use archsem_ir::Completion;
+use architectura::core::ResourceLimits;
+use architectura::evm::{lift_code_cfg, EvmCode, EvmFork};
+use architectura::ir::Completion;
 
 fn lift_evm_contract(bytecode: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
     let code = EvmCode::parse(bytecode, EvmFork::default())?;

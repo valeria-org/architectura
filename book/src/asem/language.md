@@ -1,13 +1,13 @@
 # The Asem Language
 
-**Asem** (*Architectura Semantics*, dialect `asem 1.0`) is the source language for authoring instruction semantics and machine-code form catalogs in Architectura. Each ISA/VM crate keeps its `.asem` sources under its own `<crate>/semantics/` directory (for example, `archsem-x86/semantics/` and `archsem-arm64/semantics/`), and its `build.rs` invokes `archsem_lang::build_support::SemanticsBuild` to compile and verify every `.asem` file into `OUT_DIR` at build time using the exact same `archsem_core::SemProgram` representation and canonical `archsem-core` verifier before any Rust code is emitted.
+**Asem** (*Architectura Semantics*, dialect `asem 1.0`) is the source language for authoring instruction semantics and machine-code form catalogs in Architectura. Each ISA/VM frontend keeps its `.asem` sources under `architectura/semantics/<arch>/` (for example, `architectura/semantics/x86/` and `architectura/semantics/arm64/`), and `architectura/build.rs` invokes `architectura_lang::build_support::SemanticsBuild` to compile and verify every `.asem` file into `OUT_DIR` at build time using the exact same `architectura_core::SemProgram` representation and canonical `architectura-core` verifier before any Rust code is emitted.
 
 ```text
 source.asem ─▶ lex ─▶ parse ─▶ lower (resolve · typecheck · instantiate)
             ─▶ SemProgramBuilder ─▶ canonical verifier ─▶ Rust / .asemc
 ```
 
-Asem adds no runtime control flow or hidden semantics of its own: everything lowers to `archsem-core` micro-ops, and any verifier rejection is a compile-time error.
+Asem adds no runtime control flow or hidden semantics of its own: everything lowers to `architectura-core` micro-ops, and any verifier rejection is a compile-time error.
 
 ## File Structure & Imports
 
@@ -136,9 +136,9 @@ Forms support `value` extensions (`sign_extend`/`zero_extend`/`truncate to bits<
 
 ## Canonical Verification & Static Lints
 
-Every program runs `archsem-core`'s canonical verifier during compilation, rejecting slot errors, width mismatches, and unproved partial operations (`NonZeroDivisor` obligations can be discharged in-program via explicit guards/selects or deferred to per-instruction verification).
+Every program runs `architectura-core`'s canonical verifier during compilation, rejecting slot errors, width mismatches, and unproved partial operations (`NonZeroDivisor` obligations can be discharged in-program via explicit guards/selects or deferred to per-instruction verification).
 
-Additionally, passing `--lint` (or annotating `@lint` / `@allow(...)`) enables four cross-cutting static lints in `archsem-lang`:
+Additionally, passing `--lint` (or annotating `@lint` / `@allow(...)`) enables four cross-cutting static lints in `architectura-lang`:
 
 1. **`form_mismatch`:** Cross-checks every `form` contract against the inferred `ProgramEffectSummary` across synthetic `InsnView` realizations (operand read/write directions, memory access contracts, and implicit flags).
 2. **`fault_after_commit`:** Flags uncommitted architectural register, flag, or operand writes that precede a potentially faulting memory access or trap/fault check without an intervening `commit;` or `transaction progressive;`.

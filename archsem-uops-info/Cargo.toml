@@ -1,23 +1,15 @@
 [package]
 name = "archsem-uops-info"
 version = "0.1.0"
-description = "Host-only offline importer for pinned uops.info XML snapshots"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
 publish = false
+readme = "README.md"
+description = "Offline uops.info XML measurement importer and Rust table generator for Architectura."
 default-run = "archsem-uops-info"
-
-[dependencies]
-archsem-core = { workspace = true, features = ["serde"] }
-archsem-x86 = { workspace = true, features = ["iced"] }
-quick-xml.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-sha2.workspace = true
-
 
 [[bin]]
 name = "archsem-uops-info"
@@ -26,6 +18,14 @@ path = "src/main.rs"
 [[bin]]
 name = "archsem-uops-info-fetch"
 path = "src/bin/fetch.rs"
+
+[dependencies]
+architectura-core = { workspace = true, features = ["serde"] }
+architectura = { path = "../architectura", default-features = false, features = ["x86"] }
+quick-xml.workspace = true
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 iced-x86.workspace = true

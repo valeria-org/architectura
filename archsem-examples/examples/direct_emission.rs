@@ -1,8 +1,8 @@
 use std::error::Error;
 
-use archsem_core::{BinOp, ControlEffect, IrEmitter};
+use architectura::ir::RtlEmitter;
+use architectura_core::{BinOp, ControlEffect, IrEmitter};
 use archsem_examples::TOY_REGISTER;
-use archsem_ir::RtlEmitter;
 
 pub fn main() -> Result<(), Box<dyn Error>> {
     let mut emitter = RtlEmitter::new();

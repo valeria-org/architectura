@@ -30,7 +30,7 @@ fn check(status: i32, error: *mut Error) {
 
 impl Fixture {
     fn new() -> Self {
-        let bytes = include_bytes!("../../archsem-lua/tests/fixtures/numbers54.luac");
+        let bytes = include_bytes!("../../architectura/tests/lua/fixtures/numbers54.luac");
         let (mut module, mut function, mut machine, mut error) = (
             ptr::null_mut(),
             ptr::null_mut(),
@@ -204,7 +204,7 @@ unsafe extern "C" fn service(
         7 => report.fault_bits = 0,
         8 => report.fault_limb_count = 1,
         9 => report.fault_value = ptr::null(),
-        10 => report.fault_bits = archsem_ref::MAX_VALUE_BITS + 1,
+        10 => report.fault_bits = architectura::reference::MAX_VALUE_BITS + 1,
         11 => {
             report.effects.fault = 6;
             report.fault_bits = 65;

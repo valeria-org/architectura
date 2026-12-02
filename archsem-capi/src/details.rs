@@ -3,8 +3,8 @@
 //!
 //! Records are computed for a whole fragment on first use and owned by it.
 
-use archsem_core::FpOp;
-use archsem_ir::{Fragment, Node};
+use architectura::ir::{Fragment, Node};
+use architectura_core::FpOp;
 
 use crate::abi::{self, NO_VALUE};
 
@@ -21,7 +21,7 @@ unsafe impl Sync for NodeDetails {}
 
 impl NodeDetails {
     pub(crate) fn build(fragment: &Fragment) -> Self {
-        let bits = |value: archsem_ir::ValueId| {
+        let bits = |value: architectura::ir::ValueId| {
             fragment
                 .value_bits
                 .get(value.0 as usize)
@@ -54,8 +54,8 @@ pub(crate) fn fp_format(bits: u16) -> u8 {
     }
 }
 
-fn round_code(round: archsem_core::RoundMode) -> Option<u32> {
-    use archsem_core::RoundMode;
+fn round_code(round: architectura_core::RoundMode) -> Option<u32> {
+    use architectura_core::RoundMode;
     Some(match round {
         RoundMode::Dynamic => abi::ROUND_DYNAMIC,
         RoundMode::Nearest => abi::ROUND_NEAREST_EVEN,
@@ -82,7 +82,7 @@ fn round_suffix(suffix: Option<&str>) -> Option<u32> {
 }
 
 /// What an FP operation is, from its intrinsic name: `(kind, op, round,
-/// signed)`. The names are the ones `archsem_core::IrEmitter`'s floating-point
+/// signed)`. The names are the ones `architectura_core::IrEmitter`'s floating-point
 /// defaults emit: `fp.<op>[.<round>]`, `fp.cmp.<predicate>`, `fp.convert`,
 /// `fp.to_sint`/`fp.to_uint`, `sint.to_fp`/`uint.to_fp`, `fp.round`, and
 /// `fp.trunc`.
@@ -163,11 +163,11 @@ pub(crate) fn parse_fp_name(name: &str) -> Option<(u32, u32, u32, bool)> {
     }
 }
 
-fn fp_info(node: &Node, bits: &dyn Fn(archsem_ir::ValueId) -> u16) -> Option<abi::FpInfo> {
+fn fp_info(node: &Node, bits: &dyn Fn(architectura::ir::ValueId) -> u16) -> Option<abi::FpInfo> {
     let (kind, op, round, signed, inputs, outputs) = match node {
         Node::FpUnary { kind, round, .. } => {
-            use archsem_core::{FpUnOp, RoundMode};
-            use archsem_ir::FpUnaryKind;
+            use architectura::ir::FpUnaryKind;
+            use architectura_core::{FpUnOp, RoundMode};
             let default = match kind {
                 FpUnaryKind::Unary(FpUnOp::Round(mode)) => *mode,
                 _ => RoundMode::Dynamic,
@@ -198,7 +198,7 @@ fn fp_info(node: &Node, bits: &dyn Fn(archsem_ir::ValueId) -> u16) -> Option<abi
             (kind, op, round, signed, node.inputs(), node.outputs())
         }
         Node::FpCompare { pred, .. } => {
-            use archsem_core::FpCmp;
+            use architectura_core::FpCmp;
             let op = match pred {
                 FpCmp::Oeq => abi::FPCMP_OEQ,
                 FpCmp::One => abi::FPCMP_ONE,
@@ -285,8 +285,8 @@ mod tests {
 
     #[test]
     fn typed_fp_metadata_retains_conversion_widths_rounding_and_status() {
-        use archsem_core::{ControlEffect, FpCmp, FpUnOp, IrEmitter, RoundMode};
-        let mut e = archsem_ir::RtlEmitter::new();
+        use architectura_core::{ControlEffect, FpCmp, FpUnOp, IrEmitter, RoundMode};
+        let mut e = architectura::ir::RtlEmitter::new();
         let a = e.temp(32);
         let b = e.temp(64);
         e.int_to_fp_ex(a, 64, false, RoundMode::Odd);
@@ -295,7 +295,7 @@ mod tests {
         e.fp_unop_ex_status(FpUnOp::Round(RoundMode::Up), a, 32, RoundMode::Up);
         e.fp_convert_status(a, 32, 64);
         e.fp_compare_status(FpCmp::Uno, b, b, 64);
-        e.fp_binop_ex(archsem_core::FpOp::Add, b, b, 64, RoundMode::Nearest);
+        e.fp_binop_ex(architectura_core::FpOp::Add, b, b, 64, RoundMode::Nearest);
         let f = e.finish_legacy(ControlEffect::FallThrough);
         f.validate().unwrap();
         let details = NodeDetails::build(&f);

@@ -5,25 +5,27 @@ use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use archsem_core::vm::ImmExprRef::{Lane, Lit};
-use archsem_core::vm::MicroOpRef::{
+use architectura::ir::{
+    BasicBlock, BlockId, BlockValue, Fragment, Function, RtlEmitter, Terminator,
+};
+use architectura::record::ActionRecorder;
+use architectura::simplify::{SimplifyConfig, SimplifyContext, SimplifyOutcome};
+use architectura::symex::{
+    build_symbolic_program_with_budget, execute, ExecutionConfig, PathBudgets, PathExit,
+};
+use architectura::x86::decode::{sem_index, IcedX86Decoder};
+use architectura::x86::{profile_of, LONG64, X86_MANIFEST, X86_SEMANTICS};
+use architectura_core::vm::ImmExprRef::{Lane, Lit};
+use architectura_core::vm::MicroOpRef::{
     BinOp as VmBinOp, Const, ReadOp, Return, Unroll, VExtract, VInsert, WriteOp,
 };
-use archsem_core::vm::{EffectSpec, SemProgram};
-use archsem_core::{
+use architectura_core::vm::{EffectSpec, SemProgram};
+use architectura_core::{
     lookup, run_program_with_limits, BinOp, BinaryMode, ChoiceTemplate, ControlEffect,
     DecodeContext, DecodeFeature, Decoder, EnabledFeatures, FlowClass, InsnView, IrEmitter,
     LiftCtx, NoDecodeState, NoState, OperandView, RegisterDesc, ResourceLimits, SemEntry, UnOp,
 };
 use archsem_examples::{toy_cfg_block, TOY_MANIFEST, TOY_REGISTER};
-use archsem_ir::{BasicBlock, BlockId, BlockValue, Fragment, Function, RtlEmitter, Terminator};
-use archsem_record::ActionRecorder;
-use archsem_simplify::{SimplifyConfig, SimplifyContext, SimplifyOutcome};
-use archsem_symex::{
-    build_symbolic_program_with_budget, execute, ExecutionConfig, PathBudgets, PathExit,
-};
-use archsem_x86::decode::{sem_index, IcedX86Decoder};
-use archsem_x86::{profile_of, LONG64, X86_MANIFEST, X86_SEMANTICS};
 use serde::Deserialize;
 
 struct CountingAllocator;
@@ -211,11 +213,15 @@ impl InsnView for VmBenchInsn {
 
     fn operand(&self, index: usize) -> OperandView {
         let cid = match index {
-            0 => archsem_x86::regmap::VEC_BASE,
-            1 => archsem_x86::regmap::VEC_BASE + 1,
+            0 => architectura::x86::regmap::VEC_BASE,
+            1 => architectura::x86::regmap::VEC_BASE + 1,
             _ => panic!("VM benchmark operand {index} is out of bounds"),
         };
-        OperandView::Register(RegisterDesc::physical(cid, archsem_x86::regmap::ARCH, 512))
+        OperandView::Register(RegisterDesc::physical(
+            cid,
+            architectura::x86::regmap::ARCH,
+            512,
+        ))
     }
 
     fn operand_width(&self) -> u16 {
@@ -322,7 +328,7 @@ impl Workloads {
                         binary_mode: BinaryMode::Image,
                         arch_state: &mut state,
                     };
-                    archsem_x86::lift_with_limits(
+                    architectura::x86::lift_with_limits(
                         &mut context,
                         &instruction,
                         entry,
@@ -516,7 +522,7 @@ fn build_redundant_fragment() -> Fragment {
         let xored = emitter.binop(BinOp::Xor, restored, zero, 64);
         let salted = emitter.binop(BinOp::Add, xored, salt, 64);
         let unsalted = emitter.binop(BinOp::Sub, salted, salt, 64);
-        let equal = emitter.compare(archsem_core::CmpOp::Eq, unsalted, unsalted);
+        let equal = emitter.compare(architectura_core::CmpOp::Eq, unsalted, unsalted);
         let selected = emitter.select(equal, unsalted, unsalted);
         emitter.write_reg(register(0x1000 + index, 64), selected);
     }

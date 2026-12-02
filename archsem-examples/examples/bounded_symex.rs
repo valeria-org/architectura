@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 use std::error::Error;
 
-use archsem_core::{ChoiceTemplate, ControlEffect, IrEmitter};
-use archsem_examples::{toy_cfg_block, TOY_MANIFEST};
-use archsem_ir::{BasicBlock, BlockId, BlockValue, Function, RtlEmitter, Terminator};
-use archsem_symex::{
+use architectura::ir::{BasicBlock, BlockId, BlockValue, Function, RtlEmitter, Terminator};
+use architectura::symex::{
     build_symbolic_program_with_budget, execute, ExecutionConfig, PathBudgets, PathExit,
 };
+use architectura_core::{ChoiceTemplate, ControlEffect, IrEmitter};
+use archsem_examples::{toy_cfg_block, TOY_MANIFEST};
 
 fn return_block(id: u32) -> BasicBlock {
     let mut block = BasicBlock::new(BlockId(id), 0x2000 + u64::from(id));

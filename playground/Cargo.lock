@@ -3,34 +3,24 @@
 version = 4
 
 [[package]]
-name = "architectura-playground"
+name = "architectura"
 version = "0.1.0"
 dependencies = [
- "archsem-arm64",
- "archsem-core",
- "archsem-evm",
- "archsem-ir",
- "archsem-record",
- "archsem-simplify",
- "archsem-wasm",
- "archsem-x86",
+ "architectura-core",
+ "architectura-lang",
+ "evm-disassembler",
  "fARM64",
+ "fWASM",
  "iced-x86",
+ "ron",
  "serde",
  "serde_json",
+ "sha2",
+ "smallvec",
 ]
 
 [[package]]
-name = "archsem-arm64"
-version = "0.1.0"
-dependencies = [
- "archsem-core",
- "archsem-lang",
- "fARM64",
-]
-
-[[package]]
-name = "archsem-core"
+name = "architectura-core"
 version = "0.1.0"
 dependencies = [
  "bumpalo",
@@ -41,66 +31,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "archsem-evm"
+name = "architectura-lang"
 version = "0.1.0"
 dependencies = [
- "archsem-core",
- "archsem-ir",
- "archsem-lang",
- "evm-disassembler",
+ "architectura-core",
 ]
 
 [[package]]
-name = "archsem-ir"
+name = "architectura-playground"
 version = "0.1.0"
 dependencies = [
- "archsem-core",
- "sha2",
- "smallvec",
-]
-
-[[package]]
-name = "archsem-lang"
-version = "0.1.0"
-dependencies = [
- "archsem-core",
-]
-
-[[package]]
-name = "archsem-record"
-version = "0.1.0"
-dependencies = [
- "archsem-core",
+ "architectura",
+ "architectura-core",
+ "fARM64",
+ "iced-x86",
  "serde",
  "serde_json",
- "smallvec",
-]
-
-[[package]]
-name = "archsem-simplify"
-version = "0.1.0"
-dependencies = [
- "archsem-core",
- "archsem-ir",
-]
-
-[[package]]
-name = "archsem-wasm"
-version = "0.1.0"
-dependencies = [
- "archsem-core",
- "archsem-ir",
- "archsem-lang",
- "fWASM",
-]
-
-[[package]]
-name = "archsem-x86"
-version = "0.1.0"
-dependencies = [
- "archsem-core",
- "archsem-lang",
- "iced-x86",
 ]
 
 [[package]]

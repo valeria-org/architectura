@@ -687,8 +687,8 @@ fn discovery_config(
     options: &abi::DiscoveryOptions,
     default_scope: Option<std::ops::Range<u64>>,
     default_bytes: usize,
-) -> Result<archsem_ir::CfgLiftConfig, Failure> {
-    let defaults = archsem_ir::CfgLiftConfig::default();
+) -> Result<architectura::ir::CfgLiftConfig, Failure> {
+    let defaults = architectura::ir::CfgLiftConfig::default();
     let scope = match (options.scope_start, options.scope_end) {
         (0, 0) => default_scope,
         (start, end) if start < end => Some(start..end),
@@ -717,7 +717,7 @@ fn discovery_config(
         }
         extra_ranges.push(pair[0]..pair[1]);
     }
-    Ok(archsem_ir::CfgLiftConfig {
+    Ok(architectura::ir::CfgLiftConfig {
         address_range: scope,
         extra_ranges,
         additional_entries: additional.to_vec(),
@@ -732,9 +732,9 @@ fn discovery_config(
 
 fn discover(
     lifter: &LifterHandle,
-    image: &dyn archsem_core::ImageReader,
+    image: &dyn architectura_core::ImageReader,
     entry: u64,
-    config: &archsem_ir::CfgLiftConfig,
+    config: &architectura::ir::CfgLiftConfig,
     flags: u32,
     optimize: Option<&optimize::OptimizeSettings>,
     out: *mut *mut FunctionView,
@@ -843,7 +843,7 @@ pub unsafe extern "C" fn archsem_discover_function(
                     read,
                     context: image.context,
                 };
-                let default_bytes = archsem_ir::CfgLiftConfig::default().max_total_bytes;
+                let default_bytes = architectura::ir::CfgLiftConfig::default().max_total_bytes;
                 let config = discovery_config(lifter, &options, None, default_bytes)?;
                 discover(
                     lifter,

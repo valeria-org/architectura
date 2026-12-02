@@ -10,7 +10,7 @@
 //! * [`scan`] — a never-failing re-scan used for the half-typed buffers an
 //!   editor sees, and the only thing hover, completion, and highlighting need to
 //!   locate a construct.
-//! * [`index`] — the symbol index, built from `archsem_lang`'s AST.
+//! * [`index`] — the symbol index, built from `architectura_lang`'s AST.
 //! * [`check`] — the authoritative compile, run in a child process.
 //! * [`vocab`] — the documented keyword catalog, which the compiler does not
 //!   have because its keywords are contextual.

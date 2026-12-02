@@ -6,12 +6,12 @@
 //! selected operands remain explicit verifier obligations instead of being
 //! replaced with convenient concrete defaults.
 
-use archsem_core::{
+use architectura::x86::regmap;
+use architectura_core::{
     AtomicAccess, AtomicDomain, AtomicEventSpec, AtomicInterleaving, AtomicOp, AtomicScope,
     AtomicUnit, EffectSpec, ImmExpr, MemoryOrdering, MemoryOrderingSource, MicroOp, RegRef,
     RegisterId, ReservationAction, SemProgram, UnOp, VerifyErrorKind,
 };
-use archsem_x86::regmap;
 
 use crate::{consumer, fixture};
 
@@ -222,7 +222,7 @@ pub fn diagnostic_matches(required: RequiredDiagnostic, actual: &VerifyErrorKind
 mod tests {
     use std::collections::BTreeSet;
 
-    use archsem_core::ResourceLimits;
+    use architectura_core::ResourceLimits;
 
     use super::*;
 

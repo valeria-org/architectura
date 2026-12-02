@@ -4,20 +4,20 @@ mod names;
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use archsem_core::{
+use architectura::ir::{
+    register_view, EffectBoundaryKind, EffectSummary, EffectSummaryConfig, Fragment, Function,
+    RtlEmitter, WriteKind,
+};
+use architectura::record::ActionRecorder;
+use architectura::simplify::{
+    analyze_demanded_bits, analyze_known_bits, register_bit_effects,
+    simplify_fragment_with_summary, OutputDemand,
+};
+use architectura_core::{
     lookup_checked, ArchManifest, BinaryMode, ChoiceDomain, ChoiceKind, CpuMode, DecodeContext,
     DecodeFeature, Decoder, EnabledFeatures, InsnView, IrEmitter, LiftCtx, LiftError,
     NoDecodeState, NoState, RegisterDesc, RegisterWritePolicy, ResourceLimits, SemEntry,
     SemProgram, SemanticControl, SemanticFidelity, UnsupportedSemanticsReason, ValidatedInsn,
-};
-use archsem_ir::{
-    register_view, EffectBoundaryKind, EffectSummary, EffectSummaryConfig, Fragment, Function,
-    RtlEmitter, WriteKind,
-};
-use archsem_record::ActionRecorder;
-use archsem_simplify::{
-    analyze_demanded_bits, analyze_known_bits, register_bit_effects,
-    simplify_fragment_with_summary, OutputDemand,
 };
 use serde::{Deserialize, Serialize};
 
@@ -201,9 +201,15 @@ fn analyze_inner(input: &str) -> Result<AnalyzeResponse, String> {
     }
 
     match arch {
-        TargetArch::X86_64 => analyze_x86(arch, archsem_x86::LONG64, "LONG64", &bytes, base_va),
-        TargetArch::X86_32 => analyze_x86(arch, archsem_x86::PROT32, "PROT32", &bytes, base_va),
-        TargetArch::X86_16 => analyze_x86(arch, archsem_x86::REAL16, "REAL16", &bytes, base_va),
+        TargetArch::X86_64 => {
+            analyze_x86(arch, architectura::x86::LONG64, "LONG64", &bytes, base_va)
+        }
+        TargetArch::X86_32 => {
+            analyze_x86(arch, architectura::x86::PROT32, "PROT32", &bytes, base_va)
+        }
+        TargetArch::X86_16 => {
+            analyze_x86(arch, architectura::x86::REAL16, "REAL16", &bytes, base_va)
+        }
         TargetArch::Aarch64 => analyze_aarch64(arch, &bytes, base_va),
         TargetArch::Evm => analyze_evm(arch, &bytes, base_va),
         TargetArch::Wasm => analyze_wasm(arch, &bytes, base_va),
@@ -530,7 +536,7 @@ fn all_features(manifest: &ArchManifest) -> Result<EnabledFeatures, String> {
 
 fn resolve_profile_names(
     manifest: &ArchManifest,
-    ids: &[archsem_core::ArchitectureProfileId],
+    ids: &[architectura_core::ArchitectureProfileId],
 ) -> Vec<String> {
     ids.iter()
         .filter_map(|id| {
@@ -689,8 +695,8 @@ fn analyze_fragment(
                 .map(|w| build_register_write_entry(w, manifest, family))
                 .collect();
         }
-        (Err(archsem_simplify::AnalysisError::UnsupportedDemand { reason }), _)
-        | (_, Err(archsem_simplify::AnalysisError::UnsupportedDemand { reason })) => {
+        (Err(architectura::simplify::AnalysisError::UnsupportedDemand { reason }), _)
+        | (_, Err(architectura::simplify::AnalysisError::UnsupportedDemand { reason })) => {
             demand_unsupported_reason = Some(reason.to_string());
         }
         (Err(err), _) | (_, Err(err)) => {
@@ -744,7 +750,7 @@ fn analyze_fragment(
 }
 
 fn build_register_write_entry(
-    w: &archsem_simplify::RegisterWriteFacts,
+    w: &architectura::simplify::RegisterWriteFacts,
     manifest: &ArchManifest,
     family: ArchFamily,
 ) -> RegisterWriteEntry {
@@ -931,7 +937,7 @@ fn build_effects_report(summary: &EffectSummary, family: ArchFamily) -> EffectsR
     let mut requirements = Vec::new();
     for b in summary.boundaries() {
         match &b.kind {
-            EffectBoundaryKind::Uncertainty(archsem_ir::UncertaintyEffect::Choice {
+            EffectBoundaryKind::Uncertainty(architectura::ir::UncertaintyEffect::Choice {
                 output,
                 spec,
             }) => {
@@ -974,7 +980,7 @@ fn format_choice_domain(domain: &ChoiceDomain) -> String {
     }
 }
 
-fn choice_kind_names(kinds: archsem_core::ChoiceKinds) -> Vec<String> {
+fn choice_kind_names(kinds: architectura_core::ChoiceKinds) -> Vec<String> {
     const ALL: [(ChoiceKind, &str); 6] = [
         (ChoiceKind::Unspecified, "Unspecified"),
         (
@@ -992,8 +998,8 @@ fn choice_kind_names(kinds: archsem_core::ChoiceKinds) -> Vec<String> {
         .collect()
 }
 
-fn facet_names(facets: archsem_core::ObservableFacets) -> Vec<String> {
-    use archsem_core::ObservableFacets as F;
+fn facet_names(facets: architectura_core::ObservableFacets) -> Vec<String> {
+    use architectura_core::ObservableFacets as F;
     const ALL: [(F, &str); 10] = [
         (F::REGISTERS, "Registers"),
         (F::FLAGS, "Flags"),
@@ -1012,8 +1018,8 @@ fn facet_names(facets: archsem_core::ObservableFacets) -> Vec<String> {
         .collect()
 }
 
-fn evidence_names(ev: archsem_core::ValidationEvidence) -> Vec<String> {
-    use archsem_core::ValidationEvidence as E;
+fn evidence_names(ev: architectura_core::ValidationEvidence) -> Vec<String> {
+    use architectura_core::ValidationEvidence as E;
     const ALL: [(E, &str); 10] = [
         (E::SPECIFICATION_REVIEW, "SpecificationReview"),
         (E::STATIC_VERIFICATION, "StaticVerification"),
@@ -1040,7 +1046,7 @@ fn record_fragment(fragment: &Fragment) -> Option<serde_json::Value> {
 }
 
 fn display_program_string(program: &SemProgram) -> String {
-    archsem_core::display_sem_program(program).to_string()
+    architectura_core::display_sem_program(program).to_string()
 }
 
 // ── x86 / x86-64 Frontend ────────────────────────────────────────────────
@@ -1052,8 +1058,8 @@ fn analyze_x86(
     bytes: &[u8],
     base_va: u64,
 ) -> Result<AnalyzeResponse, String> {
-    use archsem_x86::decode::{architecture_profiles_for_code, sem_index, IcedX86Decoder};
-    use archsem_x86::{profile_of, X86_MANIFEST, X86_SEMANTICS};
+    use architectura::x86::decode::{architecture_profiles_for_code, sem_index, IcedX86Decoder};
+    use architectura::x86::{profile_of, X86_MANIFEST, X86_SEMANTICS};
     use iced_x86::Formatter as _;
 
     let features = all_features(&X86_MANIFEST)?;
@@ -1121,7 +1127,7 @@ fn analyze_x86(
 
         let sem_entry = sem_index(native).and_then(|idx| lookup_checked(X86_SEMANTICS, idx).ok());
         let sem_program = sem_entry.and_then(|entry| {
-            archsem_x86::programs::program_for(entry.mnemonic)
+            architectura::x86::programs::program_for(entry.mnemonic)
                 .or(entry.program)
                 .map(display_program_string)
         });
@@ -1141,7 +1147,7 @@ fn analyze_x86(
                     binary_mode: BinaryMode::Image,
                     arch_state: &mut state,
                 };
-                match archsem_x86::lift(&mut ctx, &insn, entry) {
+                match architectura::x86::lift(&mut ctx, &insn, entry) {
                     Ok(control) => {
                         let fragment = emitter.finish(control);
                         match analyze_fragment(&fragment, &X86_MANIFEST, ArchFamily::X86) {
@@ -1218,20 +1224,22 @@ fn analyze_aarch64(
     bytes: &[u8],
     base_va: u64,
 ) -> Result<AnalyzeResponse, String> {
-    use archsem_arm64::decode::{architecture_profiles_for_instruction, sem_index, Farm64Decoder};
-    use archsem_arm64::{profile_of, ARM64_MANIFEST, ARM64_SEMANTICS};
+    use architectura::arm64::decode::{
+        architecture_profiles_for_instruction, sem_index, Farm64Decoder,
+    };
+    use architectura::arm64::{profile_of, ARM64_MANIFEST, ARM64_SEMANTICS};
     use farm64::format::{BufSink, FmtFormatter, Formatter as _};
 
     let features = all_features(&ARM64_MANIFEST)?;
     let decode_ctx = DecodeContext::for_manifest(
         &ARM64_MANIFEST,
-        archsem_arm64::A64,
+        architectura::arm64::A64,
         features,
         NoDecodeState,
         &ResourceLimits::STANDARD,
     )
     .map_err(|err| format!("decode context failed: {err}"))?;
-    let profile = profile_of(archsem_arm64::A64)
+    let profile = profile_of(architectura::arm64::A64)
         .ok_or_else(|| "missing AArch64 A64 mode profile".to_string())?;
 
     let mut offset = 0usize;
@@ -1299,7 +1307,7 @@ fn analyze_aarch64(
         let mut buffer = [0u8; 256];
         let mut sink = BufSink::new(&mut buffer);
         FmtFormatter::new().format(native, &mut sink);
-        let disassembly = archsem_arm64::decoder_extensions::Form::decode(native.word())
+        let disassembly = architectura::arm64::decoder_extensions::Form::decode(native.word())
             .map(|form| form.disassembly(native.word()))
             .unwrap_or_else(|| sink.as_str().to_string());
         let mnemonic = insn.mnemonic_name().to_uppercase();
@@ -1318,7 +1326,7 @@ fn analyze_aarch64(
         let mut ctx = LiftCtx {
             emitter: &mut emitter,
             arch: &ARM64_MANIFEST,
-            mode: archsem_arm64::A64,
+            mode: architectura::arm64::A64,
             profile,
             insn_va: insn.address(),
             next_va: insn.next_address(),
@@ -1328,7 +1336,7 @@ fn analyze_aarch64(
         };
 
         let (lift_status, lift_error, analysis) = if let Some(entry) = sem_entry {
-            match archsem_arm64::lift(&mut ctx, &insn, entry) {
+            match architectura::arm64::lift(&mut ctx, &insn, entry) {
                 Ok(control) => {
                     let fragment = emitter.finish(control);
                     match analyze_fragment(&fragment, &ARM64_MANIFEST, ArchFamily::Aarch64) {
@@ -1415,39 +1423,40 @@ fn analyze_aarch64(
 }
 
 fn resolve_arm64_sem_program(
-    insn: &archsem_arm64::decode::FarmInsn,
+    insn: &architectura::arm64::decode::FarmInsn,
     sem_entry: Option<&SemEntry>,
     manifest: &ArchManifest,
-    profile: archsem_core::ModeProfile,
+    profile: architectura_core::ModeProfile,
 ) -> Option<&'static SemProgram> {
     let validated = ValidatedInsn::new(
         manifest,
-        archsem_arm64::A64,
+        architectura::arm64::A64,
         &profile,
         insn,
         &ResourceLimits::STANDARD,
     )
     .ok();
     if let Some(ref v) = validated {
-        if let Some(p) = archsem_arm64::scalable::program_for_view(v) {
+        if let Some(p) = architectura::arm64::scalable::program_for_view(v) {
             return Some(p);
         }
         if let Some(entry) = sem_entry {
-            if let Some(p) = archsem_arm64::vector_state::program_for_view(v, entry) {
+            if let Some(p) = architectura::arm64::vector_state::program_for_view(v, entry) {
                 return Some(p);
             }
         }
     }
-    sem_entry
-        .and_then(|entry| archsem_arm64::programs::program_for(entry.mnemonic).or(entry.program))
+    sem_entry.and_then(|entry| {
+        architectura::arm64::programs::program_for(entry.mnemonic).or(entry.program)
+    })
 }
 
 fn lift_arm64_pure_branch<E: IrEmitter>(
-    insn: &archsem_arm64::decode::FarmInsn,
+    insn: &architectura::arm64::decode::FarmInsn,
     ctx: &mut LiftCtx<'_, E>,
 ) -> Result<SemanticControl<E::Value>, LiftError> {
-    use archsem_arm64::decode::{conditional_branch_metadata, ConditionalBranchPredicate};
-    use archsem_core::{AnnulRule, BinOp, CmpOp, ControlEffect, FlowClass, Target};
+    use architectura::arm64::decode::{conditional_branch_metadata, ConditionalBranchPredicate};
+    use architectura_core::{AnnulRule, BinOp, CmpOp, ControlEffect, FlowClass, Target};
 
     let native = insn.instruction();
     let unsupported = || {
@@ -1537,19 +1546,19 @@ fn lift_arm64_pure_branch<E: IrEmitter>(
 // ── EVM Frontend ─────────────────────────────────────────────────────────
 
 fn analyze_evm(arch: TargetArch, bytes: &[u8], base_va: u64) -> Result<AnalyzeResponse, String> {
-    let code = archsem_evm::EvmCode::parse(bytes, archsem_evm::EvmFork::Osaka)
+    let code = architectura::evm::EvmCode::parse(bytes, architectura::evm::EvmFork::Osaka)
         .map_err(|err| format!("EVM decode failed: {err}"))?;
 
-    let raw_op_map: BTreeMap<u64, &archsem_evm::RawOp> = code
+    let raw_op_map: BTreeMap<u64, &architectura::evm::RawOp> = code
         .ops()
         .iter()
         .map(|op| (u64::from(op.offset), op))
         .collect();
 
     let (function, evm_fn_opt, note) =
-        match archsem_evm::lift_code_cfg(&code, &ResourceLimits::STANDARD) {
+        match architectura::evm::lift_code_cfg(&code, &ResourceLimits::STANDARD) {
             Ok(lifted) => (lifted.outcome.function, Some(lifted.function), None),
-            Err(archsem_evm::CfgError::Driver(failure)) => {
+            Err(architectura::evm::CfgError::Driver(failure)) => {
                 let failure = *failure;
                 let msg = format!("partial CFG (driver stopped: {:?})", failure.error);
                 (failure.function, None, Some(msg))
@@ -1557,7 +1566,7 @@ fn analyze_evm(arch: TargetArch, bytes: &[u8], base_va: u64) -> Result<AnalyzeRe
             Err(err) => return Err(format!("EVM lift failed: {err}")),
         };
 
-    let evm_insn_map: BTreeMap<u64, &archsem_evm::EvmInsn> = evm_fn_opt
+    let evm_insn_map: BTreeMap<u64, &architectura::evm::EvmInsn> = evm_fn_opt
         .as_ref()
         .map(|f| {
             f.instructions()
@@ -1603,7 +1612,7 @@ fn analyze_evm(arch: TargetArch, bytes: &[u8], base_va: u64) -> Result<AnalyzeRe
                     let route_str = evm_insn
                         .map(|i| i.route().to_string())
                         .unwrap_or_else(|| mnem.clone());
-                    let sem = archsem_evm::program_for(&route_str)
+                    let sem = architectura::evm::program_for(&route_str)
                         .map(|(_, p)| display_program_string(p));
                     let flow = evm_insn
                         .map(|i| format!("{:?}", i.flow_control()))
@@ -1625,7 +1634,7 @@ fn analyze_evm(arch: TargetArch, bytes: &[u8], base_va: u64) -> Result<AnalyzeRe
                     let route_str = evm_insn
                         .map(|i| i.route().to_string())
                         .unwrap_or_else(|| mnem.clone());
-                    let sem = archsem_evm::program_for(&route_str)
+                    let sem = architectura::evm::program_for(&route_str)
                         .map(|(_, p)| display_program_string(p));
                     (
                         String::new(),
@@ -1638,7 +1647,8 @@ fn analyze_evm(arch: TargetArch, bytes: &[u8], base_va: u64) -> Result<AnalyzeRe
                     )
                 };
 
-            let analysis = analyze_fragment(fragment, &archsem_evm::EVM_MANIFEST, ArchFamily::Evm)?;
+            let analysis =
+                analyze_fragment(fragment, &architectura::evm::EVM_MANIFEST, ArchFamily::Evm)?;
             lifted_count += 1;
             raw_rtl_nodes += analysis.simplifier.raw_nodes;
             simplified_rtl_nodes += analysis.simplifier.simplified_nodes;
@@ -1702,12 +1712,12 @@ fn hex_compact(bytes: &[u8]) -> String {
 
 fn analyze_wasm(arch: TargetArch, bytes: &[u8], base_va: u64) -> Result<AnalyzeResponse, String> {
     let (module, note) = if bytes.starts_with(b"\0asm") {
-        let m = archsem_wasm::WasmModule::parse(bytes)
+        let m = architectura::wasm::WasmModule::parse(bytes)
             .map_err(|err| format!("WebAssembly module parse failed: {err}"))?;
         (m, None)
     } else {
         let wrapped = wrap_raw_wasm_body(bytes)?;
-        let m = archsem_wasm::WasmModule::parse(&wrapped)
+        let m = architectura::wasm::WasmModule::parse(&wrapped)
             .map_err(|err| format!("wrapped WebAssembly module parse failed: {err}"))?;
         (
             m,
@@ -1715,8 +1725,8 @@ fn analyze_wasm(arch: TargetArch, bytes: &[u8], base_va: u64) -> Result<AnalyzeR
         )
     };
 
-    let mode = archsem_wasm::module_mode(&module);
-    let mode_name = if mode == archsem_wasm::WASM64 {
+    let mode = architectura::wasm::module_mode(&module);
+    let mode_name = if mode == architectura::wasm::WASM64 {
         "WASM64"
     } else {
         "WASM32"
@@ -1743,10 +1753,10 @@ fn analyze_wasm(arch: TargetArch, bytes: &[u8], base_va: u64) -> Result<AnalyzeR
 
     for func_index in defined_funcs {
         let lifted =
-            archsem_wasm::lift_function_cfg(&module, func_index, &ResourceLimits::STANDARD)
+            architectura::wasm::lift_function_cfg(&module, func_index, &ResourceLimits::STANDARD)
                 .map_err(|err| format!("WebAssembly function #{func_index} lift failed: {err}"))?;
 
-        let insn_by_addr: BTreeMap<u64, &archsem_wasm::WasmInsn> = lifted
+        let insn_by_addr: BTreeMap<u64, &architectura::wasm::WasmInsn> = lifted
             .function
             .instructions()
             .iter()
@@ -1790,7 +1800,7 @@ fn analyze_wasm(arch: TargetArch, bytes: &[u8], base_va: u64) -> Result<AnalyzeR
 #[allow(clippy::too_many_arguments)]
 fn append_wasm_function_blocks(
     function: &Function,
-    insn_by_addr: &BTreeMap<u64, &archsem_wasm::WasmInsn>,
+    insn_by_addr: &BTreeMap<u64, &architectura::wasm::WasmInsn>,
     module_bytes: &[u8],
     base_va: u64,
     index: &mut usize,
@@ -1828,8 +1838,8 @@ fn append_wasm_function_blocks(
                 let len = insn.byte_len();
                 let slice = module_bytes.get(start..start + len).unwrap_or(&[]);
                 let mnem = insn.mnemonic_id().as_str().to_string();
-                let sem = archsem_wasm::generated::program_for(&mnem)
-                    .or_else(|| archsem_wasm::scalar_generated::program_for(&mnem))
+                let sem = architectura::wasm::generated::program_for(&mnem)
+                    .or_else(|| architectura::wasm::scalar_generated::program_for(&mnem))
                     .map(display_program_string);
                 let disasm = format!("{:?}", insn.opcode());
                 (
@@ -1859,8 +1869,11 @@ fn append_wasm_function_blocks(
                 )
             };
 
-            let analysis =
-                analyze_fragment(fragment, &archsem_wasm::WASM_MANIFEST, ArchFamily::Wasm)?;
+            let analysis = analyze_fragment(
+                fragment,
+                &architectura::wasm::WASM_MANIFEST,
+                ArchFamily::Wasm,
+            )?;
             *lifted_count += 1;
             *raw_rtl_nodes += analysis.simplifier.raw_nodes;
             *simplified_rtl_nodes += analysis.simplifier.simplified_nodes;
@@ -1970,11 +1983,11 @@ fn wrap_raw_wasm_body(raw: &[u8]) -> Result<Vec<u8>, String> {
     for body in &body_candidates {
         for &(params, results) in SIGNATURES {
             let module_bytes = build_minimal_wasm_module(params, results, body);
-            if let Ok(module) = archsem_wasm::WasmModule::parse(&module_bytes) {
+            if let Ok(module) = architectura::wasm::WasmModule::parse(&module_bytes) {
                 if module.decode_function(0).is_ok() {
                     return Ok(module_bytes);
                 }
-            } else if let Err(err) = archsem_wasm::WasmModule::parse(&module_bytes) {
+            } else if let Err(err) = architectura::wasm::WasmModule::parse(&module_bytes) {
                 last_err = err.to_string();
             }
         }
