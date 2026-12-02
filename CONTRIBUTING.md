@@ -27,14 +27,15 @@ LLVM 21 (`archsem-llvm`), Lean 4 (`formal/`), CMake (`archsem-capi`), fuzzing (`
 
 ## Authoring Instruction Semantics (`.asem`)
 
-- Instruction semantics live in `semantics/<arch>/*.asem` and compile into checked-in Rust modules via `archsemc`. Never hand-edit generated `*_programs.rs` files:
+- Instruction semantics live locally inside each ISA/VM crate under `archsem-<arch>/semantics/*.asem` (for example, `archsem-x86/semantics/` and `archsem-arm64/semantics/`). Each crate's `build.rs` uses `archsem_lang::build_support::SemanticsBuild` to compile, canonically verify, and emit Rust into `OUT_DIR` automatically during `cargo build` and `cargo test`—there are no checked-in generated `.rs` files to regenerate by hand.
+- For fast standalone checking or formatting of a single `.asem` file without triggering a crate build, run `archsemc`:
 
   ```sh
-  cargo run -p archsemc -- build --emit rust \
-    --out archsem-x86/src/generated/<name>_programs.rs --write semantics/x86/<name>.asem
+  cargo run -p archsemc -- check archsem-x86/semantics/<name>.asem
+  cargo run -p archsemc -- fmt --check archsem-x86/semantics/<name>.asem
   ```
 
-  Use `--check` instead of `--write` to verify without writing. The workspace drift tests (`archsem-lang/tests/*_parity.rs` and `generated_x86_drift.rs`) verify that checked-in generated modules match their `.asem` sources.
+  The workspace conformance and drift tests (`archsem-lang/tests/semantics_conformance.rs`, `generated_x86_drift.rs`, `generated_arm64_drift.rs`, and `*_parity.rs`) also sweep `<crate>/semantics/*.asem` to verify compilation, canonical verification, and Rust emission.
 - Emit architecturally undefined outputs as `choose unspecified` rather than hard-coding one host CPU's observed behavior.
 - Integration tests in `archsem-ref`, `archsem-lang`, `archsem-x86`, and `archsem-capi` compile as a single `suite` binary per crate (`tests/suite.rs`); register new `tests/*.rs` files there.
 - Treat serialized artifacts and external-oracle inputs as untrusted data.

@@ -1,5 +1,5 @@
 //! Concrete execution of the Knights Corner vector moves
-//! (`semantics/x86/knc_move.asem`): aligned loads with up-conversion and
+//! (`archsem-x86/semantics/knc_move.asem`): aligned loads with up-conversion and
 //! register swizzles, stores with down-conversion (rounding, saturation range,
 //! NaN and MXCSR flags), broadcasts, No-Read / non-globally-ordered stores,
 //! and the VLOADUNPACK*/VPACKSTORE* L/H stream pairs.

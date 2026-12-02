@@ -269,7 +269,7 @@ jobs:
           manifest-path: architectura/Cargo.toml
           baseline-rev: ${{ github.event.pull_request.base.sha }}
           feature-group: all-features
-          package: archsem-core, archsem-record, archsem-ir, archsem-simplify, archsem-symex, archsem-ref, archsem-x86, archsem-arm64, archsem-wasm, archsem-evm, archsem-cil, archsem-lua
+          package: archsem-core, archsem-lang, archsem-record, archsem-ir, archsem-simplify, archsem-symex, archsem-ref, archsem-x86, archsem-arm64, archsem-wasm, archsem-evm, archsem-cil, archsem-lua
 
   llvm:
     name: LLVM 21 backend

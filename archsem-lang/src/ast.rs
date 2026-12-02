@@ -424,10 +424,9 @@ pub struct TemplateDecl {
 }
 
 /// The dispatch namespace a mnemonic route belongs to.
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum RouteKind {
     /// The ordinary, non-LOCK-sensitive mnemonic route.
     #[default]

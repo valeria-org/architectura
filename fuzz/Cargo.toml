@@ -124,3 +124,6 @@ test = false
 doc = false
 bench = false
 required-features = ["evm-target"]
+
+[profile.dev.build-override]
+opt-level = 1

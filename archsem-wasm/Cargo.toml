@@ -22,15 +22,12 @@ archsem-core = { workspace = true, optional = true }
 archsem-ir = { workspace = true, optional = true }
 fwasm = { workspace = true, optional = true }
 
+[build-dependencies]
+archsem-lang = { workspace = true }
+
 [dev-dependencies]
 archsem-record.workspace = true
 archsem-ref.workspace = true
-# Path-only (no version): archsem-lang is unpublished, so cargo strips this on publish.
-archsem-lang = { path = "../archsem-lang" }
-
-[[test]]
-name = "asem_parity"
-required-features = ["wasm"]
 
 [[test]]
 name = "cfg_support"

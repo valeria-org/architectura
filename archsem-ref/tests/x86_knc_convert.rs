@@ -1,5 +1,5 @@
 //! Concrete execution of the Knights Corner MVEX conversion and estimate
-//! routes (`semantics/x86/knc_convert.asem`): VCVTPS2PD, VCVTPD2PS,
+//! routes (`archsem-x86/semantics/knc_convert.asem`): VCVTPS2PD, VCVTPD2PS,
 //! VCVTDQ2PD, VCVTUDQ2PD, the six VCVTFXPNT* fixed-point conversions and the
 //! VEXP223PS/VLOG2PS/VRCP23PS/VRSQRT23PS estimates (KNC ISA 327364-001
 //! chapter 6 and Appendix C).

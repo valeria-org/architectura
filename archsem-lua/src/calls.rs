@@ -93,7 +93,7 @@ pub(crate) struct OutputWindow {
     count: WindowSize,
 }
 
-include!("generated/call_operands.rs");
+include!(concat!(env!("OUT_DIR"), "/call_operands.rs"));
 
 pub(crate) fn normalize(
     i: &LuaInsn,

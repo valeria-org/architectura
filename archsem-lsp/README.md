@@ -1,12 +1,12 @@
 # archsem-lsp — the Asem language server
 
-`archsem-lsp` is the editor front end for Asem (`semantics/ASEM_SPEC.md` in the
+`archsem-lsp` is the editor front end for Asem (`archsem-lang/ASEM_SPEC.md` in the
 [Architectura repository](https://github.com/valeria-org/architectura)). It
 links `archsem-lang` — the same compiler `archsemc` drives —
 so what an editor shows is what the compiler and the canonical `archsem-core`
 verifier actually say, not a second opinion from a second grammar.
 
-Like `archsem-gen` and `archsemc` it is a host tool: a workspace member, but not
+Like `archsemc`, it is a host tool: a workspace member, but not
 a default member, so a plain `cargo build` never touches it.
 
 ```bash

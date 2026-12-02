@@ -43,24 +43,30 @@ pub use flua;
 pub use module::*;
 pub use normalize::*;
 
-#[rustfmt::skip]
-#[path = "generated/core_programs.rs"]
-pub mod generated;
-#[rustfmt::skip]
-#[path = "generated/scalar_programs.rs"]
-pub mod scalar_generated;
-#[rustfmt::skip]
-#[path = "generated/loop_programs.rs"]
-pub mod loop_generated;
-#[rustfmt::skip]
-#[path = "generated/object_programs.rs"]
-pub mod object_generated;
-#[rustfmt::skip]
-#[path = "generated/call_programs.rs"]
-pub mod call_generated;
-#[rustfmt::skip]
-#[path = "generated/list_programs.rs"]
-pub mod list_generated;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub mod generated {
+    include!(concat!(env!("OUT_DIR"), "/core_programs.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub mod scalar_generated {
+    include!(concat!(env!("OUT_DIR"), "/scalar_programs.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub mod loop_generated {
+    include!(concat!(env!("OUT_DIR"), "/loop_programs.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub mod object_generated {
+    include!(concat!(env!("OUT_DIR"), "/object_programs.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub mod call_generated {
+    include!(concat!(env!("OUT_DIR"), "/call_programs.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub mod list_generated {
+    include!(concat!(env!("OUT_DIR"), "/list_programs.rs"));
+}
 
 /// Synthetic architecture identity for Lua bytecode.
 pub const LUA_ARCHITECTURE: Architecture = Architecture(7);

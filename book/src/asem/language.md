@@ -1,6 +1,6 @@
 # The Asem Language
 
-**Asem** (*Architectura Semantics*, dialect `asem 1.0`) is the source language for authoring instruction semantics and machine-code form catalogs in Architectura. Every `.asem` file under `semantics/` is compiled by `archsem-lang` (`archsemc`) into the exact same `archsem_core::SemProgram` representation and validated by the canonical `archsem-core` verifier before any code or package is emitted.
+**Asem** (*Architectura Semantics*, dialect `asem 1.0`) is the source language for authoring instruction semantics and machine-code form catalogs in Architectura. Each ISA/VM crate keeps its `.asem` sources under its own `<crate>/semantics/` directory (for example, `archsem-x86/semantics/` and `archsem-arm64/semantics/`), and its `build.rs` invokes `archsem_lang::build_support::SemanticsBuild` to compile and verify every `.asem` file into `OUT_DIR` at build time using the exact same `archsem_core::SemProgram` representation and canonical `archsem-core` verifier before any Rust code is emitted.
 
 ```text
 source.asem ─▶ lex ─▶ parse ─▶ lower (resolve · typecheck · instantiate)

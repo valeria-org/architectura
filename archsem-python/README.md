@@ -68,7 +68,7 @@ Tests use an instrumented binding to observe ownership, final releases, errors, 
 * [Opcode numbers](https://github.com/python/cpython/blob/v3.11.9/Include/opcode.h), [numeric selectors and cache layout](https://github.com/python/cpython/blob/v3.11.9/Lib/opcode.py), [vectorcall calling convention](https://docs.python.org/3.11/c-api/call.html#vectorcall-protocol).
 
 ```text
-cargo +1.88.0 run -p archsemc -- build --emit rust --out archsem-python/src/generated/handlers_programs.rs --write semantics/python/handlers.asem
+cargo +1.88.0 run -p archsemc -- check archsem-python/semantics/handlers.asem
 cargo +1.88.0 test --locked -p archsem-python
 ```
 

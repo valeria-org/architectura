@@ -1,18 +1,18 @@
 //! Asem — the Architectura Semantics source language.
 //!
-//! `archsem-lang` is the host-only compiler front/middle/back-end for `.asem`
-//! source files. It parses Asem, type-checks and instantiates typed semantic
+//! `archsem-lang` is the compiler front/middle/back-end for `.asem` source
+//! files. It parses Asem, type-checks and instantiates typed semantic
 //! templates, lowers each program to the canonical `archsem-core`
 //! [`archsem_core::SemProgramBuilder`] (which runs the authoritative semantic
-//! verifier), and renders checked-in Rust identical to the output that
-//! `archsem-gen` produces by hand.
+//! verifier), and emits verified Rust modules through [`emit`] and
+//! [`rust_builder`].
 //!
-//! This crate is never a `cargo build` dependency of an architecture crate; like
-//! `archsem-gen` it is a separately invoked host tool, driven by the `archsemc`
-//! CLI. The first supported slice is the AVX-512 opmask family
-//! (`semantics/x86/opmask.asem`), which validates the lexer, parser, template
-//! system, lowering, verifier integration, and offline generation model without
-//! changing the runtime dispatch contract.
+//! Architecture and VM crates (`archsem-x86`, `archsem-arm64`, `archsem-wasm`,
+//! `archsem-evm`, `archsem-cil`, `archsem-lua`, `archsem-python`) invoke
+//! [`build_support::SemanticsBuild`] from their `build.rs` scripts to compile
+//! their `semantics/*.asem` sources in parallel into Cargo's `OUT_DIR` at build
+//! time. The standalone `archsemc` CLI wraps the same compiler for interactive
+//! inspection and validation.
 //!
 //! Pipeline:
 //! ```text
@@ -21,14 +21,17 @@
 //! ```
 
 pub mod ast;
+pub mod build_support;
 pub mod cleanup;
 pub mod diag;
 pub mod emit;
 pub mod lexer;
 pub mod lint;
 pub mod lower;
+#[cfg(feature = "serde")]
 pub mod package;
 pub mod parser;
+pub mod rust_builder;
 pub mod schematic;
 
 /// Compiler options controlling optional static verification passes.
@@ -42,6 +45,7 @@ pub struct CompileOptions {
 pub use ast::RouteKind;
 pub use diag::{Diagnostic, Diagnostics, ImportedSource, SourceFile, Span};
 pub use lower::{CompiledForm, CompiledProgram, CompiledUnit, CompiledWriteHook, RegisterEnv};
+#[cfg(feature = "serde")]
 pub use package::{AsemPackage, LoadedProgram, PackageError, PackagedForm, PackagedProgram};
 pub use schematic::{Format as SchematicFormat, Naming};
 

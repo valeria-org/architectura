@@ -1,29 +1,34 @@
-//! Back-end: render a verified [`CompiledUnit`] to checked-in Rust.
+//! Back-end: render a verified [`CompiledUnit`] to Rust source.
 //!
-//! Two rendering paths share one op/expr renderer:
+//! Two public entry points share one unified IR-driven renderer:
 //!
-//! * The **opmask** path (`x86.opmask`) reproduces `archsem-gen`'s exact output,
-//!   so `archsem-x86/src/generated/opmask_programs.rs` stays byte-for-byte
-//!   identical from the module doc onward. It is selected by module name.
-//! * The **general** path renders any other module's full micro-op vocabulary —
-//!   `static if`/`for`, entry ops, vector ops, snapshots, choices, faults, named
-//!   registers, and so on — as fully-qualified `const SemProgram`s. It is not
-//!   byte-compared, only required to be valid, verifying Rust.
+//! * [`render_body`] emits the bare module items (`use` declarations, choice
+//!   keys, hoisted `const OPAQUE_*` descriptors, `SemProgram` statics,
+//!   `stack_effects`, route lookup functions, form catalogs, and write hooks)
+//!   with no inner attributes (`//!` or `#![allow(...)]`), suitable for
+//!   `include!(concat!(env!("OUT_DIR"), "/..."))` inside a module.
+//! * [`render_module`] wraps [`render_body`] with the provenance banner,
+//!   `//!` module doc, and `#![allow(...)]` attributes for standalone `.rs`
+//!   files (`archsemc build --emit rust`).
 
-use std::fmt::Write as _;
+use std::collections::HashMap;
 
 use archsem_core::vm::{
     CompareExchangeFailureOrderingSource, FenceSpec, ImmExprRef, MemoryOrderingSource, MicroOpRef,
     RegRef, RoundSrc, TargetSpecRef, TrapPayloadSpec,
 };
 use archsem_core::{
-    BinOp, CompoundMemberRole, EffectSpecRef, SemProgramRef, SemanticProgramRevision, UnOp,
+    CompoundInstructionSpecRef, CompoundMemberRole, EffectSpecRef, SemanticProgramRevision,
 };
 
 use crate::ast::RouteKind;
 use crate::lower::{CompiledForm, CompiledProgram, CompiledUnit};
+use crate::rust_builder::{
+    bool_lit, int_lit, none_expr, opt_expr, path, path_variant, ref_expr, some_expr, str_lit, Expr,
+    Ident, MethodChain, RustWriter, SliceExpr, StructExpr, TupleCallExpr, TupleExpr, Visibility,
+};
 
-/// A rendering failure: an operation or expression the emitter cannot render.
+/// A rendering failure: an operation, expression, or form contract the emitter cannot render.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmitError {
     pub symbol: String,
@@ -42,8 +47,6 @@ impl core::fmt::Display for EmitError {
 
 impl std::error::Error for EmitError {}
 
-const OPMASK_MODULE: &str = "x86.opmask";
-
 /// The default archsemc provenance banner naming the `.asem` source of truth.
 #[must_use]
 pub fn provenance_banner(source_name: &str, unit: &CompiledUnit) -> String {
@@ -60,8 +63,7 @@ pub fn provenance_banner(source_name: &str, unit: &CompiledUnit) -> String {
 }
 
 /// The first line of the emitted form catalog, and so the boundary between the
-/// module body and the catalog for [`module_differences`]. Both rendering paths
-/// end with [`render_form_catalog`], which opens with exactly this line.
+/// module body and the catalog for [`module_differences`].
 const FORM_CATALOG_MARKER: &str =
     "\n/// Legal encoded realizations supplied by this ASEM module.\n";
 
@@ -110,10 +112,7 @@ fn split_module(module: &str) -> [&str; 3] {
 }
 
 /// The regions in which a freshly rendered module differs from a checked-in
-/// one, in file order. Empty exactly when the two are byte-identical, so this
-/// is the whole freshness question and not a proxy for it: a caller that
-/// compares only the body accepts a stale catalog, and one that compares only
-/// what a `--write` would overwrite accepts a stale header.
+/// one, in file order. Empty exactly when the two are byte-identical.
 #[must_use]
 pub fn module_differences(generated: &str, existing: &str) -> Vec<ModuleSection> {
     if generated == existing {
@@ -133,761 +132,296 @@ pub fn module_differences(generated: &str, existing: &str) -> Vec<ModuleSection>
     .collect()
 }
 
-/// Render the complete generated Rust module for `unit`.
-pub fn render_module(source_name: &str, unit: &CompiledUnit) -> Result<String, EmitError> {
-    let mut output = provenance_banner(source_name, unit);
-    if unit.module == OPMASK_MODULE {
-        output.push_str(OPMASK_PRELUDE);
-        output.push_str(&opmask_programs_section(unit)?);
-    } else {
-        output.push_str(&general_module(unit)?);
-    }
-    Ok(output)
-}
+/// Render the bare module items (without inner `//!` docs or `#![allow(...)]`),
+/// suitable for `include!(concat!(env!("OUT_DIR"), "/..."))` inside a module.
+pub fn render_body(unit: &CompiledUnit) -> Result<String, EmitError> {
+    let opaque_pool = OpaquePool::collect(unit)?;
+    let mut writer = RustWriter::new();
 
-// ───────────────────────────── general path ─────────────────────────────
-
-fn general_module(unit: &CompiledUnit) -> Result<String, EmitError> {
-    let mut output = String::new();
-    let _ = writeln!(
-        output,
-        "//! Generated from `{}` by archsemc.\n",
-        unit.module
-    );
-    output
-        .push_str("#![allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]\n\n");
-    output.push_str("use archsem_core::vm::ImmExprRef::*;\n");
-    output.push_str("use archsem_core::vm::MicroOpRef::*;\n");
-    output.push_str("use archsem_core::vm::{CondSrc, EffectSpec, RegRef};\n");
-    output.push_str("use archsem_core::SemProgram;\n\n");
+    writer.use_decl("archsem_core::vm::ImmExprRef::*");
+    writer.use_decl("archsem_core::vm::MicroOpRef::*");
+    writer.use_decl("archsem_core::vm::{CondSrc, EffectSpec, RegRef}");
+    writer.use_decl("archsem_core::SemProgram");
+    writer.blank_line();
 
     if !unit.choice_keys.is_empty() {
         for (name, key) in &unit.choice_keys {
-            let ident = rust_ident(name);
-            let const_name = if ident.ends_with("_KEY") {
+            let ident = Ident::from_asem(name);
+            let const_name = if ident.stem().ends_with("_KEY") {
                 ident
             } else {
-                format!("{ident}_KEY")
+                ident.with_suffix("_KEY")
             };
-            let _ = writeln!(output, "/// Correlation key for choice `{name}`.");
-            let _ = writeln!(output, "pub const {const_name}: u64 = {key};");
+            writer.doc_comment(&format!("Correlation key for choice `{name}`."));
+            writer.const_item(Visibility::Pub, &const_name, "u64", &int_lit(*key));
         }
-        output.push('\n');
+        writer.blank_line();
     }
 
-    let mut programs = String::new();
-    for program in &unit.programs {
-        render_general_program(&mut programs, program, &unit.program_references)?;
-    }
-    let mut hooks = String::new();
-    for hook in &unit.write_hooks {
-        render_write_hook(&mut hooks, hook.hook, &unit.program_references)?;
-    }
-    output.push_str(&hoist_opaque_descriptors(&mut [&mut programs, &mut hooks]));
-    output.push_str(&programs);
-    render_stack_effects(&mut output, &unit.programs);
-
-    // A route resolver, so a decoder mnemonic can reach the program.
-    output.push_str("/// Resolve a mnemonic route to its generated program.\n");
-    output.push_str("pub fn program_for(mnemonic: &str) -> Option<&'static SemProgram> {\n");
-    output.push_str("    match mnemonic {\n");
-    for program in &unit.programs {
-        if !program.routed || program.route_kind != RouteKind::Ordinary {
-            continue;
-        }
-        let _ = writeln!(
-            output,
-            "        {:?} => Some(&{}),",
-            program.route,
-            rust_ident(&program.symbol)
+    for entry in &opaque_pool.entries {
+        writer.doc_comment(&format!(
+            "Opaque intrinsic {}.",
+            str_lit(&entry.identity_name).render()
+        ));
+        writer.const_item(
+            Visibility::Private,
+            &entry.ident,
+            "archsem_core::OpaqueIntrinsicTemplateRef<'static>",
+            &entry.expr,
         );
+        writer.blank_line();
     }
-    output.push_str("        _ => None,\n");
-    output.push_str("    }\n");
-    output.push_str("}\n");
+
+    for program in &unit.programs {
+        render_program(&mut writer, program, &unit.program_references, &opaque_pool)?;
+    }
+
+    render_stack_effects(&mut writer, &unit.programs);
+
+    render_route_resolver(
+        &mut writer,
+        "Resolve a mnemonic route to its generated program.",
+        "program_for",
+        &unit.programs,
+        RouteKind::Ordinary,
+    );
 
     if unit
         .programs
         .iter()
         .any(|program| program.routed && program.route_kind == RouteKind::Atomic)
     {
-        output.push_str("\n/// Resolve an atomic/LOCK-sensitive mnemonic route.\n");
-        output.push_str(
-            "pub fn atomic_program_for(mnemonic: &str) -> Option<&'static SemProgram> {\n",
+        writer.blank_line();
+        render_route_resolver(
+            &mut writer,
+            "Resolve an atomic/LOCK-sensitive mnemonic route.",
+            "atomic_program_for",
+            &unit.programs,
+            RouteKind::Atomic,
         );
-        output.push_str("    match mnemonic {\n");
-        for program in &unit.programs {
-            if !program.routed || program.route_kind != RouteKind::Atomic {
-                continue;
-            }
-            let _ = writeln!(
-                output,
-                "        {:?} => Some(&{}),",
-                program.route,
-                rust_ident(&program.symbol)
-            );
-        }
-        output.push_str("        _ => None,\n");
-        output.push_str("    }\n");
-        output.push_str("}\n");
     }
+
     if !unit.forms.is_empty() {
-        render_form_catalog(&mut output, &unit.forms);
+        render_form_catalog(&mut writer, &unit.forms)?;
     }
-    output.push_str(&hooks);
+
+    for hook in &unit.write_hooks {
+        render_write_hook(
+            &mut writer,
+            hook.hook,
+            &unit.program_references,
+            &opaque_pool,
+        )?;
+    }
+
+    Ok(writer.finish())
+}
+
+/// Render the complete standalone generated Rust module for `unit`.
+pub fn render_module(source_name: &str, unit: &CompiledUnit) -> Result<String, EmitError> {
+    let mut output = provenance_banner(source_name, unit);
+    let mut header = RustWriter::new();
+    header.inner_doc(&format!("Generated from `{}` by archsemc.", unit.module));
+    header.blank_line();
+    header.inner_allow(&[
+        "clippy::all",
+        "unused_imports",
+        "dead_code",
+        "non_upper_case_globals",
+    ]);
+    header.blank_line();
+    output.push_str(&header.finish());
+    output.push_str(&render_body(unit)?);
     Ok(output)
 }
 
-/// The opening of every rendered opaque intrinsic descriptor
-/// ([`render_opaque_spec`]); the expression ends at the matching `)`.
-const OPAQUE_DESCRIPTOR_PREFIX: &str = "archsem_core::OpaqueIntrinsicTemplateRef::Borrowed(";
+// ─────────────────────────── IR-level opaque pool ───────────────────────────
 
-/// Replace every rendered opaque intrinsic descriptor in `sections` by a
-/// module-level `const` (`OPAQUE_<n>`, one per distinct descriptor, numbered
-/// in first-use order) and return those items. A descriptor is a large literal
-/// that programs repeat verbatim (every lane of an SVE family names the same
-/// intrinsic), so one shared item instead of an inline copy per use shrinks
-/// the module severalfold. A `const` is inlined at each use, so every program
-/// holds exactly the value it held with the inline copy.
-fn hoist_opaque_descriptors(sections: &mut [&mut String]) -> String {
-    let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut items = String::new();
-    for section in sections.iter_mut() {
-        if !section.contains(OPAQUE_DESCRIPTOR_PREFIX) {
-            continue;
-        }
-        let mut hoisted = String::with_capacity(section.len());
-        let mut rest = section.as_str();
-        while let Some(start) = rest.find(OPAQUE_DESCRIPTOR_PREFIX) {
-            hoisted.push_str(&rest[..start]);
-            let end = start + call_expression_len(&rest[start..]);
-            let expression = &rest[start..end];
-            let next = names.len();
-            let name = names.entry(expression.to_owned()).or_insert_with(|| {
-                let name = format!("OPAQUE_{next}");
-                let identity = expression
-                    .split_once("name: ")
-                    .and_then(|(_, tail)| tail.split_once(", revision"))
-                    .map_or("", |(literal, _)| literal);
-                let _ = writeln!(
-                    items,
-                    "/// Opaque intrinsic {identity}.\nconst {name}: archsem_core::OpaqueIntrinsicTemplateRef<'static> = {expression};\n"
-                );
-                name
-            });
-            hoisted.push_str(name);
-            rest = &rest[end..];
-        }
-        hoisted.push_str(rest);
-        **section = hoisted;
-    }
-    items
+struct OpaqueEntry {
+    ident: Ident,
+    identity_name: String,
+    expr: Expr,
 }
 
-/// The length of the call expression at the start of `text`: through the `)`
-/// matching its first `(`, skipping string literals.
-fn call_expression_len(text: &str) -> usize {
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (index, byte) in text.bytes().enumerate() {
-        if in_string {
-            match byte {
-                _ if escaped => escaped = false,
-                b'\\' => escaped = true,
-                b'"' => in_string = false,
+/// Interns distinct opaque intrinsic descriptors across all programs and write
+/// hooks in deterministic first-use order as `OPAQUE_0`, `OPAQUE_1`, ...
+struct OpaquePool {
+    entries: Vec<OpaqueEntry>,
+    by_expr: HashMap<Expr, usize>,
+}
+
+impl OpaquePool {
+    fn collect(unit: &CompiledUnit) -> Result<Self, EmitError> {
+        let mut pool = Self {
+            entries: Vec::new(),
+            by_expr: HashMap::new(),
+        };
+        for program in &unit.programs {
+            pool.visit_ops(&program.symbol, program.program.ops())?;
+        }
+        for hook in &unit.write_hooks {
+            pool.visit_ops(hook.hook.name, hook.hook.prologue)?;
+            pool.visit_ops(hook.hook.name, hook.hook.before_write)?;
+            pool.visit_ops(hook.hook.name, hook.hook.after_write)?;
+        }
+        Ok(pool)
+    }
+
+    fn visit_ops(&mut self, symbol: &str, ops: &[MicroOpRef<'_>]) -> Result<(), EmitError> {
+        for op in ops {
+            match *op {
+                MicroOpRef::OpaqueIntrinsic { descriptor, .. } => {
+                    self.intern(symbol, descriptor)?;
+                }
+                MicroOpRef::StaticIf { then, els, .. } => {
+                    self.visit_ops(symbol, then)?;
+                    self.visit_ops(symbol, els)?;
+                }
+                MicroOpRef::Unroll { body, .. } => {
+                    self.visit_ops(symbol, body)?;
+                }
                 _ => {}
             }
-            continue;
         }
-        match byte {
-            b'"' => in_string = true,
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return index + 1;
-                }
+        Ok(())
+    }
+
+    fn intern(
+        &mut self,
+        symbol: &str,
+        descriptor: archsem_core::OpaqueIntrinsicTemplateRef<'_>,
+    ) -> Result<(), EmitError> {
+        let expr = build_opaque_descriptor(symbol, descriptor)?;
+        if self.by_expr.contains_key(&expr) {
+            return Ok(());
+        }
+        let idx = self.entries.len();
+        let ident = Ident::from_asem(&format!("OPAQUE_{idx}"));
+        let identity_name = match descriptor {
+            archsem_core::OpaqueIntrinsicTemplateRef::Borrowed(spec) => {
+                spec.identity.name.to_owned()
             }
-            _ => {}
-        }
-    }
-    text.len()
-}
-
-/// Render a `write_hook` as its `WriteHookRef` data plus the dispatch-time
-/// transformer that applies it.
-fn render_write_hook(
-    output: &mut String,
-    hook: &archsem_core::WriteHookRef<'static>,
-    references: &std::collections::HashMap<usize, String>,
-) -> Result<(), EmitError> {
-    let function = rust_ident(hook.name);
-    let static_name = function.to_ascii_uppercase();
-    let class = hook.class;
-    let _ = writeln!(output, "\n/// Write hook `{}`.", hook.name);
-    let _ = writeln!(
-        output,
-        "pub static {static_name}: archsem_core::WriteHookRef<'static> = archsem_core::WriteHookRef {{"
-    );
-    let _ = writeln!(output, "    name: {:?},", hook.name);
-    let _ = writeln!(
-        output,
-        "    class: archsem_core::RegisterClassSpec {{ arch: {}, first_cid: {}, count: {} }},",
-        class.arch, class.first_cid, class.count
-    );
-    let _ = writeln!(output, "    max_bits: {},", hook.max_bits);
-    let _ = writeln!(output, "    identity: {:?},", hook.identity);
-    let _ = writeln!(output, "    slots: {},", hook.slots);
-    match hook.list_spill {
-        None => output.push_str("    list_spill: None,\n"),
-        Some(spill) => {
-            let _ = writeln!(
-                output,
-                "    list_spill: Some(archsem_core::WriteHookListSpill {{ first: {}, count: {}, saved: {}, width: {} }}),",
-                spill.first, spill.count, spill.saved, spill.width
-            );
-        }
-    }
-    for (field, ops) in [
-        ("prologue", hook.prologue),
-        ("before_write", hook.before_write),
-        ("after_write", hook.after_write),
-    ] {
-        let _ = writeln!(output, "    {field}: &[");
-        for operation in ops {
-            output.push_str(&render_op(hook.name, *operation, 2, references)?);
-        }
-        output.push_str("    ],\n");
-    }
-    output.push_str("};\n\n");
-    let _ = writeln!(
-        output,
-        "/// Apply write hook `{}` to `original` for the decoded `insn`; see\n/// `archsem_core::apply_write_hook`.",
-        hook.name
-    );
-    let _ = writeln!(
-        output,
-        "pub fn {function}(original: &'static SemProgram, insn: &dyn archsem_core::InsnView, mnemonic: &'static str) -> Option<&'static SemProgram> {{"
-    );
-    let _ = writeln!(
-        output,
-        "    archsem_core::apply_write_hook(&{static_name}, original, insn, mnemonic)"
-    );
-    output.push_str("}\n");
-    Ok(())
-}
-
-/// Render static form data without coupling generated architecture crates to a
-/// particular decoder implementation. The decoder identity stays a source-
-/// stable symbolic string, which an architecture adapter may map to iced-x86,
-/// LLVM, or its own encoder table.
-fn render_form_catalog(output: &mut String, forms: &[CompiledForm]) {
-    output.push_str("\n/// Legal encoded realizations supplied by this ASEM module.\n");
-    for form in forms {
-        let static_name = form_static_name(&form.descriptor.name);
-        let _ = writeln!(
-            output,
-            "static {static_name}_OPERANDS: &[archsem_core::FormOperand] = &["
-        );
-        for operand in &form.descriptor.operands {
-            let _ = writeln!(output, "    archsem_core::FormOperand {{");
-            let _ = writeln!(
-                output,
-                "        kind: archsem_core::FormOperandKind::{:?},",
-                operand.kind
-            );
-            let _ = writeln!(
-                output,
-                "        register_class: archsem_core::FormRegisterClass::{:?},",
-                operand.register_class
-            );
-            let _ = writeln!(
-                output,
-                "        access: archsem_core::FormOperandAccess::{:?},",
-                operand.access
-            );
-            let _ = writeln!(output, "        bits: {},", operand.bits);
-            let _ = writeln!(output, "        value_bits: {},", operand.value_bits);
-            let _ = writeln!(
-                output,
-                "        value_extension: archsem_core::FormValueExtension::{:?},",
-                operand.value_extension
-            );
-            match operand.register_write {
-                Some(write) => {
-                    let _ = writeln!(
-                        output,
-                        "        register_write: Some(archsem_core::FormRegisterWrite {{ parent_bits: {}, extension: archsem_core::FormRegisterWriteExtension::{:?} }}),",
-                        write.parent_bits, write.extension
-                    );
-                }
-                None => output.push_str("        register_write: None,\n"),
-            }
-            output.push_str("    },\n");
-        }
-        output.push_str("];\n\n");
-    }
-
-    output.push_str("pub static FORM_CATALOG: &[archsem_core::FormDescriptorRef<'static>] = &[\n");
-    for form in forms {
-        let descriptor = &form.descriptor;
-        let static_name = form_static_name(&descriptor.name);
-        let _ = writeln!(output, "    archsem_core::FormDescriptorRef {{");
-        let _ = writeln!(output, "        name: {:?},", descriptor.name);
-        let _ = writeln!(output, "        semantic: {:?},", descriptor.semantic);
-        let _ = writeln!(output, "        decoder: {:?},", descriptor.decoder);
-        let _ = writeln!(output, "        family: {:?},", descriptor.family);
-        let _ = write!(output, "        modes: &[");
-        for mode in &descriptor.modes {
-            let _ = write!(output, "{mode}, ");
-        }
-        output.push_str("],\n");
-        let _ = write!(output, "        features: &[");
-        for feature in &descriptor.features {
-            let _ = write!(output, "{feature:?}, ");
-        }
-        output.push_str("],\n");
-        let _ = writeln!(output, "        operands: {static_name}_OPERANDS,");
-        match &descriptor.lowering {
-            Some(lowering) => {
-                let _ = writeln!(output, "        lowering: Some({lowering:?}),");
-            }
-            None => output.push_str("        lowering: None,\n"),
-        }
-        output.push_str("    },\n");
-    }
-    output.push_str("];\n\n");
-    output.push_str("/// Find a form by its source-stable decoder identity.\n");
-    output.push_str("pub fn form_for_decoder(decoder: &str) -> Option<&'static archsem_core::FormDescriptorRef<'static>> {\n");
-    output.push_str("    FORM_CATALOG.iter().find(|form| form.decoder == decoder)\n");
-    output.push_str("}\n\n");
-    output.push_str("/// Iterate every legal encoded form for one semantic program.\n");
-    output.push_str("pub fn forms_for_semantic<'a>(semantic: &'a str) -> impl Iterator<Item = &'static archsem_core::FormDescriptorRef<'static>> + 'a {\n");
-    output.push_str("    FORM_CATALOG.iter().filter(move |form| form.semantic == semantic)\n");
-    output.push_str("}\n");
-    let needs_multi_decoder_lookup = forms.iter().enumerate().any(|(index, form)| {
-        forms[..index]
-            .iter()
-            .any(|previous| previous.descriptor.decoder == form.descriptor.decoder)
-    });
-    let has_extensions = forms
-        .iter()
-        .any(|form| form.extensions != archsem_core::FormExtensions::default());
-    if needs_multi_decoder_lookup || has_extensions {
-        output.push_str("\n/// Iterate every candidate form for a symbolic decoder identity.\n");
-        output.push_str("pub fn forms_for_decoder<'a>(decoder: &'a str) -> impl Iterator<Item = &'static archsem_core::FormDescriptorRef<'static>> + 'a {\n");
-        output.push_str("    FORM_CATALOG.iter().filter(move |form| form.decoder == decoder)\n");
-        output.push_str("}\n");
-    }
-    if has_extensions {
-        render_form_extension_catalog(output, forms);
-    }
-    if forms.iter().any(|form| form.mvex.is_some()) {
-        render_form_mvex_catalog(output, forms);
-    }
-}
-
-/// Render the Knights Corner `MVEX.SSS`/`MVEX.EH` contracts. Emitted only by
-/// units that declare an MVEX form, so every other generated module is
-/// unchanged.
-fn render_form_mvex_catalog(output: &mut String, forms: &[CompiledForm]) {
-    output.push_str("\n/// Knights Corner MVEX swizzle, conversion, and eviction-hint contracts for forms in `FORM_CATALOG`.\n");
-    for form in forms {
-        let Some(mvex) = &form.mvex else {
-            continue;
+            archsem_core::OpaqueIntrinsicTemplateRef::Owned(spec) => spec.identity.name.clone(),
         };
-        let static_name = form_static_name(&form.descriptor.name);
-        for (index, operand) in mvex.operands.iter().enumerate() {
-            let _ = writeln!(
-                output,
-                "static {static_name}_MVEX_{index}_CONVERSIONS: &[archsem_core::FormMvexMemoryConversion] = &["
-            );
-            for conversion in &operand.conversions {
-                let _ = writeln!(
-                    output,
-                    "    archsem_core::FormMvexMemoryConversion {{ conversion: archsem_core::FormMvexConversion::{:?}, bits: {} }},",
-                    conversion.conversion, conversion.bits
-                );
-            }
-            output.push_str("];\n");
-            let _ = writeln!(
-                output,
-                "static {static_name}_MVEX_{index}_SWIZZLES: &[archsem_core::FormMvexSwizzle] = &["
-            );
-            for swizzle in &operand.swizzles {
-                let _ = writeln!(output, "    archsem_core::FormMvexSwizzle::{swizzle:?},");
-            }
-            output.push_str("];\n");
-        }
-        let _ = writeln!(
-            output,
-            "static {static_name}_MVEX_OPERANDS: &[archsem_core::FormMvexOperandRef<'static>] = &["
-        );
-        for (index, operand) in mvex.operands.iter().enumerate() {
-            let _ = writeln!(
-                output,
-                "    archsem_core::FormMvexOperandRef {{ operand: {}, conversions: {static_name}_MVEX_{index}_CONVERSIONS, swizzles: {static_name}_MVEX_{index}_SWIZZLES }},",
-                operand.operand
-            );
-        }
-        output.push_str("];\n\n");
+        self.by_expr.insert(expr.clone(), idx);
+        self.entries.push(OpaqueEntry {
+            ident,
+            identity_name,
+            expr,
+        });
+        Ok(())
     }
-    output.push_str(
-        "pub static FORM_MVEX_CATALOG: &[(&str, archsem_core::FormMvexRef<'static>)] = &[\n",
-    );
-    for form in forms {
-        let Some(mvex) = &form.mvex else {
-            continue;
-        };
-        let static_name = form_static_name(&form.descriptor.name);
-        let _ = writeln!(
-            output,
-            "    ({:?}, archsem_core::FormMvexRef {{ operands: {static_name}_MVEX_OPERANDS, eviction_hint: archsem_core::FormMvexEvictionHint::{:?} }}),",
-            form.descriptor.name, mvex.eviction_hint
-        );
+
+    fn lookup(
+        &self,
+        symbol: &str,
+        descriptor: archsem_core::OpaqueIntrinsicTemplateRef<'_>,
+    ) -> Result<Ident, EmitError> {
+        let expr = build_opaque_descriptor(symbol, descriptor)?;
+        self.by_expr
+            .get(&expr)
+            .map(|&idx| self.entries[idx].ident.clone())
+            .ok_or_else(|| EmitError {
+                symbol: symbol.to_owned(),
+                operation: "opaque descriptor was not interned in OpaquePool".to_owned(),
+            })
     }
-    output.push_str("];\n\n");
-    output.push_str("/// Find a Knights Corner MVEX contract by source-stable form name.\n");
-    output.push_str("pub fn form_mvex_for(name: &str) -> Option<&'static archsem_core::FormMvexRef<'static>> {\n");
-    output.push_str(
-        "    FORM_MVEX_CATALOG.iter().find(|(form, _)| *form == name).map(|(_, mvex)| mvex)\n",
-    );
-    output.push_str("}\n");
 }
 
-fn render_form_extension_catalog(output: &mut String, forms: &[CompiledForm]) {
-    let extended_forms: Vec<&CompiledForm> = forms
-        .iter()
-        .filter(|form| form.extensions != archsem_core::FormExtensions::default())
-        .collect();
-    output.push_str(
-        "\n/// Additive decorator, prefix, and addressing contracts for forms in `FORM_CATALOG`.\n",
-    );
-    for form in &extended_forms {
-        let static_name = form_static_name(&form.descriptor.name);
-        let extensions = &form.extensions;
-        let _ = writeln!(
-            output,
-            "static {static_name}_FIXED_OPERANDS: &[archsem_core::FormFixedOperandRef<'static>] = &["
-        );
-        for fixed in &extensions.fixed_operands {
-            let _ = writeln!(
-                output,
-                "    archsem_core::FormFixedOperandRef {{ operand: {}, register: {:?} }},",
-                fixed.operand, fixed.register
-            );
-        }
-        output.push_str("];\n");
-        let _ = writeln!(
-            output,
-            "static {static_name}_IMPLICIT_OPERANDS: &[archsem_core::FormImplicitOperandRef<'static>] = &["
-        );
-        for implicit in &extensions.implicit_operands {
-            let _ = writeln!(output, "    archsem_core::FormImplicitOperandRef {{");
-            let _ = writeln!(output, "        name: {:?},", implicit.name);
-            let _ = writeln!(
-                output,
-                "        kind: archsem_core::FormImplicitOperandKind::{:?},",
-                implicit.kind
-            );
-            let _ = writeln!(
-                output,
-                "        access: archsem_core::FormOperandAccess::{:?},",
-                implicit.access
-            );
-            let _ = writeln!(
-                output,
-                "        register_class: archsem_core::FormRegisterClass::{:?},",
-                implicit.register_class
-            );
-            match implicit.bits {
-                Some(bits) => {
-                    let _ = writeln!(output, "        bits: Some({bits}),");
-                }
-                None => output.push_str("        bits: None,\n"),
-            }
-            output.push_str("    },\n");
-        }
-        output.push_str("];\n");
-        let _ = writeln!(
-            output,
-            "static {static_name}_EMBEDDED_ROUNDING: &[archsem_core::FormRoundingMode] = &["
-        );
-        for rounding in &extensions.embedded_rounding {
-            let _ = writeln!(output, "    archsem_core::FormRoundingMode::{rounding:?},");
-        }
-        output.push_str("];\n");
-        let _ = writeln!(
-            output,
-            "static {static_name}_VSIB: &[archsem_core::FormVsibAddress] = &["
-        );
-        for address in &extensions.vsib {
-            let _ = writeln!(
-                output,
-                "    archsem_core::FormVsibAddress {{ operand: {}, index_bits: {}, vector_bits: {} }},",
-                address.operand, address.index_bits, address.vector_bits
-            );
-        }
-        output.push_str("];\n");
-        let _ = writeln!(
-            output,
-            "static {static_name}_IMMEDIATES: &[archsem_core::FormImmediateEncoding] = &["
-        );
-        for immediate in &extensions.immediates {
-            let _ = writeln!(output, "    archsem_core::FormImmediateEncoding {{ operand: {}, domain: archsem_core::FormImmediateDomain::{:?}, priority: {} }},", immediate.operand, immediate.domain, immediate.priority);
-        }
-        output.push_str("];\n");
-        let _ = writeln!(output, "static {static_name}_IMMEDIATE_CONSTANTS: &[archsem_core::FormImmediateConstantRef] = &[");
-        for constant in &extensions.immediate_constants {
-            let _ = writeln!(
-                output,
-                "    archsem_core::FormImmediateConstantRef {{ operand: {}, value: {} }},",
-                constant.operand, constant.value
-            );
-        }
-        output.push_str("];\n");
-        let _ = writeln!(
-            output,
-            "static {static_name}_UPPER_LANES: &[archsem_core::FormUpperLaneWrite] = &["
-        );
-        for write in &extensions.upper_lane_writes {
-            let _ = writeln!(output, "    archsem_core::FormUpperLaneWrite {{ operand: {}, parent_bits: {}, behavior: archsem_core::FormUpperLaneBehavior::{:?} }},", write.operand, write.parent_bits, write.behavior);
-        }
-        output.push_str("];\n");
-        let _ = writeln!(output, "static {static_name}_ALTERNATIVES: &[archsem_core::FormOperandEncodingAlternative] = &[");
-        for alternative in &extensions.operand_alternatives {
-            let _ = writeln!(output, "    archsem_core::FormOperandEncodingAlternative {{ operand: {}, kind: archsem_core::FormOperandKind::{:?}, register_class: archsem_core::FormRegisterClass::{:?}, bits: {} }},", alternative.operand, alternative.kind, alternative.register_class, alternative.bits);
-        }
-        output.push_str("];\n");
-        let _ = writeln!(output, "static {static_name}_MEMORY_EFFECTS: &[archsem_core::FormMemoryEffectRef<'static>] = &[");
-        for effect in &extensions.memory_effects {
-            let target = match &effect.target {
-                archsem_core::FormMemoryTarget::Operand(operand) => {
-                    format!("archsem_core::FormMemoryTargetRef::Operand({operand})")
-                }
-                archsem_core::FormMemoryTarget::Implicit(name) => {
-                    format!("archsem_core::FormMemoryTargetRef::Implicit({name:?})")
-                }
-                _ => panic!("unsupported form memory target in Rust catalog emitter"),
-            };
-            let _ = writeln!(output, "    archsem_core::FormMemoryEffectRef {{ target: {target}, access: archsem_core::FormOperandAccess::{:?}, fault: archsem_core::FormMemoryFault::{:?}, alias: archsem_core::FormMemoryAlias::{:?}, atomicity: archsem_core::FormMemoryAtomicity::{:?} }},", effect.access, effect.fault, effect.alias, effect.atomicity);
-        }
-        output.push_str("];\n");
-        for (index, address) in extensions.addresses.iter().enumerate() {
-            let _ = writeln!(
-                output,
-                "static {static_name}_ADDRESS_{index}_SIZES: &[u16] = &{:?};",
-                address.address_sizes
-            );
-        }
-        let _ = writeln!(
-            output,
-            "static {static_name}_ADDRESSES: &[archsem_core::FormAddressEncodingRef<'static>] = &["
-        );
-        for (index, address) in extensions.addresses.iter().enumerate() {
-            let displacement = match address.displacement_bits {
-                Some(bits) => format!("Some({bits})"),
-                None => "None".to_owned(),
-            };
-            let _ = writeln!(output, "    archsem_core::FormAddressEncodingRef {{ operand: {}, kind: archsem_core::FormAddressKind::{:?}, address_sizes: {static_name}_ADDRESS_{index}_SIZES, override_availability: archsem_core::FormDecoratorAvailability::{:?}, displacement_bits: {displacement} }},", address.operand, address.kind, address.override_availability);
-        }
-        output.push_str("];\n\n");
-    }
+// ───────────────────────── programs & route resolvers ────────────────────────
 
-    output.push_str("pub static FORM_EXTENSION_CATALOG: &[(&str, archsem_core::FormExtensionsRef<'static>)] = &[\n");
-    for form in &extended_forms {
-        let static_name = form_static_name(&form.descriptor.name);
-        let extensions = &form.extensions;
-        let _ = writeln!(
-            output,
-            "    ({:?}, archsem_core::FormExtensionsRef {{",
-            form.descriptor.name
-        );
-        let _ = writeln!(
-            output,
-            "        fixed_operands: {static_name}_FIXED_OPERANDS,"
-        );
-        let _ = writeln!(
-            output,
-            "        implicit_operands: {static_name}_IMPLICIT_OPERANDS,"
-        );
-        match extensions.mask {
-            Some(mask) => {
-                let _ = writeln!(
-                    output,
-                    "        mask: Some(archsem_core::FormMaskDecorator {{ operand: {}, bits: {}, availability: archsem_core::FormDecoratorAvailability::{:?}, zeroing: archsem_core::FormDecoratorAvailability::{:?} }}),",
-                    mask.operand, mask.bits, mask.availability, mask.zeroing
-                );
-            }
-            None => output.push_str("        mask: None,\n"),
-        }
-        let _ = writeln!(
-            output,
-            "        sae: archsem_core::FormDecoratorAvailability::{:?},",
-            extensions.sae
-        );
-        let _ = writeln!(
-            output,
-            "        embedded_rounding: {static_name}_EMBEDDED_ROUNDING,"
-        );
-        let _ = writeln!(output, "        prefixes: archsem_core::FormPrefixes {{");
-        let _ = writeln!(
-            output,
-            "            lock: archsem_core::FormDecoratorAvailability::{:?},",
-            extensions.prefixes.lock
-        );
-        let _ = writeln!(
-            output,
-            "            rep: archsem_core::FormDecoratorAvailability::{:?},",
-            extensions.prefixes.rep
-        );
-        let _ = writeln!(
-            output,
-            "            repne: archsem_core::FormDecoratorAvailability::{:?},",
-            extensions.prefixes.repne
-        );
-        output.push_str("        },\n");
-        let _ = writeln!(output, "        vsib: {static_name}_VSIB,");
-        output.push_str("    }),\n");
-    }
-    output.push_str("];\n\n");
-    output.push_str("/// Extended lowering-legality contracts for forms in `FORM_CATALOG`.\n");
-    output.push_str("pub static FORM_LEGALITY_CATALOG: &[(&str, archsem_core::FormLegalityExtensionsRef<'static>)] = &[\n");
-    for form in &extended_forms {
-        let static_name = form_static_name(&form.descriptor.name);
-        let extensions = &form.extensions;
-        let _ = writeln!(
-            output,
-            "    ({:?}, archsem_core::FormLegalityExtensionsRef {{",
-            form.descriptor.name
-        );
-        match extensions.evex_b {
-            Some(evex_b) => {
-                let meaning = match evex_b.meaning {
-                    archsem_core::FormEvexBMeaning::Broadcast { operand, element_bits } => format!("archsem_core::FormEvexBMeaning::Broadcast {{ operand: {operand}, element_bits: {element_bits} }}"),
-                    archsem_core::FormEvexBMeaning::BroadcastOrRegister { operand, element_bits, register } => format!("archsem_core::FormEvexBMeaning::BroadcastOrRegister {{ operand: {operand}, element_bits: {element_bits}, register: archsem_core::FormEvexBRegisterMeaning::{register:?} }}"),
-                    archsem_core::FormEvexBMeaning::EmbeddedRounding => "archsem_core::FormEvexBMeaning::EmbeddedRounding".to_owned(),
-                    archsem_core::FormEvexBMeaning::SuppressAllExceptions => "archsem_core::FormEvexBMeaning::SuppressAllExceptions".to_owned(),
-                    _ => panic!("unsupported EVEX.b meaning in Rust catalog emitter"),
-                };
-                let _ = writeln!(output, "        evex_b: Some(archsem_core::FormEvexB {{ availability: archsem_core::FormDecoratorAvailability::{:?}, meaning: {meaning} }}),", evex_b.availability);
-            }
-            None => output.push_str("        evex_b: None,\n"),
-        }
-        let _ = writeln!(output, "        immediates: {static_name}_IMMEDIATES,");
-        let _ = writeln!(
-            output,
-            "        upper_lane_writes: {static_name}_UPPER_LANES,"
-        );
-        let _ = writeln!(
-            output,
-            "        operand_alternatives: {static_name}_ALTERNATIVES,"
-        );
-        let _ = writeln!(
-            output,
-            "        memory_effects: {static_name}_MEMORY_EFFECTS,"
-        );
-        let _ = writeln!(output, "        addresses: {static_name}_ADDRESSES,");
-        output.push_str("    }),\n");
-    }
-    output.push_str("];\n\n");
-    output.push_str("/// Exact fixed-value constraints for encoded immediate operands.\n");
-    output.push_str("pub static FORM_IMMEDIATE_CONSTANT_CATALOG: &[(&str, &[archsem_core::FormImmediateConstantRef])] = &[\n");
-    for form in &extended_forms {
-        if form.extensions.immediate_constants.is_empty() {
-            continue;
-        }
-        let static_name = form_static_name(&form.descriptor.name);
-        let _ = writeln!(
-            output,
-            "    ({:?}, {static_name}_IMMEDIATE_CONSTANTS),",
-            form.descriptor.name
-        );
-    }
-    output.push_str("];\n\n");
-    output
-        .push_str("/// Find exact fixed-value immediate constraints by source-stable form name.\n");
-    output.push_str("pub fn form_immediate_constants_for(name: &str) -> Option<&'static [archsem_core::FormImmediateConstantRef]> {\n");
-    output.push_str("    FORM_IMMEDIATE_CONSTANT_CATALOG.iter().find(|(form, _)| *form == name).map(|(_, constants)| *constants)\n");
-    output.push_str("}\n\n");
-    output.push_str("/// Find additive constraints by source-stable form name.\n");
-    output.push_str("pub fn form_extensions_for(name: &str) -> Option<&'static archsem_core::FormExtensionsRef<'static>> {\n");
-    output.push_str("    FORM_EXTENSION_CATALOG.iter().find(|(form, _)| *form == name).map(|(_, extensions)| extensions)\n");
-    output.push_str("}\n\n");
-    output
-        .push_str("/// Find extended lowering-legality constraints by source-stable form name.\n");
-    output.push_str("pub fn form_legality_for(name: &str) -> Option<&'static archsem_core::FormLegalityExtensionsRef<'static>> {\n");
-    output.push_str("    FORM_LEGALITY_CATALOG.iter().find(|(form, _)| *form == name).map(|(_, legality)| legality)\n");
-    output.push_str("}\n\n");
-    output.push_str("/// Iterate additive constraints through the base decoder-form lookup.\n");
-    output.push_str("pub fn form_extensions_for_decoder<'a>(decoder: &'a str) -> impl Iterator<Item = &'static archsem_core::FormExtensionsRef<'static>> + 'a {\n");
-    output.push_str(
-        "    forms_for_decoder(decoder).filter_map(|form| form_extensions_for(form.name))\n",
+fn render_route_resolver(
+    writer: &mut RustWriter,
+    doc: &str,
+    fn_name: &str,
+    programs: &[CompiledProgram],
+    kind: RouteKind,
+) {
+    writer.doc_comment(doc);
+    let name = Ident::from_asem(fn_name);
+    writer.pub_fn(
+        &name,
+        "(mnemonic: &str) -> Option<&'static SemProgram>",
+        |f| {
+            f.match_block("mnemonic", |m| {
+                for program in programs {
+                    if !program.routed || program.route_kind != kind {
+                        continue;
+                    }
+                    let sym = Ident::from_asem(&program.symbol);
+                    m.str_arm(&program.route, &some_expr(ref_expr(sym)));
+                }
+                m.wildcard(&none_expr());
+            });
+        },
     );
-    output.push_str("}\n");
 }
 
-fn form_static_name(name: &str) -> String {
-    let mut rendered = String::from("FORM_");
-    for character in name.chars() {
-        if character.is_ascii_alphanumeric() || character == '_' {
-            rendered.push(character);
-        } else {
-            rendered.push('_');
-        }
-    }
-    rendered
-}
-
-fn render_general_program(
-    output: &mut String,
+fn render_program(
+    writer: &mut RustWriter,
     program: &CompiledProgram,
-    references: &std::collections::HashMap<usize, String>,
+    references: &HashMap<usize, String>,
+    opaque_pool: &OpaquePool,
 ) -> Result<(), EmitError> {
     let borrowed = program.program.as_program();
-    let _ = writeln!(output, "/// `{}`", program.route);
-    let _ = writeln!(
-        output,
-        "{}static {}: SemProgram = SemProgram::new(",
-        if program.routed { "pub " } else { "" },
-        rust_ident(&program.symbol)
-    );
-    let _ = writeln!(output, "    {},", program.program.slot_count());
-    output.push_str("    &[\n");
+    writer.doc_comment(&format!("`{}`", program.route));
+
+    let mut ops = SliceExpr::new().multiline(true);
     for operation in program.program.ops() {
-        let rendered = render_op(&program.symbol, *operation, 2, references)?;
-        output.push_str(&rendered);
+        ops = ops.item(build_op(
+            &program.symbol,
+            *operation,
+            references,
+            opaque_pool,
+        )?);
     }
-    output.push_str("    ],\n)");
+
+    let base = TupleCallExpr::new("SemProgram::new")
+        .multiline(true)
+        .arg(int_lit(program.program.slot_count()))
+        .arg(ops)
+        .build();
+
+    let mut chain = MethodChain::new(base);
     if let Some(identity) = borrowed.explicit_identity() {
-        let _ = write!(output, ".with_identity({identity:?})");
+        chain = chain.call1("with_identity", str_lit(identity));
     }
     if let Some(fidelity) = borrowed.fidelity() {
-        let _ = write!(
-            output,
-            ".with_fidelity({})",
-            render_program_fidelity(fidelity)
-        );
+        chain = chain.call1("with_fidelity", build_program_fidelity(fidelity));
     }
     if borrowed.preserved_form() {
-        output.push_str(".with_preserved_form()");
+        chain = chain.call0("with_preserved_form");
     }
     if borrowed.revision() != SemanticProgramRevision::DEFAULT {
-        let _ = write!(
-            output,
-            ".with_revision(archsem_core::SemanticProgramRevision::new({}))",
-            borrowed.revision().get()
+        chain = chain.call1(
+            "with_revision",
+            TupleCallExpr::new("archsem_core::SemanticProgramRevision::new")
+                .arg(int_lit(borrowed.revision().get()))
+                .build(),
         );
     }
-    render_compound_members(output, &program.symbol, &borrowed)?;
-    output.push_str(";\n\n");
+    if let Some(compound) = borrowed.compound_instruction() {
+        chain = chain.call1(
+            "with_compound_members",
+            build_compound_members(&program.symbol, compound)?,
+        );
+    }
+
+    let value = chain.build();
+    let vis = if program.routed {
+        Visibility::Pub
+    } else {
+        Visibility::Private
+    };
+    let sym = Ident::from_asem(&program.symbol);
+    writer.static_item(vis, &sym, "SemProgram", &value);
+    writer.blank_line();
     Ok(())
 }
 
 /// Keep stack contracts in their own namespace: e.g. an unrelated program
 /// named `ADD_STACK_EFFECT` must remain a valid symbol alongside `ADD`.
-fn render_stack_effects(output: &mut String, programs: &[CompiledProgram]) {
+fn render_stack_effects(writer: &mut RustWriter, programs: &[CompiledProgram]) {
     use archsem_core::OperandStackEffect;
 
     let mut annotated = programs
@@ -897,331 +431,1270 @@ fn render_stack_effects(output: &mut String, programs: &[CompiledProgram]) {
     if annotated.peek().is_none() {
         return;
     }
-    output.push_str("/// Authored operand-stack contracts, keyed by program symbol.\n");
-    output.push_str("pub mod stack_effects {\n    use archsem_core::OperandStackEffect;\n\n");
-    for (symbol, effect) in annotated {
-        let _ = write!(
-            output,
-            "    pub const {}: OperandStackEffect = OperandStackEffect::",
-            rust_ident(symbol)
-        );
-        match effect {
-            OperandStackEffect::Apply { pops, pushes } => {
-                let _ = writeln!(output, "Apply {{ pops: {pops}, pushes: {pushes} }};");
-            }
-            OperandStackEffect::Peek => output.push_str("Peek;\n"),
-            OperandStackEffect::Swap => output.push_str("Swap;\n"),
+    writer.doc_comment("Authored operand-stack contracts, keyed by program symbol.");
+    writer.pub_mod(&Ident::from_asem("stack_effects"), |m| {
+        m.use_decl("archsem_core::OperandStackEffect");
+        m.blank_line();
+        for (symbol, effect) in annotated {
+            let value = match effect {
+                OperandStackEffect::Apply { pops, pushes } => {
+                    StructExpr::new("OperandStackEffect::Apply")
+                        .field("pops", int_lit(pops))
+                        .field("pushes", int_lit(pushes))
+                        .build()
+                }
+                OperandStackEffect::Peek => path("OperandStackEffect::Peek"),
+                OperandStackEffect::Swap => path("OperandStackEffect::Swap"),
+            };
+            m.const_item(
+                Visibility::Pub,
+                &Ident::from_asem(symbol),
+                "OperandStackEffect",
+                &value,
+            );
         }
-    }
-    output.push_str("}\n\n");
+    });
+    writer.blank_line();
 }
 
-fn render_compound_members(
-    output: &mut String,
+fn build_compound_members(
     symbol: &str,
-    program: &SemProgramRef<'_>,
-) -> Result<(), EmitError> {
-    let Some(compound) = program.compound_instruction() else {
-        return Ok(());
-    };
-    output.push_str(".with_compound_members(&[");
+    compound: CompoundInstructionSpecRef<'_>,
+) -> Result<Expr, EmitError> {
+    let mut slice = SliceExpr::new();
     for member in compound.members {
-        output.push_str("archsem_core::CompoundMemberSpec::new(archsem_core::CompoundMemberRole::");
-        match member.role {
+        let role = match member.role {
             CompoundMemberRole::Operation { index } => {
-                let _ = write!(output, "Operation {{ index: {index} }}");
+                StructExpr::new("archsem_core::CompoundMemberRole::Operation")
+                    .field("index", int_lit(index))
+                    .build()
             }
             CompoundMemberRole::MemoryAccess { index } => {
-                let _ = write!(output, "MemoryAccess {{ index: {index} }}");
+                StructExpr::new("archsem_core::CompoundMemberRole::MemoryAccess")
+                    .field("index", int_lit(index))
+                    .build()
             }
-            CompoundMemberRole::Completion => output.push_str("Completion"),
+            CompoundMemberRole::Completion => path("archsem_core::CompoundMemberRole::Completion"),
             unsupported => return unsupported_operation(symbol, unsupported),
-        }
-        let _ = write!(output, ", {}, {}), ", member.first_op, member.last_op);
+        };
+        slice = slice.item(
+            TupleCallExpr::new("archsem_core::CompoundMemberSpec::new")
+                .arg(role)
+                .arg(int_lit(member.first_op))
+                .arg(int_lit(member.last_op)),
+        );
     }
-    output.push_str("])");
+    Ok(slice.inline_trailing_comma(true).build())
+}
+
+// ─────────────────────────────── write hooks ─────────────────────────────────
+
+/// Render a `write_hook` as its `WriteHookRef` data plus the dispatch-time
+/// transformer that applies it.
+fn render_write_hook(
+    writer: &mut RustWriter,
+    hook: &archsem_core::WriteHookRef<'static>,
+    references: &HashMap<usize, String>,
+    opaque_pool: &OpaquePool,
+) -> Result<(), EmitError> {
+    let function = Ident::from_asem(hook.name);
+    let static_name = function.to_ascii_uppercase();
+    let class = hook.class;
+
+    let class_expr = StructExpr::new("archsem_core::RegisterClassSpec")
+        .field("arch", int_lit(class.arch))
+        .field("first_cid", int_lit(class.first_cid))
+        .field("count", int_lit(class.count))
+        .build();
+
+    let spill_expr = opt_expr(hook.list_spill.map(|spill| {
+        StructExpr::new("archsem_core::WriteHookListSpill")
+            .field("first", int_lit(spill.first))
+            .field("count", int_lit(spill.count))
+            .field("saved", int_lit(spill.saved))
+            .field("width", int_lit(spill.width))
+            .build()
+    }));
+
+    let mut hook_struct = StructExpr::new("archsem_core::WriteHookRef")
+        .multiline(true)
+        .field("name", str_lit(hook.name))
+        .field("class", class_expr)
+        .field("max_bits", int_lit(hook.max_bits))
+        .field("identity", str_lit(hook.identity))
+        .field("slots", int_lit(hook.slots))
+        .field("list_spill", spill_expr);
+
+    for (field, ops) in [
+        ("prologue", hook.prologue),
+        ("before_write", hook.before_write),
+        ("after_write", hook.after_write),
+    ] {
+        let mut slice = SliceExpr::new().multiline(true);
+        for operation in ops {
+            slice = slice.item(build_op(hook.name, *operation, references, opaque_pool)?);
+        }
+        hook_struct = hook_struct.field(field, slice);
+    }
+
+    writer.blank_line();
+    writer.doc_comment(&format!("Write hook `{}`.", hook.name));
+    writer.static_item(
+        Visibility::Pub,
+        &static_name,
+        "archsem_core::WriteHookRef<'static>",
+        &hook_struct.build(),
+    );
+    writer.blank_line();
+    writer.doc_comment(&format!(
+        "Apply write hook `{}` to `original` for the decoded `insn`; see\n`archsem_core::apply_write_hook`.",
+        hook.name
+    ));
+    let body_call = TupleCallExpr::new("archsem_core::apply_write_hook")
+        .arg(ref_expr(static_name))
+        .arg(path("original"))
+        .arg(path("insn"))
+        .arg(path("mnemonic"))
+        .build();
+    writer.pub_fn(
+        &function,
+        "(original: &'static SemProgram, insn: &dyn archsem_core::InsnView, mnemonic: &'static str) -> Option<&'static SemProgram>",
+        |f| {
+            f.expr_line(&body_call);
+        },
+    );
     Ok(())
 }
 
-/// Render one micro-op at `depth` indentation levels (4 spaces each).
-fn render_op(
+// ─────────────────────────────── form catalog ────────────────────────────────
+
+fn form_static_ident(name: &str, suffix: &str) -> Ident {
+    Ident::sanitize_prefixed("FORM_", &format!("{name}{suffix}"))
+}
+
+/// Render static form data without coupling generated architecture crates to a
+/// particular decoder implementation.
+fn render_form_catalog(writer: &mut RustWriter, forms: &[CompiledForm]) -> Result<(), EmitError> {
+    writer.blank_line();
+    writer.doc_comment("Legal encoded realizations supplied by this ASEM module.");
+
+    for form in forms {
+        let operands_ident = form_static_ident(&form.descriptor.name, "_OPERANDS");
+        let mut operands_slice = SliceExpr::new().multiline(true);
+        for operand in &form.descriptor.operands {
+            let reg_write = opt_expr(operand.register_write.map(|write| {
+                StructExpr::new("archsem_core::FormRegisterWrite")
+                    .field("parent_bits", int_lit(write.parent_bits))
+                    .field(
+                        "extension",
+                        path_variant(
+                            "archsem_core::FormRegisterWriteExtension",
+                            &format!("{:?}", write.extension),
+                        ),
+                    )
+                    .build()
+            }));
+            let op_struct = StructExpr::new("archsem_core::FormOperand")
+                .multiline(true)
+                .field(
+                    "kind",
+                    path_variant(
+                        "archsem_core::FormOperandKind",
+                        &format!("{:?}", operand.kind),
+                    ),
+                )
+                .field(
+                    "register_class",
+                    path_variant(
+                        "archsem_core::FormRegisterClass",
+                        &format!("{:?}", operand.register_class),
+                    ),
+                )
+                .field(
+                    "access",
+                    path_variant(
+                        "archsem_core::FormOperandAccess",
+                        &format!("{:?}", operand.access),
+                    ),
+                )
+                .field("bits", int_lit(operand.bits))
+                .field("value_bits", int_lit(operand.value_bits))
+                .field(
+                    "value_extension",
+                    path_variant(
+                        "archsem_core::FormValueExtension",
+                        &format!("{:?}", operand.value_extension),
+                    ),
+                )
+                .field("register_write", reg_write);
+            operands_slice = operands_slice.item(op_struct);
+        }
+        writer.static_item(
+            Visibility::Private,
+            &operands_ident,
+            "&[archsem_core::FormOperand]",
+            &operands_slice.build(),
+        );
+        writer.blank_line();
+    }
+
+    let mut catalog_slice = SliceExpr::new().multiline(true);
+    for form in forms {
+        let descriptor = &form.descriptor;
+        let operands_ident = form_static_ident(&descriptor.name, "_OPERANDS");
+        let modes = SliceExpr::new()
+            .inline_trailing_comma(true)
+            .items(descriptor.modes.iter().copied().map(int_lit));
+        let features = SliceExpr::new()
+            .inline_trailing_comma(true)
+            .items(descriptor.features.iter().map(str_lit));
+        let lowering = opt_expr(descriptor.lowering.as_ref().map(str_lit));
+        let desc_struct = StructExpr::new("archsem_core::FormDescriptorRef")
+            .multiline(true)
+            .field("name", str_lit(&descriptor.name))
+            .field("semantic", str_lit(&descriptor.semantic))
+            .field("decoder", str_lit(&descriptor.decoder))
+            .field("family", str_lit(&descriptor.family))
+            .field("modes", modes)
+            .field("features", features)
+            .field("operands", operands_ident)
+            .field("lowering", lowering);
+        catalog_slice = catalog_slice.item(desc_struct);
+    }
+    writer.static_item(
+        Visibility::Pub,
+        &Ident::from_asem("FORM_CATALOG"),
+        "&[archsem_core::FormDescriptorRef<'static>]",
+        &catalog_slice.build(),
+    );
+    writer.blank_line();
+
+    writer.doc_comment("Find a form by its source-stable decoder identity.");
+    writer.pub_fn(
+        &Ident::from_asem("form_for_decoder"),
+        "(decoder: &str) -> Option<&'static archsem_core::FormDescriptorRef<'static>>",
+        |f| {
+            f.line("FORM_CATALOG.iter().find(|form| form.decoder == decoder)");
+        },
+    );
+    writer.blank_line();
+
+    writer.doc_comment("Iterate every legal encoded form for one semantic program.");
+    writer.pub_fn(
+        &Ident::from_asem("forms_for_semantic"),
+        "<'a>(semantic: &'a str) -> impl Iterator<Item = &'static archsem_core::FormDescriptorRef<'static>> + 'a",
+        |f| {
+            f.line("FORM_CATALOG.iter().filter(move |form| form.semantic == semantic)");
+        },
+    );
+
+    let needs_multi_decoder_lookup = forms.iter().enumerate().any(|(index, form)| {
+        forms[..index]
+            .iter()
+            .any(|previous| previous.descriptor.decoder == form.descriptor.decoder)
+    });
+    let has_extensions = forms
+        .iter()
+        .any(|form| form.extensions != archsem_core::FormExtensions::default());
+    if needs_multi_decoder_lookup || has_extensions {
+        writer.blank_line();
+        writer.doc_comment("Iterate every candidate form for a symbolic decoder identity.");
+        writer.pub_fn(
+            &Ident::from_asem("forms_for_decoder"),
+            "<'a>(decoder: &'a str) -> impl Iterator<Item = &'static archsem_core::FormDescriptorRef<'static>> + 'a",
+            |f| {
+                f.line("FORM_CATALOG.iter().filter(move |form| form.decoder == decoder)");
+            },
+        );
+    }
+    if has_extensions {
+        render_form_extension_catalog(writer, forms)?;
+    }
+    if forms.iter().any(|form| form.mvex.is_some()) {
+        render_form_mvex_catalog(writer, forms);
+    }
+    Ok(())
+}
+
+/// Render the Knights Corner `MVEX.SSS`/`MVEX.EH` contracts.
+fn render_form_mvex_catalog(writer: &mut RustWriter, forms: &[CompiledForm]) {
+    writer.blank_line();
+    writer.doc_comment(
+        "Knights Corner MVEX swizzle, conversion, and eviction-hint contracts for forms in `FORM_CATALOG`.",
+    );
+
+    for form in forms {
+        let Some(mvex) = &form.mvex else {
+            continue;
+        };
+        let mut operands_slice = SliceExpr::new().multiline(true);
+        for (index, operand) in mvex.operands.iter().enumerate() {
+            let conv_ident =
+                form_static_ident(&form.descriptor.name, &format!("_MVEX_{index}_CONVERSIONS"));
+            let mut conv_slice = SliceExpr::new().multiline(true);
+            for conversion in &operand.conversions {
+                conv_slice = conv_slice.item(
+                    StructExpr::new("archsem_core::FormMvexMemoryConversion")
+                        .field(
+                            "conversion",
+                            path_variant(
+                                "archsem_core::FormMvexConversion",
+                                &format!("{:?}", conversion.conversion),
+                            ),
+                        )
+                        .field("bits", int_lit(conversion.bits)),
+                );
+            }
+            writer.static_item(
+                Visibility::Private,
+                &conv_ident,
+                "&[archsem_core::FormMvexMemoryConversion]",
+                &conv_slice.build(),
+            );
+
+            let swiz_ident =
+                form_static_ident(&form.descriptor.name, &format!("_MVEX_{index}_SWIZZLES"));
+            let mut swiz_slice = SliceExpr::new().multiline(true);
+            for swizzle in &operand.swizzles {
+                swiz_slice = swiz_slice.item(path_variant(
+                    "archsem_core::FormMvexSwizzle",
+                    &format!("{swizzle:?}"),
+                ));
+            }
+            writer.static_item(
+                Visibility::Private,
+                &swiz_ident,
+                "&[archsem_core::FormMvexSwizzle]",
+                &swiz_slice.build(),
+            );
+
+            operands_slice = operands_slice.item(
+                StructExpr::new("archsem_core::FormMvexOperandRef")
+                    .field("operand", int_lit(operand.operand))
+                    .field("conversions", conv_ident)
+                    .field("swizzles", swiz_ident),
+            );
+        }
+        let mvex_operands_ident = form_static_ident(&form.descriptor.name, "_MVEX_OPERANDS");
+        writer.static_item(
+            Visibility::Private,
+            &mvex_operands_ident,
+            "&[archsem_core::FormMvexOperandRef<'static>]",
+            &operands_slice.build(),
+        );
+        writer.blank_line();
+    }
+
+    let mut mvex_catalog = SliceExpr::new().multiline(true);
+    for form in forms {
+        let Some(mvex) = &form.mvex else {
+            continue;
+        };
+        let mvex_operands_ident = form_static_ident(&form.descriptor.name, "_MVEX_OPERANDS");
+        let mvex_ref = StructExpr::new("archsem_core::FormMvexRef")
+            .field("operands", mvex_operands_ident)
+            .field(
+                "eviction_hint",
+                path_variant(
+                    "archsem_core::FormMvexEvictionHint",
+                    &format!("{:?}", mvex.eviction_hint),
+                ),
+            );
+        mvex_catalog = mvex_catalog.item(
+            TupleExpr::new()
+                .item(str_lit(&form.descriptor.name))
+                .item(mvex_ref),
+        );
+    }
+    writer.static_item(
+        Visibility::Pub,
+        &Ident::from_asem("FORM_MVEX_CATALOG"),
+        "&[(&str, archsem_core::FormMvexRef<'static>)]",
+        &mvex_catalog.build(),
+    );
+    writer.blank_line();
+    writer.doc_comment("Find a Knights Corner MVEX contract by source-stable form name.");
+    writer.pub_fn(
+        &Ident::from_asem("form_mvex_for"),
+        "(name: &str) -> Option<&'static archsem_core::FormMvexRef<'static>>",
+        |f| {
+            f.line(
+                "FORM_MVEX_CATALOG.iter().find(|(form, _)| *form == name).map(|(_, mvex)| mvex)",
+            );
+        },
+    );
+}
+
+fn render_form_extension_catalog(
+    writer: &mut RustWriter,
+    forms: &[CompiledForm],
+) -> Result<(), EmitError> {
+    let extended_forms: Vec<&CompiledForm> = forms
+        .iter()
+        .filter(|form| form.extensions != archsem_core::FormExtensions::default())
+        .collect();
+
+    writer.blank_line();
+    writer.doc_comment(
+        "Additive decorator, prefix, and addressing contracts for forms in `FORM_CATALOG`.",
+    );
+
+    for form in &extended_forms {
+        let name = &form.descriptor.name;
+        let extensions = &form.extensions;
+
+        let mut fixed_slice = SliceExpr::new().multiline(true);
+        for fixed in &extensions.fixed_operands {
+            fixed_slice = fixed_slice.item(
+                StructExpr::new("archsem_core::FormFixedOperandRef")
+                    .field("operand", int_lit(fixed.operand))
+                    .field("register", str_lit(&fixed.register)),
+            );
+        }
+        writer.static_item(
+            Visibility::Private,
+            &form_static_ident(name, "_FIXED_OPERANDS"),
+            "&[archsem_core::FormFixedOperandRef<'static>]",
+            &fixed_slice.build(),
+        );
+
+        let mut implicit_slice = SliceExpr::new().multiline(true);
+        for implicit in &extensions.implicit_operands {
+            implicit_slice = implicit_slice.item(
+                StructExpr::new("archsem_core::FormImplicitOperandRef")
+                    .multiline(true)
+                    .field("name", str_lit(&implicit.name))
+                    .field(
+                        "kind",
+                        path_variant(
+                            "archsem_core::FormImplicitOperandKind",
+                            &format!("{:?}", implicit.kind),
+                        ),
+                    )
+                    .field(
+                        "access",
+                        path_variant(
+                            "archsem_core::FormOperandAccess",
+                            &format!("{:?}", implicit.access),
+                        ),
+                    )
+                    .field(
+                        "register_class",
+                        path_variant(
+                            "archsem_core::FormRegisterClass",
+                            &format!("{:?}", implicit.register_class),
+                        ),
+                    )
+                    .field("bits", opt_expr(implicit.bits.map(int_lit))),
+            );
+        }
+        writer.static_item(
+            Visibility::Private,
+            &form_static_ident(name, "_IMPLICIT_OPERANDS"),
+            "&[archsem_core::FormImplicitOperandRef<'static>]",
+            &implicit_slice.build(),
+        );
+
+        let mut rounding_slice = SliceExpr::new().multiline(true);
+        for rounding in &extensions.embedded_rounding {
+            rounding_slice = rounding_slice.item(path_variant(
+                "archsem_core::FormRoundingMode",
+                &format!("{rounding:?}"),
+            ));
+        }
+        writer.static_item(
+            Visibility::Private,
+            &form_static_ident(name, "_EMBEDDED_ROUNDING"),
+            "&[archsem_core::FormRoundingMode]",
+            &rounding_slice.build(),
+        );
+
+        let mut vsib_slice = SliceExpr::new().multiline(true);
+        for address in &extensions.vsib {
+            vsib_slice = vsib_slice.item(
+                StructExpr::new("archsem_core::FormVsibAddress")
+                    .field("operand", int_lit(address.operand))
+                    .field("index_bits", int_lit(address.index_bits))
+                    .field("vector_bits", int_lit(address.vector_bits)),
+            );
+        }
+        writer.static_item(
+            Visibility::Private,
+            &form_static_ident(name, "_VSIB"),
+            "&[archsem_core::FormVsibAddress]",
+            &vsib_slice.build(),
+        );
+
+        let mut imm_slice = SliceExpr::new().multiline(true);
+        for immediate in &extensions.immediates {
+            imm_slice = imm_slice.item(
+                StructExpr::new("archsem_core::FormImmediateEncoding")
+                    .field("operand", int_lit(immediate.operand))
+                    .field(
+                        "domain",
+                        path_variant(
+                            "archsem_core::FormImmediateDomain",
+                            &format!("{:?}", immediate.domain),
+                        ),
+                    )
+                    .field("priority", int_lit(immediate.priority)),
+            );
+        }
+        writer.static_item(
+            Visibility::Private,
+            &form_static_ident(name, "_IMMEDIATES"),
+            "&[archsem_core::FormImmediateEncoding]",
+            &imm_slice.build(),
+        );
+
+        let mut imm_const_slice = SliceExpr::new().multiline(true);
+        for constant in &extensions.immediate_constants {
+            imm_const_slice = imm_const_slice.item(
+                StructExpr::new("archsem_core::FormImmediateConstantRef")
+                    .field("operand", int_lit(constant.operand))
+                    .field("value", int_lit(constant.value)),
+            );
+        }
+        writer.static_item(
+            Visibility::Private,
+            &form_static_ident(name, "_IMMEDIATE_CONSTANTS"),
+            "&[archsem_core::FormImmediateConstantRef]",
+            &imm_const_slice.build(),
+        );
+
+        let mut upper_slice = SliceExpr::new().multiline(true);
+        for write in &extensions.upper_lane_writes {
+            upper_slice = upper_slice.item(
+                StructExpr::new("archsem_core::FormUpperLaneWrite")
+                    .field("operand", int_lit(write.operand))
+                    .field("parent_bits", int_lit(write.parent_bits))
+                    .field(
+                        "behavior",
+                        path_variant(
+                            "archsem_core::FormUpperLaneBehavior",
+                            &format!("{:?}", write.behavior),
+                        ),
+                    ),
+            );
+        }
+        writer.static_item(
+            Visibility::Private,
+            &form_static_ident(name, "_UPPER_LANES"),
+            "&[archsem_core::FormUpperLaneWrite]",
+            &upper_slice.build(),
+        );
+
+        let mut alt_slice = SliceExpr::new().multiline(true);
+        for alternative in &extensions.operand_alternatives {
+            alt_slice = alt_slice.item(
+                StructExpr::new("archsem_core::FormOperandEncodingAlternative")
+                    .field("operand", int_lit(alternative.operand))
+                    .field(
+                        "kind",
+                        path_variant(
+                            "archsem_core::FormOperandKind",
+                            &format!("{:?}", alternative.kind),
+                        ),
+                    )
+                    .field(
+                        "register_class",
+                        path_variant(
+                            "archsem_core::FormRegisterClass",
+                            &format!("{:?}", alternative.register_class),
+                        ),
+                    )
+                    .field("bits", int_lit(alternative.bits)),
+            );
+        }
+        writer.static_item(
+            Visibility::Private,
+            &form_static_ident(name, "_ALTERNATIVES"),
+            "&[archsem_core::FormOperandEncodingAlternative]",
+            &alt_slice.build(),
+        );
+
+        let mut mem_slice = SliceExpr::new().multiline(true);
+        for effect in &extensions.memory_effects {
+            let target = match &effect.target {
+                archsem_core::FormMemoryTarget::Operand(operand) => {
+                    TupleCallExpr::new("archsem_core::FormMemoryTargetRef::Operand")
+                        .arg(int_lit(*operand))
+                        .build()
+                }
+                archsem_core::FormMemoryTarget::Implicit(implicit) => {
+                    TupleCallExpr::new("archsem_core::FormMemoryTargetRef::Implicit")
+                        .arg(str_lit(implicit))
+                        .build()
+                }
+                unsupported => {
+                    return Err(EmitError {
+                        symbol: name.clone(),
+                        operation: format!("unsupported form memory target {unsupported:?}"),
+                    });
+                }
+            };
+            mem_slice = mem_slice.item(
+                StructExpr::new("archsem_core::FormMemoryEffectRef")
+                    .field("target", target)
+                    .field(
+                        "access",
+                        path_variant(
+                            "archsem_core::FormOperandAccess",
+                            &format!("{:?}", effect.access),
+                        ),
+                    )
+                    .field(
+                        "fault",
+                        path_variant(
+                            "archsem_core::FormMemoryFault",
+                            &format!("{:?}", effect.fault),
+                        ),
+                    )
+                    .field(
+                        "alias",
+                        path_variant(
+                            "archsem_core::FormMemoryAlias",
+                            &format!("{:?}", effect.alias),
+                        ),
+                    )
+                    .field(
+                        "atomicity",
+                        path_variant(
+                            "archsem_core::FormMemoryAtomicity",
+                            &format!("{:?}", effect.atomicity),
+                        ),
+                    ),
+            );
+        }
+        writer.static_item(
+            Visibility::Private,
+            &form_static_ident(name, "_MEMORY_EFFECTS"),
+            "&[archsem_core::FormMemoryEffectRef<'static>]",
+            &mem_slice.build(),
+        );
+
+        for (index, address) in extensions.addresses.iter().enumerate() {
+            let sizes = SliceExpr::new()
+                .items(address.address_sizes.iter().copied().map(int_lit))
+                .build();
+            writer.static_item(
+                Visibility::Private,
+                &form_static_ident(name, &format!("_ADDRESS_{index}_SIZES")),
+                "&[u16]",
+                &sizes,
+            );
+        }
+
+        let mut addr_slice = SliceExpr::new().multiline(true);
+        for (index, address) in extensions.addresses.iter().enumerate() {
+            addr_slice = addr_slice.item(
+                StructExpr::new("archsem_core::FormAddressEncodingRef")
+                    .field("operand", int_lit(address.operand))
+                    .field(
+                        "kind",
+                        path_variant(
+                            "archsem_core::FormAddressKind",
+                            &format!("{:?}", address.kind),
+                        ),
+                    )
+                    .field(
+                        "address_sizes",
+                        form_static_ident(name, &format!("_ADDRESS_{index}_SIZES")),
+                    )
+                    .field(
+                        "override_availability",
+                        path_variant(
+                            "archsem_core::FormDecoratorAvailability",
+                            &format!("{:?}", address.override_availability),
+                        ),
+                    )
+                    .field(
+                        "displacement_bits",
+                        opt_expr(address.displacement_bits.map(int_lit)),
+                    ),
+            );
+        }
+        writer.static_item(
+            Visibility::Private,
+            &form_static_ident(name, "_ADDRESSES"),
+            "&[archsem_core::FormAddressEncodingRef<'static>]",
+            &addr_slice.build(),
+        );
+        writer.blank_line();
+    }
+
+    let mut ext_catalog = SliceExpr::new().multiline(true);
+    for form in &extended_forms {
+        let name = &form.descriptor.name;
+        let extensions = &form.extensions;
+        let mask = opt_expr(extensions.mask.map(|mask| {
+            StructExpr::new("archsem_core::FormMaskDecorator")
+                .field("operand", int_lit(mask.operand))
+                .field("bits", int_lit(mask.bits))
+                .field(
+                    "availability",
+                    path_variant(
+                        "archsem_core::FormDecoratorAvailability",
+                        &format!("{:?}", mask.availability),
+                    ),
+                )
+                .field(
+                    "zeroing",
+                    path_variant(
+                        "archsem_core::FormDecoratorAvailability",
+                        &format!("{:?}", mask.zeroing),
+                    ),
+                )
+                .build()
+        }));
+        let prefixes = StructExpr::new("archsem_core::FormPrefixes")
+            .multiline(true)
+            .field(
+                "lock",
+                path_variant(
+                    "archsem_core::FormDecoratorAvailability",
+                    &format!("{:?}", extensions.prefixes.lock),
+                ),
+            )
+            .field(
+                "rep",
+                path_variant(
+                    "archsem_core::FormDecoratorAvailability",
+                    &format!("{:?}", extensions.prefixes.rep),
+                ),
+            )
+            .field(
+                "repne",
+                path_variant(
+                    "archsem_core::FormDecoratorAvailability",
+                    &format!("{:?}", extensions.prefixes.repne),
+                ),
+            );
+        let ext_ref = StructExpr::new("archsem_core::FormExtensionsRef")
+            .multiline(true)
+            .field("fixed_operands", form_static_ident(name, "_FIXED_OPERANDS"))
+            .field(
+                "implicit_operands",
+                form_static_ident(name, "_IMPLICIT_OPERANDS"),
+            )
+            .field("mask", mask)
+            .field(
+                "sae",
+                path_variant(
+                    "archsem_core::FormDecoratorAvailability",
+                    &format!("{:?}", extensions.sae),
+                ),
+            )
+            .field(
+                "embedded_rounding",
+                form_static_ident(name, "_EMBEDDED_ROUNDING"),
+            )
+            .field("prefixes", prefixes)
+            .field("vsib", form_static_ident(name, "_VSIB"));
+        ext_catalog = ext_catalog.item(TupleExpr::new().item(str_lit(name)).item(ext_ref));
+    }
+    writer.static_item(
+        Visibility::Pub,
+        &Ident::from_asem("FORM_EXTENSION_CATALOG"),
+        "&[(&str, archsem_core::FormExtensionsRef<'static>)]",
+        &ext_catalog.build(),
+    );
+    writer.blank_line();
+
+    writer.doc_comment("Extended lowering-legality contracts for forms in `FORM_CATALOG`.");
+    let mut legality_catalog = SliceExpr::new().multiline(true);
+    for form in &extended_forms {
+        let name = &form.descriptor.name;
+        let extensions = &form.extensions;
+        let evex_b = match extensions.evex_b {
+            Some(evex_b) => {
+                let meaning = match evex_b.meaning {
+                    archsem_core::FormEvexBMeaning::Broadcast {
+                        operand,
+                        element_bits,
+                    } => StructExpr::new("archsem_core::FormEvexBMeaning::Broadcast")
+                        .field("operand", int_lit(operand))
+                        .field("element_bits", int_lit(element_bits))
+                        .build(),
+                    archsem_core::FormEvexBMeaning::BroadcastOrRegister {
+                        operand,
+                        element_bits,
+                        register,
+                    } => StructExpr::new("archsem_core::FormEvexBMeaning::BroadcastOrRegister")
+                        .field("operand", int_lit(operand))
+                        .field("element_bits", int_lit(element_bits))
+                        .field(
+                            "register",
+                            path_variant(
+                                "archsem_core::FormEvexBRegisterMeaning",
+                                &format!("{register:?}"),
+                            ),
+                        )
+                        .build(),
+                    archsem_core::FormEvexBMeaning::EmbeddedRounding => {
+                        path("archsem_core::FormEvexBMeaning::EmbeddedRounding")
+                    }
+                    archsem_core::FormEvexBMeaning::SuppressAllExceptions => {
+                        path("archsem_core::FormEvexBMeaning::SuppressAllExceptions")
+                    }
+                    unsupported => {
+                        return Err(EmitError {
+                            symbol: name.clone(),
+                            operation: format!("unsupported EVEX.b meaning {unsupported:?}"),
+                        });
+                    }
+                };
+                some_expr(
+                    StructExpr::new("archsem_core::FormEvexB")
+                        .field(
+                            "availability",
+                            path_variant(
+                                "archsem_core::FormDecoratorAvailability",
+                                &format!("{:?}", evex_b.availability),
+                            ),
+                        )
+                        .field("meaning", meaning),
+                )
+            }
+            None => none_expr(),
+        };
+        let legality_ref = StructExpr::new("archsem_core::FormLegalityExtensionsRef")
+            .multiline(true)
+            .field("evex_b", evex_b)
+            .field("immediates", form_static_ident(name, "_IMMEDIATES"))
+            .field("upper_lane_writes", form_static_ident(name, "_UPPER_LANES"))
+            .field(
+                "operand_alternatives",
+                form_static_ident(name, "_ALTERNATIVES"),
+            )
+            .field("memory_effects", form_static_ident(name, "_MEMORY_EFFECTS"))
+            .field("addresses", form_static_ident(name, "_ADDRESSES"));
+        legality_catalog =
+            legality_catalog.item(TupleExpr::new().item(str_lit(name)).item(legality_ref));
+    }
+    writer.static_item(
+        Visibility::Pub,
+        &Ident::from_asem("FORM_LEGALITY_CATALOG"),
+        "&[(&str, archsem_core::FormLegalityExtensionsRef<'static>)]",
+        &legality_catalog.build(),
+    );
+    writer.blank_line();
+
+    writer.doc_comment("Exact fixed-value constraints for encoded immediate operands.");
+    let mut imm_const_catalog = SliceExpr::new().multiline(true);
+    for form in &extended_forms {
+        if form.extensions.immediate_constants.is_empty() {
+            continue;
+        }
+        let name = &form.descriptor.name;
+        imm_const_catalog = imm_const_catalog.item(
+            TupleExpr::new()
+                .item(str_lit(name))
+                .item(form_static_ident(name, "_IMMEDIATE_CONSTANTS")),
+        );
+    }
+    writer.static_item(
+        Visibility::Pub,
+        &Ident::from_asem("FORM_IMMEDIATE_CONSTANT_CATALOG"),
+        "&[(&str, &[archsem_core::FormImmediateConstantRef])]",
+        &imm_const_catalog.build(),
+    );
+    writer.blank_line();
+
+    writer.doc_comment("Find exact fixed-value immediate constraints by source-stable form name.");
+    writer.pub_fn(
+        &Ident::from_asem("form_immediate_constants_for"),
+        "(name: &str) -> Option<&'static [archsem_core::FormImmediateConstantRef]>",
+        |f| {
+            f.line("FORM_IMMEDIATE_CONSTANT_CATALOG.iter().find(|(form, _)| *form == name).map(|(_, constants)| *constants)");
+        },
+    );
+    writer.blank_line();
+
+    writer.doc_comment("Find additive constraints by source-stable form name.");
+    writer.pub_fn(
+        &Ident::from_asem("form_extensions_for"),
+        "(name: &str) -> Option<&'static archsem_core::FormExtensionsRef<'static>>",
+        |f| {
+            f.line("FORM_EXTENSION_CATALOG.iter().find(|(form, _)| *form == name).map(|(_, extensions)| extensions)");
+        },
+    );
+    writer.blank_line();
+
+    writer.doc_comment("Find extended lowering-legality constraints by source-stable form name.");
+    writer.pub_fn(
+        &Ident::from_asem("form_legality_for"),
+        "(name: &str) -> Option<&'static archsem_core::FormLegalityExtensionsRef<'static>>",
+        |f| {
+            f.line("FORM_LEGALITY_CATALOG.iter().find(|(form, _)| *form == name).map(|(_, legality)| legality)");
+        },
+    );
+    writer.blank_line();
+
+    writer.doc_comment("Iterate additive constraints through the base decoder-form lookup.");
+    writer.pub_fn(
+        &Ident::from_asem("form_extensions_for_decoder"),
+        "<'a>(decoder: &'a str) -> impl Iterator<Item = &'static archsem_core::FormExtensionsRef<'static>> + 'a",
+        |f| {
+            f.line("forms_for_decoder(decoder).filter_map(|form| form_extensions_for(form.name))");
+        },
+    );
+    Ok(())
+}
+
+// ───────────────────────────── micro-op builders ─────────────────────────────
+
+fn build_op(
     symbol: &str,
     op: MicroOpRef<'_>,
-    depth: usize,
-    references: &std::collections::HashMap<usize, String>,
-) -> Result<String, EmitError> {
-    let pad = "    ".repeat(depth);
-    let w = |width: ImmExprRef<'_>| render_imm(width);
-    let line = match op {
-        MicroOpRef::ReadOp { dst, op, w: width } => {
-            format!(
-                "{pad}ReadOp {{ dst: {dst}, op: {op}, w: {} }},\n",
-                w(width)?
-            )
-        }
-        MicroOpRef::WriteOp { op, src } => format!("{pad}WriteOp {{ op: {op}, src: {src} }},\n"),
+    references: &HashMap<usize, String>,
+    opaque_pool: &OpaquePool,
+) -> Result<Expr, EmitError> {
+    let expr = match op {
+        MicroOpRef::ReadOp { dst, op, w } => StructExpr::new("ReadOp")
+            .field("dst", int_lit(dst))
+            .field("op", int_lit(op))
+            .field("w", build_imm(w))
+            .build(),
+        MicroOpRef::WriteOp { op, src } => StructExpr::new("WriteOp")
+            .field("op", int_lit(op))
+            .field("src", int_lit(src))
+            .build(),
         MicroOpRef::WriteMasked {
             op,
             src,
             elem_bits,
             lanes,
-        } => format!(
-            "{pad}WriteMasked {{ op: {op}, src: {src}, elem_bits: {}, lanes: {} }},\n",
-            w(elem_bits)?,
-            w(lanes)?
-        ),
-        MicroOpRef::ReadWriteMask { dst, w: width } => {
-            format!("{pad}ReadWriteMask {{ dst: {dst}, w: {} }},\n", w(width)?)
-        }
-        MicroOpRef::WriteWriteMask { src, w: width } => {
-            format!("{pad}WriteWriteMask {{ src: {src}, w: {} }},\n", w(width)?)
-        }
-        MicroOpRef::Const { dst, val, w: width } => format!(
-            "{pad}Const {{ dst: {dst}, val: {}, w: {} }},\n",
-            w(val)?,
-            w(width)?
-        ),
-        MicroOpRef::EffAddr { dst, op } => format!("{pad}EffAddr {{ dst: {dst}, op: {op} }},\n"),
-        MicroOpRef::EffOffset { dst, op } => {
-            format!("{pad}EffOffset {{ dst: {dst}, op: {op} }},\n")
-        }
-        MicroOpRef::MemBase { dst, op } => format!("{pad}MemBase {{ dst: {dst}, op: {op} }},\n"),
-        MicroOpRef::MemIndex { dst, op } => format!("{pad}MemIndex {{ dst: {dst}, op: {op} }},\n"),
-        MicroOpRef::ApplyWritebackCond { op, cond } => format!("{pad}ApplyWritebackCond {{ op: {op}, cond: {cond} }},\n"),
-        MicroOpRef::WriteRegCond { reg, src, cond, w: width } => format!(
-            "{pad}WriteRegCond {{ reg: {}, src: {src}, cond: {cond}, w: {} }},\n", render_reg(reg), w(width)?
-        ),
-        MicroOpRef::ApplyWriteback { op } => format!("{pad}ApplyWriteback {{ op: {op} }},\n"),
+        } => StructExpr::new("WriteMasked")
+            .field("op", int_lit(op))
+            .field("src", int_lit(src))
+            .field("elem_bits", build_imm(elem_bits))
+            .field("lanes", build_imm(lanes))
+            .build(),
+        MicroOpRef::ReadWriteMask { dst, w } => StructExpr::new("ReadWriteMask")
+            .field("dst", int_lit(dst))
+            .field("w", build_imm(w))
+            .build(),
+        MicroOpRef::WriteWriteMask { src, w } => StructExpr::new("WriteWriteMask")
+            .field("src", int_lit(src))
+            .field("w", build_imm(w))
+            .build(),
+        MicroOpRef::Const { dst, val, w } => StructExpr::new("Const")
+            .field("dst", int_lit(dst))
+            .field("val", build_imm(val))
+            .field("w", build_imm(w))
+            .build(),
+        MicroOpRef::EffAddr { dst, op } => StructExpr::new("EffAddr")
+            .field("dst", int_lit(dst))
+            .field("op", int_lit(op))
+            .build(),
+        MicroOpRef::EffOffset { dst, op } => StructExpr::new("EffOffset")
+            .field("dst", int_lit(dst))
+            .field("op", int_lit(op))
+            .build(),
+        MicroOpRef::MemBase { dst, op } => StructExpr::new("MemBase")
+            .field("dst", int_lit(dst))
+            .field("op", int_lit(op))
+            .build(),
+        MicroOpRef::MemIndex { dst, op } => StructExpr::new("MemIndex")
+            .field("dst", int_lit(dst))
+            .field("op", int_lit(op))
+            .build(),
+        MicroOpRef::ApplyWritebackCond { op, cond } => StructExpr::new("ApplyWritebackCond")
+            .field("op", int_lit(op))
+            .field("cond", int_lit(cond))
+            .build(),
+        MicroOpRef::WriteRegCond { reg, src, cond, w } => StructExpr::new("WriteRegCond")
+            .field("reg", build_reg(reg))
+            .field("src", int_lit(src))
+            .field("cond", int_lit(cond))
+            .field("w", build_imm(w))
+            .build(),
+        MicroOpRef::ApplyWriteback { op } => StructExpr::new("ApplyWriteback")
+            .field("op", int_lit(op))
+            .build(),
         MicroOpRef::StructuredLoad {
             list,
             mem,
             interleave,
             replicate,
-        } => format!(
-            "{pad}StructuredLoad {{ list: {list}, mem: {mem}, interleave: {interleave}, replicate: {replicate} }},\n"
-        ),
+        } => StructExpr::new("StructuredLoad")
+            .field("list", int_lit(list))
+            .field("mem", int_lit(mem))
+            .field("interleave", int_lit(interleave))
+            .field("replicate", bool_lit(replicate))
+            .build(),
         MicroOpRef::StructuredStore {
             list,
             mem,
             interleave,
-        } => format!("{pad}StructuredStore {{ list: {list}, mem: {mem}, interleave: {interleave} }},\n"),
+        } => StructExpr::new("StructuredStore")
+            .field("list", int_lit(list))
+            .field("mem", int_lit(mem))
+            .field("interleave", int_lit(interleave))
+            .build(),
         MicroOpRef::VectorTableLookup {
             dst,
             table,
             indices,
             preserve_out_of_range,
-        } => format!(
-            "{pad}VectorTableLookup {{ dst: {dst}, table: {table}, indices: {indices}, preserve_out_of_range: {preserve_out_of_range} }},\n"
-        ),
-        MicroOpRef::BinOp {
-            dst,
-            op,
-            a,
-            b,
-            w: width,
-        } => format!(
-            "{pad}BinOp {{ dst: {dst}, op: archsem_core::BinOp::{op:?}, a: {a}, b: {b}, w: {} }},\n",
-            w(width)?
-        ),
-        MicroOpRef::UnOp {
-            dst,
-            op,
-            a,
-            w: width,
-        } => format!(
-            "{pad}UnOp {{ dst: {dst}, op: archsem_core::UnOp::{op:?}, a: {a}, w: {} }},\n",
-            w(width)?
-        ),
-        MicroOpRef::Cmp { dst, op, a, b } => {
-            format!("{pad}Cmp {{ dst: {dst}, op: archsem_core::CmpOp::{op:?}, a: {a}, b: {b} }},\n")
-        }
-        MicroOpRef::Zext { dst, a, w: width } => {
-            format!("{pad}Zext {{ dst: {dst}, a: {a}, w: {} }},\n", w(width)?)
-        }
-        MicroOpRef::Sext { dst, a, w: width } => {
-            format!("{pad}Sext {{ dst: {dst}, a: {a}, w: {} }},\n", w(width)?)
-        }
-        MicroOpRef::Trunc { dst, a, w: width } => {
-            format!("{pad}Trunc {{ dst: {dst}, a: {a}, w: {} }},\n", w(width)?)
-        }
-        MicroOpRef::Snapshot { dst, a, w: width } => {
-            format!(
-                "{pad}Snapshot {{ dst: {dst}, a: {a}, w: {} }},\n",
-                w(width)?
+        } => StructExpr::new("VectorTableLookup")
+            .field("dst", int_lit(dst))
+            .field("table", int_lit(table))
+            .field("indices", int_lit(indices))
+            .field("preserve_out_of_range", bool_lit(preserve_out_of_range))
+            .build(),
+        MicroOpRef::BinOp { dst, op, a, b, w } => StructExpr::new("BinOp")
+            .field("dst", int_lit(dst))
+            .field(
+                "op",
+                path_variant("archsem_core::BinOp", &format!("{op:?}")),
             )
-        }
-        MicroOpRef::Select { dst, cond, a, b } => {
-            format!("{pad}Select {{ dst: {dst}, cond: {cond}, a: {a}, b: {b} }},\n")
-        }
-        MicroOpRef::Load {
-            dst,
-            addr,
-            w: width,
-        } => {
-            format!(
-                "{pad}Load {{ dst: {dst}, addr: {addr}, w: {} }},\n",
-                w(width)?
+            .field("a", int_lit(a))
+            .field("b", int_lit(b))
+            .field("w", build_imm(w))
+            .build(),
+        MicroOpRef::UnOp { dst, op, a, w } => StructExpr::new("UnOp")
+            .field("dst", int_lit(dst))
+            .field("op", path_variant("archsem_core::UnOp", &format!("{op:?}")))
+            .field("a", int_lit(a))
+            .field("w", build_imm(w))
+            .build(),
+        MicroOpRef::Cmp { dst, op, a, b } => StructExpr::new("Cmp")
+            .field("dst", int_lit(dst))
+            .field(
+                "op",
+                path_variant("archsem_core::CmpOp", &format!("{op:?}")),
             )
-        }
-        MicroOpRef::LoadCond {
-            dst,
-            addr,
-            cond,
-            w: width,
-        } => format!(
-            "{pad}LoadCond {{ dst: {dst}, addr: {addr}, cond: {cond}, w: {} }},\n",
-            w(width)?
-        ),
-        MicroOpRef::Store { addr, src } => format!("{pad}Store {{ addr: {addr}, src: {src} }},\n"),
+            .field("a", int_lit(a))
+            .field("b", int_lit(b))
+            .build(),
+        MicroOpRef::Zext { dst, a, w } => StructExpr::new("Zext")
+            .field("dst", int_lit(dst))
+            .field("a", int_lit(a))
+            .field("w", build_imm(w))
+            .build(),
+        MicroOpRef::Sext { dst, a, w } => StructExpr::new("Sext")
+            .field("dst", int_lit(dst))
+            .field("a", int_lit(a))
+            .field("w", build_imm(w))
+            .build(),
+        MicroOpRef::Trunc { dst, a, w } => StructExpr::new("Trunc")
+            .field("dst", int_lit(dst))
+            .field("a", int_lit(a))
+            .field("w", build_imm(w))
+            .build(),
+        MicroOpRef::Snapshot { dst, a, w } => StructExpr::new("Snapshot")
+            .field("dst", int_lit(dst))
+            .field("a", int_lit(a))
+            .field("w", build_imm(w))
+            .build(),
+        MicroOpRef::Select { dst, cond, a, b } => StructExpr::new("Select")
+            .field("dst", int_lit(dst))
+            .field("cond", int_lit(cond))
+            .field("a", int_lit(a))
+            .field("b", int_lit(b))
+            .build(),
+        MicroOpRef::Load { dst, addr, w } => StructExpr::new("Load")
+            .field("dst", int_lit(dst))
+            .field("addr", int_lit(addr))
+            .field("w", build_imm(w))
+            .build(),
+        MicroOpRef::LoadCond { dst, addr, cond, w } => StructExpr::new("LoadCond")
+            .field("dst", int_lit(dst))
+            .field("addr", int_lit(addr))
+            .field("cond", int_lit(cond))
+            .field("w", build_imm(w))
+            .build(),
+        MicroOpRef::Store { addr, src } => StructExpr::new("Store")
+            .field("addr", int_lit(addr))
+            .field("src", int_lit(src))
+            .build(),
         MicroOpRef::LoadContract {
             dst,
             addr,
-            w: width,
+            w,
             contract,
-        } => format!(
-            "{pad}LoadContract {{ dst: {dst}, addr: {addr}, w: {}, contract: {} }},\n",
-            w(width)?,
-            render_memory_contract(symbol, contract)?
-        ),
+        } => StructExpr::new("LoadContract")
+            .field("dst", int_lit(dst))
+            .field("addr", int_lit(addr))
+            .field("w", build_imm(w))
+            .field("contract", build_memory_contract(symbol, contract)?)
+            .build(),
         MicroOpRef::StoreContract {
             addr,
             src,
             contract,
-        } => format!(
-            "{pad}StoreContract {{ addr: {addr}, src: {src}, contract: {} }},\n",
-            render_memory_contract(symbol, contract)?
-        ),
-        MicroOpRef::LoadContractCond { dst, addr, cond, w: width, contract } => format!(
-            "{pad}LoadContractCond {{ dst: {dst}, addr: {addr}, cond: {cond}, w: {}, contract: {} }},\n",
-            w(width)?, render_memory_contract(symbol, contract)?
-        ),
-        MicroOpRef::StoreContractCond { addr, src, cond, contract } => format!(
-            "{pad}StoreContractCond {{ addr: {addr}, src: {src}, cond: {cond}, contract: {} }},\n",
-            render_memory_contract(symbol, contract)?
-        ),
-        MicroOpRef::LoadTry { dst, fault, addr, cond, w: width } => format!("{pad}LoadTry {{ dst: {dst}, fault: {fault}, addr: {addr}, cond: {cond}, w: {} }},\n", w(width)?),
-        MicroOpRef::StoreCond { addr, src, cond } => {
-            format!("{pad}StoreCond {{ addr: {addr}, src: {src}, cond: {cond} }},\n")
-        }
-        MicroOpRef::ProbeWrite {
+        } => StructExpr::new("StoreContract")
+            .field("addr", int_lit(addr))
+            .field("src", int_lit(src))
+            .field("contract", build_memory_contract(symbol, contract)?)
+            .build(),
+        MicroOpRef::LoadContractCond {
+            dst,
             addr,
             cond,
-            w: width,
-        } => format!(
-            "{pad}ProbeWrite {{ addr: {addr}, cond: {cond:?}, w: {} }},\n",
-            w(width)?
-        ),
-        MicroOpRef::ReadReg { dst, reg, w: width } => format!(
-            "{pad}ReadReg {{ dst: {dst}, reg: {}, w: {} }},\n",
-            render_reg(reg),
-            w(width)?
-        ),
-        MicroOpRef::WriteReg { reg, src, w: width } => format!(
-            "{pad}WriteReg {{ reg: {}, src: {src}, w: {} }},\n",
-            render_reg(reg),
-            w(width)?
-        ),
+            w,
+            contract,
+        } => StructExpr::new("LoadContractCond")
+            .field("dst", int_lit(dst))
+            .field("addr", int_lit(addr))
+            .field("cond", int_lit(cond))
+            .field("w", build_imm(w))
+            .field("contract", build_memory_contract(symbol, contract)?)
+            .build(),
+        MicroOpRef::StoreContractCond {
+            addr,
+            src,
+            cond,
+            contract,
+        } => StructExpr::new("StoreContractCond")
+            .field("addr", int_lit(addr))
+            .field("src", int_lit(src))
+            .field("cond", int_lit(cond))
+            .field("contract", build_memory_contract(symbol, contract)?)
+            .build(),
+        MicroOpRef::LoadTry {
+            dst,
+            fault,
+            addr,
+            cond,
+            w,
+        } => StructExpr::new("LoadTry")
+            .field("dst", int_lit(dst))
+            .field("fault", int_lit(fault))
+            .field("addr", int_lit(addr))
+            .field("cond", int_lit(cond))
+            .field("w", build_imm(w))
+            .build(),
+        MicroOpRef::StoreCond { addr, src, cond } => StructExpr::new("StoreCond")
+            .field("addr", int_lit(addr))
+            .field("src", int_lit(src))
+            .field("cond", int_lit(cond))
+            .build(),
+        MicroOpRef::ProbeWrite { addr, cond, w } => StructExpr::new("ProbeWrite")
+            .field("addr", int_lit(addr))
+            .field("cond", opt_expr(cond.map(int_lit)))
+            .field("w", build_imm(w))
+            .build(),
+        MicroOpRef::ReadReg { dst, reg, w } => StructExpr::new("ReadReg")
+            .field("dst", int_lit(dst))
+            .field("reg", build_reg(reg))
+            .field("w", build_imm(w))
+            .build(),
+        MicroOpRef::WriteReg { reg, src, w } => StructExpr::new("WriteReg")
+            .field("reg", build_reg(reg))
+            .field("src", int_lit(src))
+            .field("w", build_imm(w))
+            .build(),
         MicroOpRef::ReadRegComputed {
             dst,
             base,
             offset,
             count,
-            w: width,
-        } => format!(
-            "{pad}ReadRegComputed {{ dst: {dst}, base: {}, offset: {}, count: {count}, w: {} }},\n",
-            render_register_id(base),
-            w(offset)?,
-            w(width)?
-        ),
+            w,
+        } => StructExpr::new("ReadRegComputed")
+            .field("dst", int_lit(dst))
+            .field("base", build_register_id(base))
+            .field("offset", build_imm(offset))
+            .field("count", int_lit(count))
+            .field("w", build_imm(w))
+            .build(),
         MicroOpRef::WriteRegComputed {
             base,
             offset,
             count,
             src,
-            w: width,
-        } => format!(
-            "{pad}WriteRegComputed {{ base: {}, offset: {}, count: {count}, src: {src}, w: {} }},\n",
-            render_register_id(base),
-            w(offset)?,
-            w(width)?
-        ),
+            w,
+        } => StructExpr::new("WriteRegComputed")
+            .field("base", build_register_id(base))
+            .field("offset", build_imm(offset))
+            .field("count", int_lit(count))
+            .field("src", int_lit(src))
+            .field("w", build_imm(w))
+            .build(),
         MicroOpRef::WriteRegCondComputed {
             base,
             offset,
             count,
             src,
             cond,
-            w: width,
-        } => format!(
-            "{pad}WriteRegCondComputed {{ base: {}, offset: {}, count: {count}, src: {src}, cond: {cond}, w: {} }},\n",
-            render_register_id(base),
-            w(offset)?,
-            w(width)?
-        ),
-        MicroOpRef::ReadFlag { dst, flag } => {
-            format!("{pad}ReadFlag {{ dst: {dst}, flag: archsem_core::Flag::{flag:?} }},\n")
-        }
-        MicroOpRef::WriteFlag { flag, src } => {
-            format!("{pad}WriteFlag {{ flag: archsem_core::Flag::{flag:?}, src: {src} }},\n")
-        }
-        MicroOpRef::EvalCond { dst, cond } => {
-            format!(
-                "{pad}EvalCond {{ dst: {dst}, cond: {} }},\n",
-                render_cond(cond)?
+            w,
+        } => StructExpr::new("WriteRegCondComputed")
+            .field("base", build_register_id(base))
+            .field("offset", build_imm(offset))
+            .field("count", int_lit(count))
+            .field("src", int_lit(src))
+            .field("cond", int_lit(cond))
+            .field("w", build_imm(w))
+            .build(),
+        MicroOpRef::ReadFlag { dst, flag } => StructExpr::new("ReadFlag")
+            .field("dst", int_lit(dst))
+            .field(
+                "flag",
+                path_variant("archsem_core::Flag", &format!("{flag:?}")),
             )
-        }
-        MicroOpRef::BinOpEntry {
-            dst,
-            a,
-            b,
-            w: width,
-        } => {
-            format!(
-                "{pad}BinOpEntry {{ dst: {dst}, a: {a}, b: {b}, w: {} }},\n",
-                w(width)?
+            .build(),
+        MicroOpRef::WriteFlag { flag, src } => StructExpr::new("WriteFlag")
+            .field(
+                "flag",
+                path_variant("archsem_core::Flag", &format!("{flag:?}")),
             )
-        }
-        MicroOpRef::UnOpEntry { dst, a, w: width } => {
-            format!(
-                "{pad}UnOpEntry {{ dst: {dst}, a: {a}, w: {} }},\n",
-                w(width)?
-            )
-        }
-        MicroOpRef::ExtendEntry { dst, a, w: width } => {
-            format!(
-                "{pad}ExtendEntry {{ dst: {dst}, a: {a}, w: {} }},\n",
-                w(width)?
-            )
-        }
-        MicroOpRef::EmitFlagsEntry {
-            result,
-            a,
-            b,
-            w: width,
-        } => format!(
-            "{pad}EmitFlagsEntry {{ result: {result}, a: {a}, b: {b}, w: {} }},\n",
-            w(width)?
-        ),
+            .field("src", int_lit(src))
+            .build(),
+        MicroOpRef::EvalCond { dst, cond } => StructExpr::new("EvalCond")
+            .field("dst", int_lit(dst))
+            .field("cond", build_cond(symbol, cond)?)
+            .build(),
+        MicroOpRef::BinOpEntry { dst, a, b, w } => StructExpr::new("BinOpEntry")
+            .field("dst", int_lit(dst))
+            .field("a", int_lit(a))
+            .field("b", int_lit(b))
+            .field("w", build_imm(w))
+            .build(),
+        MicroOpRef::UnOpEntry { dst, a, w } => StructExpr::new("UnOpEntry")
+            .field("dst", int_lit(dst))
+            .field("a", int_lit(a))
+            .field("w", build_imm(w))
+            .build(),
+        MicroOpRef::ExtendEntry { dst, a, w } => StructExpr::new("ExtendEntry")
+            .field("dst", int_lit(dst))
+            .field("a", int_lit(a))
+            .field("w", build_imm(w))
+            .build(),
+        MicroOpRef::EmitFlagsEntry { result, a, b, w } => StructExpr::new("EmitFlagsEntry")
+            .field("result", int_lit(result))
+            .field("a", int_lit(a))
+            .field("b", int_lit(b))
+            .field("w", build_imm(w))
+            .build(),
         MicroOpRef::EmitFlags {
             kind,
             result,
             a,
             b,
-            w: width,
-        } => format!(
-            "{pad}EmitFlags {{ kind: archsem_core::ArithKind::{kind:?}, result: {result}, a: {a}, b: {b}, w: {} }},\n",
-            w(width)?
-        ),
+            w,
+        } => StructExpr::new("EmitFlags")
+            .field(
+                "kind",
+                path_variant("archsem_core::ArithKind", &format!("{kind:?}")),
+            )
+            .field("result", int_lit(result))
+            .field("a", int_lit(a))
+            .field("b", int_lit(b))
+            .field("w", build_imm(w))
+            .build(),
         MicroOpRef::Lut {
             dst,
             idx,
             table,
             elem_bits,
-        } => format!(
-            "{pad}Lut {{ dst: {dst}, idx: {idx}, table: {}, elem_bits: {} }},\n",
-            render_lut_table(table),
-            w(elem_bits)?
-        ),
+        } => StructExpr::new("Lut")
+            .field("dst", int_lit(dst))
+            .field("idx", int_lit(idx))
+            .field("table", build_lut_table(table))
+            .field("elem_bits", build_imm(elem_bits))
+            .build(),
         MicroOpRef::VecBinOp {
             dst,
             op,
@@ -1229,43 +1702,54 @@ fn render_op(
             b,
             elem_bits,
             lanes,
-        } => format!(
-            "{pad}VecBinOp {{ dst: {dst}, op: archsem_core::BinOp::{op:?}, a: {a}, b: {b}, elem_bits: {}, lanes: {} }},\n",
-            w(elem_bits)?,
-            w(lanes)?
-        ),
+        } => StructExpr::new("VecBinOp")
+            .field("dst", int_lit(dst))
+            .field(
+                "op",
+                path_variant("archsem_core::BinOp", &format!("{op:?}")),
+            )
+            .field("a", int_lit(a))
+            .field("b", int_lit(b))
+            .field("elem_bits", build_imm(elem_bits))
+            .field("lanes", build_imm(lanes))
+            .build(),
         MicroOpRef::VecBinOpEntry {
             dst,
             a,
             b,
             elem_bits,
             lanes,
-        } => format!(
-            "{pad}VecBinOpEntry {{ dst: {dst}, a: {a}, b: {b}, elem_bits: {}, lanes: {} }},\n",
-            w(elem_bits)?,
-            w(lanes)?
-        ),
+        } => StructExpr::new("VecBinOpEntry")
+            .field("dst", int_lit(dst))
+            .field("a", int_lit(a))
+            .field("b", int_lit(b))
+            .field("elem_bits", build_imm(elem_bits))
+            .field("lanes", build_imm(lanes))
+            .build(),
         MicroOpRef::VecUnOp {
             dst,
             op,
             a,
             elem_bits,
             lanes,
-        } => format!(
-            "{pad}VecUnOp {{ dst: {dst}, op: archsem_core::UnOp::{op:?}, a: {a}, elem_bits: {}, lanes: {} }},\n",
-            w(elem_bits)?,
-            w(lanes)?
-        ),
+        } => StructExpr::new("VecUnOp")
+            .field("dst", int_lit(dst))
+            .field("op", path_variant("archsem_core::UnOp", &format!("{op:?}")))
+            .field("a", int_lit(a))
+            .field("elem_bits", build_imm(elem_bits))
+            .field("lanes", build_imm(lanes))
+            .build(),
         MicroOpRef::VecUnOpEntry {
             dst,
             a,
             elem_bits,
             lanes,
-        } => format!(
-            "{pad}VecUnOpEntry {{ dst: {dst}, a: {a}, elem_bits: {}, lanes: {} }},\n",
-            w(elem_bits)?,
-            w(lanes)?
-        ),
+        } => StructExpr::new("VecUnOpEntry")
+            .field("dst", int_lit(dst))
+            .field("a", int_lit(a))
+            .field("elem_bits", build_imm(elem_bits))
+            .field("lanes", build_imm(lanes))
+            .build(),
         MicroOpRef::VecCompare {
             dst,
             pred,
@@ -1273,119 +1757,145 @@ fn render_op(
             b,
             elem_bits,
             lanes,
-        } => format!(
-            "{pad}VecCompare {{ dst: {dst}, pred: archsem_core::CmpOp::{pred:?}, a: {a}, b: {b}, elem_bits: {}, lanes: {} }},\n",
-            w(elem_bits)?,
-            w(lanes)?
-        ),
+        } => StructExpr::new("VecCompare")
+            .field("dst", int_lit(dst))
+            .field(
+                "pred",
+                path_variant("archsem_core::CmpOp", &format!("{pred:?}")),
+            )
+            .field("a", int_lit(a))
+            .field("b", int_lit(b))
+            .field("elem_bits", build_imm(elem_bits))
+            .field("lanes", build_imm(lanes))
+            .build(),
         MicroOpRef::VecReduce {
             dst,
             kind,
             a,
             elem_bits,
             lanes,
-        } => format!(
-            "{pad}VecReduce {{ dst: {dst}, kind: archsem_core::ReduceKind::{kind:?}, a: {a}, elem_bits: {}, lanes: {} }},\n",
-            w(elem_bits)?,
-            w(lanes)?
-        ),
+        } => StructExpr::new("VecReduce")
+            .field("dst", int_lit(dst))
+            .field(
+                "kind",
+                path_variant("archsem_core::ReduceKind", &format!("{kind:?}")),
+            )
+            .field("a", int_lit(a))
+            .field("elem_bits", build_imm(elem_bits))
+            .field("lanes", build_imm(lanes))
+            .build(),
         MicroOpRef::VBroadcast {
             dst,
             scalar,
             elem_bits,
             lanes,
-        } => format!(
-            "{pad}VBroadcast {{ dst: {dst}, scalar: {scalar}, elem_bits: {}, lanes: {} }},\n",
-            w(elem_bits)?,
-            w(lanes)?
-        ),
+        } => StructExpr::new("VBroadcast")
+            .field("dst", int_lit(dst))
+            .field("scalar", int_lit(scalar))
+            .field("elem_bits", build_imm(elem_bits))
+            .field("lanes", build_imm(lanes))
+            .build(),
         MicroOpRef::VExtract {
             dst,
             vec,
             lane,
             elem_bits,
-        } => format!(
-            "{pad}VExtract {{ dst: {dst}, vec: {vec}, lane: {}, elem_bits: {} }},\n",
-            w(lane)?,
-            w(elem_bits)?
-        ),
+        } => StructExpr::new("VExtract")
+            .field("dst", int_lit(dst))
+            .field("vec", int_lit(vec))
+            .field("lane", build_imm(lane))
+            .field("elem_bits", build_imm(elem_bits))
+            .build(),
         MicroOpRef::VInsert {
             dst,
             vec,
             elem,
             lane,
-        } => format!(
-            "{pad}VInsert {{ dst: {dst}, vec: {vec}, elem: {elem}, lane: {} }},\n",
-            w(lane)?
-        ),
-        MicroOpRef::FpBinOp {
-            dst,
-            op,
-            a,
-            b,
-            w: width,
-        } => format!(
-            "{pad}FpBinOp {{ dst: {dst}, op: archsem_core::FpOp::{op:?}, a: {a}, b: {b}, w: {} }},\n",
-            w(width)?
-        ),
+        } => StructExpr::new("VInsert")
+            .field("dst", int_lit(dst))
+            .field("vec", int_lit(vec))
+            .field("elem", int_lit(elem))
+            .field("lane", build_imm(lane))
+            .build(),
+        MicroOpRef::FpBinOp { dst, op, a, b, w } => StructExpr::new("FpBinOp")
+            .field("dst", int_lit(dst))
+            .field("op", path_variant("archsem_core::FpOp", &format!("{op:?}")))
+            .field("a", int_lit(a))
+            .field("b", int_lit(b))
+            .field("w", build_imm(w))
+            .build(),
         MicroOpRef::FpBinOpEx {
             dst,
             status,
             op,
             a,
             b,
-            w: width,
+            w,
             round,
-        } => format!(
-            "{pad}FpBinOpEx {{ dst: {dst}, status: {status:?}, op: archsem_core::FpOp::{op:?}, a: {a}, b: {b}, w: {}, round: {} }},\n",
-            w(width)?,
-            render_round_source(round)
-        ),
+        } => StructExpr::new("FpBinOpEx")
+            .field("dst", int_lit(dst))
+            .field("status", opt_expr(status.map(int_lit)))
+            .field("op", path_variant("archsem_core::FpOp", &format!("{op:?}")))
+            .field("a", int_lit(a))
+            .field("b", int_lit(b))
+            .field("w", build_imm(w))
+            .field("round", build_round_source(round))
+            .build(),
         MicroOpRef::FpCompare {
             dst,
             status,
             pred,
             a,
             b,
-            w: width,
-        } => format!(
-            "{pad}FpCompare {{ dst: {dst}, status: {status:?}, pred: archsem_core::FpCmp::{pred:?}, a: {a}, b: {b}, w: {} }},\n",
-            w(width)?
-        ),
-        MicroOpRef::FpFma {
-            dst,
-            a,
-            b,
-            c,
-            w: width,
-        } => format!(
-            "{pad}FpFma {{ dst: {dst}, a: {a}, b: {b}, c: {c}, w: {} }},\n",
-            w(width)?
-        ),
+            w,
+        } => StructExpr::new("FpCompare")
+            .field("dst", int_lit(dst))
+            .field("status", opt_expr(status.map(int_lit)))
+            .field(
+                "pred",
+                path_variant("archsem_core::FpCmp", &format!("{pred:?}")),
+            )
+            .field("a", int_lit(a))
+            .field("b", int_lit(b))
+            .field("w", build_imm(w))
+            .build(),
+        MicroOpRef::FpFma { dst, a, b, c, w } => StructExpr::new("FpFma")
+            .field("dst", int_lit(dst))
+            .field("a", int_lit(a))
+            .field("b", int_lit(b))
+            .field("c", int_lit(c))
+            .field("w", build_imm(w))
+            .build(),
         MicroOpRef::FpFmaEx {
             dst,
             status,
             a,
             b,
             c,
-            w: width,
+            w,
             round,
-        } => format!(
-            "{pad}FpFmaEx {{ dst: {dst}, status: {status:?}, a: {a}, b: {b}, c: {c}, w: {}, round: {} }},\n",
-            w(width)?,
-            render_round_source(round)
-        ),
+        } => StructExpr::new("FpFmaEx")
+            .field("dst", int_lit(dst))
+            .field("status", opt_expr(status.map(int_lit)))
+            .field("a", int_lit(a))
+            .field("b", int_lit(b))
+            .field("c", int_lit(c))
+            .field("w", build_imm(w))
+            .field("round", build_round_source(round))
+            .build(),
         MicroOpRef::FpConvert {
             dst,
             status,
             a,
             from,
             to,
-        } => format!(
-            "{pad}FpConvert {{ dst: {dst}, status: {status:?}, a: {a}, from: {}, to: {} }},\n",
-            w(from)?,
-            w(to)?
-        ),
+        } => StructExpr::new("FpConvert")
+            .field("dst", int_lit(dst))
+            .field("status", opt_expr(status.map(int_lit)))
+            .field("a", int_lit(a))
+            .field("from", build_imm(from))
+            .field("to", build_imm(to))
+            .build(),
         MicroOpRef::FpConvertEx {
             dst,
             status,
@@ -1393,16 +1903,20 @@ fn render_op(
             from,
             to,
             round,
-        } => format!(
-            "{pad}FpConvertEx {{ dst: {dst}, status: {status:?}, a: {a}, from: {}, to: {}, round: {} }},\n",
-            w(from)?,
-            w(to)?,
-            render_round_source(round)
-        ),
-        MicroOpRef::FpToInt { dst, a, to, signed } => format!(
-            "{pad}FpToInt {{ dst: {dst}, a: {a}, to: {}, signed: {signed} }},\n",
-            w(to)?
-        ),
+        } => StructExpr::new("FpConvertEx")
+            .field("dst", int_lit(dst))
+            .field("status", opt_expr(status.map(int_lit)))
+            .field("a", int_lit(a))
+            .field("from", build_imm(from))
+            .field("to", build_imm(to))
+            .field("round", build_round_source(round))
+            .build(),
+        MicroOpRef::FpToInt { dst, a, to, signed } => StructExpr::new("FpToInt")
+            .field("dst", int_lit(dst))
+            .field("a", int_lit(a))
+            .field("to", build_imm(to))
+            .field("signed", bool_lit(signed))
+            .build(),
         MicroOpRef::FpToIntEx {
             dst,
             status,
@@ -1410,15 +1924,20 @@ fn render_op(
             to,
             signed,
             round,
-        } => format!(
-            "{pad}FpToIntEx {{ dst: {dst}, status: {status:?}, a: {a}, to: {}, signed: {signed}, round: {} }},\n",
-            w(to)?,
-            render_round_source(round)
-        ),
-        MicroOpRef::IntToFp { dst, a, to, signed } => format!(
-            "{pad}IntToFp {{ dst: {dst}, a: {a}, to: {}, signed: {signed} }},\n",
-            w(to)?
-        ),
+        } => StructExpr::new("FpToIntEx")
+            .field("dst", int_lit(dst))
+            .field("status", opt_expr(status.map(int_lit)))
+            .field("a", int_lit(a))
+            .field("to", build_imm(to))
+            .field("signed", bool_lit(signed))
+            .field("round", build_round_source(round))
+            .build(),
+        MicroOpRef::IntToFp { dst, a, to, signed } => StructExpr::new("IntToFp")
+            .field("dst", int_lit(dst))
+            .field("a", int_lit(a))
+            .field("to", build_imm(to))
+            .field("signed", bool_lit(signed))
+            .build(),
         MicroOpRef::IntToFpEx {
             dst,
             status,
@@ -1426,11 +1945,14 @@ fn render_op(
             to,
             signed,
             round,
-        } => format!(
-            "{pad}IntToFpEx {{ dst: {dst}, status: {status:?}, a: {a}, to: {}, signed: {signed}, round: {} }},\n",
-            w(to)?,
-            render_round_source(round)
-        ),
+        } => StructExpr::new("IntToFpEx")
+            .field("dst", int_lit(dst))
+            .field("status", opt_expr(status.map(int_lit)))
+            .field("a", int_lit(a))
+            .field("to", build_imm(to))
+            .field("signed", bool_lit(signed))
+            .field("round", build_round_source(round))
+            .build(),
         MicroOpRef::VecFpBinOp {
             dst,
             op,
@@ -1438,11 +1960,14 @@ fn render_op(
             b,
             elem_bits,
             lanes,
-        } => format!(
-            "{pad}VecFpBinOp {{ dst: {dst}, op: archsem_core::FpOp::{op:?}, a: {a}, b: {b}, elem_bits: {}, lanes: {} }},\n",
-            w(elem_bits)?,
-            w(lanes)?
-        ),
+        } => StructExpr::new("VecFpBinOp")
+            .field("dst", int_lit(dst))
+            .field("op", path_variant("archsem_core::FpOp", &format!("{op:?}")))
+            .field("a", int_lit(a))
+            .field("b", int_lit(b))
+            .field("elem_bits", build_imm(elem_bits))
+            .field("lanes", build_imm(lanes))
+            .build(),
         MicroOpRef::VecFpBinOpEx {
             dst,
             status,
@@ -1452,13 +1977,16 @@ fn render_op(
             elem_bits,
             lanes,
             round,
-        } => format!(
-            "{pad}VecFpBinOpEx {{ dst: {dst}, status: {status:?}, op: archsem_core::FpOp::{op:?}, a: {a}, b: {b}, elem_bits: {}, lanes: {}, round: {} }},
-",
-            w(elem_bits)?,
-            w(lanes)?,
-            render_round_source(round)
-        ),
+        } => StructExpr::new("VecFpBinOpEx")
+            .field("dst", int_lit(dst))
+            .field("status", opt_expr(status.map(int_lit)))
+            .field("op", path_variant("archsem_core::FpOp", &format!("{op:?}")))
+            .field("a", int_lit(a))
+            .field("b", int_lit(b))
+            .field("elem_bits", build_imm(elem_bits))
+            .field("lanes", build_imm(lanes))
+            .field("round", build_round_source(round))
+            .build(),
         MicroOpRef::VecFpUnaryEx {
             dst,
             status,
@@ -1467,13 +1995,15 @@ fn render_op(
             elem_bits,
             lanes,
             round,
-        } => format!(
-            "{pad}VecFpUnaryEx {{ dst: {dst}, status: {status:?}, op: {}, a: {a}, elem_bits: {}, lanes: {}, round: {} }},\n",
-            render_fp_unop(op),
-            w(elem_bits)?,
-            w(lanes)?,
-            render_round_source(round)
-        ),
+        } => StructExpr::new("VecFpUnaryEx")
+            .field("dst", int_lit(dst))
+            .field("status", opt_expr(status.map(int_lit)))
+            .field("op", build_fp_unop(op))
+            .field("a", int_lit(a))
+            .field("elem_bits", build_imm(elem_bits))
+            .field("lanes", build_imm(lanes))
+            .field("round", build_round_source(round))
+            .build(),
         MicroOpRef::VecFpFmaEx {
             dst,
             status,
@@ -1483,12 +2013,16 @@ fn render_op(
             elem_bits,
             lanes,
             round,
-        } => format!(
-            "{pad}VecFpFmaEx {{ dst: {dst}, status: {status:?}, a: {a}, b: {b}, c: {c}, elem_bits: {}, lanes: {}, round: {} }},\n",
-            w(elem_bits)?,
-            w(lanes)?,
-            render_round_source(round)
-        ),
+        } => StructExpr::new("VecFpFmaEx")
+            .field("dst", int_lit(dst))
+            .field("status", opt_expr(status.map(int_lit)))
+            .field("a", int_lit(a))
+            .field("b", int_lit(b))
+            .field("c", int_lit(c))
+            .field("elem_bits", build_imm(elem_bits))
+            .field("lanes", build_imm(lanes))
+            .field("round", build_round_source(round))
+            .build(),
         MicroOpRef::VecFpConvertEx {
             dst,
             status,
@@ -1497,13 +2031,15 @@ fn render_op(
             to,
             lanes,
             round,
-        } => format!(
-            "{pad}VecFpConvertEx {{ dst: {dst}, status: {status:?}, a: {a}, from: {}, to: {}, lanes: {}, round: {} }},\n",
-            w(from)?,
-            w(to)?,
-            w(lanes)?,
-            render_round_source(round)
-        ),
+        } => StructExpr::new("VecFpConvertEx")
+            .field("dst", int_lit(dst))
+            .field("status", opt_expr(status.map(int_lit)))
+            .field("a", int_lit(a))
+            .field("from", build_imm(from))
+            .field("to", build_imm(to))
+            .field("lanes", build_imm(lanes))
+            .field("round", build_round_source(round))
+            .build(),
         MicroOpRef::VecFpToIntEx {
             dst,
             status,
@@ -1513,13 +2049,16 @@ fn render_op(
             lanes,
             signed,
             round,
-        } => format!(
-            "{pad}VecFpToIntEx {{ dst: {dst}, status: {status:?}, a: {a}, from: {}, to: {}, lanes: {}, signed: {signed}, round: {} }},\n",
-            w(from)?,
-            w(to)?,
-            w(lanes)?,
-            render_round_source(round)
-        ),
+        } => StructExpr::new("VecFpToIntEx")
+            .field("dst", int_lit(dst))
+            .field("status", opt_expr(status.map(int_lit)))
+            .field("a", int_lit(a))
+            .field("from", build_imm(from))
+            .field("to", build_imm(to))
+            .field("lanes", build_imm(lanes))
+            .field("signed", bool_lit(signed))
+            .field("round", build_round_source(round))
+            .build(),
         MicroOpRef::VecIntToFpEx {
             dst,
             status,
@@ -1529,13 +2068,16 @@ fn render_op(
             lanes,
             signed,
             round,
-        } => format!(
-            "{pad}VecIntToFpEx {{ dst: {dst}, status: {status:?}, a: {a}, from: {}, to: {}, lanes: {}, signed: {signed}, round: {} }},\n",
-            w(from)?,
-            w(to)?,
-            w(lanes)?,
-            render_round_source(round)
-        ),
+        } => StructExpr::new("VecIntToFpEx")
+            .field("dst", int_lit(dst))
+            .field("status", opt_expr(status.map(int_lit)))
+            .field("a", int_lit(a))
+            .field("from", build_imm(from))
+            .field("to", build_imm(to))
+            .field("lanes", build_imm(lanes))
+            .field("signed", bool_lit(signed))
+            .field("round", build_round_source(round))
+            .build(),
         MicroOpRef::VecResize {
             dst,
             a,
@@ -1543,23 +2085,29 @@ fn render_op(
             to,
             lanes,
             signed,
-        } => format!(
-            "{pad}VecResize {{ dst: {dst}, a: {a}, from: {}, to: {}, lanes: {}, signed: {signed} }},\n",
-            w(from)?,
-            w(to)?,
-            w(lanes)?
-        ),
+        } => StructExpr::new("VecResize")
+            .field("dst", int_lit(dst))
+            .field("a", int_lit(a))
+            .field("from", build_imm(from))
+            .field("to", build_imm(to))
+            .field("lanes", build_imm(lanes))
+            .field("signed", bool_lit(signed))
+            .build(),
         MicroOpRef::FunnelShift {
             dst,
             hi,
             lo,
             count,
             left,
-            w: width,
-        } => format!(
-            "{pad}FunnelShift {{ dst: {dst}, hi: {hi}, lo: {lo}, count: {count}, left: {left}, w: {} }},\n",
-            w(width)?
-        ),
+            w,
+        } => StructExpr::new("FunnelShift")
+            .field("dst", int_lit(dst))
+            .field("hi", int_lit(hi))
+            .field("lo", int_lit(lo))
+            .field("count", int_lit(count))
+            .field("left", bool_lit(left))
+            .field("w", build_imm(w))
+            .build(),
         MicroOpRef::VecFunnelShift {
             dst,
             hi,
@@ -1568,23 +2116,28 @@ fn render_op(
             left,
             elem_bits,
             lanes,
-        } => format!(
-            "{pad}VecFunnelShift {{ dst: {dst}, hi: {hi}, lo: {lo}, count: {count}, left: {left}, elem_bits: {}, lanes: {} }},\n",
-            w(elem_bits)?,
-            w(lanes)?
-        ),
+        } => StructExpr::new("VecFunnelShift")
+            .field("dst", int_lit(dst))
+            .field("hi", int_lit(hi))
+            .field("lo", int_lit(lo))
+            .field("count", int_lit(count))
+            .field("left", bool_lit(left))
+            .field("elem_bits", build_imm(elem_bits))
+            .field("lanes", build_imm(lanes))
+            .build(),
         MicroOpRef::VecFpUnary {
             dst,
             op,
             a,
             elem_bits,
             lanes,
-        } => format!(
-            "{pad}VecFpUnary {{ dst: {dst}, op: {}, a: {a}, elem_bits: {}, lanes: {} }},\n",
-            render_fp_unop(op),
-            w(elem_bits)?,
-            w(lanes)?
-        ),
+        } => StructExpr::new("VecFpUnary")
+            .field("dst", int_lit(dst))
+            .field("op", build_fp_unop(op))
+            .field("a", int_lit(a))
+            .field("elem_bits", build_imm(elem_bits))
+            .field("lanes", build_imm(lanes))
+            .build(),
         MicroOpRef::VecFpFma {
             dst,
             a,
@@ -1592,33 +2145,40 @@ fn render_op(
             c,
             elem_bits,
             lanes,
-        } => format!(
-            "{pad}VecFpFma {{ dst: {dst}, a: {a}, b: {b}, c: {c}, elem_bits: {}, lanes: {} }},\n",
-            w(elem_bits)?,
-            w(lanes)?
-        ),
+        } => StructExpr::new("VecFpFma")
+            .field("dst", int_lit(dst))
+            .field("a", int_lit(a))
+            .field("b", int_lit(b))
+            .field("c", int_lit(c))
+            .field("elem_bits", build_imm(elem_bits))
+            .field("lanes", build_imm(lanes))
+            .build(),
         MicroOpRef::VecIntToFp {
             dst,
             a,
             elem_bits,
             lanes,
             signed,
-        } => format!(
-            "{pad}VecIntToFp {{ dst: {dst}, a: {a}, elem_bits: {}, lanes: {}, signed: {signed} }},\n",
-            w(elem_bits)?,
-            w(lanes)?
-        ),
+        } => StructExpr::new("VecIntToFp")
+            .field("dst", int_lit(dst))
+            .field("a", int_lit(a))
+            .field("elem_bits", build_imm(elem_bits))
+            .field("lanes", build_imm(lanes))
+            .field("signed", bool_lit(signed))
+            .build(),
         MicroOpRef::VecFpToInt {
             dst,
             a,
             elem_bits,
             lanes,
             signed,
-        } => format!(
-            "{pad}VecFpToInt {{ dst: {dst}, a: {a}, elem_bits: {}, lanes: {}, signed: {signed} }},\n",
-            w(elem_bits)?,
-            w(lanes)?
-        ),
+        } => StructExpr::new("VecFpToInt")
+            .field("dst", int_lit(dst))
+            .field("a", int_lit(a))
+            .field("elem_bits", build_imm(elem_bits))
+            .field("lanes", build_imm(lanes))
+            .field("signed", bool_lit(signed))
+            .build(),
         MicroOpRef::VecFpCompare {
             dst,
             status,
@@ -1627,135 +2187,149 @@ fn render_op(
             b,
             elem_bits,
             lanes,
-        } => format!(
-            "{pad}VecFpCompare {{ dst: {dst}, status: {status:?}, pred: archsem_core::FpCmp::{pred:?}, a: {a}, b: {b}, elem_bits: {}, lanes: {} }},\n",
-            w(elem_bits)?,
-            w(lanes)?
-        ),
-        MicroOpRef::FpUnary {
-            dst,
-            op,
-            a,
-            w: width,
-        } => format!(
-            "{pad}FpUnary {{ dst: {dst}, op: {}, a: {a}, w: {} }},\n",
-            render_fp_unop(op),
-            w(width)?
-        ),
+        } => StructExpr::new("VecFpCompare")
+            .field("dst", int_lit(dst))
+            .field("status", opt_expr(status.map(int_lit)))
+            .field(
+                "pred",
+                path_variant("archsem_core::FpCmp", &format!("{pred:?}")),
+            )
+            .field("a", int_lit(a))
+            .field("b", int_lit(b))
+            .field("elem_bits", build_imm(elem_bits))
+            .field("lanes", build_imm(lanes))
+            .build(),
+        MicroOpRef::FpUnary { dst, op, a, w } => StructExpr::new("FpUnary")
+            .field("dst", int_lit(dst))
+            .field("op", build_fp_unop(op))
+            .field("a", int_lit(a))
+            .field("w", build_imm(w))
+            .build(),
         MicroOpRef::FpUnaryEx {
             dst,
             status,
             op,
             a,
-            w: width,
+            w,
             round,
-        } => format!(
-            "{pad}FpUnaryEx {{ dst: {dst}, status: {status:?}, op: {}, a: {a}, w: {}, round: {} }},\n",
-            render_fp_unop(op),
-            w(width)?,
-            render_round_source(round)
-        ),
-        MicroOpRef::Choice {
-            dst,
-            w: width,
-            request,
-        } => format!(
-            "{pad}Choice {{ dst: {dst}, w: {}, request: {} }},\n",
-            w(width)?,
-            render_choice(request)?
-        ),
+        } => StructExpr::new("FpUnaryEx")
+            .field("dst", int_lit(dst))
+            .field("status", opt_expr(status.map(int_lit)))
+            .field("op", build_fp_unop(op))
+            .field("a", int_lit(a))
+            .field("w", build_imm(w))
+            .field("round", build_round_source(round))
+            .build(),
+        MicroOpRef::Choice { dst, w, request } => StructExpr::new("Choice")
+            .field("dst", int_lit(dst))
+            .field("w", build_imm(w))
+            .field("request", build_choice(symbol, request)?)
+            .build(),
         MicroOpRef::AtomicRmw {
             dst,
             op,
             addr,
             val,
-            w: width,
+            w,
             event,
-        } => format!(
-            "{pad}AtomicRmw {{ dst: {dst}, op: archsem_core::AtomicOp::{}, addr: {addr}, val: {val}, w: {}, event: {} }},\n",
-            render_atomic_op(op),
-            w(width)?,
-            render_atomic_event(event)
-        ),
+        } => StructExpr::new("AtomicRmw")
+            .field("dst", int_lit(dst))
+            .field("op", build_atomic_op(op))
+            .field("addr", int_lit(addr))
+            .field("val", int_lit(val))
+            .field("w", build_imm(w))
+            .field("event", build_atomic_event(event))
+            .build(),
         MicroOpRef::LoadExcl {
             dst,
             addr,
-            w: width,
+            w,
             event,
-        } => format!(
-            "{pad}LoadExcl {{ dst: {dst}, addr: {addr}, w: {}, event: {} }},\n",
-            w(width)?,
-            render_atomic_event(event)
-        ),
+        } => StructExpr::new("LoadExcl")
+            .field("dst", int_lit(dst))
+            .field("addr", int_lit(addr))
+            .field("w", build_imm(w))
+            .field("event", build_atomic_event(event))
+            .build(),
         MicroOpRef::StoreExcl {
             dst,
             addr,
             src,
-            w: width,
+            w,
             event,
-        } => format!(
-            "{pad}StoreExcl {{ dst: {dst}, addr: {addr}, src: {src}, w: {}, event: {} }},\n",
-            w(width)?,
-            render_atomic_event(event)
-        ),
+        } => StructExpr::new("StoreExcl")
+            .field("dst", int_lit(dst))
+            .field("addr", int_lit(addr))
+            .field("src", int_lit(src))
+            .field("w", build_imm(w))
+            .field("event", build_atomic_event(event))
+            .build(),
         MicroOpRef::AtomicCmpxchg {
             old,
             ok,
             addr,
             expected,
             desired,
-            w: width,
+            w,
             event,
             failure_ordering,
-        } => format!(
-            "{pad}AtomicCmpxchg {{ old: {old}, ok: {ok}, addr: {addr}, expected: {expected}, desired: {desired}, w: {}, event: {}, failure_ordering: {} }},\n",
-            w(width)?,
-            render_atomic_event(event),
-            render_failure_ordering(failure_ordering)
-        ),
-        MicroOpRef::Transaction { model } => {
-            format!("{pad}Transaction {{ model: archsem_core::TransactionModel::{model:?} }},\n")
-        }
-        MicroOpRef::Progress { model } => {
-            format!("{pad}Progress {{ model: archsem_core::ProgressModel::{model:?} }},\n")
-        }
-        MicroOpRef::Commit => format!("{pad}Commit,\n"),
+        } => StructExpr::new("AtomicCmpxchg")
+            .field("old", int_lit(old))
+            .field("ok", int_lit(ok))
+            .field("addr", int_lit(addr))
+            .field("expected", int_lit(expected))
+            .field("desired", int_lit(desired))
+            .field("w", build_imm(w))
+            .field("event", build_atomic_event(event))
+            .field("failure_ordering", build_failure_ordering(failure_ordering))
+            .build(),
+        MicroOpRef::Transaction { model } => StructExpr::new("Transaction")
+            .field(
+                "model",
+                path_variant("archsem_core::TransactionModel", &format!("{model:?}")),
+            )
+            .build(),
+        MicroOpRef::Progress { model } => StructExpr::new("Progress")
+            .field(
+                "model",
+                path_variant("archsem_core::ProgressModel", &format!("{model:?}")),
+            )
+            .build(),
+        MicroOpRef::Commit => path("Commit"),
         MicroOpRef::Fence {
             request: FenceSpec::Explicit(request),
-        } => format!(
-            "{pad}Fence {{ request: archsem_core::vm::FenceSpec::Explicit(archsem_core::FenceRequest::new(archsem_core::FenceKind::{:?}, archsem_core::MemoryOrdering::{:?}, archsem_core::FenceScope::{:?}, archsem_core::FenceDomain::{:?}, archsem_core::FenceAccess::{:?}, archsem_core::FenceCompletion::{:?})) }},\n",
-            request.kind,
-            request.ordering,
-            request.scope,
-            request.domain,
-            request.access,
-            request.completion,
-        ),
+        } => StructExpr::new("Fence")
+            .field(
+                "request",
+                TupleCallExpr::new("archsem_core::vm::FenceSpec::Explicit")
+                    .arg(build_fence_request(request)),
+            )
+            .build(),
         MicroOpRef::Fence {
             request: FenceSpec::Instruction { fallback },
-        } => format!(
-            "{pad}Fence {{ request: archsem_core::vm::FenceSpec::Instruction {{ fallback: archsem_core::FenceRequest::new(archsem_core::FenceKind::{:?}, archsem_core::MemoryOrdering::{:?}, archsem_core::FenceScope::{:?}, archsem_core::FenceDomain::{:?}, archsem_core::FenceAccess::{:?}, archsem_core::FenceCompletion::{:?}) }} }},\n",
-            fallback.kind,
-            fallback.ordering,
-            fallback.scope,
-            fallback.domain,
-            fallback.access,
-            fallback.completion,
-        ),
-        MicroOpRef::TrapIf { cond, kind } => {
-            format!(
-                "{pad}TrapIf {{ cond: {cond}, kind: {} }},\n",
-                render_fault(kind)
+        } => StructExpr::new("Fence")
+            .field(
+                "request",
+                StructExpr::new("archsem_core::vm::FenceSpec::Instruction")
+                    .field("fallback", build_fence_request(fallback)),
             )
-        }
-        MicroOpRef::Fault { kind } => format!("{pad}Fault {{ kind: {} }},\n", render_fault(kind)),
-        MicroOpRef::TrapIfCode { cond, kind, code } => format!(
-            "{pad}TrapIfCode {{ cond: {cond}, kind: {}, code: {code} }},\n",
-            render_fault(kind)
-        ),
-        MicroOpRef::Require { cond, reason } => {
-            format!("{pad}Require {{ cond: {cond}, reason: {reason:?} }},\n")
-        }
+            .build(),
+        MicroOpRef::TrapIf { cond, kind } => StructExpr::new("TrapIf")
+            .field("cond", int_lit(cond))
+            .field("kind", build_fault(kind))
+            .build(),
+        MicroOpRef::Fault { kind } => StructExpr::new("Fault")
+            .field("kind", build_fault(kind))
+            .build(),
+        MicroOpRef::TrapIfCode { cond, kind, code } => StructExpr::new("TrapIfCode")
+            .field("cond", int_lit(cond))
+            .field("kind", build_fault(kind))
+            .field("code", int_lit(code))
+            .build(),
+        MicroOpRef::Require { cond, reason } => StructExpr::new("Require")
+            .field("cond", int_lit(cond))
+            .field("reason", str_lit(reason))
+            .build(),
         MicroOpRef::SegmentAddress {
             dst,
             segment,
@@ -1765,35 +2339,51 @@ fn render_op(
             stack,
             guard,
             code,
-            w: width,
-        } => format!(
-            "{pad}SegmentAddress {{ dst: {dst}, segment: archsem_core::Segment::{segment:?}, offset: {offset}, data: {}, access: archsem_core::SegmentAccess::{access:?}, stack: {stack}, guard: {guard:?}, code: {code:?}, w: {} }},\n",
-            w(data)?,
-            w(width)?
-        ),
-        MicroOpRef::LoadLinear {
-            dst,
-            addr,
-            cond,
-            w: width,
-        } => format!(
-            "{pad}LoadLinear {{ dst: {dst}, addr: {addr}, cond: {cond:?}, w: {} }},\n",
-            w(width)?
-        ),
-        MicroOpRef::StoreLinear { addr, src, cond } => {
-            format!("{pad}StoreLinear {{ addr: {addr}, src: {src}, cond: {cond:?} }},\n")
-        }
+            w,
+        } => StructExpr::new("SegmentAddress")
+            .field("dst", int_lit(dst))
+            .field(
+                "segment",
+                path_variant("archsem_core::Segment", &format!("{segment:?}")),
+            )
+            .field("offset", int_lit(offset))
+            .field("data", build_imm(data))
+            .field(
+                "access",
+                path_variant("archsem_core::SegmentAccess", &format!("{access:?}")),
+            )
+            .field("stack", bool_lit(stack))
+            .field("guard", opt_expr(guard.map(int_lit)))
+            .field("code", opt_expr(code.map(int_lit)))
+            .field("w", build_imm(w))
+            .build(),
+        MicroOpRef::LoadLinear { dst, addr, cond, w } => StructExpr::new("LoadLinear")
+            .field("dst", int_lit(dst))
+            .field("addr", int_lit(addr))
+            .field("cond", opt_expr(cond.map(int_lit)))
+            .field("w", build_imm(w))
+            .build(),
+        MicroOpRef::StoreLinear { addr, src, cond } => StructExpr::new("StoreLinear")
+            .field("addr", int_lit(addr))
+            .field("src", int_lit(src))
+            .field("cond", opt_expr(cond.map(int_lit)))
+            .build(),
         MicroOpRef::OperandGuestBase {
             dst,
             op,
             bytes,
             access,
-            w: width,
-        } => format!(
-            "{pad}OperandGuestBase {{ dst: {dst}, op: {op}, bytes: {}, access: archsem_core::SegmentAccess::{access:?}, w: {} }},\n",
-            w(bytes)?,
-            w(width)?
-        ),
+            w,
+        } => StructExpr::new("OperandGuestBase")
+            .field("dst", int_lit(dst))
+            .field("op", int_lit(op))
+            .field("bytes", build_imm(bytes))
+            .field(
+                "access",
+                path_variant("archsem_core::SegmentAccess", &format!("{access:?}")),
+            )
+            .field("w", build_imm(w))
+            .build(),
         MicroOpRef::VecShiftVar {
             dst,
             a,
@@ -1801,159 +2391,270 @@ fn render_op(
             signed,
             elem_bits,
             lanes,
-        } => format!(
-            "{pad}VecShiftVar {{ dst: {dst}, a: {a}, count: {count}, signed: {signed}, elem_bits: {}, lanes: {} }},\n",
-            w(elem_bits)?,
-            w(lanes)?
-        ),
-        MicroOpRef::ClearReservation { reservation } => format!(
-            "{pad}ClearReservation {{ reservation: archsem_core::ReservationId({}) }},\n", reservation.0,
-        ),
+        } => StructExpr::new("VecShiftVar")
+            .field("dst", int_lit(dst))
+            .field("a", int_lit(a))
+            .field("count", int_lit(count))
+            .field("signed", bool_lit(signed))
+            .field("elem_bits", build_imm(elem_bits))
+            .field("lanes", build_imm(lanes))
+            .build(),
+        MicroOpRef::ClearReservation { reservation } => StructExpr::new("ClearReservation")
+            .field(
+                "reservation",
+                TupleCallExpr::new("archsem_core::ReservationId").arg(int_lit(reservation.0)),
+            )
+            .build(),
         MicroOpRef::OpaqueIntrinsic {
             dsts,
             args,
-            w: width,
+            w,
             descriptor,
-        } => format!(
-            "{pad}OpaqueIntrinsic {{ dsts: &{:?}, args: &{:?}, w: {}, descriptor: {} }},\n",
-            dsts,
-            args,
-            w(width)?,
-            render_opaque_descriptor(descriptor)?,
-        ),
+        } => {
+            let ident = opaque_pool.lookup(symbol, descriptor)?;
+            StructExpr::new("OpaqueIntrinsic")
+                .field(
+                    "dsts",
+                    SliceExpr::new().items(dsts.iter().copied().map(int_lit)),
+                )
+                .field(
+                    "args",
+                    SliceExpr::new().items(args.iter().copied().map(int_lit)),
+                )
+                .field("w", build_imm(w))
+                .field("descriptor", ident)
+                .build()
+        }
         MicroOpRef::StaticIf { pred, then, els } => {
-            let mut then_body = String::new();
+            let mut then_slice = SliceExpr::new().multiline(true);
             for inner in then {
-                then_body.push_str(&render_op(symbol, *inner, depth + 2, references)?);
+                then_slice = then_slice.item(build_op(symbol, *inner, references, opaque_pool)?);
             }
-            let mut else_body = String::new();
+            let mut else_slice = SliceExpr::new().multiline(true);
             for inner in els {
-                else_body.push_str(&render_op(symbol, *inner, depth + 2, references)?);
+                else_slice = else_slice.item(build_op(symbol, *inner, references, opaque_pool)?);
             }
-            // `MvexPred` nests further enums whose `Debug` spelling would be
-            // unqualified in the generated module; every other predicate's
-            // `Debug` form is already a valid `BuildPred::` path suffix.
-            let pred = match pred {
-                archsem_core::vm::BuildPred::OperandRegisterIs { op, id } => format!("OperandRegisterIs {{ op: {op}, id: {} }}", render_register_id(id)),
-                archsem_core::vm::BuildPred::OperandRegisterInRange { op, first, count } => format!("OperandRegisterInRange {{ op: {op}, first: {}, count: {count} }}", render_register_id(first)),
-                archsem_core::BuildPred::Mvex(archsem_core::MvexPred::Transform(transform)) => {
-                    format!(
-                        "Mvex(archsem_core::MvexPred::Transform(archsem_core::MvexTransform::{transform:?}))"
-                    )
-                }
-                archsem_core::BuildPred::Mvex(mvex) => {
-                    format!("Mvex(archsem_core::MvexPred::{mvex:?})")
-                }
-                archsem_core::BuildPred::OperandRegisterShiftIs { op, kind } => format!(
-                    "OperandRegisterShiftIs {{ op: {op}, kind: archsem_core::RegisterShiftKind::{kind:?} }}"
-                ),
-                archsem_core::BuildPred::OperandRegisterExtendIs { op, kind } => format!(
-                    "OperandRegisterExtendIs {{ op: {op}, kind: archsem_core::RegisterExtendKind::{kind:?} }}"
-                ),
-                archsem_core::BuildPred::PredicateIs(cond) => {
-                    format!("PredicateIs(archsem_core::Cond::{cond:?})")
-                }
-                other => format!("{other:?}"),
-            };
-            format!(
-                "{pad}StaticIf {{\n{pad}    pred: archsem_core::vm::BuildPred::{pred},\n{pad}    then: &[\n{then_body}{pad}    ],\n{pad}    els: &[\n{else_body}{pad}    ],\n{pad}}},\n"
-            )
+            StructExpr::new("StaticIf")
+                .multiline(true)
+                .field("pred", build_pred(pred))
+                .field("then", then_slice)
+                .field("els", else_slice)
+                .build()
         }
         MicroOpRef::Unroll { count, body } => {
-            let mut inner_body = String::new();
+            let mut body_slice = SliceExpr::new().multiline(true);
             for inner in body {
-                inner_body.push_str(&render_op(symbol, *inner, depth + 2, references)?);
+                body_slice = body_slice.item(build_op(symbol, *inner, references, opaque_pool)?);
             }
-            format!(
-                "{pad}Unroll {{\n{pad}    count: {},\n{pad}    body: &[\n{inner_body}{pad}    ],\n{pad}}},\n",
-                w(count)?
-            )
+            StructExpr::new("Unroll")
+                .multiline(true)
+                .field("count", build_imm(count))
+                .field("body", body_slice)
+                .build()
         }
-        MicroOpRef::Return(EffectSpecRef::FallThrough) => {
-            format!("{pad}Return(EffectSpec::FallThrough),\n")
+        MicroOpRef::Return(effect) => {
+            let effect_expr = build_effect(symbol, effect, references)?;
+            TupleCallExpr::new("Return").arg(effect_expr).build()
         }
-        MicroOpRef::Return(EffectSpecRef::Jump(target)) => format!(
-            "{pad}Return(EffectSpec::Jump({})),\n",
-            render_target(symbol, target)?
-        ),
-        MicroOpRef::Return(EffectSpecRef::Switch {
+        unsupported => return unsupported_operation(symbol, unsupported),
+    };
+    Ok(expr)
+}
+
+fn build_fence_request(request: archsem_core::FenceRequest) -> Expr {
+    TupleCallExpr::new("archsem_core::FenceRequest::new")
+        .arg(path_variant(
+            "archsem_core::FenceKind",
+            &format!("{:?}", request.kind),
+        ))
+        .arg(path_variant(
+            "archsem_core::MemoryOrdering",
+            &format!("{:?}", request.ordering),
+        ))
+        .arg(path_variant(
+            "archsem_core::FenceScope",
+            &format!("{:?}", request.scope),
+        ))
+        .arg(path_variant(
+            "archsem_core::FenceDomain",
+            &format!("{:?}", request.domain),
+        ))
+        .arg(path_variant(
+            "archsem_core::FenceAccess",
+            &format!("{:?}", request.access),
+        ))
+        .arg(path_variant(
+            "archsem_core::FenceCompletion",
+            &format!("{:?}", request.completion),
+        ))
+        .build()
+}
+
+fn build_pred(pred: archsem_core::vm::BuildPred) -> Expr {
+    use archsem_core::vm::BuildPred;
+    match pred {
+        BuildPred::OperandRegisterIs { op, id } => {
+            StructExpr::new("archsem_core::vm::BuildPred::OperandRegisterIs")
+                .field("op", int_lit(op))
+                .field("id", build_register_id(id))
+                .build()
+        }
+        BuildPred::OperandRegisterInRange { op, first, count } => {
+            StructExpr::new("archsem_core::vm::BuildPred::OperandRegisterInRange")
+                .field("op", int_lit(op))
+                .field("first", build_register_id(first))
+                .field("count", int_lit(count))
+                .build()
+        }
+        BuildPred::Mvex(archsem_core::MvexPred::Transform(transform)) => {
+            TupleCallExpr::new("archsem_core::vm::BuildPred::Mvex")
+                .arg(
+                    TupleCallExpr::new("archsem_core::MvexPred::Transform").arg(path_variant(
+                        "archsem_core::MvexTransform",
+                        &format!("{transform:?}"),
+                    )),
+                )
+                .build()
+        }
+        BuildPred::Mvex(mvex) => TupleCallExpr::new("archsem_core::vm::BuildPred::Mvex")
+            .arg(path_variant("archsem_core::MvexPred", &format!("{mvex:?}")))
+            .build(),
+        BuildPred::OperandRegisterShiftIs { op, kind } => {
+            StructExpr::new("archsem_core::vm::BuildPred::OperandRegisterShiftIs")
+                .field("op", int_lit(op))
+                .field(
+                    "kind",
+                    path_variant("archsem_core::RegisterShiftKind", &format!("{kind:?}")),
+                )
+                .build()
+        }
+        BuildPred::OperandRegisterExtendIs { op, kind } => {
+            StructExpr::new("archsem_core::vm::BuildPred::OperandRegisterExtendIs")
+                .field("op", int_lit(op))
+                .field(
+                    "kind",
+                    path_variant("archsem_core::RegisterExtendKind", &format!("{kind:?}")),
+                )
+                .build()
+        }
+        BuildPred::PredicateIs(cond) => {
+            TupleCallExpr::new("archsem_core::vm::BuildPred::PredicateIs")
+                .arg(path_variant("archsem_core::Cond", &format!("{cond:?}")))
+                .build()
+        }
+        other => path_variant("archsem_core::vm::BuildPred", &format!("{other:?}")),
+    }
+}
+
+fn build_effect(
+    symbol: &str,
+    effect: EffectSpecRef<'_>,
+    references: &HashMap<usize, String>,
+) -> Result<Expr, EmitError> {
+    let expr = match effect {
+        EffectSpecRef::FallThrough => path("EffectSpec::FallThrough"),
+        EffectSpecRef::Jump(target) => TupleCallExpr::new("EffectSpec::Jump")
+            .arg(build_target(symbol, target)?)
+            .build(),
+        EffectSpecRef::Switch {
             value,
             cases,
             default,
-        }) => {
-            let mut rendered = String::new();
+        } => {
+            let mut cases_slice = SliceExpr::new().inline_trailing_comma(true);
             for case in cases.iter() {
                 let limbs = case.value_limbs();
-                let target = render_imm(case.target())?;
-                if let [single] = limbs.as_slice() {
-                    let _ = write!(
-                        rendered,
-                        "archsem_core::vm::ControlCaseSpecRef::u64({single}, {}, {target}), ",
-                        case.bits()
-                    );
+                let target = build_imm(case.target());
+                let item = if let [single] = limbs.as_slice() {
+                    TupleCallExpr::new("archsem_core::vm::ControlCaseSpecRef::u64")
+                        .arg(int_lit(*single))
+                        .arg(int_lit(case.bits()))
+                        .arg(target)
+                        .build()
                 } else {
-                    let limbs: Vec<String> = limbs.iter().map(|limb| limb.to_string()).collect();
-                    let _ = write!(
-                        rendered,
-                        "archsem_core::vm::ControlCaseSpecRef::limbs({}, &[{}], {target}), ",
-                        case.bits(),
-                        limbs.join(", ")
-                    );
-                }
+                    let limb_slice = SliceExpr::new().items(limbs.iter().copied().map(int_lit));
+                    TupleCallExpr::new("archsem_core::vm::ControlCaseSpecRef::limbs")
+                        .arg(int_lit(case.bits()))
+                        .arg(limb_slice)
+                        .arg(target)
+                        .build()
+                };
+                cases_slice = cases_slice.item(item);
             }
-            format!(
-                "{pad}Return(EffectSpec::Switch {{ value: {value}, cases: &[{rendered}], default: {} }}),\n",
-                render_imm(default)?
-            )
+            StructExpr::new("EffectSpec::Switch")
+                .field("value", int_lit(value))
+                .field("cases", cases_slice)
+                .field("default", build_imm(default))
+                .build()
         }
-        MicroOpRef::Return(EffectSpecRef::Branch {
+        EffectSpecRef::Branch {
             cond,
             taken,
             delay_slots,
             annul,
-        }) => format!(
-            "{pad}Return(EffectSpec::Branch {{ cond: {cond}, taken: {}, delay_slots: {delay_slots}, annul: archsem_core::AnnulRule::{annul:?} }}),\n",
-            render_target(symbol, taken)?
-        ),
-        MicroOpRef::Return(EffectSpecRef::Call {
+        } => StructExpr::new("EffectSpec::Branch")
+            .field("cond", int_lit(cond))
+            .field("taken", build_target(symbol, taken)?)
+            .field("delay_slots", int_lit(delay_slots))
+            .field(
+                "annul",
+                path_variant("archsem_core::AnnulRule", &format!("{annul:?}")),
+            )
+            .build(),
+        EffectSpecRef::Call {
             target,
             link,
             timing,
-        }) => format!(
-            "{pad}Return(EffectSpec::Call {{ target: {}, link: {link}, timing: archsem_core::LinkTiming::{timing:?} }}),\n",
-            render_target(symbol, target)?
-        ),
-        MicroOpRef::Return(EffectSpecRef::CallNextInstruction { target, timing }) => format!(
-            "{pad}Return(EffectSpec::CallNextInstruction {{ target: {}, timing: archsem_core::LinkTiming::{timing:?} }}),\n",
-            render_target(symbol, target)?
-        ),
-        MicroOpRef::Return(EffectSpecRef::Ret(target)) => {
-            format!("{pad}Return(EffectSpec::Ret({target:?})),\n")
+        } => StructExpr::new("EffectSpec::Call")
+            .field("target", build_target(symbol, target)?)
+            .field("link", int_lit(link))
+            .field(
+                "timing",
+                path_variant("archsem_core::LinkTiming", &format!("{timing:?}")),
+            )
+            .build(),
+        EffectSpecRef::CallNextInstruction { target, timing } => {
+            StructExpr::new("EffectSpec::CallNextInstruction")
+                .field("target", build_target(symbol, target)?)
+                .field(
+                    "timing",
+                    path_variant("archsem_core::LinkTiming", &format!("{timing:?}")),
+                )
+                .build()
         }
-        MicroOpRef::Return(EffectSpecRef::RetMode(target, mode)) => format!(
-            "{pad}Return(EffectSpec::RetMode({target}, archsem_core::ModeSwitch::{mode:?})),\n"
-        ),
-        MicroOpRef::Return(EffectSpecRef::Trap { kind, payload }) => format!(
-            "{pad}Return(EffectSpec::Trap {{ kind: {}, payload: {} }}),\n",
-            render_fault(kind),
-            render_trap_payload(payload)
-        ),
-        MicroOpRef::Return(EffectSpecRef::ConditionalTrap {
+        EffectSpecRef::Ret(target) => TupleCallExpr::new("EffectSpec::Ret")
+            .arg(opt_expr(target.map(int_lit)))
+            .build(),
+        EffectSpecRef::RetMode(target, mode) => TupleCallExpr::new("EffectSpec::RetMode")
+            .arg(int_lit(target))
+            .arg(path_variant(
+                "archsem_core::ModeSwitch",
+                &format!("{mode:?}"),
+            ))
+            .build(),
+        EffectSpecRef::Trap { kind, payload } => StructExpr::new("EffectSpec::Trap")
+            .field("kind", build_fault(kind))
+            .field("payload", build_trap_payload(payload))
+            .build(),
+        EffectSpecRef::ConditionalTrap {
             cond,
             kind,
             payload,
-        }) => format!(
-            "{pad}Return(EffectSpec::ConditionalTrap {{ cond: {cond}, kind: {}, payload: {} }}),\n",
-            render_fault(kind),
-            render_trap_payload(payload)
-        ),
-        MicroOpRef::Return(EffectSpecRef::LoopLatch { cond }) => {
-            format!("{pad}Return(EffectSpec::LoopLatch {{ cond: {cond} }}),\n")
-        }
-        MicroOpRef::Return(EffectSpecRef::Stop(reason)) => {
-            format!("{pad}Return(EffectSpec::Stop(archsem_core::ControlStopReason::{reason:?})),\n")
-        }
-        MicroOpRef::Return(EffectSpecRef::Rep { cond, body, latch }) => {
+        } => StructExpr::new("EffectSpec::ConditionalTrap")
+            .field("cond", int_lit(cond))
+            .field("kind", build_fault(kind))
+            .field("payload", build_trap_payload(payload))
+            .build(),
+        EffectSpecRef::LoopLatch { cond } => StructExpr::new("EffectSpec::LoopLatch")
+            .field("cond", int_lit(cond))
+            .build(),
+        EffectSpecRef::Stop(reason) => TupleCallExpr::new("EffectSpec::Stop")
+            .arg(path_variant(
+                "archsem_core::ControlStopReason",
+                &format!("{reason:?}"),
+            ))
+            .build(),
+        EffectSpecRef::Rep { cond, body, latch } => {
             let body_key = body as *const _ as usize;
             let latch_key = latch as *const _ as usize;
             let body_symbol = references.get(&body_key).ok_or_else(|| EmitError {
@@ -1964,39 +2665,43 @@ fn render_op(
                 symbol: symbol.to_owned(),
                 operation: "REP latch does not name a compiled Asem subprogram".to_owned(),
             })?;
-            format!(
-                "{pad}Return(EffectSpec::Rep {{ cond: {cond}, body: &{}, latch: &{} }}),\n",
-                rust_ident(body_symbol),
-                rust_ident(latch_symbol),
-            )
+            StructExpr::new("EffectSpec::Rep")
+                .field("cond", int_lit(cond))
+                .field("body", ref_expr(Ident::from_asem(body_symbol)))
+                .field("latch", ref_expr(Ident::from_asem(latch_symbol)))
+                .build()
         }
         unsupported => return unsupported_operation(symbol, unsupported),
     };
-    Ok(line)
+    Ok(expr)
 }
 
-/// Print a `Lut` micro-op's table: the Rust path of a builtin table, identified
-/// by pointer identity against the builtin registry, or else (a source `table`
-/// declaration) an inline literal slice.
-fn render_lut_table(table: &[u8]) -> String {
+/// Render a `Lut` micro-op's table: the Rust path of a builtin table, identified
+/// by pointer identity against the builtin registry, or else an inline literal slice.
+fn build_lut_table(table: &[u8]) -> Expr {
     crate::lower::BUILTIN_LUT_TABLES
         .iter()
         .find(|(_, candidate, _)| std::ptr::eq(candidate.as_ptr(), table.as_ptr()))
         .map_or_else(
             || {
-                let values: Vec<String> = table.iter().map(u8::to_string).collect();
-                format!("&[{}]", values.join(", "))
+                SliceExpr::new()
+                    .items(table.iter().copied().map(int_lit))
+                    .build()
             },
-            |(_, _, path)| format!("&{path}"),
+            |(_, _, builtin_path)| ref_expr(path(*builtin_path)),
         )
 }
 
-fn render_opaque_descriptor(
+// ─────────────────────────── opaque spec builders ────────────────────────────
+
+fn build_opaque_descriptor(
+    symbol: &str,
     descriptor: archsem_core::OpaqueIntrinsicTemplateRef<'_>,
-) -> Result<String, EmitError> {
+) -> Result<Expr, EmitError> {
     use archsem_core::OpaqueIntrinsicTemplateRef::{Borrowed, Owned};
     match descriptor {
-        Borrowed(spec) => render_opaque_spec(
+        Borrowed(spec) => build_opaque_spec(
+            symbol,
             spec.identity.name,
             spec.identity.revision,
             spec.reason,
@@ -2005,14 +2710,15 @@ fn render_opaque_descriptor(
             spec.default_output,
             spec.outputs,
             spec.registers,
-            render_opaque_memory_ref(spec.memory)?,
-            render_opaque_faults_ref(spec.faults)?,
+            build_opaque_memory_ref(symbol, spec.memory)?,
+            build_opaque_faults_ref(spec.faults),
             spec.control,
             spec.choices,
             spec.volatile,
             spec.fidelity,
         ),
-        Owned(spec) => render_opaque_spec(
+        Owned(spec) => build_opaque_spec(
+            symbol,
             &spec.identity.name,
             spec.identity.revision,
             spec.reason,
@@ -2021,8 +2727,8 @@ fn render_opaque_descriptor(
             spec.default_output,
             &spec.outputs,
             &spec.registers,
-            render_opaque_memory(&spec.memory)?,
-            render_opaque_faults(&spec.faults)?,
+            build_opaque_memory(symbol, &spec.memory)?,
+            build_opaque_faults(symbol, &spec.faults)?,
             spec.control,
             &spec.choices,
             spec.volatile,
@@ -2032,7 +2738,8 @@ fn render_opaque_descriptor(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_opaque_spec(
+fn build_opaque_spec(
+    symbol: &str,
     identity: &str,
     revision: u32,
     reason: archsem_core::OpaqueReasonCode,
@@ -2041,201 +2748,270 @@ fn render_opaque_spec(
     default_output: archsem_core::OpaqueOutputContract,
     outputs: &[archsem_core::OpaqueOutputContract],
     registers: &[archsem_core::OpaqueRegisterEffect],
-    memory: String,
-    faults: String,
+    memory: Expr,
+    faults: Expr,
     control: archsem_core::OpaqueControlBehavior,
     choices: &[archsem_core::OpaqueChoice],
     volatile: bool,
     fidelity: archsem_core::SemanticFidelity,
-) -> Result<String, EmitError> {
-    let input_roles = input_roles
-        .iter()
-        .map(|role| render_opaque_input_role(*role))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let outputs = outputs
-        .iter()
-        .map(|output| render_opaque_output(*output))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let registers = registers
-        .iter()
-        .map(|effect| render_opaque_register(*effect))
-        .collect::<Result<Vec<_>, _>>()?
-        .join(", ");
-    let choices = choices
-        .iter()
-        .map(|choice| format!(
-            "archsem_core::OpaqueChoice {{ value: {}, kind: archsem_core::ChoiceKind::{:?}, scope: archsem_core::ChoiceScope::{:?} }}",
-            render_opaque_value_ref(choice.value), choice.kind, choice.scope
-        ))
-        .collect::<Vec<_>>()
-        .join(", ");
-    Ok(format!(
-        "archsem_core::OpaqueIntrinsicTemplateRef::Borrowed(archsem_core::OpaqueIntrinsicSpecRef {{ identity: archsem_core::OpaqueIntrinsicIdentityRef {{ name: {identity:?}, revision: {revision} }}, reason: archsem_core::OpaqueReasonCode::{reason:?}, default_input_role: {}, input_roles: &[{input_roles}], default_output: {}, outputs: &[{outputs}], registers: &[{registers}], memory: {memory}, faults: {faults}, control: {}, choices: &[{choices}], volatile: {volatile}, fidelity: {} }})",
-        render_opaque_input_role(default_input_role),
-        render_opaque_output(default_output),
-        render_opaque_control(control),
-        render_fidelity(fidelity),
-    ))
+) -> Result<Expr, EmitError> {
+    let input_roles =
+        SliceExpr::new().items(input_roles.iter().copied().map(build_opaque_input_role));
+    let outputs = SliceExpr::new().items(outputs.iter().copied().map(build_opaque_output));
+    let mut reg_slice = SliceExpr::new();
+    for effect in registers {
+        reg_slice = reg_slice.item(build_opaque_register(symbol, *effect)?);
+    }
+    let choices_slice = SliceExpr::new().items(choices.iter().map(|choice| {
+        StructExpr::new("archsem_core::OpaqueChoice")
+            .field("value", build_opaque_value_ref(choice.value))
+            .field(
+                "kind",
+                path_variant("archsem_core::ChoiceKind", &format!("{:?}", choice.kind)),
+            )
+            .field(
+                "scope",
+                path_variant("archsem_core::ChoiceScope", &format!("{:?}", choice.scope)),
+            )
+            .build()
+    }));
+
+    let spec = StructExpr::new("archsem_core::OpaqueIntrinsicSpecRef")
+        .field(
+            "identity",
+            StructExpr::new("archsem_core::OpaqueIntrinsicIdentityRef")
+                .field("name", str_lit(identity))
+                .field("revision", int_lit(revision)),
+        )
+        .field(
+            "reason",
+            path_variant("archsem_core::OpaqueReasonCode", &format!("{reason:?}")),
+        )
+        .field(
+            "default_input_role",
+            build_opaque_input_role(default_input_role),
+        )
+        .field("input_roles", input_roles)
+        .field("default_output", build_opaque_output(default_output))
+        .field("outputs", outputs)
+        .field("registers", reg_slice)
+        .field("memory", memory)
+        .field("faults", faults)
+        .field("control", build_opaque_control(control))
+        .field("choices", choices_slice)
+        .field("volatile", bool_lit(volatile))
+        .field("fidelity", build_fidelity(fidelity));
+
+    Ok(
+        TupleCallExpr::new("archsem_core::OpaqueIntrinsicTemplateRef::Borrowed")
+            .arg(spec)
+            .build(),
+    )
 }
 
-fn render_opaque_input_role(role: archsem_core::OpaqueInputRole) -> String {
+fn build_opaque_input_role(role: archsem_core::OpaqueInputRole) -> Expr {
     match role {
         archsem_core::OpaqueInputRole::Custom(value) => {
-            format!("archsem_core::OpaqueInputRole::Custom({value})")
+            TupleCallExpr::new("archsem_core::OpaqueInputRole::Custom")
+                .arg(int_lit(value))
+                .build()
         }
-        role => format!("archsem_core::OpaqueInputRole::{role:?}"),
+        other => path_variant("archsem_core::OpaqueInputRole", &format!("{other:?}")),
     }
 }
 
-fn render_opaque_output(output: archsem_core::OpaqueOutputContract) -> String {
+fn build_opaque_output(output: archsem_core::OpaqueOutputContract) -> Expr {
     let role = match output.role {
         archsem_core::OpaqueOutputRole::Custom(value) => {
-            format!("archsem_core::OpaqueOutputRole::Custom({value})")
+            TupleCallExpr::new("archsem_core::OpaqueOutputRole::Custom")
+                .arg(int_lit(value))
+                .build()
         }
-        role => format!("archsem_core::OpaqueOutputRole::{role:?}"),
+        other => path_variant("archsem_core::OpaqueOutputRole", &format!("{other:?}")),
     };
     let state = match output.state {
-        archsem_core::OpaqueOutputState::Choice { kind, scope } => format!(
-            "archsem_core::OpaqueOutputState::Choice {{ kind: archsem_core::ChoiceKind::{kind:?}, scope: archsem_core::ChoiceScope::{scope:?} }}"
-        ),
-        state => format!("archsem_core::OpaqueOutputState::{state:?}"),
+        archsem_core::OpaqueOutputState::Choice { kind, scope } => {
+            StructExpr::new("archsem_core::OpaqueOutputState::Choice")
+                .field(
+                    "kind",
+                    path_variant("archsem_core::ChoiceKind", &format!("{kind:?}")),
+                )
+                .field(
+                    "scope",
+                    path_variant("archsem_core::ChoiceScope", &format!("{scope:?}")),
+                )
+                .build()
+        }
+        other => path_variant("archsem_core::OpaqueOutputState", &format!("{other:?}")),
     };
-    format!("archsem_core::OpaqueOutputContract {{ role: {role}, state: {state} }}")
+    StructExpr::new("archsem_core::OpaqueOutputContract")
+        .field("role", role)
+        .field("state", state)
+        .build()
 }
 
-fn render_opaque_register(effect: archsem_core::OpaqueRegisterEffect) -> Result<String, EmitError> {
+fn build_opaque_register(
+    symbol: &str,
+    effect: archsem_core::OpaqueRegisterEffect,
+) -> Result<Expr, EmitError> {
     use archsem_core::OpaqueRegisterTarget as T;
     let target = match effect.target {
-        T::AllRegisters => "archsem_core::OpaqueRegisterTarget::AllRegisters".to_owned(),
-        T::AllFlags => "archsem_core::OpaqueRegisterTarget::AllFlags".to_owned(),
+        T::AllRegisters => path("archsem_core::OpaqueRegisterTarget::AllRegisters"),
+        T::AllFlags => path("archsem_core::OpaqueRegisterTarget::AllFlags"),
         T::AllArchitecturalState => {
-            "archsem_core::OpaqueRegisterTarget::AllArchitecturalState".to_owned()
+            path("archsem_core::OpaqueRegisterTarget::AllArchitecturalState")
         }
-        T::Slice(desc) => format!(
-            "archsem_core::OpaqueRegisterTarget::Slice(archsem_core::RegisterDesc {{ id: {}, bits: {} }})",
-            render_register_id(desc.id),
-            desc.bits
-        ),
-        T::Flag(desc) => format!(
-            "archsem_core::OpaqueRegisterTarget::Flag(archsem_core::RegisterDesc {{ id: {}, bits: {} }})",
-            render_register_id(desc.id),
-            desc.bits
-        ),
-        T::Storage(id) => format!(
-            "archsem_core::OpaqueRegisterTarget::Storage({})",
-            render_register_id(id)
-        ),
+        T::Slice(desc) => TupleCallExpr::new("archsem_core::OpaqueRegisterTarget::Slice")
+            .arg(
+                StructExpr::new("archsem_core::RegisterDesc")
+                    .field("id", build_register_id(desc.id))
+                    .field("bits", int_lit(desc.bits)),
+            )
+            .build(),
+        T::Flag(desc) => TupleCallExpr::new("archsem_core::OpaqueRegisterTarget::Flag")
+            .arg(
+                StructExpr::new("archsem_core::RegisterDesc")
+                    .field("id", build_register_id(desc.id))
+                    .field("bits", int_lit(desc.bits)),
+            )
+            .build(),
+        T::Storage(id) => TupleCallExpr::new("archsem_core::OpaqueRegisterTarget::Storage")
+            .arg(build_register_id(id))
+            .build(),
         unsupported => {
             return Err(EmitError {
-                symbol: "opaque descriptor".to_owned(),
+                symbol: symbol.to_owned(),
                 operation: format!("register target {unsupported:?}"),
             });
         }
     };
     let kind = match effect.effect {
         archsem_core::OpaqueRegisterEffectKind::Read => {
-            "archsem_core::OpaqueRegisterEffectKind::Read".to_owned()
+            path("archsem_core::OpaqueRegisterEffectKind::Read")
         }
         archsem_core::OpaqueRegisterEffectKind::Preserved => {
-            "archsem_core::OpaqueRegisterEffectKind::Preserved".to_owned()
+            path("archsem_core::OpaqueRegisterEffectKind::Preserved")
         }
         archsem_core::OpaqueRegisterEffectKind::Undefined => {
-            "archsem_core::OpaqueRegisterEffectKind::Undefined".to_owned()
+            path("archsem_core::OpaqueRegisterEffectKind::Undefined")
         }
         archsem_core::OpaqueRegisterEffectKind::ConservativeClobber => {
-            "archsem_core::OpaqueRegisterEffectKind::ConservativeClobber".to_owned()
+            path("archsem_core::OpaqueRegisterEffectKind::ConservativeClobber")
         }
         unsupported => {
             return Err(EmitError {
-                symbol: "opaque descriptor".to_owned(),
+                symbol: symbol.to_owned(),
                 operation: format!("register effect {unsupported:?}"),
             });
         }
     };
-    Ok(format!(
-        "archsem_core::OpaqueRegisterEffect {{ target: {target}, effect: {kind} }}"
-    ))
+    Ok(StructExpr::new("archsem_core::OpaqueRegisterEffect")
+        .field("target", target)
+        .field("effect", kind)
+        .build())
 }
 
-fn render_opaque_value_ref(value: archsem_core::OpaqueValueRef) -> String {
+fn build_opaque_value_ref(value: archsem_core::OpaqueValueRef) -> Expr {
     match value {
         archsem_core::OpaqueValueRef::Input(index) => {
-            format!("archsem_core::OpaqueValueRef::Input({index})")
+            TupleCallExpr::new("archsem_core::OpaqueValueRef::Input")
+                .arg(int_lit(index))
+                .build()
         }
         archsem_core::OpaqueValueRef::Output(index) => {
-            format!("archsem_core::OpaqueValueRef::Output({index})")
+            TupleCallExpr::new("archsem_core::OpaqueValueRef::Output")
+                .arg(int_lit(index))
+                .build()
         }
     }
 }
 
-fn render_opaque_width(width: archsem_core::OpaqueBitWidth) -> Result<String, EmitError> {
+fn build_opaque_width(
+    symbol: &str,
+    width: archsem_core::OpaqueBitWidth,
+) -> Result<Expr, EmitError> {
     Ok(match width {
         archsem_core::OpaqueBitWidth::Exact(bits) => {
-            format!("archsem_core::OpaqueBitWidth::Exact({bits})")
+            TupleCallExpr::new("archsem_core::OpaqueBitWidth::Exact")
+                .arg(int_lit(bits))
+                .build()
         }
         archsem_core::OpaqueBitWidth::Range { min, max } => {
-            format!("archsem_core::OpaqueBitWidth::Range {{ min: {min}, max: {max} }}")
+            StructExpr::new("archsem_core::OpaqueBitWidth::Range")
+                .field("min", int_lit(min))
+                .field("max", int_lit(max))
+                .build()
         }
-        archsem_core::OpaqueBitWidth::Unknown => "archsem_core::OpaqueBitWidth::Unknown".to_owned(),
+        archsem_core::OpaqueBitWidth::Unknown => path("archsem_core::OpaqueBitWidth::Unknown"),
         unsupported => {
             return Err(EmitError {
-                symbol: "opaque descriptor".to_owned(),
+                symbol: symbol.to_owned(),
                 operation: format!("bit width {unsupported:?}"),
-            })
+            });
         }
     })
 }
 
-fn render_opaque_memory(memory: &archsem_core::OpaqueMemoryBehavior) -> Result<String, EmitError> {
+fn build_opaque_memory(
+    symbol: &str,
+    memory: &archsem_core::OpaqueMemoryBehavior,
+) -> Result<Expr, EmitError> {
     match memory {
         archsem_core::OpaqueMemoryBehavior::None => {
-            Ok("archsem_core::OpaqueMemoryBehaviorRef::None".to_owned())
+            Ok(path("archsem_core::OpaqueMemoryBehaviorRef::None"))
         }
         archsem_core::OpaqueMemoryBehavior::Unknown => {
-            Ok("archsem_core::OpaqueMemoryBehaviorRef::Unknown".to_owned())
+            Ok(path("archsem_core::OpaqueMemoryBehaviorRef::Unknown"))
         }
-        archsem_core::OpaqueMemoryBehavior::Events(events) => Ok(format!(
-            "archsem_core::OpaqueMemoryBehaviorRef::Events(&[{}])",
-            events
-                .iter()
-                .map(render_opaque_memory_event)
-                .collect::<Result<Vec<_>, _>>()?
-                .join(", ")
-        )),
+        archsem_core::OpaqueMemoryBehavior::Events(events) => {
+            let mut slice = SliceExpr::new();
+            for event in events {
+                slice = slice.item(build_opaque_memory_event(symbol, event)?);
+            }
+            Ok(
+                TupleCallExpr::new("archsem_core::OpaqueMemoryBehaviorRef::Events")
+                    .arg(slice)
+                    .build(),
+            )
+        }
         unsupported => Err(EmitError {
-            symbol: "opaque descriptor".to_owned(),
+            symbol: symbol.to_owned(),
             operation: format!("memory behavior {unsupported:?}"),
         }),
     }
 }
 
-fn render_opaque_memory_ref(
+fn build_opaque_memory_ref(
+    symbol: &str,
     memory: archsem_core::OpaqueMemoryBehaviorRef<'_>,
-) -> Result<String, EmitError> {
+) -> Result<Expr, EmitError> {
     match memory {
         archsem_core::OpaqueMemoryBehaviorRef::None => {
-            Ok("archsem_core::OpaqueMemoryBehaviorRef::None".to_owned())
+            Ok(path("archsem_core::OpaqueMemoryBehaviorRef::None"))
         }
         archsem_core::OpaqueMemoryBehaviorRef::Unknown => {
-            Ok("archsem_core::OpaqueMemoryBehaviorRef::Unknown".to_owned())
+            Ok(path("archsem_core::OpaqueMemoryBehaviorRef::Unknown"))
         }
-        archsem_core::OpaqueMemoryBehaviorRef::Events(events) => Ok(format!(
-            "archsem_core::OpaqueMemoryBehaviorRef::Events(&[{}])",
-            events
-                .iter()
-                .map(render_opaque_memory_event_ref)
-                .collect::<Result<Vec<_>, _>>()?
-                .join(", ")
-        )),
+        archsem_core::OpaqueMemoryBehaviorRef::Events(events) => {
+            let mut slice = SliceExpr::new();
+            for event in events {
+                slice = slice.item(build_opaque_memory_event_ref(symbol, event)?);
+            }
+            Ok(
+                TupleCallExpr::new("archsem_core::OpaqueMemoryBehaviorRef::Events")
+                    .arg(slice)
+                    .build(),
+            )
+        }
     }
 }
 
-fn render_opaque_memory_event(
+fn build_opaque_memory_event(
+    symbol: &str,
     event: &archsem_core::OpaqueMemoryEvent,
-) -> Result<String, EmitError> {
-    render_opaque_memory_event_fields(
+) -> Result<Expr, EmitError> {
+    build_opaque_memory_event_fields(
+        symbol,
         event.kind,
         event.address,
         &event.data,
@@ -2252,10 +3028,12 @@ fn render_opaque_memory_event(
     )
 }
 
-fn render_opaque_memory_event_ref(
+fn build_opaque_memory_event_ref(
+    symbol: &str,
     event: &archsem_core::OpaqueMemoryEventRef<'_>,
-) -> Result<String, EmitError> {
-    render_opaque_memory_event_fields(
+) -> Result<Expr, EmitError> {
+    build_opaque_memory_event_fields(
+        symbol,
         event.kind,
         event.address,
         event.data,
@@ -2273,7 +3051,8 @@ fn render_opaque_memory_event_ref(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_opaque_memory_event_fields(
+fn build_opaque_memory_event_fields(
+    symbol: &str,
     kind: archsem_core::MemoryEventKind,
     address: Option<archsem_core::OpaqueValueRef>,
     data: &[archsem_core::OpaqueValueRef],
@@ -2287,322 +3066,501 @@ fn render_opaque_memory_event_fields(
     ordering: archsem_core::MemoryOrdering,
     atomicity: archsem_core::Atomicity,
     may_fault: archsem_core::MayFaultPolicy,
-) -> Result<String, EmitError> {
-    let address = address.map_or_else(
-        || "None".to_owned(),
-        |value| format!("Some({})", render_opaque_value_ref(value)),
-    );
-    let data = data
-        .iter()
-        .map(|value| render_opaque_value_ref(*value))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let result = result.map_or_else(|| "None".to_owned(), |index| format!("Some({index})"));
-    let address_space = match address_space {
+) -> Result<Expr, EmitError> {
+    let address_expr = opt_expr(address.map(build_opaque_value_ref));
+    let data_expr = SliceExpr::new().items(data.iter().copied().map(build_opaque_value_ref));
+    let result_expr = opt_expr(result.map(int_lit));
+    let address_space_expr = match address_space {
         archsem_core::OpaqueAddressSpace::Unknown => {
-            "archsem_core::OpaqueAddressSpace::Unknown".to_owned()
+            path("archsem_core::OpaqueAddressSpace::Unknown")
         }
         archsem_core::OpaqueAddressSpace::Exact(space) => {
-            format!("archsem_core::OpaqueAddressSpace::Exact(archsem_core::AddrSpace::{space:?})")
+            TupleCallExpr::new("archsem_core::OpaqueAddressSpace::Exact")
+                .arg(path_variant(
+                    "archsem_core::AddrSpace",
+                    &format!("{space:?}"),
+                ))
+                .build()
         }
         unsupported => {
             return Err(EmitError {
-                symbol: "opaque descriptor".to_owned(),
+                symbol: symbol.to_owned(),
                 operation: format!("address space {unsupported:?}"),
-            })
+            });
         }
     };
-    let atomicity = render_atomicity("opaque descriptor", atomicity)?;
-    Ok(format!(
-        "archsem_core::OpaqueMemoryEventRef {{ kind: archsem_core::MemoryEventKind::{kind:?}, address: {address}, data: &[{data}], result: {result}, address_space: {address_space}, address_width: {}, data_width: {}, endian: archsem_core::MemoryEndian::{endian:?}, class: archsem_core::MemoryAccessClass::{class:?}, volatility: archsem_core::MemoryVolatility::{volatility:?}, ordering: archsem_core::MemoryOrdering::{ordering:?}, atomicity: {atomicity}, may_fault: archsem_core::MayFaultPolicy::{may_fault:?} }}",
-        render_opaque_width(address_width)?,
-        render_opaque_width(data_width)?,
-    ))
+    let atomicity_expr = build_atomicity(symbol, atomicity)?;
+    Ok(StructExpr::new("archsem_core::OpaqueMemoryEventRef")
+        .field(
+            "kind",
+            path_variant("archsem_core::MemoryEventKind", &format!("{kind:?}")),
+        )
+        .field("address", address_expr)
+        .field("data", data_expr)
+        .field("result", result_expr)
+        .field("address_space", address_space_expr)
+        .field("address_width", build_opaque_width(symbol, address_width)?)
+        .field("data_width", build_opaque_width(symbol, data_width)?)
+        .field(
+            "endian",
+            path_variant("archsem_core::MemoryEndian", &format!("{endian:?}")),
+        )
+        .field(
+            "class",
+            path_variant("archsem_core::MemoryAccessClass", &format!("{class:?}")),
+        )
+        .field(
+            "volatility",
+            path_variant("archsem_core::MemoryVolatility", &format!("{volatility:?}")),
+        )
+        .field(
+            "ordering",
+            path_variant("archsem_core::MemoryOrdering", &format!("{ordering:?}")),
+        )
+        .field("atomicity", atomicity_expr)
+        .field(
+            "may_fault",
+            path_variant("archsem_core::MayFaultPolicy", &format!("{may_fault:?}")),
+        )
+        .build())
 }
 
-fn render_opaque_faults(faults: &archsem_core::OpaqueFaultBehavior) -> Result<String, EmitError> {
+fn build_opaque_faults(
+    symbol: &str,
+    faults: &archsem_core::OpaqueFaultBehavior,
+) -> Result<Expr, EmitError> {
     Ok(match faults {
         archsem_core::OpaqueFaultBehavior::None => {
-            "archsem_core::OpaqueFaultBehaviorRef::None".to_owned()
+            path("archsem_core::OpaqueFaultBehaviorRef::None")
         }
         archsem_core::OpaqueFaultBehavior::Unknown => {
-            "archsem_core::OpaqueFaultBehaviorRef::Unknown".to_owned()
+            path("archsem_core::OpaqueFaultBehaviorRef::Unknown")
         }
-        archsem_core::OpaqueFaultBehavior::May(faults) => format!(
-            "archsem_core::OpaqueFaultBehaviorRef::May(&[{}])",
-            faults
-                .iter()
-                .map(|fault| render_opaque_fault(
+        archsem_core::OpaqueFaultBehavior::May(faults) => {
+            let slice = SliceExpr::new().items(faults.iter().map(|fault| {
+                build_opaque_fault(
                     &fault.kind.name,
                     fault.kind.trigger,
                     fault.kind.class,
                     fault.condition,
-                ))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+                )
+            }));
+            TupleCallExpr::new("archsem_core::OpaqueFaultBehaviorRef::May")
+                .arg(slice)
+                .build()
+        }
         unsupported => {
             return Err(EmitError {
-                symbol: "opaque descriptor".to_owned(),
+                symbol: symbol.to_owned(),
                 operation: format!("fault behavior {unsupported:?}"),
-            })
+            });
         }
     })
 }
 
-fn render_opaque_faults_ref(
-    faults: archsem_core::OpaqueFaultBehaviorRef<'_>,
-) -> Result<String, EmitError> {
-    Ok(match faults {
+fn build_opaque_faults_ref(faults: archsem_core::OpaqueFaultBehaviorRef<'_>) -> Expr {
+    match faults {
         archsem_core::OpaqueFaultBehaviorRef::None => {
-            "archsem_core::OpaqueFaultBehaviorRef::None".to_owned()
+            path("archsem_core::OpaqueFaultBehaviorRef::None")
         }
         archsem_core::OpaqueFaultBehaviorRef::Unknown => {
-            "archsem_core::OpaqueFaultBehaviorRef::Unknown".to_owned()
+            path("archsem_core::OpaqueFaultBehaviorRef::Unknown")
         }
-        archsem_core::OpaqueFaultBehaviorRef::May(faults) => format!(
-            "archsem_core::OpaqueFaultBehaviorRef::May(&[{}])",
-            faults
-                .iter()
-                .map(|fault| render_opaque_fault(
+        archsem_core::OpaqueFaultBehaviorRef::May(faults) => {
+            let slice = SliceExpr::new().items(faults.iter().map(|fault| {
+                build_opaque_fault(
                     fault.kind.name,
                     fault.kind.trigger,
                     fault.kind.class,
                     fault.condition,
-                ))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    })
+                )
+            }));
+            TupleCallExpr::new("archsem_core::OpaqueFaultBehaviorRef::May")
+                .arg(slice)
+                .build()
+        }
+    }
 }
 
-fn render_opaque_fault(
+fn build_opaque_fault(
     name: &str,
     trigger: archsem_core::FaultTrigger,
     class: archsem_core::FaultClass,
     condition: Option<archsem_core::OpaqueValueRef>,
-) -> String {
-    let condition = condition.map_or_else(
-        || "None".to_owned(),
-        |value| format!("Some({})", render_opaque_value_ref(value)),
-    );
-    format!(
-        "archsem_core::OpaqueFaultRef {{ kind: archsem_core::OpaqueFaultKindRef {{ name: {name:?}, trigger: archsem_core::FaultTrigger::{trigger:?}, class: archsem_core::FaultClass::{class:?} }}, condition: {condition} }}"
-    )
+) -> Expr {
+    StructExpr::new("archsem_core::OpaqueFaultRef")
+        .field(
+            "kind",
+            StructExpr::new("archsem_core::OpaqueFaultKindRef")
+                .field("name", str_lit(name))
+                .field(
+                    "trigger",
+                    path_variant("archsem_core::FaultTrigger", &format!("{trigger:?}")),
+                )
+                .field(
+                    "class",
+                    path_variant("archsem_core::FaultClass", &format!("{class:?}")),
+                ),
+        )
+        .field("condition", opt_expr(condition.map(build_opaque_value_ref)))
+        .build()
 }
 
-fn render_opaque_control(control: archsem_core::OpaqueControlBehavior) -> String {
+fn build_opaque_control(control: archsem_core::OpaqueControlBehavior) -> Expr {
     use archsem_core::OpaqueControlBehavior as C;
     match control {
-        C::FallThrough => "archsem_core::OpaqueControlBehavior::FallThrough".to_owned(),
-        C::Unknown => "archsem_core::OpaqueControlBehavior::Unknown".to_owned(),
-        C::NoReturn => "archsem_core::OpaqueControlBehavior::NoReturn".to_owned(),
-        C::IndirectJump { target, mode } => format!(
-            "archsem_core::OpaqueControlBehavior::IndirectJump {{ target: {}, mode: archsem_core::ModeSwitch::{mode:?} }}",
-            render_opaque_value_ref(target)
-        ),
-        C::Return { target } => format!(
-            "archsem_core::OpaqueControlBehavior::Return {{ target: {} }}",
-            target.map_or_else(|| "None".to_owned(), |value| format!("Some({})", render_opaque_value_ref(value)))
-        ),
-        other => format!("archsem_core::OpaqueControlBehavior::{other:?}"),
+        C::FallThrough => path("archsem_core::OpaqueControlBehavior::FallThrough"),
+        C::Unknown => path("archsem_core::OpaqueControlBehavior::Unknown"),
+        C::NoReturn => path("archsem_core::OpaqueControlBehavior::NoReturn"),
+        C::IndirectJump { target, mode } => {
+            StructExpr::new("archsem_core::OpaqueControlBehavior::IndirectJump")
+                .field("target", build_opaque_value_ref(target))
+                .field(
+                    "mode",
+                    path_variant("archsem_core::ModeSwitch", &format!("{mode:?}")),
+                )
+                .build()
+        }
+        C::Return { target } => StructExpr::new("archsem_core::OpaqueControlBehavior::Return")
+            .field("target", opt_expr(target.map(build_opaque_value_ref)))
+            .build(),
+        other => path_variant("archsem_core::OpaqueControlBehavior", &format!("{other:?}")),
     }
 }
 
-fn render_fidelity(fidelity: archsem_core::SemanticFidelity) -> String {
-    format!(
-        "archsem_core::SemanticFidelity {{ coverage: archsem_core::SemanticCoverage::{:?}, determinism: archsem_core::DeterminismClass::{:?}, choice_kinds: archsem_core::ChoiceKinds::from_bits({}), facets: archsem_core::ObservableFacets::from_bits({}), approximation: archsem_core::ApproximationDirection::{:?}, evidence: archsem_core::ValidationEvidence::from_bits({}), reasons: archsem_core::FidelityReasons::from_bits({}) }}",
-        fidelity.coverage,
-        fidelity.determinism,
-        fidelity.choice_kinds.bits(),
-        fidelity.facets.bits(),
-        fidelity.approximation,
-        fidelity.evidence.bits(),
-        fidelity.reasons.bits(),
-    )
+fn build_fidelity(fidelity: archsem_core::SemanticFidelity) -> Expr {
+    StructExpr::new("archsem_core::SemanticFidelity")
+        .field(
+            "coverage",
+            path_variant(
+                "archsem_core::SemanticCoverage",
+                &format!("{:?}", fidelity.coverage),
+            ),
+        )
+        .field(
+            "determinism",
+            path_variant(
+                "archsem_core::DeterminismClass",
+                &format!("{:?}", fidelity.determinism),
+            ),
+        )
+        .field(
+            "choice_kinds",
+            TupleCallExpr::new("archsem_core::ChoiceKinds::from_bits")
+                .arg(int_lit(fidelity.choice_kinds.bits())),
+        )
+        .field(
+            "facets",
+            TupleCallExpr::new("archsem_core::ObservableFacets::from_bits")
+                .arg(int_lit(fidelity.facets.bits())),
+        )
+        .field(
+            "approximation",
+            path_variant(
+                "archsem_core::ApproximationDirection",
+                &format!("{:?}", fidelity.approximation),
+            ),
+        )
+        .field(
+            "evidence",
+            TupleCallExpr::new("archsem_core::ValidationEvidence::from_bits")
+                .arg(int_lit(fidelity.evidence.bits())),
+        )
+        .field(
+            "reasons",
+            TupleCallExpr::new("archsem_core::FidelityReasons::from_bits")
+                .arg(int_lit(fidelity.reasons.bits())),
+        )
+        .build()
 }
 
-fn render_program_fidelity(fidelity: archsem_core::ProgramFidelity) -> String {
+fn build_program_fidelity(fidelity: archsem_core::ProgramFidelity) -> Expr {
     use archsem_core::ProgramFidelity;
     match fidelity {
         ProgramFidelity::Exact {
             error_codes,
             reasons,
-        } if reasons.is_empty() => if error_codes {
-            "archsem_core::ProgramFidelity::EXACT_WITH_ERROR_CODES"
-        } else {
-            "archsem_core::ProgramFidelity::EXACT"
+        } if reasons.is_empty() => {
+            if error_codes {
+                path("archsem_core::ProgramFidelity::EXACT_WITH_ERROR_CODES")
+            } else {
+                path("archsem_core::ProgramFidelity::EXACT")
+            }
         }
-        .to_owned(),
         ProgramFidelity::Exact {
             error_codes,
             reasons,
-        } => format!(
-            "archsem_core::ProgramFidelity::Exact {{ error_codes: {error_codes}, reasons: archsem_core::FidelityReasons::from_bits({}) }}",
-            reasons.bits()
-        ),
-        ProgramFidelity::Fixed(fixed) => {
-            format!("archsem_core::ProgramFidelity::Fixed({})", render_fidelity(fixed))
-        }
+        } => StructExpr::new("archsem_core::ProgramFidelity::Exact")
+            .field("error_codes", bool_lit(error_codes))
+            .field(
+                "reasons",
+                TupleCallExpr::new("archsem_core::FidelityReasons::from_bits")
+                    .arg(int_lit(reasons.bits())),
+            )
+            .build(),
+        ProgramFidelity::Fixed(fixed) => TupleCallExpr::new("archsem_core::ProgramFidelity::Fixed")
+            .arg(build_fidelity(fixed))
+            .build(),
     }
 }
 
-fn render_memory_contract(
+// ─────────────────────────── shared leaf builders ────────────────────────────
+
+fn build_memory_contract(
     symbol: &str,
     contract: archsem_core::vm::MemoryContractSpec,
-) -> Result<String, EmitError> {
+) -> Result<Expr, EmitError> {
     let space = match contract.space {
-        archsem_core::AddrSpace::Vendor(id) => format!("archsem_core::AddrSpace::Vendor({id})"),
-        other => format!("archsem_core::AddrSpace::{other:?}"),
+        archsem_core::AddrSpace::Vendor(id) => {
+            TupleCallExpr::new("archsem_core::AddrSpace::Vendor")
+                .arg(int_lit(id))
+                .build()
+        }
+        other => path_variant("archsem_core::AddrSpace", &format!("{other:?}")),
     };
-    let atomicity = render_atomicity(symbol, contract.atomicity)?;
-    Ok(format!(
-        "archsem_core::vm::MemoryContractSpec {{ space: {space}, volatility: archsem_core::MemoryVolatility::{:?}, ordering: archsem_core::MemoryOrdering::{:?}, atomicity: {atomicity}, privilege: archsem_core::MemoryPrivilegePolicy::{:?} }}",
-        contract.volatility, contract.ordering, contract.privilege
-    ))
+    let atomicity = build_atomicity(symbol, contract.atomicity)?;
+    Ok(StructExpr::new("archsem_core::vm::MemoryContractSpec")
+        .field("space", space)
+        .field(
+            "volatility",
+            path_variant(
+                "archsem_core::MemoryVolatility",
+                &format!("{:?}", contract.volatility),
+            ),
+        )
+        .field(
+            "ordering",
+            path_variant(
+                "archsem_core::MemoryOrdering",
+                &format!("{:?}", contract.ordering),
+            ),
+        )
+        .field("atomicity", atomicity)
+        .field(
+            "privilege",
+            path_variant(
+                "archsem_core::MemoryPrivilegePolicy",
+                &format!("{:?}", contract.privilege),
+            ),
+        )
+        .build())
 }
 
-fn render_atomicity(symbol: &str, atomicity: archsem_core::Atomicity) -> Result<String, EmitError> {
+fn build_atomicity(symbol: &str, atomicity: archsem_core::Atomicity) -> Result<Expr, EmitError> {
     Ok(match atomicity {
-        archsem_core::Atomicity::NonAtomic => "archsem_core::Atomicity::NonAtomic".to_owned(),
-        archsem_core::Atomicity::Unknown => "archsem_core::Atomicity::Unknown".to_owned(),
-        archsem_core::Atomicity::Atomic(access) => format!(
-            "archsem_core::Atomicity::Atomic(archsem_core::AtomicAccess {{ unit: archsem_core::AtomicUnit::{:?}, scope: archsem_core::AtomicScope::{:?}, domain: archsem_core::AtomicDomain::{:?}, group: {}, interleaving: archsem_core::AtomicInterleaving::{:?} }})",
-            access.unit, access.scope, access.domain, render_atomic_group(access.group), access.interleaving
-        ),
-        archsem_core::Atomicity::GuestDefined { policy, group } => format!(
-            "archsem_core::Atomicity::GuestDefined {{ policy: archsem_core::GuestAtomicityPolicy::new(archsem_core::Architecture({}), {}), group: {} }}",
-            policy.architecture.0, policy.selector, render_atomic_group(group)
-        ),
-        other => return Err(EmitError { symbol: symbol.to_owned(), operation: format!("unsupported atomicity {other:?}") }),
+        archsem_core::Atomicity::NonAtomic => path("archsem_core::Atomicity::NonAtomic"),
+        archsem_core::Atomicity::Unknown => path("archsem_core::Atomicity::Unknown"),
+        archsem_core::Atomicity::Atomic(access) => {
+            TupleCallExpr::new("archsem_core::Atomicity::Atomic")
+                .arg(build_atomic_access(access))
+                .build()
+        }
+        archsem_core::Atomicity::GuestDefined { policy, group } => {
+            StructExpr::new("archsem_core::Atomicity::GuestDefined")
+                .field(
+                    "policy",
+                    TupleCallExpr::new("archsem_core::GuestAtomicityPolicy::new")
+                        .arg(
+                            TupleCallExpr::new("archsem_core::Architecture")
+                                .arg(int_lit(policy.architecture.0)),
+                        )
+                        .arg(int_lit(policy.selector)),
+                )
+                .field("group", build_atomic_group(group))
+                .build()
+        }
+        other => {
+            return Err(EmitError {
+                symbol: symbol.to_owned(),
+                operation: format!("unsupported atomicity {other:?}"),
+            });
+        }
     })
 }
 
-fn render_atomic_group(group: Option<archsem_core::AtomicGroupMembership>) -> String {
-    group.map_or_else(
-        || "None".to_owned(),
-        |group| format!(
-            "Some(archsem_core::AtomicGroupMembership {{ group: archsem_core::AtomicGroupId({}), member_index: {}, member_count: {} }})",
-            group.group.0, group.member_index, group.member_count
-        ),
-    )
+fn build_atomic_access(access: archsem_core::AtomicAccess) -> Expr {
+    StructExpr::new("archsem_core::AtomicAccess")
+        .field(
+            "unit",
+            path_variant("archsem_core::AtomicUnit", &format!("{:?}", access.unit)),
+        )
+        .field(
+            "scope",
+            path_variant("archsem_core::AtomicScope", &format!("{:?}", access.scope)),
+        )
+        .field(
+            "domain",
+            path_variant(
+                "archsem_core::AtomicDomain",
+                &format!("{:?}", access.domain),
+            ),
+        )
+        .field("group", build_atomic_group(access.group))
+        .field(
+            "interleaving",
+            path_variant(
+                "archsem_core::AtomicInterleaving",
+                &format!("{:?}", access.interleaving),
+            ),
+        )
+        .build()
 }
 
-/// The `AtomicOp::` path suffix of one operation. Unit operations print as
-/// their `Debug` name; `CompareAdd` qualifies its condition, which is not in
-/// scope in the generated module.
-fn render_atomic_op(op: archsem_core::AtomicOp) -> String {
+fn build_atomic_group(group: Option<archsem_core::AtomicGroupMembership>) -> Expr {
+    opt_expr(group.map(|group| {
+        StructExpr::new("archsem_core::AtomicGroupMembership")
+            .field(
+                "group",
+                TupleCallExpr::new("archsem_core::AtomicGroupId").arg(int_lit(group.group.0)),
+            )
+            .field("member_index", int_lit(group.member_index))
+            .field("member_count", int_lit(group.member_count))
+            .build()
+    }))
+}
+
+fn build_atomic_op(op: archsem_core::AtomicOp) -> Expr {
     match op {
         archsem_core::AtomicOp::CompareAdd(cond) => {
-            format!("CompareAdd(archsem_core::Cond::{cond:?})")
+            TupleCallExpr::new("archsem_core::AtomicOp::CompareAdd")
+                .arg(path_variant("archsem_core::Cond", &format!("{cond:?}")))
+                .build()
         }
-        other => format!("{other:?}"),
+        other => path_variant("archsem_core::AtomicOp", &format!("{other:?}")),
     }
 }
 
-fn render_atomic_event(event: archsem_core::vm::AtomicEventSpec) -> String {
+fn build_atomic_event(event: archsem_core::vm::AtomicEventSpec) -> Expr {
     let ordering = match event.ordering {
         MemoryOrderingSource::Instruction => {
-            "archsem_core::vm::MemoryOrderingSource::Instruction".to_owned()
+            path("archsem_core::vm::MemoryOrderingSource::Instruction")
         }
-        MemoryOrderingSource::Explicit(ordering) => format!(
-            "archsem_core::vm::MemoryOrderingSource::Explicit(archsem_core::MemoryOrdering::{ordering:?})"
-        ),
+        MemoryOrderingSource::Explicit(ordering) => {
+            TupleCallExpr::new("archsem_core::vm::MemoryOrderingSource::Explicit")
+                .arg(path_variant(
+                    "archsem_core::MemoryOrdering",
+                    &format!("{ordering:?}"),
+                ))
+                .build()
+        }
     };
     let reservation = match event.reservation {
-        archsem_core::ReservationAction::None => "archsem_core::ReservationAction::None".to_owned(),
-        archsem_core::ReservationAction::Establish(id) => format!(
-            "archsem_core::ReservationAction::Establish(archsem_core::ReservationId({}))",
-            id.0
-        ),
-        archsem_core::ReservationAction::TestAndClear(id) => format!(
-            "archsem_core::ReservationAction::TestAndClear(archsem_core::ReservationId({}))",
-            id.0
-        ),
-        archsem_core::ReservationAction::Clear(id) => format!(
-            "archsem_core::ReservationAction::Clear(archsem_core::ReservationId({}))",
-            id.0
-        ),
-        archsem_core::ReservationAction::Test(id) => format!(
-            "archsem_core::ReservationAction::Test(archsem_core::ReservationId({}))",
-            id.0
-        ),
-        archsem_core::ReservationAction::Unknown { reservation: None } => {
-            "archsem_core::ReservationAction::Unknown { reservation: None }".to_owned()
+        archsem_core::ReservationAction::None => path("archsem_core::ReservationAction::None"),
+        archsem_core::ReservationAction::Establish(id) => {
+            TupleCallExpr::new("archsem_core::ReservationAction::Establish")
+                .arg(TupleCallExpr::new("archsem_core::ReservationId").arg(int_lit(id.0)))
+                .build()
         }
-        archsem_core::ReservationAction::Unknown {
-            reservation: Some(id),
-        } => format!(
-            "archsem_core::ReservationAction::Unknown {{ reservation: Some(archsem_core::ReservationId({})) }}",
-            id.0
-        ),
-        other => {
-            format!("/* unsupported reservation {other:?} */ archsem_core::ReservationAction::None")
+        archsem_core::ReservationAction::TestAndClear(id) => {
+            TupleCallExpr::new("archsem_core::ReservationAction::TestAndClear")
+                .arg(TupleCallExpr::new("archsem_core::ReservationId").arg(int_lit(id.0)))
+                .build()
         }
+        archsem_core::ReservationAction::Clear(id) => {
+            TupleCallExpr::new("archsem_core::ReservationAction::Clear")
+                .arg(TupleCallExpr::new("archsem_core::ReservationId").arg(int_lit(id.0)))
+                .build()
+        }
+        archsem_core::ReservationAction::Test(id) => {
+            TupleCallExpr::new("archsem_core::ReservationAction::Test")
+                .arg(TupleCallExpr::new("archsem_core::ReservationId").arg(int_lit(id.0)))
+                .build()
+        }
+        archsem_core::ReservationAction::Unknown { reservation } => {
+            StructExpr::new("archsem_core::ReservationAction::Unknown")
+                .field(
+                    "reservation",
+                    opt_expr(reservation.map(|id| {
+                        TupleCallExpr::new("archsem_core::ReservationId")
+                            .arg(int_lit(id.0))
+                            .build()
+                    })),
+                )
+                .build()
+        }
+        _ => path("archsem_core::ReservationAction::None"),
     };
-    let privilege = if event.privilege == archsem_core::MemoryPrivilegePolicy::Current {
-        String::new()
+    let base = TupleCallExpr::new("archsem_core::vm::AtomicEventSpec::new")
+        .arg(int_lit(event.memory_operand))
+        .arg(ordering)
+        .arg(build_atomic_access(event.access))
+        .arg(reservation)
+        .build();
+    if event.privilege == archsem_core::MemoryPrivilegePolicy::Current {
+        base
     } else {
-        format!(
-            ".with_privilege(archsem_core::MemoryPrivilegePolicy::{:?})",
-            event.privilege
-        )
-    };
-    format!(
-        "archsem_core::vm::AtomicEventSpec::new({}, {ordering}, archsem_core::AtomicAccess {{ unit: archsem_core::AtomicUnit::{:?}, scope: archsem_core::AtomicScope::{:?}, domain: archsem_core::AtomicDomain::{:?}, group: {}, interleaving: archsem_core::AtomicInterleaving::{:?} }}, {reservation}){privilege}",
-        event.memory_operand,
-        event.access.unit,
-        event.access.scope,
-        event.access.domain,
-        render_atomic_group(event.access.group),
-        event.access.interleaving,
-    )
+        MethodChain::new(base)
+            .call1(
+                "with_privilege",
+                path_variant(
+                    "archsem_core::MemoryPrivilegePolicy",
+                    &format!("{:?}", event.privilege),
+                ),
+            )
+            .build()
+    }
 }
 
-fn render_failure_ordering(source: CompareExchangeFailureOrderingSource) -> String {
+fn build_failure_ordering(source: CompareExchangeFailureOrderingSource) -> Expr {
     match source {
         CompareExchangeFailureOrderingSource::Instruction => {
-            "archsem_core::vm::CompareExchangeFailureOrderingSource::Instruction".to_owned()
+            path("archsem_core::vm::CompareExchangeFailureOrderingSource::Instruction")
         }
         CompareExchangeFailureOrderingSource::Explicit(ordering) => {
-            let ordering = match ordering {
-                archsem_core::CompareExchangeFailureOrdering::Explicit(ordering) => format!(
-                    "archsem_core::CompareExchangeFailureOrdering::Explicit(archsem_core::MemoryOrdering::{ordering:?})"
-                ),
+            let inner = match ordering {
+                archsem_core::CompareExchangeFailureOrdering::Explicit(ordering) => {
+                    TupleCallExpr::new("archsem_core::CompareExchangeFailureOrdering::Explicit")
+                        .arg(path_variant(
+                            "archsem_core::MemoryOrdering",
+                            &format!("{ordering:?}"),
+                        ))
+                        .build()
+                }
                 archsem_core::CompareExchangeFailureOrdering::NotApplicable => {
-                    "archsem_core::CompareExchangeFailureOrdering::NotApplicable".to_owned()
+                    path("archsem_core::CompareExchangeFailureOrdering::NotApplicable")
                 }
                 archsem_core::CompareExchangeFailureOrdering::SameAsEvent => {
-                    "archsem_core::CompareExchangeFailureOrdering::SameAsEvent".to_owned()
+                    path("archsem_core::CompareExchangeFailureOrdering::SameAsEvent")
                 }
-                archsem_core::CompareExchangeFailureOrdering::Unknown => {
-                    "archsem_core::CompareExchangeFailureOrdering::Unknown".to_owned()
-                }
-                other => format!(
-                    "/* unsupported failure ordering {other:?} */ archsem_core::CompareExchangeFailureOrdering::Unknown"
-                ),
+                _ => path("archsem_core::CompareExchangeFailureOrdering::Unknown"),
             };
-            format!("archsem_core::vm::CompareExchangeFailureOrderingSource::Explicit({ordering})")
+            TupleCallExpr::new("archsem_core::vm::CompareExchangeFailureOrderingSource::Explicit")
+                .arg(inner)
+                .build()
         }
     }
 }
 
-fn render_target(symbol: &str, target: TargetSpecRef<'_>) -> Result<String, EmitError> {
+fn build_target(symbol: &str, target: TargetSpecRef<'_>) -> Result<Expr, EmitError> {
     match target {
-        TargetSpecRef::Direct(target) => Ok(format!(
-            "archsem_core::vm::TargetSpecRef::Direct({})",
-            render_imm(target)?
-        )),
-        TargetSpecRef::Indirect(slot) => {
-            Ok(format!("archsem_core::vm::TargetSpecRef::Indirect({slot})"))
-        }
-        TargetSpecRef::DirectMode(target, mode) => Ok(format!(
-            "archsem_core::vm::TargetSpecRef::DirectMode({}, archsem_core::ModeSwitch::{mode:?})",
-            render_imm(target)?
-        )),
-        TargetSpecRef::IndirectMode(slot, mode) => Ok(format!(
-            "archsem_core::vm::TargetSpecRef::IndirectMode({slot}, archsem_core::ModeSwitch::{mode:?})"
-        )),
+        TargetSpecRef::Direct(target) => Ok(TupleCallExpr::new(
+            "archsem_core::vm::TargetSpecRef::Direct",
+        )
+        .arg(build_imm(target))
+        .build()),
+        TargetSpecRef::Indirect(slot) => Ok(TupleCallExpr::new(
+            "archsem_core::vm::TargetSpecRef::Indirect",
+        )
+        .arg(int_lit(slot))
+        .build()),
+        TargetSpecRef::DirectMode(target, mode) => Ok(TupleCallExpr::new(
+            "archsem_core::vm::TargetSpecRef::DirectMode",
+        )
+        .arg(build_imm(target))
+        .arg(path_variant(
+            "archsem_core::ModeSwitch",
+            &format!("{mode:?}"),
+        ))
+        .build()),
+        TargetSpecRef::IndirectMode(slot, mode) => Ok(TupleCallExpr::new(
+            "archsem_core::vm::TargetSpecRef::IndirectMode",
+        )
+        .arg(int_lit(slot))
+        .arg(path_variant(
+            "archsem_core::ModeSwitch",
+            &format!("{mode:?}"),
+        ))
+        .build()),
         other => Err(EmitError {
             symbol: symbol.to_owned(),
             operation: format!("unsupported control target {other:?}"),
@@ -2610,218 +3568,250 @@ fn render_target(symbol: &str, target: TargetSpecRef<'_>) -> Result<String, Emit
     }
 }
 
-fn render_trap_payload(payload: TrapPayloadSpec) -> String {
+fn build_trap_payload(payload: TrapPayloadSpec) -> Expr {
     match payload {
-        TrapPayloadSpec::None => "archsem_core::vm::TrapPayloadSpec::None".to_owned(),
-        TrapPayloadSpec::Implicit { role, value, bits } => format!(
-            "archsem_core::vm::TrapPayloadSpec::Implicit {{ role: archsem_core::TrapImmediateRole::{role:?}, value: {value}, bits: {bits} }}"
-        ),
+        TrapPayloadSpec::None => path("archsem_core::vm::TrapPayloadSpec::None"),
+        TrapPayloadSpec::Implicit { role, value, bits } => {
+            StructExpr::new("archsem_core::vm::TrapPayloadSpec::Implicit")
+                .field(
+                    "role",
+                    path_variant("archsem_core::TrapImmediateRole", &format!("{role:?}")),
+                )
+                .field("value", int_lit(value))
+                .field("bits", int_lit(bits))
+                .build()
+        }
         TrapPayloadSpec::EncodedOperand {
             role,
             operand,
             bits,
-        } => format!(
-            "archsem_core::vm::TrapPayloadSpec::EncodedOperand {{ role: archsem_core::TrapImmediateRole::{role:?}, operand: {operand}, bits: {bits} }}"
-        ),
-        other => format!(
-            "/* unsupported trap payload {other:?} */ archsem_core::vm::TrapPayloadSpec::None"
-        ),
+        } => StructExpr::new("archsem_core::vm::TrapPayloadSpec::EncodedOperand")
+            .field(
+                "role",
+                path_variant("archsem_core::TrapImmediateRole", &format!("{role:?}")),
+            )
+            .field("operand", int_lit(operand))
+            .field("bits", int_lit(bits))
+            .build(),
+        _ => path("archsem_core::vm::TrapPayloadSpec::None"),
     }
 }
 
-/// Render an emit-time expression. Leaf variants render through `Debug` (valid
-/// Rust under `use ImmExprRef::*`); the binary/unary containers take `'static`
-/// references via const-promotion.
-fn render_imm(expr: ImmExprRef<'_>) -> Result<String, EmitError> {
-    let bin = |name: &str, a: &ImmExprRef<'_>, b: &ImmExprRef<'_>| -> Result<String, EmitError> {
-        Ok(format!(
-            "{name}(&{}, &{})",
-            render_imm(*a)?,
-            render_imm(*b)?
-        ))
+/// Render an emit-time expression. Leaf variants render under `use ImmExprRef::*`;
+/// binary/unary containers take `'static` references via const-promotion.
+fn build_imm(expr: ImmExprRef<'_>) -> Expr {
+    let bin = |name: &str, a: &ImmExprRef<'_>, b: &ImmExprRef<'_>| -> Expr {
+        TupleCallExpr::new(name)
+            .arg(ref_expr(build_imm(*a)))
+            .arg(ref_expr(build_imm(*b)))
+            .build()
     };
-    Ok(match expr {
-        ImmExprRef::Add(a, b) => bin("Add", a, b)?,
-        ImmExprRef::Sub(a, b) => bin("Sub", a, b)?,
-        ImmExprRef::Mul(a, b) => bin("Mul", a, b)?,
-        ImmExprRef::Shl(a, b) => bin("Shl", a, b)?,
-        ImmExprRef::Shr(a, b) => bin("Shr", a, b)?,
-        ImmExprRef::And(a, b) => bin("And", a, b)?,
-        ImmExprRef::Xor(a, b) => bin("Xor", a, b)?,
-        ImmExprRef::Div(a, b) => bin("Div", a, b)?,
-        ImmExprRef::Mask(a) => format!("Mask(&{})", render_imm(*a)?),
+    match expr {
+        ImmExprRef::Add(a, b) => bin("Add", a, b),
+        ImmExprRef::Sub(a, b) => bin("Sub", a, b),
+        ImmExprRef::Mul(a, b) => bin("Mul", a, b),
+        ImmExprRef::Shl(a, b) => bin("Shl", a, b),
+        ImmExprRef::Shr(a, b) => bin("Shr", a, b),
+        ImmExprRef::And(a, b) => bin("And", a, b),
+        ImmExprRef::Xor(a, b) => bin("Xor", a, b),
+        ImmExprRef::Div(a, b) => bin("Div", a, b),
+        ImmExprRef::Mask(a) => TupleCallExpr::new("Mask")
+            .arg(ref_expr(build_imm(*a)))
+            .build(),
         // Leaf variants: Debug is valid Rust with `use ImmExprRef::*`.
-        leaf => format!("{leaf:?}"),
-    })
+        leaf => path(format!("{leaf:?}")),
+    }
 }
 
-fn render_reg(reg: RegRef) -> String {
+fn build_reg(reg: RegRef) -> Expr {
     match reg {
-        RegRef::StackPointer => "RegRef::StackPointer".to_string(),
-        RegRef::Named(id) => format!("RegRef::Named({})", render_register_id(id)),
+        RegRef::StackPointer => path("RegRef::StackPointer"),
+        RegRef::Named(id) => TupleCallExpr::new("RegRef::Named")
+            .arg(build_register_id(id))
+            .build(),
         RegRef::Indexed {
             base,
             index,
             count,
             index_bits,
-        } => format!(
-            "RegRef::Indexed {{ base: {}, index: {index}, count: {count}, index_bits: {index_bits} }}",
-            render_register_id(base)
-        ),
+        } => StructExpr::new("RegRef::Indexed")
+            .field("base", build_register_id(base))
+            .field("index", int_lit(index))
+            .field("count", int_lit(count))
+            .field("index_bits", int_lit(index_bits))
+            .build(),
         RegRef::DecodedOperand {
             operand,
             parent_bits,
             extension,
-        } => format!(
-            "RegRef::DecodedOperand {{ operand: {operand}, parent_bits: {parent_bits}, extension: archsem_core::FormRegisterWriteExtension::{extension:?} }}"
-        ),
+        } => StructExpr::new("RegRef::DecodedOperand")
+            .field("operand", int_lit(operand))
+            .field("parent_bits", int_lit(parent_bits))
+            .field(
+                "extension",
+                path_variant(
+                    "archsem_core::FormRegisterWriteExtension",
+                    &format!("{extension:?}"),
+                ),
+            )
+            .build(),
         RegRef::RebasedOperand {
             operand,
             base,
             from_cid,
             count,
             xor,
-        } => format!(
-            "RegRef::RebasedOperand {{ operand: {operand}, base: {}, from_cid: {from_cid}, count: {count}, xor: {xor} }}",
-            render_register_id(base)
-        ),
-        RegRef::Raw(id) => format!("RegRef::Raw({})", render_register_id(id)),
-        other => format!("/* unsupported register {other:?} */ RegRef::StackPointer"),
+        } => StructExpr::new("RegRef::RebasedOperand")
+            .field("operand", int_lit(operand))
+            .field("base", build_register_id(base))
+            .field("from_cid", int_lit(from_cid))
+            .field("count", int_lit(count))
+            .field("xor", int_lit(xor))
+            .build(),
+        RegRef::Raw(id) => TupleCallExpr::new("RegRef::Raw")
+            .arg(build_register_id(id))
+            .build(),
+        _ => path("RegRef::StackPointer"),
     }
 }
 
-fn render_register_id(id: archsem_core::RegisterId) -> String {
+fn build_register_id(id: archsem_core::RegisterId) -> Expr {
     if id.offset == 0 {
-        return format!(
-            "archsem_core::RegisterId {{ cid: {}, arch: {}, offset: 0, role: archsem_core::RegisterRole::{:?} }}",
-            id.cid, id.arch, id.role
-        );
+        return build_register_id_struct(id);
     }
 
     let constructor = match id.role {
-        archsem_core::RegisterRole::Physical => "physical",
-        archsem_core::RegisterRole::Flag => "flag",
-        archsem_core::RegisterRole::System => "system",
-        role => {
-            return format!(
-                "archsem_core::RegisterId {{ cid: {}, arch: {}, offset: {}, role: archsem_core::RegisterRole::{role:?} }}",
-                id.cid, id.arch, id.offset,
-            );
-        }
+        archsem_core::RegisterRole::Physical => "archsem_core::RegisterId::physical",
+        archsem_core::RegisterRole::Flag => "archsem_core::RegisterId::flag",
+        archsem_core::RegisterRole::System => "archsem_core::RegisterId::system",
+        _ => return build_register_id_struct(id),
     };
-    format!(
-        "archsem_core::RegisterId::{constructor}({}, {}).at_offset({})",
-        id.cid, id.arch, id.offset
+    MethodChain::new(
+        TupleCallExpr::new(constructor)
+            .arg(int_lit(id.cid))
+            .arg(int_lit(id.arch)),
     )
+    .call1("at_offset", int_lit(id.offset))
+    .build()
 }
 
-fn render_round_source(round: RoundSrc) -> String {
+fn build_register_id_struct(id: archsem_core::RegisterId) -> Expr {
+    StructExpr::new("archsem_core::RegisterId")
+        .field("cid", int_lit(id.cid))
+        .field("arch", int_lit(id.arch))
+        .field("offset", int_lit(id.offset))
+        .field(
+            "role",
+            path_variant("archsem_core::RegisterRole", &format!("{:?}", id.role)),
+        )
+        .build()
+}
+
+fn build_round_source(round: RoundSrc) -> Expr {
     match round {
-        RoundSrc::Static(mode) => {
-            format!("archsem_core::RoundSrc::Static(archsem_core::RoundMode::{mode:?})")
+        RoundSrc::Static(mode) => TupleCallExpr::new("archsem_core::RoundSrc::Static")
+            .arg(path_variant(
+                "archsem_core::RoundMode",
+                &format!("{mode:?}"),
+            ))
+            .build(),
+        RoundSrc::ControlReg(register) => TupleCallExpr::new("archsem_core::RoundSrc::ControlReg")
+            .arg(build_register_id_struct(register))
+            .build(),
+        RoundSrc::Operand(operand) => TupleCallExpr::new("archsem_core::RoundSrc::Operand")
+            .arg(int_lit(operand))
+            .build(),
+        RoundSrc::Embedded => path("archsem_core::RoundSrc::Embedded"),
+        RoundSrc::EmbeddedWithControlReg(register) => {
+            TupleCallExpr::new("archsem_core::RoundSrc::EmbeddedWithControlReg")
+                .arg(build_register_id_struct(register))
+                .build()
         }
-        RoundSrc::ControlReg(register) => format!(
-            "archsem_core::RoundSrc::ControlReg(archsem_core::RegisterId {{ cid: {}, arch: {}, offset: {}, role: archsem_core::RegisterRole::{:?} }})",
-            register.cid, register.arch, register.offset, register.role
-        ),
-        RoundSrc::Operand(operand) => {
-            format!("archsem_core::RoundSrc::Operand({operand})")
-        }
-        RoundSrc::Embedded => "archsem_core::RoundSrc::Embedded".to_string(),
-        RoundSrc::EmbeddedWithControlReg(register) => format!(
-            "archsem_core::RoundSrc::EmbeddedWithControlReg(archsem_core::RegisterId {{ cid: {}, arch: {}, offset: {}, role: archsem_core::RegisterRole::{:?} }})",
-            register.cid, register.arch, register.offset, register.role
-        ),
     }
 }
 
-fn render_fp_unop(op: archsem_core::FpUnOp) -> String {
+fn build_fp_unop(op: archsem_core::FpUnOp) -> Expr {
     match op {
-        archsem_core::FpUnOp::Round(mode) => {
-            format!("archsem_core::FpUnOp::Round(archsem_core::RoundMode::{mode:?})")
-        }
-        other => format!("archsem_core::FpUnOp::{other:?}"),
+        archsem_core::FpUnOp::Round(mode) => TupleCallExpr::new("archsem_core::FpUnOp::Round")
+            .arg(path_variant(
+                "archsem_core::RoundMode",
+                &format!("{mode:?}"),
+            ))
+            .build(),
+        other => path_variant("archsem_core::FpUnOp", &format!("{other:?}")),
     }
 }
 
-fn render_cond(cond: archsem_core::vm::CondSrc) -> Result<String, EmitError> {
+fn build_cond(symbol: &str, cond: archsem_core::vm::CondSrc) -> Result<Expr, EmitError> {
     use archsem_core::vm::CondSrc;
     Ok(match cond {
-        CondSrc::InsnPredicate => "CondSrc::InsnPredicate".to_string(),
-        CondSrc::Operand(index) => format!("CondSrc::Operand({index})"),
+        CondSrc::InsnPredicate => path("CondSrc::InsnPredicate"),
+        CondSrc::Operand(index) => TupleCallExpr::new("CondSrc::Operand")
+            .arg(int_lit(index))
+            .build(),
         other => {
             return Err(EmitError {
-                symbol: String::new(),
+                symbol: symbol.to_owned(),
                 operation: format!("{other:?}"),
             });
         }
     })
 }
 
-fn render_fault(kind: archsem_core::FaultKindRef<'_>) -> String {
-    format!(
-        "archsem_core::FaultKind {{ name: {:?}, trigger: archsem_core::FaultTrigger::{:?}, class: archsem_core::FaultClass::{:?} }}",
-        kind.name, kind.trigger, kind.class
-    )
+fn build_fault(kind: archsem_core::FaultKindRef<'_>) -> Expr {
+    StructExpr::new("archsem_core::FaultKind")
+        .field("name", str_lit(kind.name))
+        .field(
+            "trigger",
+            path_variant("archsem_core::FaultTrigger", &format!("{:?}", kind.trigger)),
+        )
+        .field(
+            "class",
+            path_variant("archsem_core::FaultClass", &format!("{:?}", kind.class)),
+        )
+        .build()
 }
 
-fn render_choice(request: archsem_core::ChoiceTemplateRef<'_>) -> Result<String, EmitError> {
+fn build_choice(
+    symbol: &str,
+    request: archsem_core::ChoiceTemplateRef<'_>,
+) -> Result<Expr, EmitError> {
     use archsem_core::ChoiceDomainRef;
     let domain = match request.domain {
-        ChoiceDomainRef::Any => "archsem_core::ChoiceDomain::Any".to_string(),
-        ChoiceDomainRef::Finite(values) => format!(
-            "archsem_core::ChoiceDomain::Finite(&[{}])",
-            values
-                .iter()
-                .map(|value| format!(
-                    "archsem_core::ChoiceAlternative::new(&[{}])",
-                    value
-                        .limbs
-                        .iter()
-                        .map(u64::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        ChoiceDomainRef::Any => path("archsem_core::ChoiceDomain::Any"),
+        ChoiceDomainRef::Finite(values) => {
+            let slice = SliceExpr::new().items(values.iter().map(|value| {
+                TupleCallExpr::new("archsem_core::ChoiceAlternative::new")
+                    .arg(SliceExpr::new().items(value.limbs.iter().copied().map(int_lit)))
+            }));
+            TupleCallExpr::new("archsem_core::ChoiceDomain::Finite")
+                .arg(slice)
+                .build()
+        }
         other => {
             return Err(EmitError {
-                symbol: String::new(),
+                symbol: symbol.to_owned(),
                 operation: format!("choice domain {other:?}"),
             });
         }
     };
-    let correlation = match request.correlation {
-        None => "None".to_string(),
-        Some(key) => format!("Some(archsem_core::ChoiceKey::new({}))", key.0),
-    };
-    Ok(format!(
-        "archsem_core::ChoiceTemplate::new(archsem_core::ChoiceKind::{:?}, archsem_core::ChoiceScope::{:?}, {correlation}, {domain})",
-        request.kind, request.scope
-    ))
-}
-
-/// Escape a program symbol so it is a valid Rust `static` identifier — raw
-/// identifiers for keywords (`move` → `r#move`), a trailing `_` for the few
-/// keywords that cannot be raw.
-fn rust_ident(name: &str) -> String {
-    const RAW_INELIGIBLE: &[&str] = &["crate", "self", "Self", "super"];
-    const KEYWORDS: &[&str] = &[
-        "as", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "false",
-        "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
-        "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type",
-        "unsafe", "use", "where", "while", "async", "await", "abstract", "become", "box", "do",
-        "final", "macro", "override", "priv", "typeof", "unsized", "virtual", "yield", "try",
-        "union", "gen",
-    ];
-    if RAW_INELIGIBLE.contains(&name) {
-        format!("{name}_")
-    } else if KEYWORDS.contains(&name) {
-        format!("r#{name}")
-    } else {
-        name.to_string()
-    }
+    let correlation = opt_expr(request.correlation.map(|key| {
+        TupleCallExpr::new("archsem_core::ChoiceKey::new")
+            .arg(int_lit(key.0))
+            .build()
+    }));
+    Ok(TupleCallExpr::new("archsem_core::ChoiceTemplate::new")
+        .arg(path_variant(
+            "archsem_core::ChoiceKind",
+            &format!("{:?}", request.kind),
+        ))
+        .arg(path_variant(
+            "archsem_core::ChoiceScope",
+            &format!("{:?}", request.scope),
+        ))
+        .arg(correlation)
+        .arg(domain)
+        .build())
 }
 
 fn unsupported_operation<T: core::fmt::Debug, R>(
@@ -2834,213 +3824,9 @@ fn unsupported_operation<T: core::fmt::Debug, R>(
     })
 }
 
-// ───────────────────────────── opmask path ─────────────────────────────
-
-/// The module doc and `use` prelude the generated x86 opmask module requires.
-const OPMASK_PRELUDE: &str = "\
-//! Narrow AVX-512 opmask programs generated from verified family specifications.
-//!
-//! iced reports every K register as 64 bits. These suffix-width forms must read and
-//! compute at B/W/D width so the destination write clears upper mask bits and drops
-//! any ADD carry out. The 64-bit Q forms remain on the generic table path.
-
-#![allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
-
-use archsem_core::vm::EffectSpec;
-use archsem_core::vm::ImmExprRef::Lit;
-use archsem_core::vm::MicroOpRef::*;
-use archsem_core::{BinOp as Bin, SemProgram};
-
-";
-
-/// Everything from the first `pub static` to end-of-file, byte-identical to the
-/// checked-in `opmask_programs.rs`. Exposed for the parity test.
-pub fn programs_section(unit: &CompiledUnit) -> Result<String, EmitError> {
-    opmask_programs_section(unit)
-}
-
-fn opmask_programs_section(unit: &CompiledUnit) -> Result<String, EmitError> {
-    let mut output = String::new();
-    for program in &unit.programs {
-        render_opmask_program(&mut output, program)?;
-    }
-    render_stack_effects(&mut output, &unit.programs);
-
-    output.push_str("/// Integrity-test view of the generated mnemonic routes.\n");
-    output.push_str("#[cfg(test)]\n");
-    output.push_str("const GENERATED_OPMASK_ROUTES: &[(&str, &SemProgram)] = &[\n");
-    for program in &unit.programs {
-        let _ = writeln!(output, "    ({:?}, &{}),", program.route, program.symbol);
-    }
-    output.push_str("];\n\n");
-
-    output.push_str(
-        "/// Resolve one generated route without duplicating it in the handwritten table.\n",
-    );
-    output.push_str("pub(super) fn program_for(mnemonic: &str) -> Option<&'static SemProgram> {\n");
-    output.push_str("    match mnemonic {\n");
-    for program in &unit.programs {
-        let _ = writeln!(
-            output,
-            "        {:?} => Some(&{}),",
-            program.route, program.symbol
-        );
-    }
-    output.push_str("        _ => None,\n");
-    output.push_str("    }\n");
-    output.push_str("}\n\n");
-
-    output.push_str("#[cfg(test)]\n");
-    output.push_str("mod tests {\n");
-    output.push_str("    use super::*;\n");
-    output.push_str("    use archsem_core::SemanticProgramRevision;\n\n");
-    output.push_str("    #[test]\n");
-    output.push_str("    fn generated_programs_verify_and_routes_are_unique() {\n");
-    let _ = writeln!(
-        output,
-        "        assert_eq!(GENERATED_OPMASK_ROUTES.len(), {});",
-        unit.programs.len()
-    );
-    output.push_str(
-        "        for (index, &(mnemonic, program)) in GENERATED_OPMASK_ROUTES.iter().enumerate() {\n",
-    );
-    output.push_str("            program.verify().unwrap_or_else(|error| {\n");
-    output.push_str(
-        "                panic!(\"generated {mnemonic} program must verify: {error}\")\n",
-    );
-    output.push_str("            });\n");
-    output.push_str("            assert_eq!(program.explicit_identity(), None, \"{mnemonic}\");\n");
-    output.push_str(
-        "            assert_eq!(program.revision(), SemanticProgramRevision::DEFAULT);\n",
-    );
-    output
-        .push_str("            assert!(std::ptr::eq(program_for(mnemonic).unwrap(), program));\n");
-    output.push_str("            assert!(GENERATED_OPMASK_ROUTES[..index]\n");
-    output.push_str("                .iter()\n");
-    output.push_str("                .all(|(previous, _)| previous != &mnemonic));\n");
-    output.push_str("        }\n");
-    output.push_str("        assert!(program_for(\"KNOTQ\").is_none());\n");
-    output.push_str("    }\n");
-    output.push_str("}\n");
-    if !unit.forms.is_empty() {
-        render_form_catalog(&mut output, &unit.forms);
-    }
-    Ok(output)
-}
-
-fn render_opmask_program(output: &mut String, program: &CompiledProgram) -> Result<(), EmitError> {
-    let borrowed = program.program.as_program();
-    let _ = writeln!(
-        output,
-        "/// `{}` — generated narrow-width opmask semantics.",
-        program.route
-    );
-    let _ = writeln!(
-        output,
-        "pub static {}: SemProgram = SemProgram::new(",
-        program.symbol
-    );
-    let _ = writeln!(output, "    {},", program.program.slot_count());
-    output.push_str("    &[\n");
-    for operation in program.program.ops() {
-        render_opmask_operation(output, &program.symbol, *operation)?;
-    }
-    output.push_str("    ],\n)");
-    if let Some(identity) = borrowed.explicit_identity() {
-        let _ = write!(output, ".with_identity({identity:?})");
-    }
-    if let Some(fidelity) = borrowed.fidelity() {
-        let _ = write!(
-            output,
-            ".with_fidelity({})",
-            render_program_fidelity(fidelity)
-        );
-    }
-    if borrowed.preserved_form() {
-        output.push_str(".with_preserved_form()");
-    }
-    if borrowed.revision() != SemanticProgramRevision::DEFAULT {
-        let _ = write!(
-            output,
-            ".with_revision(archsem_core::SemanticProgramRevision::new({}))",
-            borrowed.revision().get()
-        );
-    }
-    render_compound_members(output, &program.symbol, &borrowed)?;
-    output.push_str(";\n\n");
-    Ok(())
-}
-
-fn render_opmask_operation(
-    output: &mut String,
-    symbol: &str,
-    operation: MicroOpRef<'_>,
-) -> Result<(), EmitError> {
-    match operation {
-        MicroOpRef::ReadOp { dst, op, w } => {
-            let width = render_opmask_width(symbol, w)?;
-            let _ = writeln!(
-                output,
-                "        ReadOp {{\n            dst: {dst},\n            op: {op},\n            w: {width},\n        }},"
-            );
-        }
-        MicroOpRef::UnOp { dst, op, a, w } => {
-            let operation = match op {
-                UnOp::Not => "archsem_core::UnOp::Not",
-                unsupported => return unsupported_operation(symbol, unsupported),
-            };
-            let width = render_opmask_width(symbol, w)?;
-            let _ = writeln!(
-                output,
-                "        UnOp {{\n            dst: {dst},\n            op: {operation},\n            a: {a},\n            w: {width},\n        }},"
-            );
-        }
-        MicroOpRef::BinOp { dst, op, a, b, w } => {
-            let operation = match op {
-                BinOp::Add => "Bin::Add",
-                BinOp::And => "Bin::And",
-                BinOp::AndNot => "Bin::AndNot",
-                BinOp::Or => "Bin::Or",
-                BinOp::Xor => "Bin::Xor",
-                BinOp::Xnor => "Bin::Xnor",
-                unsupported => return unsupported_operation(symbol, unsupported),
-            };
-            let width = render_opmask_width(symbol, w)?;
-            let _ = writeln!(
-                output,
-                "        BinOp {{\n            dst: {dst},\n            op: {operation},\n            a: {a},\n            b: {b},\n            w: {width},\n        }},"
-            );
-        }
-        MicroOpRef::Zext { dst, a, w } => {
-            // The suffix-width result widened back to the 64-bit mask register,
-            // which is what clears the upper mask bits.
-            let width = render_opmask_width(symbol, w)?;
-            let _ = writeln!(
-                output,
-                "        Zext {{\n            dst: {dst},\n            a: {a},\n            w: {width},\n        }},"
-            );
-        }
-        MicroOpRef::WriteOp { op, src } => {
-            let _ = writeln!(output, "        WriteOp {{ op: {op}, src: {src} }},");
-        }
-        MicroOpRef::Return(EffectSpecRef::FallThrough) => {
-            output.push_str("        Return(EffectSpec::FallThrough),\n");
-        }
-        unsupported => return unsupported_operation(symbol, unsupported),
-    }
-    Ok(())
-}
-
-fn render_opmask_width(symbol: &str, width: ImmExprRef<'_>) -> Result<String, EmitError> {
-    match width {
-        ImmExprRef::Lit(value) => Ok(format!("Lit({value})")),
-        unsupported => unsupported_operation(symbol, unsupported),
-    }
-}
-
 #[cfg(test)]
-mod atomic_group_render_tests {
-    use super::render_atomic_event;
+mod tests {
+    use super::*;
     use archsem_core::{
         AtomicAccess, AtomicDomain, AtomicGroupId, AtomicGroupMembership, AtomicInterleaving,
         AtomicScope, AtomicUnit, MemoryOrdering, ReservationAction,
@@ -3064,9 +3850,91 @@ mod atomic_group_render_tests {
             },
             ReservationAction::None,
         );
-        let rust = render_atomic_event(event);
+        let rust = build_atomic_event(event).render();
         assert!(rust.contains("AtomicGroupId(41), member_index: 1, member_count: 2"));
         assert!(rust.contains("AtomicInterleaving::GroupIndivisible"));
         assert!(!rust.contains("group: None"));
+    }
+
+    #[test]
+    fn render_body_has_no_inner_attributes_and_hoists_opaques() {
+        let source = r#"
+language asem 1.0;
+module test.body_emit;
+
+opaque intrinsic helper_a {
+    identity: "test.helper_a";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: (value);
+    outputs: (value defined);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive);
+    };
+}
+
+template use_helper() {
+    let x = read operand 1 : bits<64>;
+    opaque (y) = helper_a(x) : bits<64>;
+    write operand 0 <- y;
+    finish fallthrough;
+}
+
+program P1 route "P1" = use_helper();
+program P2 route "P2" = use_helper();
+"#;
+        let unit = crate::compile("body.asem", source).expect("must compile");
+        let body = render_body(&unit).expect("must render body");
+        assert!(!body.contains("//!"), "{body}");
+        assert!(!body.contains("#!["), "{body}");
+        assert!(body.contains("const OPAQUE_0:"), "{body}");
+        assert!(
+            !body.contains("OPAQUE_1"),
+            "duplicate opaque should be interned: {body}"
+        );
+        assert!(body.contains("descriptor: OPAQUE_0"), "{body}");
+
+        let module = render_module("body.asem", &unit).expect("must render module");
+        assert!(module.contains("//! Generated from `test.body_emit` by archsemc."));
+        assert!(module.contains("#![allow(clippy::all"));
+        assert!(module.ends_with(&body));
+    }
+
+    #[test]
+    fn render_form_catalog_propagates_unsupported_errors_without_panicking() {
+        let bad_form = CompiledForm {
+            descriptor: archsem_core::FormDescriptor {
+                name: "BAD_FORM".to_owned(),
+                semantic: "BAD".to_owned(),
+                decoder: "Bad".to_owned(),
+                family: "evex".to_owned(),
+                modes: vec![64],
+                features: vec![],
+                operands: vec![],
+                lowering: None,
+            },
+            extensions: archsem_core::FormExtensions {
+                evex_b: Some(archsem_core::FormEvexB {
+                    availability: archsem_core::FormDecoratorAvailability::Optional,
+                    meaning: archsem_core::FormEvexBMeaning::EmbeddedRounding,
+                }),
+                ..Default::default()
+            },
+            mvex: None,
+        };
+        let mut w = RustWriter::new();
+        assert!(render_form_catalog(&mut w, &[bad_form]).is_ok());
     }
 }

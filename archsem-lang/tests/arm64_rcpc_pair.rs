@@ -14,13 +14,13 @@ fn authored() -> &'static SemProgram {
         let unit = Box::leak(Box::new(
             archsem_lang::compile_with_loader(
                 "rcpc_pair.asem",
-                include_str!("../../semantics/arm64/rcpc_pair.asem"),
+                include_str!("../../archsem-arm64/semantics/rcpc_pair.asem"),
                 &archsem_lang::RegisterEnv::new(),
                 &archsem_lang::FileLoader::new(
                     "rcpc_pair.asem",
                     std::path::Path::new(concat!(
                         env!("CARGO_MANIFEST_DIR"),
-                        "/../semantics/arm64/rcpc_pair.asem"
+                        "/../archsem-arm64/semantics/rcpc_pair.asem"
                     )),
                 ),
             )
@@ -108,13 +108,13 @@ fn stilp_authored_source_and_native_program_verify_for_every_shape() {
 fn stilp_source_retains_policies_and_writeback_predicate_in_portable_and_rust_output() {
     let unit = archsem_lang::compile_with_loader(
         "rcpc_pair.asem",
-        include_str!("../../semantics/arm64/rcpc_pair.asem"),
+        include_str!("../../archsem-arm64/semantics/rcpc_pair.asem"),
         &archsem_lang::RegisterEnv::new(),
         &archsem_lang::FileLoader::new(
             "rcpc_pair.asem",
             std::path::Path::new(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../semantics/arm64/rcpc_pair.asem"
+                "/../archsem-arm64/semantics/rcpc_pair.asem"
             )),
         ),
     )
@@ -147,7 +147,7 @@ fn stilp_source_retains_policies_and_writeback_predicate_in_portable_and_rust_ou
         }
     }
     for index in ["-1", "256"] {
-        let invalid = include_str!("../../semantics/arm64/rcpc_pair.asem").replace(
+        let invalid = include_str!("../../archsem-arm64/semantics/rcpc_pair.asem").replace(
             "operand_has_writeback(2)",
             &format!("operand_has_writeback({index})"),
         );
@@ -159,7 +159,7 @@ fn stilp_source_retains_policies_and_writeback_predicate_in_portable_and_rust_ou
                 "bad.asem",
                 std::path::Path::new(concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/../semantics/arm64/rcpc_pair.asem"
+                    "/../archsem-arm64/semantics/rcpc_pair.asem"
                 ))
             )
         )
@@ -793,13 +793,13 @@ fn authored_load() -> &'static SemProgram {
         let unit = Box::leak(Box::new(
             archsem_lang::compile_with_loader(
                 "rcpc_pair.asem",
-                include_str!("../../semantics/arm64/rcpc_pair.asem"),
+                include_str!("../../archsem-arm64/semantics/rcpc_pair.asem"),
                 &archsem_lang::RegisterEnv::new(),
                 &archsem_lang::FileLoader::new(
                     "rcpc_pair.asem",
                     std::path::Path::new(concat!(
                         env!("CARGO_MANIFEST_DIR"),
-                        "/../semantics/arm64/rcpc_pair.asem"
+                        "/../archsem-arm64/semantics/rcpc_pair.asem"
                     )),
                 ),
             )
@@ -1198,13 +1198,13 @@ fn ldiapp_order_overlap_and_faults_match_independent_state_oracle() {
 fn ldiapp_portable_and_rust_output_preserve_finite_choices_and_register_predicate() {
     let unit = archsem_lang::compile_with_loader(
         "pair.asem",
-        include_str!("../../semantics/arm64/rcpc_pair.asem"),
+        include_str!("../../archsem-arm64/semantics/rcpc_pair.asem"),
         &archsem_lang::RegisterEnv::new(),
         &archsem_lang::FileLoader::new(
             "pair.asem",
             std::path::Path::new(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../semantics/arm64/rcpc_pair.asem"
+                "/../archsem-arm64/semantics/rcpc_pair.asem"
             )),
         ),
     )
@@ -1233,7 +1233,7 @@ fn ldiapp_portable_and_rust_output_preserve_finite_choices_and_register_predicat
         }
     }
     for values in ["", "-1, 1, 2", "0, 1, 4", "0, 1,"] {
-        let invalid = include_str!("../../semantics/arm64/rcpc_pair.asem")
+        let invalid = include_str!("../../archsem-arm64/semantics/rcpc_pair.asem")
             .replace("values(0, 1, 2)", &format!("values({values})"));
         assert!(archsem_lang::compile_with_loader(
             "bad.asem",
@@ -1243,14 +1243,14 @@ fn ldiapp_portable_and_rust_output_preserve_finite_choices_and_register_predicat
                 "bad.asem",
                 std::path::Path::new(concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/../semantics/arm64/rcpc_pair.asem"
+                    "/../archsem-arm64/semantics/rcpc_pair.asem"
                 ))
             )
         )
         .is_err());
     }
     for indices in ["-1, 1", "0, 256"] {
-        let invalid = include_str!("../../semantics/arm64/rcpc_pair.asem").replace(
+        let invalid = include_str!("../../archsem-arm64/semantics/rcpc_pair.asem").replace(
             "operands_same_register(0, 1)",
             &format!("operands_same_register({indices})"),
         );
@@ -1262,7 +1262,7 @@ fn ldiapp_portable_and_rust_output_preserve_finite_choices_and_register_predicat
                 "bad.asem",
                 std::path::Path::new(concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/../semantics/arm64/rcpc_pair.asem"
+                    "/../archsem-arm64/semantics/rcpc_pair.asem"
                 ))
             )
         )

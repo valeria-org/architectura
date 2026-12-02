@@ -1,5 +1,5 @@
 //! Differential execution of the x87 native-projection programs
-//! (`archsem_x86::x87_projection`, `semantics/x86/x87_projection.asem`)
+//! (`archsem_x86::x87_projection`, `archsem-x86/semantics/x87_projection.asem`)
 //! against the default exact routes (`x87_exact.asem`, `x87_state_image.asem`) through the
 //! reference interpreter, on randomized machine states in 64-bit and 32-bit
 //! protected mode.

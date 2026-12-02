@@ -3863,71 +3863,273 @@ pub fn dot(unit: &CompiledUnit, program: &CompiledProgram, naming: &Naming) -> S
 /// Render the program's dataflow as JSON text.
 #[must_use]
 pub fn json(unit: &CompiledUnit, program: &CompiledProgram, naming: &Naming) -> String {
-    format!(
-        "{}
-",
-        serde_json::to_string_pretty(&json_value(unit, program, naming)).unwrap_or_default()
-    )
+    let graph = build_graph(program, naming);
+    let unrendered = graph
+        .nodes
+        .iter()
+        .filter(|node| node.kind == NodeKind::Unknown)
+        .count();
+
+    let mut writer = JsonWriter::new();
+    writer.begin_object();
+    writer.field_str("module", &unit.module);
+    writer.field_str("namespace", naming.namespace());
+    writer.field_str("program", &program.symbol);
+    writer.field_str("route", &program.route);
+    writer.field_bool("routed", program.routed);
+    writer.field_u64("slots", u64::from(program.program.slot_count()));
+
+    writer.begin_object_field("slot_names");
+    for (slot, name) in &program.slot_names {
+        let key = slot.to_string();
+        writer.field_str(&key, name);
+    }
+    writer.end_object();
+
+    writer.begin_array_field("blocks");
+    for cluster in &graph.clusters {
+        writer.begin_array_object();
+        writer.field_usize("id", cluster.id);
+        writer.field_opt_usize("parent", cluster.parent);
+        writer.field_str("label", &cluster.label);
+        writer.end_object();
+    }
+    writer.end_array();
+
+    writer.begin_array_field("nodes");
+    for node in &graph.nodes {
+        writer.begin_array_object();
+        writer.field_usize("id", node.id);
+        writer.field_str("kind", node.kind.as_str());
+        writer.field_str("label", &node.label);
+        writer.field_u16_slice("dsts", &node.dsts);
+        // `null` means the op's reads are not modeled — distinct from
+        // `[]`, which means it genuinely reads nothing.
+        writer.field_opt_u16_slice("srcs", node.srcs.as_deref());
+        writer.field_usize("block", node.cluster);
+        writer.end_object();
+    }
+    writer.end_array();
+
+    writer.begin_array_field("edges");
+    for (from, to, slot) in &graph.edges {
+        writer.begin_array_object();
+        writer.field_usize("from", *from);
+        writer.field_usize("to", *to);
+        writer.field_u64("slot", u64::from(*slot));
+        writer.end_object();
+    }
+    writer.end_array();
+
+    writer.begin_array_field("undefined_slots");
+    for slot in &graph.undefined {
+        writer.array_u64(u64::from(*slot));
+    }
+    writer.end_array();
+
+    writer.field_usize("unrendered", unrendered);
+    writer.end_object();
+    writer.finish()
 }
 
 /// The program's dataflow as a JSON document, so a caller rendering several
 /// programs can collect them into one array.
+#[cfg(feature = "serde")]
 #[must_use]
 pub fn json_value(
     unit: &CompiledUnit,
     program: &CompiledProgram,
     naming: &Naming,
 ) -> serde_json::Value {
-    let graph = build_graph(program, naming);
-    let nodes: Vec<serde_json::Value> = graph
-        .nodes
-        .iter()
-        .map(|node| {
-            serde_json::json!({
-                "id": node.id,
-                "kind": node.kind.as_str(),
-                "label": node.label,
-                "dsts": node.dsts,
-                // `null` means the op's reads are not modeled — distinct from
-                // `[]`, which means it genuinely reads nothing.
-                "srcs": node.srcs,
-                "block": node.cluster,
-            })
-        })
-        .collect();
-    let edges: Vec<serde_json::Value> = graph
-        .edges
-        .iter()
-        .map(|(from, to, slot)| serde_json::json!({ "from": from, "to": to, "slot": slot }))
-        .collect();
-    let blocks: Vec<serde_json::Value> = graph
-        .clusters
-        .iter()
-        .map(|cluster| {
-            serde_json::json!({
-                "id": cluster.id,
-                "parent": cluster.parent,
-                "label": cluster.label,
-            })
-        })
-        .collect();
-    let unrendered = graph
-        .nodes
-        .iter()
-        .filter(|node| node.kind == NodeKind::Unknown)
-        .count();
-    serde_json::json!({
-        "module": unit.module,
-        "namespace": naming.namespace(),
-        "program": program.symbol,
-        "route": program.route,
-        "routed": program.routed,
-        "slots": program.program.slot_count(),
-        "slot_names": program.slot_names,
-        "blocks": blocks,
-        "nodes": nodes,
-        "edges": edges,
-        "undefined_slots": graph.undefined,
-        "unrendered": unrendered,
-    })
+    serde_json::from_str(&json(unit, program, naming))
+        .expect("schematic::json always produces valid JSON")
+}
+
+/// Minimal dependency-free pretty JSON writer for [`json`].
+struct JsonWriter {
+    out: String,
+    depth: usize,
+    needs_comma: Vec<bool>,
+}
+
+impl JsonWriter {
+    fn new() -> Self {
+        Self {
+            out: String::new(),
+            depth: 0,
+            needs_comma: Vec::new(),
+        }
+    }
+
+    fn finish(mut self) -> String {
+        self.out.push('\n');
+        self.out
+    }
+
+    fn push_indent(&mut self) {
+        for _ in 0..self.depth {
+            self.out.push_str("  ");
+        }
+    }
+
+    fn before_entry(&mut self) {
+        if let Some(flag) = self.needs_comma.last_mut() {
+            if *flag {
+                self.out.push(',');
+            }
+            self.out.push('\n');
+            *flag = true;
+        }
+        self.push_indent();
+    }
+
+    fn write_key(&mut self, key: &str) {
+        self.before_entry();
+        write_json_str(&mut self.out, key);
+        self.out.push_str(": ");
+    }
+
+    fn begin_object(&mut self) {
+        self.out.push('{');
+        self.depth += 1;
+        self.needs_comma.push(false);
+    }
+
+    fn begin_array_object(&mut self) {
+        self.before_entry();
+        self.begin_object();
+    }
+
+    fn begin_object_field(&mut self, key: &str) {
+        self.write_key(key);
+        self.begin_object();
+    }
+
+    fn end_object(&mut self) {
+        let had_items = self.needs_comma.pop().unwrap_or(false);
+        self.depth -= 1;
+        if had_items {
+            self.out.push('\n');
+            self.push_indent();
+        }
+        self.out.push('}');
+    }
+
+    fn begin_array_field(&mut self, key: &str) {
+        self.write_key(key);
+        self.out.push('[');
+        self.depth += 1;
+        self.needs_comma.push(false);
+    }
+
+    fn end_array(&mut self) {
+        let had_items = self.needs_comma.pop().unwrap_or(false);
+        self.depth -= 1;
+        if had_items {
+            self.out.push('\n');
+            self.push_indent();
+        }
+        self.out.push(']');
+    }
+
+    fn field_str(&mut self, key: &str, value: &str) {
+        self.write_key(key);
+        write_json_str(&mut self.out, value);
+    }
+
+    fn field_bool(&mut self, key: &str, value: bool) {
+        self.write_key(key);
+        self.out.push_str(if value { "true" } else { "false" });
+    }
+
+    fn field_u64(&mut self, key: &str, value: u64) {
+        self.write_key(key);
+        let _ = write!(self.out, "{value}");
+    }
+
+    fn field_usize(&mut self, key: &str, value: usize) {
+        self.write_key(key);
+        let _ = write!(self.out, "{value}");
+    }
+
+    fn field_opt_usize(&mut self, key: &str, value: Option<usize>) {
+        self.write_key(key);
+        match value {
+            Some(v) => {
+                let _ = write!(self.out, "{v}");
+            }
+            None => self.out.push_str("null"),
+        }
+    }
+
+    fn array_u64(&mut self, value: u64) {
+        self.before_entry();
+        let _ = write!(self.out, "{value}");
+    }
+
+    fn write_u16_array(&mut self, values: &[u16]) {
+        if values.is_empty() {
+            self.out.push_str("[]");
+            return;
+        }
+        self.out.push('[');
+        self.depth += 1;
+        for (idx, value) in values.iter().enumerate() {
+            if idx > 0 {
+                self.out.push(',');
+            }
+            self.out.push('\n');
+            self.push_indent();
+            let _ = write!(self.out, "{value}");
+        }
+        self.depth -= 1;
+        self.out.push('\n');
+        self.push_indent();
+        self.out.push(']');
+    }
+
+    fn field_u16_slice(&mut self, key: &str, values: &[u16]) {
+        self.write_key(key);
+        self.write_u16_array(values);
+    }
+
+    fn field_opt_u16_slice(&mut self, key: &str, values: Option<&[u16]>) {
+        self.write_key(key);
+        match values {
+            Some(slice) => self.write_u16_array(slice),
+            None => self.out.push_str("null"),
+        }
+    }
+}
+
+fn write_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+#[cfg(test)]
+mod json_writer_tests {
+    use super::write_json_str;
+
+    #[test]
+    fn json_string_escaping_handles_control_chars_and_quotes() {
+        let mut out = String::new();
+        write_json_str(&mut out, "a\"b\\c\n\r\t\x08\x0c\x01");
+        assert_eq!(out, r#""a\"b\\c\n\r\t\b\f\u0001""#);
+    }
 }

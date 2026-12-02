@@ -1,5 +1,5 @@
 //! Concrete execution of the x86 decimal-adjust family and SALC
-//! (`semantics/x86/bcd.asem`) in 32-bit protected mode.
+//! (`archsem-x86/semantics/bcd.asem`) in 32-bit protected mode.
 //!
 //! Every lifted route is executed through the reference interpreter and
 //! compared against a direct Rust transcription of the Intel SDM Vol. 2A

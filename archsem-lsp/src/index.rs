@@ -113,7 +113,7 @@ pub struct Binding {
 ///
 /// The lookups are indexed rather than scanned. Semantic tokens classify every
 /// identifier in the buffer, and the largest checked-in source
-/// (`semantics/wasm/core.asem`) holds 2,600 items and 330,000 tokens, so a
+/// (`archsem-wasm/semantics/core.asem`) holds 2,600 items and 330,000 tokens, so a
 /// linear scan per token is the difference between a highlight pass that takes
 /// a fifth of a second and one that takes several.
 #[derive(Clone, Debug, Default)]

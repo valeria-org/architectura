@@ -10,13 +10,15 @@ use archsem_core::opaque::{
 use archsem_core::vm::MicroOpRef;
 use archsem_core::{FormDecoratorAvailability, RegisterId, SemProgram};
 
-#[rustfmt::skip]
-#[path = "../src/generated/privileged_misc_programs.rs"]
-mod generated_privileged_misc;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_privileged_misc {
+    include!(concat!(env!("OUT_DIR"), "/privileged_misc_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "../src/generated/system_state_programs.rs"]
-mod generated_system_state;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_system_state {
+    include!(concat!(env!("OUT_DIR"), "/system_state_programs.rs"));
+}
 
 fn opaque_contracts(program: &SemProgram) -> Vec<(String, bool, bool)> {
     program

@@ -21,6 +21,9 @@ archsem-core = { workspace = true }
 # pure IR-agnostic data and remains usable without a decoder dependency.
 iced-x86 = { workspace = true, optional = true }
 
+[build-dependencies]
+archsem-lang = { workspace = true }
+
 [features]
 default = []
 iced = ["dep:iced-x86"]

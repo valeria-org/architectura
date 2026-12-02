@@ -19,7 +19,7 @@ Instead of coupling instruction semantics to a single compiler or analysis IR, A
 | --- | --- |
 | **Architectura** | Project and repository (`valeria-org/architectura`) |
 | **`archsem-*` / `libarchsem`** | Modular Rust crates and native C/C++ library (`archsem.h`, `archsem.hpp`) |
-| **Asem** (`.asem`) | Domain-specific language for authoring verified instruction semantics (`semantics/`, compiled by `archsemc`) |
+| **Asem** (`.asem`) | Domain-specific language for authoring verified instruction semantics (`<crate>/semantics/*.asem`, compiled at build time by `archsem-lang` via `build.rs`) |
 
 ---
 
@@ -179,7 +179,7 @@ Key properties of the semantic contract:
 | --- | --- |
 | [`archsem-capi`](archsem-capi) | Native C ABI (`archsem.h`), header-only C++17 wrapper (`archsem.hpp`), and CMake target |
 | [`archsem-llvm`](archsem-llvm) | LLVM 21 IR backend (`IrEmitter` over `llvm-sys`) |
-| [`archsem-lang`](archsem-lang) / `archsemc` | Host compiler and CLI for `.asem` semantic sources in [`semantics/`](semantics/) |
+| [`archsem-lang`](archsem-lang) / `archsemc` | Asem compiler library (build-time `build.rs` driver via `SemanticsBuild`) and CLI for `<crate>/semantics/*.asem` |
 | [`archsem-lsp`](archsem-lsp) / [`editors/zed/asem`](editors/zed/asem) | Language server and Zed editor extension for `.asem` |
 | `archsem-export` | Machine-readable JSON table, coverage, and instruction-inspection CLI |
 | [`archsem-uops-info`](archsem-uops-info) | Offline `uops.info` XML snapshot importer |

@@ -2,7 +2,7 @@
 //! canonical `archsem-core` [`SemProgramBuilder`].
 //!
 //! This is the semantic middle-end. It does not re-implement the verifier: each
-//! program is lowered to the builder used by `archsem-gen`, and
+//! program is lowered to [`SemProgramBuilder`], and
 //! `SemProgramBuilder::finish` runs the authoritative canonical verification.
 //! Front-end checks here exist only to turn raw slot/operand failures into
 //! source-located diagnostics before the verifier ever sees them, and to wrap

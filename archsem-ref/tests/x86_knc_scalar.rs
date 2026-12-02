@@ -1,5 +1,5 @@
 //! Concrete execution of the Knights Corner KNC-VEX mask, mask-branch,
-//! bit-count and cache-hint routes (`semantics/x86/knc_scalar.asem`).
+//! bit-count and cache-hint routes (`archsem-x86/semantics/knc_scalar.asem`).
 
 #[path = "support/knc.rs"]
 mod knc;

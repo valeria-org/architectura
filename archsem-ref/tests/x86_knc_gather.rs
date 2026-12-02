@@ -1,5 +1,5 @@
 //! Concrete execution of the Knights Corner VSIB gather, scatter and
-//! gather/scatter-prefetch routes (`semantics/x86/knc_gather.asem`).
+//! gather/scatter-prefetch routes (`archsem-x86/semantics/knc_gather.asem`).
 //!
 //! SELECT_SUBSET is the declared choice keyed 9192 (gathers), 9193 (scatters)
 //! and 9194 (prefetches); scripting it to all ones selects the whole write

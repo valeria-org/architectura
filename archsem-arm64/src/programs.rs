@@ -13,120 +13,202 @@ use archsem_core::{ChoiceKey, FaultClass, FaultKind, FaultTrigger};
 // and `archsem-lang/tests/generated_arm64_drift.rs`; rustfmt would otherwise
 // reflow tables it does not own. The skip sits on the declaration because
 // `#![rustfmt::skip]` as an inner attribute is still unstable.
-#[rustfmt::skip]
-mod exclusive_ldst;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod exclusive_ldst {
+    include!(concat!(env!("OUT_DIR"), "/exclusive_ldst.rs"));
+}
 pub use exclusive_ldst::{LDAXP, LDAXR, LDXP, LDXR, STLXP, STLXR, STXP, STXR};
-#[rustfmt::skip]
-mod ordered_memory;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod ordered_memory {
+    include!(concat!(env!("OUT_DIR"), "/ordered_memory.rs"));
+}
 pub use ordered_memory::{LDAR, LDARB, LDARH, STLR, STLRB, STLRH};
-#[rustfmt::skip]
-mod limited_order_memory;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod limited_order_memory {
+    include!(concat!(env!("OUT_DIR"), "/limited_order_memory.rs"));
+}
 pub use limited_order_memory::{LDLAR, LDLARB, LDLARH, STLLR, STLLRB, STLLRH};
-#[rustfmt::skip]
-mod unprivileged_memory;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod unprivileged_memory {
+    include!(concat!(env!("OUT_DIR"), "/unprivileged_memory.rs"));
+}
 pub use unprivileged_memory::{LDTR, LDTRB, LDTRH, LDTRSB, LDTRSH, LDTRSW, STTR, STTRB, STTRH};
-#[rustfmt::skip]
-mod rcpc_memory;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod rcpc_memory {
+    include!(concat!(env!("OUT_DIR"), "/rcpc_memory.rs"));
+}
 pub use rcpc_memory::{
     LDAPR, LDAPRB, LDAPRH, LDAPUR, LDAPURB, LDAPURH, LDAPURSB, LDAPURSH, LDAPURSW, STLUR, STLURB,
     STLURH,
 };
-#[rustfmt::skip]
-mod rcpc_pair;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod rcpc_pair {
+    include!(concat!(env!("OUT_DIR"), "/rcpc_pair.rs"));
+}
 pub use rcpc_pair::{LDIAPP, STILP};
-#[rustfmt::skip]
-mod load_store_pair;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod load_store_pair {
+    include!(concat!(env!("OUT_DIR"), "/load_store_pair.rs"));
+}
 pub use load_store_pair::{LDP, LDPSW, STP};
-#[rustfmt::skip]
-mod lse_atomics;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod lse_atomics {
+    include!(concat!(env!("OUT_DIR"), "/lse_atomics.rs"));
+}
 pub use lse_atomics::{
     CAS, CASP, LDADD, LDCLR, LDEOR, LDSET, LDSMAX, LDSMIN, LDUMAX, LDUMIN, STADD, STCLR, STEOR,
     STSET, STSMAX, STSMIN, STUMAX, STUMIN, SWP,
 };
-#[rustfmt::skip]
-mod memory_transfer;
-#[rustfmt::skip]
-mod structured_memory;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod memory_transfer {
+    include!(concat!(env!("OUT_DIR"), "/memory_transfer.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod structured_memory {
+    include!(concat!(env!("OUT_DIR"), "/structured_memory.rs"));
+}
 pub use structured_memory::{LD1, LD1R, LD2, LD3, LD4, ST1, ST2, ST3, ST4};
 // Scalar CSSC/CMPBR, system, pointer-authentication, checked-pointer, Apple
 // and decoder-extension routes; each owning module selects the route.
-#[rustfmt::skip]
-pub(crate) mod sysptr_cssc_cmpbr;
-#[rustfmt::skip]
-pub(crate) mod sysptr_apple;
-#[rustfmt::skip]
-pub(crate) mod sysptr_decoder_ext;
-#[rustfmt::skip]
-pub(crate) mod sysptr_pauth;
-#[rustfmt::skip]
-pub(crate) mod sysptr_pointer;
-#[rustfmt::skip]
-pub(crate) mod sysptr_system_binding;
-#[rustfmt::skip]
-pub(crate) mod sysptr_system_state;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sysptr_cssc_cmpbr {
+    include!(concat!(env!("OUT_DIR"), "/sysptr_cssc_cmpbr.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sysptr_apple {
+    include!(concat!(env!("OUT_DIR"), "/sysptr_apple.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sysptr_decoder_ext {
+    include!(concat!(env!("OUT_DIR"), "/sysptr_decoder_ext.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sysptr_pauth {
+    include!(concat!(env!("OUT_DIR"), "/sysptr_pauth.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sysptr_pointer {
+    include!(concat!(env!("OUT_DIR"), "/sysptr_pointer.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sysptr_system_binding {
+    include!(concat!(env!("OUT_DIR"), "/sysptr_system_binding.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sysptr_system_state {
+    include!(concat!(env!("OUT_DIR"), "/sysptr_system_state.rs"));
+}
 // MOPS, LS64, RCW, LSE128 pair, unprivileged atomic/pair and MTE tag-memory
 // routes; each owning module selects the route.
-#[rustfmt::skip]
-pub(crate) mod memext_atomic_extra;
-#[rustfmt::skip]
-pub(crate) mod memext_ls64;
-#[rustfmt::skip]
-pub(crate) mod memext_lse_pair;
-#[rustfmt::skip]
-pub(crate) mod memext_memory_pair_extra;
-#[rustfmt::skip]
-pub(crate) mod memext_mops;
-#[rustfmt::skip]
-pub(crate) mod memext_mte_memory;
-#[rustfmt::skip]
-pub(crate) mod memext_rcw;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod memext_atomic_extra {
+    include!(concat!(env!("OUT_DIR"), "/memext_atomic_extra.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod memext_ls64 {
+    include!(concat!(env!("OUT_DIR"), "/memext_ls64.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod memext_lse_pair {
+    include!(concat!(env!("OUT_DIR"), "/memext_lse_pair.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod memext_memory_pair_extra {
+    include!(concat!(env!("OUT_DIR"), "/memext_memory_pair_extra.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod memext_mops {
+    include!(concat!(env!("OUT_DIR"), "/memext_mops.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod memext_mte_memory {
+    include!(concat!(env!("OUT_DIR"), "/memext_mte_memory.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod memext_rcw {
+    include!(concat!(env!("OUT_DIR"), "/memext_rcw.rs"));
+}
 // LUTI2/LUTI4 (Advanced SIMD, SVE, SME2 ZT0) routes; vector_lookup.rs selects
 // the route from the decoded form.
-#[rustfmt::skip]
-pub(crate) mod neon_lookup_luti;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod neon_lookup_luti {
+    include!(concat!(env!("OUT_DIR"), "/neon_lookup_luti.rs"));
+}
 // The `vector_overlap` write hook bracketing fixed-width V writes through the
 // overlapping Z storage; vector_state.rs applies it.
-#[rustfmt::skip]
-pub(crate) mod neon_vector_state;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod neon_vector_state {
+    include!(concat!(env!("OUT_DIR"), "/neon_vector_state.rs"));
+}
 // SME mode, ZA/ZT0 storage, tile/array moves and multi-vector group routes;
 // each owning module (sme*.rs) selects the route.
-#[rustfmt::skip]
-pub(crate) mod sme_array;
-#[rustfmt::skip]
-pub(crate) mod sme_mode;
-#[rustfmt::skip]
-pub(crate) mod sme_group;
-#[rustfmt::skip]
-pub(crate) mod sme_storage;
-#[rustfmt::skip]
-pub(crate) mod sme_tile;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sme_array {
+    include!(concat!(env!("OUT_DIR"), "/sme_array.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sme_mode {
+    include!(concat!(env!("OUT_DIR"), "/sme_mode.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sme_group {
+    include!(concat!(env!("OUT_DIR"), "/sme_group.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sme_storage {
+    include!(concat!(env!("OUT_DIR"), "/sme_storage.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sme_tile {
+    include!(concat!(env!("OUT_DIR"), "/sme_tile.rs"));
+}
 // SME integer/FP/quarter-tile outer products, multi-vector multiply-add,
 // integer/FP conversions and LUTI6; sme_outer.rs, sme_fp_outer.rs,
 // sme_mop4.rs, sme_multiply.rs, sme_convert.rs, sme_fp_convert.rs and
 // sme_luti6.rs select the route.
-#[rustfmt::skip]
-pub(crate) mod sme_fp_convert;
-#[rustfmt::skip]
-pub(crate) mod sme_fp_outer;
-#[rustfmt::skip]
-pub(crate) mod sme_integer_convert;
-#[rustfmt::skip]
-pub(crate) mod sme_integer_outer;
-#[rustfmt::skip]
-pub(crate) mod sme_luti6;
-#[rustfmt::skip]
-pub(crate) mod sme_mop4;
-#[rustfmt::skip]
-pub(crate) mod sme_multiply;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sme_fp_convert {
+    include!(concat!(env!("OUT_DIR"), "/sme_fp_convert.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sme_fp_outer {
+    include!(concat!(env!("OUT_DIR"), "/sme_fp_outer.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sme_integer_convert {
+    include!(concat!(env!("OUT_DIR"), "/sme_integer_convert.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sme_integer_outer {
+    include!(concat!(env!("OUT_DIR"), "/sme_integer_outer.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sme_luti6 {
+    include!(concat!(env!("OUT_DIR"), "/sme_luti6.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sme_mop4 {
+    include!(concat!(env!("OUT_DIR"), "/sme_mop4.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sme_multiply {
+    include!(concat!(env!("OUT_DIR"), "/sme_multiply.rs"));
+}
 // SVE contiguous/structured/gather/scatter/first-fault/replicating memory,
 // SVE prefetch and SME2 multi-vector memory routes; sve_memory.rs,
 // sve_prefetch.rs and sme_memory.rs select the route.
-#[rustfmt::skip]
-pub(crate) mod sme_mem_group;
-#[rustfmt::skip]
-pub(crate) mod sve_mem_access;
-#[rustfmt::skip]
-pub(crate) mod sve_mem_prefetch;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sme_mem_group {
+    include!(concat!(env!("OUT_DIR"), "/sme_mem_group.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sve_mem_access {
+    include!(concat!(env!("OUT_DIR"), "/sve_mem_access.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sve_mem_prefetch {
+    include!(concat!(env!("OUT_DIR"), "/sve_mem_prefetch.rs"));
+}
 
 /// Generated AArch64 load/store routes. Only decoded-form selection lives
 /// here: the non-temporal pair hints share their base pair route and the
@@ -168,272 +250,431 @@ pub const LDIAPP_WB_CHOICE_KEY: ChoiceKey = ChoiceKey::new(0x4136_344c_4449_5742
 pub const LDIAPP_RT_CHOICE_KEY: ChoiceKey = ChoiceKey::new(0x4136_344c_4449_5254);
 pub const LDIAPP_JOINT_CHOICE_KEY: ChoiceKey = ChoiceKey::new(0x4136_344c_4449_4a54);
 
-#[rustfmt::skip]
-mod neon_absolute_difference;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod neon_absolute_difference {
+    include!(concat!(env!("OUT_DIR"), "/neon_absolute_difference.rs"));
+}
 pub use neon_absolute_difference::{
     SABA, SABAL, SABAL2, SABD, SABDL, SABDL2, UABA, UABAL, UABAL2, UABD, UABDL, UABDL2,
 };
-#[rustfmt::skip]
-mod neon_dot_product;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod neon_dot_product {
+    include!(concat!(env!("OUT_DIR"), "/neon_dot_product.rs"));
+}
 pub use neon_dot_product::{SDOT, UDOT};
-#[rustfmt::skip]
-mod neon_high_narrow_sat;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod neon_high_narrow_sat {
+    include!(concat!(env!("OUT_DIR"), "/neon_high_narrow_sat.rs"));
+}
 pub use neon_high_narrow_sat::{
     ADDHN, ADDHN2, RADDHN, RADDHN2, RSUBHN, RSUBHN2, SQXTN, SQXTN2, SQXTUN, SQXTUN2, SUBHN, SUBHN2,
     UQXTN, UQXTN2,
 };
-#[rustfmt::skip]
-mod neon_i8mm;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod neon_i8mm {
+    include!(concat!(env!("OUT_DIR"), "/neon_i8mm.rs"));
+}
 pub use neon_i8mm::{SMMLA, SUDOT, UMMLA, USDOT, USMMLA};
-#[rustfmt::skip]
-mod neon_integer_estimate;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod neon_integer_estimate {
+    include!(concat!(env!("OUT_DIR"), "/neon_integer_estimate.rs"));
+}
 pub use neon_integer_estimate::{URECPE, URSQRTE};
-#[rustfmt::skip]
-mod neon_unary_mixed_saturating;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod neon_unary_mixed_saturating {
+    include!(concat!(env!("OUT_DIR"), "/neon_unary_mixed_saturating.rs"));
+}
 pub use neon_unary_mixed_saturating::{SQABS, SQNEG, SUQADD, USQADD};
-#[rustfmt::skip]
-mod neon_widen_binop;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod neon_widen_binop {
+    include!(concat!(env!("OUT_DIR"), "/neon_widen_binop.rs"));
+}
 pub use neon_widen_binop::{
     SADDL, SADDL2, SADDW, SADDW2, SSUBL, SSUBL2, SSUBW, SSUBW2, UADDL, UADDL2, UADDW, UADDW2,
     USUBL, USUBL2, USUBW, USUBW2,
 };
-#[rustfmt::skip]
-mod neon_widen_mul;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod neon_widen_mul {
+    include!(concat!(env!("OUT_DIR"), "/neon_widen_mul.rs"));
+}
 pub use neon_widen_mul::{
     SMLAL, SMLAL2, SMLSL, SMLSL2, SMULL, SMULL2, SQDMLAL, SQDMLAL2, SQDMLSL, SQDMLSL2, SQDMULH,
     SQDMULL, SQDMULL2, SQRDMLAH, SQRDMLSH, SQRDMULH, UMLAL, UMLAL2, UMLSL, UMLSL2, UMULL, UMULL2,
 };
-#[rustfmt::skip]
-mod neon_widen_narrow;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod neon_widen_narrow {
+    include!(concat!(env!("OUT_DIR"), "/neon_widen_narrow.rs"));
+}
 pub use neon_widen_narrow::{SSHLL, SSHLL2, SXTL, SXTL2, USHLL, USHLL2, UXTL, UXTL2, XTN, XTN2};
-#[rustfmt::skip]
-mod neon_permute;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod neon_permute {
+    include!(concat!(env!("OUT_DIR"), "/neon_permute.rs"));
+}
 pub use neon_permute::{
     ADDP, EXT, REV16, REV32, REV64, TBL, TBX, TRN1, TRN2, UZP1, UZP2, ZIP1, ZIP2,
 };
-#[rustfmt::skip]
-mod neon_moves_imm;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod neon_moves_imm {
+    include!(concat!(env!("OUT_DIR"), "/neon_moves_imm.rs"));
+}
 pub use neon_moves_imm::{DUP, INS, MOV, MOVI, MOVK, MVNI, SMOV, UMOV};
 
-#[rustfmt::skip]
-mod fp_estimates;
-#[path = "programs/fp_reciprocal.rs"]
-#[rustfmt::skip]
-mod fp_reciprocal;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod fp_estimates {
+    include!(concat!(env!("OUT_DIR"), "/fp_estimates.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod fp_reciprocal {
+    include!(concat!(env!("OUT_DIR"), "/fp_reciprocal.rs"));
+}
 pub use fp_estimates::{FRECPE, FRSQRTE};
 pub use fp_reciprocal::{FRECPS, FRECPX, FRSQRTS};
-#[rustfmt::skip]
-mod fp_sign;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod fp_sign {
+    include!(concat!(env!("OUT_DIR"), "/fp_sign.rs"));
+}
 pub use fp_sign::{FABS, FNEG};
-#[rustfmt::skip]
-mod fp_round;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod fp_round {
+    include!(concat!(env!("OUT_DIR"), "/fp_round.rs"));
+}
 pub use fp_round::{FRINTA, FRINTI, FRINTM, FRINTN, FRINTP, FRINTX, FRINTZ};
-#[rustfmt::skip]
-mod fp_range_round;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod fp_range_round {
+    include!(concat!(env!("OUT_DIR"), "/fp_range_round.rs"));
+}
 pub use fp_range_round::{FRINT32X, FRINT32Z, FRINT64X, FRINT64Z};
-#[rustfmt::skip]
-mod fp_mask_compare;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod fp_mask_compare {
+    include!(concat!(env!("OUT_DIR"), "/fp_mask_compare.rs"));
+}
 pub use fp_mask_compare::{FACGE, FACGT, FCMEQ, FCMGE, FCMGT, FCMLE, FCMLT};
-#[rustfmt::skip]
-mod sve_predicate;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod sve_predicate {
+    include!(concat!(env!("OUT_DIR"), "/sve_predicate.rs"));
+}
 pub use sve_predicate::{
     ADDPL, ADDVL, PFALSE, PTRUE, PTRUES, RDFFR, RDFFRS, RDSVL, RDVL, SETFFR, WRFFR,
 };
-#[rustfmt::skip]
-pub(crate) mod sve_pred_last;
-#[rustfmt::skip]
-pub(crate) mod sve_pred_logic;
-#[rustfmt::skip]
-pub(crate) mod sve_pred_counter;
-#[rustfmt::skip]
-pub(crate) mod sve_pred_extra;
-#[rustfmt::skip]
-pub(crate) mod sve_pred_compare;
-#[rustfmt::skip]
-pub(crate) mod sve_pred_count;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sve_pred_last {
+    include!(concat!(env!("OUT_DIR"), "/sve_pred_last.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sve_pred_logic {
+    include!(concat!(env!("OUT_DIR"), "/sve_pred_logic.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sve_pred_counter {
+    include!(concat!(env!("OUT_DIR"), "/sve_pred_counter.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sve_pred_extra {
+    include!(concat!(env!("OUT_DIR"), "/sve_pred_extra.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sve_pred_compare {
+    include!(concat!(env!("OUT_DIR"), "/sve_pred_compare.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sve_pred_count {
+    include!(concat!(env!("OUT_DIR"), "/sve_pred_count.rs"));
+}
 /// SVE/SVE2 integer, permute, widening and checked-pointer forms.
-#[rustfmt::skip]
-pub(crate) mod sve_integer;
-#[rustfmt::skip]
-mod fp_minmax;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sve_integer {
+    include!(concat!(env!("OUT_DIR"), "/sve_integer.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod fp_minmax {
+    include!(concat!(env!("OUT_DIR"), "/fp_minmax.rs"));
+}
 pub use fp_minmax::{FMAX, FMAXNM, FMIN, FMINNM};
-#[rustfmt::skip]
-mod fp_minmax_reduce;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod fp_minmax_reduce {
+    include!(concat!(env!("OUT_DIR"), "/fp_minmax_reduce.rs"));
+}
 pub use fp_minmax_reduce::{FMAXNMP, FMAXNMV, FMAXP, FMAXV, FMINNMP, FMINNMV, FMINP, FMINV};
-#[rustfmt::skip]
-mod fp_compare;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod fp_compare {
+    include!(concat!(env!("OUT_DIR"), "/fp_compare.rs"));
+}
 pub use fp_compare::{FCCMP, FCCMPE, FCMP, FCMPE};
-#[rustfmt::skip]
-mod fp_js_convert;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod fp_js_convert {
+    include!(concat!(env!("OUT_DIR"), "/fp_js_convert.rs"));
+}
 pub use fp_js_convert::FJCVTZS;
 // SVE floating-point arithmetic, compare, reduction, estimate/rounding and
 // accelerator routes; sve_fp*.rs selects the route.
-#[rustfmt::skip]
-pub(crate) mod sve_fp_arith;
-#[rustfmt::skip]
-pub(crate) mod sve_fp_compare;
-#[rustfmt::skip]
-pub(crate) mod sve_fp_reduce;
-#[rustfmt::skip]
-pub(crate) mod sve_fp_special;
-#[rustfmt::skip]
-pub(crate) mod sve_fp_trig;
-#[rustfmt::skip]
-mod fp_scalar_arith;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sve_fp_arith {
+    include!(concat!(env!("OUT_DIR"), "/sve_fp_arith.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sve_fp_compare {
+    include!(concat!(env!("OUT_DIR"), "/sve_fp_compare.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sve_fp_reduce {
+    include!(concat!(env!("OUT_DIR"), "/sve_fp_reduce.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sve_fp_special {
+    include!(concat!(env!("OUT_DIR"), "/sve_fp_special.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sve_fp_trig {
+    include!(concat!(env!("OUT_DIR"), "/sve_fp_trig.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod fp_scalar_arith {
+    include!(concat!(env!("OUT_DIR"), "/fp_scalar_arith.rs"));
+}
 pub use fp_scalar_arith::{
     FABD, FADD, FCSEL, FDIV, FMADD, FMOV, FMSUB, FMUL, FMULX, FNMADD, FNMSUB, FSQRT, FSUB,
 };
-#[rustfmt::skip]
-mod fp_multiply_negate;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod fp_multiply_negate {
+    include!(concat!(env!("OUT_DIR"), "/fp_multiply_negate.rs"));
+}
 pub use fp_multiply_negate::FNMUL;
-#[rustfmt::skip]
-mod fp_convert;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod fp_convert {
+    include!(concat!(env!("OUT_DIR"), "/fp_convert.rs"));
+}
 pub use fp_convert::{
     FCVT, FCVTAS, FCVTAU, FCVTL, FCVTL2, FCVTMS, FCVTMU, FCVTN, FCVTN2, FCVTNS, FCVTNU, FCVTPS,
     FCVTPU, FCVTXN, FCVTXN2, FCVTZS, FCVTZU, SCVTF, UCVTF,
 };
-#[rustfmt::skip]
-mod scalar_alu_flags;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod scalar_alu_flags {
+    include!(concat!(env!("OUT_DIR"), "/scalar_alu_flags.rs"));
+}
 pub use scalar_alu_flags::{
     ASR, BIC, CLS, CSEL, LSL, LSR, NGC, NGCS, ORR, REV, ROR, SBC, SBCS, SDIV, UDIV,
 };
-#[rustfmt::skip]
-mod scalar_int_alu;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod scalar_int_alu {
+    include!(concat!(env!("OUT_DIR"), "/scalar_int_alu.rs"));
+}
 pub use scalar_int_alu::{
     ADC, ADCS, ADD, ADDS, AND, ANDS, BICS, CLZ, CMN, CMP, CNT, CSET, CSETM, EON, EOR, HINT, MOVN,
     MOVZ, MVN, NEG, NOP, ORN, RBIT, SUB, SUBS, SXTB, SXTH, SXTW, TST, UXTB, UXTH,
 };
-#[rustfmt::skip]
-mod conditional_ops;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod conditional_ops {
+    include!(concat!(env!("OUT_DIR"), "/conditional_ops.rs"));
+}
 pub use conditional_ops::{CCMN, CCMP, CINC, CNEG, CSINC, CSINV, CSNEG};
-#[rustfmt::skip]
-mod bitfield;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod bitfield {
+    include!(concat!(env!("OUT_DIR"), "/bitfield.rs"));
+}
 pub use bitfield::{BFI, BFXIL, EXTR, SBFIZ, SBFX, UBFIZ, UBFX};
-#[rustfmt::skip]
-mod multiply_scalar;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod multiply_scalar {
+    include!(concat!(env!("OUT_DIR"), "/multiply_scalar.rs"));
+}
 pub use multiply_scalar::{
     MADD, MNEG, MSUB, SMADDL, SMNEGL, SMSUBL, SMULH, UMADDL, UMNEGL, UMSUBL, UMULH,
 };
-#[rustfmt::skip]
-mod crc_and_flags;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod crc_and_flags {
+    include!(concat!(env!("OUT_DIR"), "/crc_and_flags.rs"));
+}
 pub use crc_and_flags::{
     AXFLAG, CFINV, CRC32B, CRC32CB, CRC32CH, CRC32CW, CRC32CX, CRC32H, CRC32W, CRC32X, RMIF,
     SETF16, SETF8, XAFLAG,
 };
-#[rustfmt::skip]
-mod branch_misc;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod branch_misc {
+    include!(concat!(env!("OUT_DIR"), "/branch_misc.rs"));
+}
 pub use branch_misc::{ADR, ADRP, BL, BLR, BR, RET};
-#[rustfmt::skip]
-mod system_barriers;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod system_barriers {
+    include!(concat!(env!("OUT_DIR"), "/system_barriers.rs"));
+}
 pub use system_barriers::{
     BRK, CLREX, DMB, DSB, HLT, HVC, ISB, MRS, MSR, PRFM, PRFUM, SMC, SVC, UDF,
 };
-#[rustfmt::skip]
-mod execution_hints;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod execution_hints {
+    include!(concat!(env!("OUT_DIR"), "/execution_hints.rs"));
+}
 pub use execution_hints::YIELD;
-#[rustfmt::skip]
-mod scalar_int_modifiers;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod scalar_int_modifiers {
+    include!(concat!(env!("OUT_DIR"), "/scalar_int_modifiers.rs"));
+}
 pub use scalar_int_modifiers::{
     ADDS_EXTENDED, ADDS_SHIFTED, ADD_EXTENDED, ADD_SHIFTED, ANDS_SHIFTED, AND_SHIFTED,
     BICS_SHIFTED, BIC_SHIFTED, EON_SHIFTED, EOR_SHIFTED, ORN_SHIFTED, ORR_SHIFTED, SUBS_EXTENDED,
     SUBS_SHIFTED, SUB_EXTENDED, SUB_SHIFTED,
 };
-#[rustfmt::skip]
-mod vecfp_fused_accumulate;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod vecfp_fused_accumulate {
+    include!(concat!(env!("OUT_DIR"), "/vecfp_fused_accumulate.rs"));
+}
 pub use vecfp_fused_accumulate::{FMLA, FMLS};
-#[rustfmt::skip]
-mod vecfp_pairwise_add;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod vecfp_pairwise_add {
+    include!(concat!(env!("OUT_DIR"), "/vecfp_pairwise_add.rs"));
+}
 pub use vecfp_pairwise_add::FADDP;
-#[rustfmt::skip]
-mod crypto_aes_pmull;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod crypto_aes_pmull {
+    include!(concat!(env!("OUT_DIR"), "/crypto_aes_pmull.rs"));
+}
 pub use crypto_aes_pmull::{AESD, AESE, AESIMC, AESMC, PMULL, PMULL2};
-#[rustfmt::skip]
-mod crypto_sha;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod crypto_sha {
+    include!(concat!(env!("OUT_DIR"), "/crypto_sha.rs"));
+}
 pub use crypto_sha::{
     SHA1C, SHA1H, SHA1M, SHA1P, SHA1SU0, SHA1SU1, SHA256H, SHA256H2, SHA256SU0, SHA256SU1, SHA512H,
     SHA512H2, SHA512SU0, SHA512SU1,
 };
-#[rustfmt::skip]
-mod crypto_sha3_sm;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod crypto_sha3_sm {
+    include!(concat!(env!("OUT_DIR"), "/crypto_sha3_sm.rs"));
+}
 pub use crypto_sha3_sm::{
     BCAX, EOR3, RAX1, SM3PARTW1, SM3PARTW2, SM3SS1, SM3TT1A, SM3TT1B, SM3TT2A, SM3TT2B, SM4E,
     SM4EKEY, XAR,
 };
-#[rustfmt::skip]
-mod neon_polynomial_byte;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod neon_polynomial_byte {
+    include!(concat!(env!("OUT_DIR"), "/neon_polynomial_byte.rs"));
+}
 pub use neon_polynomial_byte::PMUL;
-#[rustfmt::skip]
-mod neon_alu_minmax;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod neon_alu_minmax {
+    include!(concat!(env!("OUT_DIR"), "/neon_alu_minmax.rs"));
+}
 pub use neon_alu_minmax::{ABS, MLA, MLS, SMAX, SMIN, UMAX, UMIN};
-#[rustfmt::skip]
-mod neon_saturating;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod neon_saturating {
+    include!(concat!(env!("OUT_DIR"), "/neon_saturating.rs"));
+}
 pub use neon_saturating::{SQADD, SQSUB, UQADD, UQSUB};
-#[rustfmt::skip]
-mod neon_halving;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod neon_halving {
+    include!(concat!(env!("OUT_DIR"), "/neon_halving.rs"));
+}
 pub use neon_halving::{SHADD, SHSUB, SRHADD, UHADD, UHSUB, URHADD};
-#[rustfmt::skip]
-mod neon_shift;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod neon_shift {
+    include!(concat!(env!("OUT_DIR"), "/neon_shift.rs"));
+}
 pub use neon_shift::{SHL, SLI, SRI, SRSHR, SSHL, SSHR, URSHR, USHL, USHR};
-#[rustfmt::skip]
-mod neon_shift_accumulate;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod neon_shift_accumulate {
+    include!(concat!(env!("OUT_DIR"), "/neon_shift_accumulate.rs"));
+}
 pub use neon_shift_accumulate::{SRSRA, SSRA, URSRA, USRA};
-#[rustfmt::skip]
-mod neon_shift_narrow;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod neon_shift_narrow {
+    include!(concat!(env!("OUT_DIR"), "/neon_shift_narrow.rs"));
+}
 pub use neon_shift_narrow::{RSHRN, RSHRN2, SHRN, SHRN2};
-#[rustfmt::skip]
-mod neon_saturating_shift_narrow;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod neon_saturating_shift_narrow {
+    include!(concat!(env!("OUT_DIR"), "/neon_saturating_shift_narrow.rs"));
+}
 pub use neon_saturating_shift_narrow::{
     SQRSHRN, SQRSHRN2, SQRSHRUN, SQRSHRUN2, SQSHRN, SQSHRN2, SQSHRUN, SQSHRUN2, UQRSHRN, UQRSHRN2,
     UQSHRN, UQSHRN2,
 };
-#[rustfmt::skip]
-mod neon_adjusted_shift;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod neon_adjusted_shift {
+    include!(concat!(env!("OUT_DIR"), "/neon_adjusted_shift.rs"));
+}
 pub use neon_adjusted_shift::{SQRSHL, SQSHL, SQSHLU, SRSHL, UQRSHL, UQSHL, URSHL};
-#[rustfmt::skip]
-mod neon_long_shift;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod neon_long_shift {
+    include!(concat!(env!("OUT_DIR"), "/neon_long_shift.rs"));
+}
 pub use neon_long_shift::{SHLL, SHLL2};
-#[rustfmt::skip]
-mod neon_compare;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod neon_compare {
+    include!(concat!(env!("OUT_DIR"), "/neon_compare.rs"));
+}
 pub use neon_compare::{CMEQ, CMGE, CMGT, CMHI, CMHS, CMLE, CMLT, CMTST};
-#[rustfmt::skip]
-mod neon_int_reduce;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod neon_int_reduce {
+    include!(concat!(env!("OUT_DIR"), "/neon_int_reduce.rs"));
+}
 pub use neon_int_reduce::{
     ADDV, SADALP, SADDLP, SADDLV, SMAXV, SMINV, UADALP, UADDLP, UADDLV, UMAXV, UMINV,
 };
-#[rustfmt::skip]
-mod neon_pairwise_minmax;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod neon_pairwise_minmax {
+    include!(concat!(env!("OUT_DIR"), "/neon_pairwise_minmax.rs"));
+}
 pub use neon_pairwise_minmax::{SMAXP, SMINP, UMAXP, UMINP};
-#[rustfmt::skip]
-mod neon_mul_select;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod neon_mul_select {
+    include!(concat!(env!("OUT_DIR"), "/neon_mul_select.rs"));
+}
 pub use neon_mul_select::{BIF, BIT, BSL, MUL};
-#[rustfmt::skip]
-pub(crate) mod fp_absolute_minmax;
-#[rustfmt::skip]
-pub(crate) mod fp8_dot_mla;
-#[rustfmt::skip]
-pub(crate) mod fp_scale_pow2;
-#[rustfmt::skip]
-pub(crate) mod fp8_conversion;
-#[rustfmt::skip]
-pub(crate) mod bf_lsfe_atomic;
-#[rustfmt::skip]
-pub(crate) mod bf_convert;
-#[rustfmt::skip]
-pub(crate) mod bf_fp_complex;
-#[rustfmt::skip]
-pub(crate) mod bf_fp_matrix;
-#[rustfmt::skip]
-pub(crate) mod bf_vector_arith;
-#[rustfmt::skip]
-pub(crate) mod sve_misc_narrow;
-#[rustfmt::skip]
-pub(crate) mod tindex_transition;
-#[rustfmt::skip]
-pub(crate) mod sve_misc_reduce;
-#[rustfmt::skip]
-pub(crate) mod sve_misc_crypto;
-#[rustfmt::skip]
-pub(crate) mod sve_misc_latest;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod fp_absolute_minmax {
+    include!(concat!(env!("OUT_DIR"), "/fp_absolute_minmax.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod fp8_dot_mla {
+    include!(concat!(env!("OUT_DIR"), "/fp8_dot_mla.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod fp_scale_pow2 {
+    include!(concat!(env!("OUT_DIR"), "/fp_scale_pow2.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod fp8_conversion {
+    include!(concat!(env!("OUT_DIR"), "/fp8_conversion.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod bf_lsfe_atomic {
+    include!(concat!(env!("OUT_DIR"), "/bf_lsfe_atomic.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod bf_convert {
+    include!(concat!(env!("OUT_DIR"), "/bf_convert.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod bf_fp_complex {
+    include!(concat!(env!("OUT_DIR"), "/bf_fp_complex.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod bf_fp_matrix {
+    include!(concat!(env!("OUT_DIR"), "/bf_fp_matrix.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod bf_vector_arith {
+    include!(concat!(env!("OUT_DIR"), "/bf_vector_arith.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sve_misc_narrow {
+    include!(concat!(env!("OUT_DIR"), "/sve_misc_narrow.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod tindex_transition {
+    include!(concat!(env!("OUT_DIR"), "/tindex_transition.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sve_misc_reduce {
+    include!(concat!(env!("OUT_DIR"), "/sve_misc_reduce.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sve_misc_crypto {
+    include!(concat!(env!("OUT_DIR"), "/sve_misc_crypto.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sve_misc_latest {
+    include!(concat!(env!("OUT_DIR"), "/sve_misc_latest.rs"));
+}
 
 /// Selection within one execution: 0=NONE, 1=UNKNOWN, 2=UNDEF, 3=NOP.
 pub const STLR_OVERLAP_CHOICE_KEY: ChoiceKey = ChoiceKey::new(0x4136_3453_544c_5200);

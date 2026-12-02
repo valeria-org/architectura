@@ -22,17 +22,14 @@ archsem-core = { workspace = true, optional = true }
 archsem-ir = { workspace = true, optional = true }
 evm-disassembler = { workspace = true, optional = true }
 
+[build-dependencies]
+archsem-lang = { workspace = true }
+
 [dev-dependencies]
-# Path-only (no version): archsem-lang is unpublished, so cargo strips this on publish.
-archsem-lang = { path = "../archsem-lang" }
 archsem-ref.workspace = true
 
 [package.metadata.docs.rs]
 features = ["evm"]
-
-[[test]]
-name = "asem_parity"
-required-features = ["evm"]
 
 [[test]]
 name = "code_support"

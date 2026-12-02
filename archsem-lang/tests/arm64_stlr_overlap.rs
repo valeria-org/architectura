@@ -164,13 +164,13 @@ fn authored() -> &'static SemProgram {
         let unit = Box::leak(Box::new(
             archsem_lang::compile_with_loader(
                 "ordered_memory.asem",
-                include_str!("../../semantics/arm64/ordered_memory.asem"),
+                include_str!("../../archsem-arm64/semantics/ordered_memory.asem"),
                 &archsem_lang::RegisterEnv::new(),
                 &archsem_lang::FileLoader::new(
                     "ordered_memory.asem",
                     std::path::Path::new(concat!(
                         env!("CARGO_MANIFEST_DIR"),
-                        "/../semantics/arm64/ordered_memory.asem"
+                        "/../archsem-arm64/semantics/ordered_memory.asem"
                     )),
                 ),
             )
@@ -190,13 +190,13 @@ fn authored_ldapr() -> &'static SemProgram {
         let unit = Box::leak(Box::new(
             archsem_lang::compile_with_loader(
                 "rcpc_memory.asem",
-                include_str!("../../semantics/arm64/rcpc_memory.asem"),
+                include_str!("../../archsem-arm64/semantics/rcpc_memory.asem"),
                 &archsem_lang::RegisterEnv::new(),
                 &archsem_lang::FileLoader::new(
                     "rcpc_memory.asem",
                     std::path::Path::new(concat!(
                         env!("CARGO_MANIFEST_DIR"),
-                        "/../semantics/arm64/rcpc_memory.asem"
+                        "/../archsem-arm64/semantics/rcpc_memory.asem"
                     )),
                 ),
             )
@@ -586,13 +586,13 @@ fn overlap_sources_preserve_choice_and_guard_contracts_in_portable_packages() {
     for (name, text, route, load) in [
         (
             "ordered_memory.asem",
-            include_str!("../../semantics/arm64/ordered_memory.asem"),
+            include_str!("../../archsem-arm64/semantics/ordered_memory.asem"),
             "STLR",
             false,
         ),
         (
             "rcpc_memory.asem",
-            include_str!("../../semantics/arm64/rcpc_memory.asem"),
+            include_str!("../../archsem-arm64/semantics/rcpc_memory.asem"),
             "LDAPR",
             true,
         ),
@@ -604,7 +604,7 @@ fn overlap_sources_preserve_choice_and_guard_contracts_in_portable_packages() {
             &archsem_lang::FileLoader::new(
                 name,
                 &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../semantics/arm64")
+                    .join("../archsem-arm64/semantics")
                     .join(name),
             ),
         )
@@ -634,7 +634,7 @@ fn overlap_sources_preserve_choice_and_guard_contracts_in_portable_packages() {
             &archsem_lang::FileLoader::new(
                 name,
                 &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../semantics/arm64")
+                    .join("../archsem-arm64/semantics")
                     .join(name),
             ),
         )

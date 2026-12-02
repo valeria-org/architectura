@@ -25,6 +25,7 @@ name = "archsem-arm64"
 version = "0.1.0"
 dependencies = [
  "archsem-core",
+ "archsem-lang",
  "fARM64",
 ]
 
@@ -45,6 +46,7 @@ version = "0.1.0"
 dependencies = [
  "archsem-core",
  "archsem-ir",
+ "archsem-lang",
  "evm-disassembler",
 ]
 
@@ -55,6 +57,13 @@ dependencies = [
  "archsem-core",
  "sha2",
  "smallvec",
+]
+
+[[package]]
+name = "archsem-lang"
+version = "0.1.0"
+dependencies = [
+ "archsem-core",
 ]
 
 [[package]]
@@ -81,6 +90,7 @@ version = "0.1.0"
 dependencies = [
  "archsem-core",
  "archsem-ir",
+ "archsem-lang",
  "fWASM",
 ]
 
@@ -89,6 +99,7 @@ name = "archsem-x86"
 version = "0.1.0"
 dependencies = [
  "archsem-core",
+ "archsem-lang",
  "iced-x86",
 ]
 

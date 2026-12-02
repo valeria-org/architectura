@@ -85,13 +85,13 @@ impl Form {
             let unit = Box::leak(Box::new(
                 archsem_lang::compile_with_loader(
                     "mask-compare.asem",
-                    include_str!("../../semantics/arm64/fp_mask_compare.asem"),
+                    include_str!("../../archsem-arm64/semantics/fp_mask_compare.asem"),
                     &archsem_lang::RegisterEnv::new(),
                     &archsem_lang::FileLoader::new(
                         "mask-compare.asem",
                         std::path::Path::new(concat!(
                             env!("CARGO_MANIFEST_DIR"),
-                            "/../semantics/arm64/fp_mask_compare.asem"
+                            "/../archsem-arm64/semantics/fp_mask_compare.asem"
                         )),
                     ),
                 )
@@ -692,13 +692,13 @@ fn native_authored_aggregate_portable_and_register_fields_agree(mut shard: shard
     };
     let unit = archsem_lang::compile_with_loader(
         "mask.asem",
-        include_str!("../../semantics/arm64/fp_mask_compare.asem"),
+        include_str!("../../archsem-arm64/semantics/fp_mask_compare.asem"),
         &archsem_lang::RegisterEnv::new(),
         &archsem_lang::FileLoader::new(
             "mask.asem",
             std::path::Path::new(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../semantics/arm64/fp_mask_compare.asem"
+                "/../archsem-arm64/semantics/fp_mask_compare.asem"
             )),
         ),
     )
@@ -706,13 +706,13 @@ fn native_authored_aggregate_portable_and_register_fields_agree(mut shard: shard
     let aggregate = Box::leak(Box::new(
         archsem_lang::compile_with_loader(
             "neon.asem",
-            include_str!("../../semantics/arm64/neon_fp_compare_mac.asem"),
+            include_str!("../../archsem-arm64/semantics/neon_fp_compare_mac.asem"),
             &archsem_lang::RegisterEnv::new(),
             &archsem_lang::FileLoader::new(
                 "neon.asem",
                 std::path::Path::new(concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/../semantics/arm64/neon_fp_compare_mac.asem"
+                    "/../archsem-arm64/semantics/neon_fp_compare_mac.asem"
                 )),
             ),
         )

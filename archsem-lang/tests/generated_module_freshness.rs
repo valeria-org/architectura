@@ -95,13 +95,12 @@ fn a_program_edit_is_reported_as_a_stale_body() {
     );
 }
 
-/// `archsem-gen` and `archsemc` render the same opmask module, and named the
-/// source differently until they were unified. Only the banner carries the
-/// name, so the divergence is invisible to a body comparison and is precisely
-/// what let two tools disagree about one checked-in file.
+/// Different source spellings (a repo-relative path vs. a bare file name)
+/// differ only in the provenance banner, which is invisible to a body
+/// comparison.
 #[test]
 fn a_differently_named_source_is_reported_as_a_stale_header() {
-    let by_path = render("semantics/x86/freshness.asem", SOURCE);
+    let by_path = render("archsem-x86/semantics/freshness.asem", SOURCE);
     let by_name = render("freshness.asem", SOURCE);
 
     assert_eq!(

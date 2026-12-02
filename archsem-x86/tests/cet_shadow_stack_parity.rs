@@ -5,9 +5,10 @@
 //! the coordinator.  The operation checks pin the retired native-handler
 //! contract without approximating the residual RDSSPD parent write.
 
-#[rustfmt::skip]
-#[path = "../src/generated/cet_shadow_stack_programs.rs"]
-mod generated_cet;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_cet {
+    include!(concat!(env!("OUT_DIR"), "/cet_shadow_stack_programs.rs"));
+}
 
 use archsem_core::vm::{ImmExprRef, MicroOpRef, RegRef};
 
@@ -119,7 +120,7 @@ fn rstorssp_keeps_locked_token_exchange_contract() {
     // SSP), so that arm crosses its own identity.
     assert!(debug.contains("LongMode"));
     assert!(debug.contains("x86.rstorssp.compat"));
-    let generated = include_str!("../src/generated/cet_shadow_stack_programs.rs");
+    let generated = include_str!(concat!(env!("OUT_DIR"), "/cet_shadow_stack_programs.rs"));
     assert!(generated.contains("MemoryEventKind::CompareExchange"));
     assert!(!generated.contains("MemoryEventKind::Read"));
     assert!(generated.contains("MemoryOrdering::SequentiallyConsistent"));

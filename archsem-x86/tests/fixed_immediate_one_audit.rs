@@ -1,8 +1,12 @@
 use iced_x86::{Code, OpCodeOperandKind};
 
-#[rustfmt::skip]
-#[path = "../src/generated/scalar_shifts_bitops_programs.rs"]
-mod generated_scalar;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_scalar {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/scalar_shifts_bitops_programs.rs"
+    ));
+}
 
 const EXPECTED_FIXED_IMMEDIATE_ONE: &[&str] = &[
     "Rcl_rm16_1",
@@ -41,12 +45,9 @@ const EXPECTED_FIXED_IMMEDIATE_ONE: &[&str] = &[
 
 #[test]
 fn report_fixed_immediate_one_decoder_forms_and_source_coverage() {
-    let source_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("semantics")
-        .join("x86");
+    let source_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("semantics");
     let source = std::fs::read_dir(source_root)
-        .expect("semantics/x86 source directory")
+        .expect("archsem-x86/semantics source directory")
         .filter_map(Result::ok)
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "asem"))
         .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())

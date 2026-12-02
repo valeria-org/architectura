@@ -75,13 +75,13 @@ impl Form {
             let unit = Box::leak(Box::new(
                 archsem_lang::compile_with_loader(
                     "compare.asem",
-                    include_str!("../../semantics/arm64/fp_compare.asem"),
+                    include_str!("../../archsem-arm64/semantics/fp_compare.asem"),
                     &archsem_lang::RegisterEnv::new(),
                     &archsem_lang::FileLoader::new(
                         "compare.asem",
                         std::path::Path::new(concat!(
                             env!("CARGO_MANIFEST_DIR"),
-                            "/../semantics/arm64/fp_compare.asem"
+                            "/../archsem-arm64/semantics/fp_compare.asem"
                         )),
                     ),
                 )
@@ -769,13 +769,13 @@ fn native_authored_portable_and_claims_agree_without_generic_fp_predicates() {
     };
     let unit = archsem_lang::compile_with_loader(
         "compare.asem",
-        include_str!("../../semantics/arm64/fp_compare.asem"),
+        include_str!("../../archsem-arm64/semantics/fp_compare.asem"),
         &archsem_lang::RegisterEnv::new(),
         &archsem_lang::FileLoader::new(
             "compare.asem",
             std::path::Path::new(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../semantics/arm64/fp_compare.asem"
+                "/../archsem-arm64/semantics/fp_compare.asem"
             )),
         ),
     )

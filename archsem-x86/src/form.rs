@@ -542,9 +542,9 @@ mod tests {
             let rest = &block[start..];
             &rest[..rest.find(['\n', ']']).expect("field ends")]
         }
-        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/generated");
+        let directory = std::path::Path::new(env!("OUT_DIR"));
         let mut forms = Vec::new();
-        for entry in std::fs::read_dir(&directory).expect("read generated modules") {
+        for entry in std::fs::read_dir(directory).expect("read generated modules") {
             let path = entry.expect("generated module entry").path();
             if !path.to_string_lossy().ends_with("_programs.rs") {
                 continue;

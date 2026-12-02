@@ -141,13 +141,13 @@ impl Form {
                 let unit = Box::leak(Box::new(
                     archsem_lang::compile_with_loader(
                         "estimates.asem",
-                        include_str!("../../semantics/arm64/fp_estimates.asem"),
+                        include_str!("../../archsem-arm64/semantics/fp_estimates.asem"),
                         &archsem_lang::RegisterEnv::new(),
                         &archsem_lang::FileLoader::new(
                             "estimates.asem",
                             std::path::Path::new(concat!(
                                 env!("CARGO_MANIFEST_DIR"),
-                                "/../semantics/arm64/fp_estimates.asem"
+                                "/../archsem-arm64/semantics/fp_estimates.asem"
                             )),
                         ),
                     )
@@ -171,13 +171,13 @@ impl Form {
             let unit = Box::leak(Box::new(
                 archsem_lang::compile_with_loader(
                     "reciprocal.asem",
-                    include_str!("../../semantics/arm64/fp_reciprocal.asem"),
+                    include_str!("../../archsem-arm64/semantics/fp_reciprocal.asem"),
                     &archsem_lang::RegisterEnv::new(),
                     &archsem_lang::FileLoader::new(
                         "reciprocal.asem",
                         std::path::Path::new(concat!(
                             env!("CARGO_MANIFEST_DIR"),
-                            "/../semantics/arm64/fp_reciprocal.asem"
+                            "/../archsem-arm64/semantics/fp_reciprocal.asem"
                         )),
                     ),
                 )
@@ -978,13 +978,13 @@ fn reciprocal_state_failure_precedes_every_destination_write() {
 fn reciprocal_authored_packages_generated_rust_and_partial_claims_are_consistent() {
     let unit = archsem_lang::compile_with_loader(
         "reciprocal.asem",
-        include_str!("../../semantics/arm64/fp_reciprocal.asem"),
+        include_str!("../../archsem-arm64/semantics/fp_reciprocal.asem"),
         &archsem_lang::RegisterEnv::new(),
         &archsem_lang::FileLoader::new(
             "reciprocal.asem",
             std::path::Path::new(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../semantics/arm64/fp_reciprocal.asem"
+                "/../archsem-arm64/semantics/fp_reciprocal.asem"
             )),
         ),
     )
@@ -992,7 +992,8 @@ fn reciprocal_authored_packages_generated_rust_and_partial_claims_are_consistent
     let wire = archsem_lang::package::encode(&archsem_lang::package::build_package(&unit));
     let loaded = archsem_lang::package::load_package(&wire, &ResourceLimits::STANDARD).unwrap();
     let rust =
-        archsem_lang::emit::render_module("semantics/arm64/fp_reciprocal.asem", &unit).unwrap();
+        archsem_lang::emit::render_module("archsem-arm64/semantics/fp_reciprocal.asem", &unit)
+            .unwrap();
     assert!(rust.contains("FpFmaEx"));
     assert!(rust.contains("ControlReg"));
     assert!(rust.contains("Nearest"));
@@ -1242,13 +1243,13 @@ fn estimates_require_guest_precision_before_effects_only_for_s_with_ah() {
 fn estimate_packages_and_native_programs_match_and_remain_partial() {
     let unit = archsem_lang::compile_with_loader(
         "estimates.asem",
-        include_str!("../../semantics/arm64/fp_estimates.asem"),
+        include_str!("../../archsem-arm64/semantics/fp_estimates.asem"),
         &archsem_lang::RegisterEnv::new(),
         &archsem_lang::FileLoader::new(
             "estimates.asem",
             std::path::Path::new(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../semantics/arm64/fp_estimates.asem"
+                "/../archsem-arm64/semantics/fp_estimates.asem"
             )),
         ),
     )

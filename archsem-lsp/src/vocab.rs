@@ -4,7 +4,7 @@
 //! compiler's keywords are *contextual* — `archsem_lang::lexer` emits every
 //! keyword as a plain identifier and the parser recognizes it by position — so
 //! there is no table inside the compiler an editor could read. Entries are kept
-//! in step with `semantics/ASEM_SPEC.md` and `archsem-lang/src/parser.rs`; the
+//! in step with `archsem-lang/ASEM_SPEC.md` and `archsem-lang/src/parser.rs`; the
 //! `vocabulary_matches_the_parser` test pins the ones the parser dispatches on.
 
 /// Which part of the grammar an entry belongs to. Completion filters on this,

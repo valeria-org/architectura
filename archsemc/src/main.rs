@@ -2,7 +2,7 @@
 //!
 //! This is a host tool, never a `cargo build` dependency of an architecture
 //! crate. It compiles `.asem` files through `archsem-lang` (which runs the
-//! canonical `archsem-core` verifier) and emits checked-in Rust.
+//! canonical `archsem-core` verifier) and emits Rust or `.asemc` packages.
 //!
 //! Usage:
 //! ```text
@@ -20,10 +20,10 @@
 //! mismatch, or I/O failure.
 //!
 //! `--source-label` names the source in the provenance banner (default: the
-//! file name). ARM64 modules use it:
+//! file name):
 //! ```text
-//! archsemc build --emit rust --source-label semantics/arm64/<n>.asem \
-//!   --out archsem-arm64/src/programs/<n>.rs --write semantics/arm64/<n>.asem
+//! archsemc build --emit rust --source-label archsem-arm64/semantics/<n>.asem \
+//!   --out <out.rs> --write archsem-arm64/semantics/<n>.asem
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -292,8 +292,8 @@ fn command_build(args: &[String]) -> Result<(), String> {
     }
 
     // The provenance banner names the source as given by `--source-label`
-    // (ARM64 checks in repo-relative `semantics/arm64/<n>.asem`), else by its
-    // file name (the x86 convention).
+    // (e.g. repo-relative `archsem-arm64/semantics/<n>.asem`), else by its
+    // file name.
     let label = source_label.as_deref().unwrap_or(&name);
     let module = emit::render_module(label, &unit).map_err(|error| error.to_string())?;
 

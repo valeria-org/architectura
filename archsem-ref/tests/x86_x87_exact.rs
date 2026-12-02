@@ -1,5 +1,5 @@
 //! Concrete execution of the default exact x87 routes
-//! (`semantics/x86/x87_exact.asem`) through the reference interpreter.
+//! (`archsem-x86/semantics/x87_exact.asem`) through the reference interpreter.
 //!
 //! Every expected value below was observed on an Intel host (64-bit mode,
 //! FXRSTOR seed / FXSAVE readback): masked and unmasked IE/OE/UE/PE responses,

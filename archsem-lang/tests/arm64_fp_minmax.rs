@@ -84,13 +84,13 @@ impl Form {
             let unit = Box::leak(Box::new(
                 archsem_lang::compile_with_loader(
                     "mask-compare.asem",
-                    include_str!("../../semantics/arm64/fp_minmax.asem"),
+                    include_str!("../../archsem-arm64/semantics/fp_minmax.asem"),
                     &archsem_lang::RegisterEnv::new(),
                     &archsem_lang::FileLoader::new(
                         "mask-compare.asem",
                         std::path::Path::new(concat!(
                             env!("CARGO_MANIFEST_DIR"),
-                            "/../semantics/arm64/fp_minmax.asem"
+                            "/../archsem-arm64/semantics/fp_minmax.asem"
                         )),
                     ),
                 )
@@ -779,13 +779,13 @@ fn native_authored_portable_and_register_fields_agree(mut shard: shard::Shard) {
     };
     let unit = archsem_lang::compile_with_loader(
         "mask.asem",
-        include_str!("../../semantics/arm64/fp_minmax.asem"),
+        include_str!("../../archsem-arm64/semantics/fp_minmax.asem"),
         &archsem_lang::RegisterEnv::new(),
         &archsem_lang::FileLoader::new(
             "mask.asem",
             std::path::Path::new(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../semantics/arm64/fp_minmax.asem"
+                "/../archsem-arm64/semantics/fp_minmax.asem"
             )),
         ),
     )

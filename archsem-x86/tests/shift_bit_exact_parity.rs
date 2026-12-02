@@ -2,9 +2,13 @@
 //!
 //! Dispatch is checked to resolve each mnemonic through the ASEM-generated module.
 
-#[rustfmt::skip]
-#[path = "../src/generated/scalar_shifts_bitops_programs.rs"]
-mod generated_scalar;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_scalar {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/scalar_shifts_bitops_programs.rs"
+    ));
+}
 
 use archsem_core::display_sem_program;
 

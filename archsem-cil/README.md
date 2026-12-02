@@ -4,8 +4,8 @@
 the third virtual-ISA frontend after `archsem-wasm`, and it is built the same
 way: the decoder starts from a validated method body rather than a raw byte
 stream, normalizes the evaluation stack into stable synthetic registers, and
-every instruction semantic is authored in ASEM under `semantics/cil/` and
-compiled into checked-in Rust by `archsemc`.
+every instruction semantic is authored in ASEM under `archsem-cil/semantics/` and
+compiled into `OUT_DIR` at build time by `build.rs` via `archsem-lang`.
 
 Instruction decoding uses [`fNET`](https://github.com/valeria-org/fNET) 0.1.
 The normalizer decodes raw method code with `DecoderOptions::ECMA335`, groups
@@ -97,16 +97,12 @@ The semantics live in `semantics/cil/` in the
   same token reach the same place.
 
 The route matrix (widths × extensions × operations, call arities up to 32)
-is mechanical, so `tools/gen_asem.py` emits all three
-files; the templates in it are the semantic source of truth and the generated
-`src/generated/*.rs` are produced by `archsemc` and byte-checked by
-`tests/asem_parity.rs`:
+is mechanical, so `tools/gen_asem.py` emits all three `.asem`
+files; the templates in it are the semantic source of truth and `build.rs`
+compiles them into `OUT_DIR` at build time:
 
 ```text
-python3 archsem-cil/tools/gen_asem.py semantics/cil/scalar.asem semantics/cil/core.asem semantics/cil/object.asem
-archsemc build --emit rust --out archsem-cil/src/generated/scalar_programs.rs --write semantics/cil/scalar.asem
-archsemc build --emit rust --out archsem-cil/src/generated/core_programs.rs --write semantics/cil/core.asem
-archsemc build --emit rust --out archsem-cil/src/generated/object_programs.rs --write semantics/cil/object.asem
+python3 archsem-cil/tools/gen_asem.py archsem-cil/semantics/scalar.asem archsem-cil/semantics/core.asem archsem-cil/semantics/object.asem
 ```
 
 Every instruction in both fixtures lifts, and every admitted fixture method

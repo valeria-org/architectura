@@ -38,13 +38,15 @@ use archsem_core::{
 use iced_x86::Code;
 
 #[cfg(any(feature = "iced", test))]
-#[rustfmt::skip]
-#[path = "generated/x87_projection_programs.rs"]
-mod generated;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated {
+    include!(concat!(env!("OUT_DIR"), "/x87_projection_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/x87_state_image_programs.rs"]
-mod state_image;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod state_image {
+    include!(concat!(env!("OUT_DIR"), "/x87_state_image_programs.rs"));
+}
 
 /// The x87/SSE state-image rows. Each lifts through the generated route
 /// [`state_image_route`] selects from `semantics/x86/x87_state_image.asem`;

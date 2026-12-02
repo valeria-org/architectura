@@ -1,6 +1,6 @@
 //! Behavioural pins of the x87/SSE state-image routes (FNSTENV/FSTENV,
 //! FNSAVE/FSAVE, FLDENV/FRSTOR, FXSAVE/FXSAVE64, FXRSTOR/FXRSTOR64), generated
-//! from `semantics/x86/x87_state_image.asem`, through the reference
+//! from `archsem-x86/semantics/x87_state_image.asem`, through the reference
 //! interpreter.
 //!
 //! Every decoder form runs on randomized machine states in 64-bit mode, 32-bit

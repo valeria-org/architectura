@@ -6,7 +6,7 @@
 //! analyzed code object rather than pretending that a byte stream is native
 //! machine code: [`EvmCode`] disassembles it, [`EvmFunction`] resolves every
 //! jump's possible targets with a sound value-set analysis, and every
-//! instruction semantic is authored in `semantics/evm/*.asem`.
+//! instruction semantic is authored in `archsem-evm/semantics/*.asem`.
 //!
 //! Instruction decoding comes from [`evm_disassembler`], which is re-exported
 //! because [`EvmInsn::opcode`] hands out its [`Opcode`](evm_disassembler::Opcode).
@@ -42,15 +42,18 @@ pub use stack_ssa::{
     StackGraphBlock, StackInstruction, StackValue,
 };
 
-#[rustfmt::skip]
-#[path = "generated/core_programs.rs"]
-pub mod generated;
-#[rustfmt::skip]
-#[path = "generated/scalar_programs.rs"]
-pub mod scalar_generated;
-#[rustfmt::skip]
-#[path = "generated/external_programs.rs"]
-pub mod external_generated;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub mod generated {
+    include!(concat!(env!("OUT_DIR"), "/core_programs.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub mod scalar_generated {
+    include!(concat!(env!("OUT_DIR"), "/scalar_programs.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub mod external_generated {
+    include!(concat!(env!("OUT_DIR"), "/external_programs.rs"));
+}
 
 /// The `evm-disassembler` release this crate is built against.
 ///

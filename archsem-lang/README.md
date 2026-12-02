@@ -1,13 +1,16 @@
 # archsem-lang — the Asem source language
 
 **Asem** ("Architectura Semantics") is the hand-authored source language for
-Architectura instruction semantics. `archsem-lang` is its host-only compiler
-front/middle/back-end; the `archsemc` crate in the
-[Architectura repository](https://github.com/valeria-org/architectura) is the CLI.
+Architectura instruction semantics. `archsem-lang` is its compiler
+front/middle/back-end and `build.rs` driver (`SemanticsBuild`, published on
+`crates.io` with `publish = ["crates-io"]`); the `archsemc` crate in the
+[Architectura repository](https://github.com/valeria-org/architectura) is the
+host CLI.
 
-Like `archsem-gen`, this is **never** a `cargo build` dependency of an
-architecture crate — it is a separately invoked host tool that emits checked-in
-Rust. A plain `cargo build` never parses `.asem`.
+Each ISA/VM crate stores its `.asem` sources in `<crate>/semantics/*.asem` and
+invokes `archsem_lang::build_support::SemanticsBuild` from `build.rs` to
+compile, canonically verify, and emit Rust bodies directly into `OUT_DIR` at
+build time (no checked-in generated `.rs` files).
 
 ## Pipeline
 
@@ -17,11 +20,10 @@ source ─▶ lex ─▶ parse (AST) ─▶ lower (resolve · typeck · instanti
 ```
 
 The compiler does **not** re-implement the verifier. Every program is lowered to
-the same `SemProgramBuilder` that `archsem-gen` uses, so
-`SemProgramBuilder::finish` runs the authoritative `archsem-core` semantic
-verification. Front-end checks only turn raw slot/operand failures into
-source-located diagnostics, and wrap any surviving verifier error with the
-program's span and semantic path.
+`archsem_core::SemProgramBuilder`, so `SemProgramBuilder::finish` runs the
+authoritative `archsem-core` semantic verification. Front-end checks only turn
+raw slot/operand failures into source-located diagnostics, and wrap any
+surviving verifier error with the program's span and semantic path.
 
 ## Machine-code forms
 
@@ -42,26 +44,26 @@ legality layer for lifting and lowering; allocation, scheduling, and byte
 encoding remain consumer responsibilities. Source-value extension and a
 subregister write's parent-register effect are independently described, so x86
 `MOVSX r64, r/m8` and an x86 write to a 32-bit GPR cannot be conflated. See the
-form specification in `semantics/ASEM_SPEC.md` for syntax.
+form specification in `archsem-lang/ASEM_SPEC.md` (`ASEM_SPEC.md`) for syntax.
 
 | Module | Responsibility |
 |-|-|
 | `lexer` | tokens + spans |
 | `parser` | recursive-descent → `ast` |
 | `lower` | resolve templates, type-check, instantiate, lower to the verified builder |
-| `emit` | render checked-in Rust (a faithful port of the `archsem-gen` renderer) |
+| `emit` | render Rust module bodies (`render_body` for `OUT_DIR`) or standalone modules (`render_module`) |
+| `build_support` | parallel `SemanticsBuild` driver for crate `build.rs` scripts |
 | `diag` | spans + `file:line:col` caret diagnostics |
 
 ## First slice: the AVX-512 opmask family
 
-`semantics/x86/opmask.asem` is the single
-hand-authored source for the narrow opmask (K-register) programs. It compiles
-byte-for-byte (from the module doc `//!` onward) to the checked-in
-`archsem-x86/src/generated/opmask_programs.rs`. The parity contract is enforced
-by `tests/opmask_parity.rs`.
+`archsem-x86/semantics/opmask.asem` is the single
+hand-authored source for the narrow opmask (K-register) programs. `archsem-x86/build.rs`
+compiles it into `OUT_DIR/opmask_programs.rs` at build time, and `tests/opmask_parity.rs`
+verifies its compilation, emission, and routes.
 
 This validates the lexer, parser, typed template system, lowering, verifier
-integration, source-mapped diagnostics, and offline generation model **without**
+integration, source-mapped diagnostics, and build-time generation model **without**
 changing the runtime dispatch contract — Phase 1 of the migration plan.
 
 ## Language, by example
@@ -126,10 +128,10 @@ change its slot.
 ## CLI
 
 ```bash
-archsemc check semantics/x86/opmask.asem
-archsemc build --emit rust semantics/x86/opmask.asem            # to stdout
-archsemc build --emit rust --out <path> --check semantics/x86/opmask.asem
-archsemc build --emit rust --out <path> --write semantics/x86/opmask.asem
+archsemc check archsem-x86/semantics/opmask.asem
+archsemc build --emit rust archsem-x86/semantics/opmask.asem            # to stdout
+archsemc build --emit rust --out <path> --check archsem-x86/semantics/opmask.asem
+archsemc build --emit rust --out <path> --write archsem-x86/semantics/opmask.asem
 ```
 
 ## Schematic and graph dump
@@ -140,7 +142,7 @@ encoded immediate shown as the field it selects, and each value that is read onc
 folded into the line that reads it:
 
 ```bash
-archsemc schematic semantics/arm64/conditional_ops.asem --program CCMP
+archsemc schematic archsem-arm64/semantics/conditional_ops.asem --program CCMP
 ```
 
 ```text
@@ -184,7 +186,7 @@ the architecture-neutral names for anything else.
 
 Asem `pattern`s are the shared, **entry-parameterized** declarative bodies.
 They began as the Asem form of the hand-written `archsem-core` `templates.rs`
-programs; that shared-template tier and its `semantics/x86/patterns.asem`
+programs; that shared-template tier and its `archsem-x86/semantics/patterns.asem`
 mirror are deleted, so no table row runs a shared template any more. Unlike
 a `template`, a `pattern` takes no compile-time arguments: its operator, flags,
 and extend come from the dispatching `SemEntry` at runtime, via the
@@ -332,7 +334,7 @@ with structural parity: `nop`, `binary_rmw` (= `BinaryRmw`/`ShiftRmw`),
 `binary`, `unary`, `move` (= `Move`/`Load`), `store`, `lea`, `xchg`, `compare`,
 `test`, `cond_set`, `cond_select`, `multiply`, `load_extend`, `inc_dec`, `push`,
 `pop`. Once every row had an architecture-specific Asem program, `templates.rs`,
-its `pattern_program` dispatch tier, `semantics/x86/patterns.asem` and the
+its `pattern_program` dispatch tier, `archsem-x86/semantics/patterns.asem` and the
 `patterns_parity.rs` test were
 deleted. There is no `Opaque`/`Native` tier outside the language either: a row
 lifts through an Asem-generated program or is refused before emission.
@@ -439,7 +441,7 @@ core's placeholder, while the selected immediate determines the actual mode at
 run time. Asem does not approximate it as a static or embedded mode. Operand
 indices must be in `0..=255`.
 
-`semantics/x86/vector.asem`
+`archsem-x86/semantics/vector.asem`
 is a 4-lane packed FP add whose lowering is checked against a hand-built
 `Unroll{…[VExtract, VExtract, FpBinOp, VInsert]}` program in
 `tests/vector_ops.rs` — the same shape the hand-written x86 packed-FP programs
@@ -608,7 +610,7 @@ divisor — `select(cmp eq(d, 0), one, d)` — lets the canonical verifier prove
 non-zero instruction-independently and **discharge** the obligation; the raw
 divisor instead leaves the obligation deferred (for per-instruction
 verification), visible in the compiled program's `report().obligations`.
-`semantics/x86/divide.asem` is the self-contained,
+`archsem-x86/semantics/divide.asem` is the self-contained,
 CLI-checkable sanitized form; `tests/division_obligations.rs` asserts the
 discharged-vs-deferred distinction.
 
@@ -620,7 +622,7 @@ uninitialized values are first-class, not target-IR poison:
 `unspecified`, `constrained_unpredictable`, `implementation_defined`,
 `environment`, `entropy`, `uninitialized`; scopes default to `produced_value`.
 Scopes that correlate across sites (`instruction_execution`, `machine_profile`,
-...) require a `key`, checked up front. `semantics/x86/undefined_flags.asem`
+...) require a `key`, checked up front. `archsem-x86/semantics/undefined_flags.asem`
 writes the six arithmetic flags a `DIV` leaves undefined — each a fresh
 `unspecified` choice — and `tests/choices.rs` checks it against the canonical
 `ChoiceTemplate::unspecified()` template.

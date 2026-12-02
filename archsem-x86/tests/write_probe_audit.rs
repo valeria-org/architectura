@@ -176,7 +176,7 @@ fn rust_violations(path: &Path, text: &str) -> Vec<String> {
 fn no_read_or_rewrite_write_probe_idiom_remains() {
     let root = repo();
     let mut violations = Vec::new();
-    let asem = files(&root.join("semantics/x86"), "asem");
+    let asem = files(&root.join("archsem-x86/semantics"), "asem");
     assert!(!asem.is_empty());
     for path in &asem {
         let text = fs::read_to_string(path).unwrap();

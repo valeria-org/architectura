@@ -22,9 +22,10 @@
 //! `archsem-ref/tests/flag_migration_pcmpstr.rs`, and the phase-machine shape by
 //! `archsem-lang/tests/pcmpstr_parity.rs`.
 
-#[rustfmt::skip]
-#[path = "../src/generated/pcmpstr_programs.rs"]
-mod generated_pcmpstr;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_pcmpstr {
+    include!(concat!(env!("OUT_DIR"), "/pcmpstr_programs.rs"));
+}
 
 use archsem_core::display_sem_program;
 use archsem_x86::programs;

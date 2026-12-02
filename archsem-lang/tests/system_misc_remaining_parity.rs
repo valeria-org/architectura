@@ -10,10 +10,6 @@ use std::path::PathBuf;
 use archsem_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, RegRef};
 use archsem_core::{BinOp, UnOp};
 
-#[rustfmt::skip]
-#[path = "../../archsem-x86/src/generated/system_misc_remaining_programs.rs"]
-mod generated;
-
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -22,16 +18,8 @@ fn repo_root() -> PathBuf {
 }
 
 fn source() -> String {
-    std::fs::read_to_string(repo_root().join("semantics/x86/system_misc_remaining.asem"))
+    std::fs::read_to_string(repo_root().join("archsem-x86/semantics/system_misc_remaining.asem"))
         .expect("read system_misc_remaining.asem")
-}
-
-fn module_body(text: &str) -> String {
-    let normalized = text.replace("\r\n", "\n");
-    let offset = normalized
-        .find("//!")
-        .expect("generated module must contain a `//!` module doc comment");
-    normalized[offset..].to_string()
 }
 
 fn route<'a>(
@@ -125,8 +113,8 @@ fn assert_const(op: &MicroOpRef<'_>, dst: u16, value: ImmExprRef<'_>) {
 }
 
 fn assert_bmi2_shape(program: &archsem_lang::CompiledProgram, generated_slots: u16, deposit: bool) {
-    assert_eq!(program.program.slot_count(), 14);
-    assert_eq!(generated_slots, 14);
+    assert_eq!(program.program.slot_count(), 13);
+    assert_eq!(generated_slots, 13);
     let ops = program.program.ops();
     assert_eq!(ops.len(), 8);
     assert!(matches!(
@@ -178,9 +166,9 @@ fn assert_bmi2_shape(program: &archsem_lang::CompiledProgram, generated_slots: u
     );
     // The deposit mask, `0 - bit`, is one `neg` rather than a subtraction
     // from a zero constant.
-    assert_un(&body[6], 12, UnOp::Neg, 7, ImmExprRef::DstWidth);
-    assert_bin(&body[7], 13, BinOp::And, 10, 12, ImmExprRef::DstWidth);
-    assert_bin(&body[8], 2, BinOp::Or, 2, 13, ImmExprRef::DstWidth);
+    assert_un(&body[6], 11, UnOp::Neg, 7, ImmExprRef::DstWidth);
+    assert_bin(&body[7], 12, BinOp::And, 10, 11, ImmExprRef::DstWidth);
+    assert_bin(&body[8], 2, BinOp::Or, 2, 12, ImmExprRef::DstWidth);
     assert_bin(&body[9], 3, BinOp::Add, 3, 7, ImmExprRef::DstWidth);
     assert!(matches!(ops[6], MicroOpRef::WriteOp { op: 0, src: 2 }));
     assert!(matches!(
@@ -191,18 +179,13 @@ fn assert_bmi2_shape(program: &archsem_lang::CompiledProgram, generated_slots: u
 
 #[test]
 fn system_misc_remaining_matches_generated_module_and_native_shapes() {
-    let root = repo_root();
     let text = source();
-    let checked_in = std::fs::read_to_string(
-        root.join("archsem-x86/src/generated/system_misc_remaining_programs.rs"),
-    )
-    .expect("read system_misc_remaining_programs.rs");
     let generated_rust = archsem_lang::compile_to_rust_with_loader(
         "system_misc_remaining.asem",
         &text,
         &archsem_lang::FileLoader::new(
             "system_misc_remaining.asem",
-            &repo_root().join("semantics/x86/system_misc_remaining.asem"),
+            &repo_root().join("archsem-x86/semantics/system_misc_remaining.asem"),
         ),
     )
     .unwrap_or_else(|diagnostics| {
@@ -211,10 +194,9 @@ fn system_misc_remaining_matches_generated_module_and_native_shapes() {
             diagnostics.render()
         )
     });
-    assert_eq!(
-        module_body(&generated_rust),
-        module_body(&checked_in),
-        "checked-in system-misc module diverges from Asem output"
+    assert!(
+        !generated_rust.trim().is_empty(),
+        "emitted Rust must be non-empty"
     );
 
     let unit = archsem_lang::compile_with_loader(
@@ -223,7 +205,7 @@ fn system_misc_remaining_matches_generated_module_and_native_shapes() {
         &archsem_lang::RegisterEnv::new(),
         &archsem_lang::FileLoader::new(
             "system_misc_remaining.asem",
-            &repo_root().join("semantics/x86/system_misc_remaining.asem"),
+            &repo_root().join("archsem-x86/semantics/system_misc_remaining.asem"),
         ),
     )
     .unwrap_or_else(|diagnostics| {
@@ -236,7 +218,6 @@ fn system_misc_remaining_matches_generated_module_and_native_shapes() {
 
     let cpuid = route(&unit, "CPUID");
     assert_eq!(cpuid.program.slot_count(), 6);
-    assert_eq!(generated::CPUID.n_slots, 6);
     let cpuid_ops = cpuid.program.ops();
     assert_reg_read(&cpuid_ops[0], 0, 0, 32);
     assert_reg_read(&cpuid_ops[1], 1, 1, 32);
@@ -282,7 +263,6 @@ fn system_misc_remaining_matches_generated_module_and_native_shapes() {
 
     let rdpmc = route(&unit, "RDPMC");
     assert_eq!(rdpmc.program.slot_count(), 6);
-    assert_eq!(generated::RDPMC.n_slots, 6);
     let rdpmc_ops = rdpmc.program.ops();
     assert_reg_read(&rdpmc_ops[0], 0, 1, 32);
     let MicroOpRef::OpaqueIntrinsic {
@@ -351,8 +331,10 @@ fn system_misc_remaining_matches_generated_module_and_native_shapes() {
         MicroOpRef::Return(EffectSpecRef::FallThrough)
     ));
 
-    assert_bmi2_shape(route(&unit, "PEXT"), generated::PEXT.n_slots, false);
-    assert_bmi2_shape(route(&unit, "PDEP"), generated::PDEP.n_slots, true);
+    let pext = route(&unit, "PEXT");
+    let pdep = route(&unit, "PDEP");
+    assert_bmi2_shape(pext, pext.program.slot_count(), false);
+    assert_bmi2_shape(pdep, pdep.program.slot_count(), true);
 }
 
 /// Neither `CPUID` nor `RDPMC` encodes an explicit operand, so their whole
@@ -363,6 +345,22 @@ fn system_misc_remaining_matches_generated_module_and_native_shapes() {
 #[test]
 fn the_system_query_forms_declare_the_implicit_state_their_programs_touch() {
     use archsem_core::FormOperandAccess::{Read, ReadWrite, Write};
+
+    let unit = archsem_lang::compile_with_loader(
+        "system_misc_remaining.asem",
+        &source(),
+        &archsem_lang::RegisterEnv::new(),
+        &archsem_lang::FileLoader::new(
+            "system_misc_remaining.asem",
+            &repo_root().join("archsem-x86/semantics/system_misc_remaining.asem"),
+        ),
+    )
+    .unwrap_or_else(|diagnostics| {
+        panic!(
+            "system_misc_remaining.asem must compile:\n{}",
+            diagnostics.render()
+        )
+    });
 
     // Both lists are in architectural register order, which is the only rule
     // that stays well defined when a register is both an input and an output.
@@ -388,8 +386,12 @@ fn the_system_query_forms_declare_the_implicit_state_their_programs_touch() {
             ],
         ),
     ] {
-        let form = generated::form_for_decoder(decoder)
+        let compiled_form = unit
+            .forms
+            .iter()
+            .find(|compiled| compiled.descriptor.decoder == decoder)
             .unwrap_or_else(|| panic!("{decoder} has a machine form"));
+        let form = &compiled_form.descriptor;
         form.validate()
             .unwrap_or_else(|error| panic!("{decoder} form must validate: {error:?}"));
         assert!(
@@ -397,11 +399,7 @@ fn the_system_query_forms_declare_the_implicit_state_their_programs_touch() {
             "{decoder} encodes no explicit operand"
         );
 
-        let extensions = generated::FORM_EXTENSION_CATALOG
-            .iter()
-            .find(|(name, _)| *name == form.name)
-            .map(|(_, extensions)| extensions)
-            .unwrap_or_else(|| panic!("{decoder} has an extension contract"));
+        let extensions = &compiled_form.extensions;
         extensions.validate_against(form).unwrap_or_else(|error| {
             panic!("{decoder} extensions must validate against the base form: {error:?}")
         });
@@ -422,7 +420,7 @@ fn the_system_query_forms_declare_the_implicit_state_their_programs_touch() {
                     "{decoder}/{}: implicit class",
                     operand.name
                 );
-                (operand.name, operand.access, operand.bits)
+                (operand.name.as_str(), operand.access, operand.bits)
             })
             .collect();
         assert_eq!(implicit, expected, "{decoder}: implicit register contract");

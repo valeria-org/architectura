@@ -5,8 +5,7 @@ Yul, and Huff compile to — for Architectura. It is the fourth virtual-ISA
 frontend after `archsem-wasm` and `archsem-cil`, built the same way: the
 decoder analyzes a whole code object before the generic CFG driver sees an
 instruction, and every instruction semantic is authored in ASEM under
-`semantics/evm/` in the [Architectura repository](https://github.com/valeria-org/architectura)
-and compiled into checked-in Rust by `archsemc`.
+`archsem-evm/semantics/` and compiled into `OUT_DIR` at build time by `build.rs` via `archsem-lang`.
 
 Disassembly comes from
 [`evm-disassembler`](https://github.com/ckoopmann/evm-disassembler),
@@ -150,20 +149,15 @@ terminal. `POP` discards a word without loading it; `DUP` aliases a word;
 without consuming it again. Memory and service effects remain ordered in the
 executable program, before the stack commit and terminal transfer.
 
-Edit `scalar.asem` directly. The stack template syntax in `semantics/ASEM_SPEC.md`
+Edit `archsem-evm/semantics/scalar.asem` directly. The stack template syntax in `archsem-lang/ASEM_SPEC.md`
 defines the contract; there is no separate Rust pops/pushes table to update.
 
 For `core.asem` and `external.asem`, edit `tools/gen_asem.py`,
-which emits the jump-dispatch arities and opaque declarations:
+which emits the jump-dispatch arities and opaque declarations (`build.rs` compiles all three units into `OUT_DIR` automatically):
 
 ```text
-python3 archsem-evm/tools/gen_asem.py semantics/evm/core.asem semantics/evm/external.asem
-archsemc build --emit rust --out archsem-evm/src/generated/scalar_programs.rs --write semantics/evm/scalar.asem
-archsemc build --emit rust --out archsem-evm/src/generated/core_programs.rs --write semantics/evm/core.asem
-archsemc build --emit rust --out archsem-evm/src/generated/external_programs.rs --write semantics/evm/external.asem
+python3 archsem-evm/tools/gen_asem.py archsem-evm/semantics/core.asem archsem-evm/semantics/external.asem
 ```
-
-`tests/asem_parity.rs` byte-checks the generated modules.
 
 ## Tests
 

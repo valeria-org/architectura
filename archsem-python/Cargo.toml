@@ -19,8 +19,10 @@ python = ["dep:archsem-core"]
 [dependencies]
 archsem-core = { workspace = true, optional = true }
 
+[build-dependencies]
+archsem-lang = { workspace = true }
+
 [dev-dependencies]
-archsem-lang = { path = "../archsem-lang" }
 archsem-ref.workspace = true
 
 [package.metadata.docs.rs]

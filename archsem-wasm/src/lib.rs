@@ -4,7 +4,7 @@
 //! rather than pretending that a byte stream is native machine code. The
 //! decoder precomputes WebAssembly stack shapes and turns stack values into
 //! stable synthetic registers. The actual arithmetic, memory, and control
-//! semantics are generated from `semantics/wasm/core.asem`.
+//! semantics are generated at build time from `archsem-wasm/semantics/*.asem`.
 
 #![cfg(feature = "wasm")]
 
@@ -45,12 +45,14 @@ pub use fwasm;
 /// on separately.
 pub use fwasm::wasmparser;
 
-#[rustfmt::skip]
-#[path = "generated/core_programs.rs"]
-pub mod generated;
-#[rustfmt::skip]
-#[path = "generated/scalar_programs.rs"]
-pub mod scalar_generated;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub mod generated {
+    include!(concat!(env!("OUT_DIR"), "/core_programs.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub mod scalar_generated {
+    include!(concat!(env!("OUT_DIR"), "/scalar_programs.rs"));
+}
 
 /// Architectura's synthetic architecture identity for WebAssembly.
 pub const WASM_ARCHITECTURE: Architecture = Architecture(4);

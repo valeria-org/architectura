@@ -33,7 +33,7 @@ use archsem_x86::{profile_of, regmap, LONG64, X86_MANIFEST, X86_SEMANTICS};
 enum SourceBank {
     /// Legacy `MM0`..`MM7`, always 64 bits wide. `MMn` is the low 64 bits of
     /// x87 physical register `Rn` (SDM Vol. 1 §9.5), which is where
-    /// `semantics/x86/mmx.asem` reads it.
+    /// `archsem-x86/semantics/mmx.asem` reads it.
     Mmx,
     /// `XMM`/`YMM`, whose width is the encoding's vector length.
     Vector,

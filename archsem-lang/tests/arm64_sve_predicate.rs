@@ -15,7 +15,7 @@ use archsem_ref::{
 };
 use std::sync::OnceLock;
 
-const SOURCE: &str = include_str!("../../semantics/arm64/sve_predicate.asem");
+const SOURCE: &str = include_str!("../../archsem-arm64/semantics/sve_predicate.asem");
 const NAMES: [&str; 11] = [
     "PTRUE", "PTRUES", "PFALSE", "SETFFR", "RDFFR", "RDFFRS", "WRFFR", "RDVL", "RDSVL", "ADDVL",
     "ADDPL",
@@ -70,7 +70,7 @@ fn program(name: &str, authored: bool) -> &'static SemProgram {
                     "sve_predicate.asem",
                     std::path::Path::new(concat!(
                         env!("CARGO_MANIFEST_DIR"),
-                        "/../semantics/arm64/sve_predicate.asem"
+                        "/../archsem-arm64/semantics/sve_predicate.asem"
                     )),
                 ),
             )
@@ -913,7 +913,7 @@ fn native_authored_portable_and_rtl_contracts_agree() {
             "sve_predicate.asem",
             std::path::Path::new(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../semantics/arm64/sve_predicate.asem"
+                "/../archsem-arm64/semantics/sve_predicate.asem"
             )),
         ),
     )

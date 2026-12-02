@@ -1,5 +1,5 @@
 //! AArch64 `YIELD` is a form-preservation boundary authored in
-//! `semantics/arm64/execution_hints.asem` (`@preserve_form`). The decoded word
+//! `archsem-arm64/semantics/execution_hints.asem` (`@preserve_form`). The decoded word
 //! must lift through its generated program and execute exactly as the generic
 //! `Pattern::Opaque` row it replaces: the same environment mutations, trace and
 //! completion, one zero-argument intrinsic whose descriptor is

@@ -1,6 +1,6 @@
 //! Concrete execution of the MMX rows that cross into SSE state or memory:
 //! PSHUFW, MASKMOVQ, MOVQ2DQ/MOVDQ2Q and the CVT*PI/PI2* conversions, all
-//! authored in `semantics/x86/mmx.asem`.
+//! authored in `archsem-x86/semantics/mmx.asem`.
 //!
 //! Each case decodes real bytes and compares against a model written here from
 //! the SDM: lane selection, byte-masked stores, MXCSR rounding and status, the

@@ -425,79 +425,79 @@ fn authored_gap_sources_match_live_semantics_on_real_decoder_forms() {
     let sources = [
         (
             "memory_transfer.asem",
-            include_str!("../../semantics/arm64/memory_transfer.asem"),
+            include_str!("../../archsem-arm64/semantics/memory_transfer.asem"),
         ),
         (
             "neon_pairwise_minmax.asem",
-            include_str!("../../semantics/arm64/neon_pairwise_minmax.asem"),
+            include_str!("../../archsem-arm64/semantics/neon_pairwise_minmax.asem"),
         ),
         (
             "neon_shift_accumulate.asem",
-            include_str!("../../semantics/arm64/neon_shift_accumulate.asem"),
+            include_str!("../../archsem-arm64/semantics/neon_shift_accumulate.asem"),
         ),
         (
             "neon_shift_narrow.asem",
-            include_str!("../../semantics/arm64/neon_shift_narrow.asem"),
+            include_str!("../../archsem-arm64/semantics/neon_shift_narrow.asem"),
         ),
         (
             "neon_polynomial_byte.asem",
-            include_str!("../../semantics/arm64/neon_polynomial_byte.asem"),
+            include_str!("../../archsem-arm64/semantics/neon_polynomial_byte.asem"),
         ),
         (
             "limited_order_memory.asem",
-            include_str!("../../semantics/arm64/limited_order_memory.asem"),
+            include_str!("../../archsem-arm64/semantics/limited_order_memory.asem"),
         ),
         (
             "ordered_memory.asem",
-            include_str!("../../semantics/arm64/ordered_memory.asem"),
+            include_str!("../../archsem-arm64/semantics/ordered_memory.asem"),
         ),
         (
             "rcpc_memory.asem",
-            include_str!("../../semantics/arm64/rcpc_memory.asem"),
+            include_str!("../../archsem-arm64/semantics/rcpc_memory.asem"),
         ),
         (
             "fp_multiply_negate.asem",
-            include_str!("../../semantics/arm64/fp_multiply_negate.asem"),
+            include_str!("../../archsem-arm64/semantics/fp_multiply_negate.asem"),
         ),
         (
             "neon_absolute_difference.asem",
-            include_str!("../../semantics/arm64/neon_absolute_difference.asem"),
+            include_str!("../../archsem-arm64/semantics/neon_absolute_difference.asem"),
         ),
         (
             "neon_halving.asem",
-            include_str!("../../semantics/arm64/neon_halving.asem"),
+            include_str!("../../archsem-arm64/semantics/neon_halving.asem"),
         ),
         (
             "neon_long_shift.asem",
-            include_str!("../../semantics/arm64/neon_long_shift.asem"),
+            include_str!("../../archsem-arm64/semantics/neon_long_shift.asem"),
         ),
         (
             "neon_unary_mixed_saturating.asem",
-            include_str!("../../semantics/arm64/neon_unary_mixed_saturating.asem"),
+            include_str!("../../archsem-arm64/semantics/neon_unary_mixed_saturating.asem"),
         ),
         (
             "neon_adjusted_shift.asem",
-            include_str!("../../semantics/arm64/neon_adjusted_shift.asem"),
+            include_str!("../../archsem-arm64/semantics/neon_adjusted_shift.asem"),
         ),
         (
             "neon_saturating_shift_narrow.asem",
-            include_str!("../../semantics/arm64/neon_saturating_shift_narrow.asem"),
+            include_str!("../../archsem-arm64/semantics/neon_saturating_shift_narrow.asem"),
         ),
         (
             "crc_and_flags.asem",
-            include_str!("../../semantics/arm64/crc_and_flags.asem"),
+            include_str!("../../archsem-arm64/semantics/crc_and_flags.asem"),
         ),
         (
             "neon_integer_estimate.asem",
-            include_str!("../../semantics/arm64/neon_integer_estimate.asem"),
+            include_str!("../../archsem-arm64/semantics/neon_integer_estimate.asem"),
         ),
         (
             "fp_convert.asem",
-            include_str!("../../semantics/arm64/fp_convert.asem"),
+            include_str!("../../archsem-arm64/semantics/fp_convert.asem"),
         ),
         (
             "unprivileged_memory.asem",
-            include_str!("../../semantics/arm64/unprivileged_memory.asem"),
+            include_str!("../../archsem-arm64/semantics/unprivileged_memory.asem"),
         ),
     ];
     let mut authored = std::collections::BTreeMap::new();
@@ -512,7 +512,7 @@ fn authored_gap_sources_match_live_semantics_on_real_decoder_forms() {
                 &archsem_lang::FileLoader::new(
                     name,
                     &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("../semantics/arm64")
+                        .join("../archsem-arm64/semantics")
                         .join(name),
                 ),
             )

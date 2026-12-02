@@ -14,9 +14,10 @@
 //! `string_ops_parity.rs` for reproducibility from source, and by the reference
 //! emitter for behaviour.
 
-#[rustfmt::skip]
-#[path = "../src/generated/string_ops_programs.rs"]
-mod generated_string_ops;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_string_ops {
+    include!(concat!(env!("OUT_DIR"), "/string_ops_programs.rs"));
+}
 
 use archsem_core::display_sem_program;
 use archsem_x86::programs;

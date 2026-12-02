@@ -4,7 +4,7 @@
 //! validated method body rather than pretending that a byte stream is native
 //! machine code. The decoder precomputes CIL evaluation-stack shapes and turns
 //! stack values into stable synthetic registers. The arithmetic, memory, and
-//! control semantics are generated from `semantics/cil/*.asem`.
+//! control semantics are generated at build time from `archsem-cil/semantics/*.asem`.
 //!
 //! Instruction decoding comes from [`fnet`]. Assembly metadata, method headers,
 //! signatures, and exception clauses come from [`cildec`]. Both are re-exported
@@ -12,7 +12,7 @@
 //!
 //! The CIL frontend provides the manifest, per-method context ([`CilModule`]),
 //! the evaluation-stack normalizer ([`CilFunction`], [`CilDecoder`]), and the
-//! semantics of every CIL instruction in `semantics/cil/{scalar,core,object}.asem`.
+//! semantics of every CIL instruction in `archsem-cil/semantics/{scalar,core,object}.asem`.
 
 #![cfg(feature = "cil")]
 
@@ -36,15 +36,18 @@ pub use module::*;
 pub use normalize::*;
 pub use route::Route;
 
-#[rustfmt::skip]
-#[path = "generated/core_programs.rs"]
-pub mod generated;
-#[rustfmt::skip]
-#[path = "generated/scalar_programs.rs"]
-pub mod scalar_generated;
-#[rustfmt::skip]
-#[path = "generated/object_programs.rs"]
-pub mod object_generated;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub mod generated {
+    include!(concat!(env!("OUT_DIR"), "/core_programs.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub mod scalar_generated {
+    include!(concat!(env!("OUT_DIR"), "/scalar_programs.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub mod object_generated {
+    include!(concat!(env!("OUT_DIR"), "/object_programs.rs"));
+}
 
 /// The `cildec` release this crate is built against.
 ///

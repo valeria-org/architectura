@@ -32,18 +32,6 @@ fn bits(v: u64) -> BitVector {
 }
 
 #[test]
-fn source_and_generated_module_agree() {
-    let source = include_str!("../../semantics/python/handlers.asem");
-    let generated = archsem_lang::compile_to_rust("handlers.asem", source)
-        .unwrap_or_else(|e| panic!("{}", e.render()));
-    let checked = include_str!("../src/generated/handlers_programs.rs");
-    assert_eq!(
-        generated.replace("\r\n", "\n"),
-        checked.replace("\r\n", "\n")
-    );
-}
-
-#[test]
 fn normalizer_preserves_prefix_and_cache_boundaries() {
     let large = FrameContext {
         localsplus_count: 257,

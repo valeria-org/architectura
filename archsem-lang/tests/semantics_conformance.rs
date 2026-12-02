@@ -1,16 +1,26 @@
-//! Conformance gate for every checked-in `semantics/**/*.asem`:
+//! Conformance gate for every crate-local `<crate>/semantics/*.asem`:
 //! each file must parse, type-check, canonically verify, AND render to Rust
-//! without an emitter error. (The generated Rust is separately known to compile;
-//! see the emitter's general path.) This is the test CI runs in place of an
-//! `archsemc check semantics/` sweep.
+//! without an emitter error. (The generated Rust is compiled into `OUT_DIR` by
+//! each crate's `build.rs`.) This is the test CI runs in place of an
+//! `archsemc check` sweep.
 
 use std::path::{Path, PathBuf};
 
-fn semantics_dir() -> PathBuf {
+const SEMANTICS_CRATES: &[&str] = &[
+    "archsem-x86",
+    "archsem-arm64",
+    "archsem-wasm",
+    "archsem-evm",
+    "archsem-cil",
+    "archsem-lua",
+    "archsem-python",
+];
+
+fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("archsem-lang is a direct workspace member")
-        .join("semantics")
+        .to_path_buf()
 }
 
 fn collect_asem(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -28,10 +38,16 @@ fn collect_asem(dir: &Path, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn every_semantics_file_compiles_verifies_and_renders() {
+    let root = repo_root();
     let mut files = Vec::new();
-    collect_asem(&semantics_dir(), &mut files);
+    for krate in SEMANTICS_CRATES {
+        collect_asem(&root.join(krate).join("semantics"), &mut files);
+    }
     files.sort();
-    assert!(!files.is_empty(), "no .asem files found under semantics/");
+    assert!(
+        !files.is_empty(),
+        "no .asem files found under crate semantics/ directories"
+    );
 
     // A unit that defines no programs is either a declaration library
     // (registers, shared fragments and bindings), which some other unit must

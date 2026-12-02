@@ -26,9 +26,10 @@ use archsem_core::{
 };
 use iced_x86::{Code, EncodingKind, Mnemonic, OpCodeOperandKind};
 
-#[rustfmt::skip]
-#[path = "../src/generated/conditional_move_programs.rs"]
-mod generated_conditional_move;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_conditional_move {
+    include!(concat!(env!("OUT_DIR"), "/conditional_move_programs.rs"));
+}
 
 /// The sixteen conditions, as the suffix Architectura spells them and the
 /// suffix iced spells them.

@@ -13,6 +13,7 @@ name = "archsem-arm64"
 version = "0.1.0"
 dependencies = [
  "archsem-core",
+ "archsem-lang",
  "fARM64",
 ]
 
@@ -22,6 +23,7 @@ version = "0.1.0"
 dependencies = [
  "archsem-core",
  "archsem-ir",
+ "archsem-lang",
  "cildec",
  "fNET",
 ]
@@ -43,6 +45,7 @@ version = "0.1.0"
 dependencies = [
  "archsem-core",
  "archsem-ir",
+ "archsem-lang",
  "evm-disassembler",
 ]
 
@@ -78,8 +81,6 @@ name = "archsem-lang"
 version = "0.1.0"
 dependencies = [
  "archsem-core",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -110,6 +111,7 @@ name = "archsem-x86"
 version = "0.1.0"
 dependencies = [
  "archsem-core",
+ "archsem-lang",
  "iced-x86",
 ]
 

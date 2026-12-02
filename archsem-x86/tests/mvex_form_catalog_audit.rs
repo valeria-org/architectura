@@ -24,27 +24,34 @@ use archsem_core::{
 };
 use iced_x86::{Code, EncodingKind, Instruction, MvexEHBit, MvexRegMemConv, OpCodeOperandKind};
 
-#[rustfmt::skip]
-#[path = "../src/generated/knc_convert_programs.rs"]
-mod knc_convert;
-#[rustfmt::skip]
-#[path = "../src/generated/knc_fp_programs.rs"]
-mod knc_fp;
-#[rustfmt::skip]
-#[path = "../src/generated/knc_fp_special_programs.rs"]
-mod knc_fp_special;
-#[rustfmt::skip]
-#[path = "../src/generated/knc_gather_programs.rs"]
-mod knc_gather;
-#[rustfmt::skip]
-#[path = "../src/generated/knc_int_programs.rs"]
-mod knc_int;
-#[rustfmt::skip]
-#[path = "../src/generated/knc_move_programs.rs"]
-mod knc_move;
-#[rustfmt::skip]
-#[path = "../src/generated/knc_scalar_programs.rs"]
-mod knc_scalar;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod knc_convert {
+    include!(concat!(env!("OUT_DIR"), "/knc_convert_programs.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod knc_fp {
+    include!(concat!(env!("OUT_DIR"), "/knc_fp_programs.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod knc_fp_special {
+    include!(concat!(env!("OUT_DIR"), "/knc_fp_special_programs.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod knc_gather {
+    include!(concat!(env!("OUT_DIR"), "/knc_gather_programs.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod knc_int {
+    include!(concat!(env!("OUT_DIR"), "/knc_int_programs.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod knc_move {
+    include!(concat!(env!("OUT_DIR"), "/knc_move_programs.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod knc_scalar {
+    include!(concat!(env!("OUT_DIR"), "/knc_scalar_programs.rs"));
+}
 
 type FormCatalog = &'static [FormDescriptorRef<'static>];
 type LegalityCatalog = &'static [(&'static str, FormLegalityExtensionsRef<'static>)];

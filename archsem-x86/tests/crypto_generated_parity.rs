@@ -4,9 +4,10 @@
 //! tests pin dispatch to the generated streams and the VAES masked writes that
 //! EVEX merge/zero semantics require.
 
-#[rustfmt::skip]
-#[path = "../src/generated/crypto_programs.rs"]
-mod generated_crypto;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_crypto {
+    include!(concat!(env!("OUT_DIR"), "/crypto_programs.rs"));
+}
 
 use archsem_core::display_sem_program;
 use archsem_x86::programs;

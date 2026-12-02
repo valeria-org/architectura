@@ -20,6 +20,9 @@ archsem-core = { workspace = true }
 # the decoder-catalog fingerprints retain the upgrade review gate.
 farm64 = { workspace = true, optional = true }
 
+[build-dependencies]
+archsem-lang = { workspace = true }
+
 [features]
 default = []
 farm64 = ["dep:farm64"]

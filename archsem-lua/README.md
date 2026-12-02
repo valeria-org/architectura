@@ -57,7 +57,7 @@ instruction quanta, native callbacks, and guest coroutines.
 
 ## Semantic model
 
-- **Source of truth**: all semantics are authored in Asem under `semantics/lua/` in the [Architectura repository](https://github.com/valeria-org/architectura) and compiled into checked-in Rust with `archsemc`.
+- **Source of truth**: all semantics are authored in Asem under `archsem-lua/semantics/` and compiled at build time into `OUT_DIR` by `build.rs` via `archsem-lang`.
 - **Boxed frame representation**: frame slots are 128-bit tagged values (`tag` in high 64 bits, payload in low 64 bits) addressed in `LUA_STATE_SPACE` relative to `LUA_FRAME`, with `LUA_LINK` and temporary system registers in bank 7.
 - **Dialects & numeric profiles**: supports PUC binary32 and binary64 chunks, LuaJIT `JitInteger` / `luajit_dualnum` profiles, debug line/source resolution (`LuaModule::debug_info`, `source_location`), and resumable single-instruction lifting via `lift_cursor`.
 - **Runtime boundaries**: object, table, metamethod, call, and coroutine operations emit typed `lua.runtime.*` opaque service descriptors that embeddings or the optional `runtime` adapter satisfy.

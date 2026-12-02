@@ -35,12 +35,12 @@ fn semantics_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("archsem-lang is a direct workspace member")
-        .join("semantics/x86")
+        .join("archsem-x86/semantics")
 }
 
 fn units() -> Vec<(String, String)> {
     let mut units: Vec<(String, String)> = std::fs::read_dir(semantics_dir())
-        .expect("semantics/x86 exists")
+        .expect("archsem-x86/semantics exists")
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "asem"))
@@ -58,7 +58,7 @@ fn units() -> Vec<(String, String)> {
     units
 }
 
-/// Compile one x86 unit, resolving its `import`s from `semantics/x86`.
+/// Compile one x86 unit, resolving its `import`s from `archsem-x86/semantics`.
 fn compile_unit(unit: &str, source: &str) -> archsem_lang::CompiledUnit {
     let loader = archsem_lang::FileLoader::new(unit, &semantics_dir().join(unit));
     archsem_lang::compile_with_loader(unit, source, &archsem_lang::RegisterEnv::new(), &loader)

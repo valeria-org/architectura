@@ -23,10 +23,11 @@ archsem-ir = { workspace = true, optional = true }
 cildec = { workspace = true, optional = true }
 fnet = { workspace = true, optional = true }
 
+[build-dependencies]
+archsem-lang = { workspace = true }
+
 [dev-dependencies]
 archsem-record.workspace = true
-# Path-only (no version): archsem-lang is unpublished, so cargo strips this on publish.
-archsem-lang = { path = "../archsem-lang" }
 
 [package.metadata.docs.rs]
 features = ["cil"]
@@ -41,10 +42,6 @@ required-features = ["cil"]
 
 [[test]]
 name = "disassembly_support"
-required-features = ["cil"]
-
-[[test]]
-name = "asem_parity"
 required-features = ["cil"]
 
 [[test]]

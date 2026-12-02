@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Emit semantics/evm/core.asem and semantics/evm/external.asem.
+"""Emit archsem-evm/semantics/core.asem and archsem-evm/semantics/external.asem.
 
 Route names follow archsem-evm/src/route.rs. The scalar routes live directly
-in semantics/evm/scalar.asem; this generator owns the core and external routes.
+in archsem-evm/semantics/scalar.asem; this generator owns the core and external routes.
 tests/lift_support.rs checks route coverage across the three units.
 
 Usage:
-    python3 archsem-evm/tools/gen_asem.py semantics/evm/core.asem semantics/evm/external.asem
+    python3 archsem-evm/tools/gen_asem.py archsem-evm/semantics/core.asem archsem-evm/semantics/external.asem
 """
 import sys
 

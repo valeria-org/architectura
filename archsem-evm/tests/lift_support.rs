@@ -46,8 +46,8 @@ fn every_route_has_a_program_and_every_program_a_route() {
     }
     let root = env!("CARGO_MANIFEST_DIR");
     for file in ["scalar", "core", "external"] {
-        let source = std::fs::read_to_string(format!("{root}/../semantics/evm/{file}.asem"))
-            .expect("semantics/evm source");
+        let source = std::fs::read_to_string(format!("{root}/semantics/{file}.asem"))
+            .expect("semantics source");
         for line in source.lines().filter(|line| line.starts_with("program ")) {
             let route = line.split('"').nth(1).expect("program line names a route");
             assert!(

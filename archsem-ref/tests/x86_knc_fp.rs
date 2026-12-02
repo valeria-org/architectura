@@ -1,5 +1,5 @@
 //! Concrete execution of the Knights Corner MVEX floating-point routes
-//! (`semantics/x86/knc_fp.asem`): arithmetic, fused multiply-add, blend and
+//! (`archsem-x86/semantics/knc_fp.asem`): arithmetic, fused multiply-add, blend and
 //! compare, including static rounding, `{sae}`, write-mask-gated MXCSR status
 //! and the `{float16}` up-conversion.
 //!

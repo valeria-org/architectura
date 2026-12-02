@@ -2,7 +2,7 @@
 //!
 //! `SUB`/`ADC`/`SBB`/`AND`/`OR`/`XOR`/`TEST`/`INC`/`DEC`/`NEG`/`NOT` moved from
 //! the shared `Pattern::BinaryRmw`/`Test`/`IncDec`/`Unary` templates to
-//! `semantics/x86/scalar_alu.asem`. A structural parity test cannot see a wrong
+//! `archsem-x86/semantics/scalar_alu.asem`. A structural parity test cannot see a wrong
 //! flag formula, and two of these routes have a flag contract that is easy to
 //! lose in translation:
 //!

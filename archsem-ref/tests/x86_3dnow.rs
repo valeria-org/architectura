@@ -1,5 +1,5 @@
 //! Concrete execution of the 3DNow! (`0F 0F modrm imm8`) rows authored in
-//! `semantics/x86/mmx.asem`.
+//! `archsem-x86/semantics/mmx.asem`.
 //!
 //! Every case decodes real bytes, runs through the reference interpreter, and
 //! compares against a model written here from the AMD 3DNow! Technology

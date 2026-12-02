@@ -55,13 +55,13 @@ fn program(authored: bool) -> &'static SemProgram {
         let unit = Box::leak(Box::new(
             archsem_lang::compile_with_loader(
                 "js.asem",
-                include_str!("../../semantics/arm64/fp_js_convert.asem"),
+                include_str!("../../archsem-arm64/semantics/fp_js_convert.asem"),
                 &archsem_lang::RegisterEnv::new(),
                 &archsem_lang::FileLoader::new(
                     "js.asem",
                     std::path::Path::new(concat!(
                         env!("CARGO_MANIFEST_DIR"),
-                        "/../semantics/arm64/fp_js_convert.asem"
+                        "/../archsem-arm64/semantics/fp_js_convert.asem"
                     )),
                 ),
             )
@@ -457,13 +457,13 @@ fn native_authored_and_portable_programs_agree_with_partial_claim() {
     };
     let unit = archsem_lang::compile_with_loader(
         "js.asem",
-        include_str!("../../semantics/arm64/fp_js_convert.asem"),
+        include_str!("../../archsem-arm64/semantics/fp_js_convert.asem"),
         &archsem_lang::RegisterEnv::new(),
         &archsem_lang::FileLoader::new(
             "js.asem",
             std::path::Path::new(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../semantics/arm64/fp_js_convert.asem"
+                "/../archsem-arm64/semantics/fp_js_convert.asem"
             )),
         ),
     )

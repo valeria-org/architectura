@@ -9,22 +9,26 @@
 //! prove migrated generated programs retain the behavior of their former
 //! handwritten routes.
 
-#[rustfmt::skip]
-#[path = "generated/choices_programs.rs"]
-pub(crate) mod generated_choices_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod generated_choices_programs {
+    include!(concat!(env!("OUT_DIR"), "/choices_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/xlat_programs.rs"]
-mod generated_xlat_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_xlat_programs {
+    include!(concat!(env!("OUT_DIR"), "/xlat_programs.rs"));
+}
 
 // AVX512-FP16 (binary16) routes, generated from `semantics/x86/fp16.asem`.
-#[rustfmt::skip]
-#[path = "generated/fp16_programs.rs"]
-mod generated_fp16_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_fp16_programs {
+    include!(concat!(env!("OUT_DIR"), "/fp16_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/push_pop_all_programs.rs"]
-mod generated_push_pop_all_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_push_pop_all_programs {
+    include!(concat!(env!("OUT_DIR"), "/push_pop_all_programs.rs"));
+}
 
 // PUSHF/POPF stack-image semantics are generated from `semantics/x86/flags_stack.asem`.
 // Every `#[path]` module below is emitted by archsemc and compared back
@@ -33,193 +37,248 @@ mod generated_push_pop_all_programs;
 // putting the formatter and the generator in permanent disagreement. The skip
 // has to sit here rather than in the generated header: `#![rustfmt::skip]` as
 // an inner attribute is still unstable (`custom_inner_attributes`).
-#[rustfmt::skip]
-#[path = "generated/opmask_programs.rs"]
-mod generated_opmask_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_opmask_programs {
+    include!(concat!(env!("OUT_DIR"), "/opmask_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/opmask_q_programs.rs"]
-mod generated_opmask_q_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_opmask_q_programs {
+    include!(concat!(env!("OUT_DIR"), "/opmask_q_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/opmask_test_programs.rs"]
-mod generated_opmask_test_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_opmask_test_programs {
+    include!(concat!(env!("OUT_DIR"), "/opmask_test_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/opmask_moves_programs.rs"]
-mod generated_opmask_moves_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_opmask_moves_programs {
+    include!(concat!(env!("OUT_DIR"), "/opmask_moves_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/avx_mask_compare_test_programs.rs"]
-mod generated_avx_mask_compare_test_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_mask_compare_test_programs {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/avx_mask_compare_test_programs.rs"
+    ));
+}
 
-#[rustfmt::skip]
-#[path = "generated/avx_vnni_programs.rs"]
-mod generated_avx_vnni_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_vnni_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx_vnni_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/avx_vex_extensions_programs.rs"]
-mod generated_avx_vex_extensions_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_vex_extensions_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx_vex_extensions_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/avx_ifma_programs.rs"]
-mod generated_avx_ifma_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_ifma_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx_ifma_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/avx_permute_programs.rs"]
-mod generated_avx_permute_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_permute_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx_permute_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/avx_bit_permute_programs.rs"]
-mod generated_avx_bit_permute_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_bit_permute_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx_bit_permute_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/avx_legacy_permute_programs.rs"]
-mod generated_avx_legacy_permute_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_legacy_permute_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx_legacy_permute_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/xadd_programs.rs"]
-mod generated_xadd_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_xadd_programs {
+    include!(concat!(env!("OUT_DIR"), "/xadd_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/compare_exchange_programs.rs"]
-mod generated_compare_exchange_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_compare_exchange_programs {
+    include!(concat!(env!("OUT_DIR"), "/compare_exchange_programs.rs"));
+}
 pub use generated_compare_exchange_programs::{CMPXCHG, CMPXCHG16B, CMPXCHG8B};
 
-#[rustfmt::skip]
-#[path = "generated/atomic_rmw_mem_programs.rs"]
-mod generated_atomic_rmw_mem_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_atomic_rmw_mem_programs {
+    include!(concat!(env!("OUT_DIR"), "/atomic_rmw_mem_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/atomic_xchg_programs.rs"]
-mod generated_atomic_xchg_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_atomic_xchg_programs {
+    include!(concat!(env!("OUT_DIR"), "/atomic_xchg_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/atomic_alu_programs.rs"]
-mod generated_atomic_alu_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_atomic_alu_programs {
+    include!(concat!(env!("OUT_DIR"), "/atomic_alu_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/atomic_carry_programs.rs"]
-mod generated_atomic_carry_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_atomic_carry_programs {
+    include!(concat!(env!("OUT_DIR"), "/atomic_carry_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/atomic_bitops_programs.rs"]
-mod generated_atomic_bitops_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_atomic_bitops_programs {
+    include!(concat!(env!("OUT_DIR"), "/atomic_bitops_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/atomic_compare_exchange_programs.rs"]
-mod generated_atomic_compare_exchange_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_atomic_compare_exchange_programs {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/atomic_compare_exchange_programs.rs"
+    ));
+}
 
-#[rustfmt::skip]
-#[path = "generated/atomic_compare_exchange_wide_programs.rs"]
-mod generated_atomic_compare_exchange_wide_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_atomic_compare_exchange_wide_programs {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/atomic_compare_exchange_wide_programs.rs"
+    ));
+}
 
-#[rustfmt::skip]
-#[path = "generated/system_transitions_programs.rs"]
-mod generated_system_transitions_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_system_transitions_programs {
+    include!(concat!(env!("OUT_DIR"), "/system_transitions_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/system_state_programs.rs"]
-mod generated_system_state_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_system_state_programs {
+    include!(concat!(env!("OUT_DIR"), "/system_state_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/cet_shadow_stack_programs.rs"]
-mod generated_cet_shadow_stack_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_cet_shadow_stack_programs {
+    include!(concat!(env!("OUT_DIR"), "/cet_shadow_stack_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/cet_ibt_programs.rs"]
-mod generated_cet_ibt_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_cet_ibt_programs {
+    include!(concat!(env!("OUT_DIR"), "/cet_ibt_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/control_traps_programs.rs"]
-mod generated_control_traps_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_control_traps_programs {
+    include!(concat!(env!("OUT_DIR"), "/control_traps_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/system_memory_programs.rs"]
-mod generated_system_memory_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_system_memory_programs {
+    include!(concat!(env!("OUT_DIR"), "/system_memory_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/vzero_programs.rs"]
-mod generated_vzero_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_vzero_programs {
+    include!(concat!(env!("OUT_DIR"), "/vzero_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/bmi2_shift_programs.rs"]
-mod generated_bmi2_shift_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_bmi2_shift_programs {
+    include!(concat!(env!("OUT_DIR"), "/bmi2_shift_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/bit_count_programs.rs"]
-mod generated_bit_count_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_bit_count_programs {
+    include!(concat!(env!("OUT_DIR"), "/bit_count_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/bls_programs.rs"]
-mod generated_bls_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_bls_programs {
+    include!(concat!(env!("OUT_DIR"), "/bls_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/andn_programs.rs"]
-mod generated_andn_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_andn_programs {
+    include!(concat!(env!("OUT_DIR"), "/andn_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/bit_scan_programs.rs"]
-mod generated_bit_scan_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_bit_scan_programs {
+    include!(concat!(env!("OUT_DIR"), "/bit_scan_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/bit_extract_programs.rs"]
-mod generated_bit_extract_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_bit_extract_programs {
+    include!(concat!(env!("OUT_DIR"), "/bit_extract_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/mulx_adx_programs.rs"]
-mod generated_mulx_adx_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_mulx_adx_programs {
+    include!(concat!(env!("OUT_DIR"), "/mulx_adx_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/comis_programs.rs"]
-mod generated_comis_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_comis_programs {
+    include!(concat!(env!("OUT_DIR"), "/comis_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/vbroadcastss_programs.rs"]
-mod generated_vbroadcastss_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_vbroadcastss_programs {
+    include!(concat!(env!("OUT_DIR"), "/vbroadcastss_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/control_misc_programs.rs"]
-mod generated_control_misc_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_control_misc_programs {
+    include!(concat!(env!("OUT_DIR"), "/control_misc_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/tbm_programs.rs"]
-mod generated_tbm_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_tbm_programs {
+    include!(concat!(env!("OUT_DIR"), "/tbm_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/xop_programs.rs"]
-mod generated_xop_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_xop_programs {
+    include!(concat!(env!("OUT_DIR"), "/xop_programs.rs"));
+}
 
 // Knights Corner (MVEX and KNC VEX) routes, generated from
 // `semantics/x86/knc_*.asem`. Every KNC row is named `KNC_<MNEMONIC>`, so
 // `knc_program_for` is the whole dispatch for that prefix.
-#[rustfmt::skip]
-#[path = "generated/knc_int_programs.rs"]
-mod generated_knc_int_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_knc_int_programs {
+    include!(concat!(env!("OUT_DIR"), "/knc_int_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/knc_scalar_programs.rs"]
-mod generated_knc_scalar_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_knc_scalar_programs {
+    include!(concat!(env!("OUT_DIR"), "/knc_scalar_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/knc_gather_programs.rs"]
-mod generated_knc_gather_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_knc_gather_programs {
+    include!(concat!(env!("OUT_DIR"), "/knc_gather_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/knc_fp_programs.rs"]
-mod generated_knc_fp_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_knc_fp_programs {
+    include!(concat!(env!("OUT_DIR"), "/knc_fp_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/knc_fp_special_programs.rs"]
-mod generated_knc_fp_special_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_knc_fp_special_programs {
+    include!(concat!(env!("OUT_DIR"), "/knc_fp_special_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/knc_convert_programs.rs"]
-mod generated_knc_convert_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_knc_convert_programs {
+    include!(concat!(env!("OUT_DIR"), "/knc_convert_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/knc_move_programs.rs"]
-mod generated_knc_move_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_knc_move_programs {
+    include!(concat!(env!("OUT_DIR"), "/knc_move_programs.rs"));
+}
 
 fn knc_program_for(mnemonic: &str) -> Option<&'static SemProgram> {
     generated_knc_int_programs::program_for(mnemonic)
@@ -231,337 +290,440 @@ fn knc_program_for(mnemonic: &str) -> Option<&'static SemProgram> {
         .or_else(|| generated_knc_move_programs::program_for(mnemonic))
 }
 
-#[rustfmt::skip]
-#[path = "generated/kshift_programs.rs"]
-mod generated_kshift_programs;
-
-#[rustfmt::skip]
-#[path = "generated/kunpck_programs.rs"]
-mod generated_kunpck_programs;
-
-#[rustfmt::skip]
-#[path = "generated/execution_hints_programs.rs"]
-mod generated_execution_hints_programs;
-
-#[rustfmt::skip]
-#[path = "generated/hardware_rng_programs.rs"]
-mod generated_hardware_rng_programs;
-
-#[rustfmt::skip]
-#[path = "generated/timestamp_programs.rs"]
-mod generated_timestamp_programs;
-
-#[rustfmt::skip]
-#[path = "generated/fences_programs.rs"]
-mod generated_fences_programs;
-
-#[rustfmt::skip]
-#[path = "generated/mxcsr_programs.rs"]
-mod generated_mxcsr_programs;
-
-#[rustfmt::skip]
-#[path = "generated/flag_control_programs.rs"]
-mod generated_flag_control_programs;
-
-#[rustfmt::skip]
-#[path = "generated/leave_programs.rs"]
-mod generated_leave_programs;
-
-#[rustfmt::skip]
-#[path = "generated/flag_transfer_programs.rs"]
-mod generated_flag_transfer_programs;
-
-#[rustfmt::skip]
-#[path = "generated/sign_extend_programs.rs"]
-mod generated_sign_extend_programs;
-
-#[rustfmt::skip]
-#[path = "generated/packed_int_basic_programs.rs"]
-mod generated_packed_int_basic_programs;
-
-#[rustfmt::skip]
-#[path = "generated/packed_mul_low_programs.rs"]
-mod generated_packed_mul_low_programs;
-
-#[rustfmt::skip]
-#[path = "generated/packed_mulhi_programs.rs"]
-mod generated_packed_mulhi_programs;
-
-#[rustfmt::skip]
-#[path = "generated/packed_int_sat_programs.rs"]
-mod generated_packed_int_sat_programs;
-
-#[rustfmt::skip]
-#[path = "generated/packed_logic_programs.rs"]
-mod generated_packed_logic_programs;
-
-#[rustfmt::skip]
-#[path = "generated/scalar_fp_binary_programs.rs"]
-mod generated_scalar_fp_binary_programs;
-
-#[rustfmt::skip]
-#[path = "generated/scalar_conversions_programs.rs"]
-mod generated_scalar_conversions_programs;
-
-#[rustfmt::skip]
-#[path = "generated/packed_conversions_programs.rs"]
-mod generated_packed_conversions_programs;
-
-#[rustfmt::skip]
-#[path = "generated/fp_compare_family_programs.rs"]
-mod generated_fp_compare_family_programs;
-
-#[rustfmt::skip]
-#[path = "generated/fp_lane_special_programs.rs"]
-mod generated_fp_lane_special_programs;
-
-#[rustfmt::skip]
-#[path = "generated/lane_gpr_insert_programs.rs"]
-mod generated_lane_gpr_insert_programs;
-
-#[rustfmt::skip]
-#[path = "generated/packed_fp_binary_programs.rs"]
-mod generated_packed_fp_binary_programs;
-
-#[rustfmt::skip]
-#[path = "generated/fp_sqrt_programs.rs"]
-mod generated_fp_sqrt_programs;
-
-#[rustfmt::skip]
-#[path = "generated/packed_shift_programs.rs"]
-mod generated_packed_shift_programs;
-
-#[rustfmt::skip]
-#[path = "generated/avx_logic_programs.rs"]
-mod generated_avx_logic_programs;
-
-#[rustfmt::skip]
-#[path = "generated/avx_mul_programs.rs"]
-mod generated_avx_mul_programs;
-
-#[rustfmt::skip]
-#[path = "generated/avx_mul_extensions_programs.rs"]
-mod generated_avx_mul_extensions_programs;
-
-#[rustfmt::skip]
-#[path = "generated/avx_ternary_logic_programs.rs"]
-mod generated_avx_ternary_logic_programs;
-
-#[rustfmt::skip]
-#[path = "generated/avx_shuffles_programs.rs"]
-mod generated_avx_shuffles_programs;
-
-#[rustfmt::skip]
-#[path = "generated/vex_scalar_fp_programs.rs"]
-mod generated_vex_scalar_fp_programs;
-
-#[rustfmt::skip]
-#[path = "generated/avx512_conflict_broadcast_programs.rs"]
-mod generated_avx512_conflict_broadcast_programs;
-
-#[rustfmt::skip]
-#[path = "generated/avx512_knights_programs.rs"]
-mod generated_avx512_knights_programs;
-
-#[rustfmt::skip]
-#[path = "generated/packed_special_programs.rs"]
-mod generated_packed_special_programs;
-
-#[rustfmt::skip]
-#[path = "generated/ssse3_packed_arith_special_programs.rs"]
-mod generated_ssse3_packed_arith_special_programs;
-
-#[rustfmt::skip]
-#[path = "generated/avx512_blend_broadcast_programs.rs"]
-mod generated_avx512_blend_broadcast_programs;
-
-#[rustfmt::skip]
-#[path = "generated/scalar_half_moves_programs.rs"]
-mod generated_scalar_half_moves_programs;
-
-#[rustfmt::skip]
-#[path = "generated/avx_128_insert_extract_programs.rs"]
-mod generated_avx_128_insert_extract_programs;
-
-#[rustfmt::skip]
-#[path = "generated/avx_variable_shift_abs_programs.rs"]
-mod generated_avx_variable_shift_abs_programs;
-
-#[rustfmt::skip]
-#[path = "generated/wide_fp_conversions_programs.rs"]
-mod generated_wide_fp_conversions_programs;
-
-#[rustfmt::skip]
-#[path = "generated/polynomial_crypto_programs.rs"]
-mod generated_polynomial_crypto_programs;
-
-#[rustfmt::skip]
-#[path = "generated/avx_masked_moves_programs.rs"]
-mod generated_avx_masked_moves_programs;
-
-#[rustfmt::skip]
-#[path = "generated/avx_compress_expand_programs.rs"]
-mod generated_avx_compress_expand_programs;
-
-#[rustfmt::skip]
-#[path = "generated/avx_fixed_shifts_programs.rs"]
-mod generated_avx_fixed_shifts_programs;
-
-#[rustfmt::skip]
-#[path = "generated/unsigned_dword_fp_conversions_programs.rs"]
-mod generated_unsigned_dword_fp_conversions_programs;
-
-#[rustfmt::skip]
-#[path = "generated/gfni_programs.rs"]
-mod generated_gfni_programs;
-
-#[rustfmt::skip]
-#[path = "generated/pcmpstr_programs.rs"]
-mod generated_pcmpstr_programs;
-
-#[rustfmt::skip]
-#[path = "generated/string_ops_programs.rs"]
-mod generated_string_ops_programs;
-
-#[rustfmt::skip]
-#[path = "generated/avx_int_basic_programs.rs"]
-mod generated_avx_int_basic_programs;
-
-#[rustfmt::skip]
-#[path = "generated/avx_int_minmax_compare_programs.rs"]
-mod generated_avx_int_minmax_compare_programs;
-
-#[rustfmt::skip]
-#[path = "generated/avx_int_sat_programs.rs"]
-mod generated_avx_int_sat_programs;
-
-#[rustfmt::skip]
-#[path = "generated/vector_broadcast_programs.rs"]
-mod generated_vector_broadcast_programs;
-
-#[rustfmt::skip]
-#[path = "generated/flags_stack_programs.rs"]
-mod generated_flags_stack_programs;
-
-#[rustfmt::skip]
-#[path = "generated/packed_compare_programs.rs"]
-mod generated_packed_compare_programs;
-
-#[rustfmt::skip]
-#[path = "generated/ptest_programs.rs"]
-mod generated_ptest_programs;
-
-#[rustfmt::skip]
-#[path = "generated/lane_extract_insert_programs.rs"]
-mod generated_lane_extract_insert_programs;
-
-#[rustfmt::skip]
-#[path = "generated/packed_extend_sse_programs.rs"]
-mod generated_packed_extend_sse_programs;
-
-#[rustfmt::skip]
-#[path = "generated/avx_extend_programs.rs"]
-mod generated_avx_extend_programs;
-
-#[rustfmt::skip]
-#[path = "generated/avx_packed_fp_programs.rs"]
-mod generated_avx_packed_fp_programs;
-
-#[rustfmt::skip]
-#[path = "generated/avx_fma_programs.rs"]
-mod generated_avx_fma_programs;
-
-#[rustfmt::skip]
-#[path = "generated/avx_rotate_funnel_programs.rs"]
-mod generated_avx_rotate_funnel_programs;
-
-#[rustfmt::skip]
-#[path = "generated/avx_align_programs.rs"]
-mod generated_avx_align_programs;
-
-#[rustfmt::skip]
-#[path = "generated/avx_narrow_moves_programs.rs"]
-mod generated_avx_narrow_moves_programs;
-
-#[rustfmt::skip]
-#[path = "generated/avx_packed_unop_programs.rs"]
-mod generated_avx_packed_unop_programs;
-
-#[rustfmt::skip]
-#[path = "generated/masked_memory_programs.rs"]
-mod generated_masked_memory_programs;
-
-#[rustfmt::skip]
-#[path = "generated/avx_packed_fp_unary_programs.rs"]
-mod generated_avx_packed_fp_unary_programs;
-
-#[rustfmt::skip]
-#[path = "generated/punpck_programs.rs"]
-mod generated_punpck_programs;
-
-#[rustfmt::skip]
-#[path = "generated/unpack_fp_programs.rs"]
-mod generated_unpack_fp_programs;
-
-#[rustfmt::skip]
-#[path = "generated/blend_sse_programs.rs"]
-mod generated_blend_sse_programs;
-
-#[rustfmt::skip]
-#[path = "generated/palignr_programs.rs"]
-mod generated_palignr_programs;
-
-#[rustfmt::skip]
-#[path = "generated/shuf_fp_programs.rs"]
-mod generated_shuf_fp_programs;
-
-#[rustfmt::skip]
-#[path = "generated/extractps_programs.rs"]
-mod generated_extractps_programs;
-
-#[rustfmt::skip]
-#[path = "generated/plain_moves_programs.rs"]
-mod generated_plain_moves_programs;
-
-#[rustfmt::skip]
-#[path = "generated/scalar_gpr_core_programs.rs"]
-mod generated_scalar_gpr_core_programs;
-
-#[rustfmt::skip]
-#[path = "generated/scalar_alu_programs.rs"]
-mod generated_scalar_alu_programs;
-
-#[rustfmt::skip]
-#[path = "generated/scalar_gpr_moves_programs.rs"]
-mod generated_scalar_gpr_moves_programs;
-
-#[rustfmt::skip]
-#[path = "generated/stack_push_pop_programs.rs"]
-mod generated_stack_push_pop_programs;
-
-#[rustfmt::skip]
-#[path = "generated/nop_family_programs.rs"]
-mod generated_nop_family_programs;
-
-#[rustfmt::skip]
-#[path = "generated/non_temporal_programs.rs"]
-mod generated_non_temporal_programs;
-
-#[rustfmt::skip]
-#[path = "generated/segmentation_programs.rs"]
-mod generated_segmentation_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_kshift_programs {
+    include!(concat!(env!("OUT_DIR"), "/kshift_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_kunpck_programs {
+    include!(concat!(env!("OUT_DIR"), "/kunpck_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_execution_hints_programs {
+    include!(concat!(env!("OUT_DIR"), "/execution_hints_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_hardware_rng_programs {
+    include!(concat!(env!("OUT_DIR"), "/hardware_rng_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_timestamp_programs {
+    include!(concat!(env!("OUT_DIR"), "/timestamp_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_fences_programs {
+    include!(concat!(env!("OUT_DIR"), "/fences_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_mxcsr_programs {
+    include!(concat!(env!("OUT_DIR"), "/mxcsr_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_flag_control_programs {
+    include!(concat!(env!("OUT_DIR"), "/flag_control_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_leave_programs {
+    include!(concat!(env!("OUT_DIR"), "/leave_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_flag_transfer_programs {
+    include!(concat!(env!("OUT_DIR"), "/flag_transfer_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_sign_extend_programs {
+    include!(concat!(env!("OUT_DIR"), "/sign_extend_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_packed_int_basic_programs {
+    include!(concat!(env!("OUT_DIR"), "/packed_int_basic_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_packed_mul_low_programs {
+    include!(concat!(env!("OUT_DIR"), "/packed_mul_low_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_packed_mulhi_programs {
+    include!(concat!(env!("OUT_DIR"), "/packed_mulhi_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_packed_int_sat_programs {
+    include!(concat!(env!("OUT_DIR"), "/packed_int_sat_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_packed_logic_programs {
+    include!(concat!(env!("OUT_DIR"), "/packed_logic_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_scalar_fp_binary_programs {
+    include!(concat!(env!("OUT_DIR"), "/scalar_fp_binary_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_scalar_conversions_programs {
+    include!(concat!(env!("OUT_DIR"), "/scalar_conversions_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_packed_conversions_programs {
+    include!(concat!(env!("OUT_DIR"), "/packed_conversions_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_fp_compare_family_programs {
+    include!(concat!(env!("OUT_DIR"), "/fp_compare_family_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_fp_lane_special_programs {
+    include!(concat!(env!("OUT_DIR"), "/fp_lane_special_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_lane_gpr_insert_programs {
+    include!(concat!(env!("OUT_DIR"), "/lane_gpr_insert_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_packed_fp_binary_programs {
+    include!(concat!(env!("OUT_DIR"), "/packed_fp_binary_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_fp_sqrt_programs {
+    include!(concat!(env!("OUT_DIR"), "/fp_sqrt_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_packed_shift_programs {
+    include!(concat!(env!("OUT_DIR"), "/packed_shift_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_logic_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx_logic_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_mul_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx_mul_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_mul_extensions_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx_mul_extensions_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_ternary_logic_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx_ternary_logic_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_shuffles_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx_shuffles_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_vex_scalar_fp_programs {
+    include!(concat!(env!("OUT_DIR"), "/vex_scalar_fp_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx512_conflict_broadcast_programs {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/avx512_conflict_broadcast_programs.rs"
+    ));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx512_knights_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx512_knights_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_packed_special_programs {
+    include!(concat!(env!("OUT_DIR"), "/packed_special_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_ssse3_packed_arith_special_programs {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/ssse3_packed_arith_special_programs.rs"
+    ));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx512_blend_broadcast_programs {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/avx512_blend_broadcast_programs.rs"
+    ));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_scalar_half_moves_programs {
+    include!(concat!(env!("OUT_DIR"), "/scalar_half_moves_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_128_insert_extract_programs {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/avx_128_insert_extract_programs.rs"
+    ));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_variable_shift_abs_programs {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/avx_variable_shift_abs_programs.rs"
+    ));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_wide_fp_conversions_programs {
+    include!(concat!(env!("OUT_DIR"), "/wide_fp_conversions_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_polynomial_crypto_programs {
+    include!(concat!(env!("OUT_DIR"), "/polynomial_crypto_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_masked_moves_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx_masked_moves_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_compress_expand_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx_compress_expand_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_fixed_shifts_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx_fixed_shifts_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_unsigned_dword_fp_conversions_programs {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/unsigned_dword_fp_conversions_programs.rs"
+    ));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_gfni_programs {
+    include!(concat!(env!("OUT_DIR"), "/gfni_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_pcmpstr_programs {
+    include!(concat!(env!("OUT_DIR"), "/pcmpstr_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_string_ops_programs {
+    include!(concat!(env!("OUT_DIR"), "/string_ops_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_int_basic_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx_int_basic_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_int_minmax_compare_programs {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/avx_int_minmax_compare_programs.rs"
+    ));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_int_sat_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx_int_sat_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_vector_broadcast_programs {
+    include!(concat!(env!("OUT_DIR"), "/vector_broadcast_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_flags_stack_programs {
+    include!(concat!(env!("OUT_DIR"), "/flags_stack_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_packed_compare_programs {
+    include!(concat!(env!("OUT_DIR"), "/packed_compare_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_ptest_programs {
+    include!(concat!(env!("OUT_DIR"), "/ptest_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_lane_extract_insert_programs {
+    include!(concat!(env!("OUT_DIR"), "/lane_extract_insert_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_packed_extend_sse_programs {
+    include!(concat!(env!("OUT_DIR"), "/packed_extend_sse_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_extend_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx_extend_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_packed_fp_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx_packed_fp_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_fma_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx_fma_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_rotate_funnel_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx_rotate_funnel_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_align_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx_align_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_narrow_moves_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx_narrow_moves_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_packed_unop_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx_packed_unop_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_masked_memory_programs {
+    include!(concat!(env!("OUT_DIR"), "/masked_memory_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx_packed_fp_unary_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx_packed_fp_unary_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_punpck_programs {
+    include!(concat!(env!("OUT_DIR"), "/punpck_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_unpack_fp_programs {
+    include!(concat!(env!("OUT_DIR"), "/unpack_fp_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_blend_sse_programs {
+    include!(concat!(env!("OUT_DIR"), "/blend_sse_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_palignr_programs {
+    include!(concat!(env!("OUT_DIR"), "/palignr_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_shuf_fp_programs {
+    include!(concat!(env!("OUT_DIR"), "/shuf_fp_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_extractps_programs {
+    include!(concat!(env!("OUT_DIR"), "/extractps_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_plain_moves_programs {
+    include!(concat!(env!("OUT_DIR"), "/plain_moves_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_scalar_gpr_core_programs {
+    include!(concat!(env!("OUT_DIR"), "/scalar_gpr_core_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_scalar_alu_programs {
+    include!(concat!(env!("OUT_DIR"), "/scalar_alu_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_scalar_gpr_moves_programs {
+    include!(concat!(env!("OUT_DIR"), "/scalar_gpr_moves_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_stack_push_pop_programs {
+    include!(concat!(env!("OUT_DIR"), "/stack_push_pop_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_nop_family_programs {
+    include!(concat!(env!("OUT_DIR"), "/nop_family_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_non_temporal_programs {
+    include!(concat!(env!("OUT_DIR"), "/non_temporal_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_segmentation_programs {
+    include!(concat!(env!("OUT_DIR"), "/segmentation_programs.rs"));
+}
 
 // Far CALL/JMP/RET semantics are generated from `semantics/x86/far_control.asem`.
-#[rustfmt::skip]
-#[path = "generated/far_control_programs.rs"]
-mod generated_far_control_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_far_control_programs {
+    include!(concat!(env!("OUT_DIR"), "/far_control_programs.rs"));
+}
 
 // The architectural-segmentation routes (`<MNEMONIC>.arch`) are generated from
 // `semantics/x86/segmentation_arch.asem`; the lifter selects them under
 // `SegmentationModel::Architectural` only.
-#[rustfmt::skip]
-#[path = "generated/segmentation_arch_programs.rs"]
-mod generated_segmentation_arch_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_segmentation_arch_programs {
+    include!(concat!(env!("OUT_DIR"), "/segmentation_arch_programs.rs"));
+}
 
 /// The architectural-segmentation program of `route` (`"JMPF.arch"`, ...).
 pub(crate) fn architectural_segmentation_program(route: &str) -> Option<&'static SemProgram> {
@@ -569,80 +731,104 @@ pub(crate) fn architectural_segmentation_program(route: &str) -> Option<&'static
 }
 
 // Near JMP and the Jcc condition family are generated from `semantics/x86/near_branch.asem`.
-#[rustfmt::skip]
-#[path = "generated/near_branch_programs.rs"]
-mod generated_near_branch_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_near_branch_programs {
+    include!(concat!(env!("OUT_DIR"), "/near_branch_programs.rs"));
+}
 
 // BCD adjustments and SALC are generated from `semantics/x86/bcd.asem`.
-#[rustfmt::skip]
-#[path = "generated/bcd_programs.rs"]
-mod generated_bcd_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_bcd_programs {
+    include!(concat!(env!("OUT_DIR"), "/bcd_programs.rs"));
+}
 
 // BOUND is generated from `semantics/x86/bound.asem`.
-#[rustfmt::skip]
-#[path = "generated/bound_programs.rs"]
-mod generated_bound_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_bound_programs {
+    include!(concat!(env!("OUT_DIR"), "/bound_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/keylocker_programs.rs"]
-mod generated_keylocker_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_keylocker_programs {
+    include!(concat!(env!("OUT_DIR"), "/keylocker_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/opmask_transfer_programs.rs"]
-mod generated_opmask_transfer_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_opmask_transfer_programs {
+    include!(concat!(env!("OUT_DIR"), "/opmask_transfer_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/sse4a_programs.rs"]
-mod generated_sse4a_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_sse4a_programs {
+    include!(concat!(env!("OUT_DIR"), "/sse4a_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/cmpccxadd_programs.rs"]
-mod generated_cmpccxadd_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_cmpccxadd_programs {
+    include!(concat!(env!("OUT_DIR"), "/cmpccxadd_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/conditional_move_programs.rs"]
-mod generated_conditional_move_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_conditional_move_programs {
+    include!(concat!(env!("OUT_DIR"), "/conditional_move_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/movbe_programs.rs"]
-mod generated_movbe_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_movbe_programs {
+    include!(concat!(env!("OUT_DIR"), "/movbe_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/mmx_programs.rs"]
-mod generated_mmx_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_mmx_programs {
+    include!(concat!(env!("OUT_DIR"), "/mmx_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/pshuf_sse_programs.rs"]
-mod generated_pshuf_sse_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_pshuf_sse_programs {
+    include!(concat!(env!("OUT_DIR"), "/pshuf_sse_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/vextract_insert_blocks_programs.rs"]
-mod generated_vextract_insert_blocks_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_vextract_insert_blocks_programs {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/vextract_insert_blocks_programs.rs"
+    ));
+}
 
-#[rustfmt::skip]
-#[path = "generated/psign_sse_programs.rs"]
-mod generated_psign_sse_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_psign_sse_programs {
+    include!(concat!(env!("OUT_DIR"), "/psign_sse_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/pack_sse_programs.rs"]
-mod generated_pack_sse_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_pack_sse_programs {
+    include!(concat!(env!("OUT_DIR"), "/pack_sse_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/packed_avg_programs.rs"]
-mod generated_packed_avg_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_packed_avg_programs {
+    include!(concat!(env!("OUT_DIR"), "/packed_avg_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/psadbw_programs.rs"]
-mod generated_psadbw_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_psadbw_programs {
+    include!(concat!(env!("OUT_DIR"), "/psadbw_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/scalar_shifts_bitops_programs.rs"]
-mod generated_scalar_shifts_bitops_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_scalar_shifts_bitops_programs {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/scalar_shifts_bitops_programs.rs"
+    ));
+}
 pub use generated_scalar_shifts_bitops_programs::{BT, BTC, BTR, BTS};
 
-#[rustfmt::skip]
-#[path = "generated/control_flow_programs.rs"]
-mod generated_control_flow_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_control_flow_programs {
+    include!(concat!(env!("OUT_DIR"), "/control_flow_programs.rs"));
+}
 pub use generated_control_flow_programs::{CALL, RET};
 
 /// Near `RET` (no immediate) for an emitter that re-emits the hardware RET and
@@ -657,114 +843,147 @@ pub fn unmaterialized_call_program() -> &'static SemProgram {
     &generated_control_flow_programs::CALL_UNMATERIALIZED
 }
 
-#[rustfmt::skip]
-#[path = "generated/control_flow_traps_programs.rs"]
-mod generated_control_flow_traps_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_control_flow_traps_programs {
+    include!(concat!(env!("OUT_DIR"), "/control_flow_traps_programs.rs"));
+}
 pub use generated_control_flow_traps_programs::INTO;
 
-#[rustfmt::skip]
-#[path = "generated/integer_arithmetic_programs.rs"]
-mod generated_integer_arithmetic_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_integer_arithmetic_programs {
+    include!(concat!(env!("OUT_DIR"), "/integer_arithmetic_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/virtualization_programs.rs"]
-mod generated_virtualization_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_virtualization_programs {
+    include!(concat!(env!("OUT_DIR"), "/virtualization_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/crypto_programs.rs"]
-mod generated_crypto_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_crypto_programs {
+    include!(concat!(env!("OUT_DIR"), "/crypto_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/crypto_compact_programs.rs"]
-mod generated_crypto_compact_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_crypto_compact_programs {
+    include!(concat!(env!("OUT_DIR"), "/crypto_compact_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/privileged_misc_programs.rs"]
-mod generated_privileged_misc_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_privileged_misc_programs {
+    include!(concat!(env!("OUT_DIR"), "/privileged_misc_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/port_io_programs.rs"]
-mod generated_port_io_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_port_io_programs {
+    include!(concat!(env!("OUT_DIR"), "/port_io_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/monitor_wait_programs.rs"]
-mod generated_monitor_wait_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_monitor_wait_programs {
+    include!(concat!(env!("OUT_DIR"), "/monitor_wait_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/tsx_programs.rs"]
-mod generated_tsx_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_tsx_programs {
+    include!(concat!(env!("OUT_DIR"), "/tsx_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/cet_supervisor_programs.rs"]
-mod generated_cet_supervisor_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_cet_supervisor_programs {
+    include!(concat!(env!("OUT_DIR"), "/cet_supervisor_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/user_interrupts_programs.rs"]
-mod generated_user_interrupts_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_user_interrupts_programs {
+    include!(concat!(env!("OUT_DIR"), "/user_interrupts_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/secure_enclaves_programs.rs"]
-mod generated_secure_enclaves_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_secure_enclaves_programs {
+    include!(concat!(env!("OUT_DIR"), "/secure_enclaves_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/sys_misc_programs.rs"]
-mod generated_sys_misc_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_sys_misc_programs {
+    include!(concat!(env!("OUT_DIR"), "/sys_misc_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/amx_tile_programs.rs"]
-mod generated_amx_tile_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_amx_tile_programs {
+    include!(concat!(env!("OUT_DIR"), "/amx_tile_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/avx512_fp_special_programs.rs"]
-mod generated_avx512_fp_special_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_avx512_fp_special_programs {
+    include!(concat!(env!("OUT_DIR"), "/avx512_fp_special_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/vector_memory_programs.rs"]
-mod generated_vector_memory_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_vector_memory_programs {
+    include!(concat!(env!("OUT_DIR"), "/vector_memory_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/system_misc_remaining_programs.rs"]
-mod generated_system_misc_remaining_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_system_misc_remaining_programs {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/system_misc_remaining_programs.rs"
+    ));
+}
 
-#[rustfmt::skip]
-#[path = "generated/x87_control_remaining_programs.rs"]
-mod generated_x87_control_remaining_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_x87_control_remaining_programs {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/x87_control_remaining_programs.rs"
+    ));
+}
 
-#[rustfmt::skip]
-#[path = "generated/x87_exact_programs.rs"]
-mod generated_x87_exact_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_x87_exact_programs {
+    include!(concat!(env!("OUT_DIR"), "/x87_exact_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/padlock_rng_programs.rs"]
-mod generated_padlock_rng_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_padlock_rng_programs {
+    include!(concat!(env!("OUT_DIR"), "/padlock_rng_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/zhaoxin_ccs_programs.rs"]
-mod generated_zhaoxin_ccs_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_zhaoxin_ccs_programs {
+    include!(concat!(env!("OUT_DIR"), "/zhaoxin_ccs_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/cyrix_system_programs.rs"]
-mod generated_cyrix_system_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_cyrix_system_programs {
+    include!(concat!(env!("OUT_DIR"), "/cyrix_system_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/legacy_loadall_programs.rs"]
-mod generated_legacy_loadall_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_legacy_loadall_programs {
+    include!(concat!(env!("OUT_DIR"), "/legacy_loadall_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/padlock_hash_programs.rs"]
-mod generated_padlock_hash_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_padlock_hash_programs {
+    include!(concat!(env!("OUT_DIR"), "/padlock_hash_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/padlock_bignum_programs.rs"]
-mod generated_padlock_bignum_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_padlock_bignum_programs {
+    include!(concat!(env!("OUT_DIR"), "/padlock_bignum_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/padlock_ace_programs.rs"]
-mod generated_padlock_ace_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_padlock_ace_programs {
+    include!(concat!(env!("OUT_DIR"), "/padlock_ace_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "generated/undocumented_legacy_programs.rs"]
-mod generated_undocumented_legacy_programs;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_undocumented_legacy_programs {
+    include!(concat!(env!("OUT_DIR"), "/undocumented_legacy_programs.rs"));
+}
 
 /// VIA PadLock / Zhaoxin GMI, Cyrix/Geode/MediaGX, Centaur, obsolete 286/386,
 /// Intel SCC `CL1INVMB`, undocumented Intel `RDUDBG`/`WRUDBG`, and 8086

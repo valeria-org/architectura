@@ -232,8 +232,8 @@ fn document_symbols_expose_items_and_their_slots() {
 fn a_checked_in_semantics_source_comes_back_clean() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
+        .join("archsem-x86")
         .join("semantics")
-        .join("x86")
         .join("bmi2_shift.asem");
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));

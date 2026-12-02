@@ -6,15 +6,18 @@ use archsem_core::{
     OpaqueRegisterTarget, RegisterId, ResourceLimits, SemProgram,
 };
 
-#[rustfmt::skip]
-#[path = "../src/generated/port_io_programs.rs"]
-mod generated_port_io;
-#[rustfmt::skip]
-#[path = "../src/generated/system_memory_programs.rs"]
-mod generated_system_memory;
-#[rustfmt::skip]
-#[path = "../src/generated/virtualization_programs.rs"]
-mod generated_virtualization;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_port_io {
+    include!(concat!(env!("OUT_DIR"), "/port_io_programs.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_system_memory {
+    include!(concat!(env!("OUT_DIR"), "/system_memory_programs.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_virtualization {
+    include!(concat!(env!("OUT_DIR"), "/virtualization_programs.rs"));
+}
 
 fn opaque(program: &SemProgram, input_bits: &[u16]) -> OpaqueIntrinsic {
     let template = program

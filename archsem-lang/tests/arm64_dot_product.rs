@@ -56,7 +56,7 @@ fn authored(unsigned: bool) -> &'static SemProgram {
         let unit = Box::leak(Box::new(
             archsem_lang::compile(
                 "dot.asem",
-                include_str!("../../semantics/arm64/neon_dot_product.asem"),
+                include_str!("../../archsem-arm64/semantics/neon_dot_product.asem"),
             )
             .unwrap_or_else(|d| panic!("{}", d.render())),
         ));
@@ -386,7 +386,7 @@ fn dot_product_exhausts_all_byte_pair_products_in_distinct_lanes() {
 fn dot_product_portable_programs_and_rust_output_keep_indexed_and_parent_effects() {
     let unit = archsem_lang::compile(
         "dot.asem",
-        include_str!("../../semantics/arm64/neon_dot_product.asem"),
+        include_str!("../../archsem-arm64/semantics/neon_dot_product.asem"),
     )
     .unwrap();
     let wire = archsem_lang::package::encode(&archsem_lang::package::build_package(&unit));
@@ -491,7 +491,7 @@ impl I8mm {
             let unit = Box::leak(Box::new(
                 archsem_lang::compile(
                     "i8mm.asem",
-                    include_str!("../../semantics/arm64/neon_i8mm.asem"),
+                    include_str!("../../archsem-arm64/semantics/neon_i8mm.asem"),
                 )
                 .unwrap_or_else(|d| panic!("{}", d.render())),
             ));
@@ -750,7 +750,7 @@ fn i8mm_every_byte_pair_and_matrix_row_column_basis_match_oracle() {
 fn i8mm_portable_programs_and_rust_output_preserve_integer_operations() {
     let unit = archsem_lang::compile(
         "i8mm.asem",
-        include_str!("../../semantics/arm64/neon_i8mm.asem"),
+        include_str!("../../archsem-arm64/semantics/neon_i8mm.asem"),
     )
     .unwrap();
     let wire = archsem_lang::package::encode(&archsem_lang::package::build_package(&unit));

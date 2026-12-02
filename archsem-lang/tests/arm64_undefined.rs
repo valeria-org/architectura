@@ -17,7 +17,7 @@ use archsem_ref::{
     BitVector, ConcreteEnvironment, ReferenceCompletion, ReferenceEmitter, ReferenceEmitterConfig,
 };
 
-const SOURCE: &str = include_str!("../../semantics/arm64/system_barriers.asem");
+const SOURCE: &str = include_str!("../../archsem-arm64/semantics/system_barriers.asem");
 const IMMEDIATES: [u32; 8] = [0, 1, 0xff, 0x100, 0x1234, 0x8000, 0xfffe, 0xffff];
 
 fn decoded(immediate: u32) -> FarmInsn {

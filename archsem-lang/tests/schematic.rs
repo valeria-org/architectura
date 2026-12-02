@@ -19,16 +19,25 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
+const SEMANTICS_CRATES: &[&str] = &[
+    "archsem-x86",
+    "archsem-arm64",
+    "archsem-wasm",
+    "archsem-evm",
+    "archsem-cil",
+    "archsem-lua",
+    "archsem-python",
+];
+
 fn semantics_files() -> Vec<PathBuf> {
     let mut files = Vec::new();
-    let root = repo_root().join("semantics");
-    for architecture in std::fs::read_dir(&root).expect("read semantics/") {
-        let architecture = architecture.expect("read semantics/ entry").path();
-        if !architecture.is_dir() {
-            continue;
-        }
-        for file in std::fs::read_dir(&architecture).expect("read semantics/<arch>/") {
-            let file = file.expect("read semantics/<arch>/ entry").path();
+    let root = repo_root();
+    for krate in SEMANTICS_CRATES {
+        let semantics_dir = root.join(krate).join("semantics");
+        for file in std::fs::read_dir(&semantics_dir)
+            .unwrap_or_else(|e| panic!("read {}: {e}", semantics_dir.display()))
+        {
+            let file = file.expect("read <crate>/semantics/ entry").path();
             if file
                 .extension()
                 .is_some_and(|extension| extension == "asem")
@@ -68,7 +77,7 @@ fn render(path: &Path, program: &str) -> String {
 #[test]
 fn ccmp_renders_as_four_named_flag_lanes() {
     let text = render(
-        &repo_root().join("semantics/arm64/conditional_ops.asem"),
+        &repo_root().join("archsem-arm64/semantics/conditional_ops.asem"),
         "CCMP",
     );
 
@@ -101,13 +110,13 @@ fn ccmp_renders_as_four_named_flag_lanes() {
 #[test]
 fn flag_spelling_follows_the_module_namespace() {
     let arm = render(
-        &repo_root().join("semantics/arm64/conditional_ops.asem"),
+        &repo_root().join("archsem-arm64/semantics/conditional_ops.asem"),
         "CCMP",
     );
     assert!(arm.contains("N <- "), "{arm}");
     assert!(!arm.contains("SF <- "), "{arm}");
 
-    let x86 = render(&repo_root().join("semantics/x86/andn.asem"), "ANDN");
+    let x86 = render(&repo_root().join("archsem-x86/semantics/andn.asem"), "ANDN");
     assert!(x86.contains("ZF <- "), "{x86}");
     assert!(x86.contains("SF <- "), "{x86}");
     assert!(!x86.contains("zero <- "), "{x86}");
@@ -119,7 +128,7 @@ fn a_constant_expression_keeps_its_binding_power_inside_a_fold() {
     // constant's own precedence this prints as `&op2 + W >> 3`, which reads as
     // `(&op2 + W) >> 3` — a different address.
     let text = render(
-        &repo_root().join("semantics/arm64/load_store_pair.asem"),
+        &repo_root().join("archsem-arm64/semantics/load_store_pair.asem"),
         "LDP",
     );
     assert!(text.contains("load mem[&op2 + (W >> 3)]"), "{text}");
@@ -130,7 +139,10 @@ fn an_embedded_subprogram_renders_in_its_own_slot_scope() {
     // A `REP` string operation's loop body is a whole verified sub-program with
     // its own slot array. It is rendered inline, and its slots are scoped, so
     // `%rep.s2` cannot be mistaken for the enclosing program's `%s2`.
-    let text = render(&repo_root().join("semantics/x86/string_ops.asem"), "MOVS");
+    let text = render(
+        &repo_root().join("archsem-x86/semantics/string_ops.asem"),
+        "MOVS",
+    );
     assert!(text.contains("end rep while "), "{text}");
     assert!(text.contains("} latch {"), "{text}");
     assert!(text.contains("%rep.s"), "{text}");
@@ -141,7 +153,7 @@ fn an_embedded_subprogram_renders_in_its_own_slot_scope() {
 
 #[test]
 fn the_dot_graph_has_a_node_for_every_op() {
-    let path = repo_root().join("semantics/arm64/conditional_ops.asem");
+    let path = repo_root().join("archsem-arm64/semantics/conditional_ops.asem");
     let source = std::fs::read_to_string(&path).expect("read source");
     let unit = archsem_lang::compile("conditional_ops.asem", &source)
         .unwrap_or_else(|diagnostics| panic!("{}", diagnostics.render()));

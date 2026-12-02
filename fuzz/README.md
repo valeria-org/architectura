@@ -106,7 +106,7 @@ regenerated rather than committed; only findings are kept in the corpus.
 `asem_compile` seeds from the real semantics:
 
 ```text
-cp semantics/x86/*.asem semantics/arm64/*.asem fuzz/corpus/asem_compile/
+cp archsem-x86/semantics/*.asem archsem-arm64/semantics/*.asem fuzz/corpus/asem_compile/
 ```
 
 Every harness caps input-derived work before invoking archsem. Rejection is a

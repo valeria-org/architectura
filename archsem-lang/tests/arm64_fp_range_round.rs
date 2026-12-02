@@ -81,13 +81,13 @@ impl Form {
             let u = Box::leak(Box::new(
                 archsem_lang::compile_with_loader(
                     "range-round.asem",
-                    include_str!("../../semantics/arm64/fp_range_round.asem"),
+                    include_str!("../../archsem-arm64/semantics/fp_range_round.asem"),
                     &archsem_lang::RegisterEnv::new(),
                     &archsem_lang::FileLoader::new(
                         "range-round.asem",
                         std::path::Path::new(concat!(
                             env!("CARGO_MANIFEST_DIR"),
-                            "/../semantics/arm64/fp_range_round.asem"
+                            "/../archsem-arm64/semantics/fp_range_round.asem"
                         )),
                     ),
                 )
@@ -675,13 +675,13 @@ fn native_authored_portable_packages_and_explicit_partial_claims_agree() {
     use archsem_core::canonical::{CanonicalEncode, CanonicalEncoder};
     let unit = archsem_lang::compile_with_loader(
         "range-round.asem",
-        include_str!("../../semantics/arm64/fp_range_round.asem"),
+        include_str!("../../archsem-arm64/semantics/fp_range_round.asem"),
         &archsem_lang::RegisterEnv::new(),
         &archsem_lang::FileLoader::new(
             "range-round.asem",
             std::path::Path::new(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../semantics/arm64/fp_range_round.asem"
+                "/../archsem-arm64/semantics/fp_range_round.asem"
             )),
         ),
     )

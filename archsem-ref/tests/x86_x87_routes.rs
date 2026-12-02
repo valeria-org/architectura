@@ -1,5 +1,5 @@
 //! Golden-trace differential of every x87 arithmetic, compare, load, store and
-//! control route (`semantics/x86/x87_exact.asem`) through the reference
+//! control route (`archsem-x86/semantics/x87_exact.asem`) through the reference
 //! interpreter.
 //!
 //! The traces were recorded from the hand-written exact provider the routes

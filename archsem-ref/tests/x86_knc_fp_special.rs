@@ -1,5 +1,5 @@
 //! Concrete execution of the Knights Corner special floating-point routes
-//! (`semantics/x86/knc_fp_special.asem`): VGMAX*/VGMIN*/VGMAXABSPS,
+//! (`archsem-x86/semantics/knc_fp_special.asem`): VGMAX*/VGMIN*/VGMAXABSPS,
 //! VFIXUPNANP*, VGETEXPP*, VGETMANTP*, VRNDFXPNTP*, VSCALEPS — special values,
 //! denormals under MXCSR.DAZ/FZ, write masking, and MXCSR flags.
 

@@ -29,13 +29,15 @@ use archsem_core::{
 };
 use iced_x86::{Code, EncodingKind, Mnemonic, OpCodeOperandKind};
 
-#[rustfmt::skip]
-#[path = "../src/generated/lane_gpr_insert_programs.rs"]
-mod generated_lane_gpr_insert;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_lane_gpr_insert {
+    include!(concat!(env!("OUT_DIR"), "/lane_gpr_insert_programs.rs"));
+}
 
-#[rustfmt::skip]
-#[path = "../src/generated/mmx_programs.rs"]
-mod generated_mmx;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_mmx {
+    include!(concat!(env!("OUT_DIR"), "/mmx_programs.rs"));
+}
 
 /// A generated unit that owns byte-mask forms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

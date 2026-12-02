@@ -20,7 +20,7 @@ use archsem_ref::{
     ReferenceEmitterConfig, RegisterEnvironment,
 };
 
-const SOURCE: &str = include_str!("../../semantics/arm64/system_barriers.asem");
+const SOURCE: &str = include_str!("../../archsem-arm64/semantics/system_barriers.asem");
 const MONITOR: ReservationId = ReservationId(0);
 
 fn decoded(crm: u32) -> FarmInsn {

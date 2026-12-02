@@ -1,6 +1,6 @@
 //! `write_hook`: the Asem form of a dispatch-time register-write transformer.
 //! `VECTOR_OVERLAP` below exercises the language; the checked-in ARM64 V/Z
-//! overlap hook (`semantics/arm64/neon_vector_state.asem`, which replaced the
+//! overlap hook (`archsem-arm64/semantics/neon_vector_state.asem`, which replaced the
 //! hand-written `vector_state::wrap_program` slot for slot) is compiled here
 //! and must match the generated module used at dispatch for every program.
 use archsem_arm64::{
@@ -89,13 +89,13 @@ fn checked_in_hook() -> &'static WriteHookRef<'static> {
     HOOK.get_or_init(|| {
         let unit = archsem_lang::compile_with_loader(
             "neon_vector_state.asem",
-            include_str!("../../semantics/arm64/neon_vector_state.asem"),
+            include_str!("../../archsem-arm64/semantics/neon_vector_state.asem"),
             &archsem_lang::RegisterEnv::new(),
             &archsem_lang::FileLoader::new(
                 "neon_vector_state.asem",
                 std::path::Path::new(concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/../semantics/arm64/neon_vector_state.asem"
+                    "/../archsem-arm64/semantics/neon_vector_state.asem"
                 )),
             ),
         )

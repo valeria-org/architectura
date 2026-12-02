@@ -141,7 +141,8 @@ pub fn render(source: &str) -> String {
         }
     }
     let mut out =
-        "// @generated from semantics/lua/calls.asem; see archsem-lua/README.md.\n".to_owned();
+        "// @generated from archsem-lua/semantics/calls.asem; see archsem-lua/README.md.\n"
+            .to_owned();
     for (name, roles) in layouts {
         let mut fields = BTreeMap::new();
         let mut encoded = Vec::new();

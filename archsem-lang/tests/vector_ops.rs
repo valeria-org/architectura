@@ -1,6 +1,6 @@
 //! `static for` (emit-time unroll) + per-lane vector element ops.
 //!
-//! Compiles `semantics/x86/vector.asem`'s 4-lane packed FP add and checks it
+//! Compiles `archsem-x86/semantics/vector.asem`'s 4-lane packed FP add and checks it
 //! lowers (and canonically verifies) to exactly the `Unroll{count, body:[VExtract,
 //! VExtract, FpBinOp, VInsert]}` structure the hand-written x86 packed-FP
 //! programs use. The expected program is built here from raw micro-ops, so the
@@ -74,7 +74,7 @@ fn packed_fp_add_lowers_to_expected_unroll() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("archsem-lang is a direct workspace member")
-        .join("semantics/x86/vector.asem");
+        .join("archsem-x86/semantics/vector.asem");
     let source = std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
 

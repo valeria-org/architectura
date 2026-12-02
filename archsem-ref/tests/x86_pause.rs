@@ -1,5 +1,5 @@
 //! `PAUSE` is a form-preservation boundary authored in
-//! `semantics/x86/execution_hints.asem` (`@preserve_form`). The reference
+//! `archsem-x86/semantics/execution_hints.asem` (`@preserve_form`). The reference
 //! emitter must keep lifting it, and executing it must be indistinguishable
 //! from the generic opaque row it replaced: same environment mutations,
 //! same trace, same completion, and no architectural register or flag change.

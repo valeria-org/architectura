@@ -89,9 +89,10 @@ cargo check --locked --target wasm32-wasip1 --all-targets --all-features \
 Publish portable crates in topological order, verifying each archive (`cargo package --locked -p <crate>` and `cargo publish --locked -p <crate> --dry-run`) and waiting for index visibility before packaging the next layer:
 
 1. `archsem-core`
-2. `archsem-record`, `archsem-arm64`, `archsem-x86`
-3. `archsem-ir`, `archsem-conformance`
-4. `archsem-simplify`
-5. `archsem-symex`, `archsem-ref` (plus bytecode frontends `archsem-wasm`, `archsem-evm`, `archsem-cil`, `archsem-lua`)
+2. `archsem-lang` (build-time `.asem` compiler dependency for the ISA/VM crates)
+3. `archsem-record`, `archsem-arm64`, `archsem-x86`
+4. `archsem-ir`, `archsem-conformance`
+5. `archsem-simplify`
+6. `archsem-symex`, `archsem-ref` (plus bytecode frontends `archsem-wasm`, `archsem-evm`, `archsem-cil`, `archsem-lua`)
 
-Host-only tools (`archsemc`, `archsem-lang`, `archsem-lsp`, `archsem-gen`, `archsem-export`, `archsem-uops-info`, `archsem-llvm`) and the native `archsem-capi` library remain `publish = false`.
+Host-only tools (`archsemc`, `archsem-lsp`, `archsem-export`, `archsem-uops-info`, `archsem-llvm`) and the native `archsem-capi` library remain `publish = false`. `archsem-lang` is published to `crates.io` (`publish = ["crates-io"]` via `publish.workspace = true`) so downstream ISA/VM crates can invoke `SemanticsBuild` from `build.rs`.

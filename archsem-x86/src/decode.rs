@@ -2932,10 +2932,7 @@ mod tests {
     /// encoding, and nothing refuses one.
     #[test]
     fn stack_frame_ops_resolve_every_declared_operand_size() {
-        let semantics = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("archsem-x86 is a direct workspace member")
-            .join("semantics/x86");
+        let semantics = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("semantics");
         let declared = |unit: &str, marker: &str| -> std::collections::BTreeSet<String> {
             std::fs::read_to_string(semantics.join(unit))
                 .unwrap_or_else(|error| panic!("read {unit}: {error}"))

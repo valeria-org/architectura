@@ -128,7 +128,7 @@ fn a_hand_edited_provenance_header_fails_check() {
     let generated = std::fs::read_to_string(&out).expect("read generated module");
     std::fs::write(
         &out,
-        generated.replace("build_check.asem", "semantics/x86/build_check.asem"),
+        generated.replace("build_check.asem", "archsem-x86/semantics/build_check.asem"),
     )
     .expect("rewrite generated module");
 

@@ -24,9 +24,10 @@ pub use decode::{
     StackSlot,
 };
 
-#[rustfmt::skip]
-#[path = "generated/handlers_programs.rs"]
-mod generated;
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated {
+    include!(concat!(env!("OUT_DIR"), "/handlers_programs.rs"));
+}
 
 pub const PYTHON_ARCHITECTURE: Architecture = Architecture(8);
 pub const PYTHON_3119: CpuMode = CpuMode(0);

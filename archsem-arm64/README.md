@@ -21,8 +21,8 @@ The crate supports Rust 1.88 and later and compiles for `wasm32-unknown-unknown`
 
 ## Semantics and decoding
 
-AArch64 instruction semantics are authored in Asem under `semantics/arm64/` and
-compiled offline by `archsemc` into checked-in Rust modules. Pure AArch64
+AArch64 instruction semantics are authored in Asem under `archsem-arm64/semantics/`
+and compiled at build time into `OUT_DIR` by `build.rs` (via `archsem-lang`). Pure AArch64
 branches (`B`, `B.cond`, `CBZ`, `TBZ`) are lowered directly from the decoder's
 exact predicate and target.
 

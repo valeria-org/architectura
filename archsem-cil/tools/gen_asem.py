@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Emit semantics/cil/scalar.asem and semantics/cil/core.asem.
+"""Emit archsem-cil/semantics/{scalar,core,object}.asem.
 
 The route vocabulary is archsem-cil/src/route.rs; every `program` line here
 must spell a route exactly as `Route`'s Display does. The generator exists

@@ -1,10 +1,10 @@
 # Compiler, LSP & Exporters
 
-Architectura separates authoring-time host tooling from the runtime semantic libraries: `archsemc`, `archsem-lang`, `archsem-lsp`, `archsem-gen`, `archsem-export`, and `archsem-uops-info` are host-only tools and are **never** `cargo build` dependencies of `archsem-core`, `archsem-x86`, or `archsem-arm64`.
+Architectura compiles `.asem` sources at build time via `archsem-lang` (`SemanticsBuild` in each ISA/VM crate's `build.rs`, generating Rust directly into `OUT_DIR`), while keeping authoring-time CLI, editor, and exporter tools separate: `archsemc`, `archsem-lsp`, `archsem-export`, and `archsem-uops-info` are host-only tools and are **never** dependencies of `archsem-core`, `archsem-x86`, or `archsem-arm64`.
 
 ## `archsemc`: The Asem Compiler CLI
 
-`archsemc` drives `archsem-lang` to type-check, verify, format, inspect, and emit Rust modules or portable `.asemc` packages from `.asem` sources.
+`archsemc` drives `archsem-lang` to type-check, verify, format, inspect, and emit standalone Rust modules or portable `.asemc` packages from `.asem` sources (useful for fast standalone checking without running a full crate build).
 
 ### Commands & Flags
 
@@ -12,16 +12,16 @@ Architectura separates authoring-time host tooling from the runtime semantic lib
 # Parse, type-check, and run the canonical verifier (add --lint for static lints)
 archsemc check [--lint] [--deny-dead-values] <file.asem>
 
-# Emit checked-in Rust to stdout
+# Emit a standalone Rust module to stdout
 archsemc build --emit rust <file.asem>
 
-# Write or drift-check a generated Rust file (--out <path> is REQUIRED with --write or --check)
-archsemc build --emit rust --out archsem-x86/src/generated/opmask_programs.rs --write semantics/x86/opmask.asem
-archsemc build --emit rust --out archsem-x86/src/generated/opmask_programs.rs --check semantics/x86/opmask.asem
+# Write or check a standalone generated Rust file (--out <path> is REQUIRED with --write or --check)
+archsemc build --emit rust --out <out.rs> --write archsem-x86/semantics/opmask.asem
+archsemc build --emit rust --out <out.rs> --check archsem-x86/semantics/opmask.asem
 
-# Use --source-label to set a custom provenance banner path (used by ARM64 modules)
-archsemc build --emit rust --source-label semantics/arm64/<name>.asem \
-  --out archsem-arm64/src/programs/<name>.rs --write semantics/arm64/<name>.asem
+# Use --source-label to override the provenance banner path
+archsemc build --emit rust --source-label archsem-arm64/semantics/<name>.asem \
+  --out <out.rs> --write archsem-arm64/semantics/<name>.asem
 
 # Emit a portable, re-verifiable .asemc package
 archsemc build --emit asemc --out path/to/output.asemc --write <file.asem>
@@ -39,7 +39,7 @@ archsemc fmt --write <file.asem>
 `archsemc schematic` reconstructs a verified program into folded, architecturally named expressions (using the file's `register` declarations and ISA flag spellings):
 
 ```bash
-archsemc schematic semantics/arm64/conditional_ops.asem --program CCMP
+archsemc schematic archsem-arm64/semantics/conditional_ops.asem --program CCMP
 ```
 
 ```text
@@ -59,7 +59,7 @@ program CCMP    route "CCMP"    arm64.conditional_ops · 22 slot(s), 27 top-leve
   end fall-through
 ```
 
-Pass `--emit dot` for Graphviz DOT or `--emit json` for machine-readable dataflow graphs (`--internal` includes non-routed `subprogram`s; `--out <path>` writes to disk). The `archsem-lang` test suite enforces `render complete` across the entire checked-in `semantics/` corpus.
+Pass `--emit dot` for Graphviz DOT or `--emit json` for machine-readable dataflow graphs (`--internal` includes non-routed `subprogram`s; `--out <path>` writes to disk). The `archsem-lang` test suite enforces `render complete` across every `<crate>/semantics/*.asem` file.
 
 ## `archsem-lsp` & the Zed Extension (`editors/zed/asem`)
 

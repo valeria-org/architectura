@@ -94,13 +94,13 @@ impl Form {
             let unit = Box::leak(Box::new(
                 archsem_lang::compile_with_loader(
                     "minmax-reduce.asem",
-                    include_str!("../../semantics/arm64/fp_minmax_reduce.asem"),
+                    include_str!("../../archsem-arm64/semantics/fp_minmax_reduce.asem"),
                     &archsem_lang::RegisterEnv::new(),
                     &archsem_lang::FileLoader::new(
                         "minmax-reduce.asem",
                         std::path::Path::new(concat!(
                             env!("CARGO_MANIFEST_DIR"),
-                            "/../semantics/arm64/fp_minmax_reduce.asem"
+                            "/../archsem-arm64/semantics/fp_minmax_reduce.asem"
                         )),
                     ),
                 )
@@ -578,13 +578,13 @@ fn native_authored_aggregate_portable_and_register_fields_agree(mut shard: shard
     };
     let unit = archsem_lang::compile_with_loader(
         "mask.asem",
-        include_str!("../../semantics/arm64/fp_minmax_reduce.asem"),
+        include_str!("../../archsem-arm64/semantics/fp_minmax_reduce.asem"),
         &archsem_lang::RegisterEnv::new(),
         &archsem_lang::FileLoader::new(
             "mask.asem",
             std::path::Path::new(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../semantics/arm64/fp_minmax_reduce.asem"
+                "/../archsem-arm64/semantics/fp_minmax_reduce.asem"
             )),
         ),
     )
@@ -592,13 +592,13 @@ fn native_authored_aggregate_portable_and_register_fields_agree(mut shard: shard
     let aggregate = Box::leak(Box::new(
         archsem_lang::compile_with_loader(
             "neon.asem",
-            include_str!("../../semantics/arm64/neon_fp_pairwise_reduce.asem"),
+            include_str!("../../archsem-arm64/semantics/neon_fp_pairwise_reduce.asem"),
             &archsem_lang::RegisterEnv::new(),
             &archsem_lang::FileLoader::new(
                 "neon.asem",
                 std::path::Path::new(concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/../semantics/arm64/neon_fp_pairwise_reduce.asem"
+                    "/../archsem-arm64/semantics/neon_fp_pairwise_reduce.asem"
                 )),
             ),
         )

@@ -1,5 +1,5 @@
 //! Concrete execution of the Knights Corner MVEX integer routes
-//! (`semantics/x86/knc_int.asem`), including the shared SwizzUpConv stage.
+//! (`archsem-x86/semantics/knc_int.asem`), including the shared SwizzUpConv stage.
 
 #[path = "support/knc.rs"]
 mod knc;

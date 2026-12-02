@@ -13,7 +13,6 @@ publish.workspace = true
 readme = "README.md"
 documentation = "https://docs.rs/archsem-lua"
 autoexamples = false
-exclude = ["examples/**", "tools/**", "COVERAGE.md"]
 
 [features]
 default = ["lua"]
@@ -26,18 +25,16 @@ archsem-ir = { workspace = true, optional = true }
 flua = { workspace = true, optional = true }
 archsem-ref = { workspace = true, optional = true }
 
+[build-dependencies]
+archsem-lang = { workspace = true }
+
 [dev-dependencies]
 serde_json.workspace = true
 archsem-record = { workspace = true, features = ["serde"] }
 archsem-ref.workspace = true
-archsem-lang = { path = "../archsem-lang" }
 
 [[test]]
 name = "lua_support"
-required-features = ["lua"]
-
-[[test]]
-name = "asem_parity"
 required-features = ["lua"]
 
 [[test]]

@@ -15,8 +15,7 @@ members = [
     "archsem-conformance", # shared executable cross-component corpus
     "archsem-examples", # runnable, target-neutral public API examples
     "archsem-benchmarks", # deterministic provider-pipeline performance baselines
-    "archsem-gen",      # host-only checked-in semantic-family generator
-    "archsem-lang",     # host-only Asem source-language compiler front/middle/back
+    "archsem-lang",     # Asem source-language compiler front/middle/back
     "archsemc",         # host-only Asem compiler CLI (`archsemc`)
     "archsem-lsp",      # host-only Asem language server (editor integration)
     "archsem-uops-info", # host-only offline uops.info importer/generator
@@ -119,4 +118,9 @@ lto = "off"
 # opt-level 0 on purpose: an override also applies to its 55K-line test suite,
 # which then took five times longer to compile on every test edit.
 [profile.dev.package.archsem-core]
+opt-level = 1
+
+# Build scripts compile ~320 `.asem` modules via `archsem-lang`; `opt-level = 1`
+# speeds up lowering and canonical verification ~4x on cold workspace builds.
+[profile.dev.build-override]
 opt-level = 1

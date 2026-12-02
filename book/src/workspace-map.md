@@ -33,10 +33,9 @@ Architectura is organized as a modular Cargo workspace (`edition = "2024"`, MSRV
 | Crate | Role | Host-only / Publishable | License |
 | --- | --- | --- | --- |
 | `archsem-capi` | C ABI (`archsem.h`), C++17 header (`archsem.hpp`), CMake target `archsem::archsem` | Native library (`publish = false`); optional `symex` feature | MIT (with `symex`: links `bitwright` under `PolyForm-Noncommercial-1.0.0`) |
-| `archsem-lang` | Asem compiler library (lexer, parser, lowerer, Rust & `.asemc` emitter) | Host-only (`publish = false`) | MIT |
+| `archsem-lang` | Asem compiler library (lexer, parser, lowerer, Rust & `.asemc` emitter, `SemanticsBuild` for `build.rs`) | Publishable (`MIT`, build-dependency of ISA/VM crates) | MIT |
 | `archsemc` | Asem compiler CLI (`check`, `build`, `fmt`, `schematic`) | Host-only (`publish = false`) | MIT |
 | `archsem-lsp` | Language Server Protocol server for `.asem` files | Host-only (`publish = false`) | MIT |
-| `archsem-gen` | Checked-in semantic-family generator | Host-only (`publish = false`) | MIT |
 | `archsem-export` | Machine-readable JSON exporter for semantic tables and coverage catalogs | Host-only (`publish = false`) | MIT |
 | `archsem-uops-info` | Offline importer for pinned `uops.info` XML snapshots | Host-only (`publish = false`) | MIT |
 | `archsem-conformance` | Shared cross-component conformance corpus, adversarial fixtures, and `external_oracle` sidecar protocol | Publishable (`MIT`) | MIT |
@@ -58,7 +57,7 @@ cargo check --locked --target wasm32-unknown-unknown --all-targets --all-feature
   -p archsem-symex -p archsem-ref -p archsem-conformance -p archsem-x86 -p archsem-arm64
 ```
 
-- **Host-Only Surfaces:** `archsem-llvm` (requires LLVM 21.1 `llvm-config` on `PATH`), `archsemc`, `archsem-lang`, `archsem-lsp`, `archsem-gen`, `archsem-export`, `archsem-uops-info`, `archsem-benchmarks`, fuzzers (`fuzz/`), and native hardware differential tests are host-only.
+- **Host-Only Surfaces:** `archsem-llvm` (requires LLVM 21.1 `llvm-config` on `PATH`), `archsemc`, `archsem-lsp`, `archsem-export`, `archsem-uops-info`, `archsem-benchmarks`, fuzzers (`fuzz/`), and native hardware differential tests are host-only. (`archsem-lang` is a publishable `[build-dependencies]` crate invoked by each ISA/VM crate's `build.rs`.)
 
 ## Licensing Summary
 

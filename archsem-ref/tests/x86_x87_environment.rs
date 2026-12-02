@@ -1,5 +1,5 @@
 //! Concrete execution of the default FLDENV/FRSTOR routes (generated from
-//! `semantics/x86/x87_state_image.asem`) through the reference interpreter, in
+//! `archsem-x86/semantics/x87_state_image.asem`) through the reference interpreter, in
 //! 32-bit protected mode and 64-bit mode, for both protected-mode image sizes.
 //!
 //! The expected state is a direct transcription of the Intel SDM Vol. 1

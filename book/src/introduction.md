@@ -2,7 +2,7 @@
 
 **Architectura** (`archsem`) is a standalone, **IR-agnostic instruction-semantics framework**. It captures what machine instructions and bytecode operations *do*—as typed, verified data where possible, and as generic Rust where necessary—decoupled from any single target intermediate representation, decompiler, emulator, or binary-analysis framework.
 
-Instead of hardcoding instruction semantics into LLVM IR, a custom SSA graph, or an emulator loop, Architectura defines a single neutral trait—[`IrEmitter`](architecture/core-model.md)—and expresses instruction behavior in terms of pure data micro-op programs (`SemProgram`) authored in the **Asem** domain-specific language (`semantics/`).
+Instead of hardcoding instruction semantics into LLVM IR, a custom SSA graph, or an emulator loop, Architectura defines a single neutral trait—[`IrEmitter`](architecture/core-model.md)—and expresses instruction behavior in terms of pure data micro-op programs (`SemProgram`) authored in the **Asem** domain-specific language (`<crate>/semantics/*.asem`).
 
 ```text
                         ┌─▶ archsem-ir (RtlEmitter / Function CFG / SSA) ─▶ archsem-simplify / archsem-symex

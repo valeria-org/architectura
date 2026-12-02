@@ -14,6 +14,7 @@ version = "0.1.0"
 dependencies = [
  "archsem-core",
  "archsem-ir",
+ "archsem-lang",
  "archsem-record",
  "fARM64",
 ]
@@ -126,13 +127,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "archsem-gen"
-version = "0.1.0"
-dependencies = [
- "archsem-lang",
-]
-
-[[package]]
 name = "archsem-ir"
 version = "0.1.0"
 dependencies = [
@@ -150,6 +144,7 @@ dependencies = [
  "archsem-arm64",
  "archsem-core",
  "archsem-ir",
+ "archsem-lang",
  "archsem-ref",
  "serde",
  "serde_json",
@@ -289,6 +284,7 @@ name = "archsem-x86"
 version = "0.1.0"
 dependencies = [
  "archsem-core",
+ "archsem-lang",
  "archsem-record",
  "archsem-x86",
  "iced-x86",

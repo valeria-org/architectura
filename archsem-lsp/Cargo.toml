@@ -16,7 +16,7 @@ name = "archsem-lsp"
 path = "src/main.rs"
 
 [dependencies]
-archsem-lang.workspace = true
+archsem-lang = { workspace = true, features = ["serde"] }
 crossbeam-channel = "0.5"
 lsp-server = "0.7"
 # 0.95 is the last release whose `Url` still exposes `to_file_path`; 0.97

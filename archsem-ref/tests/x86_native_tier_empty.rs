@@ -41,7 +41,7 @@ const MIGRATED: &[&str] = &[
 
 /// The legacy-MMX rows whose every encoding names an MMX register and that
 /// once lifted only through the Rust `mmx.rs` provider; they now route by
-/// mnemonic to `semantics/x86/mmx.asem`.
+/// mnemonic to `archsem-x86/semantics/mmx.asem`.
 const MMX_ROWS: &[&str] = &[
     "EMMS",
     "FEMMS",
@@ -76,7 +76,7 @@ const MMX_ROWS: &[&str] = &[
 /// No row resolves through a native tier: every `Pattern::Native` row has an
 /// authored program. The x87/SSE state-image rows resolve to their canonical
 /// generated route (`x87_projection::canonical_state_image_route` into
-/// `semantics/x86/x87_state_image.asem`), which `lift_with_limits` refines per
+/// `archsem-x86/semantics/x87_state_image.asem`), which `lift_with_limits` refines per
 /// decoded form through `x87_projection::state_image_route`. The x87
 /// data/control rows and the legacy-MMX rows are programs too.
 #[test]
