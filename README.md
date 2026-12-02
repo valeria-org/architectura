@@ -219,7 +219,7 @@ To build or serve [The Architectura Book](book/src/SUMMARY.md) locally with [mdB
 mdbook serve book
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for contributor guidelines and [SECURITY.md](SECURITY.md) for vulnerability reporting.
+See [CONTRIBUTING.md](CONTRIBUTING.md), [CLA.md](CLA.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for contributor guidelines, and [SECURITY.md](SECURITY.md) for vulnerability reporting.
 
 ---
 

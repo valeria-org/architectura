@@ -8,7 +8,7 @@ Security fixes are applied to the latest revision of `main` and to the latest pu
 
 Please **do not** open a public GitHub issue for suspected security vulnerabilities.
 
-Use [GitHub Private Vulnerability Reporting](https://github.com/valeria-org/architectura/security/advisories/new) on `valeria-org/architectura`. Include:
+Use [GitHub Private Vulnerability Reporting](https://github.com/valeria-org/architectura/security/advisories/new) on `valeria-org/architectura` (or email <mailto:inquiry@valeria.re> if GitHub advisories are unavailable). Include:
 
 - Affected crate(s) and revision
 - Reachable public API or CLI entry point

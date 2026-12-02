@@ -41,6 +41,8 @@ LLVM 21 (`archsem-llvm`), Lean 4 (`formal/`), CMake (`archsem-capi`), fuzzing (`
 - Treat serialized artifacts and external-oracle inputs as untrusted data.
 - Never commit build outputs, credentials, third-party binary samples, or machine-local paths.
 
-## License
+## Contributor License Agreement & Code of Conduct
 
-Contributions are accepted under the project's [MIT License](LICENSE).
+- All external contributors must accept the [Valeria Labs Contributor License Agreement](CLA.md) before a pull request can be merged. The CLA is an Apache-style **license grant** (you keep copyright in your contribution while granting Valeria Labs perpetual open-source and commercial licensing and patent rights). Signify agreement by checking the CLA box in the pull request template or commenting `I have read the CLA Document and I hereby sign the CLA` on the pull request; the automated `CLA` workflow verifies this check on every PR.
+- Participation in this project is governed by our [Code of Conduct](CODE_OF_CONDUCT.md).
+- Outbound repository distributions remain licensed under the [MIT License](LICENSE) (with [`archsem-symex`](archsem-symex/README.md)'s noncommercial solver dependency explicitly isolated from `default-members`).

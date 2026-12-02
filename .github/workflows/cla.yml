@@ -1,0 +1,226 @@
+name: CLA
+
+on:
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened]
+  issue_comment:
+    types: [created, edited]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+  statuses: write
+
+jobs:
+  cla-check:
+    name: Valeria Labs CLA
+    runs-on: ubuntu-24.04
+    if: >-
+      github.event_name == 'pull_request_target' ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request != null)
+    steps:
+      - name: Verify CLA acceptance
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const MARKER = '<!-- valeria-labs-cla-check -->';
+            const SIGN_PHRASE = 'i have read the cla document and i hereby sign the cla';
+            const CHECKBOX_RE = /-\s*\[[xX]\]\s*I have read and agree to the \[Valeria Labs Contributor License Agreement\]/i;
+            const EXEMPT_ASSOC = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+
+            const { owner, repo } = context.repo;
+            const prNumber = context.eventName === 'pull_request_target'
+              ? context.payload.pull_request.number
+              : context.payload.issue.number;
+
+            // On issue_comment, only re-run when the comment is a CLA signature attempt.
+            if (context.eventName === 'issue_comment') {
+              const body = (context.payload.comment?.body || '').toLowerCase();
+              if (!body.includes(SIGN_PHRASE)) {
+                core.info('Comment does not contain CLA signature phrase; skipping.');
+                return;
+              }
+            }
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: prNumber,
+            });
+
+            if (pr.state !== 'open') {
+              core.info(`PR #${prNumber} is ${pr.state}; skipping.`);
+              return;
+            }
+
+            const isBot = (user) =>
+              !user || user.type === 'Bot' || user.login.endsWith('[bot]');
+
+            const isOrgMember = async (login) => {
+              try {
+                await github.rest.orgs.checkMembershipForUser({
+                  org: owner,
+                  username: login,
+                });
+                return true;
+              } catch {
+                return false;
+              }
+            };
+
+            // Collect all distinct GitHub users contributing to this PR (PR opener + commit authors).
+            const contributors = new Map();
+            if (pr.user && !isBot(pr.user)) {
+              contributors.set(pr.user.login.toLowerCase(), {
+                login: pr.user.login,
+                assoc: pr.author_association,
+              });
+            }
+
+            const commits = await github.paginate(github.rest.pulls.listCommits, {
+              owner,
+              repo,
+              pull_number: prNumber,
+              per_page: 100,
+            });
+            for (const c of commits) {
+              if (c.author && !isBot(c.author)) {
+                const key = c.author.login.toLowerCase();
+                if (!contributors.has(key)) {
+                  contributors.set(key, { login: c.author.login, assoc: null });
+                }
+              }
+            }
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: prNumber,
+              per_page: 100,
+            });
+
+            const signedByComment = new Set();
+            let botComment = null;
+            for (const comment of comments) {
+              if (isBot(comment.user) && (comment.body || '').includes(MARKER)) {
+                botComment = comment;
+                continue;
+              }
+              if (comment.user && !isBot(comment.user)) {
+                if ((comment.body || '').toLowerCase().includes(SIGN_PHRASE)) {
+                  signedByComment.add(comment.user.login.toLowerCase());
+                }
+              }
+            }
+
+            const prOpenerKey = pr.user ? pr.user.login.toLowerCase() : '';
+            const openerCheckedBox = CHECKBOX_RE.test(pr.body || '');
+
+            const hasPriorRepoSignature = async (login) => {
+              try {
+                const { data } = await github.rest.search.issuesAndPullRequests({
+                  q: `repo:${owner}/${repo} commenter:${login} "I have read the CLA Document and I hereby sign the CLA"`,
+                  per_page: 1,
+                });
+                if (data.total_count > 0) return true;
+                const { data: prData } = await github.rest.search.issuesAndPullRequests({
+                  q: `repo:${owner}/${repo} is:pr author:${login} "I have read and agree to the"`,
+                  per_page: 5,
+                });
+                return prData.items.some((item) => CHECKBOX_RE.test(item.body || ''));
+              } catch {
+                return false;
+              }
+            };
+
+            const unsigned = [];
+            for (const [key, info] of contributors.entries()) {
+              if (info.assoc && EXEMPT_ASSOC.has(info.assoc)) continue;
+              if (await isOrgMember(info.login)) continue;
+              if (key === prOpenerKey && openerCheckedBox) continue;
+              if (signedByComment.has(key)) continue;
+              if (await hasPriorRepoSignature(info.login)) continue;
+              unsigned.push(info.login);
+            }
+
+            const claUrl = `https://github.com/${owner}/${repo}/blob/${pr.base.ref}/CLA.md`;
+            const headSha = pr.head.sha;
+
+            if (unsigned.length === 0) {
+              await github.rest.repos.createCommitStatus({
+                owner,
+                repo,
+                sha: headSha,
+                state: 'success',
+                context: 'cla/valeria-labs',
+                description: 'All contributors have accepted the Valeria Labs CLA.',
+                target_url: claUrl,
+              });
+
+              if (botComment) {
+                const okBody = [
+                  MARKER,
+                  '### Valeria Labs CLA — Verified',
+                  '',
+                  `All contributors to this pull request have accepted the [Valeria Labs Contributor License Agreement](${claUrl}). Thank you!`,
+                ].join('\n');
+                if (botComment.body !== okBody) {
+                  await github.rest.issues.updateComment({
+                    owner,
+                    repo,
+                    comment_id: botComment.id,
+                    body: okBody,
+                  });
+                }
+              }
+              core.info('CLA check passed for all contributors.');
+              return;
+            }
+
+            await github.rest.repos.createCommitStatus({
+              owner,
+              repo,
+              sha: headSha,
+              state: 'failure',
+              context: 'cla/valeria-labs',
+              description: `CLA acceptance required from: ${unsigned.join(', ')}`,
+              target_url: claUrl,
+            });
+
+            const mentions = unsigned.map((u) => `@${u}`).join(', ');
+            const promptBody = [
+              MARKER,
+              '### Contributor License Agreement Required',
+              '',
+              `Thank you for your pull request! Before we can merge, ${mentions} must accept the [Valeria Labs Contributor License Agreement](${claUrl}).`,
+              '',
+              'To sign:',
+              '1. **PR author:** check the `[x] I have read and agree to the Valeria Labs Contributor License Agreement` box in the pull request description, **or**',
+              '2. **Any contributor:** post a comment on this pull request with the exact text:',
+              '   ```text',
+              '   I have read the CLA Document and I hereby sign the CLA',
+              '   ```',
+            ].join('\n');
+
+            if (botComment) {
+              if (botComment.body !== promptBody) {
+                await github.rest.issues.updateComment({
+                  owner,
+                  repo,
+                  comment_id: botComment.id,
+                  body: promptBody,
+                });
+              }
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: prNumber,
+                body: promptBody,
+              });
+            }
+
+            if (context.eventName === 'pull_request_target') {
+              core.setFailed(`CLA acceptance required from: ${unsigned.join(', ')}`);
+            }

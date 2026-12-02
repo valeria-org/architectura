@@ -1,0 +1,19 @@
+name: Feature Request
+description: Propose a new analysis pass, backend, API surface, or tooling improvement
+title: "[feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Motivation / use case
+      description: What problem are you trying to solve with Architectura?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: Sketch how this fits into Architectura's IR-agnostic contracts (`IrEmitter`, `archsem-ir`, `.asem`, etc.).
+    validations:
+      required: true

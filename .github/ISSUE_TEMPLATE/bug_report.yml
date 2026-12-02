@@ -1,0 +1,38 @@
+name: Bug Report
+description: Report an incorrect semantic lowering, verifier bug, crash, or API issue
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue in Architectura! For security vulnerabilities, please use [Private Vulnerability Reporting](https://github.com/valeria-org/architectura/security/advisories/new) instead of a public issue.
+  - type: input
+    id: crates
+    attributes:
+      label: Affected crate(s) / architecture
+      description: Which crate(s) or ISA/VM frontend are involved?
+      placeholder: "e.g., archsem-x86, archsem-simplify, archsem-lang"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What happened vs. what the architectural specification or API contract requires?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Instruction bytes (hex), `.asem` snippet, or Rust/C++ test case that reproduces the issue.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Toolchain & commit
+      description: Rust version, OS/target, and Architectura commit SHA or crate version.
+      placeholder: "rustc 1.88.0, x86_64-unknown-linux-gnu, commit 2147af7"

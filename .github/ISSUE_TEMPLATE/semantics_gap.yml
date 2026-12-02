@@ -1,0 +1,34 @@
+name: Instruction / ISA Semantics Gap
+description: Request or report missing/opaque instruction semantics for an ISA or VM frontend
+title: "[semantics]: "
+labels: ["semantics"]
+body:
+  - type: dropdown
+    id: frontend
+    attributes:
+      label: Architecture / VM frontend
+      options:
+        - x86 / x86-64 (archsem-x86)
+        - AArch64 / SVE / SME (archsem-arm64)
+        - WebAssembly (archsem-wasm)
+        - Ethereum Virtual Machine (archsem-evm)
+        - ECMA-335 CIL (archsem-cil)
+        - Lua / LuaJIT (archsem-lua)
+        - CPython wordcode (archsem-python)
+        - New ISA / VM frontend
+    validations:
+      required: true
+  - type: input
+    id: mnemonics
+    attributes:
+      label: Instruction mnemonic(s) / encoding forms
+      placeholder: "e.g., VGF2P8AFFINEQB, LDAPR, ..."
+    validations:
+      required: true
+  - type: textarea
+    id: spec
+    attributes:
+      label: Architectural reference & expected behavior
+      description: Link or cite the relevant vendor manual section (Intel SDM, Arm ARM, Wasm spec, Yellow Paper, ECMA-335, etc.) and note any flag, fault, or memory-ordering requirements.
+    validations:
+      required: true
