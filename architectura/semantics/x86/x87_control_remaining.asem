@@ -552,7 +552,7 @@ form FSIN_ST0 for FSIN {
     implicit "ST0" reg read_write x87 : bits<80>;
     implicit "X87_TOP" reg read x87 : bits<8>;
     implicit "FPCW" reg read x87 : bits<16>;
-    implicit "FPSW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
     implicit "FPSW_C2" flag write : bits<1>;
 }
@@ -564,7 +564,7 @@ form FCOS_ST0 for FCOS {
     implicit "ST0" reg read_write x87 : bits<80>;
     implicit "X87_TOP" reg read x87 : bits<8>;
     implicit "FPCW" reg read x87 : bits<16>;
-    implicit "FPSW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
     implicit "FPSW_C2" flag write : bits<1>;
 }

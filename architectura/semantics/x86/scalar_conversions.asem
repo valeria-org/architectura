@@ -202,30 +202,22 @@ template fp_to_signed_mxcsr(from: width, flushes: width) {
 // nothing to act on: the result is an integer. `mant_bits` is the source
 // fraction width; `shl(1, mant_bits)` is its smallest normal magnitude. The
 // binary16 forms pass `flushes = 0`: AVX512-FP16 operations ignore DAZ.
+//
+// Truncation is the instruction, not a rounding mode an encoding can select:
+// EVEX.b on these forms means `{sae}` only (cvttss2si.pdf, "EVEX.b ... SAE"),
+// so there is no `{er}` arm. Every encoding converts toward zero; `{sae}`
+// only suppresses the exception fold below.
 template fp_to_signed_zero(from: width, mant_bits: width, flushes: width) {
     let source = read operand 1 : bits<128>;
     let scalar = vec_extract(source, 0) : bits<from>;
-    let raised = const 0 : bits<32>;
-    // EVEX.b static rounding implies SAE, so the `{er}` arm raises no
-    // exception and leaves MXCSR alone; only the MXCSR.RC path folds.
-    static if has_embedded_rounding {
-        static if flushes {
-            let converted = fp_to_int_ex signed(scalar) : bits<dst_width> round(embedded) daz(MXCSR);
-        } else {
-            let converted = fp_to_int_ex signed(scalar) : bits<dst_width> round(embedded);
-        }
+    static if flushes {
+        let converted = fp_to_int_ex signed(scalar) : bits<dst_width> round(static zero) daz(MXCSR) status(raised);
     } else {
-        static if flushes {
-            let converted = fp_to_int_ex signed(scalar) : bits<dst_width> round(static zero) daz(MXCSR) status(step);
-        } else {
-            let converted = fp_to_int_ex signed(scalar) : bits<dst_width> round(static zero) status(step);
-        }
-        let raised = binop or(raised, step) : bits<32>;
+        let converted = fp_to_int_ex signed(scalar) : bits<dst_width> round(static zero) status(raised);
     }
     write operand 0 <- converted;
     static if suppresses_all_exceptions {
-        // `{sae}` — and `{er}`, which implies it — raise no exception
-        // and leave the sticky flags alone.
+        // `{sae}` raises no exception and leaves the sticky flags alone.
     } else {
         expand accumulate_mxcsr_status(raised);
     }
@@ -260,31 +252,19 @@ template fp_to_unsigned_mxcsr(from: width, flushes: width) {
     finish fallthrough;
 }
 
-// DAZ is flushed explicitly here too; see `fp_to_signed_zero`.
+// DAZ is flushed explicitly here too, and EVEX.b is `{sae}` only; see
+// `fp_to_signed_zero`.
 template fp_to_unsigned_zero(from: width, mant_bits: width, flushes: width) {
     let source = read operand 1 : bits<128>;
     let scalar = vec_extract(source, 0) : bits<from>;
-    let raised = const 0 : bits<32>;
-    // EVEX.b static rounding implies SAE, so the `{er}` arm raises no
-    // exception and leaves MXCSR alone; only the MXCSR.RC path folds.
-    static if has_embedded_rounding {
-        static if flushes {
-            let converted = fp_to_int_ex unsigned(scalar) : bits<dst_width> round(embedded) daz(MXCSR);
-        } else {
-            let converted = fp_to_int_ex unsigned(scalar) : bits<dst_width> round(embedded);
-        }
+    static if flushes {
+        let converted = fp_to_int_ex unsigned(scalar) : bits<dst_width> round(static zero) daz(MXCSR) status(raised);
     } else {
-        static if flushes {
-            let converted = fp_to_int_ex unsigned(scalar) : bits<dst_width> round(static zero) daz(MXCSR) status(step);
-        } else {
-            let converted = fp_to_int_ex unsigned(scalar) : bits<dst_width> round(static zero) status(step);
-        }
-        let raised = binop or(raised, step) : bits<32>;
+        let converted = fp_to_int_ex unsigned(scalar) : bits<dst_width> round(static zero) status(raised);
     }
     write operand 0 <- converted;
     static if suppresses_all_exceptions {
-        // `{sae}` — and `{er}`, which implies it — raise no exception
-        // and leave the sticky flags alone.
+        // `{sae}` raises no exception and leaves the sticky flags alone.
     } else {
         expand accumulate_mxcsr_status(raised);
     }

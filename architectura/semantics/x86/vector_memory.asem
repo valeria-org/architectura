@@ -133,10 +133,13 @@ template gather_asym(index_bits: width, elem_bits: width) {
         // register has elements on 128-bit vm64x forms (VPGATHERQD/VGATHERQPS),
         // so on completion zero both the upper destination lanes
         // (`DEST[127:64] := 0`) and the mask register (`MASK[127:64] := 0`).
-        let elem_zero = const 0 : bits<elem_bits>;
-        static for zlane in shr(mem_index_width(1), 6) .. shr(operand_width(0), 5) {
-            let result = vec_insert(result, elem_zero, zlane);
-        }
+        // Truncating to the gathered lanes and zero-extending back clears the
+        // upper lanes without a lane loop: a `static for` over the upper lanes is
+        // empty on the forms whose index lanes fill the destination (vm64y xmm,
+        // vm64z ymm), and the verifier still checks an empty loop's body with no
+        // concrete lane, so its `vec_insert` could not be proven in bounds.
+        let gathered = trunc(result) : bits<mul(shr(mem_index_width(1), 6), elem_bits)>;
+        let result = zext(gathered) : bits<operand_width(0)>;
         write operand 0 <- result;
         let completion_zero = const 0 : bits<operand_width(0)>;
         write operand 2 <- completion_zero;
@@ -178,10 +181,8 @@ template gather_asym(index_bits: width, elem_bits: width) {
         }
         // Same completion clear of upper destination lanes (vm64x: DEST[127:64] := 0)
         // and `k1[MAX_KL-1:KL]` as the VEX asymmetric / symmetric gathers.
-        let elem_zero = const 0 : bits<elem_bits>;
-        static for zlane in shr(mem_index_width(1), 6) .. shr(operand_width(0), 5) {
-            let result = vec_insert(result, elem_zero, zlane);
-        }
+        let gathered = trunc(result) : bits<mul(shr(mem_index_width(1), 6), elem_bits)>;
+        let result = zext(gathered) : bits<operand_width(0)>;
         write operand 0 <- result;
         let completion_zero = const 0 : bits<64>;
         write write_mask <- completion_zero : bits<64>;
