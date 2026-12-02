@@ -66,9 +66,15 @@ fn run(command: &mut Command) -> String {
 }
 
 /// The directory holding the `libarchsem` cdylib built for this test run.
+///
+/// Cargo's classic layout puts the test executable and the cdylib together in
+/// `target/<profile>/deps`. The per-unit build-dir layout gives every unit its
+/// own `build/<package>/<hash>/out` directory instead, so the cdylib is in a
+/// sibling unit directory of this executable's; the newest one is the library
+/// this run built (the C ABI does not differ between feature sets).
 fn library_dir() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
-    let deps = exe.parent().unwrap().to_path_buf();
+    let own = exe.parent().unwrap();
     let name = if cfg!(windows) {
         "archsem.dll"
     } else if cfg!(target_os = "macos") {
@@ -76,12 +82,30 @@ fn library_dir() -> PathBuf {
     } else {
         "libarchsem.so"
     };
-    assert!(
-        deps.join(name).exists(),
-        "{name} was not built next to {}",
-        exe.display()
-    );
-    deps
+    if own.join(name).exists() {
+        return own.to_path_buf();
+    }
+    let package_units = own
+        .parent()
+        .and_then(Path::parent)
+        .expect("test executable has a package build directory");
+    std::fs::read_dir(package_units)
+        .into_iter()
+        .flatten()
+        .filter_map(|unit| {
+            let dir = unit.ok()?.path().join("out");
+            let modified = dir.join(name).metadata().ok()?.modified().ok()?;
+            Some((modified, dir))
+        })
+        .max_by_key(|(modified, _)| *modified)
+        .map(|(_, dir)| dir)
+        .unwrap_or_else(|| {
+            panic!(
+                "{name} was built neither next to {} nor in a unit directory of {}",
+                exe.display(),
+                package_units.display()
+            )
+        })
 }
 
 #[test]

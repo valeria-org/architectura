@@ -526,43 +526,64 @@ mod tests {
     const FORM_MODES_NARROWER_THAN_DECODER: &[(&str, &[u16], &str)] = &[];
 
     /// `(form name, decoder identity, modes)` of every `form` declared by a
-    /// checked-in `.asem` module, read from the generated `FORM_CATALOG`s.
+    /// compiled `.asem` module, read from the generated `FORM_CATALOG`s.
     ///
     /// The generated modules are private to `programs.rs` and there is no
-    /// aggregate catalog, so this reads the checked-in sources, which
-    /// `archsem-lang`'s `generated_x86_drift` test keeps identical to compiler
-    /// output. Reading the directory means a new `.asem` unit is covered
-    /// without registering it here.
+    /// aggregate catalog, so this reads the build script's `$OUT_DIR/x86`
+    /// output, the exact sources `programs.rs` includes. Reading the directory
+    /// means a new `.asem` unit is covered without registering it here. The
+    /// parse tolerates any whitespace layout of the printed struct literals.
     fn declared_asem_forms() -> Vec<(String, String, Vec<u16>)> {
+        /// The text right after `name:` inside one `FormDescriptorRef { .. }`.
         fn field<'a>(block: &'a str, name: &str) -> &'a str {
-            let start = block
-                .find(name)
-                .unwrap_or_else(|| panic!("FormDescriptorRef without `{name}`"))
-                + name.len();
-            let rest = &block[start..];
-            &rest[..rest.find(['\n', ']']).expect("field ends")]
+            let mut rest = block;
+            loop {
+                let at = rest
+                    .find(name)
+                    .unwrap_or_else(|| panic!("FormDescriptorRef without `{name}`"));
+                let preceded_by_ident = rest[..at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
+                let after = rest[at + name.len()..].trim_start();
+                if !preceded_by_ident && let Some(value) = after.strip_prefix(':') {
+                    return value.trim_start();
+                }
+                rest = &rest[at + name.len()..];
+            }
         }
-        let directory = std::path::Path::new(env!("OUT_DIR"));
+        fn string_field(block: &str, name: &str) -> String {
+            let value = field(block, name)
+                .strip_prefix('"')
+                .unwrap_or_else(|| panic!("`{name}` is not a string literal"));
+            value[..value.find('"').expect("string literal ends")].to_owned()
+        }
+        let directory = std::path::Path::new(env!("OUT_DIR")).join("x86");
         let mut forms = Vec::new();
-        for entry in std::fs::read_dir(directory).expect("read generated modules") {
+        for entry in std::fs::read_dir(&directory).expect("read generated modules") {
             let path = entry.expect("generated module entry").path();
             if !path.to_string_lossy().ends_with("_programs.rs") {
                 continue;
             }
             let source = std::fs::read_to_string(&path).expect("read generated module");
-            for block in source
-                .split("architectura_core::FormDescriptorRef {")
-                .skip(1)
-            {
-                let name = field(block, "name: ").trim_matches(['"', ',']);
-                let decoder = field(block, "decoder: ").trim_matches(['"', ',']);
-                let modes = field(block, "modes: &[")
+            for block in source.split("FormDescriptorRef {").skip(1) {
+                let block = &block[..block.find('}').expect("struct literal ends")];
+                let modes = field(block, "modes")
+                    .strip_prefix('&')
+                    .map(str::trim_start)
+                    .and_then(|rest| rest.strip_prefix('['))
+                    .expect("`modes` is a slice literal");
+                let modes = modes[..modes.find(']').expect("slice literal ends")]
                     .split(',')
                     .map(str::trim)
                     .filter(|mode| !mode.is_empty())
                     .map(|mode| mode.parse().expect("numeric form mode"))
                     .collect();
-                forms.push((name.to_owned(), decoder.to_owned(), modes));
+                forms.push((
+                    string_field(block, "name"),
+                    string_field(block, "decoder"),
+                    modes,
+                ));
             }
         }
         forms

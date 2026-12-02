@@ -326,15 +326,12 @@ fn checked_in_words() -> Vec<u32> {
 
 fn print_source(words: &[u32]) {
     println!("//! Generated farm64 decoder-form representatives.");
-    println!("//! Regenerate with `cargo run -p archsem-arm64 --features farm64 --example code_sweep`.\n");
+    println!("//! Regenerate with `cargo run -p architectura --features arm64,ir,record --example arm64_code_sweep > architectura/src/arm64/decoder_contract_words.rs`.\n");
     println!("// {} real farm64 representatives.", words.len());
     println!("pub(crate) const DECODER_CONTRACT_WORDS: &[u32] = &[");
     for chunk in words.chunks(8) {
-        print!("    ");
-        for word in chunk {
-            print!("0x{word:08x}, ");
-        }
-        println!();
+        let line: Vec<String> = chunk.iter().map(|word| format!("0x{word:08x}")).collect();
+        println!("    {},", line.join(", "));
     }
     println!("];");
 }
