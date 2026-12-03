@@ -6,7 +6,7 @@
 # Pure semantic data only (no decoder dependency):
 architectura = { version = "0.1", default-features = false, features = ["arm64-semantics"] }
 
-# With fARM64 decoder adapter and default IR/simplify/record/reference modules:
+# With fARM64 decoder adapter and default IR/simplify/record/reference/symex modules:
 architectura = { version = "0.1", features = ["arm64"] }
 ```
 

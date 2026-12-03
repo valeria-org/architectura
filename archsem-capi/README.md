@@ -2,7 +2,7 @@
 
 A native library (`libarchsem`) with a C ABI, [`include/archsem.h`](include/archsem.h),
 and a header-only C++17 wrapper, [`include/archsem.hpp`](include/archsem.hpp). It brings
-archsem's lifting, concrete execution, and (optionally) symbolic execution to C and C++:
+archsem's lifting, concrete execution, and symbolic execution to C and C++:
 
 - **Lift one instruction** of x86 (64/32/16-bit) or AArch64: its semantics as an ordered
   list of typed RTL nodes (register reads/writes, arithmetic, loads and stores, faults,
@@ -19,7 +19,8 @@ archsem's lifting, concrete execution, and (optionally) symbolic execution to C 
   included), on a register file + sparse memory with real sub-register aliasing,
   transactional instructions, breakpoints, snapshots, and caller-supplied floating
   point, opaque operations, and unspecified values.
-- **Explore symbolically** (optional `symex` feature): every path of a lifted function
+- **Explore symbolically** (`symex` feature, enabled by default; pass `-DARCHSEM_SYMEX=OFF`
+  or `--no-default-features` to omit): every path of a lifted function
   with its constraints and final register values as expressions.
 
 Everything comes back as flat, pointer-stable records you can walk without copying.
@@ -42,13 +43,13 @@ add_subdirectory(path/to/architectura/archsem-capi archsem)
 target_link_libraries(my_tool PRIVATE archsem::archsem)
 ```
 
-This runs Cargo (Rust 1.88 or later must be on `PATH`) and links the static library by
+This runs Cargo (Rust 1.100 or later must be on `PATH`) and links the static library by
 default, including the system libraries the Rust runtime needs. Options:
 
 | Option | Default | Effect |
 |-|-|-|
 | `ARCHSEM_SHARED` | `OFF` | link `libarchsem.so`/`.dylib`/`archsem.dll` instead |
-| `ARCHSEM_SYMEX` | `OFF` | build symbolic execution (see [Licensing](#licensing)) |
+| `ARCHSEM_SYMEX` | `ON` | build symbolic execution (`-DARCHSEM_SYMEX=OFF` omits `symex`) |
 | `ARCHSEM_CARGO_PROFILE` | `release` | Cargo profile |
 | `ARCHSEM_CARGO_TARGET_DIR` | build tree | Cargo target directory |
 | `ARCHSEM_BUILD_EXAMPLES` | top-level only | examples + `ctest` smoke test |
@@ -88,7 +89,7 @@ m.set_floating_point(archsem::host_floating_point());      // optional
 archsem::ExecutionResult r = m.run(lifter, 10000, {return_address});
 std::cout << archsem::to_string(r.exit) << " rax=" << m.get("rax") << '\n';
 
-// Explore (built with ARCHSEM_SYMEX=ON).
+// Explore (ARCHSEM_SYMEX=ON by default).
 archsem::SymexOptions options;
 options.memory = archsem::SymMemory::Symbolic;
 options.registers = {{"rsp", {0x8000}}};
@@ -302,8 +303,8 @@ optional mutations rather than pretending to one exact version.
 | CIL frontend | ✅ | per method, with exception handlers |
 | WebAssembly frontend | ✅ | per function (`archsem_wasm::lift_function_cfg`) |
 | Lua/LuaJIT frontend | ✅ | per prototype (`archsem_lua::lift_function_cfg`), including boxed scalar arithmetic, numeric comparisons, loops and explicit object-service rows; native execution still needs runtime bindings |
-| Symbolic execution (`archsem-symex`) | ✅ opt-in | three memory models; bound initial registers |
-| Symex intrinsic and call policies | ✅ opt-in | stop, or havoc with fresh symbols |
+| Symbolic execution (`architectura::symex`) | ✅ | three memory models; bound initial registers (`ARCHSEM_SYMEX=ON` by default) |
+| Symex intrinsic and call policies | ✅ | stop, or havoc with fresh symbols |
 | Effect summaries | ➖ | derivable from nodes + dependencies; not wrapped |
 | Custom `IrEmitter` backends | ➖ | consume the RTL records instead (same vocabulary) |
 | Retained artifacts (normalization lineage) | ➖ | `ARCHSEM_LIFTER_OPTIMIZE` gives the result, not the mappings |
@@ -339,7 +340,6 @@ releases: treat an unknown kind as unknown, not as an error.
 
 ## Licensing
 
-Licensed under the MIT License. The optional `symex` feature (`ARCHSEM_SYMEX=ON` in
-CMake) depends on [`bitwright`](https://crates.io/crates/bitwright), which uses the
-`PolyForm-Noncommercial-1.0.0` license: noncommercial use is free, commercial use requires
-a `bitwright` license from its licensor. It is off by default for that reason.
+Licensed under the MIT License. All workspace crates and dependencies—including
+[`bitwright`](https://crates.io/crates/bitwright)—are MIT-licensed (with `evm-disassembler`
+dual-licensed under `MIT OR Apache-2.0`).

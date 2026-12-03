@@ -27,7 +27,7 @@ Optional Cargo features:
 
 - `serde`: enables JSON/RON serialization and bounded loading for versioned semantic manifests, operations, and artifacts.
 
-The crate supports Rust 1.88 and later and compiles for `wasm32-unknown-unknown`.
+The crate supports Rust 1.100 and later and compiles for `wasm32-unknown-unknown`.
 
 ## Key abstractions
 

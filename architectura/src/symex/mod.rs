@@ -20,10 +20,10 @@ mod counterexample;
 mod execute;
 mod expr;
 mod expr_facts;
-#[cfg(all(test, feature = "x86"))]
+#[cfg(test)]
 mod expr_facts_legacy;
 mod feasibility;
-#[cfg(all(test, feature = "x86"))]
+#[cfg(test)]
 mod feasibility_legacy;
 mod fidelity;
 mod obligation;

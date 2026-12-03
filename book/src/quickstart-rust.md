@@ -8,8 +8,8 @@ This chapter walks through four complete, runnable Rust workflows using Architec
 4. One-call CFG lifting for WebAssembly (`architectura::wasm`) and EVM (`architectura::evm`).
 
 > [!IMPORTANT]
-> **MSRV & Feature Flags:** Architectura requires **Rust 1.88+** (Edition 2024).
-> - `architectura`'s default features enable `ir`, `simplify`, `record`, and `reference` (plus `architectura::core`, which is always available).
+> **MSRV & Feature Flags:** Architectura requires **Rust 1.100+** (Edition 2024).
+> - `architectura`'s default features enable `ir`, `simplify`, `record`, `reference`, and `symex` (plus `architectura::core`, which is always available).
 > - `features = ["x86"]` enables x86 semantics + the `iced-x86` decoder (`x86-semantics` provides decoder-free tables).
 > - `features = ["arm64"]` enables AArch64 semantics + the `fARM64` decoder (`arm64-semantics` provides decoder-free tables; `arm64-guest` enables concrete AArch64 guest services).
 > - Bytecode VM frontends are opt-in features on `architectura`: `wasm`, `evm`, `cil`, `lua` (`lua-runtime`), and `python`.

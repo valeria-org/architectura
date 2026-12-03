@@ -2228,10 +2228,10 @@ void archsem_machine_set_choice_handler(archsem_machine *machine, archsem_choice
  * with its path constraints and final register values as expressions over
  * the initial registers (named after them) and initial memory.
  *
- * Optional: available only when the library is built with the `symex` cargo
- * feature (CMake: ARCHSEM_SYMEX=ON), because it links bitwright, which is
- * licensed under the PolyForm Noncommercial License 1.0.0. Otherwise
- * archsem_symex_run returns ARCHSEM_STATUS_UNSUPPORTED.
+ * Enabled by default (Cargo `symex` feature / CMake `ARCHSEM_SYMEX=ON`). When
+ * built without `symex` (`--no-default-features` / `ARCHSEM_SYMEX=OFF`),
+ * archsem_symex_available() returns 0 and archsem_symex_run returns
+ * ARCHSEM_STATUS_UNSUPPORTED.
  */
 int archsem_symex_available(void);
 

@@ -1,9 +1,8 @@
 //! Bounded symbolic execution of a lifted function (`archsem_symex_*`).
 //!
-//! Compiled only with the `symex` feature: `archsem-symex` depends on
-//! bitwright, which is licensed under the PolyForm Noncommercial License, so
-//! the default library stays MIT only. Without the feature every
-//! entry point here reports `ARCHSEM_STATUS_UNSUPPORTED`.
+//! Enabled by default via the `symex` feature. When built without `symex`
+//! (`--no-default-features` / CMake `ARCHSEM_SYMEX=OFF`), every entry point
+//! here reports `ARCHSEM_STATUS_UNSUPPORTED`.
 
 use std::ffi::c_char;
 use std::ptr;

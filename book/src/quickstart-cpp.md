@@ -1,12 +1,12 @@
 # C and C++ Quickstart
 
-`archsem-capi` exposes Architectura's lifting, CFG discovery, SSA analysis, concrete execution, and optional symbolic execution to C and C++ consumers via:
+`archsem-capi` exposes Architectura's lifting, CFG discovery, SSA analysis, concrete execution, and symbolic execution to C and C++ consumers via:
 
 - **C ABI header:** `archsem-capi/include/archsem.h` (ABI version 4, minor version 9)
 - **Header-only C++17 wrapper:** `archsem-capi/include/archsem.hpp`
 - **CMake target:** `archsem::archsem`
 
-`archsem-capi` links `architectura` (with `x86`, `arm64`, `arm64-guest`, `evm`, `cil`, `wasm`, `lua`, `ir`, `simplify`, `record`, and `reference`) into a single native library (`libarchsem` / `archsem.lib` / `archsem.dll`).
+`archsem-capi` links `architectura` (with `x86`, `arm64`, `arm64-guest`, `evm`, `cil`, `wasm`, `lua`, `ir`, `simplify`, `record`, `reference`, and `symex` by default) into a single native library (`libarchsem` / `archsem.lib` / `archsem.dll`).
 
 ## Building with CMake
 
@@ -20,14 +20,14 @@ add_subdirectory(path/to/architectura/archsem-capi archsem)
 target_link_libraries(my_tool PRIVATE archsem::archsem)
 ```
 
-CMake invokes `cargo` automatically (Rust `1.88+` must be on `PATH`) and propagates include directories, C++17 requirements, and platform system libraries.
+CMake invokes `cargo` automatically (Rust `1.100+` must be on `PATH`) and propagates include directories, C++17 requirements, and platform system libraries.
 
 ### CMake Options
 
 | Option | Default | Description |
 | --- | --- | --- |
 | `ARCHSEM_SHARED` | `OFF` | Build and link a shared library (`libarchsem.so` / `.dylib` / `archsem.dll`) instead of static |
-| `ARCHSEM_SYMEX` | `OFF` | Enable bounded symbolic execution (`archsem_symex_*`). Links `bitwright` (**PolyForm-Noncommercial-1.0.0**) |
+| `ARCHSEM_SYMEX` | `ON` | Enable bounded symbolic execution (`archsem_symex_*`, backed by MIT-licensed `bitwright`; pass `-DARCHSEM_SYMEX=OFF` to omit) |
 | `ARCHSEM_CARGO_PROFILE` | `release` | Cargo build profile (`release`, `dev`, etc.) |
 | `ARCHSEM_CARGO_TARGET_DIR` | Build tree | Override Cargo's target directory |
 | `ARCHSEM_BUILD_EXAMPLES` | `ON` when top-level | Build C++ examples and register `ctest` targets |
@@ -97,9 +97,9 @@ int main() {
 }
 ```
 
-### Symbolic Execution in C++ (`ARCHSEM_SYMEX=ON`)
+### Symbolic Execution in C++ (`ARCHSEM_SYMEX=ON` by default)
 
-When built with `-DARCHSEM_SYMEX=ON` (or `--features symex`):
+Symbolic execution is enabled by default in both Cargo (`default = ["symex"]`) and CMake (`ARCHSEM_SYMEX=ON`; pass `-DARCHSEM_SYMEX=OFF` or `--no-default-features` to omit):
 
 ```cpp
 archsem::SymexOptions options;
@@ -113,9 +113,6 @@ for (const archsem_sym_path &path : report.paths()) {
     }
 }
 ```
-
-> [!WARNING]
-> Enabling `ARCHSEM_SYMEX=ON` links `bitwright`, which is licensed under **PolyForm-Noncommercial-1.0.0**. Keep `ARCHSEM_SYMEX=OFF` if you require a purely MIT-licensed binary.
 
 ## C ABI Quickstart (`archsem.h`)
 

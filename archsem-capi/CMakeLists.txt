@@ -9,7 +9,7 @@
 #
 # Options:
 #   ARCHSEM_SHARED            link the shared library instead of the static one
-#   ARCHSEM_SYMEX             build symbolic execution (see the license note)
+#   ARCHSEM_SYMEX             build bounded symbolic execution (default: ON)
 #   ARCHSEM_CARGO_PROFILE     Cargo profile to build (default: release)
 #   ARCHSEM_CARGO_TARGET_DIR  Cargo target directory (default: in the build tree)
 #   ARCHSEM_BUILD_EXAMPLES    build the examples and the ctest smoke test
@@ -17,9 +17,7 @@ cmake_minimum_required(VERSION 3.19)
 project(archsem LANGUAGES C CXX)
 
 option(ARCHSEM_SHARED "Link archsem as a shared library" OFF)
-# Symbolic execution links bitwright (PolyForm Noncommercial License 1.0.0),
-# so it is off by default.
-option(ARCHSEM_SYMEX "Build symbolic execution (noncommercial-licensed dependency)" OFF)
+option(ARCHSEM_SYMEX "Build bounded symbolic execution" ON)
 set(ARCHSEM_CARGO_PROFILE "release" CACHE STRING "Cargo profile used to build archsem")
 set(ARCHSEM_CARGO_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/cargo" CACHE PATH
     "Cargo target directory for the archsem build")
@@ -54,9 +52,9 @@ endif()
 
 # Cargo tracks its own inputs, so always invoking it is cheap and never stale.
 if(ARCHSEM_SYMEX)
-    set(_archsem_features --features symex)
-else()
     set(_archsem_features)
+else()
+    set(_archsem_features --no-default-features)
 endif()
 
 set(_archsem_byproducts "${_archsem_static}" "${_archsem_shared}")

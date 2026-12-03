@@ -85,7 +85,7 @@ _archsem_llvm_setup() {
     echo
     echo "  $_var=$_root"
     echo
-    echo "Ready in this shell:  cargo +1.88.0 test --locked -p architectura --features llvm,x86,arm64 --test llvm_shared_conformance"
+    echo "Ready in this shell:  cargo test --locked -p architectura --features llvm,x86,arm64 --test llvm_shared_conformance"
 }
 
 _archsem_llvm_setup "$@"

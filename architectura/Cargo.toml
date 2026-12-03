@@ -1,6 +1,6 @@
 [package]
 name = "architectura"
-version = "0.1.0"
+version = "0.1.1"
 description = "Standalone, IR-agnostic instruction semantics for lifting, executing, simplifying, and verifying machine code and VM bytecode."
 edition.workspace = true
 license.workspace = true
@@ -26,7 +26,7 @@ autobenches = false
 features = ["full"]
 
 [features]
-default = ["ir", "simplify", "record", "reference"]
+default = ["ir", "simplify", "record", "reference", "symex"]
 ir = ["dep:sha2"]
 simplify = ["ir"]
 record = []

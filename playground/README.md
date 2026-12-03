@@ -12,7 +12,7 @@ Self-contained WebAssembly playground for lifting, simplifying, and inspecting m
 
 ## Building & Running Locally
 
-Ensure Rust `1.88.0` and the `wasm32-unknown-unknown` target are installed:
+Ensure Rust `1.100.0` and the `wasm32-unknown-unknown` target are installed:
 
 ```sh
 rustup target add wasm32-unknown-unknown

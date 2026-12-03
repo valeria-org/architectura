@@ -10,7 +10,7 @@ checksum = "c3d036a3c4ab069c7b410a2ce876bd74808d2d0888a82667669f8e783a898bf1"
 
 [[package]]
 name = "architectura"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "architectura-core",
  "architectura-lang",
@@ -29,7 +29,7 @@ dependencies = [
 
 [[package]]
 name = "architectura-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bumpalo",
  "ron",
@@ -40,9 +40,13 @@ dependencies = [
 
 [[package]]
 name = "architectura-lang"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "architectura-core",
+ "prettyplease",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -80,9 +84,9 @@ dependencies = [
 
 [[package]]
 name = "bitwright"
-version = "0.11.0"
+version = "0.32.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12eaa16ffadb6b235864eb8498cd357d2b226b52358e3dbaf478b409d788283a"
+checksum = "c34b928501453b03a4056b71b61df55a333f47a16707abe19818ec61c85cdd6d"
 dependencies = [
  "hashbrown",
 ]
@@ -293,6 +297,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "prettyplease"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
+dependencies = [
+ "proc-macro2",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -355,7 +369,7 @@ checksum = "d540f220d3187173da220f885ab66608367b6574e925011a9353e4badda91d79"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.118",
 ]
 
 [[package]]
@@ -402,6 +416,17 @@ name = "syn"
 version = "2.0.118"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1b9ae57f904213ebb649ce6895b8a66c66f0203b9319718f69a5612a065b1422"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "unicode-ident",
+]
+
+[[package]]
+name = "syn"
+version = "3.0.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
 dependencies = [
  "proc-macro2",
  "quote",

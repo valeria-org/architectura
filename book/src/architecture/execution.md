@@ -3,7 +3,7 @@
 Architectura provides four execution and backend modules inside `architectura` alongside `architectura::ir`:
 
 1. **`architectura::reference`** *(feature `reference`, default)* — Independent bounded concrete reference oracle
-2. **`architectura::symex`** *(feature `symex`)* — Self-contained bounded symbolic & concolic execution and proof obligations
+2. **`architectura::symex`** *(feature `symex`, default)* — Self-contained bounded symbolic & concolic execution and proof obligations
 3. **`architectura::record`** *(feature `record`, default)* — Action-stream recorder (`IrEmitter` → serializable `RecordedInstruction`)
 4. **`architectura::llvm`** *(feature `llvm`)* — Reference LLVM IR emitter and Register-SSA lowering backend
 
@@ -20,10 +20,7 @@ Architectura provides four execution and backend modules inside `architectura` a
 
 ## Bounded Symbolic & Concolic Execution (`architectura::symex`)
 
-`architectura::symex` (enabled via `features = ["symex"]`) lowers a complete `Function` via `RegisterSsa` into `SymbolicProgram` block templates and explores paths deterministically within explicit `ExecutionConfig` budgets—without requiring LLVM or an external SMT solver.
-
-> [!WARNING]
-> **Licensing:** Enabling `symex` depends on `bitwright` (`PolyForm-Noncommercial-1.0.0`). Noncommercial use is free; commercial use requires a license from `bitwright`'s licensor.
+`architectura::symex` (enabled by default via the `symex` feature) lowers a complete `Function` via `RegisterSsa` into `SymbolicProgram` block templates and explores paths deterministically within explicit `ExecutionConfig` budgets—without requiring LLVM or an external SMT solver.
 
 ### Symbolic Engine & `bitwright` Integration
 

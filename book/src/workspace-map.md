@@ -1,6 +1,6 @@
 # Workspace & Crate Map
 
-Architectura is organized as a Cargo workspace (`edition = "2024"`, MSRV **1.88**) publishing **three crates** to `crates.io` (`architectura-core`, `architectura-lang`, and `architectura`). A plain `cargo build` or `cargo check` operates only on `default-members`—those three pure-MIT, environment-independent crates—so checking the workspace never unexpectedly pulls external decoders, LLVM, or noncommercial solver dependencies.
+Architectura is organized as a Cargo workspace (`edition = "2024"`, MSRV **1.100**) publishing **three crates** to `crates.io` (`architectura-core`, `architectura-lang`, and `architectura`). A plain `cargo build` or `cargo check` operates only on `default-members`—those three MIT-licensed, environment-independent crates—so checking the workspace never unexpectedly pulls external decoders or LLVM.
 
 ## Published `crates.io` Crates
 
@@ -8,7 +8,7 @@ Architectura is organized as a Cargo workspace (`edition = "2024"`, MSRV **1.88*
 | --- | --- | --- | --- | --- |
 | `architectura-core` | `IrEmitter` trait, `SemProgram` micro-op VM & verifier, `ArchManifest`, `DecodeContext`, `ControlEffect` / `SemanticControl`, `Choice`, `OpaqueIntrinsic`, canonical wire encoder | `[]` | `serde` (RON/JSON artifact loading & serialization) | MIT |
 | `architectura-lang` | Asem compiler library (lexer, parser, lowerer, Rust & `.asemc` emitter, parallel `SemanticsBuild` driver for `build.rs`) | `[]` | `serde` | MIT |
-| `architectura` | Unified user-facing library re-exporting `architectura::core` plus IR, simplification, recording, reference execution, symbolic execution, LLVM lowering, and all native ISA / bytecode VM frontends | `["ir", "simplify", "record", "reference"]` | `x86`, `x86-semantics`, `arm64`, `arm64-semantics`, `arm64-guest`, `wasm`, `evm`, `cil`, `lua`, `lua-runtime`, `python`, `symex`, `transform-check`, `llvm`, `serde`, `full` | MIT (`symex` links `bitwright` under `PolyForm-Noncommercial-1.0.0`) |
+| `architectura` | Unified user-facing library re-exporting `architectura::core` plus IR, simplification, recording, reference execution, symbolic execution, LLVM lowering, and all native ISA / bytecode VM frontends | `["ir", "simplify", "record", "reference", "symex"]` | `x86`, `x86-semantics`, `arm64`, `arm64-semantics`, `arm64-guest`, `wasm`, `evm`, `cil`, `lua`, `lua-runtime`, `python`, `transform-check`, `llvm`, `serde`, `full` | MIT |
 
 ## Modules & Features Inside `architectura`
 
@@ -21,7 +21,7 @@ Architectura is organized as a Cargo workspace (`edition = "2024"`, MSRV **1.88*
 | `architectura::simplify` | `simplify` *(default)* | Self-contained 1–512-bit known-bits, demanded-bits, and effect-aware integer simplification over `architectura::ir` |
 | `architectura::record` | `record` *(default)* | `IrEmitter` action-stream recorder producing validated `RecordedInstruction` traces (`serde` adds JSON/RON serialization) |
 | `architectura::reference` | `reference` *(default)* | Independent bounded concrete reference executor (`ConcreteEnvironment`, `ReferenceEmitter`; `arm64-guest` adds AArch64 guest services) |
-| `architectura::symex` | `symex` | Bounded symbolic execution, concolic execution, proof obligations, and validation artifacts (`transform-check` adds rewrite translation validation) |
+| `architectura::symex` | `symex` *(default)* | Bounded symbolic execution, concolic execution, proof obligations, and validation artifacts (`transform-check` adds rewrite translation validation) |
 | `architectura::llvm` | `llvm` | Reference LLVM 21.1 IR emitter (`LlvmEmitter` via `llvm-sys`) and Register-SSA replay sink (host-only) |
 
 ### Architecture & Bytecode Frontends
@@ -40,7 +40,7 @@ Architectura is organized as a Cargo workspace (`edition = "2024"`, MSRV **1.88*
 
 | Crate | Role | License |
 | --- | --- | --- |
-| `archsem-capi` | C ABI (`archsem.h`), C++17 header (`archsem.hpp`), CMake target `archsem::archsem`; optional `symex` feature | MIT (with `symex`: links `bitwright` under `PolyForm-Noncommercial-1.0.0`) |
+| `archsem-capi` | C ABI (`archsem.h`), C++17 header (`archsem.hpp`), CMake target `archsem::archsem` (`symex` / `ARCHSEM_SYMEX=ON` enabled by default) | MIT |
 | `archsemc` | Asem compiler CLI (`check`, `build`, `fmt`, `schematic`) | MIT |
 | `archsem-lsp` | Language Server Protocol server for `.asem` files | MIT |
 | `archsem-export` | Machine-readable JSON exporter for semantic tables and coverage catalogs | MIT |
@@ -54,7 +54,7 @@ Architectura is organized as a Cargo workspace (`edition = "2024"`, MSRV **1.88*
 
 ## Platform & WebAssembly Portability
 
-- **MSRV:** Rust `1.88.0` (`rust-version = "1.88"`).
+- **MSRV:** Rust `1.100.0` (`rust-version = "1.100"`).
 - **Portable Host Platforms:** Linux, macOS, and Windows.
 - **WebAssembly Targets:** `architectura-core` and all portable modules of `architectura` (`ir`, `simplify`, `record`, `reference`, `symex`, `x86-semantics`, `arm64-semantics`, `serde`) compile cleanly for both `wasm32-unknown-unknown` and `wasm32-wasip1`:
 
@@ -69,6 +69,5 @@ cargo check --locked --target wasm32-unknown-unknown -p architectura-core -p arc
 
 | Scope | License | Notes |
 | --- | --- | --- |
-| Workspace default & all crates/features except `symex` | **MIT License** (`Copyright (c) 2026 valeria-org`) | Permissive commercial and noncommercial use |
-| `architectura` (`symex`) & `archsem-capi` (`symex` / `ARCHSEM_SYMEX=ON`) | MIT wrapper + **`bitwright`** (`PolyForm-Noncommercial-1.0.0`) | `bitwright` is free for noncommercial use; commercial use requires a license from its licensor |
+| Workspace crates & dependencies (including `bitwright`) | **MIT License** (`Copyright (c) 2026 valeria-org`) | Permissive open-source use (`evm-disassembler` is `MIT OR Apache-2.0`) |
 | Formal proofs (`formal/`) | MIT | Pinned to Lean `4.32.0`, stdlib-only |

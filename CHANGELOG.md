@@ -5,6 +5,14 @@ All notable changes to Architectura will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-03
+
+### Changed
+
+- **MIT-licensed `bitwright` (`0.32.36`) & default-on `symex`:** Upgraded `bitwright` to `0.32.36` (MIT) and enabled bounded symbolic and concolic execution (`symex`) by default in both `architectura` and `archsem-capi` (`ARCHSEM_SYMEX=ON` in CMake). Every workspace crate and dependency is now MIT-licensed (`evm-disassembler` dual-licensed under `MIT OR Apache-2.0`).
+- **MSRV `1.100`:** Updated workspace Minimum Supported Rust Version to `1.100` to match `bitwright 0.32.36`.
+- **`architectura-lang` structured AST emitter:** Refactored generated Rust semantics rendering to construct structured `syn`/`quote` syntax trees formatted via `prettyplease`.
+
 ## [0.1.0] - 2026-12-02
 
 ### Added
@@ -15,4 +23,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Native & bytecode frontends (`architectura`):** x86/x86-64 (`x86` / `x86-semantics`), AArch64 including SVE/SME scalable state (`arm64` / `arm64-semantics` / `arm64-guest`), WebAssembly (`wasm`), Ethereum Virtual Machine (`evm`), ECMA-335 CIL (`cil`), Lua 5.1–5.4 / LuaJIT 2.1 (`lua` / `lua-runtime`), and CPython 3.11.9 wordcode (`python`).
 - **Asem toolchain & native C/C++ API:** `.asem` source compiler and parallel `build.rs` generator (`architectura-lang`, `archsemc`), LSP server (`archsem-lsp`), Zed extension (`editors/zed/asem`), JSON table exporter (`archsem-export`), and C/C++17 native library (`archsem-capi`).
 
+[0.1.1]: https://github.com/valeria-org/architectura/releases/tag/v0.1.1
 [0.1.0]: https://github.com/valeria-org/architectura/releases/tag/v0.1.0

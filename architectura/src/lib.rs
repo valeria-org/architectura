@@ -8,7 +8,7 @@
 //! - `simplify` *(feature `simplify`, default)* — Effect-aware integer simplification, known-bits, and demanded-bits passes.
 //! - `record` *(feature `record`, default)* — Deterministic action-stream recorder (`ActionRecorder`).
 //! - `reference` *(feature `reference`, default)* — Concrete reference interpreter (`ConcreteEnvironment`).
-//! - `symex` *(feature `symex`)* — Bounded symbolic and concolic execution.
+//! - `symex` *(feature `symex`, default)* — Bounded symbolic and concolic execution.
 //! - `llvm` *(feature `llvm`)* — LLVM 21 IR emission backend.
 //! - **ISA & VM frontends:** `x86` (`x86` / `x86-semantics`), `arm64` (`arm64` / `arm64-semantics`), `wasm`, `evm`, `cil`, `lua` (+ `lua-runtime`), and `python`.
 

@@ -1072,7 +1072,7 @@ pub fn fuzz_cil_decode_lift(data: &[u8]) {
     let Some(rid) = module.methods_named("IndirectAdd").first().copied() else {
         return;
     };
-    let mode = if data.len() % 2 == 0 {
+    let mode = if data.len().is_multiple_of(2) {
         architectura::cil::CIL64
     } else {
         architectura::cil::CIL32

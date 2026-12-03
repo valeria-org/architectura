@@ -25,11 +25,11 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v6
 
-      - name: Install Rust 1.88.0 and wasm32-unknown-unknown target
+      - name: Install Rust 1.100.0 and wasm32-unknown-unknown target
         run: |
-          rustup toolchain install 1.88.0 --profile minimal
-          rustup target add --toolchain 1.88.0 wasm32-unknown-unknown
-          rustup default 1.88.0
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup target add --toolchain 1.100.0 wasm32-unknown-unknown
+          rustup default 1.100.0
 
       - name: Build playground WebAssembly module
         run: >-

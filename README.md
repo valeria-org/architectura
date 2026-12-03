@@ -1,7 +1,7 @@
 # Architectura
 
 [![CI](https://github.com/valeria-org/architectura/actions/workflows/ci.yml/badge.svg)](https://github.com/valeria-org/architectura/actions/workflows/ci.yml)
-[![MSRV](https://img.shields.io/badge/rustc-1.88%2B-blue.svg)](https://blog.rust-lang.org/2025/06/26/Rust-1.88.0/)
+[![MSRV](https://img.shields.io/badge/rustc-1.100%2B-blue.svg)](Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 **Architectura** is a standalone, IR-agnostic instruction-semantics framework for lifting, optimizing, executing, and verifying machine code and VM bytecode.
@@ -28,7 +28,7 @@ Instead of coupling instruction semantics to a single compiler or analysis IR, A
 
 ### Rust: Lift and Simplify x86-64 Machine Code
 
-Add `architectura` to your `Cargo.toml` (its default features include `ir`, `simplify`, `record`, and `reference`):
+Add `architectura` to your `Cargo.toml` (its default features include `ir`, `simplify`, `record`, `reference`, and `symex`):
 
 ```toml
 [dependencies]
@@ -167,7 +167,7 @@ Key properties of the semantic contract:
 | `architectura::simplify` | `simplify` *(default)* | Known-bits, demanded-bits, flag-demand narrowing, and effect-aware integer simplification |
 | `architectura::record` | `record` *(default)* | Deterministic, serializable semantic action-stream recorder |
 | `architectura::reference` | `reference` *(default)*, `arm64-guest` | Independent bounded concrete reference execution (with optional AArch64 guest services) |
-| `architectura::symex` | `symex`, `transform-check` | Bounded symbolic and concolic execution, dependency slicing, and solver-neutral proof obligations |
+| `architectura::symex` | `symex` *(default)*, `transform-check` | Bounded symbolic and concolic execution, dependency slicing, and solver-neutral proof obligations |
 | `architectura::llvm` | `llvm` | LLVM 21 IR backend (`IrEmitter` and Register-SSA replay sink over `llvm-sys`) |
 | `architectura::x86` | `x86` (`iced-x86`), `x86-semantics` | x86 / x86-64 (`REAL16`, `PROT32`, `LONG64`, x87, MMX, SSE–AVX-512, MVEX, system) |
 | `architectura::arm64` | `arm64` (`fARM64`), `arm64-semantics` | AArch64 (`A64`, FP/SIMD, SVE/SME scalable vectors, PAuth, MOPS, MTE, AMX) |
@@ -205,7 +205,7 @@ visible as `explicit_unsupported` and are never counted as implemented.
 
 ## Platform Support & Building
 
-- **MSRV:** Rust `1.88.0` (`edition = "2024"`).
+- **MSRV:** Rust `1.100.0` (`edition = "2024"`).
 - **Portability:** `architectura-core` and `architectura` (core IR, simplification, recording, reference execution, symbolic execution, and decoder-free `x86-semantics` / `arm64-semantics`) support Linux, macOS, Windows, `wasm32-unknown-unknown`, and `wasm32-wasip1`.
 - **Verification commands:**
 
@@ -241,6 +241,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md), [CLA.md](CLA.md), and [CODE_OF_CONDUCT.m
 
 ## License
 
-Architectura is released under the [MIT License](LICENSE) (`Copyright (c) 2026 valeria-org`).
-
-> **Note on the `symex` feature:** All workspace crates are MIT-licensed. The opt-in `symex` feature in `architectura` (and the opt-in `symex` / `ARCHSEM_SYMEX=ON` feature in `archsem-capi`) depends on [`bitwright`](https://crates.io/crates/bitwright), which is licensed under the `PolyForm-Noncommercial-1.0.0` license (free for noncommercial use; commercial use requires a separate license from its licensor). `symex` is disabled by default in both `architectura` and `archsem-capi` so standard builds remain purely MIT.
+Architectura is released under the [MIT License](LICENSE) (`Copyright (c) 2026 valeria-org`). Every workspace crate and dependency—including [`bitwright`](https://crates.io/crates/bitwright)—is MIT-licensed (with `evm-disassembler` dual-licensed under `MIT OR Apache-2.0`).

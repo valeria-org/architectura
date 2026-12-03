@@ -10,7 +10,7 @@ execution.
 archsem-conformance = "0.1"
 ```
 
-The library portion supports Rust 1.88 and later and compiles for
+The library portion supports Rust 1.100 and later and compiles for
 `wasm32-unknown-unknown`. External formal-oracle and subprocess tests are
 host-only.
 

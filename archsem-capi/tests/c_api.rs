@@ -898,7 +898,7 @@ fn fragment_info_carries_decoder_and_catalog_facts() {
 
 #[cfg(not(feature = "symex"))]
 #[test]
-fn symex_is_reported_unavailable_in_the_default_build() {
+fn symex_is_reported_unavailable_when_disabled() {
     assert_eq!(archsem_symex_available(), 0);
     let mut out = ptr::null_mut();
     let mut error = ptr::null_mut();

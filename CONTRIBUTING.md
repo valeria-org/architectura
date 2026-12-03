@@ -4,21 +4,21 @@ Thank you for helping improve Architectura. Contributions should preserve the ex
 
 ## Development Setup
 
-The workspace supports Rust `1.88.0` and later:
+The workspace supports Rust `1.100.0` and later:
 
 ```sh
-rustup toolchain install 1.88.0 --profile minimal --component rustfmt --component clippy
-rustup target add wasm32-unknown-unknown wasm32-wasip1 --toolchain 1.88.0
+rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
+rustup target add wasm32-unknown-unknown wasm32-wasip1 --toolchain 1.100.0
 ```
 
 Before opening a pull request, run:
 
 ```sh
-cargo +1.88.0 fmt --all -- --check
-cargo +1.88.0 test --locked
-cargo +1.88.0 test --locked --workspace --features architectura/full,architectura-core/serde,architectura-lang/serde,archsem-capi/symex
-cargo +1.88.0 clippy --locked --workspace --all-targets --features architectura/full,architectura-core/serde,architectura-lang/serde,archsem-capi/symex -- -D warnings
-cargo +1.88.0 check --locked --target wasm32-unknown-unknown -p architectura-core -p architectura \
+cargo +1.100.0 fmt --all -- --check
+cargo +1.100.0 test --locked
+cargo +1.100.0 test --locked --workspace --features architectura/full,architectura-core/serde,architectura-lang/serde,archsem-capi/symex
+cargo +1.100.0 clippy --locked --workspace --all-targets --features architectura/full,architectura-core/serde,architectura-lang/serde,archsem-capi/symex -- -D warnings
+cargo +1.100.0 check --locked --target wasm32-unknown-unknown -p architectura-core -p architectura \
   --features architectura-core/serde,architectura/ir,architectura/simplify,architectura/record,architectura/reference,architectura/symex,architectura/x86-semantics,architectura/arm64-semantics,architectura/serde
 ```
 
@@ -44,4 +44,4 @@ LLVM 21 (`architectura --features llvm`), Lean 4 (`formal/`), CMake (`archsem-ca
 
 - All external contributors must accept the [Valeria Labs Contributor License Agreement](CLA.md) before a pull request can be merged. The CLA is an Apache-style **license grant** (you keep copyright in your contribution while granting Valeria Labs perpetual open-source and commercial licensing and patent rights). Signify agreement by checking the CLA box in the pull request template or commenting `I have read the CLA Document and I hereby sign the CLA` on the pull request; the automated `CLA` workflow verifies this check on every PR.
 - Participation in this project is governed by our [Code of Conduct](CODE_OF_CONDUCT.md).
-- Outbound repository distributions remain licensed under the [MIT License](LICENSE) (with `architectura`'s and `archsem-capi`'s opt-in `symex` solver dependency disabled by default).
+- Outbound repository distributions and all workspace dependencies (including `bitwright`) are licensed under the [MIT License](LICENSE) (with `evm-disassembler` licensed under `MIT OR Apache-2.0`).

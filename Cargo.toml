@@ -24,8 +24,7 @@ members = [
 exclude = ["editors", "fuzz", "playground"]
 
 # A bare `cargo build` / `cargo check` operates on default-members only:
-# pure-MIT, environment-independent crates without external decoders, LLVM, or
-# solver dependencies.
+# pure-MIT, environment-independent crates without external decoders or LLVM.
 default-members = [
     "architectura-core",
     "architectura-lang",
@@ -35,18 +34,18 @@ default-members = [
 [workspace.package]
 edition = "2024"
 license = "MIT"
-rust-version = "1.88"
+rust-version = "1.100"
 repository = "https://github.com/valeria-org/architectura"
 keywords = ["semantics", "binary-analysis", "lifting", "emulation"]
 categories = ["development-tools", "emulators"]
 publish = ["crates-io"]
 
 [workspace.dependencies]
-architectura-core = { version = "0.1.0", path = "architectura-core" }
-architectura-lang = { version = "0.1.0", path = "architectura-lang" }
-architectura = { version = "0.1.0", path = "architectura" }
-archsem-examples = { version = "0.1.0", path = "archsem-examples" }
-bitwright = { version = "0.11", default-features = false, features = ["mba", "eqsat"] }
+architectura-core = { version = "0.1.1", path = "architectura-core" }
+architectura-lang = { version = "0.1.1", path = "architectura-lang" }
+architectura = { version = "0.1.1", path = "architectura" }
+archsem-examples = { version = "0.1.1", path = "archsem-examples" }
+bitwright = { version = "0.32.36", default-features = false, features = ["mba", "eqsat"] }
 fwasm = { package = "fWASM", version = "0.1.1" }
 flua = { package = "fLUA", version = "0.1", features = ["std"] }
 cildec = "0.1"

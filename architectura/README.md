@@ -14,7 +14,7 @@ architectura = { version = "0.1", features = ["x86", "arm64"] }
 
 ### Cargo Features
 
-- **Default (`ir`, `simplify`, `record`, `reference`):** Target-neutral RTL/SSA IR, integer/known-bits simplification, deterministic action recording, and concrete reference evaluation (`wasm32`-compatible, zero decoder dependencies).
+- **Default (`ir`, `simplify`, `record`, `reference`, `symex`):** Target-neutral RTL/SSA IR, integer/known-bits simplification, deterministic action recording, concrete reference evaluation, and bounded symbolic & concolic execution (`bitwright`; `wasm32`-compatible, zero decoder dependencies).
 - **Native ISAs:**
   - `x86` — x86 / x86-64 semantics + `iced-x86` decoder (`x86-semantics` for decoder-free tables)
   - `arm64` — AArch64 / SVE / SME semantics + `fARM64` decoder (`arm64-semantics` for decoder-free tables; `arm64-guest` for `reference` guest state)
@@ -25,11 +25,11 @@ architectura = { version = "0.1", features = ["x86", "arm64"] }
   - `lua` / `lua-runtime` — PUC-Rio Lua 5.1–5.4 & LuaJIT 2.1 (`fLUA`)
   - `python` — CPython 3.11.9 wordcode
 - **Optional Backends & Serialization:**
-  - `symex` — Bounded symbolic & concolic execution (`bitwright`)
+  - `transform-check` — Translation-validation helpers for IR and function rewrites (over `symex`)
   - `llvm` — LLVM 21 IR backend (`llvm-sys`)
   - `serde` — JSON / RON serialization across core, record, and symex artifacts
   - `full` — Enables all pure-Rust modules, ISAs/VMs, `symex`, and `serde`
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT License](LICENSE). All workspace crates and dependencies—including `bitwright`—are MIT-licensed (`evm-disassembler` is `MIT OR Apache-2.0`).

@@ -27,8 +27,8 @@ jobs:
           path: architectura
       - name: Install the MSRV toolchain
         run: |
-          rustup toolchain install 1.88.0 --profile minimal --component rustfmt
-          rustup default 1.88.0
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt
+          rustup default 1.100.0
       - name: Check formatting
         working-directory: architectura
         run: cargo fmt --all -- --check
@@ -69,8 +69,8 @@ jobs:
           path: architectura
       - name: Install the MSRV toolchain
         run: |
-          rustup toolchain install 1.88.0 --profile minimal
-          rustup default 1.88.0
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
       - name: Test default workspace members
         working-directory: architectura
         run: cargo test --locked
@@ -89,9 +89,9 @@ jobs:
           path: architectura
       - name: Install the MSRV toolchain and WASM target
         run: |
-          rustup toolchain install 1.88.0 --profile minimal
-          rustup target add --toolchain 1.88.0 ${{ matrix.target }}
-          rustup default 1.88.0
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup target add --toolchain 1.100.0 ${{ matrix.target }}
+          rustup default 1.100.0
       - name: Check portable crates with all supported features
         working-directory: architectura
         run: >-
@@ -133,8 +133,8 @@ jobs:
           path: architectura
       - name: Install the MSRV toolchain
         run: |
-          rustup toolchain install 1.88.0 --profile minimal
-          rustup default 1.88.0
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
       - name: Run ${{ matrix.name }}
         working-directory: architectura
         run: ${{ matrix.command }}
@@ -149,8 +149,8 @@ jobs:
           path: architectura
       - name: Install the MSRV toolchain
         run: |
-          rustup toolchain install 1.88.0 --profile minimal --component clippy
-          rustup default 1.88.0
+          rustup toolchain install 1.100.0 --profile minimal --component clippy
+          rustup default 1.100.0
       - name: Lint every environment-independent target
         working-directory: architectura
         run: >-
@@ -169,8 +169,8 @@ jobs:
             flags: -DARCHSEM_SHARED=OFF
           - name: shared
             flags: -DARCHSEM_SHARED=ON
-          - name: static + symex
-            flags: -DARCHSEM_SHARED=OFF -DARCHSEM_SYMEX=ON
+          - name: static (no symex)
+            flags: -DARCHSEM_SHARED=OFF -DARCHSEM_SYMEX=OFF
     steps:
       - name: Check out architectura
         uses: actions/checkout@v6
@@ -178,8 +178,8 @@ jobs:
           path: architectura
       - name: Install the MSRV toolchain
         run: |
-          rustup toolchain install 1.88.0 --profile minimal
-          rustup default 1.88.0
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
       - name: Configure
         working-directory: architectura
         run: cmake -S archsem-capi -B build/capi ${{ matrix.flags }}
@@ -200,8 +200,8 @@ jobs:
           path: architectura
       - name: Install the MSRV toolchain
         run: |
-          rustup toolchain install 1.88.0 --profile minimal --component clippy
-          rustup default 1.88.0
+          rustup toolchain install 1.100.0 --profile minimal --component clippy
+          rustup default 1.100.0
       - name: Compile every fuzz target and feature combination
         working-directory: architectura
         run: >-
@@ -223,8 +223,8 @@ jobs:
           path: architectura
       - name: Install the MSRV toolchain
         run: |
-          rustup toolchain install 1.88.0 --profile minimal
-          rustup default 1.88.0
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
       - name: Check deterministic performance contracts
         working-directory: architectura
         run: >-
@@ -243,8 +243,8 @@ jobs:
           path: architectura
       - name: Install the MSRV toolchain
         run: |
-          rustup toolchain install 1.88.0 --profile minimal
-          rustup default 1.88.0
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
       - name: Build environment-independent documentation
         working-directory: architectura
         run: >-
@@ -285,8 +285,8 @@ jobs:
           path: architectura
       - name: Install the MSRV toolchain
         run: |
-          rustup toolchain install 1.88.0 --profile minimal --component clippy
-          rustup default 1.88.0
+          rustup toolchain install 1.100.0 --profile minimal --component clippy
+          rustup default 1.100.0
       - name: Install LLVM 21
         run: |
           wget --quiet https://apt.llvm.org/llvm.sh

@@ -69,7 +69,7 @@ cargo bench --locked -p archsem-benchmarks --bench semantics_pipeline
 
 ## Staged `crates.io` Release Procedure
 
-### Pre-Release Verification Gates (Rust 1.88)
+### Pre-Release Verification Gates (Rust 1.100)
 
 ```bash
 cargo fmt --all -- --check

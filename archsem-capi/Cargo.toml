@@ -1,6 +1,6 @@
 [package]
 name = "archsem-capi"
-version = "0.1.0"
+version = "0.1.1"
 description = "C ABI and header-only C++ wrapper for Architectura"
 edition.workspace = true
 license.workspace = true
@@ -34,7 +34,7 @@ farm64.workspace = true
 serde_json.workspace = true
 
 [features]
-default = []
+default = ["symex"]
 symex = ["architectura/symex"]
 
 [dev-dependencies]

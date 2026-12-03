@@ -55,7 +55,4 @@ Architectura adopts the Remill/Anvill split between instruction semantics and pr
 
 ## License
 
-Architectura is open-source software licensed under the **MIT License** (`Copyright (c) 2026 valeria-org`).
-
-> [!NOTE]
-> Enabling the optional `symex` feature in `architectura` (or `symex` / `ARCHSEM_SYMEX=ON` in `archsem-capi`) links `bitwright`, which is licensed under **PolyForm-Noncommercial-1.0.0** (free for noncommercial use; commercial use requires a license from its licensor). Every workspace crate and default build is pure MIT.
+Architectura is open-source software licensed under the **MIT License** (`Copyright (c) 2026 valeria-org`). Every workspace crate and dependency—including `bitwright`—is MIT-licensed (with `evm-disassembler` dual-licensed under `MIT OR Apache-2.0`).

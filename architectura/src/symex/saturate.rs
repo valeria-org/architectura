@@ -447,13 +447,27 @@ mod tests {
         let xy1 = arena.binary(BinOp::Mul, x, y1).unwrap();
         let xy = arena.binary(BinOp::Mul, x, y).unwrap();
         let cancel = arena.binary(BinOp::Sub, xy1, xy).unwrap();
-        let simplified = arena.simplify(cancel).unwrap();
-        assert_ne!(simplified, x, "the rewrite engine does not expand");
-        assert_eq!(arena.saturate(simplified).unwrap(), x);
+        assert_ne!(cancel, x);
+        assert_eq!(arena.saturate(cancel).unwrap(), x);
+        // Non-adjacent bitwise factoring across associativity:
+        // ((x & y) | z) | (x & w) -> (x & (y | w)) | z (4 ops -> 3 ops).
+        let w_sym = arena.named_symbol("w", 32).unwrap();
+        let xy_and = arena.binary(BinOp::And, x, y).unwrap();
+        let xw_and = arena.binary(BinOp::And, x, w_sym).unwrap();
+        let left_or = arena.binary(BinOp::Or, xy_and, z).unwrap();
+        let non_adj = arena.binary(BinOp::Or, left_or, xw_and).unwrap();
+        let simp_non_adj = arena.simplify(non_adj).unwrap();
+        let yw_or = arena.binary(BinOp::Or, y, w_sym).unwrap();
+        let x_yw = arena.binary(BinOp::And, x, yw_or).unwrap();
+        let expected_or = arena.binary(BinOp::Or, x_yw, z).unwrap();
+        let sat_non_adj = arena.saturate(simp_non_adj).unwrap();
+        assert!(
+            sat_non_adj == expected_or || sat_non_adj == arena.binary(BinOp::Or, z, x_yw).unwrap(),
+            "saturation factors non-adjacent bitwise terms"
+        );
         // Factoring: x * y + x * z is x * (y + z).
         let xz = arena.binary(BinOp::Mul, x, z).unwrap();
         let spread = arena.binary(BinOp::Add, xy, xz).unwrap();
-        assert_eq!(arena.simplify(spread).unwrap(), spread);
         let factored = arena.saturate(spread).unwrap();
         let yz = arena.binary(BinOp::Add, y, z).unwrap();
         assert_eq!(factored, arena.binary(BinOp::Mul, x, yz).unwrap());

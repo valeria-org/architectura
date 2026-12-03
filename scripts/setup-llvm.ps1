@@ -203,5 +203,5 @@ param(
     Write-Host "  $prefixVar = $root"
     if ($shimNeeded) { Write-Host "  LIB          += $ShimDir" }
     Write-Host ''
-    Write-Host 'Ready in this session:  cargo +1.88.0 test --locked -p architectura --features llvm,x86,arm64 --test llvm_shared_conformance'
+    Write-Host 'Ready in this session:  cargo test --locked -p architectura --features llvm,x86,arm64 --test llvm_shared_conformance'
 }
