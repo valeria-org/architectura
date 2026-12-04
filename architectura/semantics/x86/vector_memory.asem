@@ -1,6 +1,7 @@
 language asem 1.0;
 module x86.vector_memory;
 import "avx_compress_expand.asem";
+import "choices.asem";
 
 // VSIB gathers and scatters.  The frontend exposes the decoder's existing
 // memory decomposition directly: memory_base/memory_index lower to the core
@@ -16,6 +17,28 @@ import "avx_compress_expand.asem";
 // Narrowing the index before scaling gives the same address, because the scale
 // is a power of two and the sum is taken modulo the address width.
 
+// Intel SDM Vol. 2C initializes the AVX2 mask by extending each element's sign.
+// Coffee Lake publishes the expanded mask across the VEX vector length
+// before the first load. With VEX.L=1 and a qword index, a dword-data gather
+// names an XMM mask but normalizes the entire YMM mask on a fault. QEMU TCG
+// retains the original mask elements an early fault leaves pending.
+fragment initialize_vex_mask(elem_bits: const, mask_lanes: const) -> (working_mask) {
+    let normalize = choose VEX_GATHER_NORMALIZES_MASK;
+    let mask = read decoded operand 2 parent bits<512>;
+    let normalized = const 0 : bits<512>;
+    let sign_bit = const sub(elem_bits, 1) : bits<elem_bits>;
+    static for lane in 0 .. mask_lanes {
+        let element = vec_extract(mask, lane) : bits<elem_bits>;
+        let extended_sign = binop ashr(element, sign_bit) : bits<elem_bits>;
+        let normalized = vec_insert(normalized, extended_sign, lane);
+    }
+    when normalize {
+        write decoded operand 2 <- normalized : bits<512> parent bits<512> zero_extend;
+    }
+    commit;
+    let working_mask = select(normalize, normalized, mask);
+}
+
 template gather(index_bits: width, elem_bits: width, log2_lanes: width) {
     static if operand_count >= 3 {
         transaction progressive;
@@ -23,7 +46,7 @@ template gather(index_bits: width, elem_bits: width, log2_lanes: width) {
         let base = memory_base operand 1;
         let index = memory_index operand 1;
         let old_destination = read operand 0 : bits<operand_width(0)>;
-        let mask = read operand 2 : bits<operand_width(0)>;
+        expand initialize_vex_mask(elem_bits, shr(operand_width(2), log2_lanes)) -> (mask);
         // SDM: elements not gathered retain their previous values.  The per-lane
         // `commit` publishes `result`, so seeding it with zero would write zeros
         // into every lane a fault stopped the gather short of.  The EVEX arms
@@ -47,9 +70,11 @@ template gather(index_bits: width, elem_bits: width, log2_lanes: width) {
             let result = vec_insert(result, selected, lane);
             write operand 0 <- result;
             let mask = vec_insert(mask, zero, lane);
-            write operand 2 <- mask;
+            write decoded operand 2 <- mask : bits<512> parent bits<512> zero_extend;
             commit;
         }
+        let completion_zero = const 0 : bits<512>;
+        write decoded operand 2 <- completion_zero : bits<512> parent bits<512> zero_extend;
         finish fallthrough;
     } else {
         transaction progressive;
@@ -102,7 +127,7 @@ template gather_asym(index_bits: width, elem_bits: width) {
         let base = memory_base operand 1;
         let index = memory_index operand 1;
         let old_destination = read operand 0 : bits<operand_width(0)>;
-        let mask = read operand 2 : bits<operand_width(0)>;
+        expand initialize_vex_mask(elem_bits, shr(mem_index_width(1), 5)) -> (mask);
         // SDM: elements not gathered retain their previous values.  The per-lane
         // `commit` publishes `result`, so seeding it with zero would write zeros
         // into every lane a fault stopped the gather short of.  The EVEX arms
@@ -126,7 +151,7 @@ template gather_asym(index_bits: width, elem_bits: width) {
             let result = vec_insert(result, selected, lane);
             write operand 0 <- result;
             let mask = vec_insert(mask, zero, lane);
-            write operand 2 <- mask;
+            write decoded operand 2 <- mask : bits<512> parent bits<512> zero_extend;
             commit;
         }
         // An asymmetric gather has fewer index lanes than the destination/mask
@@ -141,8 +166,8 @@ template gather_asym(index_bits: width, elem_bits: width) {
         let gathered = trunc(result) : bits<mul(shr(mem_index_width(1), 6), elem_bits)>;
         let result = zext(gathered) : bits<operand_width(0)>;
         write operand 0 <- result;
-        let completion_zero = const 0 : bits<operand_width(0)>;
-        write operand 2 <- completion_zero;
+        let completion_zero = const 0 : bits<512>;
+        write decoded operand 2 <- completion_zero : bits<512> parent bits<512> zero_extend;
         finish fallthrough;
     } else {
         transaction progressive;
@@ -291,6 +316,7 @@ form VGATHERDPS_XMM_VM32X_XMM for VGATHERDPS {
     operand 1 read mem any : bits<32>;
     operand 2 read_write reg vector : bits<128>;
     vsib operand 1 index bits<32> vector bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form VGATHERDPS_YMM_VM32Y_YMM for VGATHERDPS {
     decoder "VEX_Vgatherdps_ymm_vm32y_ymm";
@@ -302,6 +328,7 @@ form VGATHERDPS_YMM_VM32Y_YMM for VGATHERDPS {
     operand 1 read mem any : bits<32>;
     operand 2 read_write reg vector : bits<256>;
     vsib operand 1 index bits<32> vector bits<256>;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form VGATHERDPD_XMM_VM32X_XMM for VGATHERDPD {
     decoder "VEX_Vgatherdpd_xmm_vm32x_xmm";
@@ -313,6 +340,7 @@ form VGATHERDPD_XMM_VM32X_XMM for VGATHERDPD {
     operand 1 read mem any : bits<64>;
     operand 2 read_write reg vector : bits<128>;
     vsib operand 1 index bits<32> vector bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form VGATHERDPD_YMM_VM32X_YMM for VGATHERDPD {
     decoder "VEX_Vgatherdpd_ymm_vm32x_ymm";
@@ -323,7 +351,8 @@ form VGATHERDPD_YMM_VM32X_YMM for VGATHERDPD {
     operand 0 read_write reg vector : bits<256>;
     operand 1 read mem any : bits<64>;
     operand 2 read_write reg vector : bits<256>;
-    vsib operand 1 index bits<32> vector bits<256>;
+    vsib operand 1 index bits<32> vector bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form VGATHERQPD_XMM_VM64X_XMM for VGATHERQPD {
     decoder "VEX_Vgatherqpd_xmm_vm64x_xmm";
@@ -335,6 +364,7 @@ form VGATHERQPD_XMM_VM64X_XMM for VGATHERQPD {
     operand 1 read mem any : bits<64>;
     operand 2 read_write reg vector : bits<128>;
     vsib operand 1 index bits<64> vector bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form VGATHERQPD_YMM_VM64Y_YMM for VGATHERQPD {
     decoder "VEX_Vgatherqpd_ymm_vm64y_ymm";
@@ -346,6 +376,7 @@ form VGATHERQPD_YMM_VM64Y_YMM for VGATHERQPD {
     operand 1 read mem any : bits<64>;
     operand 2 read_write reg vector : bits<256>;
     vsib operand 1 index bits<64> vector bits<256>;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form VGATHERQPS_XMM_VM64X_XMM for VGATHERQPS {
     decoder "VEX_Vgatherqps_xmm_vm64x_xmm";
@@ -357,6 +388,7 @@ form VGATHERQPS_XMM_VM64X_XMM for VGATHERQPS {
     operand 1 read mem any : bits<32>;
     operand 2 read_write reg vector : bits<128>;
     vsib operand 1 index bits<64> vector bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form VGATHERQPS_XMM_VM64Y_XMM for VGATHERQPS {
     decoder "VEX_Vgatherqps_xmm_vm64y_xmm";
@@ -368,6 +400,7 @@ form VGATHERQPS_XMM_VM64Y_XMM for VGATHERQPS {
     operand 1 read mem any : bits<32>;
     operand 2 read_write reg vector : bits<128>;
     vsib operand 1 index bits<64> vector bits<256>;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form VPGATHERDD_XMM_VM32X_XMM for VPGATHERDD {
     decoder "VEX_Vpgatherdd_xmm_vm32x_xmm";
@@ -379,6 +412,7 @@ form VPGATHERDD_XMM_VM32X_XMM for VPGATHERDD {
     operand 1 read mem any : bits<32>;
     operand 2 read_write reg vector : bits<128>;
     vsib operand 1 index bits<32> vector bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form VPGATHERDD_YMM_VM32Y_YMM for VPGATHERDD {
     decoder "VEX_Vpgatherdd_ymm_vm32y_ymm";
@@ -390,6 +424,7 @@ form VPGATHERDD_YMM_VM32Y_YMM for VPGATHERDD {
     operand 1 read mem any : bits<32>;
     operand 2 read_write reg vector : bits<256>;
     vsib operand 1 index bits<32> vector bits<256>;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form VPGATHERDQ_XMM_VM32X_XMM for VPGATHERDQ {
     decoder "VEX_Vpgatherdq_xmm_vm32x_xmm";
@@ -401,6 +436,7 @@ form VPGATHERDQ_XMM_VM32X_XMM for VPGATHERDQ {
     operand 1 read mem any : bits<64>;
     operand 2 read_write reg vector : bits<128>;
     vsib operand 1 index bits<32> vector bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form VPGATHERDQ_YMM_VM32X_YMM for VPGATHERDQ {
     decoder "VEX_Vpgatherdq_ymm_vm32x_ymm";
@@ -411,7 +447,8 @@ form VPGATHERDQ_YMM_VM32X_YMM for VPGATHERDQ {
     operand 0 read_write reg vector : bits<256>;
     operand 1 read mem any : bits<64>;
     operand 2 read_write reg vector : bits<256>;
-    vsib operand 1 index bits<32> vector bits<256>;
+    vsib operand 1 index bits<32> vector bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form VPGATHERQD_XMM_VM64X_XMM for VPGATHERQD {
     decoder "VEX_Vpgatherqd_xmm_vm64x_xmm";
@@ -423,6 +460,7 @@ form VPGATHERQD_XMM_VM64X_XMM for VPGATHERQD {
     operand 1 read mem any : bits<32>;
     operand 2 read_write reg vector : bits<128>;
     vsib operand 1 index bits<64> vector bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form VPGATHERQD_XMM_VM64Y_XMM for VPGATHERQD {
     decoder "VEX_Vpgatherqd_xmm_vm64y_xmm";
@@ -434,6 +472,7 @@ form VPGATHERQD_XMM_VM64Y_XMM for VPGATHERQD {
     operand 1 read mem any : bits<32>;
     operand 2 read_write reg vector : bits<128>;
     vsib operand 1 index bits<64> vector bits<256>;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form VPGATHERQQ_XMM_VM64X_XMM for VPGATHERQQ {
     decoder "VEX_Vpgatherqq_xmm_vm64x_xmm";
@@ -445,6 +484,7 @@ form VPGATHERQQ_XMM_VM64X_XMM for VPGATHERQQ {
     operand 1 read mem any : bits<64>;
     operand 2 read_write reg vector : bits<128>;
     vsib operand 1 index bits<64> vector bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form VPGATHERQQ_YMM_VM64Y_YMM for VPGATHERQQ {
     decoder "VEX_Vpgatherqq_ymm_vm64y_ymm";
@@ -456,6 +496,7 @@ form VPGATHERQQ_YMM_VM64Y_YMM for VPGATHERQQ {
     operand 1 read mem any : bits<64>;
     operand 2 read_write reg vector : bits<256>;
     vsib operand 1 index bits<64> vector bits<256>;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 
 // ── EVEX gathers/scatters (mandatory non-zero {k1}, no {z}) and compress/expand ──

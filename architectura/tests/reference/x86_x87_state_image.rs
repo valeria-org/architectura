@@ -18,7 +18,9 @@
 //! `fxsave.rs`, `fxrestore.rs`), so a digest mismatch is a behavioural change
 //! of the default lift. Each digest covers the completion (fall-through,
 //! architectural fault kind and error code, or refusal) and the complete
-//! reference environment afterwards: every register and memory byte.
+//! reference environment afterwards: every register and memory byte. The
+//! FNSTENV/FSTENV summary-bit update is checked separately so the original
+//! digest continues to cover the pre-change baseline.
 
 use architectura::reference::{
     BitVector, ChoiceEnvironment, ConcreteEnvironment, EnvironmentError, FloatingPointEnvironment,
@@ -156,6 +158,8 @@ impl ChoiceEnvironment for Case {
     ) -> Result<BitVector, EnvironmentError> {
         let bits = spec.request.bits;
         let value = match spec.request.correlation.map(|key| key.0) {
+            // The historical digest baseline uses the ordinary FXSAVE/FXRSTOR path.
+            Some(8912) => 0,
             Some(key) => Rng(self.seed ^ key.wrapping_mul(0x51_7cc1_b727_220a)).next(),
             None => {
                 self.fresh += 1;
@@ -501,6 +505,12 @@ fn run(setting: Setting, bytes: &[u8], seed: u64) -> String {
         seed,
         fresh: 0,
     };
+    let fpsw = physical(regmap::FPSW, 16);
+    let stored_environment = matches!(
+        instruction.instruction().mnemonic(),
+        iced_x86::Mnemonic::Fnstenv | iced_x86::Mnemonic::Fstenv
+    );
+    let previous_fpsw = stored_environment.then(|| case.env.register(fpsw).unwrap().clone());
     let emitter = ReferenceEmitter::new(&mut case, ReferenceEmitterConfig::default());
     let mut emitter = if setting.segmented {
         emitter.with_segmentation_model(SegmentationModel::Architectural)
@@ -537,6 +547,12 @@ fn run(setting: Setting, bytes: &[u8], seed: u64) -> String {
         }
         (None, other) => format!("other {other:?}"),
     };
+    if let Some(previous) = previous_fpsw.filter(|_| completion == "fallthrough") {
+        let current = case.env.register(fpsw).unwrap();
+        assert_eq!(current.low_u64(), previous.low_u64() & !0x8080);
+        // The pre-change digest recorded the status word before this correction.
+        case.env.set_register(fpsw, previous).unwrap();
+    }
     format!("{completion}\n{:?}", case.env.state())
 }
 

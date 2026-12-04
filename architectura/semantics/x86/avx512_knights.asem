@@ -35,9 +35,9 @@ fragment load_register_block(any_active: value) -> (block0, block1, block2, bloc
 // exactly an FMA with the register operand negated.  Unselected lanes compute
 // nothing and raise nothing, so each lane's status is gated by its mask bit
 // before it reaches MXCSR; `{k1}{z}` then merges or zeroes them.  Exceptions
-// are taken sequentially (step 1's before step 2's): the sticky status is the
-// union either way, and unmasked #XM delivery is the fault facet this unit,
-// like every MXCSR-folding program, leaves to the residual.
+// are taken sequentially (step 1's before step 2's). This template currently
+// unions their status and omits unmasked #XM delivery and explicit per-step
+// DAZ/FTZ. Those are known gaps for an enabled AVX512_4FMAPS implementation.
 template fma4_packed(negate: width) {
     let destination = read operand 0 : bits<512>;
     let mask = read write_mask : bits<64>;

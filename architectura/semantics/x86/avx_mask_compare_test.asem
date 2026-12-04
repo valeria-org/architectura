@@ -6,6 +6,10 @@ module x86.avx_mask_compare_test;
 // reads use the source operand width, each lane contributes one bit to a
 // zeroed 64-bit accumulator, the destination write mask is read explicitly,
 // and the final value is written to the opmask destination.
+//
+// Disabled lanes clear their destination bits even though EVEX.z is reserved
+// for these opmask destinations. Intel SDM Vol. 2 lists these memory source
+// forms as E4 or E4.nb, so memory accesses follow the decoded writemask.
 
 template vpcmp_signed(elem_bits: width, log2_lanes: width) {
     let lhs = read operand 1 : bits<operand_width(1)>;
@@ -198,6 +202,7 @@ form VPTESTMB_KR_K1_XMM_XMMM128 for VPTESTMB {
     operand 0 write reg mask : bits<64>;
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form VPTESTMB_KR_K1_YMM_YMMM256 for VPTESTMB {
@@ -209,6 +214,7 @@ form VPTESTMB_KR_K1_YMM_YMMM256 for VPTESTMB {
     operand 0 write reg mask : bits<64>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form VPTESTMB_KR_K1_ZMM_ZMMM512 for VPTESTMB {
@@ -220,6 +226,7 @@ form VPTESTMB_KR_K1_ZMM_ZMMM512 for VPTESTMB {
     operand 0 write reg mask : bits<64>;
     operand 1 read reg vector : bits<512>;
     operand 2 read rm vector : bits<512>;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form VPTESTMW_KR_K1_XMM_XMMM128 for VPTESTMW {
@@ -231,6 +238,7 @@ form VPTESTMW_KR_K1_XMM_XMMM128 for VPTESTMW {
     operand 0 write reg mask : bits<64>;
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form VPTESTMW_KR_K1_YMM_YMMM256 for VPTESTMW {
@@ -242,6 +250,7 @@ form VPTESTMW_KR_K1_YMM_YMMM256 for VPTESTMW {
     operand 0 write reg mask : bits<64>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form VPTESTMW_KR_K1_ZMM_ZMMM512 for VPTESTMW {
@@ -253,6 +262,7 @@ form VPTESTMW_KR_K1_ZMM_ZMMM512 for VPTESTMW {
     operand 0 write reg mask : bits<64>;
     operand 1 read reg vector : bits<512>;
     operand 2 read rm vector : bits<512>;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form VPTESTMD_KR_K1_XMM_XMMM128 for VPTESTMD {
@@ -266,6 +276,7 @@ form VPTESTMD_KR_K1_XMM_XMMM128 for VPTESTMD {
     operand 2 read rm vector : bits<128>;
     alternative operand 2 mem any : bits<32>;
     evex_b broadcast operand 2 bits<32> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form VPTESTMD_KR_K1_YMM_YMMM256 for VPTESTMD {
@@ -279,6 +290,7 @@ form VPTESTMD_KR_K1_YMM_YMMM256 for VPTESTMD {
     operand 2 read rm vector : bits<256>;
     alternative operand 2 mem any : bits<32>;
     evex_b broadcast operand 2 bits<32> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form VPTESTMD_KR_K1_ZMM_ZMMM512 for VPTESTMD {
@@ -292,6 +304,7 @@ form VPTESTMD_KR_K1_ZMM_ZMMM512 for VPTESTMD {
     operand 2 read rm vector : bits<512>;
     alternative operand 2 mem any : bits<32>;
     evex_b broadcast operand 2 bits<32> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form VPTESTMQ_KR_K1_XMM_XMMM128 for VPTESTMQ {
@@ -305,6 +318,7 @@ form VPTESTMQ_KR_K1_XMM_XMMM128 for VPTESTMQ {
     operand 2 read rm vector : bits<128>;
     alternative operand 2 mem any : bits<64>;
     evex_b broadcast operand 2 bits<64> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form VPTESTMQ_KR_K1_YMM_YMMM256 for VPTESTMQ {
@@ -318,6 +332,7 @@ form VPTESTMQ_KR_K1_YMM_YMMM256 for VPTESTMQ {
     operand 2 read rm vector : bits<256>;
     alternative operand 2 mem any : bits<64>;
     evex_b broadcast operand 2 bits<64> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form VPTESTMQ_KR_K1_ZMM_ZMMM512 for VPTESTMQ {
@@ -331,6 +346,7 @@ form VPTESTMQ_KR_K1_ZMM_ZMMM512 for VPTESTMQ {
     operand 2 read rm vector : bits<512>;
     alternative operand 2 mem any : bits<64>;
     evex_b broadcast operand 2 bits<64> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 
@@ -343,6 +359,7 @@ form VPTESTNMB_KR_K1_XMM_XMMM128 for VPTESTNMB {
     operand 0 write reg mask : bits<64>;
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form VPTESTNMB_KR_K1_YMM_YMMM256 for VPTESTNMB {
@@ -354,6 +371,7 @@ form VPTESTNMB_KR_K1_YMM_YMMM256 for VPTESTNMB {
     operand 0 write reg mask : bits<64>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form VPTESTNMB_KR_K1_ZMM_ZMMM512 for VPTESTNMB {
@@ -365,6 +383,7 @@ form VPTESTNMB_KR_K1_ZMM_ZMMM512 for VPTESTNMB {
     operand 0 write reg mask : bits<64>;
     operand 1 read reg vector : bits<512>;
     operand 2 read rm vector : bits<512>;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form VPTESTNMW_KR_K1_XMM_XMMM128 for VPTESTNMW {
@@ -376,6 +395,7 @@ form VPTESTNMW_KR_K1_XMM_XMMM128 for VPTESTNMW {
     operand 0 write reg mask : bits<64>;
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form VPTESTNMW_KR_K1_YMM_YMMM256 for VPTESTNMW {
@@ -387,6 +407,7 @@ form VPTESTNMW_KR_K1_YMM_YMMM256 for VPTESTNMW {
     operand 0 write reg mask : bits<64>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form VPTESTNMW_KR_K1_ZMM_ZMMM512 for VPTESTNMW {
@@ -398,6 +419,7 @@ form VPTESTNMW_KR_K1_ZMM_ZMMM512 for VPTESTNMW {
     operand 0 write reg mask : bits<64>;
     operand 1 read reg vector : bits<512>;
     operand 2 read rm vector : bits<512>;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form VPTESTNMD_KR_K1_XMM_XMMM128 for VPTESTNMD {
@@ -411,6 +433,7 @@ form VPTESTNMD_KR_K1_XMM_XMMM128 for VPTESTNMD {
     operand 2 read rm vector : bits<128>;
     alternative operand 2 mem any : bits<32>;
     evex_b broadcast operand 2 bits<32> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form VPTESTNMD_KR_K1_YMM_YMMM256 for VPTESTNMD {
@@ -424,6 +447,7 @@ form VPTESTNMD_KR_K1_YMM_YMMM256 for VPTESTNMD {
     operand 2 read rm vector : bits<256>;
     alternative operand 2 mem any : bits<32>;
     evex_b broadcast operand 2 bits<32> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form VPTESTNMD_KR_K1_ZMM_ZMMM512 for VPTESTNMD {
@@ -437,6 +461,7 @@ form VPTESTNMD_KR_K1_ZMM_ZMMM512 for VPTESTNMD {
     operand 2 read rm vector : bits<512>;
     alternative operand 2 mem any : bits<32>;
     evex_b broadcast operand 2 bits<32> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form VPTESTNMQ_KR_K1_XMM_XMMM128 for VPTESTNMQ {
@@ -450,6 +475,7 @@ form VPTESTNMQ_KR_K1_XMM_XMMM128 for VPTESTNMQ {
     operand 2 read rm vector : bits<128>;
     alternative operand 2 mem any : bits<64>;
     evex_b broadcast operand 2 bits<64> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form VPTESTNMQ_KR_K1_YMM_YMMM256 for VPTESTNMQ {
@@ -463,6 +489,7 @@ form VPTESTNMQ_KR_K1_YMM_YMMM256 for VPTESTNMQ {
     operand 2 read rm vector : bits<256>;
     alternative operand 2 mem any : bits<64>;
     evex_b broadcast operand 2 bits<64> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form VPTESTNMQ_KR_K1_ZMM_ZMMM512 for VPTESTNMQ {
@@ -476,6 +503,7 @@ form VPTESTNMQ_KR_K1_ZMM_ZMMM512 for VPTESTNMQ {
     operand 2 read rm vector : bits<512>;
     alternative operand 2 mem any : bits<64>;
     evex_b broadcast operand 2 bits<64> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form EVEX_VPCMPUD_KR_K1_XMM_XMMM128B32_IMM8 for VPCMPUD {
@@ -490,6 +518,7 @@ form EVEX_VPCMPUD_KR_K1_XMM_XMMM128B32_IMM8 for VPCMPUD {
     alternative operand 2 mem any : bits<32>;
     operand 3 read imm any : bits<8>;
     evex_b broadcast operand 2 bits<32> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form EVEX_VPCMPUD_KR_K1_YMM_YMMM256B32_IMM8 for VPCMPUD {
@@ -504,6 +533,7 @@ form EVEX_VPCMPUD_KR_K1_YMM_YMMM256B32_IMM8 for VPCMPUD {
     alternative operand 2 mem any : bits<32>;
     operand 3 read imm any : bits<8>;
     evex_b broadcast operand 2 bits<32> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form EVEX_VPCMPUD_KR_K1_ZMM_ZMMM512B32_IMM8 for VPCMPUD {
@@ -518,6 +548,7 @@ form EVEX_VPCMPUD_KR_K1_ZMM_ZMMM512B32_IMM8 for VPCMPUD {
     alternative operand 2 mem any : bits<32>;
     operand 3 read imm any : bits<8>;
     evex_b broadcast operand 2 bits<32> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form EVEX_VPCMPUQ_KR_K1_XMM_XMMM128B64_IMM8 for VPCMPUQ {
@@ -532,6 +563,7 @@ form EVEX_VPCMPUQ_KR_K1_XMM_XMMM128B64_IMM8 for VPCMPUQ {
     alternative operand 2 mem any : bits<64>;
     operand 3 read imm any : bits<8>;
     evex_b broadcast operand 2 bits<64> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form EVEX_VPCMPUQ_KR_K1_YMM_YMMM256B64_IMM8 for VPCMPUQ {
@@ -546,6 +578,7 @@ form EVEX_VPCMPUQ_KR_K1_YMM_YMMM256B64_IMM8 for VPCMPUQ {
     alternative operand 2 mem any : bits<64>;
     operand 3 read imm any : bits<8>;
     evex_b broadcast operand 2 bits<64> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form EVEX_VPCMPUQ_KR_K1_ZMM_ZMMM512B64_IMM8 for VPCMPUQ {
@@ -560,6 +593,7 @@ form EVEX_VPCMPUQ_KR_K1_ZMM_ZMMM512B64_IMM8 for VPCMPUQ {
     alternative operand 2 mem any : bits<64>;
     operand 3 read imm any : bits<8>;
     evex_b broadcast operand 2 bits<64> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form EVEX_VPCMPD_KR_K1_XMM_XMMM128B32_IMM8 for VPCMPD {
@@ -574,6 +608,7 @@ form EVEX_VPCMPD_KR_K1_XMM_XMMM128B32_IMM8 for VPCMPD {
     alternative operand 2 mem any : bits<32>;
     operand 3 read imm any : bits<8>;
     evex_b broadcast operand 2 bits<32> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form EVEX_VPCMPD_KR_K1_YMM_YMMM256B32_IMM8 for VPCMPD {
@@ -588,6 +623,7 @@ form EVEX_VPCMPD_KR_K1_YMM_YMMM256B32_IMM8 for VPCMPD {
     alternative operand 2 mem any : bits<32>;
     operand 3 read imm any : bits<8>;
     evex_b broadcast operand 2 bits<32> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form EVEX_VPCMPD_KR_K1_ZMM_ZMMM512B32_IMM8 for VPCMPD {
@@ -602,6 +638,7 @@ form EVEX_VPCMPD_KR_K1_ZMM_ZMMM512B32_IMM8 for VPCMPD {
     alternative operand 2 mem any : bits<32>;
     operand 3 read imm any : bits<8>;
     evex_b broadcast operand 2 bits<32> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form EVEX_VPCMPQ_KR_K1_XMM_XMMM128B64_IMM8 for VPCMPQ {
@@ -616,6 +653,7 @@ form EVEX_VPCMPQ_KR_K1_XMM_XMMM128B64_IMM8 for VPCMPQ {
     alternative operand 2 mem any : bits<64>;
     operand 3 read imm any : bits<8>;
     evex_b broadcast operand 2 bits<64> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form EVEX_VPCMPQ_KR_K1_YMM_YMMM256B64_IMM8 for VPCMPQ {
@@ -630,6 +668,7 @@ form EVEX_VPCMPQ_KR_K1_YMM_YMMM256B64_IMM8 for VPCMPQ {
     alternative operand 2 mem any : bits<64>;
     operand 3 read imm any : bits<8>;
     evex_b broadcast operand 2 bits<64> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form EVEX_VPCMPQ_KR_K1_ZMM_ZMMM512B64_IMM8 for VPCMPQ {
@@ -644,6 +683,7 @@ form EVEX_VPCMPQ_KR_K1_ZMM_ZMMM512B64_IMM8 for VPCMPQ {
     alternative operand 2 mem any : bits<64>;
     operand 3 read imm any : bits<8>;
     evex_b broadcast operand 2 bits<64> optional;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form EVEX_VPCMPUB_KR_K1_XMM_XMMM128_IMM8 for VPCMPUB {
@@ -656,6 +696,7 @@ form EVEX_VPCMPUB_KR_K1_XMM_XMMM128_IMM8 for VPCMPUB {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
     operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form EVEX_VPCMPUB_KR_K1_YMM_YMMM256_IMM8 for VPCMPUB {
@@ -668,6 +709,7 @@ form EVEX_VPCMPUB_KR_K1_YMM_YMMM256_IMM8 for VPCMPUB {
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
     operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form EVEX_VPCMPUB_KR_K1_ZMM_ZMMM512_IMM8 for VPCMPUB {
@@ -680,6 +722,7 @@ form EVEX_VPCMPUB_KR_K1_ZMM_ZMMM512_IMM8 for VPCMPUB {
     operand 1 read reg vector : bits<512>;
     operand 2 read rm vector : bits<512>;
     operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form EVEX_VPCMPUW_KR_K1_XMM_XMMM128_IMM8 for VPCMPUW {
@@ -692,6 +735,7 @@ form EVEX_VPCMPUW_KR_K1_XMM_XMMM128_IMM8 for VPCMPUW {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
     operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form EVEX_VPCMPUW_KR_K1_YMM_YMMM256_IMM8 for VPCMPUW {
@@ -704,6 +748,7 @@ form EVEX_VPCMPUW_KR_K1_YMM_YMMM256_IMM8 for VPCMPUW {
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
     operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form EVEX_VPCMPUW_KR_K1_ZMM_ZMMM512_IMM8 for VPCMPUW {
@@ -716,6 +761,7 @@ form EVEX_VPCMPUW_KR_K1_ZMM_ZMMM512_IMM8 for VPCMPUW {
     operand 1 read reg vector : bits<512>;
     operand 2 read rm vector : bits<512>;
     operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form EVEX_VPCMPB_KR_K1_XMM_XMMM128_IMM8 for VPCMPB {
@@ -728,6 +774,7 @@ form EVEX_VPCMPB_KR_K1_XMM_XMMM128_IMM8 for VPCMPB {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
     operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form EVEX_VPCMPB_KR_K1_YMM_YMMM256_IMM8 for VPCMPB {
@@ -740,6 +787,7 @@ form EVEX_VPCMPB_KR_K1_YMM_YMMM256_IMM8 for VPCMPB {
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
     operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form EVEX_VPCMPB_KR_K1_ZMM_ZMMM512_IMM8 for VPCMPB {
@@ -752,6 +800,7 @@ form EVEX_VPCMPB_KR_K1_ZMM_ZMMM512_IMM8 for VPCMPB {
     operand 1 read reg vector : bits<512>;
     operand 2 read rm vector : bits<512>;
     operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form EVEX_VPCMPW_KR_K1_XMM_XMMM128_IMM8 for VPCMPW {
@@ -764,6 +813,7 @@ form EVEX_VPCMPW_KR_K1_XMM_XMMM128_IMM8 for VPCMPW {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
     operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form EVEX_VPCMPW_KR_K1_YMM_YMMM256_IMM8 for VPCMPW {
@@ -776,6 +826,7 @@ form EVEX_VPCMPW_KR_K1_YMM_YMMM256_IMM8 for VPCMPW {
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
     operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }
 form EVEX_VPCMPW_KR_K1_ZMM_ZMMM512_IMM8 for VPCMPW {
@@ -788,5 +839,6 @@ form EVEX_VPCMPW_KR_K1_ZMM_ZMMM512_IMM8 for VPCMPW {
     operand 1 read reg vector : bits<512>;
     operand 2 read rm vector : bits<512>;
     operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
     mask operand 0 : bits<64> zeroing forbidden;
 }

@@ -49,10 +49,12 @@ import "choices.asem";
 // 16-bit protected-mode environment has no FOP field: FLDENV/FRSTOR of it
 // leave FOP an unspecified choice.
 //
-// CPU/OS policy inputs: `FPU_RESTORE_SSE` (CR4.OSFXSR) says whether FXSAVE
-// stores and FXRSTOR loads MXCSR and the XMM registers; `MXCSR_MASK` is the
-// CPU's mask capability, reported by FXSAVE (bits 15:0 and AMD's MXCSR.MM,
-// bit 17) and validating the restored MXCSR (#GP). FSTENV/FSAVE and
+// CPU/OS policy inputs: `FPU_RESTORE_SSE` supplies the effective CR4.OSFXSR
+// policy for MXCSR and XMM transfers. `FXSR_FAST_XMM_SUPPRESS` also gates XMM
+// transfers at CPL 0 in 64-bit mode when AMD EFER.FFXSR is enabled. MXCSR
+// still follows the OSFXSR policy. `MXCSR_MASK` is the CPU's mask capability,
+// reported by FXSAVE (bits 15:0 and AMD's MXCSR.MM, bit 17) and used to
+// validate the restored MXCSR (#GP). FSTENV/FSAVE and
 // FLDENV/FRSTOR are waiting instructions and first deliver a pending unmasked
 // x87 exception as #MF. CPU/OS activation (#NM, #UD), segment limits under
 // the flat model and memory-fault priority remain the external fault facet.
@@ -560,8 +562,11 @@ fragment restored_real_pointers(base: value, guard: value) -> (ip, cs, opcode, d
 }
 
 // ─────────────────────── FNSTENV/FSTENV, FNSAVE/FSAVE ───────────────────────
-// FNSTENV stores the environment and then masks every x87 exception
-// (FCW |= 3Fh); FNSAVE stores the environment and ST(0)..ST(7) and then
+// FNSTENV stores the environment, masks every x87 exception (FCW |= 3Fh),
+// and clears the live ES and B summary bits. The saved status retains the
+// pre-mask summary and the live status retains its sticky exception flags.
+// QEMU TCG 11.1 stores the image without updating the live control/status.
+// FNSAVE stores the environment and ST(0)..ST(7) and then
 // reinitializes like FNINIT (FCW 037Fh, FSW 0, every tag empty, FIP/FDP, FOP
 // and their selectors 0). FSTENV/FSAVE first deliver a pending unmasked
 // exception as #MF. The stored tag word is the full form: non-empty registers
@@ -701,6 +706,9 @@ template store_environment(wide: width, registers: width, real: width, seg: widt
         let exception_masks = const 63 : bits<16>;
         let masked = binop or(cw, exception_masks) : bits<16>;
         write reg FPCW <- masked : bits<16>;
+        let no_pending = const 0 : bits<1>;
+        write field FPSW.ES <- no_pending;
+        write field FPSW.B <- no_pending;
     }
     finish fallthrough;
 }
@@ -842,6 +850,18 @@ fragment zero_field(base: value, at: const, w: width, zeroed: bits<1>) {
     store_cond(addr, zero, zeroed);
 }
 
+// AMD APM Vol. 2 §2.5.12 and Vol. 5 FXSAVE/FXRSTOR apply FFXSR in the
+// 64-bit submode. QEMU TCG also applies it in compatibility mode. The APM
+// retains the 512-byte operand and leaves fast-path page-probe details open.
+fragment fx_xmm_enabled(transfer_sse: bits<1>) -> (transfer_xmm) {
+    static if long_mode {
+        let fast_xmm_suppressed = choose FXSR_FAST_XMM_SUPPRESS;
+        let transfer_xmm = binop andnot(transfer_sse, fast_xmm_suppressed) : bits<1>;
+    } else {
+        let transfer_xmm = snapshot(transfer_sse) : bits<1>;
+    }
+}
+
 template fx_save(rex: width) @fidelity(exact, reasons(missing_fault_detail)) {
     let deprecated = choose FCS_FDS_DEPRECATED;
     let reserved = choose FXSAVE_RESERVED;
@@ -868,7 +888,8 @@ template fx_save(rex: width) @fidelity(exact, reasons(missing_fault_detail)) {
     let cpu_mask = binop and(cpu_mask, maskable) : bits<32>;
     let zero32 = const 0 : bits<32>;
     let reported = select(zero_report, zero32, cpu_mask);
-    let save_sse = read reg FPU_RESTORE_SSE : bits<1>;
+    let save_mxcsr = read reg FPU_RESTORE_SSE : bits<1>;
+    expand fx_xmm_enabled(save_mxcsr) -> (save_sse);
 
     let first = operand_guest_base operand 0 bytes(4) write : bits<guest_addr_width>;
     let alignment = const 15 : bits<guest_addr_width>;
@@ -953,9 +974,9 @@ template fx_save(rex: width) @fidelity(exact, reasons(missing_fault_detail)) {
         expand zero_field(base, 22, 16, header);
     }
     expand image_byte(base, 24) -> (at);
-    store_cond(at, mxcsr, save_sse);
+    store_cond(at, mxcsr, save_mxcsr);
     expand image_byte(base, 28) -> (at);
-    store_cond(at, reported, save_sse);
+    store_cond(at, reported, save_mxcsr);
     expand fx_save_register(base, 0, logical0, x87_padding);
     expand fx_save_register(base, 1, logical1, x87_padding);
     expand fx_save_register(base, 2, logical2, x87_padding);
@@ -1046,9 +1067,10 @@ template fx_restore(rex: width) @fidelity(exact, reasons(missing_fault_detail)) 
     // MXCSR is validated against the CPU's mask before anything else is read:
     // bits 15:0 plus AMD's MXCSR.MM (bit 17), each only where the mask admits
     // it, as LDMXCSR in `mxcsr.asem`.
-    let restore_sse = read reg FPU_RESTORE_SSE : bits<1>;
+    let restore_mxcsr = read reg FPU_RESTORE_SSE : bits<1>;
+    expand fx_xmm_enabled(restore_mxcsr) -> (restore_sse);
     expand image_byte(base, 24) -> (mxcsr_at);
-    let mxcsr = load_cond(mxcsr_at, restore_sse) : bits<32>;
+    let mxcsr = load_cond(mxcsr_at, restore_mxcsr) : bits<32>;
     let cpu_mask = read reg MXCSR_MASK : bits<32>;
     let maskable = const 196607 : bits<32>;
     let cpu_mask = binop and(cpu_mask, maskable) : bits<32>;
@@ -1057,7 +1079,7 @@ template fx_restore(rex: width) @fidelity(exact, reasons(missing_fault_detail)) 
     let reserved_bits = binop and(mxcsr, reserved_mask) : bits<32>;
     let zero32 = const 0 : bits<32>;
     let invalid = cmp ne(reserved_bits, zero32);
-    let invalid = binop and(invalid, restore_sse) : bits<1>;
+    let invalid = binop and(invalid, restore_mxcsr) : bits<1>;
     fault GP_RESERVED_MXCSR when invalid;
 
     expand image_byte(base, 0) -> (at);
@@ -1145,7 +1167,8 @@ template fx_restore(rex: width) @fidelity(exact, reasons(missing_fault_detail)) 
     // unconditionally, all before the first architectural write.
     let flip = const 1 : bits<1>;
     let keep_sse = binop xor(restore_sse, flip) : bits<1>;
-    let discarded = load_cond(mxcsr_at, keep_sse) : bits<32>;
+    let keep_mxcsr = binop xor(restore_mxcsr, flip) : bits<1>;
+    let discarded = load_cond(mxcsr_at, keep_mxcsr) : bits<32>;
     static for n in { 0, 1, 2, 3, 4, 5, 6, 7 } {
         expand fx_restore_xmm_load(base, n, keep_sse) -> (discarded);
     }
@@ -1206,7 +1229,7 @@ template fx_restore(rex: width) @fidelity(exact, reasons(missing_fault_detail)) 
         expand fx_restore_xmm_write(VEC15, inout xmm15, restore_sse);
     }
     let old_mxcsr = read reg MXCSR : bits<32>;
-    let mxcsr = select(restore_sse, mxcsr, old_mxcsr);
+    let mxcsr = select(restore_mxcsr, mxcsr, old_mxcsr);
     write reg MXCSR <- mxcsr : bits<32>;
     write reg FPU_IP <- ip : bits<64>;
     write reg FPU_DP <- dp : bits<64>;

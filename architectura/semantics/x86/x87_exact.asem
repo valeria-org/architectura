@@ -1729,9 +1729,10 @@ template scale() @fidelity(exact, determinism(architectural_choice), choice_kind
 }
 
 // FPREM (`ieee` = 0, truncated quotient) and FPREM1 (`ieee` = 1, quotient
-// rounded to nearest-even). An exponent difference D >= 64 reduces only
-// partially, by N = 32 + ((D + c) mod 32) with the implementation offset c
-// (8905), and sets C2; otherwise C0/C3/C1 receive quotient bits Q2/Q1/Q0.
+// rounded to nearest-even). Intel SDM Vol. 2A and AMD APM Vol. 5 describe
+// partial reduction with C2 set and completed reduction with C0/C3/C1 set
+// from quotient bits Q2/Q1/Q0. The partial exponent step uses
+// N = 32 + ((D + c) mod 32) with the implementation offset c (8905).
 template remainder(ieee: width) @fidelity(exact, determinism(architectural_choice), choice_kinds(unspecified, implementation_defined, environment), reasons(missing_fault_detail)) {
     expand wait_check();
     let offset = choose PARTIAL_REMAINDER;
@@ -1861,9 +1862,14 @@ template remainder(ieee: width) @fidelity(exact, determinism(architectural_choic
     // from finite/zero/inf-divisor inputs (`both_finite`). On invalid/NaN/stack-
     // fault inputs (`!both_finite` or blocked pre-exception), hardware clears
     // C2 and C1 and preserves C0 and C3 rather than writing garbage quotient
-    // bits from the non-finite division loop.
+    // bits from the non-finite division loop. A masked stack underflow can
+    // write the indefinite while both stale stack values decode as finite.
+    // Only a completed numeric reduction supplies quotient bits. Coffee Lake
+    // confirms the condition codes with either stack slot empty. QEMU 11.1
+    // TCG evaluated the stale operands for these stack-underflow cases.
     let complete = unop not(incomplete) : bits<1>;
     let computed = binop and(write, both_finite) : bits<1>;
+    let computed = binop andnot(computed, underflow) : bits<1>;
     let q_bits = binop and(computed, complete) : bits<1>;
     expand bit_at(q_low, 0, 64) -> (q0);
     expand bit_at(q_low, 1, 64) -> (q1);
@@ -1875,8 +1881,7 @@ template remainder(ieee: width) @fidelity(exact, determinism(architectural_choic
     let c0 = select(computed, q_c0, old_c0);
     let c3 = select(computed, q_c3, old_c3);
     let c1 = binop and(q0, q_bits) : bits<1>;
-    let c2 = binop and(incomplete, write) : bits<1>;
-    let c1 = binop andnot(c1, underflow) : bits<1>;
+    let c2 = binop and(incomplete, computed) : bits<1>;
     expand write_stack(r0, r1, r2, r3, r4, r5, r6, r7);
     expand commit(cw, sw, status, c1, c0, c2, c3, top, tw, 0, 0, 0) -> (raised);
     expand record_pointers(raised, 0);
@@ -2368,6 +2373,9 @@ fragment compare_result(cw: value, sw: value, top: value, tw: value, a_sign: val
     }
     expand status_bits(ie, de, f, f, f, f, underflow) -> (status);
     static if eflags {
+        // Coffee Lake writes the comparison flags even with an unmasked
+        // invalid or denormal operand and suppresses the P-form pop. QEMU
+        // 11.1 TCG also writes the comparison flags and still pops.
         write flag zero <- c3;
         write flag parity <- c2;
         write flag carry <- c0;

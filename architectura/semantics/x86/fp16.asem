@@ -1,6 +1,7 @@
 language asem 1.0;
 module x86.fp16;
 import "avx_packed_fp.asem";
+import "avx512_fp_special.asem";
 
 // AVX512-FP16 (binary16) routes. Only the forms whose shared single/double
 // templates are already exact at 16-bit lanes instantiate those templates in
@@ -17,7 +18,7 @@ import "avx_packed_fp.asem";
 //  * An element the write mask disables is not computed, so it raises nothing:
 //    each lane's IEEE status is gated by its mask bit before it is accumulated.
 //    A form without `{k}` reads an all-ones write mask. The opaque primitives
-//    that may set MXCSR flags (GETEXP, GETMANT, REDUCE, RNDSCALE, SCALEF)
+//    that may set MXCSR flags (RNDSCALE, SCALEF)
 //    compute status internally, so they take the write mask as their last
 //    input, role `predicate`: bit j enables element j, and a disabled element
 //    raises nothing.
@@ -25,8 +26,8 @@ import "avx_packed_fp.asem";
 //    the (quieted) NaN source with its own sign, so the sign flip is applied
 //    only to non-NaN binary16 encodings (|x| <= 0x7C00), by integer ops that
 //    raise no FP status.
-//  * FP16 instructions do not consult MXCSR.DAZ/FTZ; the binary16 request width
-//    carries that to the floating-point environment.
+//  * FP16 inputs ignore MXCSR.DAZ and FP16 outputs ignore MXCSR.FTZ.
+//    FP32/64 inputs to conversion can still honor MXCSR.DAZ.
 
 // VFMULCPH/VFCMULCPH/VFMADDCPH/VFCMADDCPH (and the CSH forms):
 // "#UD If (dest_reg == src1_reg) or (dest_reg == src2_reg)."
@@ -41,155 +42,34 @@ fragment scalar_active() -> (write_mask, active) {
     let active = cmp ne(mask_low, mask_zero);
 }
 
-
-opaque intrinsic vgetexpph {
-    identity: "x86.vgetexpph";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, predicate);
-    outputs: (value defined);
-    // Invalid, Denormal; sets MXCSR sticky status (clobber keeps derive_preserved honest).
-    registers: (register(MXCSR) : bits<32> conservative_clobber);
-    memory: none;
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external, faults, fp_status);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_fault_detail, missing_flag_detail);
-    };
+fragment fp16_underflow_mask() -> (masked) {
+    static if suppresses_all_exceptions {
+        let masked = const 1 : bits<1>;
+    } else {
+        let control = read reg MXCSR : bits<32>;
+        let um_offset = const 11 : bits<32>;
+        let um = binop lshr(control, um_offset) : bits<32>;
+        let masked = trunc(um) : bits<1>;
+    }
 }
 
-// VGETEXPPH/VGETEXPSH `{sae}` register form: nothing raised, sticky status
-// untouched. The exponent extraction is exact and FP16 ignores DAZ/FTZ, so
-// this path has no MXCSR dependence at all.
-opaque intrinsic vgetexpph_sae {
-    identity: "x86.vgetexpph.sae";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: ();
-    outputs: (value defined);
-    registers: ();
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
+// An exact subnormal is delivered unchanged with UM set and raises just
+// Underflow with UM clear. The neutral status already covers inexact results.
+fragment fp16_exact_underflow(result: value, status: value, masked: value) -> (corrected) {
+    let magnitude_mask = const 0x7fff : bits<16>;
+    let smallest_normal = const 0x0400 : bits<16>;
+    let zero = const 0 : bits<16>;
+    let magnitude = binop and(result, magnitude_mask) : bits<16>;
+    let nonzero = cmp ne(magnitude, zero);
+    let tiny = cmp ult(magnitude, smallest_normal);
+    let subnormal = binop and(nonzero, tiny) : bits<1>;
+    let signal = binop andnot(subnormal, masked) : bits<1>;
+    let underflow_flag = const 8 : bits<32>;
+    let no_flag = const 0 : bits<32>;
+    let underflow = select(signal, underflow_flag, no_flag);
+    let corrected = binop or(status, underflow) : bits<32>;
 }
 
-opaque intrinsic vgetmantph {
-    identity: "x86.vgetmantph";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, predicate);
-    outputs: (value defined);
-    // Invalid, Denormal; sets MXCSR sticky status.
-    registers: (register(MXCSR) : bits<32> conservative_clobber);
-    memory: none;
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external, faults, fp_status);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_fault_detail, missing_flag_detail);
-    };
-}
-
-// VGETMANTPH/VGETMANTSH `{sae}` register form: nothing raised, sticky
-// status untouched. The mantissa extraction is exact and FP16 ignores
-// DAZ/FTZ, so this path has no MXCSR dependence at all.
-opaque intrinsic vgetmantph_sae {
-    identity: "x86.vgetmantph.sae";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: ();
-    outputs: (value defined);
-    registers: ();
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
-}
-
-opaque intrinsic vreduceph {
-    identity: "x86.vreduceph";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, predicate);
-    outputs: (value defined);
-    // Invalid, Precision; imm8[2] may select MXCSR.RC.
-    registers: (register(MXCSR) : bits<32> conservative_clobber);
-    memory: none;
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external, faults, fp_status);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_fault_detail, missing_flag_detail);
-    };
-}
-
-// VREDUCEPH/VREDUCESH `{sae}` register form: nothing raised, sticky status
-// untouched; imm8[2] = 1 still rounds by MXCSR.RC, hence the read.
-opaque intrinsic vreduceph_sae {
-    identity: "x86.vreduceph.sae";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: ();
-    outputs: (value defined);
-    registers: (register(MXCSR) : bits<32> read);
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
-}
 
 opaque intrinsic vrndscaleph {
     identity: "x86.vrndscaleph";
@@ -291,30 +171,6 @@ opaque intrinsic vscalefph_er {
     };
 }
 
-opaque intrinsic vfpclassph {
-    identity: "x86.vfpclassph";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: ();
-    outputs: (value defined);
-    // Pure classification of each binary16 lane: no MXCSR access, no exceptions.
-    registers: ();
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
-}
-
 opaque intrinsic vrcpph {
     identity: "x86.vrcpph";
     revision: 0;
@@ -379,6 +235,7 @@ template fp16_arith_packed(is_sub: width, is_mul: width, is_div: width) {
     let lhs = read operand 1 : bits<operand_width(0)>;
     let rhs = read vector operand 2 : lanes(16, shr(operand_width(0), 4));
     let write_mask = read write_mask : bits<64>;
+    let (underflow_masked) = fp16_underflow_mask();
     let quiet = const 0 : bits<32>;
     let raised = const 0 : bits<32>;
     let result = const 0 : bits<operand_width(0)>;
@@ -419,12 +276,14 @@ template fp16_arith_packed(is_sub: width, is_mul: width, is_div: width) {
                 }
             }
         }
+        let (step) = fp16_exact_underflow(value, step, underflow_masked);
         let gated = select(active, step, quiet);
         let raised = binop or(raised, gated) : bits<32>;
         let result = vec_insert(result, value, lane);
     }
+    expand complete_mxcsr_status(raised);
     write masked operand 0 <- result lanes(16, shr(operand_width(0), 4));
-    expand fold_status_unless_sae(raised);
+
     finish fallthrough;
 }
 
@@ -448,8 +307,9 @@ template fp16_sqrt_packed() {
         let raised = binop or(raised, gated) : bits<32>;
         let result = vec_insert(result, value, lane);
     }
+    expand complete_mxcsr_status(raised);
     write masked operand 0 <- result lanes(16, shr(operand_width(0), 4));
-    expand fold_status_unless_sae(raised);
+
     finish fallthrough;
 }
 
@@ -499,6 +359,8 @@ template fp16_arith_scalar(is_sub: width, is_mul: width, is_div: width) {
             }
         }
     }
+    let (underflow_masked) = fp16_underflow_mask();
+    let (step) = fp16_exact_underflow(computed, step, underflow_masked);
     let quiet = const 0 : bits<32>;
     let raised = select(active, step, quiet);
     static if has_write_mask {
@@ -513,8 +375,9 @@ template fp16_arith_scalar(is_sub: width, is_mul: width, is_div: width) {
         let selected = snapshot(computed) : bits<16>;
     }
     let result = vec_insert(upper, selected, 0);
+    expand complete_mxcsr_status(raised);
     write operand 0 <- result;
-    expand fold_status_unless_sae(raised);
+
     finish fallthrough;
 }
 
@@ -549,8 +412,9 @@ template fp16_sqrt_scalar() {
         let selected = snapshot(computed) : bits<16>;
     }
     let result = vec_insert(upper, selected, 0);
+    expand complete_mxcsr_status(raised);
     write operand 0 <- result;
-    expand fold_status_unless_sae(raised);
+
     finish fallthrough;
 }
 
@@ -768,8 +632,9 @@ template fp16_compare_packed() {
         let positioned = binop shl(lane_bit, lane_index) : bits<64>;
         let result = binop or(result, positioned) : bits<64>;
     }
+    expand complete_mxcsr_status(raised);
     write operand 0 <- result;
-    expand fold_status_unless_sae(raised);
+
     finish fallthrough;
 }
 
@@ -983,8 +848,9 @@ template fp16_compare_scalar() {
     let raised = select(active, step, quiet);
     let enabled = binop and(predicate, active) : bits<1>;
     let result = zext(enabled) : bits<64>;
+    expand complete_mxcsr_status(raised);
     write operand 0 <- result;
-    expand fold_status_unless_sae(raised);
+
     finish fallthrough;
 }
 
@@ -1004,8 +870,8 @@ template fp16_widen_packed(to_bits: width, log2_to: width) {
         let raised = binop or(raised, gated) : bits<32>;
         let result = vec_insert(result, converted, lane);
     }
+    expand complete_mxcsr_status(raised);
     write masked operand 0 <- result lanes(to_bits, shr(operand_width(0), log2_to));
-    expand fold_status_unless_sae(raised);
     finish fallthrough;
 }
 
@@ -1045,6 +911,10 @@ template fp16_scalar_convert(from_bits: width, to_bits: width, rounds: width, da
             let computed = fp_convert(source) from bits<from_bits> to bits<to_bits> status(step);
         }
     }
+    static if rounds {
+        let (underflow_masked) = fp16_underflow_mask();
+        let (step) = fp16_exact_underflow(computed, step, underflow_masked);
+    }
     let quiet = const 0 : bits<32>;
     let raised = select(active, step, quiet);
     static if has_write_mask {
@@ -1059,8 +929,8 @@ template fp16_scalar_convert(from_bits: width, to_bits: width, rounds: width, da
         let selected = snapshot(computed) : bits<to_bits>;
     }
     let result = vec_insert(upper, selected, 0);
+    expand complete_mxcsr_status(raised);
     write operand 0 <- result;
-    expand fold_status_unless_sae(raised);
     finish fallthrough;
 }
 
@@ -1073,6 +943,7 @@ template fp16_fma_packed(is132: width, is213: width, negate_product: width, nega
     let src1_vec = read operand 1 : bits<operand_width(0)>;
     let src2_vec = read vector operand 2 : lanes(16, shr(operand_width(0), 4));
     let write_mask = read write_mask : bits<64>;
+    let (underflow_masked) = fp16_underflow_mask();
     let magnitude_mask = const 32767 : bits<16>;
     let infinity_bits = const 31744 : bits<16>;
     let sign_bit = const 32768 : bits<16>;
@@ -1141,12 +1012,13 @@ template fp16_fma_packed(is132: width, is213: width, negate_product: width, nega
         } else {
             let value = fp_fma_ex(multiplicand, b, addend) : bits<16> round(control_reg MXCSR) status(step);
         }
+        let (step) = fp16_exact_underflow(value, step, underflow_masked);
         let gated = select(active, step, quiet);
         let raised = binop or(raised, gated) : bits<32>;
         let result = vec_insert(result, value, lane);
     }
+    expand complete_mxcsr_status(raised);
     write masked operand 0 <- result lanes(16, shr(operand_width(0), 4));
-    expand fold_status_unless_sae(raised);
     finish fallthrough;
 }
 
@@ -1209,6 +1081,8 @@ template fp16_fma_scalar(is132: width, is213: width, negate_product: width, nega
     } else {
         let value = fp_fma_ex(multiplicand, b, addend) : bits<16> round(control_reg MXCSR) status(step);
     }
+    let (underflow_masked) = fp16_underflow_mask();
+    let (step) = fp16_exact_underflow(value, step, underflow_masked);
     let quiet = const 0 : bits<32>;
     let raised = select(active, step, quiet);
     static if mask_zeroing {
@@ -1218,8 +1092,8 @@ template fp16_fma_scalar(is132: width, is213: width, negate_product: width, nega
     }
     let selected = select(active, value, fallback);
     let merged = vec_insert(dest_vec, selected, 0);
+    expand complete_mxcsr_status(raised);
     write operand 0 <- merged;
-    expand fold_status_unless_sae(raised);
     finish fallthrough;
 }
 
@@ -1228,7 +1102,9 @@ template fp16_fma_scalar(is132: width, is213: width, negate_product: width, nega
 // imaginary part. "Rounding is performed at every FMA (fused multiply and add)
 // boundary": tmp is a rounded product (or a rounded FMA into DEST), and each
 // result element is one more FMA into tmp, exactly as the SDM pseudocode
-// orders them. Masking and broadcast are on 32-bit pairs.
+// orders them. Masking and broadcast are on 32-bit pairs. Intel specifies
+// masked exception responses for every stage, regardless of MXCSR's masks.
+// The active pairs still set sticky status unless the encoding requests SAE.
 template fp16_complex_packed(conjugate: width, accumulate: width) {
     // "#UD If (dest_reg == src1_reg) or (dest_reg == src2_reg)": the result
     // pairs are produced from partially written sources otherwise.
@@ -1480,17 +1356,17 @@ template fp16_minmax_packed(is_max: width) {
         } else {
             let take_src1 = fp_compare olt(lhs_lane, rhs_lane) : bits<16> status(step);
         }
-        let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<16> status(step_unordered);
-        let step = binop or(step, step_unordered) : bits<32>;
-        let any_nan = zext(unordered) : bits<32>;
-        let step = binop or(step, any_nan) : bits<32>;
+        let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<16> status(unordered_step);
+        let step = binop or(step, unordered_step) : bits<32>;
+        let invalid = const 1 : bits<32>;
+        let step = select(unordered, invalid, step);
         let picked = select(take_src1, lhs_lane, rhs_lane);
         let gated = select(active, step, quiet);
         let raised = binop or(raised, gated) : bits<32>;
         let result = vec_insert(result, picked, lane);
     }
+    expand complete_mxcsr_status(raised);
     write masked operand 0 <- result lanes(16, shr(operand_width(0), 4));
-    expand fold_status_unless_sae(raised);
     finish fallthrough;
 }
 
@@ -1513,10 +1389,10 @@ template fp16_minmax_scalar(is_max: width) {
     } else {
         let take_src1 = fp_compare olt(lhs_lane, rhs_lane) : bits<16> status(step);
     }
-    let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<16> status(step_unordered);
-    let step = binop or(step, step_unordered) : bits<32>;
-    let any_nan = zext(unordered) : bits<32>;
-    let step = binop or(step, any_nan) : bits<32>;
+    let unordered = fp_compare uno(lhs_lane, rhs_lane) : bits<16> status(unordered_step);
+    let step = binop or(step, unordered_step) : bits<32>;
+    let invalid = const 1 : bits<32>;
+    let step = select(unordered, invalid, step);
     let picked = select(take_src1, lhs_lane, rhs_lane);
     let computed = snapshot(picked) : bits<16>;
     let quiet = const 0 : bits<32>;
@@ -1533,24 +1409,160 @@ template fp16_minmax_scalar(is_max: width) {
         let selected = snapshot(computed) : bits<16>;
     }
     let result = vec_insert(upper, selected, 0);
+    expand complete_mxcsr_status(raised);
     write operand 0 <- result;
-    expand fold_status_unless_sae(raised);
     finish fallthrough;
 }
 
-template packed_vgetexpph() {
+// Decode the input without DAZ. Intel's half-precision GETEXP and GETMANT
+// use the original encoding, including the NaN payload and the sign.
+fragment fp16_extract_fields(source: value) -> (sign, is_zero, is_infinity, is_nan, snan, denormal, exponent, fraction) {
+    let zero = const 0 : bits<16>;
+    let sign_bit = const 0x8000 : bits<16>;
+    let infinity = const 0x7c00 : bits<16>;
+    let fraction_mask = const 0x03ff : bits<16>;
+    let quiet_mask = const 0x0200 : bits<16>;
+    let fraction_width = const 10 : bits<16>;
+    let exp_bias = const 15 : bits<16>;
+    let subnormal_bias = const 0xfff7 : bits<16>;
+    let normalization_offset = const 5 : bits<16>;
+    let sign = binop and(source, sign_bit) : bits<16>;
+    let magnitude = binop andnot(source, sign_bit) : bits<16>;
+    let is_zero = cmp eq(magnitude, zero);
+    let is_infinity = cmp eq(magnitude, infinity);
+    let is_nan = cmp ugt(magnitude, infinity);
+    let quiet = binop and(magnitude, quiet_mask) : bits<16>;
+    let signaling = cmp eq(quiet, zero);
+    let snan = binop and(is_nan, signaling) : bits<1>;
+    let biased = binop lshr(magnitude, fraction_width) : bits<16>;
+    let exp_zero = cmp eq(biased, zero);
+    let denormal = binop andnot(exp_zero, is_zero) : bits<1>;
+    let raw_fraction = binop and(magnitude, fraction_mask) : bits<16>;
+    let leading = unop clz(raw_fraction) : bits<16>;
+    let shift = binop sub(leading, normalization_offset) : bits<16>;
+    let shift = binop and(shift, exp_bias) : bits<16>;
+    let shifted_fraction = binop shl(raw_fraction, shift) : bits<16>;
+    let normalized_fraction = binop and(shifted_fraction, fraction_mask) : bits<16>;
+    let fraction = select(denormal, normalized_fraction, raw_fraction);
+    let normal_exponent = binop sub(biased, exp_bias) : bits<16>;
+    let subnormal_exponent = binop sub(subnormal_bias, leading) : bits<16>;
+    let exponent = select(denormal, subnormal_exponent, normal_exponent);
+}
+
+fragment fp16_getexp(source: value) -> (computed, raised) {
+    let (sign, is_zero, is_infinity, is_nan, snan, denormal, exponent, fraction) = fp16_extract_fields(source);
+    let zero = const 0 : bits<16>;
+    let sign_bit = const 0x8000 : bits<16>;
+    let infinity = const 0x7c00 : bits<16>;
+    let negative_infinity = const 0xfc00 : bits<16>;
+    let quiet_mask = const 0x0200 : bits<16>;
+    let fraction_mask = const 0x03ff : bits<16>;
+    let fraction_width = const 10 : bits<16>;
+    let bias = const 15 : bits<16>;
+    // The integer exponent is exactly representable. Encode it directly
+    // without consulting a rounding mode or raising conversion status.
+    let negative = cmp slt(exponent, zero);
+    let negated = binop sub(zero, exponent) : bits<16>;
+    let magnitude = select(negative, negated, exponent);
+    let exp_is_zero = cmp eq(magnitude, zero);
+    let encoding_sign = select(negative, sign_bit, zero);
+    let leading = unop clz(magnitude) : bits<16>;
+    let top = binop sub(bias, leading) : bits<16>;
+    let biased = binop add(top, bias) : bits<16>;
+    let exponent_field = binop shl(biased, fraction_width) : bits<16>;
+    let shift = binop sub(fraction_width, top) : bits<16>;
+    let shift = binop and(shift, bias) : bits<16>;
+    let fraction_field = binop shl(magnitude, shift) : bits<16>;
+    let fraction_field = binop and(fraction_field, fraction_mask) : bits<16>;
+    let raw = binop or(encoding_sign, exponent_field) : bits<16>;
+    let raw = binop or(raw, fraction_field) : bits<16>;
+    let finite_result = select(exp_is_zero, zero, raw);
+    let computed = select(is_zero, negative_infinity, finite_result);
+    let computed = select(is_infinity, infinity, computed);
+    let quieted = binop or(source, quiet_mask) : bits<16>;
+    let computed = select(is_nan, quieted, computed);
+    let invalid_flag = zext(snan) : bits<32>;
+    let denormal_flag = const 32 : bits<32>;
+    let no_flag = const 0 : bits<32>;
+    let denormal_flag = select(denormal, denormal_flag, no_flag);
+    let raised = binop or(invalid_flag, denormal_flag) : bits<32>;
+}
+
+fragment fp16_getmant(source: value, immediate: value) -> (computed, raised) {
+    let (sign, is_zero, is_infinity, is_nan, snan, denormal, exponent, fraction) = fp16_extract_fields(source);
+    let zero = const 0 : bits<16>;
+    let one = const 0x3c00 : bits<16>;
+    let half = const 0x3800 : bits<16>;
+    let leading_fraction_bit = const 0x0200 : bits<16>;
+    let canonical_nan = const 0xfe00 : bits<16>;
+    let force_positive_bit = const 4 : bits<8>;
+    let reject_negative_bit = const 8 : bits<8>;
+    let imm_zero = const 0 : bits<8>;
+    let force_positive = binop and(immediate, force_positive_bit) : bits<8>;
+    let force_positive = cmp ne(force_positive, imm_zero);
+    let reject_negative = binop and(immediate, reject_negative_bit) : bits<8>;
+    let reject_negative = cmp ne(reject_negative, imm_zero);
+    let negative = cmp ne(sign, zero);
+    let negative_rejected = binop and(negative, reject_negative) : bits<1>;
+    let negative_rejected = binop andnot(negative_rejected, is_zero) : bits<1>;
+    let negative_rejected = binop andnot(negative_rejected, is_nan) : bits<1>;
+    let result_sign = select(force_positive, zero, sign);
+    let interval = trunc(immediate) : bits<2>;
+    let parity_interval = const 1 : bits<2>;
+    let half_interval = const 2 : bits<2>;
+    let split_interval = const 3 : bits<2>;
+    let use_parity = cmp eq(interval, parity_interval);
+    let always_half = cmp eq(interval, half_interval);
+    let use_leading_bit = cmp eq(interval, split_interval);
+    let odd = trunc(exponent) : bits<1>;
+    let halve_odd = binop and(use_parity, odd) : bits<1>;
+    let high_fraction = binop and(fraction, leading_fraction_bit) : bits<16>;
+    let high_fraction = cmp ne(high_fraction, zero);
+    let halve_high = binop and(use_leading_bit, high_fraction) : bits<1>;
+    let halve = binop or(always_half, halve_odd) : bits<1>;
+    let halve = binop or(halve, halve_high) : bits<1>;
+    let scale = select(halve, half, one);
+    let mantissa = binop or(scale, fraction) : bits<16>;
+    let unit_result = binop or(is_zero, is_infinity) : bits<1>;
+    let magnitude = select(unit_result, one, mantissa);
+    let signed = binop or(magnitude, result_sign) : bits<16>;
+    let computed = select(negative_rejected, canonical_nan, signed);
+    let quieted = binop or(source, leading_fraction_bit) : bits<16>;
+    let computed = select(is_nan, quieted, computed);
+    let invalid = binop or(snan, negative_rejected) : bits<1>;
+    let invalid_flag = zext(invalid) : bits<32>;
+    let reports_denormal = binop andnot(denormal, negative_rejected) : bits<1>;
+    let denormal_flag = const 32 : bits<32>;
+    let no_flag = const 0 : bits<32>;
+    let denormal_flag = select(reports_denormal, denormal_flag, no_flag);
+    let raised = binop or(invalid_flag, denormal_flag) : bits<32>;
+}
+
+template packed_fp16_extract(mantissa: width) {
     let source = read vector operand 1 : lanes(16, shr(operand_width(0), 4));
-    static if suppresses_all_exceptions {
-        opaque (result) = vgetexpph_sae(source) : bits<operand_width(0)>;
-    } else {
-        let write_mask = read write_mask : bits<64>;
-        opaque (result) = vgetexpph(source, write_mask) : bits<operand_width(0)>;
+    let write_mask = read write_mask : bits<64>;
+    let no_flags = const 0 : bits<32>;
+    let raised = const 0 : bits<32>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 4) {
+        let element = vec_extract(source, lane) : bits<16>;
+        static if mantissa {
+            let immediate = const imm_of_operand(2) : bits<8>;
+            let (computed, step) = fp16_getmant(element, immediate);
+        } else {
+            let (computed, step) = fp16_getexp(element);
+        }
+        let (lane_index, active) = packed_lane_active(write_mask);
+        let step = select(active, step, no_flags);
+        let raised = binop or(raised, step) : bits<32>;
+        let result = vec_insert(result, computed, lane);
     }
+    expand complete_mxcsr_status(raised);
     write masked operand 0 <- result lanes(16, shr(operand_width(0), 4));
     finish fallthrough;
 }
 
-template scalar_vgetexpsh() {
+template scalar_fp16_extract(mantissa: width) {
     let upper = read operand 1 : bits<128>;
     let (write_mask, active) = scalar_active();
     static if operand_is_memory(2) {
@@ -1560,11 +1572,15 @@ template scalar_vgetexpsh() {
         let source_vector = read operand 2 : bits<128>;
         let source = vec_extract(source_vector, 0) : bits<16>;
     }
-    static if suppresses_all_exceptions {
-        opaque (computed) = vgetexpph_sae(source) : bits<16>;
+    static if mantissa {
+        let immediate = const imm_of_operand(3) : bits<8>;
+        let (computed, step) = fp16_getmant(source, immediate);
     } else {
-        opaque (computed) = vgetexpph(source, write_mask) : bits<16>;
+        let (computed, step) = fp16_getexp(source);
     }
+    let no_flags = const 0 : bits<32>;
+    let raised = select(active, step, no_flags);
+    expand complete_mxcsr_status(raised);
     static if has_write_mask {
         static if mask_zeroing {
             let fallback = const 0 : bits<16>;
@@ -1649,65 +1665,111 @@ template scalar_vrsqrtsh() {
     finish fallthrough;
 }
 
-template packed_vgetmantph() {
-    let source = read vector operand 1 : lanes(16, shr(operand_width(0), 4));
-    let immediate = const imm_of_operand(2) : bits<8>;
-    static if suppresses_all_exceptions {
-        opaque (result) = vgetmantph_sae(source, immediate) : bits<operand_width(0)>;
-    } else {
-        let write_mask = read write_mask : bits<64>;
-        opaque (result) = vgetmantph(source, immediate, write_mask) : bits<operand_width(0)>;
-    }
-    write masked operand 0 <- result lanes(16, shr(operand_width(0), 4));
-    finish fallthrough;
+// For M = 14 or 15, a subnormal input is already encoded in units of
+// 2^-24. Round that integer magnitude to a multiple of 1024 or 512.
+fragment fp16_round_tiny(magnitude: value, sign: value, quantum_exponent: value, rounding: value) -> (rounded) {
+    let zero = const 0 : bits<16>;
+    let one = const 1 : bits<16>;
+    let smallest_normal = const 0x0400 : bits<16>;
+    let half_normal = const 0x0200 : bits<16>;
+    let subnormal_quantum = cmp eq(quantum_exponent, zero);
+    let unit = select(subnormal_quantum, half_normal, smallest_normal);
+    let low_mask = binop sub(unit, one) : bits<16>;
+    let truncated = binop andnot(magnitude, low_mask) : bits<16>;
+    let remainder = binop and(magnitude, low_mask) : bits<16>;
+    let midpoint = binop lshr(unit, one) : bits<16>;
+    let above_midpoint = cmp ugt(remainder, midpoint);
+    let at_midpoint = cmp eq(remainder, midpoint);
+    let last_bit = binop and(truncated, unit) : bits<16>;
+    let odd = cmp ne(last_bit, zero);
+    let odd_tie = binop and(at_midpoint, odd) : bits<1>;
+    let nearest_increment = binop or(above_midpoint, odd_tie) : bits<1>;
+    let rn = const 0 : bits<2>;
+    let rd = const 1 : bits<2>;
+    let ru = const 2 : bits<2>;
+    let nearest = cmp eq(rounding, rn);
+    let down = cmp eq(rounding, rd);
+    let up = cmp eq(rounding, ru);
+    let negative = cmp ne(sign, zero);
+    let directed_increment = select(negative, down, up);
+    let increment = select(nearest, nearest_increment, directed_increment);
+    let inexact = cmp ne(remainder, zero);
+    let increment = binop and(inexact, increment) : bits<1>;
+    let add = select(increment, unit, zero);
+    let rounded = binop add(truncated, add) : bits<16>;
+    let rounded = binop or(rounded, sign) : bits<16>;
 }
 
-template scalar_vgetmantsh() {
-    let upper = read operand 1 : bits<128>;
-    let (write_mask, active) = scalar_active();
-    static if operand_is_memory(2) {
-        let source_address = effective_address operand 2;
-        let source = load_cond(source_address, active) : bits<16>;
+fragment fp16_reduce(source: value, quantum_exponent: value, rounding: value, spe: value) -> (computed, raised) {
+    let daz_off = const 0 : bits<1>;
+    let spe_on = const 1 : bits<1>;
+    let (rounded, round_status) = rndscale_lane(source, quantum_exponent, rounding, daz_off, spe_on);
+    let sign_bit = const 0x8000 : bits<16>;
+    let sign = binop and(source, sign_bit) : bits<16>;
+    let magnitude = binop andnot(source, sign_bit) : bits<16>;
+    let smallest_normal = const 0x0400 : bits<16>;
+    let subnormal = cmp ult(magnitude, smallest_normal);
+    let small_exponent_limit = const 2 : bits<16>;
+    let small_quantum = cmp ult(quantum_exponent, small_exponent_limit);
+    let round_tiny = binop and(subnormal, small_quantum) : bits<1>;
+    let (tiny_rounded) = fp16_round_tiny(magnitude, sign, quantum_exponent, rounding);
+    let rounded = select(round_tiny, tiny_rounded, rounded);
+
+    let infinity = const 0x7c00 : bits<16>;
+    let finite = cmp ult(magnitude, infinity);
+    let is_nan = cmp ugt(magnitude, infinity);
+    let zero = const 0 : bits<16>;
+    let lhs = select(finite, source, zero);
+    let rhs = select(finite, rounded, zero);
+    static if operand_imm_bit(immediate_operand, 2) {
+        let difference = fp_binop_ex sub(lhs, rhs) : bits<16> round(control_reg MXCSR) status(sub_status);
     } else {
-        let source_vector = read operand 2 : bits<128>;
-        let source = vec_extract(source_vector, 0) : bits<16>;
-    }
-    let immediate = const imm_of_operand(3) : bits<8>;
-    static if suppresses_all_exceptions {
-        opaque (computed) = vgetmantph_sae(source, immediate) : bits<16>;
-    } else {
-        opaque (computed) = vgetmantph(source, immediate, write_mask) : bits<16>;
-    }
-    static if has_write_mask {
-        static if mask_zeroing {
-            let fallback = const 0 : bits<16>;
+        static if operand_is_immediate(2) {
+            let difference = fp_binop_ex sub(lhs, rhs) : bits<16> round(operand 2) status(sub_status);
         } else {
-            let old = read operand 0 : bits<128>;
-            let fallback = vec_extract(old, 0) : bits<16>;
+            let difference = fp_binop_ex sub(lhs, rhs) : bits<16> round(operand 3) status(sub_status);
         }
-        let selected = select(active, computed, fallback);
-    } else {
-        let selected = snapshot(computed) : bits<16>;
     }
-    let result = vec_insert(upper, selected, 0);
-    write operand 0 <- result;
-    finish fallthrough;
+    // Intel's VREDUCE table specifies the sign of a zero result by rounding
+    // direction. Only the subtraction can report Precision.
+    let rd = const 1 : bits<2>;
+    let down = cmp eq(rounding, rd);
+    let signed_zero = select(down, sign_bit, zero);
+    let difference_magnitude = binop andnot(difference, sign_bit) : bits<16>;
+    let difference_is_zero = cmp eq(difference_magnitude, zero);
+    let difference = select(difference_is_zero, signed_zero, difference);
+    let exceptional = select(is_nan, rounded, zero);
+    let computed = select(finite, difference, exceptional);
+    let precision_mask = const 16 : bits<32>;
+    let precision = binop and(sub_status, precision_mask) : bits<32>;
+    let reports_precision = binop andnot(finite, spe) : bits<1>;
+    let no_flag = const 0 : bits<32>;
+    let precision = select(reports_precision, precision, no_flag);
+    let raised = binop or(round_status, precision) : bits<32>;
 }
 
-template packed_vreduceph() {
+template packed_vreduceph(elem_bits: width, fraction_bits: width, exponent_bias: width, immediate_operand: width) {
     let source = read vector operand 1 : lanes(16, shr(operand_width(0), 4));
     let immediate = const imm_of_operand(2) : bits<8>;
-    static if suppresses_all_exceptions {
-        opaque (result) = vreduceph_sae(source, immediate) : bits<operand_width(0)>;
-    } else {
-        let write_mask = read write_mask : bits<64>;
-        opaque (result) = vreduceph(source, immediate, write_mask) : bits<operand_width(0)>;
+    let (quantum_exponent, rounding, daz_ignored, spe) = rndscale_control(immediate);
+    let write_mask = read write_mask : bits<64>;
+    let no_flags = const 0 : bits<32>;
+    let raised = const 0 : bits<32>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 4) {
+        let element = vec_extract(source, lane) : bits<16>;
+        let (computed, step) = fp16_reduce(element, quantum_exponent, rounding, spe);
+        let (lane_index, active) = packed_lane_active(write_mask);
+        let step = select(active, step, no_flags);
+        let raised = binop or(raised, step) : bits<32>;
+        let result = vec_insert(result, computed, lane);
     }
+    expand complete_mxcsr_status(raised);
     write masked operand 0 <- result lanes(16, shr(operand_width(0), 4));
     finish fallthrough;
 }
 
-template scalar_vreducesh() {
+template scalar_vreducesh(elem_bits: width, fraction_bits: width, exponent_bias: width, immediate_operand: width) {
     let upper = read operand 1 : bits<128>;
     let (write_mask, active) = scalar_active();
     static if operand_is_memory(2) {
@@ -1718,11 +1780,11 @@ template scalar_vreducesh() {
         let source = vec_extract(source_vector, 0) : bits<16>;
     }
     let immediate = const imm_of_operand(3) : bits<8>;
-    static if suppresses_all_exceptions {
-        opaque (computed) = vreduceph_sae(source, immediate) : bits<16>;
-    } else {
-        opaque (computed) = vreduceph(source, immediate, write_mask) : bits<16>;
-    }
+    let (quantum_exponent, rounding, daz_ignored, spe) = rndscale_control(immediate);
+    let (computed, step) = fp16_reduce(source, quantum_exponent, rounding, spe);
+    let no_flags = const 0 : bits<32>;
+    let raised = select(active, step, no_flags);
+    expand complete_mxcsr_status(raised);
     static if has_write_mask {
         static if mask_zeroing {
             let fallback = const 0 : bits<16>;
@@ -1834,17 +1896,26 @@ template scalar_vscalefsh() {
 // VFPCLASSPH k1{k2}, src/m16bcst, imm8. A broadcast source reports only its
 // element width, so the vector length is a route parameter (`vl_bits`); the
 // k destination is zeroing-only.
-template packed_vfpclassph(vl_bits: width) {
+template packed_vfpclassph(vl_bits: width, elem_bits: width, fraction_bits: width) {
     let source = read vector operand 1 : lanes(16, shr(vl_bits, 4));
     let immediate = const imm_of_operand(2) : bits<8>;
-    opaque (classified) = vfpclassph(source, immediate) : bits<64>;
+    let daz_off = const 0 : bits<1>;
+    let classes = const 0 : bits<64>;
+    static for lane in 0 .. shr(vl_bits, 4) {
+        let element = vec_extract(source, lane) : bits<16>;
+        let (classified) = fpclass_predicate(element, immediate, daz_off);
+        let widened = zext(classified) : bits<64>;
+        let lane_bit = const lane : bits<64>;
+        let positioned = binop shl(widened, lane_bit) : bits<64>;
+        let classes = binop or(classes, positioned) : bits<64>;
+    }
     let predicate = read write_mask : bits<64>;
-    let result = binop and(classified, predicate) : bits<64>;
+    let result = binop and(classes, predicate) : bits<64>;
     write operand 0 <- result;
     finish fallthrough;
 }
 
-template scalar_vfpclasssh() {
+template scalar_vfpclasssh(elem_bits: width, fraction_bits: width) {
     let (write_mask, active) = scalar_active();
     static if operand_is_memory(1) {
         let source_address = effective_address operand 1;
@@ -1854,7 +1925,8 @@ template scalar_vfpclasssh() {
         let source = vec_extract(source_vector, 0) : bits<16>;
     }
     let immediate = const imm_of_operand(2) : bits<8>;
-    opaque (classified) = vfpclassph(source, immediate) : bits<1>;
+    let daz_off = const 0 : bits<1>;
+    let (classified) = fpclass_predicate(source, immediate, daz_off);
     let false_value = const 0 : bits<1>;
     let selected = select(active, classified, false_value);
     let result = zext(selected) : bits<64>;
@@ -1880,6 +1952,10 @@ template fp16_narrow_convert(from_int: width, from_unsigned: width, from_bits: w
         let old_dest = const 0 : bits<operand_width(0)>;
     }
     let write_mask = read write_mask : bits<64>;
+    static if from_int {
+    } else {
+        let (underflow_masked) = fp16_underflow_mask();
+    }
     let quiet = const 0 : bits<32>;
     let raised = const 0 : bits<32>;
     let result = const 0 : bits<operand_width(0)>;
@@ -1918,6 +1994,10 @@ template fp16_narrow_convert(from_int: width, from_unsigned: width, from_bits: w
                 }
             }
         }
+        static if from_int {
+        } else {
+            let (step) = fp16_exact_underflow(converted, step, underflow_masked);
+        }
         let gated = select(active, step, quiet);
         let raised = binop or(raised, gated) : bits<32>;
         static if has_write_mask {
@@ -1928,8 +2008,8 @@ template fp16_narrow_convert(from_int: width, from_unsigned: width, from_bits: w
         }
         let result = vec_insert(result, selected, lane);
     }
+    expand complete_mxcsr_status(raised);
     write operand 0 <- result;
-    expand fold_status_unless_sae(raised);
     finish fallthrough;
 }
 
@@ -1973,8 +2053,8 @@ template fp16_to_int_packed(to_bits: width, log2_to: width, to_unsigned: width, 
         let raised = binop or(raised, gated) : bits<32>;
         let result = vec_insert(result, converted, lane);
     }
+    expand complete_fp_to_integer_status(raised);
     write masked operand 0 <- result lanes(to_bits, shr(operand_width(0), log2_to));
-    expand fold_status_unless_sae(raised);
     finish fallthrough;
 }
 
@@ -2007,8 +2087,8 @@ template int16_to_fp16_packed(from_unsigned: width) {
         let raised = binop or(raised, gated) : bits<32>;
         let result = vec_insert(result, converted, lane);
     }
+    expand complete_mxcsr_status(raised);
     write masked operand 0 <- result lanes(16, shr(operand_width(0), 4));
-    expand fold_status_unless_sae(raised);
     finish fallthrough;
 }
 
@@ -2033,8 +2113,8 @@ template int_to_fp16_scalar(from_unsigned: width) {
         }
     }
     let result = vec_insert(upper, converted, 0);
+    expand complete_mxcsr_status(raised);
     write operand 0 <- result;
-    expand fold_status_unless_sae(raised);
     finish fallthrough;
 }
 
@@ -2124,24 +2204,24 @@ program VMINPH route "VMINPH" = fp16_minmax_packed(0);
 program VMAXPH route "VMAXPH" = fp16_minmax_packed(1);
 program VMINSH route "VMINSH" = fp16_minmax_scalar(0);
 program VMAXSH route "VMAXSH" = fp16_minmax_scalar(1);
-program VGETEXPPH route "VGETEXPPH" = packed_vgetexpph();
-program VGETEXPSH route "VGETEXPSH" = scalar_vgetexpsh();
+program VGETEXPPH route "VGETEXPPH" = packed_fp16_extract(0);
+program VGETEXPSH route "VGETEXPSH" = scalar_fp16_extract(0);
 program VRCPPH route "VRCPPH" = packed_vrcpph();
 program VRCPSH route "VRCPSH" = scalar_vrcpsh();
 program VRSQRTPH route "VRSQRTPH" = packed_vrsqrtph();
 program VRSQRTSH route "VRSQRTSH" = scalar_vrsqrtsh();
-program VGETMANTPH route "VGETMANTPH" = packed_vgetmantph();
-program VGETMANTSH route "VGETMANTSH" = scalar_vgetmantsh();
-program VREDUCEPH route "VREDUCEPH" = packed_vreduceph();
-program VREDUCESH route "VREDUCESH" = scalar_vreducesh();
+program VGETMANTPH route "VGETMANTPH" = packed_fp16_extract(1);
+program VGETMANTSH route "VGETMANTSH" = scalar_fp16_extract(1);
+program VREDUCEPH route "VREDUCEPH" = packed_vreduceph(16, 10, 15, 2);
+program VREDUCESH route "VREDUCESH" = scalar_vreducesh(16, 10, 15, 3);
 program VRNDSCALEPH route "VRNDSCALEPH" = packed_vrndscaleph();
 program VRNDSCALESH route "VRNDSCALESH" = scalar_vrndscalesh();
 program VSCALEFPH route "VSCALEFPH" = packed_vscalefph();
 program VSCALEFSH route "VSCALEFSH" = scalar_vscalefsh();
-program VFPCLASSPH_128 route "VFPCLASSPH_128" = packed_vfpclassph(128);
-program VFPCLASSPH_256 route "VFPCLASSPH_256" = packed_vfpclassph(256);
-program VFPCLASSPH_512 route "VFPCLASSPH_512" = packed_vfpclassph(512);
-program VFPCLASSSH route "VFPCLASSSH" = scalar_vfpclasssh();
+program VFPCLASSPH_128 route "VFPCLASSPH_128" = packed_vfpclassph(128, 16, 10);
+program VFPCLASSPH_256 route "VFPCLASSPH_256" = packed_vfpclassph(256, 16, 10);
+program VFPCLASSPH_512 route "VFPCLASSPH_512" = packed_vfpclassph(512, 16, 10);
+program VFPCLASSSH route "VFPCLASSSH" = scalar_vfpclasssh(16, 10);
 program VCVTPS2PHX_128 route "VCVTPS2PHX_128" = fp16_narrow_convert(0, 0, 32, 5, 128, 23);
 program VCVTPS2PHX_256 route "VCVTPS2PHX_256" = fp16_narrow_convert(0, 0, 32, 5, 256, 23);
 program VCVTPS2PHX_512 route "VCVTPS2PHX_512" = fp16_narrow_convert(0, 0, 32, 5, 512, 23);
@@ -2197,6 +2277,7 @@ form VADDPH_XMM_K1Z_XMM_XMMM128B16 for VADDPH {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VADDPH_YMM_K1Z_YMM_YMMM256B16 for VADDPH {
     decoder "EVEX_Vaddph_ymm_k1z_ymm_ymmm256b16";
@@ -2212,6 +2293,7 @@ form VADDPH_YMM_K1Z_YMM_YMMM256B16 for VADDPH {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VADDPH_ZMM_K1Z_ZMM_ZMMM512B16_ER for VADDPH {
     decoder "EVEX_Vaddph_zmm_k1z_zmm_zmmm512b16_er";
@@ -2228,6 +2310,7 @@ form VADDPH_ZMM_K1Z_ZMM_ZMMM512B16_ER for VADDPH {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VADDSH_XMM_K1Z_XMM_XMMM16_ER for VADDSH {
     decoder "EVEX_Vaddsh_xmm_k1z_xmm_xmmm16_er";
@@ -2244,6 +2327,7 @@ form VADDSH_XMM_K1Z_XMM_XMMM16_ER for VADDSH {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCMPPH_KR_K1_XMM_XMMM128B16_IMM8 for VCMPPH {
     decoder "EVEX_Vcmpph_kr_k1_xmm_xmmm128b16_imm8";
@@ -2259,6 +2343,7 @@ form VCMPPH_KR_K1_XMM_XMMM128B16_IMM8 for VCMPPH {
     evex_b broadcast operand 2 bits<16> optional;
     memory operand 2 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCMPPH_KR_K1_YMM_YMMM256B16_IMM8 for VCMPPH {
     decoder "EVEX_Vcmpph_kr_k1_ymm_ymmm256b16_imm8";
@@ -2274,6 +2359,7 @@ form VCMPPH_KR_K1_YMM_YMMM256B16_IMM8 for VCMPPH {
     evex_b broadcast operand 2 bits<16> optional;
     memory operand 2 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCMPPH_KR_K1_ZMM_ZMMM512B16_IMM8_SAE for VCMPPH {
     decoder "EVEX_Vcmpph_kr_k1_zmm_zmmm512b16_imm8_sae";
@@ -2290,6 +2376,7 @@ form VCMPPH_KR_K1_ZMM_ZMMM512B16_IMM8_SAE for VCMPPH {
     sae optional;
     memory operand 2 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCMPSH_KR_K1_XMM_XMMM16_IMM8_SAE for VCMPSH {
     decoder "EVEX_Vcmpsh_kr_k1_xmm_xmmm16_imm8_sae";
@@ -2306,6 +2393,7 @@ form VCMPSH_KR_K1_XMM_XMMM16_IMM8_SAE for VCMPSH {
     sae optional;
     memory operand 2 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTDQ2PH_XMM_K1Z_XMMM128B32 for VCVTDQ2PH_128 {
     decoder "EVEX_Vcvtdq2ph_xmm_k1z_xmmm128b32";
@@ -2407,6 +2495,7 @@ form VCVTPH2DQ_XMM_K1Z_XMMM64B16 for VCVTPH2DQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTPH2DQ_YMM_K1Z_XMMM128B16 for VCVTPH2DQ {
     decoder "EVEX_Vcvtph2dq_ymm_k1z_xmmm128b16";
@@ -2421,6 +2510,7 @@ form VCVTPH2DQ_YMM_K1Z_XMMM128B16 for VCVTPH2DQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTPH2DQ_ZMM_K1Z_YMMM256B16_ER for VCVTPH2DQ {
     decoder "EVEX_Vcvtph2dq_zmm_k1z_ymmm256b16_er";
@@ -2436,6 +2526,7 @@ form VCVTPH2DQ_ZMM_K1Z_YMMM256B16_ER for VCVTPH2DQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTPH2PD_XMM_K1Z_XMMM32B16 for VCVTPH2PD {
     decoder "EVEX_Vcvtph2pd_xmm_k1z_xmmm32b16";
@@ -2540,6 +2631,7 @@ form VCVTPH2QQ_XMM_K1Z_XMMM32B16 for VCVTPH2QQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTPH2QQ_YMM_K1Z_XMMM64B16 for VCVTPH2QQ {
     decoder "EVEX_Vcvtph2qq_ymm_k1z_xmmm64b16";
@@ -2555,6 +2647,7 @@ form VCVTPH2QQ_YMM_K1Z_XMMM64B16 for VCVTPH2QQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTPH2QQ_ZMM_K1Z_XMMM128B16_ER for VCVTPH2QQ {
     decoder "EVEX_Vcvtph2qq_zmm_k1z_xmmm128b16_er";
@@ -2570,6 +2663,7 @@ form VCVTPH2QQ_ZMM_K1Z_XMMM128B16_ER for VCVTPH2QQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTPH2UDQ_XMM_K1Z_XMMM64B16 for VCVTPH2UDQ {
     decoder "EVEX_Vcvtph2udq_xmm_k1z_xmmm64b16";
@@ -2585,6 +2679,7 @@ form VCVTPH2UDQ_XMM_K1Z_XMMM64B16 for VCVTPH2UDQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTPH2UDQ_YMM_K1Z_XMMM128B16 for VCVTPH2UDQ {
     decoder "EVEX_Vcvtph2udq_ymm_k1z_xmmm128b16";
@@ -2599,6 +2694,7 @@ form VCVTPH2UDQ_YMM_K1Z_XMMM128B16 for VCVTPH2UDQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTPH2UDQ_ZMM_K1Z_YMMM256B16_ER for VCVTPH2UDQ {
     decoder "EVEX_Vcvtph2udq_zmm_k1z_ymmm256b16_er";
@@ -2614,6 +2710,7 @@ form VCVTPH2UDQ_ZMM_K1Z_YMMM256B16_ER for VCVTPH2UDQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTPH2UQQ_XMM_K1Z_XMMM32B16 for VCVTPH2UQQ {
     decoder "EVEX_Vcvtph2uqq_xmm_k1z_xmmm32b16";
@@ -2629,6 +2726,7 @@ form VCVTPH2UQQ_XMM_K1Z_XMMM32B16 for VCVTPH2UQQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTPH2UQQ_YMM_K1Z_XMMM64B16 for VCVTPH2UQQ {
     decoder "EVEX_Vcvtph2uqq_ymm_k1z_xmmm64b16";
@@ -2644,6 +2742,7 @@ form VCVTPH2UQQ_YMM_K1Z_XMMM64B16 for VCVTPH2UQQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTPH2UQQ_ZMM_K1Z_XMMM128B16_ER for VCVTPH2UQQ {
     decoder "EVEX_Vcvtph2uqq_zmm_k1z_xmmm128b16_er";
@@ -2659,6 +2758,7 @@ form VCVTPH2UQQ_ZMM_K1Z_XMMM128B16_ER for VCVTPH2UQQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTPH2UW_XMM_K1Z_XMMM128B16 for VCVTPH2UW {
     decoder "EVEX_Vcvtph2uw_xmm_k1z_xmmm128b16";
@@ -2673,6 +2773,7 @@ form VCVTPH2UW_XMM_K1Z_XMMM128B16 for VCVTPH2UW {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTPH2UW_YMM_K1Z_YMMM256B16 for VCVTPH2UW {
     decoder "EVEX_Vcvtph2uw_ymm_k1z_ymmm256b16";
@@ -2687,6 +2788,7 @@ form VCVTPH2UW_YMM_K1Z_YMMM256B16 for VCVTPH2UW {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTPH2UW_ZMM_K1Z_ZMMM512B16_ER for VCVTPH2UW {
     decoder "EVEX_Vcvtph2uw_zmm_k1z_zmmm512b16_er";
@@ -2702,6 +2804,7 @@ form VCVTPH2UW_ZMM_K1Z_ZMMM512B16_ER for VCVTPH2UW {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTPH2W_XMM_K1Z_XMMM128B16 for VCVTPH2W {
     decoder "EVEX_Vcvtph2w_xmm_k1z_xmmm128b16";
@@ -2716,6 +2819,7 @@ form VCVTPH2W_XMM_K1Z_XMMM128B16 for VCVTPH2W {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTPH2W_YMM_K1Z_YMMM256B16 for VCVTPH2W {
     decoder "EVEX_Vcvtph2w_ymm_k1z_ymmm256b16";
@@ -2730,6 +2834,7 @@ form VCVTPH2W_YMM_K1Z_YMMM256B16 for VCVTPH2W {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTPH2W_ZMM_K1Z_ZMMM512B16_ER for VCVTPH2W {
     decoder "EVEX_Vcvtph2w_zmm_k1z_zmmm512b16_er";
@@ -2745,6 +2850,7 @@ form VCVTPH2W_ZMM_K1Z_ZMMM512B16_ER for VCVTPH2W {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTPS2PHX_XMM_K1Z_XMMM128B32 for VCVTPS2PHX_128 {
     decoder "EVEX_Vcvtps2phx_xmm_k1z_xmmm128b32";
@@ -2938,6 +3044,7 @@ form VCVTTPH2DQ_XMM_K1Z_XMMM64B16 for VCVTTPH2DQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTTPH2DQ_YMM_K1Z_XMMM128B16 for VCVTTPH2DQ {
     decoder "EVEX_Vcvttph2dq_ymm_k1z_xmmm128b16";
@@ -2952,6 +3059,7 @@ form VCVTTPH2DQ_YMM_K1Z_XMMM128B16 for VCVTTPH2DQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTTPH2DQ_ZMM_K1Z_YMMM256B16_SAE for VCVTTPH2DQ {
     decoder "EVEX_Vcvttph2dq_zmm_k1z_ymmm256b16_sae";
@@ -2967,6 +3075,7 @@ form VCVTTPH2DQ_ZMM_K1Z_YMMM256B16_SAE for VCVTTPH2DQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTTPH2QQ_XMM_K1Z_XMMM32B16 for VCVTTPH2QQ {
     decoder "EVEX_Vcvttph2qq_xmm_k1z_xmmm32b16";
@@ -2982,6 +3091,7 @@ form VCVTTPH2QQ_XMM_K1Z_XMMM32B16 for VCVTTPH2QQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTTPH2QQ_YMM_K1Z_XMMM64B16 for VCVTTPH2QQ {
     decoder "EVEX_Vcvttph2qq_ymm_k1z_xmmm64b16";
@@ -2997,6 +3107,7 @@ form VCVTTPH2QQ_YMM_K1Z_XMMM64B16 for VCVTTPH2QQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTTPH2QQ_ZMM_K1Z_XMMM128B16_SAE for VCVTTPH2QQ {
     decoder "EVEX_Vcvttph2qq_zmm_k1z_xmmm128b16_sae";
@@ -3012,6 +3123,7 @@ form VCVTTPH2QQ_ZMM_K1Z_XMMM128B16_SAE for VCVTTPH2QQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTTPH2UDQ_XMM_K1Z_XMMM64B16 for VCVTTPH2UDQ {
     decoder "EVEX_Vcvttph2udq_xmm_k1z_xmmm64b16";
@@ -3027,6 +3139,7 @@ form VCVTTPH2UDQ_XMM_K1Z_XMMM64B16 for VCVTTPH2UDQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTTPH2UDQ_YMM_K1Z_XMMM128B16 for VCVTTPH2UDQ {
     decoder "EVEX_Vcvttph2udq_ymm_k1z_xmmm128b16";
@@ -3041,6 +3154,7 @@ form VCVTTPH2UDQ_YMM_K1Z_XMMM128B16 for VCVTTPH2UDQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTTPH2UDQ_ZMM_K1Z_YMMM256B16_SAE for VCVTTPH2UDQ {
     decoder "EVEX_Vcvttph2udq_zmm_k1z_ymmm256b16_sae";
@@ -3056,6 +3170,7 @@ form VCVTTPH2UDQ_ZMM_K1Z_YMMM256B16_SAE for VCVTTPH2UDQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTTPH2UQQ_XMM_K1Z_XMMM32B16 for VCVTTPH2UQQ {
     decoder "EVEX_Vcvttph2uqq_xmm_k1z_xmmm32b16";
@@ -3071,6 +3186,7 @@ form VCVTTPH2UQQ_XMM_K1Z_XMMM32B16 for VCVTTPH2UQQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTTPH2UQQ_YMM_K1Z_XMMM64B16 for VCVTTPH2UQQ {
     decoder "EVEX_Vcvttph2uqq_ymm_k1z_xmmm64b16";
@@ -3086,6 +3202,7 @@ form VCVTTPH2UQQ_YMM_K1Z_XMMM64B16 for VCVTTPH2UQQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTTPH2UQQ_ZMM_K1Z_XMMM128B16_SAE for VCVTTPH2UQQ {
     decoder "EVEX_Vcvttph2uqq_zmm_k1z_xmmm128b16_sae";
@@ -3101,6 +3218,7 @@ form VCVTTPH2UQQ_ZMM_K1Z_XMMM128B16_SAE for VCVTTPH2UQQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTTPH2UW_XMM_K1Z_XMMM128B16 for VCVTTPH2UW {
     decoder "EVEX_Vcvttph2uw_xmm_k1z_xmmm128b16";
@@ -3115,6 +3233,7 @@ form VCVTTPH2UW_XMM_K1Z_XMMM128B16 for VCVTTPH2UW {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTTPH2UW_YMM_K1Z_YMMM256B16 for VCVTTPH2UW {
     decoder "EVEX_Vcvttph2uw_ymm_k1z_ymmm256b16";
@@ -3129,6 +3248,7 @@ form VCVTTPH2UW_YMM_K1Z_YMMM256B16 for VCVTTPH2UW {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTTPH2UW_ZMM_K1Z_ZMMM512B16_SAE for VCVTTPH2UW {
     decoder "EVEX_Vcvttph2uw_zmm_k1z_zmmm512b16_sae";
@@ -3144,6 +3264,7 @@ form VCVTTPH2UW_ZMM_K1Z_ZMMM512B16_SAE for VCVTTPH2UW {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTTPH2W_XMM_K1Z_XMMM128B16 for VCVTTPH2W {
     decoder "EVEX_Vcvttph2w_xmm_k1z_xmmm128b16";
@@ -3158,6 +3279,7 @@ form VCVTTPH2W_XMM_K1Z_XMMM128B16 for VCVTTPH2W {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTTPH2W_YMM_K1Z_YMMM256B16 for VCVTTPH2W {
     decoder "EVEX_Vcvttph2w_ymm_k1z_ymmm256b16";
@@ -3172,6 +3294,7 @@ form VCVTTPH2W_YMM_K1Z_YMMM256B16 for VCVTTPH2W {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTTPH2W_ZMM_K1Z_ZMMM512B16_SAE for VCVTTPH2W {
     decoder "EVEX_Vcvttph2w_zmm_k1z_zmmm512b16_sae";
@@ -3187,6 +3310,7 @@ form VCVTTPH2W_ZMM_K1Z_ZMMM512B16_SAE for VCVTTPH2W {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTUDQ2PH_XMM_K1Z_XMMM128B32 for VCVTUDQ2PH_128 {
     decoder "EVEX_Vcvtudq2ph_xmm_k1z_xmmm128b32";
@@ -3402,6 +3526,7 @@ form VDIVPH_XMM_K1Z_XMM_XMMM128B16 for VDIVPH {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VDIVPH_YMM_K1Z_YMM_YMMM256B16 for VDIVPH {
     decoder "EVEX_Vdivph_ymm_k1z_ymm_ymmm256b16";
@@ -3417,6 +3542,7 @@ form VDIVPH_YMM_K1Z_YMM_YMMM256B16 for VDIVPH {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VDIVPH_ZMM_K1Z_ZMM_ZMMM512B16_ER for VDIVPH {
     decoder "EVEX_Vdivph_zmm_k1z_zmm_zmmm512b16_er";
@@ -3433,6 +3559,7 @@ form VDIVPH_ZMM_K1Z_ZMM_ZMMM512B16_ER for VDIVPH {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VDIVSH_XMM_K1Z_XMM_XMMM16_ER for VDIVSH {
     decoder "EVEX_Vdivsh_xmm_k1z_xmm_xmmm16_er";
@@ -3449,6 +3576,7 @@ form VDIVSH_XMM_K1Z_XMM_XMMM16_ER for VDIVSH {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFCMADDCPH_XMM_K1Z_XMM_XMMM128B32 for VFCMADDCPH {
     decoder "EVEX_Vfcmaddcph_xmm_k1z_xmm_xmmm128b32";
@@ -5076,6 +5204,7 @@ form VMULPH_XMM_K1Z_XMM_XMMM128B16 for VMULPH {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VMULPH_YMM_K1Z_YMM_YMMM256B16 for VMULPH {
     decoder "EVEX_Vmulph_ymm_k1z_ymm_ymmm256b16";
@@ -5091,6 +5220,7 @@ form VMULPH_YMM_K1Z_YMM_YMMM256B16 for VMULPH {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VMULPH_ZMM_K1Z_ZMM_ZMMM512B16_ER for VMULPH {
     decoder "EVEX_Vmulph_zmm_k1z_zmm_zmmm512b16_er";
@@ -5107,6 +5237,7 @@ form VMULPH_ZMM_K1Z_ZMM_ZMMM512B16_ER for VMULPH {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VMULSH_XMM_K1Z_XMM_XMMM16_ER for VMULSH {
     decoder "EVEX_Vmulsh_xmm_k1z_xmm_xmmm16_er";
@@ -5123,6 +5254,7 @@ form VMULSH_XMM_K1Z_XMM_XMMM16_ER for VMULSH {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VRCPPH_XMM_K1Z_XMMM128B16 for VRCPPH {
     decoder "EVEX_Vrcpph_xmm_k1z_xmmm128b16";
@@ -5431,6 +5563,7 @@ form VSQRTPH_XMM_K1Z_XMMM128B16 for VSQRTPH {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSQRTPH_YMM_K1Z_YMMM256B16 for VSQRTPH {
     decoder "EVEX_Vsqrtph_ymm_k1z_ymmm256b16";
@@ -5445,6 +5578,7 @@ form VSQRTPH_YMM_K1Z_YMMM256B16 for VSQRTPH {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSQRTPH_ZMM_K1Z_ZMMM512B16_ER for VSQRTPH {
     decoder "EVEX_Vsqrtph_zmm_k1z_zmmm512b16_er";
@@ -5460,6 +5594,7 @@ form VSQRTPH_ZMM_K1Z_ZMMM512B16_ER for VSQRTPH {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSQRTSH_XMM_K1Z_XMM_XMMM16_ER for VSQRTSH {
     decoder "EVEX_Vsqrtsh_xmm_k1z_xmm_xmmm16_er";
@@ -5476,6 +5611,7 @@ form VSQRTSH_XMM_K1Z_XMM_XMMM16_ER for VSQRTSH {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSUBPH_XMM_K1Z_XMM_XMMM128B16 for VSUBPH {
     decoder "EVEX_Vsubph_xmm_k1z_xmm_xmmm128b16";
@@ -5491,6 +5627,7 @@ form VSUBPH_XMM_K1Z_XMM_XMMM128B16 for VSUBPH {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSUBPH_YMM_K1Z_YMM_YMMM256B16 for VSUBPH {
     decoder "EVEX_Vsubph_ymm_k1z_ymm_ymmm256b16";
@@ -5506,6 +5643,7 @@ form VSUBPH_YMM_K1Z_YMM_YMMM256B16 for VSUBPH {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSUBPH_ZMM_K1Z_ZMM_ZMMM512B16_ER for VSUBPH {
     decoder "EVEX_Vsubph_zmm_k1z_zmm_zmmm512b16_er";
@@ -5522,6 +5660,7 @@ form VSUBPH_ZMM_K1Z_ZMM_ZMMM512B16_ER for VSUBPH {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSUBSH_XMM_K1Z_XMM_XMMM16_ER for VSUBSH {
     decoder "EVEX_Vsubsh_xmm_k1z_xmm_xmmm16_er";
@@ -5538,4 +5677,5 @@ form VSUBSH_XMM_K1Z_XMM_XMMM16_ER for VSUBSH {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }

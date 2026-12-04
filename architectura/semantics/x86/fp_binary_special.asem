@@ -1,0 +1,43 @@
+language asem 1.0;
+module x86.fp_binary_special;
+
+fragment classify_binary_nan(lhs: value, rhs: value) -> (lhs_nan, rhs_nan) {
+    let magnitude = const mask(sub(elem_bits, 1)) : bits<elem_bits>;
+    let infinity = const xor(mask(sub(elem_bits, 1)), mask(mant_bits)) : bits<elem_bits>;
+    let lhs_magnitude = binop and(lhs, magnitude) : bits<elem_bits>;
+    let rhs_magnitude = binop and(rhs, magnitude) : bits<elem_bits>;
+    let lhs_nan = cmp ugt(lhs_magnitude, infinity);
+    let rhs_nan = cmp ugt(rhs_magnitude, infinity);
+}
+
+// For SSE and AVX ADD/SUB/MUL/DIV, the first NaN source supplies the result's
+// sign and payload. The quiet bit is set even if that source was signaling.
+// A NaN in this lane takes precedence over a denormal in the other operand.
+// Keep the neutral operation's INVALID bit, which reflects either SNaN.
+// Intel SDM Vol. 1 Table 4-7, AMD APM Vol. 1 Tables 4-5 and 4-14.
+fragment binary_fp_nan_result(lhs: value, rhs: value, computed: value, status: value) -> (result, raised) {
+    let (lhs_nan, rhs_nan) = classify_binary_nan(lhs, rhs);
+    let quiet_bit = const shl(1, sub(mant_bits, 1)) : bits<elem_bits>;
+    let has_nan = binop or(lhs_nan, rhs_nan) : bits<1>;
+    let first_nan = select(lhs_nan, lhs, rhs);
+    let quieted = binop or(first_nan, quiet_bit) : bits<elem_bits>;
+    let result = select(has_nan, quieted, computed);
+    static if suppresses_all_exceptions {
+        let raised = snapshot(status) : bits<32>;
+    } else {
+        let invalid = const 1 : bits<32>;
+        let nan_status = binop and(status, invalid) : bits<32>;
+        let raised = select(has_nan, nan_status, status);
+    }
+}
+
+// For unordered comparisons, a denormal in the same lane as a NaN does not
+// signal DE. A NaN still drives the compare's predicate and signaling status.
+fragment compare_nan_operands(lhs: value, rhs: value) -> (lhs_cmp, rhs_cmp) {
+    let (lhs_nan, rhs_nan) = classify_binary_nan(lhs, rhs);
+    let only_rhs_nan = binop andnot(rhs_nan, lhs_nan) : bits<1>;
+    let only_lhs_nan = binop andnot(lhs_nan, rhs_nan) : bits<1>;
+    let zero = const 0 : bits<elem_bits>;
+    let lhs_cmp = select(only_rhs_nan, zero, lhs);
+    let rhs_cmp = select(only_lhs_nan, zero, rhs);
+}

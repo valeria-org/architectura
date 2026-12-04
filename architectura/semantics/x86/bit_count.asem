@@ -5,6 +5,9 @@ module x86.bit_count;
 // (was it zero?), not of the result, so it is a value-level arm; ZF comes from
 // the role-derived `zf` primitive since it does equal `result == 0`. OF/SF/PF/AF
 // each receive an independent unspecified produced value.
+// Intel SDM Vol. 2 and AMD APM Vol. 3, TZCNT and LZCNT: on CPUs without the
+// relevant instruction support, the same encodings execute as BSF and BSR.
+// The decoder personality selects the bit_scan route for those CPUs.
 template count_with_unspecified_flags<Op: unop>() {
     let source = read operand 1 : bits<dst_width>;
     let result = unop Op(source) : bits<dst_width>;

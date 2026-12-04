@@ -6,6 +6,15 @@ import "registers.asem";
 // byte forms still address the architectural AX image, so their reads and
 // writes are explicitly 16-bit rather than being modeled as AL/AH subregister
 // operations.
+//
+// References: Intel SDM Vol. 2, MUL/IMUL/DIV/IDIV, and AMD APM Vol. 3 (24594),
+// the corresponding instruction descriptions and rFLAGS tables.
+// In QEMU 11.1 TCG with either Intel or AMD CPUID vendor, MUL/IMUL derive ZF,
+// SF and PF from the low half of the product and clear AF. The Core i5-9600KF
+// samples derive SF and PF from that half and clear both AF and ZF. Both
+// platforms preserved the incoming status flags after successful DIV/IDIV.
+// The generic programs give each architecturally undefined flag its own
+// produced-value choice.
 
 template mul() {
     let source = read operand 0 : bits<dst_width>;
@@ -24,7 +33,7 @@ template mul() {
     }
 
     // CF and OF report whether the high half of the wide product is non-zero.
-    // SF, ZF, AF, and PF are architecturally *undefined* after MUL (SDM Vol. 2A,
+    // SF, ZF, AF, and PF are architecturally *undefined* after MUL (SDM Vol. 2B,
     // MUL); each gets its own fresh `unspecified` choice, the same convention
     // DIV/IDIV below and `undefined_flags.asem` use.
     let shift = const dst_width : bits<dst_width_x2>;
@@ -248,6 +257,13 @@ form MUL_RM8 for MUL {
     // The 8-bit form reads AL and writes the full AX result, so no single
     // width states both extents; the access is declared without one.
     implicit "RAX" reg read_write gpr;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    memory operand 0 read may_fault may_alias nonatomic;
 }
 form MUL_RM16 for MUL {
     decoder "Mul_rm16";
@@ -257,6 +273,13 @@ form MUL_RM16 for MUL {
     operand 0 read rm gpr : bits<16>;
     implicit "RAX" reg read_write gpr : bits<16>;
     implicit "RDX" reg write gpr : bits<16>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    memory operand 0 read may_fault may_alias nonatomic;
 }
 form MUL_RM32 for MUL {
     decoder "Mul_rm32";
@@ -266,6 +289,13 @@ form MUL_RM32 for MUL {
     operand 0 read rm gpr : bits<32>;
     implicit "RAX" reg read_write gpr : bits<32>;
     implicit "RDX" reg write gpr : bits<32>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    memory operand 0 read may_fault may_alias nonatomic;
 }
 form MUL_RM64 for MUL {
     decoder "Mul_rm64";
@@ -275,6 +305,13 @@ form MUL_RM64 for MUL {
     operand 0 read rm gpr : bits<64>;
     implicit "RAX" reg read_write gpr : bits<64>;
     implicit "RDX" reg write gpr : bits<64>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    memory operand 0 read may_fault may_alias nonatomic;
 }
 form IMUL_RM8 for IMUL {
     decoder "Imul_rm8";
@@ -285,6 +322,13 @@ form IMUL_RM8 for IMUL {
     // The 8-bit form reads AL and writes the full AX result, so no single
     // width states both extents; the access is declared without one.
     implicit "RAX" reg read_write gpr;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    memory operand 0 read may_fault may_alias nonatomic;
 }
 form IMUL_RM16 for IMUL {
     decoder "Imul_rm16";
@@ -294,6 +338,13 @@ form IMUL_RM16 for IMUL {
     operand 0 read rm gpr : bits<16>;
     implicit "RAX" reg read_write gpr : bits<16>;
     implicit "RDX" reg write gpr : bits<16>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    memory operand 0 read may_fault may_alias nonatomic;
 }
 form IMUL_RM32 for IMUL {
     decoder "Imul_rm32";
@@ -303,6 +354,13 @@ form IMUL_RM32 for IMUL {
     operand 0 read rm gpr : bits<32>;
     implicit "RAX" reg read_write gpr : bits<32>;
     implicit "RDX" reg write gpr : bits<32>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    memory operand 0 read may_fault may_alias nonatomic;
 }
 form IMUL_RM64 for IMUL {
     decoder "Imul_rm64";
@@ -312,6 +370,13 @@ form IMUL_RM64 for IMUL {
     operand 0 read rm gpr : bits<64>;
     implicit "RAX" reg read_write gpr : bits<64>;
     implicit "RDX" reg write gpr : bits<64>;
+    implicit "CF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    memory operand 0 read may_fault may_alias nonatomic;
 }
 
 // IMUL r, r/m[, imm] runs the explicit-operand branch of `imul()`: no

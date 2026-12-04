@@ -2,18 +2,14 @@ language asem 1.0;
 module x86.bit_scan;
 import "choices.asem";
 
-// BSF/BSR with a zero source leave the destination's operand-size bits
-// unchanged on Intel and AMD hardware alike. The 16- and 64-bit forms (and the
-// 32-bit form outside 64-bit mode, whose upper half is not architecturally
-// visible) therefore write back the old destination for a zero source, which
-// changes nothing.
-// The one vendor split is BSF/BSR r32 in 64-bit mode: AMD preserves
-// RAX[63:32] (APM: destination unchanged), while Intel's 32-bit write clears it
-// (Intel's CPU architect, as quoted in Linux arch/x86/include/asm/bitops.h).
-// That is implementation-defined choice key 8710 (1 = upper half preserved): the
-// zero-extending 32-bit write is skipped for a zero source only when it is 1.
-// ZF reports whether the source was zero directly; the other five arithmetic
-// flags are each independently unspecified.
+// For a zero source the AMD APM specifies an unchanged destination, while
+// the Intel SDM leaves the destination undefined. Intel Coffee Lake and QEMU
+// TCG both retain the operand-size bits in the observed 16/32/64-bit forms.
+// With an r32 destination in 64-bit mode, Coffee Lake preserves the full
+// register and QEMU TCG clears bits 63:32 with either CPUID vendor string.
+// Choice 8710 selects whether to skip the zero-extending write on that path.
+// ZF reports whether the source was zero. The other five arithmetic flags
+// are independently unspecified.
 fragment write_scan_result(source_zero: value, result: value, source: value, zero: value) {
     let destination = read operand 0 : bits<dst_width>;
     let selected = select(source_zero, destination, result);

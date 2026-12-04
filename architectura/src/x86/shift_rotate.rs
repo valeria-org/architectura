@@ -712,17 +712,11 @@ mod tests {
                         assert_eq!(flag(&low, cid), old_flag(cid));
                         assert_eq!(flag(&high, cid), old_flag(cid));
                     }
-                    if masked == 0 {
+                    if effective == 0 {
                         assert_eq!(flag(&low, regmap::CF), old_flag(regmap::CF));
                         assert_eq!(flag(&low, regmap::OF), old_flag(regmap::OF));
                         assert_eq!(flag(&high, regmap::CF), old_flag(regmap::CF));
                         assert_eq!(flag(&high, regmap::OF), old_flag(regmap::OF));
-                    } else if effective == 0 {
-                        // A masked count of 9/18 (8-bit) or 17 (16-bit) rotates
-                        // by zero: CF keeps its value, OF is undefined.
-                        assert_eq!(flag(&low, regmap::CF), old_flag(regmap::CF));
-                        assert_eq!(flag(&high, regmap::CF), old_flag(regmap::CF));
-                        assert_ne!(flag(&low, regmap::OF), flag(&high, regmap::OF));
                     } else {
                         assert_eq!(flag(&low, regmap::CF), expected_cf);
                         assert_eq!(flag(&high, regmap::CF), expected_cf);

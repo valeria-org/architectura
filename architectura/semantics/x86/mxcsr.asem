@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.mxcsr;
+import "choices.asem";
 import "registers.asem";
 
 // MXCSR <- m32, preserving the address/load/write order, with the reserved-bit
@@ -116,7 +117,7 @@ form VSTMXCSR_M32 for VSTMXCSR {
 // The flags are sticky, so the register is read and OR-ed into rather than
 // replaced. The caller must have bound `raised`; a fragment's free names
 // resolve in the caller's scope, so that is enforced by name resolution.
-fragment accumulate_mxcsr_status(raised: value) {
+fragment mxcsr_status_bits(raised: value) -> (mxcsr_folded) {
     let mxcsr_one      = const 1 : bits<32>;
     let mxcsr_four     = const 4 : bits<32>;
     let mxcsr_mid_mask = const 30 : bits<32>;
@@ -128,9 +129,258 @@ fragment accumulate_mxcsr_status(raised: value) {
     let mxcsr_denormal = binop lshr(mxcsr_denormal, mxcsr_four) : bits<32>;
     let mxcsr_folded   = binop or(mxcsr_invalid, mxcsr_middle) : bits<32>;
     let mxcsr_folded   = binop or(mxcsr_folded, mxcsr_denormal) : bits<32>;
+}
+
+fragment accumulate_mxcsr_status(raised: value) {
+    expand mxcsr_status_bits(raised) -> (mxcsr_folded);
     let mxcsr_status   = read reg MXCSR : bits<32>;
     let mxcsr_status   = binop or(mxcsr_status, mxcsr_folded) : bits<32>;
     write reg MXCSR <- mxcsr_status : bits<32>;
+}
+
+fault SIMD_FP_EXCEPTION = "#XM" trigger floating_point class fault;
+fault SIMD_FP_EXCEPTION_DISABLED = "#UD" trigger undefined class fault;
+
+// Intel SDM Vol. 1 §11.5.3.2 and AMD APM Vol. 4 §3.2. The caller passes
+// the union from active lanes, after applying each operation's exception
+// rules. An unmasked pre-computation exception prevents post-computation
+// status from becoming visible. Publish the sticky flags before delivering
+// the exception, then let the caller write its destination only on success.
+fragment complete_mxcsr_status(raised: value) {
+    static if suppresses_all_exceptions {
+    } else {
+        expand mxcsr_status_bits(raised) -> (flags);
+        let control = read reg MXCSR : bits<32>;
+        let mask_offset = const 7 : bits<32>;
+        let masks = binop lshr(control, mask_offset) : bits<32>;
+        let unmasked = binop andnot(flags, masks) : bits<32>;
+        let pre_mask = const 7 : bits<32>;
+        let pre_flags = binop and(flags, pre_mask) : bits<32>;
+        let pre_unmasked = binop and(unmasked, pre_mask) : bits<32>;
+        let no_flags = const 0 : bits<32>;
+        let pre_fault = cmp ne(pre_unmasked, no_flags);
+        let any_fault = cmp ne(unmasked, no_flags);
+        let reported = select(pre_fault, pre_flags, flags);
+        let updated = binop or(control, reported) : bits<32>;
+        let cr4 = read reg CR4 : bits<64>;
+        let xm_bit = const 10 : bits<64>;
+        let cr4_xm = binop lshr(cr4, xm_bit) : bits<64>;
+        let enable_xm = trunc(cr4_xm) : bits<1>;
+        let raise_xm = binop and(any_fault, enable_xm) : bits<1>;
+        let raise_ud = binop andnot(any_fault, enable_xm) : bits<1>;
+        write reg MXCSR <- updated : bits<32>;
+        commit;
+        fault SIMD_FP_EXCEPTION when raise_xm;
+        fault SIMD_FP_EXCEPTION_DISABLED when raise_ud;
+    }
+}
+
+// Float-to-integer conversions report invalid and precision only.
+fragment complete_fp_to_integer_status(raised: value) {
+    let conversion_flags = const 17 : bits<32>;
+    let raised = binop and(raised, conversion_flags) : bits<32>;
+    expand complete_mxcsr_status(raised);
+}
+
+fragment simd_underflow_control() -> (underflow_masked, flush_subnormals) {
+    let control = read reg MXCSR : bits<32>;
+    let um_bit = const 11 : bits<32>;
+    let ftz_bit = const 15 : bits<32>;
+    let um_word = binop lshr(control, um_bit) : bits<32>;
+    let ftz_word = binop lshr(control, ftz_bit) : bits<32>;
+    let um = trunc(um_word) : bits<1>;
+    let ftz = trunc(ftz_word) : bits<1>;
+    static if suppresses_all_exceptions {
+        let use_um = choose SAE_FTZ_USES_MXCSR_UM;
+        let masked = const 1 : bits<1>;
+        let underflow_masked = select(use_um, um, masked);
+    } else {
+        let underflow_masked = snapshot(um) : bits<1>;
+    }
+    let flush_subnormals = binop and(ftz, underflow_masked) : bits<1>;
+}
+
+// The neutral FP operation returns a gradual-underflow result. Apply SIMD's
+// signed-zero response and the associated UE/PE flags here. An unmasked
+// underflow also signals on an exact subnormal result.
+fragment simd_arithmetic_underflow(value: value, status: value, elem_bits: const, mant_bits: const,
+                                   underflow_masked: value, flush_subnormals: value) -> (result, raised) {
+    let magnitude_mask = const mask(sub(elem_bits, 1)) : bits<elem_bits>;
+    let min_normal = const shl(1, mant_bits) : bits<elem_bits>;
+    let magnitude = binop and(value, magnitude_mask) : bits<elem_bits>;
+    let zero = const 0 : bits<elem_bits>;
+    let nonzero = cmp ne(magnitude, zero);
+    let tiny = cmp ult(magnitude, min_normal);
+    let subnormal = binop and(tiny, nonzero) : bits<1>;
+    // Rounding can promote an unbounded tiny result to minimum normal. The
+    // neutral UE bit still identifies that underflow boundary for FTZ.
+    let underflow_flag = const 8 : bits<32>;
+    let signaled_underflow = binop and(status, underflow_flag) : bits<32>;
+    let no_flags = const 0 : bits<32>;
+    let tiny_rounded_normal = cmp ne(signaled_underflow, no_flags);
+    let tiny_result = binop or(subnormal, tiny_rounded_normal) : bits<1>;
+    let flush = binop and(tiny_result, flush_subnormals) : bits<1>;
+    let sign = binop andnot(value, magnitude_mask) : bits<elem_bits>;
+    let result = select(flush, sign, value);
+    let tiny_unmasked = binop andnot(subnormal, underflow_masked) : bits<1>;
+    let underflow = const 8 : bits<32>;
+    let underflow_inexact = const 24 : bits<32>;
+    let exact_ue = select(tiny_unmasked, underflow, no_flags);
+    let flush_flags = select(flush, underflow_inexact, exact_ue);
+    let raised = binop or(status, flush_flags) : bits<32>;
+}
+
+// An unmasked range exception reports the precision of the unbounded quotient,
+// before the exponent range forces an infinity or a rounded tiny encoding. A
+// masked host FP operation can report PE for that final encoding even when the
+// mathematical quotient is exact. Its significands have at most p bits, so
+// division is exact precisely when the divisor's odd factor divides the
+// numerator. Apply this correction per lane, before the packed status union.
+fragment simd_division_range_precision(lhs: value, rhs: value, status: value,
+                                       elem_bits: const, mant_bits: const) -> (corrected) {
+    let control = read reg MXCSR : bits<32>;
+    let range = const 12 : bits<32>;
+    let range_flags = binop and(status, range) : bits<32>;
+    let eight = const 8 : bits<32>;
+    let masks = binop lshr(control, eight) : bits<32>;
+    let unmasked_range = binop andnot(range_flags, masks) : bits<32>;
+    let zero32 = const 0 : bits<32>;
+    let range_fault = cmp ne(unmasked_range, zero32);
+    let fraction_mask = const mask(mant_bits) : bits<elem_bits>;
+    let hidden = const shl(1, mant_bits) : bits<elem_bits>;
+    let exponent_mask = const sub(mask(sub(elem_bits, 1)), mask(mant_bits)) : bits<elem_bits>;
+    let lhs_exp = binop and(lhs, exponent_mask) : bits<elem_bits>;
+    let rhs_exp = binop and(rhs, exponent_mask) : bits<elem_bits>;
+    let zero = const 0 : bits<elem_bits>;
+    let lhs_normal = cmp ne(lhs_exp, zero);
+    let rhs_normal = cmp ne(rhs_exp, zero);
+    let lhs_implicit = select(lhs_normal, hidden, zero);
+    let rhs_implicit = select(rhs_normal, hidden, zero);
+    let lhs_fraction = binop and(lhs, fraction_mask) : bits<elem_bits>;
+    let rhs_fraction = binop and(rhs, fraction_mask) : bits<elem_bits>;
+    let numerator = binop or(lhs_fraction, lhs_implicit) : bits<elem_bits>;
+    let denominator = binop or(rhs_fraction, rhs_implicit) : bits<elem_bits>;
+    let one = const 1 : bits<elem_bits>;
+    let nonzero_denominator = cmp ne(denominator, zero);
+    let safe_denominator = select(nonzero_denominator, denominator, one);
+    let trailing = unop ctz(safe_denominator) : bits<elem_bits>;
+    let shift_mask = const sub(elem_bits, 1) : bits<elem_bits>;
+    let trailing = binop and(trailing, shift_mask) : bits<elem_bits>;
+    let odd_denominator = binop lshr(safe_denominator, trailing) : bits<elem_bits>;
+    let shifted_zero = cmp eq(odd_denominator, zero);
+    let divisor = select(shifted_zero, one, odd_denominator);
+    let remainder = binop urem(numerator, divisor) : bits<elem_bits>;
+    let exact = cmp eq(remainder, zero);
+    let clear_precision = binop and(range_fault, exact) : bits<1>;
+    let precision = const 16 : bits<32>;
+    let without_precision = binop andnot(status, precision) : bits<32>;
+    let corrected = select(clear_precision, without_precision, status);
+}
+
+// For an unmasked overflow/underflow, test the exact unbounded product rather
+// than the rounded, exponent-limited result returned by a masked FP backend.
+// A product is representable at precision p iff its nonzero bit span fits p.
+fragment simd_product_range_precision(lhs: value, rhs: value, status: value,
+                                      elem_bits: const, mant_bits: const) -> (corrected) {
+    let control = read reg MXCSR : bits<32>;
+    let range = const 12 : bits<32>;
+    let range_flags = binop and(status, range) : bits<32>;
+    let eight = const 8 : bits<32>;
+    let masks = binop lshr(control, eight) : bits<32>;
+    let unmasked_range = binop andnot(range_flags, masks) : bits<32>;
+    let zero32 = const 0 : bits<32>;
+    let range_fault = cmp ne(unmasked_range, zero32);
+    let fraction_mask = const mask(mant_bits) : bits<elem_bits>;
+    let hidden = const shl(1, mant_bits) : bits<elem_bits>;
+    let exponent_mask = const sub(mask(sub(elem_bits, 1)), mask(mant_bits)) : bits<elem_bits>;
+    let lhs_exp = binop and(lhs, exponent_mask) : bits<elem_bits>;
+    let rhs_exp = binop and(rhs, exponent_mask) : bits<elem_bits>;
+    let zero = const 0 : bits<elem_bits>;
+    let lhs_normal = cmp ne(lhs_exp, zero);
+    let rhs_normal = cmp ne(rhs_exp, zero);
+    let lhs_implicit = select(lhs_normal, hidden, zero);
+    let rhs_implicit = select(rhs_normal, hidden, zero);
+    let lhs_fraction = binop and(lhs, fraction_mask) : bits<elem_bits>;
+    let rhs_fraction = binop and(rhs, fraction_mask) : bits<elem_bits>;
+    let lhs_significand = binop or(lhs_fraction, lhs_implicit) : bits<elem_bits>;
+    let rhs_significand = binop or(rhs_fraction, rhs_implicit) : bits<elem_bits>;
+    let wide_lhs = zext(lhs_significand) : bits<mul(elem_bits, 2)>;
+    let wide_rhs = zext(rhs_significand) : bits<mul(elem_bits, 2)>;
+    let product = binop mul(wide_lhs, wide_rhs) : bits<mul(elem_bits, 2)>;
+    let leading = unop clz(product) : bits<mul(elem_bits, 2)>;
+    let trailing = unop ctz(product) : bits<mul(elem_bits, 2)>;
+    let width = const mul(elem_bits, 2) : bits<mul(elem_bits, 2)>;
+    let significant = binop sub(width, leading) : bits<mul(elem_bits, 2)>;
+    let significant = binop sub(significant, trailing) : bits<mul(elem_bits, 2)>;
+    let precision = const add(mant_bits, 1) : bits<mul(elem_bits, 2)>;
+    let exact = cmp ule(significant, precision);
+    let clear_precision = binop and(range_fault, exact) : bits<1>;
+    let precision_bit = const 16 : bits<32>;
+    let without_precision = binop andnot(status, precision_bit) : bits<32>;
+    let corrected = select(clear_precision, without_precision, status);
+}
+
+// An overflow from addition or subtraction has same-signed effective terms,
+// so its unbounded magnitude is the sum of the aligned significands. Test
+// whether that integer sum fits the destination precision before removing a
+// PE bit that arose only when a masked backend rounded it to infinity.
+fragment simd_sum_overflow_precision(lhs: value, rhs: value, status: value,
+                                     elem_bits: const, mant_bits: const) -> (corrected) {
+    let control = read reg MXCSR : bits<32>;
+    let overflow_bit = const 4 : bits<32>;
+    let overflow = binop and(status, overflow_bit) : bits<32>;
+    let eight = const 8 : bits<32>;
+    let masks = binop lshr(control, eight) : bits<32>;
+    let unmasked = binop andnot(overflow, masks) : bits<32>;
+    let zero32 = const 0 : bits<32>;
+    let range_fault = cmp ne(unmasked, zero32);
+    let fraction_mask = const mask(mant_bits) : bits<elem_bits>;
+    let hidden = const shl(1, mant_bits) : bits<elem_bits>;
+    let exponent_mask = const sub(mask(sub(elem_bits, 1)), mask(mant_bits)) : bits<elem_bits>;
+    let lhs_exp = binop and(lhs, exponent_mask) : bits<elem_bits>;
+    let rhs_exp = binop and(rhs, exponent_mask) : bits<elem_bits>;
+    let shift = const mant_bits : bits<elem_bits>;
+    let lhs_exp = binop lshr(lhs_exp, shift) : bits<elem_bits>;
+    let rhs_exp = binop lshr(rhs_exp, shift) : bits<elem_bits>;
+    let zero = const 0 : bits<elem_bits>;
+    let one = const 1 : bits<elem_bits>;
+    let lhs_normal = cmp ne(lhs_exp, zero);
+    let rhs_normal = cmp ne(rhs_exp, zero);
+    let lhs_implicit = select(lhs_normal, hidden, zero);
+    let rhs_implicit = select(rhs_normal, hidden, zero);
+    let lhs_exp = select(lhs_normal, lhs_exp, one);
+    let rhs_exp = select(rhs_normal, rhs_exp, one);
+    let lhs_fraction = binop and(lhs, fraction_mask) : bits<elem_bits>;
+    let rhs_fraction = binop and(rhs, fraction_mask) : bits<elem_bits>;
+    let lhs_significand = binop or(lhs_fraction, lhs_implicit) : bits<elem_bits>;
+    let rhs_significand = binop or(rhs_fraction, rhs_implicit) : bits<elem_bits>;
+    let lhs_larger = cmp uge(lhs_exp, rhs_exp);
+    let larger_exp = select(lhs_larger, lhs_exp, rhs_exp);
+    let smaller_exp = select(lhs_larger, rhs_exp, lhs_exp);
+    let larger = select(lhs_larger, lhs_significand, rhs_significand);
+    let smaller = select(lhs_larger, rhs_significand, lhs_significand);
+    let delta = binop sub(larger_exp, smaller_exp) : bits<elem_bits>;
+    let limit = const elem_bits : bits<elem_bits>;
+    let within_span = cmp ult(delta, limit);
+    let wide_larger = zext(larger) : bits<mul(elem_bits, 2)>;
+    let wide_smaller = zext(smaller) : bits<mul(elem_bits, 2)>;
+    let wide_delta = zext(delta) : bits<mul(elem_bits, 2)>;
+    let shift_mask = const sub(mul(elem_bits, 2), 1) : bits<mul(elem_bits, 2)>;
+    let safe_delta = binop and(wide_delta, shift_mask) : bits<mul(elem_bits, 2)>;
+    let aligned = binop shl(wide_larger, safe_delta) : bits<mul(elem_bits, 2)>;
+    let sum = binop add(aligned, wide_smaller) : bits<mul(elem_bits, 2)>;
+    let leading = unop clz(sum) : bits<mul(elem_bits, 2)>;
+    let trailing = unop ctz(sum) : bits<mul(elem_bits, 2)>;
+    let width = const mul(elem_bits, 2) : bits<mul(elem_bits, 2)>;
+    let significant = binop sub(width, leading) : bits<mul(elem_bits, 2)>;
+    let significant = binop sub(significant, trailing) : bits<mul(elem_bits, 2)>;
+    let precision = const add(mant_bits, 1) : bits<mul(elem_bits, 2)>;
+    let exact = cmp ule(significant, precision);
+    let exact = binop and(exact, within_span) : bits<1>;
+    let clear_precision = binop and(range_fault, exact) : bits<1>;
+    let precision_bit = const 16 : bits<32>;
+    let without_precision = binop andnot(status, precision_bit) : bits<32>;
+    let corrected = select(clear_precision, without_precision, status);
 }
 
 // Fold `raised` unless the encoding suppresses all exceptions: EVEX `{sae}`

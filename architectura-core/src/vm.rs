@@ -4043,8 +4043,8 @@ where
 
 /// Raise a decoder-declared natural-alignment fault ahead of the program's
 /// first operation, so it precedes every access and architectural write. The
-/// checked address is the one the program's own access uses: the operand's
-/// effective (segment-based) address, or the value of an address register.
+/// checked address includes the operand's segment base. Segment limits and
+/// access rights are checked by the program's memory operations.
 /// Repeat bodies/latches continue a root that already ran this check.
 fn emit_memory_alignment_guard<'p, E, H>(ctx: &mut LiftCtx<E>, insn: &dyn InsnView, hooks: &mut H)
 where
@@ -4054,7 +4054,17 @@ where
     let Some(requirement) = insn.memory_alignment() else {
         return;
     };
-    let address = ctx.effective_address(insn, usize::from(requirement.operand));
+    let operand = usize::from(requirement.operand);
+    let address = ctx.effective_address(insn, operand);
+    let address = match insn.operand(operand) {
+        OperandView::Memory(memory) if ctx.segmented_space(&memory) => ctx
+            .segment_unchecked_linear_address(
+                LiftCtx::<E>::operand_segment(&memory),
+                address,
+                ctx.operand_address_bits(&memory),
+            ),
+        _ => address,
+    };
     // Every admitted alignment is at most 128 bytes, so the low byte decides.
     let low = ctx.emitter.trunc(address, 8);
     let mask = ctx.emitter.imm(u64::from(requirement.bytes - 1), 8);

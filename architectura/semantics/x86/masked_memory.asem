@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.maskmov;
+import "choices.asem";
 
 // MASKMOVDQU/VMASKMOVDQU store through the implicit DS:rDI operand 0;
 // operand 1 is the data register, operand 2 is the mask register. The decoder
@@ -10,10 +11,15 @@ module x86.maskmov;
 // The per-byte addresses are byte offsets from that segmented effective address,
 // added at the mode's `addr_width`, exactly as `vmaskmov` below does; one
 // 8- or 16-byte access does not wrap its offset at the address size.
+// Intel SDM Vol. 2 and AMD APM Vol. 4 allow faults on masked-off bytes. Intel
+// Coffee Lake checks the full destination before writing any selected bytes;
+// QEMU TCG 11.1 checks only selected bytes with either CPUID vendor string.
 template maskmov_implicit_rdi(width: width, lanes: width) {
     let address = effective_address operand 0;
     let data = read operand 1 : bits<width>;
     let mask = read operand 2 : bits<width>;
+    let probes_full_destination = choose MASKMOVDQU_PROBE_FULL_DESTINATION;
+    probe_write(address, probes_full_destination) : bits<width>;
     let zero = const 0 : bits<8>;
     static for lane in 0 .. lanes {
         let data_byte = vec_extract(data, lane) : bits<8>;
@@ -29,6 +35,10 @@ template maskmov_implicit_rdi(width: width, lanes: width) {
 // VMASKMOV*/VPMASKMOV* dispatch on whether operand 0 is memory. Memory
 // destination => conditional-store stream; register destination => the
 // non-faulting conditional-load stream.
+// The Intel SDM suppresses accesses to inactive elements. Native Coffee Lake
+// confirms this even at an unmapped page. QEMU TCG 11.1 reads masked-off lanes
+// in these load forms and may fault on them. The AMD APM permits implementation
+// variation in fault reporting for inactive elements.
 template vmaskmov(elem_bits: width, log2_elem_bits: width, bytes: width) {
     static if operand_is_memory(0) {
         let address = effective_address operand 0;

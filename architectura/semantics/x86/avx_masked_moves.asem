@@ -39,7 +39,11 @@ template packed_move(elem_bits: width, log2_lanes: width) {
         } else {
             static if operand_is_memory(1) {
                 let address = effective_address operand 1;
-                let old = read operand 0 : bits<operand_width(0)>;
+                static if mask_zeroing {
+                    let inactive = const 0 : bits<operand_width(0)>;
+                } else {
+                    let inactive = read operand 0 : bits<operand_width(0)>;
+                }
                 let mask = read write_mask : bits<64>;
                 let result = const 0 : bits<operand_width(0)>;
                 static for lane in 0 .. shr(operand_width(0), log2_lanes) {
@@ -49,11 +53,7 @@ template packed_move(elem_bits: width, log2_lanes: width) {
                     let byte_offset = const mul(lane, div(elem_bits, 8)) : bits<addr_width>;
                     let element_address = binop add(address, byte_offset) : bits<addr_width>;
                     let loaded = load_cond(element_address, active) : bits<elem_bits>;
-                    static if mask_zeroing {
-                        let fallback = const 0 : bits<elem_bits>;
-                    } else {
-                        let fallback = vec_extract(old, lane) : bits<elem_bits>;
-                    }
+                    let fallback = vec_extract(inactive, lane) : bits<elem_bits>;
                     let chosen = select(active, loaded, fallback);
                     let result = vec_insert(result, chosen, lane);
                 }
@@ -241,6 +241,7 @@ form EVEX_VMOVUPS_XMM_K1Z_XMMM128 for VMOVUPS {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVUPS_YMM_K1Z_YMMM256 for VMOVUPS {
     decoder "EVEX_Vmovups_ymm_k1z_ymmm256";
@@ -251,6 +252,7 @@ form EVEX_VMOVUPS_YMM_K1Z_YMMM256 for VMOVUPS {
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVUPS_ZMM_K1Z_ZMMM512 for VMOVUPS {
     decoder "EVEX_Vmovups_zmm_k1z_zmmm512";
@@ -261,6 +263,7 @@ form EVEX_VMOVUPS_ZMM_K1Z_ZMMM512 for VMOVUPS {
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVUPD_XMM_K1Z_XMMM128 for VMOVUPD {
     decoder "EVEX_Vmovupd_xmm_k1z_xmmm128";
@@ -271,6 +274,7 @@ form EVEX_VMOVUPD_XMM_K1Z_XMMM128 for VMOVUPD {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVUPD_YMM_K1Z_YMMM256 for VMOVUPD {
     decoder "EVEX_Vmovupd_ymm_k1z_ymmm256";
@@ -281,6 +285,7 @@ form EVEX_VMOVUPD_YMM_K1Z_YMMM256 for VMOVUPD {
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVUPD_ZMM_K1Z_ZMMM512 for VMOVUPD {
     decoder "EVEX_Vmovupd_zmm_k1z_zmmm512";
@@ -291,6 +296,7 @@ form EVEX_VMOVUPD_ZMM_K1Z_ZMMM512 for VMOVUPD {
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVUPS_XMMM128_K1Z_XMM for VMOVUPS {
     decoder "EVEX_Vmovups_xmmm128_k1z_xmm";
@@ -301,6 +307,7 @@ form EVEX_VMOVUPS_XMMM128_K1Z_XMM for VMOVUPS {
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVUPS_YMMM256_K1Z_YMM for VMOVUPS {
     decoder "EVEX_Vmovups_ymmm256_k1z_ymm";
@@ -311,6 +318,7 @@ form EVEX_VMOVUPS_YMMM256_K1Z_YMM for VMOVUPS {
     operand 0 write rm vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVUPS_ZMMM512_K1Z_ZMM for VMOVUPS {
     decoder "EVEX_Vmovups_zmmm512_k1z_zmm";
@@ -321,6 +329,7 @@ form EVEX_VMOVUPS_ZMMM512_K1Z_ZMM for VMOVUPS {
     operand 0 write rm vector : bits<512>;
     operand 1 read reg vector : bits<512>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVUPD_XMMM128_K1Z_XMM for VMOVUPD {
     decoder "EVEX_Vmovupd_xmmm128_k1z_xmm";
@@ -331,6 +340,7 @@ form EVEX_VMOVUPD_XMMM128_K1Z_XMM for VMOVUPD {
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVUPD_YMMM256_K1Z_YMM for VMOVUPD {
     decoder "EVEX_Vmovupd_ymmm256_k1z_ymm";
@@ -341,6 +351,7 @@ form EVEX_VMOVUPD_YMMM256_K1Z_YMM for VMOVUPD {
     operand 0 write rm vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVUPD_ZMMM512_K1Z_ZMM for VMOVUPD {
     decoder "EVEX_Vmovupd_zmmm512_k1z_zmm";
@@ -351,6 +362,7 @@ form EVEX_VMOVUPD_ZMMM512_K1Z_ZMM for VMOVUPD {
     operand 0 write rm vector : bits<512>;
     operand 1 read reg vector : bits<512>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVAPS_XMM_K1Z_XMMM128 for VMOVAPS {
     decoder "EVEX_Vmovaps_xmm_k1z_xmmm128";
@@ -361,6 +373,7 @@ form EVEX_VMOVAPS_XMM_K1Z_XMMM128 for VMOVAPS {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVAPS_YMM_K1Z_YMMM256 for VMOVAPS {
     decoder "EVEX_Vmovaps_ymm_k1z_ymmm256";
@@ -371,6 +384,7 @@ form EVEX_VMOVAPS_YMM_K1Z_YMMM256 for VMOVAPS {
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVAPS_ZMM_K1Z_ZMMM512 for VMOVAPS {
     decoder "EVEX_Vmovaps_zmm_k1z_zmmm512";
@@ -381,6 +395,7 @@ form EVEX_VMOVAPS_ZMM_K1Z_ZMMM512 for VMOVAPS {
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVAPD_XMM_K1Z_XMMM128 for VMOVAPD {
     decoder "EVEX_Vmovapd_xmm_k1z_xmmm128";
@@ -391,6 +406,7 @@ form EVEX_VMOVAPD_XMM_K1Z_XMMM128 for VMOVAPD {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVAPD_YMM_K1Z_YMMM256 for VMOVAPD {
     decoder "EVEX_Vmovapd_ymm_k1z_ymmm256";
@@ -401,6 +417,7 @@ form EVEX_VMOVAPD_YMM_K1Z_YMMM256 for VMOVAPD {
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVAPD_ZMM_K1Z_ZMMM512 for VMOVAPD {
     decoder "EVEX_Vmovapd_zmm_k1z_zmmm512";
@@ -411,6 +428,7 @@ form EVEX_VMOVAPD_ZMM_K1Z_ZMMM512 for VMOVAPD {
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVAPS_XMMM128_K1Z_XMM for VMOVAPS {
     decoder "EVEX_Vmovaps_xmmm128_k1z_xmm";
@@ -421,6 +439,7 @@ form EVEX_VMOVAPS_XMMM128_K1Z_XMM for VMOVAPS {
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVAPS_YMMM256_K1Z_YMM for VMOVAPS {
     decoder "EVEX_Vmovaps_ymmm256_k1z_ymm";
@@ -431,6 +450,7 @@ form EVEX_VMOVAPS_YMMM256_K1Z_YMM for VMOVAPS {
     operand 0 write rm vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVAPS_ZMMM512_K1Z_ZMM for VMOVAPS {
     decoder "EVEX_Vmovaps_zmmm512_k1z_zmm";
@@ -441,6 +461,7 @@ form EVEX_VMOVAPS_ZMMM512_K1Z_ZMM for VMOVAPS {
     operand 0 write rm vector : bits<512>;
     operand 1 read reg vector : bits<512>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVAPD_XMMM128_K1Z_XMM for VMOVAPD {
     decoder "EVEX_Vmovapd_xmmm128_k1z_xmm";
@@ -451,6 +472,7 @@ form EVEX_VMOVAPD_XMMM128_K1Z_XMM for VMOVAPD {
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVAPD_YMMM256_K1Z_YMM for VMOVAPD {
     decoder "EVEX_Vmovapd_ymmm256_k1z_ymm";
@@ -461,6 +483,7 @@ form EVEX_VMOVAPD_YMMM256_K1Z_YMM for VMOVAPD {
     operand 0 write rm vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVAPD_ZMMM512_K1Z_ZMM for VMOVAPD {
     decoder "EVEX_Vmovapd_zmmm512_k1z_zmm";
@@ -471,6 +494,7 @@ form EVEX_VMOVAPD_ZMMM512_K1Z_ZMM for VMOVAPD {
     operand 0 write rm vector : bits<512>;
     operand 1 read reg vector : bits<512>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQA32_XMM_K1Z_XMMM128 for VMOVDQA32 {
     decoder "EVEX_Vmovdqa32_xmm_k1z_xmmm128";
@@ -481,6 +505,7 @@ form EVEX_VMOVDQA32_XMM_K1Z_XMMM128 for VMOVDQA32 {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQA32_YMM_K1Z_YMMM256 for VMOVDQA32 {
     decoder "EVEX_Vmovdqa32_ymm_k1z_ymmm256";
@@ -491,6 +516,7 @@ form EVEX_VMOVDQA32_YMM_K1Z_YMMM256 for VMOVDQA32 {
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQA32_ZMM_K1Z_ZMMM512 for VMOVDQA32 {
     decoder "EVEX_Vmovdqa32_zmm_k1z_zmmm512";
@@ -501,6 +527,7 @@ form EVEX_VMOVDQA32_ZMM_K1Z_ZMMM512 for VMOVDQA32 {
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQA64_XMM_K1Z_XMMM128 for VMOVDQA64 {
     decoder "EVEX_Vmovdqa64_xmm_k1z_xmmm128";
@@ -511,6 +538,7 @@ form EVEX_VMOVDQA64_XMM_K1Z_XMMM128 for VMOVDQA64 {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQA64_YMM_K1Z_YMMM256 for VMOVDQA64 {
     decoder "EVEX_Vmovdqa64_ymm_k1z_ymmm256";
@@ -521,6 +549,7 @@ form EVEX_VMOVDQA64_YMM_K1Z_YMMM256 for VMOVDQA64 {
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQA64_ZMM_K1Z_ZMMM512 for VMOVDQA64 {
     decoder "EVEX_Vmovdqa64_zmm_k1z_zmmm512";
@@ -531,6 +560,7 @@ form EVEX_VMOVDQA64_ZMM_K1Z_ZMMM512 for VMOVDQA64 {
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQU32_XMM_K1Z_XMMM128 for VMOVDQU32 {
     decoder "EVEX_Vmovdqu32_xmm_k1z_xmmm128";
@@ -541,6 +571,7 @@ form EVEX_VMOVDQU32_XMM_K1Z_XMMM128 for VMOVDQU32 {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQU32_YMM_K1Z_YMMM256 for VMOVDQU32 {
     decoder "EVEX_Vmovdqu32_ymm_k1z_ymmm256";
@@ -551,6 +582,7 @@ form EVEX_VMOVDQU32_YMM_K1Z_YMMM256 for VMOVDQU32 {
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQU32_ZMM_K1Z_ZMMM512 for VMOVDQU32 {
     decoder "EVEX_Vmovdqu32_zmm_k1z_zmmm512";
@@ -561,6 +593,7 @@ form EVEX_VMOVDQU32_ZMM_K1Z_ZMMM512 for VMOVDQU32 {
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQU64_XMM_K1Z_XMMM128 for VMOVDQU64 {
     decoder "EVEX_Vmovdqu64_xmm_k1z_xmmm128";
@@ -571,6 +604,7 @@ form EVEX_VMOVDQU64_XMM_K1Z_XMMM128 for VMOVDQU64 {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQU64_YMM_K1Z_YMMM256 for VMOVDQU64 {
     decoder "EVEX_Vmovdqu64_ymm_k1z_ymmm256";
@@ -581,6 +615,7 @@ form EVEX_VMOVDQU64_YMM_K1Z_YMMM256 for VMOVDQU64 {
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQU64_ZMM_K1Z_ZMMM512 for VMOVDQU64 {
     decoder "EVEX_Vmovdqu64_zmm_k1z_zmmm512";
@@ -591,6 +626,7 @@ form EVEX_VMOVDQU64_ZMM_K1Z_ZMMM512 for VMOVDQU64 {
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQU8_XMM_K1Z_XMMM128 for VMOVDQU8 {
     decoder "EVEX_Vmovdqu8_xmm_k1z_xmmm128";
@@ -601,6 +637,7 @@ form EVEX_VMOVDQU8_XMM_K1Z_XMMM128 for VMOVDQU8 {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQU8_YMM_K1Z_YMMM256 for VMOVDQU8 {
     decoder "EVEX_Vmovdqu8_ymm_k1z_ymmm256";
@@ -611,6 +648,7 @@ form EVEX_VMOVDQU8_YMM_K1Z_YMMM256 for VMOVDQU8 {
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQU8_ZMM_K1Z_ZMMM512 for VMOVDQU8 {
     decoder "EVEX_Vmovdqu8_zmm_k1z_zmmm512";
@@ -621,6 +659,7 @@ form EVEX_VMOVDQU8_ZMM_K1Z_ZMMM512 for VMOVDQU8 {
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQU16_XMM_K1Z_XMMM128 for VMOVDQU16 {
     decoder "EVEX_Vmovdqu16_xmm_k1z_xmmm128";
@@ -631,6 +670,7 @@ form EVEX_VMOVDQU16_XMM_K1Z_XMMM128 for VMOVDQU16 {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQU16_YMM_K1Z_YMMM256 for VMOVDQU16 {
     decoder "EVEX_Vmovdqu16_ymm_k1z_ymmm256";
@@ -641,6 +681,7 @@ form EVEX_VMOVDQU16_YMM_K1Z_YMMM256 for VMOVDQU16 {
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQU16_ZMM_K1Z_ZMMM512 for VMOVDQU16 {
     decoder "EVEX_Vmovdqu16_zmm_k1z_zmmm512";
@@ -651,6 +692,7 @@ form EVEX_VMOVDQU16_ZMM_K1Z_ZMMM512 for VMOVDQU16 {
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQA32_XMMM128_K1Z_XMM for VMOVDQA32 {
     decoder "EVEX_Vmovdqa32_xmmm128_k1z_xmm";
@@ -661,6 +703,7 @@ form EVEX_VMOVDQA32_XMMM128_K1Z_XMM for VMOVDQA32 {
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQA32_YMMM256_K1Z_YMM for VMOVDQA32 {
     decoder "EVEX_Vmovdqa32_ymmm256_k1z_ymm";
@@ -671,6 +714,7 @@ form EVEX_VMOVDQA32_YMMM256_K1Z_YMM for VMOVDQA32 {
     operand 0 write rm vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQA32_ZMMM512_K1Z_ZMM for VMOVDQA32 {
     decoder "EVEX_Vmovdqa32_zmmm512_k1z_zmm";
@@ -681,6 +725,7 @@ form EVEX_VMOVDQA32_ZMMM512_K1Z_ZMM for VMOVDQA32 {
     operand 0 write rm vector : bits<512>;
     operand 1 read reg vector : bits<512>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQA64_XMMM128_K1Z_XMM for VMOVDQA64 {
     decoder "EVEX_Vmovdqa64_xmmm128_k1z_xmm";
@@ -691,6 +736,7 @@ form EVEX_VMOVDQA64_XMMM128_K1Z_XMM for VMOVDQA64 {
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQA64_YMMM256_K1Z_YMM for VMOVDQA64 {
     decoder "EVEX_Vmovdqa64_ymmm256_k1z_ymm";
@@ -701,6 +747,7 @@ form EVEX_VMOVDQA64_YMMM256_K1Z_YMM for VMOVDQA64 {
     operand 0 write rm vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQA64_ZMMM512_K1Z_ZMM for VMOVDQA64 {
     decoder "EVEX_Vmovdqa64_zmmm512_k1z_zmm";
@@ -711,6 +758,7 @@ form EVEX_VMOVDQA64_ZMMM512_K1Z_ZMM for VMOVDQA64 {
     operand 0 write rm vector : bits<512>;
     operand 1 read reg vector : bits<512>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQU32_XMMM128_K1Z_XMM for VMOVDQU32 {
     decoder "EVEX_Vmovdqu32_xmmm128_k1z_xmm";
@@ -721,6 +769,7 @@ form EVEX_VMOVDQU32_XMMM128_K1Z_XMM for VMOVDQU32 {
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQU32_YMMM256_K1Z_YMM for VMOVDQU32 {
     decoder "EVEX_Vmovdqu32_ymmm256_k1z_ymm";
@@ -731,6 +780,7 @@ form EVEX_VMOVDQU32_YMMM256_K1Z_YMM for VMOVDQU32 {
     operand 0 write rm vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQU32_ZMMM512_K1Z_ZMM for VMOVDQU32 {
     decoder "EVEX_Vmovdqu32_zmmm512_k1z_zmm";
@@ -741,6 +791,7 @@ form EVEX_VMOVDQU32_ZMMM512_K1Z_ZMM for VMOVDQU32 {
     operand 0 write rm vector : bits<512>;
     operand 1 read reg vector : bits<512>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQU64_XMMM128_K1Z_XMM for VMOVDQU64 {
     decoder "EVEX_Vmovdqu64_xmmm128_k1z_xmm";
@@ -751,6 +802,7 @@ form EVEX_VMOVDQU64_XMMM128_K1Z_XMM for VMOVDQU64 {
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQU64_YMMM256_K1Z_YMM for VMOVDQU64 {
     decoder "EVEX_Vmovdqu64_ymmm256_k1z_ymm";
@@ -761,6 +813,7 @@ form EVEX_VMOVDQU64_YMMM256_K1Z_YMM for VMOVDQU64 {
     operand 0 write rm vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQU64_ZMMM512_K1Z_ZMM for VMOVDQU64 {
     decoder "EVEX_Vmovdqu64_zmmm512_k1z_zmm";
@@ -771,6 +824,7 @@ form EVEX_VMOVDQU64_ZMMM512_K1Z_ZMM for VMOVDQU64 {
     operand 0 write rm vector : bits<512>;
     operand 1 read reg vector : bits<512>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQU8_XMMM128_K1Z_XMM for VMOVDQU8 {
     decoder "EVEX_Vmovdqu8_xmmm128_k1z_xmm";
@@ -781,6 +835,7 @@ form EVEX_VMOVDQU8_XMMM128_K1Z_XMM for VMOVDQU8 {
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQU8_YMMM256_K1Z_YMM for VMOVDQU8 {
     decoder "EVEX_Vmovdqu8_ymmm256_k1z_ymm";
@@ -791,6 +846,7 @@ form EVEX_VMOVDQU8_YMMM256_K1Z_YMM for VMOVDQU8 {
     operand 0 write rm vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQU8_ZMMM512_K1Z_ZMM for VMOVDQU8 {
     decoder "EVEX_Vmovdqu8_zmmm512_k1z_zmm";
@@ -801,6 +857,7 @@ form EVEX_VMOVDQU8_ZMMM512_K1Z_ZMM for VMOVDQU8 {
     operand 0 write rm vector : bits<512>;
     operand 1 read reg vector : bits<512>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQU16_XMMM128_K1Z_XMM for VMOVDQU16 {
     decoder "EVEX_Vmovdqu16_xmmm128_k1z_xmm";
@@ -811,6 +868,7 @@ form EVEX_VMOVDQU16_XMMM128_K1Z_XMM for VMOVDQU16 {
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQU16_YMMM256_K1Z_YMM for VMOVDQU16 {
     decoder "EVEX_Vmovdqu16_ymmm256_k1z_ymm";
@@ -821,6 +879,7 @@ form EVEX_VMOVDQU16_YMMM256_K1Z_YMM for VMOVDQU16 {
     operand 0 write rm vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }
 form EVEX_VMOVDQU16_ZMMM512_K1Z_ZMM for VMOVDQU16 {
     decoder "EVEX_Vmovdqu16_zmmm512_k1z_zmm";
@@ -831,4 +890,5 @@ form EVEX_VMOVDQU16_ZMMM512_K1Z_ZMM for VMOVDQU16 {
     operand 0 write rm vector : bits<512>;
     operand 1 read reg vector : bits<512>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 0 write may_fault may_alias nonatomic;
 }

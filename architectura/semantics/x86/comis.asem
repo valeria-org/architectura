@@ -4,14 +4,15 @@ import "mxcsr.asem";
 
 // COMIS{S,D} and UCOMIS{S,D}: compare lane zero and set ZF/CF/PF.
 //
-// The two differ only in their exception behaviour, which is why they are two
-// templates rather than one. `FpCmp` is a quiet vocabulary — IEEE 754 §5.11
+// The two differ in their exception behaviour. `FpCmp` is a quiet
+// vocabulary — IEEE 754 §5.11
 // makes a quiet compare invalid for an sNaN operand only — so the bound status
 // is exactly UCOMIS. COMIS is the signalling form: comiss.pdf lists "Invalid
 // (if SNaN or QNaN operands)", so it adds the unordered mask as a second
 // INVALID term, the same construction `MIN`/`MAX` use in
-// `scalar_fp_binary.asem`. Both also raise Denormal, which the bound status
-// already carries.
+// `scalar_fp_binary.asem`. An ordered comparison can signal DE. With a NaN
+// operand, unordered handling takes precedence over DE from the other source
+// (Intel SDM Vol. 1 sec. 4.9.2, AMD APM Vol. 1 Table 4-14).
 //
 // MXCSR.DAZ applies to both sources (SDM Vol. 1 10.2.3.4: a denormal source
 // becomes a zero of the same sign before any computation, and DE is then not
@@ -59,9 +60,13 @@ template comis_body(elem_bits: width, signaling: width, mant_bits: width, flushe
     // unordered result: use ueq (oeq|uno) for ZF and (olt|uno) for CF.
     let zero_result = fp_compare ueq(lhs_scalar, rhs_scalar) : bits<elem_bits> status(step);
     let raised = binop or(raised, step) : bits<32>;
+    let invalid = const 1 : bits<32>;
+    let unordered_status = binop and(raised, invalid) : bits<32>;
+    let raised = select(unordered, unordered_status, raised);
     let carry_result = binop or(less, unordered) : bits<1>;
-    // ZF/CF/PF report the compare outcome. COMIS/UCOMIS additionally clear
-    // SF/OF/AF; they are not preserved across the comparison.
+    // An unmasked SIMD exception leaves EFLAGS unchanged. On completion,
+    // ZF/CF/PF report the compare outcome and SF/OF/AF are cleared.
+    expand complete_mxcsr_status(raised);
     flags {
         zero      <- zero_result;
         carry     <- carry_result;
@@ -69,11 +74,6 @@ template comis_body(elem_bits: width, signaling: width, mant_bits: width, flushe
         sign      <- 0;
         overflow  <- 0;
         aux_carry <- 0;
-    }
-    static if suppresses_all_exceptions {
-        // `{sae}` raises nothing and leaves the sticky flags alone.
-    } else {
-        expand accumulate_mxcsr_status(raised);
     }
     finish fallthrough;
 }
@@ -101,6 +101,7 @@ form COMISS_XMM_XMMM32 for COMISS {
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form COMISD_XMM_XMMM64 for COMISD {
     decoder "Comisd_xmm_xmmm64";
@@ -114,6 +115,7 @@ form COMISD_XMM_XMMM64 for COMISD {
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form UCOMISS_XMM_XMMM32 for UCOMISS {
     decoder "Ucomiss_xmm_xmmm32";
@@ -127,6 +129,7 @@ form UCOMISS_XMM_XMMM32 for UCOMISS {
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form UCOMISD_XMM_XMMM64 for UCOMISD {
     decoder "Ucomisd_xmm_xmmm64";
@@ -140,6 +143,7 @@ form UCOMISD_XMM_XMMM64 for UCOMISD {
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCOMISS_XMM_XMMM32 for VCOMISS {
     decoder "VEX_Vcomiss_xmm_xmmm32";
@@ -153,6 +157,7 @@ form VCOMISS_XMM_XMMM32 for VCOMISS {
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCOMISD_XMM_XMMM64 for VCOMISD {
     decoder "VEX_Vcomisd_xmm_xmmm64";
@@ -166,6 +171,7 @@ form VCOMISD_XMM_XMMM64 for VCOMISD {
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VUCOMISS_XMM_XMMM32 for VUCOMISS {
     decoder "VEX_Vucomiss_xmm_xmmm32";
@@ -179,6 +185,7 @@ form VUCOMISS_XMM_XMMM32 for VUCOMISS {
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VUCOMISD_XMM_XMMM64 for VUCOMISD {
     decoder "VEX_Vucomisd_xmm_xmmm64";
@@ -192,6 +199,7 @@ form VUCOMISD_XMM_XMMM64 for VUCOMISD {
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 
 // The EVEX rows. Each PDF states its Operation block once, headed
@@ -214,6 +222,7 @@ form VCOMISS_XMM_XMMM32_SAE for VCOMISS {
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCOMISD_XMM_XMMM64_SAE for VCOMISD {
     decoder "EVEX_Vcomisd_xmm_xmmm64_sae";
@@ -228,6 +237,7 @@ form VCOMISD_XMM_XMMM64_SAE for VCOMISD {
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VUCOMISS_XMM_XMMM32_SAE for VUCOMISS {
     decoder "EVEX_Vucomiss_xmm_xmmm32_sae";
@@ -242,6 +252,7 @@ form VUCOMISS_XMM_XMMM32_SAE for VUCOMISS {
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VUCOMISD_XMM_XMMM64_SAE for VUCOMISD {
     decoder "EVEX_Vucomisd_xmm_xmmm64_sae";
@@ -256,6 +267,7 @@ form VUCOMISD_XMM_XMMM64_SAE for VUCOMISD {
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 
 form VCOMISH_XMM_XMMM16_SAE for VCOMISH {
@@ -271,6 +283,7 @@ form VCOMISH_XMM_XMMM16_SAE for VCOMISH {
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VUCOMISH_XMM_XMMM16_SAE for VUCOMISH {
     decoder "EVEX_Vucomish_xmm_xmmm16_sae";
@@ -285,4 +298,5 @@ form VUCOMISH_XMM_XMMM16_SAE for VUCOMISH {
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }

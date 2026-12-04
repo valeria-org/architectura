@@ -629,6 +629,12 @@ impl IcedX86DecoderWithOptions {
     /// The undocumented Intel `RDUDBG`/`WRUDBG` (`0F 0E`/`0F 0F`), which
     /// replace the 3DNow! escape.
     pub const UDBG: Self = Self(DecoderOptions::UDBG);
+    /// Decode `F3 0F BC /r` as `BSF` for targets that execute the encoding
+    /// without `TZCNT` support. Some Intel CPUs execute `TZCNT` even when
+    /// CPUID does not advertise BMI1.
+    pub const NO_TZCNT: Self = Self(DecoderOptions::NO_MPFX_0FBC);
+    /// Decode `F3 0F BD /r` as `BSR` for targets without `LZCNT` support.
+    pub const NO_LZCNT: Self = Self(DecoderOptions::NO_MPFX_0FBD);
     /// 8086/8088 personality: `0F` is `POP CS` (in 16-bit mode), not the
     /// two-byte escape every later processor makes it. iced has no decoder
     /// option for this, so the bit is this adapter's own ([`POP_CS_OPTION`]);
