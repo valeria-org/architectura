@@ -1,0 +1,68 @@
+language asem 1.0;
+module arm64.scoped_release;
+
+opaque intrinsic release_scope_feature {
+    identity: "aarch64.release_scope.enabled";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// Keep the scope markers distinct from barriers. A concurrency consumer can
+// associate a preceding boundary and a following release or scoped DMB.
+opaque intrinsic release_scope_marker {
+    identity: "aarch64.release_scope.marker";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive);
+    };
+}
+
+pattern SLBND {
+    opaque (enabled) = release_scope_feature() : bits<1>;
+    let boundary = const 0 : bits<2>;
+    opaque () = release_scope_marker(enabled, boundary) : bits<1>;
+    finish fallthrough;
+}
+
+pattern SRLS {
+    opaque (enabled) = release_scope_feature() : bits<1>;
+    let stream = const imm_of_operand(0) : bits<1>;
+    let option = zext(stream) : bits<2>;
+    let release = const 2 : bits<2>;
+    let marker = binop or(release, option) : bits<2>;
+    opaque () = release_scope_marker(enabled, marker) : bits<1>;
+    finish fallthrough;
+}

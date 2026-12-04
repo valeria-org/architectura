@@ -236,7 +236,7 @@ fn fences_carry_their_request() {
 
     let dmb = fence(abi::ARCH_AARCH64, &arm(0xd503_3bbf)); // dmb ish
     assert_eq!(dmb.ordering, abi::MEMORY_ORDER_ACQ_REL);
-    assert_eq!(dmb.shareability, abi::SHAREABILITY_INNER);
+    assert_eq!(dmb.shareability, abi::SHAREABILITY_FULL_SYSTEM);
     assert_eq!(dmb.completion, abi::FENCE_COMPLETION_ORDERING_ONLY);
 
     let isb = fence(abi::ARCH_AARCH64, &arm(0xd503_3fdf));

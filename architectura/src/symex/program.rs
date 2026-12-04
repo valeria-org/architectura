@@ -1395,6 +1395,8 @@ impl RegisterSsaReplaySink for SymbolicProgramBuilder {
             cross_fragment_transactions: true,
             progressive_exceptional_state: true,
             permitted_memory_subset_exceptional_state: true,
+            unknown_nonfaulting_memory_exceptional_state: true,
+            unknown_register_exceptional_state: true,
             canonical_prefix_progress: true,
         }
     }
@@ -1548,14 +1550,18 @@ impl RegisterSsaReplaySink for SymbolicProgramBuilder {
         reg: ParentReg,
     ) -> Result<Self::Value, Self::Error> {
         let value = self.fresh_for_visit(reg.bits, FreshReason::RegisterUnknown(reason));
-        let value = self.track(
-            value,
-            opaque(
-                ObservableFacets::REGISTERS,
-                FidelityReasons::MISSING_ARCHITECTURAL_STATE,
-            ),
-            [],
-        );
+        let value = if matches!(reason, UnknownReason::PreciseLoadFault { .. }) {
+            value
+        } else {
+            self.track(
+                value,
+                opaque(
+                    ObservableFacets::REGISTERS,
+                    FidelityReasons::MISSING_ARCHITECTURAL_STATE,
+                ),
+                [],
+            )
+        };
         if let Ok(expression) = &value {
             self.provenance.annotate(
                 *expression,

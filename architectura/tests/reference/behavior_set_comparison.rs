@@ -15,11 +15,13 @@ fn memory_behavior(value: u64) -> InstructionBehavior {
         visible_state: StateDelta {
             registers: Vec::new(),
             reservation_clears: Vec::new(),
+            reservation_establishes: Vec::new(),
             memory: vec![MemoryDelta {
                 address: BitVector::from_u64(0x1000, 64).unwrap(),
                 request: MemoryAccessRequest::new(AddrSpace::Data, 64, 64, 8, MemoryEndian::Little),
                 previous: Some(BitVector::from_u64(0, 64).unwrap()),
                 value: BitVector::from_u64(value, 64).unwrap(),
+                aarch64_asimd_access: None,
             }],
         },
         choices: Vec::new(),

@@ -31,6 +31,7 @@ type LoweredTerminator<S> =
 pub enum UnknownReason {
     IntrinsicClobber { site: EventSite, index: usize },
     CallReturn { from: BlockId },
+    PreciseLoadFault { site: EventSite },
 }
 
 /// Location of a register access during SSA replay. Reads are transient SSA
@@ -676,6 +677,7 @@ impl Function {
                 let mut hooks = StateHooks {
                     block: id,
                     fragment: fragment_index,
+                    rtl: fragment,
                     file: &arch.register_file,
                     tracked: &register_set,
                     state: &mut state,
@@ -745,6 +747,7 @@ impl Function {
 struct StateHooks<'a, S: RegisterSsaReplaySink> {
     block: BlockId,
     fragment: usize,
+    rtl: &'a crate::ir::Fragment,
     file: &'a RegisterFile,
     tracked: &'a BTreeSet<ParentReg>,
     state: &'a mut BTreeMap<ParentReg, S::Value>,
@@ -769,13 +772,32 @@ impl<S: RegisterSsaReplaySink> RegisterReplayHooks<S> for StateHooks<'_, S> {
         if self.commits.contains(&event) {
             self.checkpoint.clone_from(self.state);
         }
-        for edge in self.exceptional_edges.get(&event).into_iter().flatten() {
+        let Some(edges) = self.exceptional_edges.get(&event) else {
+            return Ok(());
+        };
+        let visible = match self.transaction {
+            architectura_core::TransactionModel::Restartable
+            | architectura_core::TransactionModel::PermittedMemorySubset
+            | architectura_core::TransactionModel::Aarch64StructuredStore => &self.checkpoint,
+            architectura_core::TransactionModel::Progressive => &*self.state,
+        };
+        let mut fault_state = None;
+        if let Some(destinations) = self.rtl.node_index(event)
+            .and_then(|index| self.rtl.nodes[index].aarch64_load_fault_destinations())
+        {
+            let mut state = visible.clone();
+            let site = self.event_site(event);
+            for register in destinations.registers() {
+                let parent = register_view(register, self.file).parent;
+                let unknown = emitter.fresh_unknown(UnknownReason::PreciseLoadFault { site }, parent)
+                    .map_err(RegisterSsaReplayError::Sink)?;
+                state.insert(parent, unknown);
+            }
+            fault_state = Some(state);
+        }
+        let visible = fault_state.as_ref().unwrap_or(visible);
+        for edge in edges {
             let to = block_handle(self.blocks, edge.target)?;
-            let visible = match self.transaction {
-                architectura_core::TransactionModel::Restartable
-                | architectura_core::TransactionModel::PermittedMemorySubset => &self.checkpoint,
-                architectura_core::TransactionModel::Progressive => self.state,
-            };
             let arguments = self.entries.edge_arguments(edge.target, visible)?;
             emitter
                 .emit_unwind_edge(
@@ -1105,7 +1127,8 @@ fn register_live_ins(
                 }) {
                     match fragment.transaction {
                         architectura_core::TransactionModel::Restartable
-                        | architectura_core::TransactionModel::PermittedMemorySubset => {
+                        | architectura_core::TransactionModel::PermittedMemorySubset
+                        | architectura_core::TransactionModel::Aarch64StructuredStore => {
                             rollback_live.extend(live_in[&edge.target].iter().copied());
                         }
                         architectura_core::TransactionModel::Progressive => {
@@ -1160,7 +1183,8 @@ fn register_live_ins(
                     }) {
                         match fragment.transaction {
                             architectura_core::TransactionModel::Restartable
-                            | architectura_core::TransactionModel::PermittedMemorySubset => {
+                            | architectura_core::TransactionModel::PermittedMemorySubset
+                            | architectura_core::TransactionModel::Aarch64StructuredStore => {
                                 rollback_live.extend(live_in[&edge.target].iter().copied());
                             }
                             architectura_core::TransactionModel::Progressive => {
@@ -1844,6 +1868,8 @@ mod tests {
                 cross_fragment_transactions: true,
                 progressive_exceptional_state: true,
                 permitted_memory_subset_exceptional_state: true,
+                unknown_nonfaulting_memory_exceptional_state: false,
+                unknown_register_exceptional_state: false,
                 canonical_prefix_progress: true,
                 instruction_execution_choice_groups: false,
             }

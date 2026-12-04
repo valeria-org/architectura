@@ -53,6 +53,14 @@ pub enum AccessKind {
     Lookup = 8,
     /// FP8 vector conversions use CheckSVEEnabled only with SME2.
     Fp8 = 9,
+    /// Word/doubleword COMPACT uses CheckSVEEnabled only with SME2.2.
+    Compact = 10,
+    /// Byte/halfword COMPACT also requires SVE2.2 or SME2.2.
+    CompactNarrow = 11,
+    /// EXPAND requires SVE2.2 or SME2.2 at every element width.
+    Expand = 12,
+    /// BDEP, BEXT and BGRP require FEAT_SVE_BitPerm.
+    BitPermute = 13,
 }
 impl TryFrom<u8> for AccessKind {
     type Error = ScalableStateError;
@@ -68,10 +76,22 @@ impl TryFrom<u8> for AccessKind {
             7 => Ok(Self::StreamingGroupV2),
             8 => Ok(Self::Lookup),
             9 => Ok(Self::Fp8),
+            10 => Ok(Self::Compact),
+            11 => Ok(Self::CompactNarrow),
+            12 => Ok(Self::Expand),
+            13 => Ok(Self::BitPermute),
             _ => Err(ScalableStateError::InvalidAccessKind),
         }
     }
 }
+
+/// Independently reported by ID_AA64ZFR0_EL1.BitPerm and ID_AA64SMFR0_EL1.SBitPerm.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BitPermuteFeatures {
+    pub sve: bool,
+    pub streaming: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Guest-selected lengths and resolved access policy, with no implicit defaults.
 pub struct ScalableState {
@@ -116,6 +136,30 @@ impl core::error::Error for ScalableStateError {}
 impl ScalableState {
     /// Access checks happen before any instruction dataflow or architectural write.
     pub fn vector_length(self, kind: AccessKind) -> Result<VectorLength, ScalableStateError> {
+        self.vector_length_with_sve2p2(kind, false)
+    }
+
+    /// Supply the separately configured SVE2.2 capability for feature checks.
+    pub fn vector_length_with_sve2p2(
+        self,
+        kind: AccessKind,
+        sve2p2_implemented: bool,
+    ) -> Result<VectorLength, ScalableStateError> {
+        let kind = match kind {
+            AccessKind::BitPermute => return Err(ScalableStateError::FeatureUnavailable),
+            AccessKind::Compact | AccessKind::CompactNarrow | AccessKind::Expand => {
+                if self.sme2p2_implemented {
+                    AccessKind::Current
+                } else if self.sve_implemented
+                    && (kind == AccessKind::Compact || sve2p2_implemented)
+                {
+                    AccessKind::NonStreaming
+                } else {
+                    return Err(ScalableStateError::FeatureUnavailable);
+                }
+            }
+            _ => kind,
+        };
         let permission = |allowed: Option<bool>| match allowed {
             Some(true) => Ok(()),
             Some(false) => Err(ScalableStateError::AccessTrap),
@@ -200,6 +244,35 @@ impl ScalableState {
             return Err(ScalableStateError::InvalidStreamingVectorLength);
         }
         Ok(selected)
+    }
+
+    /// Resolve BDEP, BEXT and BGRP using the guest's optional feature bits.
+    pub fn bit_permute_vector_length(
+        self,
+        features: BitPermuteFeatures,
+    ) -> Result<VectorLength, ScalableStateError> {
+        if !features.sve {
+            return Err(ScalableStateError::FeatureUnavailable);
+        }
+        self.vector_length(if features.streaming {
+            AccessKind::Current
+        } else {
+            AccessKind::NonStreaming
+        })
+    }
+
+    /// Resolve COMPACT with an explicit SVE2.2 capability for its narrow forms.
+    pub fn compact_vector_length(
+        self,
+        narrow: bool,
+        sve2p2_implemented: bool,
+    ) -> Result<VectorLength, ScalableStateError> {
+        let kind = if narrow {
+            AccessKind::CompactNarrow
+        } else {
+            AccessKind::Compact
+        };
+        self.vector_length_with_sve2p2(kind, sve2p2_implemented)
     }
 }
 

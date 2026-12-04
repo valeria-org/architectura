@@ -1308,6 +1308,8 @@ struct ContractInsn {
     address: u64,
     atomic_ordering: architectura_core::MemoryOrdering,
     compare_exchange_failure_ordering: architectura_core::CompareExchangeFailureOrdering,
+    aarch64_load_barrier_read_excluded: bool,
+    aarch64_non_temporal_pair_read: bool,
     fence_request: Option<architectura_core::FenceRequest>,
 }
 
@@ -1368,6 +1370,14 @@ impl InsnView for ContractInsn {
         &self,
     ) -> architectura_core::CompareExchangeFailureOrdering {
         self.compare_exchange_failure_ordering
+    }
+
+    fn aarch64_load_barrier_read_excluded(&self) -> bool {
+        self.aarch64_load_barrier_read_excluded
+    }
+
+    fn aarch64_non_temporal_pair_read(&self) -> bool {
+        self.aarch64_non_temporal_pair_read
     }
 
     fn fence_request(&self) -> Option<architectura_core::FenceRequest> {
@@ -1492,6 +1502,8 @@ fn synthetic_contract_insn(
         atomic_ordering: architectura_core::MemoryOrdering::SequentiallyConsistent,
         compare_exchange_failure_ordering:
             architectura_core::CompareExchangeFailureOrdering::SameAsEvent,
+        aarch64_load_barrier_read_excluded: false,
+        aarch64_non_temporal_pair_read: false,
         fence_request: None,
     }
 }
@@ -2138,6 +2150,8 @@ fn normalized_arm64_contract_insn(insn: &dyn InsnView) -> ContractInsn {
         address: insn.address(),
         atomic_ordering: insn.atomic_ordering(),
         compare_exchange_failure_ordering: insn.compare_exchange_failure_ordering(),
+        aarch64_load_barrier_read_excluded: insn.aarch64_load_barrier_read_excluded(),
+        aarch64_non_temporal_pair_read: insn.aarch64_non_temporal_pair_read(),
         fence_request: insn.fence_request(),
     }
 }
@@ -4864,9 +4878,9 @@ mod tests {
             ),
             (
                 "arm64",
-                1_706,
-                2_982,
-                11_252,
+                1_730,
+                3_010,
+                11_359,
                 // #47: exact Code/shape routes for scalable and optional public
                 // extensions. The original 388 row indices remain stable.
                 // 1,482 rows: 396 faithful, 1,071 partial, 12 opaque, 3 absent.
@@ -4906,9 +4920,15 @@ mod tests {
                 // its one record moves from mnemonic-route grain to
                 // representative grain; label, disposition, fidelity and every
                 // count are unchanged.
-                "a9020c4c9cf72bbb",
-                "7e416ce0a70ea5c3",
-                "13e86dc35005c5af",
+                // The Arm 2026-09 census adds 24 names and 28 encoding identities.
+                // Acquire-on-ZR, writeback overlap and compound pair transfers
+                // change existing form contracts.
+                // Add encoding witnesses for the corrected PACM and SME forms,
+                // declare the execution hints, and resolve LSCP pair accesses.
+                // Two DC ZVA witnesses retain its completed byte-store prefix.
+                "5363b42442f972ac",
+                "789f5c9a82d4a4e4",
+                "c0011455a8e14018",
             ),
         ];
         for (

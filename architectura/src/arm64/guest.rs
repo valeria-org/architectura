@@ -29,9 +29,16 @@ pub struct Bindings {
     pub scalable: crate::arm64::sve::ScalableState,
     pub storage: crate::arm64::sme_storage::StorageAccess,
     pub simd_access: Option<bool>,
+    /// Syndrome, if resolved by the guest, for a denied FP/AdvSIMD access.
+    /// Routing can change the class, for example when HCR_EL2.TGE redirects
+    /// an access trap to EL2 as an uncategorized exception.
+    pub simd_access_syndrome: Option<u32>,
     pub simd_sve_enabled: bool,
     pub afp: bool,
     pub ebf16: bool,
+    /// Separate SVE2.2 capability for byte and halfword COMPACT.
+    pub sve2p2: bool,
+    pub bit_permute: crate::arm64::sve::BitPermuteFeatures,
     pub sve2p3: bool,
     pub sme2p3: bool,
     /// Actual trap kind selected by the guest's EL/exception routing policy.
@@ -97,6 +104,12 @@ pub const FEATURE_NAMES: &[&str] = &[
     "RPRES",
     "LSCP",
     "SVE_AES2",
+    "LSC64B",
+    "SVE_LRCPC",
+    "RLCS",
+    "CFLT",
+    "SVE_BFSCALE",
+    "LSUI",
 ];
 #[cfg(feature = "arm64")]
 pub fn lscp_word(word: u32) -> Option<bool> {
@@ -112,6 +125,17 @@ pub fn lscp_word(word: u32) -> Option<bool> {
 pub enum AtomicForm {
     Rcw { bits: u16, kind: u8, soft: bool },
     Floating { bits: u16, bfloat: bool },
+}
+impl AtomicForm {
+    pub(crate) const fn load_barrier_read_excluded(self, word: u32) -> bool {
+        match self {
+            Self::Rcw {
+                bits: 64, kind: 0, ..
+            } => word >> 16 & 31 == 31,
+            Self::Rcw { bits: 64, .. } => word & 31 == 31,
+            _ => false,
+        }
+    }
 }
 #[cfg(feature = "arm64")]
 pub fn mte_memory_word(word: u32) -> Option<(u8, bool, bool)> {
@@ -297,7 +321,12 @@ impl Bindings {
         permissions: u8,
         access_fault: Option<architectura_core::FaultKind>,
     ) -> Result<Self, BindingError> {
-        if features >> FEATURE_NAMES.len() != 0 || permissions & 128 != 0 {
+        if features
+            .checked_shr(FEATURE_NAMES.len() as u32)
+            .unwrap_or(0)
+            != 0
+            || permissions & 128 != 0
+        {
             return Err(BindingError::InvalidValue);
         }
         let vl = crate::arm64::sve::VectorLength::new(vl).map_err(BindingError::Scalable)?;
@@ -351,15 +380,35 @@ impl Bindings {
                 halted: p(5),
             },
             simd_access: p(2),
+            simd_access_syndrome: None,
             simd_sve_enabled: permissions & 64 != 0,
             afp: f(22),
             ebf16: f(23),
+            sve2p2: false,
+            bit_permute: crate::arm64::sve::BitPermuteFeatures::default(),
             sve2p3: f(24),
             sme2p3: f(25),
             access_fault,
         })
     }
+    /// Configure SVE2.2 independently of the scalar C ABI feature mask.
+    pub fn with_sve2p2(mut self, implemented: bool) -> Self {
+        self.sve2p2 = implemented;
+        self
+    }
+
+    pub fn with_bit_permute(mut self, features: crate::arm64::sve::BitPermuteFeatures) -> Self {
+        self.bit_permute = features;
+        self
+    }
+
     pub fn has_feature(&self, name: &str) -> bool {
+        match name {
+            "SVE2p2" => return self.sve2p2,
+            "SVE_BitPerm" => return self.bit_permute.sve,
+            "SSVE_BitPerm" => return self.bit_permute.streaming,
+            _ => {}
+        }
         FEATURE_NAMES
             .iter()
             .position(|&candidate| candidate == name)
@@ -417,6 +466,9 @@ impl Bindings {
                 | "aarch64.fp.misc.access"
                 | "aarch64.simd.lut.access"
                 | "aarch64.sve.aes2.access"
+                | "aarch64.sve.lrcpc.access"
+                | "aarch64.release_scope.enabled"
+                | "aarch64.release_scope.marker"
         ) {
             return Ok(None);
         }
@@ -425,6 +477,34 @@ impl Bindings {
         }
         validate_values(d, args)?;
         let result = match id {
+            "aarch64.sve.lrcpc.access" => {
+                shape(d, &[], &[16])?;
+                if !self.has_feature("SVE_LRCPC") {
+                    return Err(BindingError::FeatureUnavailable);
+                }
+                let vl = self
+                    .scalable
+                    .vector_length(crate::arm64::sve::AccessKind::NonStreaming)
+                    .map_err(BindingError::Scalable)?
+                    .bits();
+                if vl < 256 {
+                    return Err(BindingError::FeatureUnavailable);
+                }
+                u64::from(vl)
+            }
+            "aarch64.release_scope.enabled" => {
+                shape(d, &[], &[1])?;
+                u64::from(self.has_feature("RLCS"))
+            }
+            "aarch64.release_scope.marker" => {
+                shape(d, &[1, 2], &[])?;
+                if crate::arm64::release_scope::ReleaseScopeHint::from_marker(args[1]).is_none() {
+                    return Err(BindingError::InvalidValue);
+                }
+                // The concrete executor has one PE. A concurrency model
+                // consumes this marker with arm64::release_scope.
+                return Ok(Some(Vec::new()));
+            }
             "aarch64.sve.aes2.access" => {
                 shape(d, &[], &[])?;
                 if !self.has_feature("SVE_AES2") {
@@ -486,7 +566,7 @@ impl Bindings {
             "aarch64.fp.bfloat.access" | "aarch64.fp.half.widening.access" => {
                 shape(d, &[16], &[])?;
                 let flags = args[0] as u16;
-                if flags & !0x303 != 0 || flags & 3 == 0 {
+                if flags & !0x307 != 0 || flags & 7 == 0 {
                     return Err(BindingError::InvalidValue);
                 }
                 if id == "aarch64.fp.half.widening.access" {
@@ -502,13 +582,10 @@ impl Bindings {
                     if flags & 1 != 0 && !self.has_feature("BF16") {
                         return Err(BindingError::FeatureUnavailable);
                     }
-                    if flags & 2 != 0
-                        && !(if flags & 512 != 0 {
-                            self.storage.b16b16_implemented
-                        } else {
-                            self.has_feature("SVE_B16B16")
-                        })
-                    {
+                    if flags & 2 != 0 && !self.has_feature("SVE_B16B16") {
+                        return Err(BindingError::FeatureUnavailable);
+                    }
+                    if flags & 4 != 0 && !self.has_feature("SVE_BFSCALE") {
                         return Err(BindingError::FeatureUnavailable);
                     }
                 }
@@ -674,14 +751,15 @@ impl Bindings {
                 return Ok(Some(Vec::new()));
             }
             "aarch64.sve.vector_length" => {
+                use crate::arm64::sve::AccessKind;
                 shape(d, &[8], &[16])?;
-                let kind = crate::arm64::sve::AccessKind::try_from(args[0] as u8)
-                    .map_err(BindingError::Scalable)?;
-                self.scalable
-                    .vector_length(kind)
-                    .map_err(BindingError::Scalable)?
-                    .bits()
-                    .into()
+                let kind = AccessKind::try_from(args[0] as u8).map_err(BindingError::Scalable)?;
+                let length = if kind == AccessKind::BitPermute {
+                    self.scalable.bit_permute_vector_length(self.bit_permute)
+                } else {
+                    self.scalable.vector_length_with_sve2p2(kind, self.sve2p2)
+                };
+                length.map_err(BindingError::Scalable)?.bits().into()
             }
             "aarch64.simd.write_extent" => {
                 shape(d, &[], &[16])?;
@@ -819,5 +897,20 @@ impl Bindings {
     }
     pub fn check_simd_access(&self) -> Result<(), BindingError> {
         permission(self.simd_access)
+    }
+
+    /// Resolve the Advanced SIMD streaming check after checking FP access.
+    pub(crate) fn check_streaming_simd(&self, streaming: bool) -> Result<(), BindingError> {
+        if self.scalable.sme_implemented && streaming {
+            match self.scalable.full_a64_enabled {
+                Some(true) => Ok(()),
+                Some(false) => Err(BindingError::Scalable(
+                    crate::arm64::sve::ScalableStateError::StreamingTrap,
+                )),
+                None => Err(BindingError::MissingPolicy),
+            }
+        } else {
+            Ok(())
+        }
     }
 }

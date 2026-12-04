@@ -137,9 +137,9 @@ fragment pointer_check(result: inout bits<64>, pointer: bits<64>, overflow: inou
 // `ADDPT`/`SUBPT Xd, Xn|SP, Xm{, LSL #amount}` and
 // `MADDPT`/`MSUBPT Xd, Xn, Xm, Xa`: Op is add or sub.
 template checked<Op: binop>(multiply: width) @identity("aarch64.pointer.scalar") {
+    opaque (controls) = cpa_controls() : bits<2>;
     let base = read operand 1 : bits<64>;
     let index = read operand 2 : bits<64>;
-    opaque (controls) = cpa_controls() : bits<2>;
     let pointer_checks = vec_extract(controls, 0) : bits<1>;
     let multiply_checks = vec_extract(controls, 1) : bits<1>;
     let overflow = const 0 : bits<1>;

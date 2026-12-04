@@ -1146,7 +1146,9 @@ fn root_exceptional_register_state(
 ) {
     match transaction {
         TransactionModel::Progressive => add_live_parents(live, universe.iter().copied()),
-        TransactionModel::Restartable | TransactionModel::PermittedMemorySubset => {
+        TransactionModel::Restartable
+        | TransactionModel::PermittedMemorySubset
+        | TransactionModel::Aarch64StructuredStore => {
             add_live_parents(checkpoint_live, universe.iter().copied());
         }
     }
@@ -1168,7 +1170,11 @@ fn root_terminal_exceptional_register_state(
     }
     match block.fragments.last().map(|fragment| fragment.transaction) {
         Some(TransactionModel::Progressive) | None => merge_liveness(live, trap_roots),
-        Some(TransactionModel::Restartable) | Some(TransactionModel::PermittedMemorySubset) => {
+        Some(
+            TransactionModel::Restartable
+            | TransactionModel::PermittedMemorySubset
+            | TransactionModel::Aarch64StructuredStore,
+        ) => {
             merge_liveness(checkpoint_live, trap_roots);
         }
     }

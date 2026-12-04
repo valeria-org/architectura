@@ -1,11 +1,12 @@
 language asem 1.0;
 module arm64.memory_transfer;
+import "registers.asem";
+import "memory_address.asem";
 
 // AArch64 single-register LDR/STR transfers (immediate, register-offset,
 // unscaled and literal forms). The decoder supplies the memory operand with its
-// exact access width and PC-relative literal address; address generation,
-// register-offset extension and pre/post-index writeback are decoder/operand
-// plumbing applied by `read operand`/`write operand` on that memory operand.
+// exact access width and PC-relative literal address. The guest checks the
+// base and resolves the logical address and writeback before the transfer.
 //
 // The extending loads take the access width from the table row's narrow width
 // (`LDRB` 8, `LDRSW` 32, ...) and the zero/sign choice from the row's extend
@@ -13,48 +14,155 @@ module arm64.memory_transfer;
 // destination register), never `dst_width`, which on a memory source reports
 // the source width.
 
-// `LDR`/`LDUR Rt|Vt, <mem>`: plain load at the destination width.
-template load() {
-    let value = read operand 1 : bits<dst_width>;
-    write operand 0 <- value;
-    finish fallthrough;
+// Arm DDI 0602: WBOVERLAPLD and WBOVERLAPST allow four outcomes.
+// 0=WBSUPPRESS (load) or NONE (store), 1=UNKNOWN, 2=UNDEF, 3=NOP.
+fragment overlap_outcome {
+    let unknown_code = const 1 : bits<2>;
+    let unknown = cmp eq(selection, unknown_code);
+    let undefined_code = const 2 : bits<2>;
+    let undefined = cmp eq(selection, undefined_code);
+    fault OVERLAP_UNDEFINED when undefined;
+    let transfer = cmp ult(selection, undefined_code);
 }
 
-// `LDR{S}{B,H,W}`/`LDUR{S}{B,H,W} Rt, <mem>`: narrow load, then extend.
-template load_extend() {
-    static if entry.has_narrow {
-        let src = read operand 1 : bits<entry_narrow_bits>;
+fragment load_overlap {
+    let selection = choose constrained_unpredictable scope instruction_execution key 0x4136_344c_4452_0000 : bits<2>;
+    expand overlap_outcome;
+    static if operand_count >= 5 {
+        expand prepare_memory(1, transfer) -> (address, updated);
     } else {
-        let src = read operand 1 : bits<operand_width(1)>;
+        let address = effective_address operand 1;
+    }
+    let loaded = load_cond(address, transfer) : bits<operand_width(1)>;
+}
+
+fragment finish_load_overlap {
+    // Both outcomes access memory at the decoded pre/post-index address.
+    // UNKNOWN then replaces the whole base X register, even for a Wt load.
+    let widened = zext(value) : bits<64>;
+    let arbitrary = choose unspecified : bits<64>;
+    let result = select(unknown, arbitrary, widened);
+    static if operand_width(0) >= 64 {
+        when transfer { write decoded operand 0 <- result : bits<64> parent bits<64> preserve; }
+    } else {
+        when transfer { write decoded operand 0 <- result : bits<64> parent bits<64> zero_extend; }
+    }
+}
+
+fragment read_single(access_bits: const) -> (value, updated) {
+    static if operand_count >= 5 {
+        let enabled = const 1 : bits<1>;
+        expand prepare_memory(1, enabled) -> (address, updated);
+        let value = load(address) : bits<access_bits>;
+    } else {
+        let value = read operand 1 : bits<access_bits>;
+        let updated = const 0 : bits<64>;
+    }
+}
+
+fragment commit_single_base(updated: value) -> () {
+    static if operand_count >= 5 {
+        write operand 4 <- updated;
+    }
+}
+
+fragment load_plain {
+    expand read_single(dst_width) -> (value, updated);
+    write operand 0 <- value;
+    expand commit_single_base(updated) -> ();
+}
+
+fragment load_extended {
+    static if entry.has_narrow {
+        expand read_single(entry_narrow_bits) -> (src, updated);
+    } else {
+        expand read_single(operand_width(1)) -> (src, updated);
     }
     let extended = extend entry(src) : bits<operand_width(0)>;
     write operand 0 <- extended;
+    expand commit_single_base(updated) -> ();
+}
+
+fragment store_plain {
+    let value = read operand 0 : bits<operand_width(1)>;
+    static if operand_count >= 5 {
+        let enabled = const 1 : bits<1>;
+        expand prepare_memory(1, enabled) -> (address, updated);
+        store(address, value);
+        write operand 4 <- updated;
+    } else {
+        write operand 1 <- value;
+    }
+}
+
+// `LDR Rt|Vt, <mem>`: plain load at the destination width.
+template load() {
+    static if writeback_overlaps_register(0, 1) {
+        expand load_overlap;
+        let value = zext(loaded) : bits<operand_width(0)>;
+        expand finish_load_overlap;
+    } else {
+        expand load_plain;
+    }
     finish fallthrough;
 }
 
-// `STR{B,H}`/`STUR{B,H} Rt|Vt, <mem>`: the memory operand's width selects the
+// `LDR{S}{B,H,W} Rt, <mem>`: narrow load, then extend.
+template load_extend() {
+    static if writeback_overlaps_register(0, 1) {
+        expand load_overlap;
+        let value = extend entry(loaded) : bits<operand_width(0)>;
+        expand finish_load_overlap;
+    } else {
+        expand load_extended;
+    }
+    finish fallthrough;
+}
+
+// `STR{B,H} Rt|Vt, <mem>`: the memory operand's width selects the
 // low byte/halfword/word of Wt/Xt (or the whole SIMD&FP register).
 template store() {
-    let value = read operand 0 : bits<operand_width(1)>;
-    write operand 1 <- value;
+    static if writeback_overlaps_register(0, 1) {
+        let selection = choose constrained_unpredictable scope instruction_execution key 0x4136_3453_5452_0000 : bits<2>;
+        expand overlap_outcome;
+        static if operand_count >= 5 {
+            expand prepare_memory(1, transfer) -> (address, updated);
+        } else {
+            let address = effective_address operand 1;
+            let updated = const 0 : bits<64>;
+        }
+        let original = read operand 0 : bits<operand_width(1)>;
+        let arbitrary = choose unspecified : bits<operand_width(1)>;
+        let value = select(unknown, arbitrary, original);
+        store_cond(address, value, transfer);
+        static if operand_count >= 5 {
+            when transfer { write decoded operand 4 <- updated : bits<64> parent bits<64> preserve; }
+        } else {
+            when transfer { writeback operand 1; }
+        }
+    } else {
+        expand store_plain;
+    }
     finish fallthrough;
 }
 
 program LDR route "LDR" = load();
-program LDUR route "LDUR" = load();
 program LDRB route "LDRB" = load_extend();
 program LDRH route "LDRH" = load_extend();
 program LDRSB route "LDRSB" = load_extend();
 program LDRSH route "LDRSH" = load_extend();
 program LDRSW route "LDRSW" = load_extend();
-program LDURB route "LDURB" = load_extend();
-program LDURH route "LDURH" = load_extend();
-program LDURSB route "LDURSB" = load_extend();
-program LDURSH route "LDURSH" = load_extend();
-program LDURSW route "LDURSW" = load_extend();
 program STR route "STR" = store();
-program STUR route "STUR" = store();
 program STRB route "STRB" = store();
 program STRH route "STRH" = store();
-program STURB route "STURB" = store();
-program STURH route "STURH" = store();
+
+// The unscaled offset forms have no writeback.
+pattern LDUR { expand load_plain; finish fallthrough; }
+pattern LDURB { expand load_extended; finish fallthrough; }
+pattern LDURH { expand load_extended; finish fallthrough; }
+pattern LDURSB { expand load_extended; finish fallthrough; }
+pattern LDURSH { expand load_extended; finish fallthrough; }
+pattern LDURSW { expand load_extended; finish fallthrough; }
+pattern STUR { expand store_plain; finish fallthrough; }
+pattern STURB { expand store_plain; finish fallthrough; }
+pattern STURH { expand store_plain; finish fallthrough; }

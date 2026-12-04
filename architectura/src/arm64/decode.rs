@@ -13,12 +13,12 @@ use std::sync::OnceLock;
 use architectura_core::decoder::{DecodeContext, DecodeOutcome, NoDecodeState};
 use architectura_core::AddrSpace;
 use architectura_core::{
-    Architecture, ArchitectureProfileId, CompareExchangeFailureOrdering, Cond, DecodeFeature,
-    DecodedImmediate, DecodedImmediateError, DecodedInsn, Decoder, DecoderFailure,
-    DecoderFailureKind, FenceAccess, FenceCompletion, FenceDomain, FenceKind, FenceRequest,
-    FenceScope, FlowClass, InsnView, MemoryOrdering, MemoryView, OperandView, RegisterDesc,
-    RegisterExtend, RegisterExtendKind, RegisterShift, RegisterShiftKind, SemIndex,
-    SystemRegisterSelector, Writeback,
+    Aarch64DsbMaintenance, Aarch64DsbXs, Architecture, ArchitectureProfileId,
+    CompareExchangeFailureOrdering, Cond, DecodeFeature, DecodedImmediate, DecodedImmediateError,
+    DecodedInsn, Decoder, DecoderFailure, DecoderFailureKind, FenceAccess, FenceCompletion,
+    FenceDomain, FenceKind, FenceRequest, FenceScope, FlowClass, InsnView, MemoryOrdering,
+    MemoryView, OperandView, RegisterDesc, RegisterExtend, RegisterExtendKind, RegisterShift,
+    RegisterShiftKind, SemIndex, SystemRegisterSelector, Writeback,
 };
 use farm64::{
     Code, Condition, Decoder as FarmDecoder, DecoderOptions, ExtendType, Feature, FlowControl,
@@ -30,13 +30,19 @@ use crate::arm64::decoded_profile::{
     DecodedFormProfile,
 };
 use crate::arm64::decoder_contract_words::DECODER_CONTRACT_WORDS;
+use crate::arm64::decoder_extensions::{
+    ConditionalFault, Form as ExtensionForm, OrderedTransfer, IDENTITY_WORDS,
+};
 use crate::arm64::regmap;
 use crate::arm64::table::ARM64_SEMANTICS;
+use crate::arm64::tlbi::Tlbi;
 use crate::arm64::{
-    ARM64_MANIFEST, ARM64_PROFILE_BASE, ARM64_PROFILE_BF16, ARM64_PROFILE_COMPLEX,
-    ARM64_PROFILE_CRYPTO, ARM64_PROFILE_DOT_PRODUCT, ARM64_PROFILE_FIXED_WIDTH_SIMD,
-    ARM64_PROFILE_FP16, ARM64_PROFILE_FP8, ARM64_PROFILE_LSE, ARM64_PROFILE_OTHER_EXTENSION,
-    ARM64_PROFILE_SME, ARM64_PROFILE_SVE, ARM64_PROFILE_UNKNOWN_EXTENSION,
+    ARM64_FEATURE_FLAGM, ARM64_FEATURE_FLAGM2, ARM64_FEATURE_LSC64B, ARM64_FEATURE_LSCP,
+    ARM64_FEATURE_XS, ARM64_MANIFEST, ARM64_PROFILE_BASE, ARM64_PROFILE_BF16,
+    ARM64_PROFILE_COMPLEX, ARM64_PROFILE_CRYPTO, ARM64_PROFILE_DOT_PRODUCT,
+    ARM64_PROFILE_FIXED_WIDTH_SIMD, ARM64_PROFILE_FP16, ARM64_PROFILE_FP8, ARM64_PROFILE_LSE,
+    ARM64_PROFILE_OTHER_EXTENSION, ARM64_PROFILE_SME, ARM64_PROFILE_SVE,
+    ARM64_PROFILE_UNKNOWN_EXTENSION,
 };
 
 /// Decoder-owned predicate for an AArch64 pure conditional branch.
@@ -110,12 +116,15 @@ pub fn conditional_branch_metadata(insn: &Instruction) -> Option<ConditionalBran
     })
 }
 
-/// A decoded farm64 instruction, viewed through the neutral surface.
-pub struct FarmInsn(Instruction);
+/// A decoded farm64 instruction and its resolved intent-to-read feature.
+pub struct FarmInsn(Instruction, bool);
 
 impl FarmInsn {
     /// Architecture-owned name, including exact forms absent from fARM64.
     pub fn mnemonic_name(&self) -> &str {
+        if let Some(tlbi) = self.tlbi() {
+            return if tlbi.paired() { "tlbip" } else { "tlbi" };
+        }
         crate::arm64::decoder_extensions::Form::decode(self.0.word())
             .map(|f| f.mnemonic())
             .unwrap_or_else(|| self.0.mnemonic().name())
@@ -198,6 +207,13 @@ impl FarmInsn {
         }
         if let Some(ops) = crate::arm64::ls64::operands(self.instruction()) {
             return Some(ops);
+        }
+        if crate::arm64::rcpc::SimdUnscaled::decode(self.0.word()).is_some() {
+            return Some(vec![
+                convert_operand(&self.0, 0).ok()?,
+                convert_operand(&self.0, 1).ok()?,
+                unsigned_immediate(u64::from(self.0.word()), 32).ok()?,
+            ]);
         }
         if let Some(ops) = crate::arm64::pauth::operands(self.instruction()) {
             return Some(ops);
@@ -334,14 +350,27 @@ impl FarmInsn {
     pub fn into_instruction(self) -> Instruction {
         self.0
     }
+
+    /// Ordered translation maintenance and its encoded selector.
+    pub fn tlbi(&self) -> Option<Tlbi> {
+        Tlbi::from_word(self.0.word())
+    }
 }
 
 impl TryFrom<Instruction> for FarmInsn {
     type Error = DecoderFailure;
 
     fn try_from(insn: Instruction) -> Result<Self, Self::Error> {
+        if Tlbi::in_namespace(insn.word()) {
+            return Tlbi::from_word(insn.word())
+                .map(|_| Self(insn, false))
+                .ok_or_else(|| {
+                    DecoderFailure::new(DecoderFailureKind::InvalidEncoding, insn.ip(), insn.len())
+                        .with_detail("unallocated AArch64 TLBI selector or pair register")
+                });
+        }
         if crate::arm64::decoder_extensions::Form::decode(insn.word()).is_some() {
-            return Ok(Self(insn));
+            return Ok(Self(insn, false));
         }
         if insn.is_invalid() || !post_register_operands_are_well_formed(&insn) {
             return Err(DecoderFailure::new(
@@ -350,7 +379,7 @@ impl TryFrom<Instruction> for FarmInsn {
                 insn.len(),
             ));
         }
-        let candidate = Self(insn);
+        let candidate = Self(insn, false);
         if candidate.grouped_operand_map().is_some() {
             return Ok(candidate);
         }
@@ -361,11 +390,15 @@ impl TryFrom<Instruction> for FarmInsn {
                     .with_detail(format!("farm64 operand conversion failed: {error}"))
             })?;
         }
-        Ok(Self(insn))
+        Ok(Self(insn, false))
     }
 }
 
 impl InsnView for FarmInsn {
+    fn aarch64_prefetch_ir_enabled(&self) -> bool {
+        self.1
+    }
+
     fn operand_count(&self) -> usize {
         if let Some(operands) = self.grouped_operand_map() {
             return operands.len();
@@ -428,6 +461,12 @@ impl InsnView for FarmInsn {
         if let Some(form) = crate::arm64::decoder_extensions::Form::decode(self.0.word()) {
             return match form {
                 crate::arm64::decoder_extensions::Form::Table { .. } => 512,
+                crate::arm64::decoder_extensions::Form::ExtendedHint
+                | crate::arm64::decoder_extensions::Form::OrderedLs64(_)
+                | crate::arm64::decoder_extensions::Form::Auth171615 { .. } => 64,
+                ExtensionForm::ConditionalFault(fault) => fault.width(self.0.word()),
+                ExtensionForm::SveOrdered { .. } => 2048,
+                ExtensionForm::ScopedReleaseBoundary | ExtensionForm::ScopeRelease => 64,
                 _ => 128,
             };
         }
@@ -468,6 +507,12 @@ impl InsnView for FarmInsn {
         architectura_core::InsnEncoding::new(&self.0.word().to_le_bytes())
     }
     fn predicate(&self) -> Option<Cond> {
+        if matches!(
+            ExtensionForm::decode(self.0.word()),
+            Some(ExtensionForm::ConditionalFault(ConditionalFault::Flags))
+        ) {
+            return Some(map_condition(Condition::from_bits(self.0.word() as u8)));
+        }
         let cond = self.0.condition().map(map_condition);
         // `CINV Rd, Rn, cond` prints the alias condition; it executes as
         // `CSINV Rd, Rn, Rn, invert(cond)`, whose row reads the encoded one.
@@ -607,6 +652,9 @@ impl InsnView for FarmInsn {
             return Some((bits, total / bits));
         }
         if let Some(bits) = crate::arm64::sve_count::element_bits(self.instruction()) {
+            return Some((bits, crate::arm64::sve::MAX_VL_BITS / bits));
+        }
+        if let Some(bits) = crate::arm64::sve_integer::compact_element_bits(self.instruction()) {
             return Some((bits, crate::arm64::sve::MAX_VL_BITS / bits));
         }
         if self.0.code() == Code::SveMovprfxZz {
@@ -806,7 +854,17 @@ impl InsnView for FarmInsn {
     }
 
     fn atomic_ordering(&self) -> MemoryOrdering {
-        lse_ordering(&self.0.mnemonic().name().to_uppercase()).unwrap_or(MemoryOrdering::Unknown)
+        let name = self.0.mnemonic().name().to_uppercase();
+        let ordering = lse_ordering(&name).unwrap_or(MemoryOrdering::Unknown);
+        if lse_base(&name).is_some_and(|base| lse_discarded_result(base, self.0.word())) {
+            match ordering {
+                MemoryOrdering::Acquire => MemoryOrdering::Relaxed,
+                MemoryOrdering::AcquireRelease => MemoryOrdering::Release,
+                _ => ordering,
+            }
+        } else {
+            ordering
+        }
     }
 
     fn compare_exchange_failure_ordering(&self) -> CompareExchangeFailureOrdering {
@@ -814,15 +872,29 @@ impl InsnView for FarmInsn {
         if !name.starts_with("CAS") {
             return CompareExchangeFailureOrdering::Unknown;
         }
-        match lse_ordering(&name) {
-            Some(MemoryOrdering::Acquire | MemoryOrdering::AcquireRelease) => {
+        match self.atomic_ordering() {
+            MemoryOrdering::Acquire | MemoryOrdering::AcquireRelease => {
                 CompareExchangeFailureOrdering::Explicit(MemoryOrdering::Acquire)
             }
-            Some(MemoryOrdering::Relaxed | MemoryOrdering::Release) => {
+            MemoryOrdering::Relaxed | MemoryOrdering::Release => {
                 CompareExchangeFailureOrdering::Explicit(MemoryOrdering::Relaxed)
             }
             _ => CompareExchangeFailureOrdering::Unknown,
         }
+    }
+
+    fn aarch64_load_barrier_read_excluded(&self) -> bool {
+        let name = self.0.mnemonic().name().to_uppercase();
+        lse_base(&name).is_some_and(|base| lse_discarded_result(base, self.0.word()))
+            || crate::arm64::atomic_extra::load_barrier_read_excluded(&self.0)
+            || crate::arm64::rcw::guest_form(&self.0).is_some_and(|(bits, kind, soft)| {
+                crate::arm64::guest::AtomicForm::Rcw { bits, kind, soft }
+                    .load_barrier_read_excluded(self.0.word())
+            })
+    }
+
+    fn aarch64_non_temporal_pair_read(&self) -> bool {
+        self.0.mnemonic() == Mnemonic::Ldnp
     }
 
     fn fence_request(&self) -> Option<FenceRequest> {
@@ -871,12 +943,41 @@ fn indexed_arrangement_element_bits(a: farm64::VectorArrangement) -> Option<u16>
 impl DecodedInsn for FarmInsn {
     type Mnemonic = Mnemonic;
     fn mnemonic(&self) -> Mnemonic {
+        if let Some(tlbi) = self.tlbi() {
+            return if tlbi.paired() {
+                Mnemonic::Tlbip
+            } else {
+                Mnemonic::Tlbi
+            };
+        }
         if let Some(form) = crate::arm64::decoder_extensions::Form::decode(self.0.word()) {
             return match form {
                 crate::arm64::decoder_extensions::Form::Table { load: true } => Mnemonic::Ldr,
                 crate::arm64::decoder_extensions::Form::Table { load: false } => Mnemonic::Str,
                 crate::arm64::decoder_extensions::Form::Lane { load: true, .. } => Mnemonic::Ld1,
                 crate::arm64::decoder_extensions::Form::Lane { load: false, .. } => Mnemonic::St1,
+                crate::arm64::decoder_extensions::Form::ExtendedHint => Mnemonic::Hint,
+                ExtensionForm::OrderedLs64(transfer) => match transfer {
+                    OrderedTransfer::Load => Mnemonic::Ld64b,
+                    OrderedTransfer::Store => Mnemonic::St64b,
+                    OrderedTransfer::StoreStatus => Mnemonic::St64bv,
+                    OrderedTransfer::StoreAccdata => Mnemonic::St64bv0,
+                },
+                ExtensionForm::ConditionalFault(_) => Mnemonic::Brk,
+                ExtensionForm::SveOrdered { load: true } => Mnemonic::Ldr,
+                ExtensionForm::SveOrdered { load: false } => Mnemonic::Str,
+                ExtensionForm::ScopedReleaseBoundary | ExtensionForm::ScopeRelease => {
+                    Mnemonic::Hint
+                }
+                crate::arm64::decoder_extensions::Form::Auth171615 {
+                    authenticate,
+                    key_b,
+                } => match (authenticate, key_b) {
+                    (false, false) => Mnemonic::Pacia1716,
+                    (false, true) => Mnemonic::Pacib1716,
+                    (true, false) => Mnemonic::Autia1716,
+                    (true, true) => Mnemonic::Autib1716,
+                },
             };
         }
         self.0.mnemonic()
@@ -916,8 +1017,9 @@ impl Decoder for Farm64Decoder {
             .with_detail("reserved SMSTART/SMSTOP CRm field"));
         }
         let feature = insn.code().feature();
+        let extension = crate::arm64::decoder_extensions::Form::decode(insn.word());
         let mut has_vector = matches!(
-            crate::arm64::decoder_extensions::Form::decode(insn.word()),
+            extension,
             Some(crate::arm64::decoder_extensions::Form::Lane { .. })
         );
         let mut has_scalar_fp = false;
@@ -927,21 +1029,50 @@ impl Decoder for Farm64Decoder {
                 has_scalar_fp |= reg.class() == RegClass::ScalarFp;
             }
         }
-        let name = insn.mnemonic().name();
+        let mnemonic = insn.mnemonic();
+        let name = mnemonic.name();
         let floating_scalar = has_scalar_fp
             && (name.starts_with('f') || name.contains("cvtf") || name.contains("fcvt"));
-        let required = if matches!(feature, Feature::Lse | Feature::Lse128) {
-            Some((DecodeFeature(2), "lse"))
-        } else if has_vector || (has_scalar_fp && !floating_scalar) {
-            Some((DecodeFeature(0), "neon"))
-        } else if floating_scalar {
-            Some((DecodeFeature(1), "fp"))
-        } else {
-            None
-        };
-        if let Some((required, name)) = required
-            && !context.enabled_features().contains(required)
+        let enabled = context.enabled_features();
+        if let Some(tlbi) = Tlbi::from_word(insn.word())
+            && let Some(missing) = tlbi.missing_feature(enabled)
         {
+            let name = ARM64_MANIFEST.extensions[usize::from(missing.0)].name;
+            return Err(DecoderFailure::new(
+                DecoderFailureKind::InvalidEncoding,
+                address,
+                bytes.len(),
+            )
+            .with_detail(format!("AArch64 TLBI requires disabled feature {name}")));
+        }
+        use crate::arm64::rcpc::RcpcLevel;
+        let simd_unscaled = matches!(feature, Feature::Rcpc3)
+            && matches!(mnemonic, Mnemonic::Ldapur | Mnemonic::Stlur);
+        let lscp = matches!(
+            insn.code(),
+            Code::LdapPair | Code::LdappPair | Code::StlpPair
+        );
+        let rcpc = match mnemonic {
+            // farm64 also tags the LSCP encodings as Rcpc3. Arm assigns them
+            // a separate feature advertised by ID_AA64ISAR3_EL1.LSCP.
+            _ if matches!(feature, Feature::Rcpc3) && !lscp => RcpcLevel::Lrcpc3,
+            Mnemonic::Ldapr | Mnemonic::Ldaprb | Mnemonic::Ldaprh => RcpcLevel::Lrcpc,
+            Mnemonic::Ldapur
+            | Mnemonic::Ldapurb
+            | Mnemonic::Ldapurh
+            | Mnemonic::Ldapursb
+            | Mnemonic::Ldapursh
+            | Mnemonic::Ldapursw
+            | Mnemonic::Stlur
+            | Mnemonic::Stlurb
+            | Mnemonic::Stlurh => RcpcLevel::Lrcpc2,
+            _ if matches!(extension, Some(ExtensionForm::Lane { .. })) => RcpcLevel::Lrcpc3,
+            _ => RcpcLevel::None,
+        };
+        if let Some(required) = rcpc.decode_feature()
+            && RcpcLevel::from_features(enabled) < rcpc
+        {
+            let name = ARM64_MANIFEST.extensions[usize::from(required.0)].name;
             return Err(DecoderFailure::new(
                 DecoderFailureKind::InvalidEncoding,
                 address,
@@ -951,7 +1082,51 @@ impl Decoder for Farm64Decoder {
                 "instruction requires disabled AArch64 feature {name}"
             )));
         }
-        FarmInsn::try_from(insn).map(DecodeOutcome::unchanged)
+        let required =
+            extension
+                .and_then(ExtensionForm::decode_feature)
+                .or_else(|| match mnemonic {
+                    Mnemonic::Axflag | Mnemonic::Xaflag => Some(ARM64_FEATURE_FLAGM2),
+                    Mnemonic::Cfinv | Mnemonic::Rmif | Mnemonic::Setf8 | Mnemonic::Setf16 => {
+                        // ID_AA64ISAR0_EL1.TS=2 includes the behavior at TS=1.
+                        (!enabled.contains(ARM64_FEATURE_FLAGM2)).then_some(ARM64_FEATURE_FLAGM)
+                    }
+                    Mnemonic::Dsb if is_dsb_nxs(insn.word()) => Some(ARM64_FEATURE_XS),
+                    Mnemonic::Addpt
+                    | Mnemonic::Subpt
+                    | Mnemonic::Maddpt
+                    | Mnemonic::Msubpt
+                    | Mnemonic::Madpt
+                    | Mnemonic::Mlapt => Some(crate::arm64::ARM64_FEATURE_CPA),
+                    _ if lscp && !enabled.contains(ARM64_FEATURE_LSC64B) => {
+                        Some(ARM64_FEATURE_LSCP)
+                    }
+                    _ if simd_unscaled => Some(DecodeFeature(1)), // FEAT_FP in the SIMD&FP description.
+                    _ if matches!(feature, Feature::Lse | Feature::Lse128) => {
+                        Some(DecodeFeature(2))
+                    }
+                    _ if has_vector || (has_scalar_fp && !floating_scalar) => {
+                        Some(DecodeFeature(0))
+                    }
+                    _ if floating_scalar => Some(DecodeFeature(1)),
+                    _ => None,
+                });
+        if let Some(required) = required
+            && !enabled.contains(required)
+        {
+            let name = ARM64_MANIFEST.extensions[usize::from(required.0)].name;
+            return Err(DecoderFailure::new(
+                DecoderFailureKind::InvalidEncoding,
+                address,
+                bytes.len(),
+            )
+            .with_detail(format!(
+                "instruction requires disabled AArch64 feature {name}"
+            )));
+        }
+        let mut insn = FarmInsn::try_from(insn)?;
+        insn.1 = enabled.contains(crate::arm64::ARM64_FEATURE_PCDPHINT);
+        Ok(DecodeOutcome::unchanged(insn))
     }
 }
 
@@ -1199,10 +1374,7 @@ pub fn architecture_profiles_for_instruction(
     instruction: &Instruction,
 ) -> Vec<ArchitectureProfileId> {
     if let Some(form) = crate::arm64::decoder_extensions::Form::decode(instruction.word()) {
-        return vec![match form {
-            crate::arm64::decoder_extensions::Form::Table { .. } => ARM64_PROFILE_SME,
-            _ => ARM64_PROFILE_FIXED_WIDTH_SIMD,
-        }];
+        return vec![form.architecture_profile()];
     }
     let feature = instruction.code().feature();
     let is_crypto = crypto_code(instruction.code());
@@ -1351,17 +1523,23 @@ pub fn decoder_form_catalog() -> Result<Vec<DecoderFormCatalogEntry>, DecoderFor
 
 /// Enumerate the native mnemonic catalog plus exact architecture-owned additions.
 pub fn decoder_mnemonic_catalog() -> Vec<DecoderMnemonicCatalogEntry> {
+    let mut extension_names = std::collections::BTreeSet::new();
     Mnemonic::values()
         .map(|mnemonic| DecoderMnemonicCatalogEntry {
             mnemonic: mnemonic.name().to_uppercase(),
             semantic_index: sem_index_for_mnemonic(mnemonic),
         })
         .chain(
-            ["LDAP1", "STL1"]
-                .into_iter()
-                .map(|name| DecoderMnemonicCatalogEntry {
-                    mnemonic: name.into(),
-                    semantic_index: sem_index_for_name(name),
+            IDENTITY_WORDS
+                .iter()
+                .map(|&word| ExtensionForm::decode(word).unwrap())
+                .filter(|form| {
+                    !matches!(form, ExtensionForm::Table { .. })
+                        && extension_names.insert(form.mnemonic())
+                })
+                .map(|form| DecoderMnemonicCatalogEntry {
+                    mnemonic: form.mnemonic().into(),
+                    semantic_index: sem_index_for_name(form.mnemonic()),
                 }),
         )
         .collect()
@@ -1375,23 +1553,14 @@ pub fn decoder_code_catalog() -> Vec<DecoderCodeCatalogEntry> {
             canonical_mnemonic: code.mnemonic().name().to_uppercase(),
             profiles: architecture_profiles_for_code(code),
         })
-        .chain(
-            [0xe11f8000, 0xe13f8000, 0x0d418400, 0x0d018400]
-                .into_iter()
-                .map(|word| {
-                    let form = crate::arm64::decoder_extensions::Form::decode(word).unwrap();
-                    DecoderCodeCatalogEntry {
-                        encoding: form.identity().into(),
-                        canonical_mnemonic: form.mnemonic().into(),
-                        profiles: vec![match form {
-                            crate::arm64::decoder_extensions::Form::Table { .. } => {
-                                ARM64_PROFILE_SME
-                            }
-                            _ => ARM64_PROFILE_FIXED_WIDTH_SIMD,
-                        }],
-                    }
-                }),
-        )
+        .chain(IDENTITY_WORDS.iter().map(|&word| {
+            let form = ExtensionForm::decode(word).unwrap();
+            DecoderCodeCatalogEntry {
+                encoding: form.identity().into(),
+                canonical_mnemonic: form.mnemonic().into(),
+                profiles: vec![form.architecture_profile()],
+            }
+        }))
         .collect()
 }
 
@@ -1435,6 +1604,14 @@ pub fn decoder_form_catalog_for_profile(
 /// names are folded onto the canonical shadow-program row without losing the
 /// decoded width or ordering metadata.
 pub fn sem_index(insn: &Instruction) -> Option<SemIndex> {
+    if Tlbi::in_namespace(insn.word()) {
+        let tlbi = Tlbi::from_word(insn.word())?;
+        return sem_index_for_mnemonic(if tlbi.paired() {
+            Mnemonic::Tlbip
+        } else {
+            Mnemonic::Tlbi
+        });
+    }
     if let Some(form) = crate::arm64::decoder_extensions::Form::decode(insn.word()) {
         return table_index()
             .get(form.mnemonic())
@@ -1472,6 +1649,9 @@ pub fn specification_boundary(code: Code) -> Option<&'static str> {
 /// encodings, preserving their profile identities.
 #[must_use]
 pub fn decoder_profile_supported(insn: &Instruction) -> bool {
+    if Tlbi::in_namespace(insn.word()) {
+        return Tlbi::from_word(insn.word()).is_some();
+    }
     if crate::arm64::decoder_extensions::Form::decode(insn.word()).is_some() {
         return true;
     }
@@ -1763,97 +1943,71 @@ fn lse_ordering(name: &str) -> Option<MemoryOrdering> {
     })
 }
 
+fn lse_discarded_result(base: &str, word: u32) -> bool {
+    match base {
+        "CAS" => word >> 16 & 31 == 31,
+        "CASP" | "SWPP" | "LDCLRP" | "LDSETP" => false,
+        _ => word & 31 == 31,
+    }
+}
+
+const fn is_dsb_nxs(word: u32) -> bool {
+    word & !0x0c00 == 0xd503_323f
+}
+
 fn aarch64_fence_request(insn: &Instruction) -> Option<FenceRequest> {
+    use Aarch64DsbMaintenance as Maintenance;
     let mnemonic = insn.mnemonic();
     if mnemonic == Mnemonic::Isb {
-        let option = barrier_option(insn);
-        return Some(match option {
-            BarrierOption::Named("sy") | BarrierOption::Default => FenceRequest::new(
-                FenceKind::InstructionSynchronization,
-                MemoryOrdering::NotApplicable,
-                FenceScope::Core,
-                FenceDomain::NonShareable,
-                FenceAccess::InstructionFetch,
-                FenceCompletion::SynchronizeInstructionStream,
-            ),
-            BarrierOption::Raw(raw) => FenceRequest::new(
-                FenceKind::InstructionSynchronization,
-                MemoryOrdering::NotApplicable,
-                FenceScope::Unknown,
-                FenceDomain::Custom(raw),
-                FenceAccess::InstructionFetch,
-                FenceCompletion::SynchronizeInstructionStream,
-            ),
-            BarrierOption::Named(_) => FenceRequest::unknown(),
-        });
-    }
-    if !matches!(mnemonic, Mnemonic::Dmb | Mnemonic::Dsb) {
-        return None;
+        // All CRm values invoke InstructionSynchronizationBarrier().
+        return Some(FenceRequest::new(
+            FenceKind::InstructionSynchronization,
+            MemoryOrdering::NotApplicable,
+            FenceScope::Core,
+            FenceDomain::NonShareable,
+            FenceAccess::InstructionFetch,
+            FenceCompletion::SynchronizeInstructionStream,
+        ));
     }
 
-    let completion = if mnemonic == Mnemonic::Dsb {
-        FenceCompletion::CompleteAccesses
-    } else {
-        FenceCompletion::OrderingOnly
+    let word = insn.word();
+    let explicit_nxs = is_dsb_nxs(word);
+    let option = word >> 8 & 15;
+    // Arm DDI 0602 defines the required ordinary accesses by CRm<1:0>.
+    // The explicit nXS encoding orders the same accesses as a full DSB.
+    let (access, ordering) = match (explicit_nxs, option & 3) {
+        (false, 1) => (FenceAccess::Reads, MemoryOrdering::Acquire),
+        (false, 2) => (FenceAccess::Writes, MemoryOrdering::Release),
+        _ => (FenceAccess::ReadsAndWrites, MemoryOrdering::AcquireRelease),
     };
-    let option = barrier_option(insn);
-    let (scope, domain, access) = match option {
-        BarrierOption::Named(name) => barrier_option_parts(name)?,
-        BarrierOption::Default => barrier_option_parts("sy")?,
-        BarrierOption::Raw(raw) => (
-            FenceScope::Unknown,
-            FenceDomain::Custom(raw),
-            FenceAccess::Custom(raw),
-        ),
-    };
-    let ordering = match access {
-        FenceAccess::Reads => MemoryOrdering::Acquire,
-        FenceAccess::Writes => MemoryOrdering::Release,
-        FenceAccess::ReadsAndWrites | FenceAccess::All => MemoryOrdering::AcquireRelease,
-        _ => MemoryOrdering::Unknown,
+    let completion = match mnemonic {
+        Mnemonic::Dmb => FenceCompletion::OrderingOnly,
+        Mnemonic::Dsb => {
+            let maintenance = match (explicit_nxs, option & 3, option >> 2) {
+                (false, 1 | 2, _) => Maintenance::None,
+                (true, _, 1) | (false, 3, 1) => Maintenance::NonShareable,
+                (true, _, 2) | (false, 3, 2) => Maintenance::InnerShareable,
+                _ => Maintenance::OuterShareable,
+            };
+            FenceCompletion::Aarch64DataSynchronization {
+                maintenance,
+                xs: if explicit_nxs {
+                    Aarch64DsbXs::XsZero
+                } else {
+                    Aarch64DsbXs::ByHcrxEl2
+                },
+            }
+        }
+        _ => return None,
     };
     Some(FenceRequest::new(
         FenceKind::Memory,
         ordering,
-        scope,
-        domain,
+        FenceScope::System,
+        FenceDomain::FullSystem,
         access,
         completion,
     ))
-}
-
-#[derive(Clone, Copy)]
-enum BarrierOption {
-    Named(&'static str),
-    Raw(u16),
-    Default,
-}
-
-fn barrier_option(insn: &Instruction) -> BarrierOption {
-    match insn.op(0) {
-        Operand::SysOp(token) => BarrierOption::Named(token.name()),
-        Operand::ImmUnsigned(raw) => BarrierOption::Raw(raw as u16),
-        _ => BarrierOption::Default,
-    }
-}
-
-fn barrier_option_parts(name: &str) -> Option<(FenceScope, FenceDomain, FenceAccess)> {
-    let name = name.strip_suffix("nxs").unwrap_or(name);
-    let (domain_name, access) = if let Some(prefix) = name.strip_suffix("ld") {
-        (prefix, FenceAccess::Reads)
-    } else if let Some(prefix) = name.strip_suffix("st") {
-        (prefix, FenceAccess::Writes)
-    } else {
-        (name, FenceAccess::ReadsAndWrites)
-    };
-    let (scope, domain) = match domain_name {
-        "" | "sy" => (FenceScope::System, FenceDomain::FullSystem),
-        "ish" => (FenceScope::Cluster, FenceDomain::InnerShareable),
-        "osh" => (FenceScope::System, FenceDomain::OuterShareable),
-        "nsh" => (FenceScope::Core, FenceDomain::NonShareable),
-        _ => return None,
-    };
-    Some((scope, domain, access))
 }
 
 /// Data width of an LSE or exclusive byte/halfword mnemonic. Word/doubleword
@@ -2160,6 +2314,9 @@ pub(crate) fn convert_operand(
     insn: &Instruction,
     i: usize,
 ) -> Result<OperandView, OperandConversionError> {
+    if i == 0 && matches!(insn.mnemonic().name(), "prfm" | "prfum") {
+        return unsigned_immediate(u64::from(insn.word() & 31), 5);
+    }
     let bits = dominant_bits(insn);
     let immediate_bits = integer_immediate_bits(insn, i);
     let memory_bits = atomic_memory_access_bits(insn)

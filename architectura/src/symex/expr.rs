@@ -9,14 +9,14 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::symex::semantic::{SemanticInvocationId, SemanticOpId};
-use crate::symex::shadow::{lift, Meaning};
+use crate::symex::shadow::{Meaning, ShadowValue};
 use architectura_core::{
     binop_is_commutative, swapped_compare, BinOp, ChoiceId, ChoiceKey, ChoiceRequest, ChoiceScope,
     ChoiceSpec, ChoiceValidationError, CmpOp, InstructionExecutionGroupId, UnOp,
 };
 
-/// Architectura's widest lossless integer value.
-pub const MAX_EXPR_BITS: u16 = 512;
+/// Largest symbolic bit-vector width, including a full AArch64 Z register.
+pub const MAX_EXPR_BITS: u16 = 2048;
 
 /// Default per-arena expression-node budget.
 pub const DEFAULT_NODE_BUDGET: usize = 1_000_000;
@@ -307,6 +307,10 @@ pub enum ExprError {
     ResultTooWide {
         bits: u32,
     },
+    UnsupportedWideOperation {
+        operation: String,
+        bits: u16,
+    },
     SymbolWidthMismatch {
         name: String,
         existing: u16,
@@ -394,6 +398,9 @@ impl fmt::Display for ExprError {
                 f,
                 "expression result is {bits} bits; maximum is {MAX_EXPR_BITS}"
             ),
+            Self::UnsupportedWideOperation { operation, bits } => {
+                write!(f, "symbolic operation {operation} does not support {bits} bits")
+            }
             Self::SymbolWidthMismatch {
                 name,
                 existing,
@@ -480,7 +487,7 @@ impl Default for ExprArena {
 }
 
 impl ExprArena {
-    pub const MAX_BITS: u16 = 512;
+    pub const MAX_BITS: u16 = MAX_EXPR_BITS;
     pub const DEFAULT_NODE_BUDGET: usize = 1_000_000;
 
     /// Construct an empty arena with a hard limit on allocated nodes.
@@ -558,17 +565,17 @@ impl ExprArena {
     pub(crate) fn valid_node_of(&self, e: bitwright::Expr) -> Option<ExprId> {
         self.by_meaning
             .get(&Meaning {
-                value: e,
+                value: ShadowValue::Scalar(e),
                 invalid: None,
             })
-            .copied()
+            .cloned()
     }
 
     /// The meaning `id` was built with (see `shadow.rs`).
     pub(crate) fn base_meaning(&self, id: ExprId) -> Result<Meaning, ExprError> {
         self.base
             .get(id.index())
-            .copied()
+            .cloned()
             .ok_or(ExprError::InvalidExpr { id })
     }
 
@@ -1261,16 +1268,16 @@ impl ExprArena {
     fn build(&mut self, mut node: ExprNode) -> Result<ExprId, ExprError> {
         let base = &self.base;
         let sh = self.shadow.get_mut();
-        let Some(m) = sh.translate(&node, None, |_, c| base.get(c.index()).copied(), false)? else {
+        let Some(m) = sh.translate(&node, None, |_, c| base.get(c.index()).cloned(), false)? else {
             return self.intern(node);
         };
         let m = sh.normalized(m)?;
         if m.invalid.is_none()
-            && let Some(v) = sh.cx.as_const(m.value).map_err(lift)?
+            && let Some(v) = m.value.constant_limbs(&sh.cx)?
         {
-            return self.constant(v.limbs(), node.bits);
+            return self.constant(&v, node.bits);
         }
-        if let Some(part) = self.part_meaning(&node.kind, m) {
+        if let Some(part) = self.part_meaning(&node.kind, &m) {
             return Ok(part);
         }
         node.may_be_invalid = m.invalid.is_some();
@@ -1279,8 +1286,8 @@ impl ExprArena {
 
     /// The operand of `kind`, or else an operand of one of its operands, whose meaning is `m`
     /// (`x + 0`, `select(c, x, x)`; `!!x`, `trunc(zext(x))`).
-    fn part_meaning(&self, kind: &ExprKind, m: Meaning) -> Option<ExprId> {
-        let means = |id: &ExprId| self.base.get(id.index()) == Some(&m);
+    fn part_meaning(&self, kind: &ExprKind, m: &Meaning) -> Option<ExprId> {
+        let means = |id: &ExprId| self.base.get(id.index()) == Some(m);
         let operands = kind.inputs();
         operands.iter().copied().find(means).or_else(|| {
             operands
@@ -1311,19 +1318,21 @@ impl ExprArena {
                 let base = &self.base;
                 let sh = self.shadow.get_mut();
                 let m = sh
-                    .translate(&node, Some(id), |_, c| base.get(c.index()).copied(), false)?
+                    .translate(&node, Some(id), |_, c| base.get(c.index()).cloned(), false)?
                     .ok_or_else(|| ExprError::Semantics {
                         message: "a node without a meaning".into(),
                     })?;
                 let m = sh.normalized(m)?;
-                self.named.insert(m.value, id);
+                if let Some(value) = m.value.scalar() {
+                    self.named.insert(value, id);
+                }
                 m
             }
             None => {
                 let base = &self.base;
                 let sh = self.shadow.get_mut();
                 let m = sh
-                    .translate(&node, Some(id), |_, c| base.get(c.index()).copied(), false)?
+                    .translate(&node, Some(id), |_, c| base.get(c.index()).cloned(), false)?
                     .ok_or_else(|| ExprError::Semantics {
                         message: "a node without a meaning".into(),
                     })?;
@@ -1332,7 +1341,7 @@ impl ExprArena {
         };
         self.nodes.push(node.clone());
         self.interner.insert(node, id);
-        self.base.push(m);
+        self.base.push(m.clone());
         self.by_meaning.entry(m).or_insert(id);
         Ok(id)
     }
@@ -1376,7 +1385,7 @@ const fn high_mask(bits: u16) -> u64 {
     }
 }
 
-fn canonical_limbs(input: &[u64], bits: u16) -> Vec<u64> {
+pub(super) fn canonical_limbs(input: &[u64], bits: u16) -> Vec<u64> {
     let mut output = vec![0; limb_count(bits)];
     let copied = output.len().min(input.len());
     output[..copied].copy_from_slice(&input[..copied]);
@@ -1384,6 +1393,13 @@ fn canonical_limbs(input: &[u64], bits: u16) -> Vec<u64> {
         *high &= high_mask(bits);
     }
     output
+}
+
+pub(super) fn limbs_are_canonical(limbs: &[u64], bits: u16) -> bool {
+    limbs.len() == limb_count(bits)
+        && limbs
+            .last()
+            .is_some_and(|high| high & !high_mask(bits) == 0)
 }
 
 fn is_widening_mul(op: BinOp) -> bool {
@@ -1415,8 +1431,8 @@ mod tests {
             Err(ExprError::InvalidWidth { bits: 0 })
         ));
         assert!(matches!(
-            arena.zero(513),
-            Err(ExprError::InvalidWidth { bits: 513 })
+            arena.zero(MAX_EXPR_BITS + 1),
+            Err(ExprError::InvalidWidth { bits }) if bits == MAX_EXPR_BITS + 1
         ));
     }
 
@@ -1511,10 +1527,10 @@ mod tests {
 
         let wide = arena.binop(BinOp::MulWideU, a, b, 64).unwrap();
         assert_eq!(arena.bits(wide).unwrap(), 128);
-        let huge = arena.named_symbol("huge", 512).unwrap();
+        let huge = arena.named_symbol("huge", MAX_EXPR_BITS).unwrap();
         assert!(matches!(
             arena.binary(BinOp::MulWideS, huge, huge),
-            Err(ExprError::ResultTooWide { bits: 1024 })
+            Err(ExprError::ResultTooWide { bits }) if bits == 2 * u32::from(MAX_EXPR_BITS)
         ));
     }
 

@@ -700,7 +700,12 @@ fn memory_access(request: &MemoryAccessRequest, condition: ValueIndex) -> abi::M
         struct_size: std::mem::size_of::<abi::MemoryAccess>() as u32,
         access_class,
         vendor_class,
-        reserved: 0,
+        structured_store_member_index: request
+            .structured_store_member
+            .map_or(0, |member| member.index as u8),
+        structured_store_member_count: request
+            .structured_store_member
+            .map_or(0, |member| member.count as u8),
         alignment,
         alignment_boundary,
         alignment_unit,
@@ -731,11 +736,41 @@ fn memory_access(request: &MemoryAccessRequest, condition: ValueIndex) -> abi::M
             #[allow(unreachable_patterns)]
             _ => abi::RESERVATION_OTHER,
         },
-        reserved2: 0,
+        aarch64_load_barrier_read_excluded: u32::from(request.aarch64_load_barrier_read_excluded),
+        aarch64_non_temporal_pair_read: u32::from(request.aarch64_non_temporal_pair_read),
+        aarch64_asimd_access: request.aarch64_asimd_access.map_or(0, |access| {
+            abi::AARCH64_ASIMD_ACCESS_PRESENT
+                | u32::from(access.tagchecked) * abi::AARCH64_ASIMD_ACCESS_TAGCHECKED
+                | u32::from(access.pan_applies) * abi::AARCH64_ASIMD_ACCESS_PAN_APPLIES
+                | access.structured_offset_bytes.map_or(0, |offset| {
+                    abi::AARCH64_ASIMD_ACCESS_STRUCTURED_OFFSET_PRESENT | (u32::from(offset) << 8)
+                })
+        }),
     }
 }
 
 fn fence_info(request: &FenceRequest) -> abi::FenceInfo {
+    use architectura_core::{Aarch64DsbMaintenance as Maintenance, Aarch64DsbXs as Xs};
+    let (aarch64_dsb_maintenance, aarch64_dsb_xs) = match request.completion {
+        FenceCompletion::Aarch64DataSynchronization { maintenance, xs } => (
+            match maintenance {
+                Maintenance::None => abi::AARCH64_DSB_MAINTENANCE_NONE,
+                Maintenance::NonShareable => abi::AARCH64_DSB_MAINTENANCE_NON_SHAREABLE,
+                Maintenance::InnerShareable => abi::AARCH64_DSB_MAINTENANCE_INNER_SHAREABLE,
+                Maintenance::OuterShareable => abi::AARCH64_DSB_MAINTENANCE_OUTER_SHAREABLE,
+                _ => abi::AARCH64_DSB_MAINTENANCE_OTHER,
+            },
+            match xs {
+                Xs::ByHcrxEl2 => abi::AARCH64_DSB_XS_BY_HCRX_EL2,
+                Xs::XsZero => abi::AARCH64_DSB_XS_ZERO,
+                _ => abi::AARCH64_DSB_XS_OTHER,
+            },
+        ),
+        _ => (
+            abi::AARCH64_DSB_MAINTENANCE_NOT_APPLICABLE,
+            abi::AARCH64_DSB_XS_NOT_APPLICABLE,
+        ),
+    };
     abi::FenceInfo {
         struct_size: std::mem::size_of::<abi::FenceInfo>() as u32,
         kind: match request.kind {
@@ -789,11 +824,16 @@ fn fence_info(request: &FenceRequest) -> abi::FenceInfo {
             FenceCompletion::SynchronizeInstructionStream => {
                 abi::FENCE_COMPLETION_SYNCHRONIZE_INSTRUCTION_STREAM
             }
+            FenceCompletion::Aarch64DataSynchronization { .. } => {
+                abi::FENCE_COMPLETION_AARCH64_DATA_SYNCHRONIZATION
+            }
             FenceCompletion::Custom(_) => abi::FENCE_COMPLETION_CUSTOM,
             FenceCompletion::Unknown => abi::FENCE_COMPLETION_UNKNOWN,
             #[allow(unreachable_patterns)]
             _ => abi::FENCE_COMPLETION_OTHER,
         },
         reserved: 0,
+        aarch64_dsb_maintenance,
+        aarch64_dsb_xs,
     }
 }

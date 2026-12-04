@@ -100,8 +100,12 @@ fn inspect_arm64(bytes: [u8; 4], address: u64) -> Result<String, String> {
         .map_err(|error| error.to_string())?
         .instruction;
     let native = decoded.instruction();
-    let encoding = format!("{:?}", native.code());
-    let mnemonic = native.mnemonic().name().to_uppercase();
+    let encoding = architectura::arm64::decoder_extensions::Form::decode(native.word())
+        .map_or_else(
+            || format!("{:?}", native.code()),
+            |form| form.identity().to_string(),
+        );
+    let mnemonic = decoded.mnemonic_name().to_uppercase();
     let semantic_index = architectura::arm64::decode::sem_index(native);
     let profiles = profile_names(
         &architectura::arm64::ARM64_MANIFEST,
@@ -117,7 +121,10 @@ fn inspect_arm64(bytes: [u8; 4], address: u64) -> Result<String, String> {
         &decoded,
         semantic_index,
         architectura::arm64::ARM64_SEMANTICS,
-        architectura::arm64::programs::program_for,
+        |name| {
+            architectura::arm64::scalable::program_for(native)
+                .or_else(|| architectura::arm64::programs::program_for(name))
+        },
         architectura::arm64::coverage::audited_fidelity,
     )
 }
@@ -133,7 +140,7 @@ fn inspect_decoded(
     instruction: &dyn InsnView,
     semantic_index: Option<SemIndex>,
     table: &'static [SemEntry],
-    program_for: fn(&str) -> Option<&'static SemProgram>,
+    program_for: impl Fn(&str) -> Option<&'static SemProgram>,
     audit: fn(&SemEntry) -> architectura_core::SemanticFidelity,
 ) -> Result<String, String> {
     use core::fmt::Write as _;

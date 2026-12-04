@@ -297,11 +297,14 @@ impl Searcher {
     /// Searches the island `id`'s value is the root of.
     fn whole(&mut self, arena: &mut ExprArena, id: ExprId) -> Result<Search, ExprError> {
         let m = arena.base_meaning(id)?;
+        let Some(value) = m.value.scalar() else {
+            return Ok(Search::Incomplete);
+        };
         let report = {
             let mut sh = arena.shadow.borrow_mut();
             saturator().search(
                 &mut sh.cx,
-                &[m.value],
+                &[value],
                 SearchRun::default().with_allowance(&mut self.inner.allowance),
             )
         };
@@ -396,7 +399,9 @@ fn dag_size(arena: &ExprArena, root: ExprId, limit: usize) -> Result<Option<usiz
 /// operations to match. On lifted library code, seven searches in ten were of such islands, and
 /// none found anything.
 fn searchable(arena: &ExprArena, id: ExprId) -> Result<Option<u16>, ExprError> {
-    let value = arena.base_meaning(id)?.value;
+    let Some(value) = arena.base_meaning(id)?.value.scalar() else {
+        return Ok(None);
+    };
     let sh = arena.shadow.borrow_mut();
     let cx = &sh.cx;
     let bits = cx.width(value).map_err(lift)?.bits();

@@ -754,7 +754,7 @@ impl<'a> InstructionValidationObligationBuilder<'a> {
                 ));
             }
             value
-                .to_exact()
+                .validate_canonical()
                 .map_err(|error| invalid("inputs", format!("invalid concrete value: {error}")))?;
         }
         self.concrete_inputs.push(RawConcreteInput(source, value));
@@ -967,7 +967,7 @@ fn validate_concrete_value(
     expected_bits: u16,
 ) -> Result<(), InstructionValidationError> {
     value
-        .to_exact()
+        .validate_canonical()
         .map_err(|error| invalid("inputs", format!("invalid concrete value: {error}")))?;
     if value.bits() != expected_bits {
         return Err(invalid(

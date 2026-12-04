@@ -5,11 +5,13 @@
 //! data — depends only on `archsem-core`. A farm64 decoder adapter is a separate
 //! concern.
 
+pub mod address_dependency;
 pub mod apple;
 mod atomic_extra;
 mod base_integer_extra;
-mod base_system;
+pub(crate) mod base_system;
 pub mod bfloat;
+mod conditional_fault;
 pub mod coverage;
 #[cfg(feature = "arm64")]
 pub mod decode;
@@ -36,17 +38,24 @@ pub mod fp_scale;
 pub mod fp_sign;
 pub mod fp_values;
 pub mod guest;
+pub mod limited_order;
 mod ls64;
 mod lse_pair;
 pub mod manifest;
 mod memory_pair_extra;
 pub mod mops;
 mod mte_memory;
+pub(crate) mod ordinary_memory;
+pub mod ordering;
+pub mod pair_memory;
 mod pauth;
 mod pointer;
 pub mod programs;
+pub mod rcpc;
 pub mod rcw;
 pub mod regmap;
+pub mod release_acquire;
+pub mod release_scope;
 #[cfg(all(test, feature = "arm64"))]
 mod reservation_tests;
 pub mod scalable;
@@ -86,6 +95,8 @@ pub mod sve_reduce;
 mod system_extra;
 pub mod table;
 pub mod tindex;
+pub mod tlbi;
+pub mod unprivileged;
 #[cfg(all(test, feature = "arm64"))]
 mod undefined_tests;
 #[cfg(all(test, feature = "arm64"))]
@@ -94,12 +105,17 @@ pub mod vector_lookup;
 pub mod vector_state;
 
 pub use manifest::{
-    profile_of, A64, ARM64_ARCHITECTURE_PROFILES, ARM64_MANIFEST, ARM64_PROFILE_BASE,
-    ARM64_PROFILE_BF16, ARM64_PROFILE_COMPLEX, ARM64_PROFILE_CRYPTO, ARM64_PROFILE_DOT_PRODUCT,
+    profile_of, A64, ARM64_ARCHITECTURE_PROFILES, ARM64_FEATURE_CFLT, ARM64_FEATURE_CPA, ARM64_FEATURE_FLAGM,
+    ARM64_FEATURE_FLAGM2, ARM64_FEATURE_HINTE, ARM64_FEATURE_LRCPC, ARM64_FEATURE_LRCPC2,
+    ARM64_FEATURE_LRCPC3, ARM64_FEATURE_LSC64B, ARM64_FEATURE_LSCP, ARM64_FEATURE_PAUTH_LR,
+    ARM64_FEATURE_PCDPHINT, ARM64_FEATURE_SVE_LRCPC, ARM64_FEATURE_XS, ARM64_MANIFEST,
+    ARM64_PROFILE_BASE, ARM64_PROFILE_BF16,
+    ARM64_PROFILE_COMPLEX, ARM64_PROFILE_CRYPTO, ARM64_PROFILE_DOT_PRODUCT,
     ARM64_PROFILE_FIXED_WIDTH_SIMD, ARM64_PROFILE_FP16, ARM64_PROFILE_FP8, ARM64_PROFILE_LSE,
     ARM64_PROFILE_OTHER_EXTENSION, ARM64_PROFILE_SME, ARM64_PROFILE_SVE,
     ARM64_PROFILE_UNKNOWN_EXTENSION,
 };
+pub use pointer::{CpaLevel, CpaPolicy};
 pub use table::ARM64_SEMANTICS;
 
 use architectura_core::{
@@ -136,10 +152,34 @@ pub fn lift_with_limits<E: IrEmitter>(
 ) -> Result<SemanticControl<E::Value>, LiftError> {
     let audited_entry = coverage::audited_entry(entry);
     let entry = &audited_entry;
-    let insn = ValidatedInsn::new(ctx.arch, ctx.mode, &ctx.profile, insn, limits)?;
+    let mut insn = ValidatedInsn::new(ctx.arch, ctx.mode, &ctx.profile, insn, limits)?;
     insn.validate_lift_addresses(ctx.insn_va, ctx.next_va)?;
+    if ordinary_memory::unallocated_prefetch(entry.mnemonic, &insn) {
+        let program = programs::program_for("NOP").expect("A64 NOP program");
+        return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
+    }
+    if let Some((access, word)) = limited_order::instruction_for(entry.mnemonic, &insn) {
+        insn.append_program_operands(ctx.arch, &ctx.profile, &[word], limits)?;
+        let program = if access.read { &programs::MRS_lor } else { &programs::MSR_lor };
+        return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
+    }
+    if let Some(address) = ordinary_memory::address_operands(entry.mnemonic, &insn) {
+        insn.append_program_operands(ctx.arch, &ctx.profile, &address, limits)?;
+    }
+    if let Some(writeback) = ordinary_memory::structured_writeback_operands(entry.mnemonic, &insn) {
+        insn.append_program_operands(ctx.arch, &ctx.profile, &writeback, limits)?;
+        insn.use_structured_writeback_in_program();
+    }
+    if let Some(sp) = unprivileged::address_operand(entry.mnemonic, &insn) {
+        insn.append_program_operands(ctx.arch, &ctx.profile, &[sp], limits)?;
+    }
+    // A caller can supply a register file for a guest with only AdvSIMD
+    // storage. The overlap hook uses a Z register and is only applicable
+    // when the declared file carries that backing state.
+    let vector_overlap = ctx.arch.register_file.bank_of(regmap::scalable_vector(0).id)
+        .is_some_and(|bank| bank.widths.contains(&sve::MAX_VL_BITS));
     #[cfg(feature = "arm64")]
-    if let Some(program) = scalable::program_for_view(&insn) {
+    if let Some(program) = scalable::program_for_view(&insn, vector_overlap) {
         let mut scalable_entry = *entry;
         scalable_entry.fidelity = sve_integer::program_fidelity(program);
         return architectura_core::run_program_with_limits(
@@ -150,7 +190,8 @@ pub fn lift_with_limits<E: IrEmitter>(
             limits,
         );
     }
-    if let Some(program) = vector_state::program_for_view(&insn, entry) {
+    if vector_overlap && let Some(program) = vector_state::program_for_view(&insn, entry)
+    {
         let mut vector_entry = *entry;
         vector_entry.fidelity = sve_integer::program_fidelity(program);
         return architectura_core::run_program_with_limits(
@@ -642,7 +683,7 @@ mod tests {
     }
 
     /// Pair accesses share one decoded memory operand. Their base update must
-    /// therefore occur once, after both memory events, while pre-index uses the
+    /// therefore occur once, after the complete pair transfer, while pre-index uses the
     /// updated address and post-index uses the original base. Negative and zero
     /// displacements are kept explicit so neither case can regress through an
     /// unsigned-offset shortcut.
@@ -669,12 +710,29 @@ mod tests {
                 .iter()
                 .enumerate()
                 .filter_map(|(position, action)| match (mnemonic, action) {
-                    ("LDP" | "LDPSW", SemanticAction::Load { addr, .. })
-                    | ("STP", SemanticAction::Store { addr, .. }) => Some((position, addr.clone())),
+                    ("LDP" | "LDPSW", SemanticAction::Load { addr, request, .. })
+                    | ("STP", SemanticAction::Store { addr, request, .. }) => {
+                        assert_eq!(
+                            request.data_width_bits,
+                            if mnemonic == "LDPSW" { 64 } else { 128 }
+                        );
+                        assert_eq!(
+                            request.atomicity,
+                            architectura_core::Atomicity::GuestDefined {
+                                policy: pair_memory::GPR_PAIR,
+                                group: None,
+                            }
+                        );
+                        Some((position, addr.clone()))
+                    }
                     _ => None,
                 })
                 .collect();
-            assert_eq!(accesses.len(), 2, "{mnemonic} emits both pair accesses");
+            assert_eq!(
+                accesses.len(),
+                1,
+                "{mnemonic} emits one compound pair transfer"
+            );
 
             if pre_indexed && displacement != 0 {
                 assert!(
@@ -710,7 +768,7 @@ mod tests {
             assert_eq!(writes.len(), 1, "{mnemonic} writes the base exactly once");
             assert!(
                 accesses.iter().all(|(position, _)| *position < writes[0].0),
-                "{mnemonic} completes both memory events before writeback"
+                "{mnemonic} completes the pair transfer before writeback"
             );
             assert!(
                 is_add_of(
@@ -1553,22 +1611,14 @@ mod farm64_tests {
                         assert_eq!(
                             request.ordering,
                             if load {
-                                if data == 31 {
-                                    MemoryOrdering::Relaxed
-                                } else {
-                                    MemoryOrdering::Acquire
-                                }
+                                MemoryOrdering::Acquire
                             } else {
                                 MemoryOrdering::Release
                             }
                         );
                         assert_eq!(
                             request.atomicity,
-                            Atomicity::Atomic(architectura_core::AtomicAccess::single(
-                                AtomicUnit::Access,
-                                AtomicScope::System,
-                                AtomicDomain::FullSystem
-                            ))
+                            Atomicity::GuestDefined { policy: super::pair_memory::GPR_ORDERED, group: None }
                         );
                         assert_eq!(request.reservation, ReservationAction::None);
                         assert_eq!(
@@ -1637,18 +1687,17 @@ mod farm64_tests {
                 assert_eq!(
                     request.ordering,
                     if load {
-                        if !fp && word & 31 == 31 {
-                            MemoryOrdering::Relaxed
-                        } else {
-                            MemoryOrdering::AcquirePerLocation
-                        }
+                        MemoryOrdering::AcquirePerLocation
                     } else {
                         MemoryOrdering::Release
                     }
                 );
-                assert!(
-                    matches!(request.atomicity, Atomicity::Atomic(access) if access.unit == AtomicUnit::Access)
-                );
+                if !fp {
+                    assert_eq!(request.atomicity, Atomicity::GuestDefined {
+                        policy: super::pair_memory::GPR_ORDERED,
+                        group: None,
+                    });
+                }
                 assert_eq!(
                     request.volatility,
                     architectura_core::MemoryVolatility::NonVolatile
@@ -2232,16 +2281,14 @@ mod farm64_tests {
                         requests[0].ordering,
                         if !load {
                             MemoryOrdering::ReleaseLimitedRegion
-                        } else if rd == 31 {
-                            MemoryOrdering::RelaxedLimitedRegion
                         } else {
                             MemoryOrdering::AcquireLimitedRegion
                         }
                     );
-                    assert!(matches!(
-                        requests[0].atomicity,
-                        architectura_core::Atomicity::Atomic(_)
-                    ));
+                    assert_eq!(requests[0].atomicity, Atomicity::GuestDefined {
+                        policy: super::pair_memory::GPR_ORDERED,
+                        group: None,
+                    });
                     let (_, fragment) = lift_word_ir(word);
                     fragment.validate().unwrap();
                 }
@@ -2695,8 +2742,8 @@ mod farm64_tests {
                 (
                     FenceKind::Memory,
                     MemoryOrdering::Acquire,
-                    FenceScope::Cluster,
-                    FenceDomain::InnerShareable,
+                    FenceScope::System,
+                    FenceDomain::FullSystem,
                     FenceAccess::Reads,
                     FenceCompletion::OrderingOnly,
                 ),
@@ -2708,9 +2755,12 @@ mod farm64_tests {
                     FenceKind::Memory,
                     MemoryOrdering::Release,
                     FenceScope::System,
-                    FenceDomain::OuterShareable,
+                    FenceDomain::FullSystem,
                     FenceAccess::Writes,
-                    FenceCompletion::CompleteAccesses,
+                    FenceCompletion::Aarch64DataSynchronization {
+                        maintenance: architectura_core::Aarch64DsbMaintenance::None,
+                        xs: architectura_core::Aarch64DsbXs::ByHcrxEl2,
+                    },
                 ),
             ),
             (

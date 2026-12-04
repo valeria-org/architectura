@@ -204,6 +204,12 @@ pub struct ProgramMemoryEffect {
     pub width: ProgramEffectWidth,
     pub ordering: ProgramMemoryOrdering,
     pub failure_ordering: ProgramFailureOrdering,
+    /// Decoded AArch64 exclusion from the preceding reads of DMB LD/DSB LD.
+    /// An unspecialized atomic program has no concrete register selection.
+    pub aarch64_load_barrier_read_excluded: Option<bool>,
+    /// Marks a decoded `LDNP` for policies modeling the instruction
+    /// reference's direct read-to-read address-dependency exception.
+    pub aarch64_non_temporal_pair_read: Option<bool>,
     pub atomicity: Atomicity,
     pub reservation: ReservationAction,
     pub may_fault: MayFaultPolicy,
@@ -968,6 +974,14 @@ impl<'a> Inferencer<'a> {
                     certainty,
                     lane,
                 ),
+                MicroOpRef::StoreExclCond { w, event, .. } => self.atomic_memory(
+                    MemoryEventKind::StoreExclusive,
+                    w,
+                    event,
+                    ProgramFailureOrdering::NotApplicable,
+                    conditional(certainty),
+                    lane,
+                ),
                 MicroOpRef::AtomicCmpxchg {
                     w,
                     event,
@@ -1601,6 +1615,22 @@ impl<'a> Inferencer<'a> {
         may_fault: MayFaultPolicy,
         certainty: EffectCertainty,
     ) {
+        let aarch64_load_barrier_read_excluded = if source == ProgramMemorySource::ExplicitAddress
+            && matches!(
+                kind,
+                MemoryEventKind::ReadModifyWrite | MemoryEventKind::CompareExchange
+            )
+        {
+            self.insn.map(InsnView::aarch64_load_barrier_read_excluded)
+        } else {
+            None
+        };
+        let aarch64_non_temporal_pair_read =
+            if source == ProgramMemorySource::ExplicitAddress && kind == MemoryEventKind::Read {
+                self.insn.map(InsnView::aarch64_non_temporal_pair_read)
+            } else {
+                None
+            };
         Self::push(
             &mut self.summary.memory_effects,
             ProgramMemoryEffect {
@@ -1609,6 +1639,8 @@ impl<'a> Inferencer<'a> {
                 width,
                 ordering,
                 failure_ordering,
+                aarch64_load_barrier_read_excluded,
+                aarch64_non_temporal_pair_read,
                 atomicity,
                 reservation,
                 may_fault,
@@ -1937,7 +1969,9 @@ impl<'a> Inferencer<'a> {
                 MayFaultPolicy::Unknown,
                 certainty,
             );
-            self.writeback_registers(memory, certainty);
+            if !insn.structured_writeback_in_program() {
+                self.writeback_registers(memory, certainty);
+            }
         }
     }
 
@@ -2384,6 +2418,10 @@ fn eval_pred(
         }
         BuildPred::OperandRegisterIs { op, id } => {
             matches!(operand(op)?, OperandView::Register(register) if register.id == id)
+        }
+        BuildPred::MemoryBaseIs { op, id } => {
+            matches!(operand(op)?, OperandView::Memory(memory)
+                if memory.base.is_some_and(|base| base.id == id))
         }
         BuildPred::OperandRegisterInRange { op, first, count } => {
             crate::operand::register_in_range(operand(op)?, first, count)

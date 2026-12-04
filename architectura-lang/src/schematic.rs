@@ -713,6 +713,7 @@ fn is_rendered(op: &MicroOpRef<'_>) -> bool {
             | M::AtomicCmpxchg { .. }
             | M::LoadExcl { .. }
             | M::StoreExcl { .. }
+            | M::StoreExclCond { .. }
             | M::StructuredLoad { .. }
             | M::StructuredStore { .. }
             | M::VectorTableLookup { .. }
@@ -2182,6 +2183,17 @@ impl Printer<'_> {
                     &note,
                 );
             }
+            M::StoreExclCond { dst, addr, src, cond, w, event } => {
+                let ty = imm(w, 0);
+                let address = self.use_slot(*addr, 0);
+                let value = self.use_slot(*src, 0);
+                let predicate = self.use_slot(*cond, 0);
+                self.effect_value(
+                    *dst, depth, &ty,
+                    format!("store.excl mem[{address}] <- {value} when {predicate}"),
+                    &atomic_note(event),
+                );
+            }
             M::AtomicCmpxchg {
                 old,
                 ok,
@@ -2594,6 +2606,9 @@ fn build_pred(pred: BuildPred, naming: &Naming) -> String {
         BuildPred::OperandRegisterIs { op, id } => {
             format!("register(op{op}) == {}", naming.register(id))
         }
+        BuildPred::MemoryBaseIs { op, id } => {
+            format!("base(op{op}) == {}", naming.register(id))
+        }
         BuildPred::OperandRegisterInRange { op, first, count } => {
             format!("register(op{op}) in {}..+{count}", naming.register(first))
         }
@@ -2776,6 +2791,7 @@ fn extra_shape(op: &MicroOpRef<'_>) -> Option<(Vec<Slot>, Vec<Slot>)> {
         M::AtomicRmw { dst, addr, val, .. } => (vec![*addr, *val], vec![*dst]),
         M::LoadExcl { dst, addr, .. } => (vec![*addr], vec![*dst]),
         M::StoreExcl { dst, addr, src, .. } => (vec![*addr, *src], vec![*dst]),
+        M::StoreExclCond { dst, addr, src, cond, .. } => (vec![*addr, *src, *cond], vec![*dst]),
         M::AtomicCmpxchg {
             old,
             ok,
@@ -3073,7 +3089,7 @@ fn walk_summary(ops: &[MicroOpRef<'_>], naming: &Naming, summary: &mut Summary) 
             M::ProbeWrite { .. } => {
                 summary.memory.insert("write-probe");
             }
-            M::LoadExcl { .. } | M::StoreExcl { .. } => {
+            M::LoadExcl { .. } | M::StoreExcl { .. } | M::StoreExclCond { .. } => {
                 summary.memory.insert("exclusive");
             }
             M::AtomicRmw { .. } | M::AtomicCmpxchg { .. } => {
@@ -3647,6 +3663,7 @@ impl GraphBuilder<'_> {
             M::AtomicCmpxchg { w, .. } => format!("cmpxchg : {}", imm(w, 0)),
             M::LoadExcl { w, .. } => format!("load.excl : {}", imm(w, 0)),
             M::StoreExcl { w, .. } => format!("store.excl : {}", imm(w, 0)),
+            M::StoreExclCond { w, .. } => format!("guarded store.excl : {}", imm(w, 0)),
             M::StructuredLoad { list, mem, .. } => {
                 format!("structured.load op{list} <- mem[op{mem}]")
             }

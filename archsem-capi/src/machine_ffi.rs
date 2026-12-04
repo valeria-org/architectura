@@ -860,6 +860,58 @@ pub unsafe extern "C" fn archsem_machine_bind_arm64(
     })
 }
 
+/// Select the separately represented SVE2.2 capability of a bound guest.
+/// # Safety
+/// `handle` must be live; `error` must be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn archsem_machine_bind_arm64_sve2p2(
+    handle: *mut MachineHandle,
+    implemented: u8,
+    error: *mut *mut Error,
+) -> i32 {
+    guarded(error, || {
+        let handle = unsafe { handle.as_mut() }.ok_or_else(|| invalid("null machine"))?;
+        if handle.machine.platform() != Platform::Aarch64 || implemented > 1 {
+            return Err(invalid("invalid AArch64 SVE2.2 capability"));
+        }
+        let bindings = handle
+            .machine
+            .arm64_bindings
+            .as_mut()
+            .ok_or_else(|| invalid("configure the AArch64 guest before selecting SVE2.2"))?;
+        bindings.sve2p2 = implemented == 1;
+        Ok(())
+    })
+}
+
+/// Configure the optional non-streaming and streaming bit-permute capabilities.
+/// # Safety
+/// `handle` must be live; `error` must be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn archsem_machine_bind_arm64_bit_permute(
+    handle: *mut MachineHandle,
+    sve: u8,
+    streaming: u8,
+    error: *mut *mut Error,
+) -> i32 {
+    guarded(error, || {
+        let handle = unsafe { handle.as_mut() }.ok_or_else(|| invalid("null machine"))?;
+        if handle.machine.platform() != Platform::Aarch64 || sve > 1 || streaming > 1 {
+            return Err(invalid("invalid AArch64 bit-permute capabilities"));
+        }
+        let bindings = handle
+            .machine
+            .arm64_bindings
+            .as_mut()
+            .ok_or_else(|| invalid("configure the AArch64 guest before selecting bit permutes"))?;
+        bindings.bit_permute = architectura::arm64::sve::BitPermuteFeatures {
+            sve: sve == 1,
+            streaming: streaming == 1,
+        };
+        Ok(())
+    })
+}
+
 /// Select the researched M1..M4 AMX value model and the machine's byte memory.
 /// AMX remains disabled until SET executes. GXF uses a separate guest handler.
 /// # Safety
@@ -933,6 +985,218 @@ pub unsafe extern "C" fn archsem_machine_bind_arm64_memory(
             }),
         };
         handle.machine.arm64_services.memory = Some(policy);
+        Ok(())
+    })
+}
+
+/// Configure the flat Normal-memory alignment and LSE2 granule for AdvSIMD structures.
+/// Use zero bytes for pre-LSE2 and `UINT64_MAX` for the unbounded granule.
+/// # Safety
+/// `handle` must be live; `error` must be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn archsem_machine_bind_arm64_asimd_memory(
+    handle: *mut MachineHandle,
+    alignment_check: u8,
+    lse2_granule_bytes: u64,
+    error: *mut *mut Error,
+) -> i32 {
+    use architectura::arm64::pair_memory::ScaGranule;
+    use architectura::reference::aarch64_asimd_access::{
+        AsimdDevicePagePolicy, AsimdStructuredMemoryControls,
+    };
+    use std::num::NonZeroU64;
+
+    guarded(error, || {
+        let handle = unsafe { handle.as_mut() }.ok_or_else(|| invalid("null machine"))?;
+        if handle.machine.platform() != Platform::Aarch64 || alignment_check > 1 {
+            return Err(invalid("invalid AArch64 AdvSIMD alignment control"));
+        }
+        let sca_granule = match lse2_granule_bytes {
+            0 => ScaGranule::NoLse2,
+            u64::MAX => ScaGranule::Unbounded,
+            bytes if bytes >= 16 && bytes.is_power_of_two() => {
+                ScaGranule::Bytes(NonZeroU64::new(bytes).unwrap())
+            }
+            _ => return Err(invalid("invalid AArch64 LSE2 granule")),
+        };
+        handle.machine.arm64_asimd_memory = Some(AsimdStructuredMemoryControls {
+            alignment_enforced: alignment_check == 1,
+            sca_granule,
+            device_page: AsimdDevicePagePolicy::Allow,
+        });
+        Ok(())
+    })
+}
+
+/// Configure CPA from the ID register and the SCTLR2 selected by the guest.
+/// Flags select EL0 controls (bit 0), a halted PE (bit 1), and the checked
+/// alternative for structured AddressIncrement (bit 2).
+/// # Safety
+/// `handle` must be live; `error` must be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn archsem_machine_bind_arm64_cpa(
+    handle: *mut MachineHandle,
+    id_aa64isar3_el1: u64,
+    effective_sctlr2: u64,
+    flags: u8,
+    error: *mut *mut Error,
+) -> i32 {
+    use architectura::arm64::{CpaLevel, CpaPolicy};
+    guarded(error, || {
+        let handle = unsafe { handle.as_mut() }.ok_or_else(|| invalid("null machine"))?;
+        if handle.machine.platform() != Platform::Aarch64 || flags & !7 != 0 {
+            return Err(invalid("invalid AArch64 CPA policy"));
+        }
+        let level = CpaLevel::from_isar3(id_aa64isar3_el1)
+            .ok_or_else(|| invalid("reserved ID_AA64ISAR3_EL1.CPA value"))?;
+        handle.machine.arm64_services.cpa = Some(
+            CpaPolicy::from_sctlr2(level, effective_sctlr2, flags & 1 != 0, flags & 2 != 0)
+                .with_checked_address_increment(flags & 4 != 0),
+        );
+        Ok(())
+    })
+}
+
+/// Configure the per-machine LORegion bank from LORID_EL1 and the writable
+/// physical-address width. Initial accesses use Non-secure EL1 controls.
+/// # Safety
+/// `handle` must be live; `error` must be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn archsem_machine_bind_arm64_lor(
+    handle: *mut MachineHandle,
+    lorid_el1: u64,
+    pa_bits: u8,
+    descriptor_priority: u8,
+    error: *mut *mut Error,
+) -> i32 {
+    use architectura::arm64::limited_order::{AccessControls, DescriptorPriority, RegionBank};
+    use architectura::reference::aarch64_guest::LimitedOrderPolicy;
+    guarded(error, || {
+        let handle = unsafe { handle.as_mut() }.ok_or_else(|| invalid("null machine"))?;
+        if handle.machine.platform() != Platform::Aarch64 {
+            return Err(invalid("LORegion bindings require AArch64"));
+        }
+        let priority = match descriptor_priority {
+            0 => DescriptorPriority::LowestIndex,
+            1 => DescriptorPriority::HighestIndex,
+            _ => return Err(invalid("invalid LORegion descriptor priority")),
+        };
+        let regions = RegionBank::from_lorid(lorid_el1, pa_bits, priority)
+            .ok_or_else(|| invalid("invalid LORegion physical address width"))?;
+        let access = AccessControls {
+            implemented: true,
+            current_el: 1,
+            ..AccessControls::default()
+        };
+        handle.machine.arm64_services.limited_order = Some(LimitedOrderPolicy { regions, access });
+        Ok(())
+    })
+}
+
+/// Update effective LORegion system register controls without clearing descriptors.
+/// # Safety
+/// `handle` must be live; `error` must be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn archsem_machine_set_arm64_lor_access(
+    handle: *mut MachineHandle,
+    current_el: u8,
+    flags: u8,
+    scr_el3: u64,
+    hfgrtr_el2: u64,
+    hfgwtr_el2: u64,
+    error: *mut *mut Error,
+) -> i32 {
+    use architectura::arm64::limited_order::AccessControls;
+    guarded(error, || {
+        let handle = unsafe { handle.as_mut() }.ok_or_else(|| invalid("null machine"))?;
+        if flags & !0x7f != 0 || current_el > 3 || current_el == 3 && flags & 2 == 0 {
+            return Err(invalid("invalid LORegion access controls"));
+        }
+        let policy = handle.machine.arm64_services.limited_order.as_mut()
+            .ok_or_else(|| invalid("machine has no LORegion binding"))?;
+        policy.access = AccessControls {
+            implemented: flags & 1 != 0,
+            current_el,
+            scr_el3: (flags & 2 != 0).then_some(scr_el3),
+            el2_enabled: flags & 4 != 0,
+            hcr_tlor: flags & 8 != 0,
+            fgt_enabled: flags & 16 != 0,
+            hfgrtr_el2,
+            hfgwtr_el2,
+            el3_sdd_undef_priority: flags & 32 != 0,
+            el3_sdd_undef: flags & 64 != 0,
+        };
+        Ok(())
+    })
+}
+
+/// Resolve the region of a translated physical memory unit.
+/// # Safety
+/// `handle` must be live, `region` writable, and `error` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn archsem_machine_arm64_loregion(
+    handle: *const MachineHandle,
+    address: u64,
+    physical_space: u8,
+    cached_enable: u8,
+    region: *mut u16,
+    error: *mut *mut Error,
+) -> i32 {
+    use architectura::arm64::limited_order::{PhysicalAddressSpace, PhysicalLocation};
+    guarded(error, || {
+        let handle = unsafe { handle.as_ref() }.ok_or_else(|| invalid("null machine"))?;
+        let policy = handle.machine.arm64_services.limited_order.as_ref()
+            .ok_or_else(|| invalid("machine has no LORegion binding"))?;
+        let space = match physical_space {
+            0 => PhysicalAddressSpace::NonSecure,
+            1 => PhysicalAddressSpace::Secure,
+            2 => PhysicalAddressSpace::Realm,
+            3 => PhysicalAddressSpace::Root,
+            _ => return Err(invalid("invalid physical address space")),
+        };
+        let cached_enable = match cached_enable {
+            0 => None,
+            1 => Some(false),
+            2 => Some(true),
+            _ => return Err(invalid("invalid cached LORegion enable")),
+        };
+        if region.is_null() {
+            return Err(invalid("null region output"));
+        }
+        let result = policy.regions.region(PhysicalLocation { address, space }, cached_enable)
+            .filter(|_| policy.access.implemented)
+            .map_or(u16::MAX, u16::from);
+        unsafe { region.write(result) };
+        Ok(())
+    })
+}
+
+/// Configure DC ZVA for the flat AArch64 memory image. The size is DCZID_EL0.BS
+/// and trap_el is 0 for an allowed instruction or 1/2 for the effective trap EL.
+/// # Safety
+/// `handle` must be live; `error` must be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn archsem_machine_bind_arm64_dczva(
+    handle: *mut MachineHandle,
+    bs: u8,
+    trap_el: u8,
+    error: *mut *mut Error,
+) -> i32 {
+    use architectura::reference::aarch64_guest::{DcZvaAccess, DcZvaPolicy};
+    guarded(error, || {
+        let handle = unsafe { handle.as_mut() }.ok_or_else(|| invalid("null machine"))?;
+        if handle.machine.platform() != Platform::Aarch64 {
+            return Err(invalid("DC ZVA bindings require AArch64"));
+        }
+        let access = match trap_el {
+            0 => DcZvaAccess::Allowed,
+            1 => DcZvaAccess::TrapToEl1,
+            2 => DcZvaAccess::TrapToEl2,
+            _ => return Err(invalid("DC ZVA trap target must be 0, 1 or 2")),
+        };
+        let policy =
+            DcZvaPolicy::from_dczid_bs(bs, access).map_err(|error| invalid(&error.to_string()))?;
+        handle.machine.arm64_services.dc_zva = Some(policy);
         Ok(())
     })
 }

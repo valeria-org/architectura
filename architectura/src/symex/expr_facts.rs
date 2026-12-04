@@ -2,7 +2,8 @@
 //!
 //! Facts are cached beside the query context rather than embedded in every
 //! expression node. This keeps the hot arena compact while preserving exact
-//! known-bit masks through Architectura's full 512-bit value domain.
+//! known-bit masks through the 512-bit fact representation. The full-width
+//! query assembles known-bit masks directly from the logical shadow's limbs.
 //!
 //! The facts are bitwright's, over each expression's bitwright meaning (see `shadow.rs`):
 //! known bits and an unsigned range, from transfer functions for every operator. Definedness
@@ -16,6 +17,9 @@ use crate::simplify::{KnownBits, UnsignedRange};
 use smallvec::SmallVec;
 
 use crate::symex::{ExprArena, ExprError, ExprId, ExprView, SemanticOpId};
+
+mod wide;
+pub use wide::{ExprKnownBits, ExprValueDefinedness};
 
 /// Facts derived for one immutable expression.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,7 +143,8 @@ impl ExprFactDb {
         self.cache.fill(None);
     }
 
-    /// Derive facts for `root` using an iterative post-order traversal.
+    /// Derive fixed-width facts for `root` using an iterative post-order traversal.
+    /// Use [`Self::known_bits`] for masks wider than 512 bits.
     pub fn facts(&mut self, arena: &ExprArena, root: ExprId) -> Result<ExprFacts, ExprFactError> {
         self.facts_with_semantics(arena, root, 0, |_, _, _, _| None)
     }
@@ -161,6 +166,14 @@ impl ExprFactDb {
         }
         if let Some(facts) = cached(&self.cache, root) {
             return Ok(facts);
+        }
+        let bits = arena.bits(root)?;
+        if bits > bitwright::Width::MAX_BITS {
+            return Err(ExprError::UnsupportedWideOperation {
+                operation: "known-bit query".into(),
+                bits,
+            }
+            .into());
         }
         self.cache.resize(arena.len(), None);
 
@@ -192,6 +205,9 @@ impl ExprFactDb {
             match frame {
                 Frame::Enter(id) => {
                     if cached(&self.cache, id).is_some() {
+                        continue;
+                    }
+                    if arena.bits(id)? > bitwright::Width::MAX_BITS {
                         continue;
                     }
                     let scheduled_entry = self
@@ -290,7 +306,11 @@ where
     let (known, unsigned_range) = if never {
         (unknown(), None)
     } else {
-        let mut f = sh.cx.facts(meaning.value).map_err(lift)?;
+        let value = meaning
+            .value
+            .scalar()
+            .expect("facts were requested at a scalar width");
+        let mut f = sh.cx.facts(value).map_err(lift)?;
         // A projection of an operation the shadow could not map is an opaque value there; its
         // registry's known-bits transfer (over the arguments' facts) still describes it.
         if let ExprView::SemanticProjection {

@@ -108,6 +108,36 @@ name = "arm64_semantic_probe"
 path = "examples/arm64_semantic_probe.rs"
 required-features = ["arm64", "ir", "record"]
 
+[[example]]
+name = "arm64_structured_memory_probe"
+path = "examples/arm64_structured_memory_probe.rs"
+required-features = ["arm64-guest", "ir"]
+
+[[example]]
+name = "arm64_structured_tags_probe"
+path = "examples/arm64_structured_tags_probe.rs"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_structured_bytes_probe"
+path = "examples/arm64_structured_bytes_probe.rs"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_event_hints_probe"
+path = "examples/arm64_event_hints_probe.rs"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_stage1_walk_probe"
+path = "examples/arm64_stage1_walk_probe.rs"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_mops_trace_probe"
+path = "examples/arm64_mops_trace_probe.rs"
+required-features = ["arm64-guest"]
+
 # --- Benchmarks ---
 [[bench]]
 name = "simplify_baseline"
@@ -295,3 +325,103 @@ required-features = ["lua-runtime", "record", "serde"]
 name = "python_handlers"
 path = "tests/python/handlers.rs"
 required-features = ["python", "reference"]
+
+[[example]]
+name = "arm64_dczva_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_pair_policy"
+required-features = ["arm64-semantics"]
+
+[[example]]
+name = "arm64_release_scope_probe"
+required-features = ["arm64", "record"]
+
+[[example]]
+name = "arm64_dependency_probe"
+required-features = ["arm64", "record"]
+
+[[example]]
+name = "arm64_fetch_ordering_probe"
+required-features = ["arm64"]
+
+[[example]]
+name = "arm64_tlbi_probe"
+required-features = ["arm64", "record"]
+
+[[example]]
+name = "arm64_tlbi_domains_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_tlbi_entries_probe"
+required-features = ["arm64-semantics"]
+
+[[example]]
+name = "arm64_tlbi_ranges_probe"
+required-features = ["arm64-semantics"]
+
+[[example]]
+name = "arm64_tlbi_access_probe"
+required-features = ["arm64-semantics"]
+
+[[example]]
+name = "arm64_tlbi_secure_probe"
+required-features = ["arm64-semantics"]
+
+[[example]]
+name = "arm64_tlbi_gpt_probe"
+required-features = ["arm64-semantics"]
+
+[[example]]
+name = "arm64_ordered_simd_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_ordered_gpr_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_lor_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_unprivileged_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_unprivileged_pair_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_unprivileged_atomic_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_unprivileged_exclusive_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_cpa_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_ordinary_address_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_rcpc_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_sve_division_probe"
+required-features = ["arm64", "symex", "serde"]
+
+[[example]]
+name = "arm64_sve_compact_probe"
+required-features = ["arm64-guest", "symex", "serde"]
+
+[[example]]
+name = "arm64_sve_bit_permute_probe"
+required-features = ["arm64-guest", "symex", "serde"]

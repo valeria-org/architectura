@@ -19,6 +19,11 @@ pub enum ReplayCapability {
     /// Exceptional state can retain an architecture-selected subset of ordered
     /// memory mutations without choosing one concrete memory outcome.
     PermittedMemorySubsetExceptionalState,
+    /// Exceptional state can retain memory values that are UNKNOWN on
+    /// nonfaulting units of an AArch64 structured store.
+    UnknownNonFaultingMemoryExceptionalState,
+    /// An exceptional edge can carry architectural UNKNOWN register values.
+    UnknownRegisterExceptionalState,
     /// The emitted progress is a guaranteed prefix, not an exhaustive outcome.
     CanonicalPrefixProgress,
     /// Keyed instruction-execution choices can be materialized at a grouped
@@ -34,6 +39,8 @@ pub struct ReplayCapabilities {
     pub cross_fragment_transactions: bool,
     pub progressive_exceptional_state: bool,
     pub permitted_memory_subset_exceptional_state: bool,
+    pub unknown_nonfaulting_memory_exceptional_state: bool,
+    pub unknown_register_exceptional_state: bool,
     pub canonical_prefix_progress: bool,
     pub instruction_execution_choice_groups: bool,
 }
@@ -46,6 +53,8 @@ impl ReplayCapabilities {
             cross_fragment_transactions: false,
             progressive_exceptional_state: false,
             permitted_memory_subset_exceptional_state: false,
+            unknown_nonfaulting_memory_exceptional_state: false,
+            unknown_register_exceptional_state: false,
             canonical_prefix_progress: false,
             instruction_execution_choice_groups: false,
         }
@@ -59,6 +68,12 @@ impl ReplayCapabilities {
             ReplayCapability::ProgressiveExceptionalState => self.progressive_exceptional_state,
             ReplayCapability::PermittedMemorySubsetExceptionalState => {
                 self.permitted_memory_subset_exceptional_state
+            }
+            ReplayCapability::UnknownNonFaultingMemoryExceptionalState => {
+                self.unknown_nonfaulting_memory_exceptional_state
+            }
+            ReplayCapability::UnknownRegisterExceptionalState => {
+                self.unknown_register_exceptional_state
             }
             ReplayCapability::CanonicalPrefixProgress => self.canonical_prefix_progress,
             ReplayCapability::InstructionExecutionChoiceGroups => {
@@ -120,6 +135,19 @@ impl Function {
                     TransactionModel::PermittedMemorySubset
                 ) {
                     required.insert(ReplayCapability::PermittedMemorySubsetExceptionalState);
+                }
+                if let Some(node) = fragment.node_index(edge.site.event)
+                    .and_then(|index| fragment.nodes.get(index))
+                {
+                    if matches!(fragment.transaction, TransactionModel::Aarch64StructuredStore)
+                        && matches!(node, crate::ir::Node::Store { request, .. }
+                            if request.structured_store_member.is_some())
+                    {
+                        required.insert(ReplayCapability::UnknownNonFaultingMemoryExceptionalState);
+                    }
+                    if node.aarch64_load_fault_destinations().is_some() {
+                        required.insert(ReplayCapability::UnknownRegisterExceptionalState);
+                    }
                 }
                 if matches!(fragment.progress, ProgressModel::CanonicalPrefix) {
                     required.insert(ReplayCapability::CanonicalPrefixProgress);

@@ -245,7 +245,9 @@ impl InstructionBehavior {
             ArchitecturallyVisibleState::PermittedMemorySubset { .. } => {
                 return Err(BehaviorExtractionBoundary::PermittedMemorySubsetVisibility.into())
             }
-            ArchitecturallyVisibleState::Unsupported { .. } => {
+            ArchitecturallyVisibleState::Aarch64StructuredStoreFault { .. }
+            | ArchitecturallyVisibleState::Aarch64StructuredLoadFault { .. }
+            | ArchitecturallyVisibleState::Unsupported { .. } => {
                 return Err(BehaviorExtractionBoundary::UnsupportedVisibility.into())
             }
         };
@@ -262,7 +264,7 @@ impl InstructionBehavior {
         )?;
         check_extraction_limit(
             BehaviorSetResource::Events,
-            execution.outcome.events.len(),
+            event_count(&execution.outcome.events),
             limits.max_events_per_behavior,
         )?;
         check_extraction_limit(
@@ -614,7 +616,7 @@ fn validate_behavior_limits(
     )?;
     check_limit(
         BehaviorSetResource::Events,
-        behavior.events.len(),
+        event_count(&behavior.events),
         limits.max_events_per_behavior,
     )?;
     check_limit(
@@ -639,12 +641,23 @@ fn validate_behavior_limits(
     )
 }
 
+fn event_count(events: &[ExecutionEvent]) -> usize {
+    events.iter().fold(events.len(), |count, event| {
+        if let ExecutionEvent::Opaque { memory_trace: Some(trace), .. } = event {
+            count.saturating_add(trace.accesses.len())
+        } else {
+            count
+        }
+    })
+}
+
 fn event_value_count(events: &[ExecutionEvent]) -> usize {
     events.iter().fold(0usize, |count, event| {
         if let ExecutionEvent::Opaque {
             arguments,
             outputs,
             fault,
+            memory_trace,
             ..
         } = event
         {
@@ -655,6 +668,10 @@ fn event_value_count(events: &[ExecutionEvent]) -> usize {
                     fault,
                     Some(crate::reference::EnvironmentError::ArchitecturalValueFault { .. })
                 )))
+                .saturating_add(memory_trace.as_ref().map_or(0, |trace| {
+                    // Each attempt retains two addresses and at most one value.
+                    trace.accesses.len().saturating_mul(3)
+                }))
         } else {
             count
         }
@@ -694,6 +711,7 @@ mod tests {
                 }],
                 memory: Vec::new(),
                 reservation_clears: Vec::new(),
+                reservation_establishes: Vec::new(),
             },
             choices: Vec::new(),
             events: Vec::new(),
@@ -805,6 +823,7 @@ mod tests {
         let execution = ReferenceExecution {
             outcome: ExecutionOutcome {
                 events: vec![event.clone()],
+                arm64_asimd_memory_attempts: Vec::new(),
                 state_delta: StateDelta::default(),
                 stats: ExecutionStats::default(),
                 unreported_memory_effects: false,

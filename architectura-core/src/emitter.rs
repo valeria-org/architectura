@@ -56,6 +56,12 @@ pub enum TransactionModel {
     /// mutation itself is excluded, and no authored-order or prefix relationship
     /// is implied between the selected mutations.
     PermittedMemorySubset,
+    /// An AArch64 structured store can leave UNKNOWN bytes in the footprint
+    /// of nonfaulting single-copy atomic accesses on a precise Data Abort or
+    /// Watchpoint. Faulting units and the address registers retain their
+    /// previous values. The candidates span the whole instruction, including
+    /// any successful units in an element whose access raises a fault.
+    Aarch64StructuredStore,
 }
 
 /// How completely the emitted effect order characterizes architectural partial
@@ -1071,6 +1077,16 @@ pub trait IrEmitter {
         Err(crate::BackendCapabilityError::new("atomic memory contract").with_detail(
             "backend must retain atomicity, reservation state, and ordering rather than lower to ordinary memory operations",
         ))
+    }
+
+    /// Admit unprivileged atomic RMW and compare-exchange contracts.
+    fn preflight_unprivileged_atomic_contract(&self) -> Result<(), crate::BackendCapabilityError> {
+        self.preflight_atomic_contract()
+    }
+
+    /// Admit unprivileged exclusive transfers and their reservation effects.
+    fn preflight_unprivileged_exclusive_contract(&self) -> Result<(), crate::BackendCapabilityError> {
+        self.preflight_atomic_contract()
     }
 
     /// Admit a typed barrier before emission. A successful backend must retain

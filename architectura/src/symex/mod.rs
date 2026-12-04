@@ -88,7 +88,9 @@ pub use execute::{
 pub use expr::{
     ExprArena, ExprError, ExprId, ExprView, SymbolId, DEFAULT_NODE_BUDGET, MAX_EXPR_BITS,
 };
-pub use expr_facts::{ExprFactDb, ExprFactError, ExprFactResource, ExprFacts};
+pub use expr_facts::{
+    ExprFactDb, ExprFactError, ExprFactResource, ExprFacts, ExprKnownBits, ExprValueDefinedness,
+};
 pub use fidelity::SymbolicFidelity;
 #[cfg(feature = "serde")]
 pub use obligation::ProofObligationArtifact;

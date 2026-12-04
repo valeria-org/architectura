@@ -51,6 +51,8 @@ mod arm64_integer_division;
 mod arm64_integer_estimate;
 #[path = "arm64_limited_order_memory.rs"]
 mod arm64_limited_order_memory;
+#[path = "arm64_memory_overlap.rs"]
+mod arm64_memory_overlap;
 #[path = "arm64_neon_fp_compare.rs"]
 mod arm64_neon_fp_compare;
 #[path = "arm64_neon_integer.rs"]

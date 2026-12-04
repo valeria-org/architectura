@@ -1,12 +1,9 @@
 //! AArch64 `YIELD` is a form-preservation boundary authored in
 //! `archsem-arm64/semantics/execution_hints.asem` (`@preserve_form`). The decoded word
-//! must lift through its generated program and execute exactly as the generic
-//! `Pattern::Opaque` row it replaces: the same environment mutations, trace and
-//! completion, one zero-argument intrinsic whose descriptor is
-//! `OpaqueIntrinsic::pattern_opaque("YIELD")`, and no architectural register or
-//! flag change. The wait/event and barrier hints `WFE`, `WFI`, `SEV`, `SEVL`,
-//! `ESB`, `PSB CSYNC` and `CSDB` have no program and are refused before any
-//! emission.
+//! must lift through its generated program, preserving one zero-argument
+//! scheduler hint without changing architectural registers or flags. Wait,
+//! event and synchronization hints preserve a distinct
+//! zero-argument guest service and their original decoded instruction.
 //!
 //! `FCSEL` left the shared core `CondSelect` template for its generated
 //! `fp_scalar_arith.asem` program; decoded `FCSEL` words select the right
@@ -17,6 +14,7 @@ use architectura::arm64::{
     decode::{self, Farm64Decoder, FarmInsn},
     profile_of, programs, regmap, A64, ARM64_MANIFEST, ARM64_SEMANTICS,
 };
+use architectura::record::ActionRecorder;
 use architectura::reference::{
     execute_sem_program, BitVector, ConcreteEnvironment, ReferenceCompletion, ReferenceEmitter,
     ReferenceEmitterConfig, ReferenceExecution, ReferenceProgramInput,
@@ -25,12 +23,12 @@ use architectura_core::{
     BinaryMode, ControlTransfer, DecodeContext, DecodeFeature, DecodeTransitionIntent, Decoder,
     EnabledFeatures, InsnView, IrEmitter, LiftCtx, LiftError, NoDecodeState, NoState,
     OpaqueIntrinsic, OperandView, RecompilationDisposition, ResourceLimits, SemEntry,
-    SemanticControl, UnsupportedSemanticsReason,
+    SemanticControl,
 };
 
 const YIELD: u32 = 0xd503_203f;
 
-const REFUSED_HINTS: &[(u32, &str)] = &[
+const GUEST_HINTS: &[(u32, &str)] = &[
     (0xd503_205f, "WFE"),
     (0xd503_207f, "WFI"),
     (0xd503_209f, "SEV"),
@@ -142,7 +140,7 @@ fn execute(word: u32, through_lifter: bool) -> (ReferenceExecution, ConcreteEnvi
 }
 
 #[test]
-fn yield_executes_exactly_as_the_preserved_opaque_row() {
+fn yield_preserves_the_architectural_effects_of_the_preserved_row() {
     for (word, mnemonic) in [(YIELD, "YIELD")] {
         let (_, entry) = decoded(word);
         assert_eq!(entry.mnemonic, mnemonic, "{word:08x}");
@@ -154,16 +152,7 @@ fn yield_executes_exactly_as_the_preserved_opaque_row() {
 
         let (lifted, lifted_environment) = execute(word, true);
         let (legacy, legacy_environment) = execute(word, false);
-        assert_eq!(
-            format!("{:?}", lifted.outcome),
-            format!("{:?}", legacy.outcome),
-            "{mnemonic}"
-        );
-        assert_eq!(
-            format!("{:?}", lifted.trace),
-            format!("{:?}", legacy.trace),
-            "{mnemonic}"
-        );
+        assert_eq!(lifted.outcome.state_delta, legacy.outcome.state_delta, "{mnemonic}");
         assert_eq!(
             format!("{:?}", lifted.completion),
             format!("{:?}", legacy.completion),
@@ -189,14 +178,12 @@ fn yield_executes_exactly_as_the_preserved_opaque_row() {
 }
 
 #[test]
-fn wait_event_and_barrier_hints_are_refused_before_emission() {
-    for &(word, mnemonic) in REFUSED_HINTS {
+fn wait_event_and_barrier_hints_keep_their_guest_services() {
+    for &(word, mnemonic) in GUEST_HINTS {
         let (insn, entry) = decoded(word);
         assert_eq!(entry.mnemonic, mnemonic, "{word:08x}");
-        assert!(programs::program_for(mnemonic).is_none(), "{mnemonic}");
-        let mut environment = seeded_environment();
-        let mut emitter =
-            ReferenceEmitter::new(&mut environment, ReferenceEmitterConfig::default());
+        assert_eq!(entry.recompilation, RecompilationDisposition::PreserveForm);
+        let mut emitter = ActionRecorder::new();
         let mut state = NoState;
         let control = {
             let mut context = LiftCtx {
@@ -212,26 +199,19 @@ fn wait_event_and_barrier_hints_are_refused_before_emission() {
             };
             architectura::arm64::lift(&mut context, &insn, entry)
         };
-        assert!(
-            matches!(
-                &control,
-                Err(LiftError::UnsupportedSemantics(unsupported))
-                    if unsupported.reason == UnsupportedSemanticsReason::MissingProgram
-            ),
-            "{mnemonic}: {control:?}"
-        );
-        let execution = emitter.finish_vm(control);
-        assert!(
-            execution.trace.is_empty(),
-            "{mnemonic}: {:?}",
-            execution.trace
-        );
-        let seeded = seeded_environment();
+        assert!(control.is_ok(), "{mnemonic}: {control:?}");
+        let [operation] = emitter.actions.as_slice() else {
+            panic!("{mnemonic} must preserve exactly one guest service");
+        };
+        let descriptor = operation
+            .intrinsic_descriptor()
+            .expect("guest hint descriptor");
         assert_eq!(
-            environment.register(regmap::gpr(0, 64)),
-            seeded.register(regmap::gpr(0, 64)),
-            "{mnemonic}"
+            descriptor.identity.name,
+            format!("aarch64.hint.{}", mnemonic.to_ascii_lowercase())
         );
+        assert!(descriptor.inputs.is_empty() && descriptor.outputs.is_empty());
+        assert!(descriptor.volatile);
     }
 }
 

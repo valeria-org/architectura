@@ -814,6 +814,29 @@ pub trait InsnView {
         CompareExchangeFailureOrdering::Unknown
     }
 
+    /// A discarded AArch64 atomic result excludes its explicit read from the
+    /// predecessor set of DMB LD and DSB LD.
+    fn aarch64_load_barrier_read_excluded(&self) -> bool {
+        false
+    }
+
+    /// Marks the explicit read of an AArch64 `LDNP`, which is eligible for
+    /// the instruction reference's direct read-to-read dependency exception.
+    fn aarch64_non_temporal_pair_read(&self) -> bool {
+        false
+    }
+
+    /// The architecture supplies an explicit writeback operation in the
+    /// selected program, after the structured transfer micro-op completes.
+    fn structured_writeback_in_program(&self) -> bool {
+        false
+    }
+
+    /// FEAT_PCDPHINT admits the optional immediate-form AArch64 PRFM IR hint.
+    fn aarch64_prefetch_ir_enabled(&self) -> bool {
+        false
+    }
+
     /// Fully decoded architecture barrier metadata when it depends on instruction
     /// operands (for example AArch64 DMB/DSB option fields).
     fn fence_request(&self) -> Option<FenceRequest> {

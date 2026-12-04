@@ -123,13 +123,19 @@ pub enum MemoryTokenSite {
         site: EventSite,
         class: MemoryClassId,
     },
+    /// Opaque exceptional version. Nonfaulting units of an AArch64 structured
+    /// store may have arbitrary values.
+    UnknownIfNonFaulting {
+        site: EventSite,
+        class: MemoryClassId,
+    },
 }
 
 pub type MemoryClassState = BTreeMap<MemoryClassId, MemoryToken>;
 
-/// One ordered memory mutation the architecture may independently expose on an
-/// exceptional edge. `classes` identifies the affected caller partitions; it
-/// does not assert that this or any preceding mutation was selected.
+/// One candidate store footprint on an exceptional edge. `classes` identifies
+/// the affected caller partitions. The exceptional state specifies whether
+/// the authored write or UNKNOWN values may be visible.
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub struct PermittedMemoryMutation {
@@ -150,13 +156,20 @@ pub enum ExceptionalMemorySsaState {
         optionally_visible: Vec<PermittedMemoryMutation>,
         successor: MemoryClassState,
     },
+    UnknownIfNonFaulting {
+        checkpoint: MemoryClassState,
+        candidates: Vec<PermittedMemoryMutation>,
+        successor: MemoryClassState,
+    },
 }
 
 impl ExceptionalMemorySsaState {
     pub fn successor_state(&self) -> &MemoryClassState {
         match self {
             Self::Exact(state) => state,
-            Self::PermittedSubset { successor, .. } => successor,
+            Self::PermittedSubset { successor, .. } | Self::UnknownIfNonFaulting { successor, .. } => {
+                successor
+            }
         }
     }
 }
@@ -345,6 +358,7 @@ impl ConservativeMemorySsa {
                 let candidates = state
                     .optionally_visible
                     .iter()
+                    .chain(&state.unknown_if_nonfaulting)
                     .map(|mutation| PermittedMemoryMutation {
                         site: mutation.site,
                         classes: event_effects[&mutation.site].writes.clone(),
@@ -386,11 +400,9 @@ impl ConservativeMemorySsa {
             }
         }
 
-        // A permitted-subset unwind must feed successor blocks with an opaque
-        // summary version rather than choosing one concrete store subset. Keep
-        // one stable summary token per exceptional site and affected memory
-        // class. The complete ordered candidate relation remains separate.
-        let permitted_subset_sites: BTreeSet<_> = function
+        // Feed successors with opaque summary versions. Each site and affected
+        // class gets one token, with the candidate relation retained separately.
+        let exceptional_summary_sites: BTreeMap<_, _> = function
             .blocks
             .values()
             .flat_map(|block| {
@@ -398,28 +410,31 @@ impl ConservativeMemorySsa {
                     block
                         .fragments
                         .get(edge.site.fragment)
-                        .is_some_and(|fragment| {
+                        .filter(|fragment| {
                             matches!(
                                 fragment.transaction,
                                 TransactionModel::PermittedMemorySubset
+                                    | TransactionModel::Aarch64StructuredStore
                             )
                         })
-                        .then_some(edge.site)
+                        .map(|fragment| (edge.site, fragment.transaction))
                 })
             })
             .collect();
         let mut permitted_subset_defs = BTreeMap::new();
-        for site in permitted_subset_sites {
+        for (site, transaction) in exceptional_summary_sites {
             let mut summary = BTreeMap::new();
             let affected: BTreeSet<_> = permitted_candidates[&site]
                 .iter()
                 .flat_map(|mutation| mutation.classes.iter().copied())
                 .collect();
             for class in affected {
-                let token = allocate_token(
-                    &mut values,
-                    MemoryTokenSite::PermittedSubset { site, class },
-                );
+                let definition = if transaction == TransactionModel::Aarch64StructuredStore {
+                    MemoryTokenSite::UnknownIfNonFaulting { site, class }
+                } else {
+                    MemoryTokenSite::PermittedSubset { site, class }
+                };
+                let token = allocate_token(&mut values, definition);
                 summary.insert(class, token);
             }
             permitted_subset_defs.insert(site, summary);
@@ -762,14 +777,14 @@ fn exceptional_memory_state(
     match transaction {
         TransactionModel::Restartable => ExceptionalMemorySsaState::Exact(checkpoint.clone()),
         TransactionModel::Progressive => ExceptionalMemorySsaState::Exact(current.clone()),
-        TransactionModel::PermittedMemorySubset => {
+        TransactionModel::PermittedMemorySubset | TransactionModel::Aarch64StructuredStore => {
             let permitted_candidates = permitted_candidates
-                .expect("every permitted-subset exceptional site has a candidate relation");
+                .expect("every relational exceptional site has a candidate relation");
             if permitted_candidates.is_empty() {
                 return ExceptionalMemorySsaState::Exact(checkpoint.clone());
             }
             let summaries = permitted_subset_summary
-                .expect("every permitted-subset exceptional site has summary tokens");
+                .expect("every relational exceptional site has summary tokens");
             let mut successor = checkpoint.clone();
             for class in permitted_candidates
                 .iter()
@@ -777,10 +792,18 @@ fn exceptional_memory_state(
             {
                 successor.insert(class, summaries[&class]);
             }
-            ExceptionalMemorySsaState::PermittedSubset {
-                known_visible: checkpoint.clone(),
-                optionally_visible: permitted_candidates.to_vec(),
-                successor,
+            if transaction == TransactionModel::Aarch64StructuredStore {
+                ExceptionalMemorySsaState::UnknownIfNonFaulting {
+                    checkpoint: checkpoint.clone(),
+                    candidates: permitted_candidates.to_vec(),
+                    successor,
+                }
+            } else {
+                ExceptionalMemorySsaState::PermittedSubset {
+                    known_visible: checkpoint.clone(),
+                    optionally_visible: permitted_candidates.to_vec(),
+                    successor,
+                }
             }
         }
     }

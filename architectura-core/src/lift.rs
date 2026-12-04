@@ -649,6 +649,10 @@ pub struct ValidatedInsn {
     register_write_policies: Vec<RegisterWritePolicy>,
     atomic_ordering: MemoryOrdering,
     compare_exchange_failure_ordering: CompareExchangeFailureOrdering,
+    aarch64_load_barrier_read_excluded: bool,
+    aarch64_non_temporal_pair_read: bool,
+    structured_writeback_in_program: bool,
+    aarch64_prefetch_ir_enabled: bool,
     fence_request: Option<FenceRequest>,
     broadcast: bool,
     embedded_rounding: Option<RoundMode>,
@@ -668,6 +672,43 @@ pub struct ValidatedInsn {
 }
 
 impl ValidatedInsn {
+    pub fn use_structured_writeback_in_program(&mut self) {
+        self.structured_writeback_in_program = true;
+    }
+
+    /// Append architecture-generated inputs to a semantic program without
+    /// exposing them as decoded operands to callers of the decoder.
+    pub fn append_program_operands(
+        &mut self,
+        arch: &ArchManifest,
+        profile: &ModeProfile,
+        extra: &[OperandView],
+        limits: &ResourceLimits,
+    ) -> Result<(), LiftError> {
+        let cost = self.operands.iter().chain(extra).fold(0u64, |cost, operand| {
+            let members = match operand {
+                OperandView::MultiReg(registers) => registers.len() as u64,
+                _ => 0,
+            };
+            cost.saturating_add(1).saturating_add(members)
+        });
+        limits.check(ResourceKind::InstructionOperands, cost)?;
+        for (index, operand) in extra.iter().enumerate() {
+            validate_operand(arch, profile, self.operands.len() + index, operand)?;
+        }
+        for operand in extra {
+            self.operands.push(operand.clone());
+            self.operand_lanes.push(None);
+            self.operand_shifts.push(None);
+            self.operand_register_shifts.push(None);
+            self.operand_register_extensions.push(None);
+            self.operand_vector_bits.push(None);
+            self.memory_fault_suppression.push(None);
+            self.register_write_policies.push(RegisterWritePolicy::Default);
+        }
+        Ok(())
+    }
+
     /// Snapshot and validate a decoded instruction and its lift context under
     /// finite caller-selected limits. No emitter is available at this phase.
     pub fn new(
@@ -867,6 +908,10 @@ impl ValidatedInsn {
             register_write_policies,
             atomic_ordering: insn.atomic_ordering(),
             compare_exchange_failure_ordering: insn.compare_exchange_failure_ordering(),
+            aarch64_load_barrier_read_excluded: insn.aarch64_load_barrier_read_excluded(),
+            aarch64_non_temporal_pair_read: insn.aarch64_non_temporal_pair_read(),
+            structured_writeback_in_program: insn.structured_writeback_in_program(),
+            aarch64_prefetch_ir_enabled: insn.aarch64_prefetch_ir_enabled(),
             fence_request: insn.fence_request(),
             broadcast: insn.is_broadcast(),
             embedded_rounding: insn.embedded_rounding(),
@@ -1084,6 +1129,22 @@ impl InsnView for ValidatedInsn {
 
     fn compare_exchange_failure_ordering(&self) -> CompareExchangeFailureOrdering {
         self.compare_exchange_failure_ordering
+    }
+
+    fn aarch64_load_barrier_read_excluded(&self) -> bool {
+        self.aarch64_load_barrier_read_excluded
+    }
+
+    fn aarch64_non_temporal_pair_read(&self) -> bool {
+        self.aarch64_non_temporal_pair_read
+    }
+
+    fn structured_writeback_in_program(&self) -> bool {
+        self.structured_writeback_in_program
+    }
+
+    fn aarch64_prefetch_ir_enabled(&self) -> bool {
+        self.aarch64_prefetch_ir_enabled
     }
 
     fn fence_request(&self) -> Option<FenceRequest> {

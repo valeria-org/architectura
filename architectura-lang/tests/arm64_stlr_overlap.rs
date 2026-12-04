@@ -66,6 +66,13 @@ impl RegisterEnvironment for Environment {
     }
 }
 impl MemoryEnvironment for Environment {
+    fn preflight_guest_atomicity(
+        &self,
+        policy: architectura_core::GuestAtomicityPolicy,
+    ) -> Result<(), EnvironmentError> {
+        self.concrete.preflight_guest_atomicity(policy)
+    }
+
     fn load_memory(
         &mut self,
         addr: &BitVector,

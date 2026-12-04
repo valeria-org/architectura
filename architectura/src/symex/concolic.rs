@@ -4,7 +4,8 @@ use std::fmt;
 
 use architectura_core::{BitVecError, ExactBitVec};
 
-use crate::symex::{ExecutionReport, ExprId};
+use crate::symex::expr::{canonical_limbs, limbs_are_canonical};
+use crate::symex::{ExecutionReport, ExprId, MAX_EXPR_BITS};
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -19,12 +20,15 @@ pub struct ConcolicValue {
 
 impl ConcolicValue {
     pub fn try_new(bits: u16, limbs: &[u64]) -> Result<Self, BitVecError> {
-        let value = ExactBitVec::new(bits, limbs)?;
-        Ok(Self::from_exact(value))
+        validate_width(bits)?;
+        Ok(Self {
+            bits,
+            limbs: canonical_limbs(limbs, bits),
+        })
     }
 
     pub fn from_u64(bits: u16, value: u64) -> Result<Self, BitVecError> {
-        Ok(Self::from_exact(ExactBitVec::from_u64(bits, value)?))
+        Self::try_new(bits, &[value])
     }
 
     pub const fn bits(&self) -> u16 {
@@ -35,21 +39,26 @@ impl ConcolicValue {
         &self.limbs
     }
 
+    /// Convert to the shared scalar evaluator's bounded representation.
     pub fn to_exact(&self) -> Result<ExactBitVec, ConcolicValueError> {
-        let value = ExactBitVec::new(self.bits, &self.limbs)
-            .map_err(ConcolicValueError::InvalidBitVector)?;
-        if value.limbs() != self.limbs {
-            return Err(ConcolicValueError::NonCanonicalLimbs);
-        }
-        Ok(value)
+        self.validate_canonical()?;
+        ExactBitVec::new(self.bits, &self.limbs).map_err(ConcolicValueError::InvalidBitVector)
     }
 
-    fn from_exact(value: ExactBitVec) -> Self {
-        Self {
-            bits: value.bits(),
-            limbs: value.into_limbs(),
+    pub(crate) fn validate_canonical(&self) -> Result<(), ConcolicValueError> {
+        validate_width(self.bits).map_err(ConcolicValueError::InvalidBitVector)?;
+        if !limbs_are_canonical(&self.limbs, self.bits) {
+            return Err(ConcolicValueError::NonCanonicalLimbs);
         }
+        Ok(())
     }
+}
+
+fn validate_width(bits: u16) -> Result<(), BitVecError> {
+    if !(1..=MAX_EXPR_BITS).contains(&bits) {
+        return Err(BitVecError::InvalidWidth { bits });
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,7 +250,7 @@ impl ConcolicTrace {
         for (index, observation) in self.observations.iter().enumerate() {
             for value in observation.values() {
                 value
-                    .to_exact()
+                    .validate_canonical()
                     .map_err(|source| ConcolicInputError::InvalidValue {
                         observation: index,
                         kind: observation.kind(),

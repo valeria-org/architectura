@@ -46,7 +46,9 @@ pub fn program_fidelity(program: &SemProgram) -> architectura_core::SemanticFide
                 | M::Store { .. }
                 | M::StoreCond { .. }
                 | M::StoreContract { .. }
-                | M::StoreContractCond { .. } => memory = true,
+                | M::StoreContractCond { .. }
+                | M::StructuredLoad { .. }
+                | M::StructuredStore { .. } => memory = true,
                 M::WriteFlag { .. } => flags = true,
                 M::WriteReg {
                     reg: architectura_core::vm::RegRef::Named(id),
@@ -523,6 +525,7 @@ fn route(insn: &Instruction) -> Option<&'static str> {
             "uunpklo" => "UUNPKLO.unpk",
             _ => return None,
         },
+        SveCompact if insn.word() & (1 << 23) == 0 => "COMPACT.bh",
         SveCompact => "COMPACT.sve",
         SveSpliceDes => "SPLICE.des",
         SveSpliceCon => "SPLICE.con",
@@ -577,6 +580,12 @@ fn governed(zeroing: bool, merging: &'static str, zeroed: &'static str) -> &'sta
 #[cfg(feature = "arm64")]
 pub fn program_for(insn: &Instruction) -> Option<&'static SemProgram> {
     generated::program_for(route(insn)?)
+}
+
+/// Farm64 reports S/D arrangements for both COMPACT encoding classes.
+#[cfg(feature = "arm64")]
+pub(crate) fn compact_element_bits(insn: &Instruction) -> Option<u16> {
+    (insn.code() == Code::SveCompact).then(|| 8 << ((insn.word() >> 22) & 3))
 }
 /// Frozen decoder views retain bytes, so Code selection survives validation.
 #[cfg(feature = "arm64")]

@@ -5,11 +5,6 @@ use architectura_core::{
     ProgramCoverageFeatures, SemEntry, SemanticCoverage, SemanticFidelity,
 };
 
-const PARTIAL_MODELED: &[&str] = &[
-    // The current event vocabulary cannot express the architecture-permitted,
-    // implementation-selected subset of stores visible on an exceptional exit.
-    "STP", "STNP", "ST1", "ST2", "ST3", "ST4",
-];
 fn modeled_scalable(mnemonic: &str) -> bool {
     if crate::arm64::scalable::prototype_for(mnemonic).is_some() {
         return true;
@@ -83,6 +78,14 @@ fn modeled_fp_bits(mnemonic: &str) -> bool {
     )
 }
 
+fn structured_transfer(mnemonic: &str) -> bool {
+    matches!(
+        mnemonic,
+        "LD1" | "LD2" | "LD3" | "LD4" | "LD1R" | "LD2R" | "LD3R" | "LD4R"
+            | "ST1" | "ST2" | "ST3" | "ST4"
+    )
+}
+
 /// True when an AArch64 program has a compositional value path plus a
 /// deliberately narrow opaque boundary for guest state or exceptions.
 ///
@@ -93,7 +96,10 @@ pub fn modeled_with_opaque_boundary(mnemonic: &str) -> bool {
     crate::arm64::programs::program_for(mnemonic)
         .map(program_coverage_features)
         .is_some_and(|features| {
-            (features.floating_point
+            (crate::arm64::ordinary_memory::address_form(mnemonic).is_some()
+                || crate::arm64::unprivileged::applies_to(mnemonic)
+                || structured_transfer(mnemonic)
+                || features.floating_point
                 || modeled_scalable(mnemonic)
                 || modeled_fp_bits(mnemonic)
                 || matches!(mnemonic, "FRECPX" | "FRECPE" | "FRSQRTE" | "FABS" | "FNEG"))
@@ -124,7 +130,48 @@ pub fn audited_fidelity(entry: &SemEntry) -> SemanticFidelity {
     let architecture_program = crate::arm64::programs::program_for(entry.mnemonic);
     let program = architecture_program.or(entry.program);
     let features = program.map(program_coverage_features);
+    if structured_transfer(entry.mnemonic) {
+        // Guest bindings resolve the pre-access checks from effective control
+        // state. Per-access tag checks and exception entry still need the
+        // guest's translation and exception policies.
+        return reviewed_claim(
+            CoverageLabel::Partial,
+            FidelityReasons::MISSING_ARCHITECTURAL_STATE
+                .union(FidelityReasons::MISSING_FAULT_DETAIL),
+            features,
+        );
+    }
     if let Some(features) = features {
+        if crate::arm64::unprivileged::applies_to(entry.mnemonic) {
+            return reviewed_claim(
+                CoverageLabel::Partial,
+                FidelityReasons::MISSING_ARCHITECTURAL_STATE
+                    .union(FidelityReasons::MISSING_FAULT_DETAIL),
+                Some(features),
+            );
+        }
+        if crate::arm64::ordinary_memory::address_form(entry.mnemonic).is_some() {
+            // Typed transfers carry values and order. The guest supplies
+            // translation, tag checks, LORegion scope and exception delivery.
+            let mut claim = reviewed_claim(
+                CoverageLabel::Partial,
+                FidelityReasons::MISSING_ARCHITECTURAL_STATE
+                    .union(FidelityReasons::MISSING_FAULT_DETAIL),
+                Some(features),
+            );
+            if matches!(
+                entry.mnemonic,
+                "LDR" | "LDRB" | "LDRH" | "LDRSB" | "LDRSH" | "LDRSW"
+                    | "STR" | "STRB" | "STRH" | "LDP" | "LDNP" | "LDPSW" | "STP" | "STNP"
+                    | "STLR" | "LDAPR"
+            ) {
+                claim = claim.with_choice_kinds(
+                    ChoiceKinds::CONSTRAINED_UNPREDICTABLE.union(ChoiceKinds::UNSPECIFIED),
+                );
+                claim.determinism = architectura_core::DeterminismClass::ArchitecturalChoice;
+            }
+            return claim;
+        }
         if modeled_scalable(entry.mnemonic) {
             if let Some(program) = crate::arm64::scalable::prototype_for(entry.mnemonic) {
                 return crate::arm64::sve_integer::program_fidelity(program);
@@ -213,14 +260,6 @@ pub fn audited_fidelity(entry: &SemEntry) -> SemanticFidelity {
         }
     }
 
-    if PARTIAL_MODELED.contains(&entry.mnemonic) {
-        return reviewed_claim(
-            CoverageLabel::Partial,
-            FidelityReasons::MISSING_ORDERING_DETAIL,
-            features,
-        );
-    }
-
     if entry.mnemonic == "UDF" {
         // The typed undefined terminal and restart class are modeled. Guest
         // exception routing and ESR/ELR/SPSR updates need an architecture adapter.
@@ -244,55 +283,6 @@ pub fn audited_fidelity(entry: &SemEntry) -> SemanticFidelity {
         )
         .with_choice_kinds(ChoiceKinds::CONSTRAINED_UNPREDICTABLE.union(ChoiceKinds::UNSPECIFIED));
     }
-    if matches!(entry.mnemonic, "STLR" | "LDAPR") {
-        return reviewed_claim(
-            CoverageLabel::Partial,
-            FidelityReasons::MISSING_FAULT_DETAIL,
-            features,
-        )
-        .with_choice_kinds(ChoiceKinds::CONSTRAINED_UNPREDICTABLE.union(ChoiceKinds::UNSPECIFIED));
-    }
-
-    if matches!(entry.mnemonic, "LDAPUR" | "STLUR") {
-        // SIMD&FP Q unscaled transfers retain two atomic halves but not their complete
-        // permitted observation order or address/state-dependent fault rules.
-        return reviewed_claim(
-            CoverageLabel::Partial,
-            FidelityReasons::MISSING_ORDERING_DETAIL.union(FidelityReasons::MISSING_FAULT_DETAIL),
-            features,
-        );
-    }
-
-    if matches!(
-        entry.mnemonic,
-        "LDTR" | "LDTRB" | "LDTRH" | "LDTRSB" | "LDTRSH" | "LDTRSW" | "STTR" | "STTRB" | "STTRH"
-    ) {
-        // The memory policy preserves the permission regime for a guest
-        // adapter. SP alignment, tagging/address checks, and complete fault
-        // syndromes still require architecture state not modeled here.
-        return reviewed_claim(
-            CoverageLabel::Partial,
-            FidelityReasons::MISSING_ARCHITECTURAL_STATE
-                .union(FidelityReasons::MISSING_FAULT_DETAIL),
-            features,
-        );
-    }
-
-    if matches!(
-        entry.mnemonic,
-        "LDLAR" | "LDLARB" | "LDLARH" | "STLLR" | "STLLRB" | "STLLRH"
-    ) {
-        // Values and the limited-order descriptor are compositional. Guest
-        // LORegion/physical-address selection, SP alignment, tagging and fault
-        // syndromes still require an architectural environment.
-        return reviewed_claim(
-            CoverageLabel::Partial,
-            FidelityReasons::MISSING_ARCHITECTURAL_STATE
-                .union(FidelityReasons::MISSING_FAULT_DETAIL),
-            features,
-        );
-    }
-
     if program.is_some() {
         return reviewed_claim(CoverageLabel::Faithful, FidelityReasons::NONE, features);
     }
@@ -400,7 +390,9 @@ mod tests {
             ("LDAPURSB", SemanticCoverage::Exact),
             ("STLURH", SemanticCoverage::Exact),
             ("MRS", SemanticCoverage::OpaqueDataflow),
-            ("UBFM", SemanticCoverage::Unsupported),
+            ("UBFM", SemanticCoverage::Exact),
+            ("SBFM", SemanticCoverage::Exact),
+            ("BFM", SemanticCoverage::Exact),
         ];
         for (mnemonic, expected) in cases {
             assert_eq!(
@@ -435,9 +427,7 @@ mod tests {
         ] {
             assert!(prefetch.facets.contains(facet));
         }
-        assert!(prefetch
-            .reasons
-            .contains(FidelityReasons::MISSING_FAULT_DETAIL));
+        assert!(prefetch.reasons.contains(FidelityReasons::OPAQUE_PRIMITIVE));
 
         let system_read = audited_fidelity(entry("MRS"));
         assert_eq!(system_read.determinism, DeterminismClass::Unknown);

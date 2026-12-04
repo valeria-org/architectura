@@ -1149,9 +1149,26 @@ enum class FenceCompletion : std::uint32_t {
     OrderingOnly = ARCHSEM_FENCE_COMPLETION_ORDERING_ONLY,
     CompleteAccesses = ARCHSEM_FENCE_COMPLETION_COMPLETE_ACCESSES,
     SynchronizeInstructionStream = ARCHSEM_FENCE_COMPLETION_SYNCHRONIZE_INSTRUCTION_STREAM,
+    Aarch64DataSynchronization = ARCHSEM_FENCE_COMPLETION_AARCH64_DATA_SYNCHRONIZATION,
     Custom = ARCHSEM_FENCE_COMPLETION_CUSTOM,
     Unknown = ARCHSEM_FENCE_COMPLETION_UNKNOWN,
     Other = ARCHSEM_FENCE_COMPLETION_OTHER,
+};
+
+enum class Aarch64DsbMaintenance : std::uint32_t {
+    NotApplicable = ARCHSEM_AARCH64_DSB_MAINTENANCE_NOT_APPLICABLE,
+    None = ARCHSEM_AARCH64_DSB_MAINTENANCE_NONE,
+    NonShareable = ARCHSEM_AARCH64_DSB_MAINTENANCE_NON_SHAREABLE,
+    InnerShareable = ARCHSEM_AARCH64_DSB_MAINTENANCE_INNER_SHAREABLE,
+    OuterShareable = ARCHSEM_AARCH64_DSB_MAINTENANCE_OUTER_SHAREABLE,
+    Other = ARCHSEM_AARCH64_DSB_MAINTENANCE_OTHER,
+};
+
+enum class Aarch64DsbXs : std::uint32_t {
+    NotApplicable = ARCHSEM_AARCH64_DSB_XS_NOT_APPLICABLE,
+    ByHcrxEl2 = ARCHSEM_AARCH64_DSB_XS_BY_HCRX_EL2,
+    XsZero = ARCHSEM_AARCH64_DSB_XS_ZERO,
+    Other = ARCHSEM_AARCH64_DSB_XS_OTHER,
 };
 
 enum class FaultTrigger : std::uint32_t {
@@ -1311,6 +1328,18 @@ public:
     Shareability shareability() const { return static_cast<Shareability>(raw_->shareability); }
     FenceAccess access() const { return static_cast<FenceAccess>(raw_->access); }
     FenceCompletion completion() const { return static_cast<FenceCompletion>(raw_->completion); }
+    Aarch64DsbMaintenance aarch64_dsb_maintenance() const {
+        if (raw_->struct_size < sizeof(archsem_fence_info)) {
+            return Aarch64DsbMaintenance::NotApplicable;
+        }
+        return static_cast<Aarch64DsbMaintenance>(raw_->aarch64_dsb_maintenance);
+    }
+    Aarch64DsbXs aarch64_dsb_xs() const {
+        if (raw_->struct_size < sizeof(archsem_fence_info)) {
+            return Aarch64DsbXs::NotApplicable;
+        }
+        return static_cast<Aarch64DsbXs>(raw_->aarch64_dsb_xs);
+    }
     const archsem_fence_info &raw() const { return *raw_; }
 
 private:
@@ -2574,8 +2603,18 @@ public:
         std::uint64_t limbs[8] = {};
         std::uint16_t bits = 0;
         archsem_error *error = nullptr;
-        check(archsem_machine_get_register(owned_.get(), key.c_str(), limbs, 8, &bits, &error),
-              error);
+        auto status = archsem_machine_get_register(
+            owned_.get(), key.c_str(), limbs, std::size(limbs), &bits, &error);
+        if (status == ARCHSEM_STATUS_INVALID_ARGUMENT && bits > std::size(limbs) * 64) {
+            archsem_error_free(error);
+            error = nullptr;
+            std::vector<std::uint64_t> wide((bits + 63) / 64);
+            status = archsem_machine_get_register(
+                owned_.get(), key.c_str(), wide.data(), wide.size(), &bits, &error);
+            check(status, error);
+            return wide;
+        }
+        check(status, error);
         return std::vector<std::uint64_t>(limbs, limbs + (bits + 63) / 64);
     }
     // The low 64 bits.
@@ -2589,13 +2628,13 @@ public:
               error);
     }
     std::vector<std::uint64_t> get(const Register &reg) const {
-        std::uint64_t limbs[8] = {};
+        std::vector<std::uint64_t> limbs((reg.bits() + 63) / 64);
         std::uint16_t bits = 0;
         archsem_error *error = nullptr;
-        check(archsem_machine_get_register_by_id(owned_.get(), &reg.raw(), limbs, 8, &bits,
-                                                 &error),
-              error);
-        return std::vector<std::uint64_t>(limbs, limbs + (bits + 63) / 64);
+        const auto status = archsem_machine_get_register_by_id(
+            owned_.get(), &reg.raw(), limbs.data(), limbs.size(), &bits, &error);
+        check(status, error);
+        return limbs;
     }
 
     void write(std::uint64_t address, const std::uint8_t *data, std::size_t len) {
@@ -2705,6 +2744,16 @@ public:
         const auto status = archsem_machine_bind_arm64(owned_.get(), vl, svl, features, permissions, &error);
         check(status, error);
     }
+    void bind_arm64_sve2p2(bool implemented) {
+        archsem_error *error = nullptr;
+        const auto status = archsem_machine_bind_arm64_sve2p2(owned_.get(), implemented, &error);
+        check(status, error);
+    }
+    void bind_arm64_bit_permute(bool sve, bool streaming) {
+        archsem_error *error = nullptr;
+        const auto status = archsem_machine_bind_arm64_bit_permute(owned_.get(), sve, streaming, &error);
+        check(status, error);
+    }
     void set_guest_service_handler(archsem_guest_service_fn handler, void *context,
                                    uint32_t max_mutations) {
         archsem_machine_set_guest_service_handler(owned_.get(), handler, context, max_mutations);
@@ -2739,6 +2788,23 @@ public:
         archsem_error *error = nullptr;
         const auto status = archsem_machine_bind_arm64_memory(owned_.get(), flags, address_mask,
               pre_bytes, post_bytes, block_bytes, &error);
+        check(status, error);
+    }
+    void bind_arm64_cpa(uint64_t id_aa64isar3_el1, uint64_t effective_sctlr2, uint8_t flags) {
+        archsem_error *error = nullptr;
+        const auto status = archsem_machine_bind_arm64_cpa(owned_.get(), id_aa64isar3_el1,
+                                                          effective_sctlr2, flags, &error);
+        check(status, error);
+    }
+    void bind_arm64_asimd_memory(bool alignment_check, uint64_t lse2_granule_bytes) {
+        archsem_error *error = nullptr;
+        const auto status = archsem_machine_bind_arm64_asimd_memory(
+            owned_.get(), alignment_check, lse2_granule_bytes, &error);
+        check(status, error);
+    }
+    void bind_arm64_dczva(uint8_t bs, uint8_t trap_el) {
+        archsem_error *error = nullptr;
+        const auto status = archsem_machine_bind_arm64_dczva(owned_.get(), bs, trap_el, &error);
         check(status, error);
     }
     void bind_arm64_atomic(uint32_t flags, uint64_t rcwmask_lo, uint64_t rcwmask_hi,

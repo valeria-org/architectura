@@ -235,6 +235,9 @@ pub enum EventVisibility {
     AttemptedOnly,
     RolledBack,
     OptionallyVisible,
+    /// The completed write's footprint is subject to UNKNOWN memory on the
+    /// exceptional path. The authored value is trace evidence only.
+    UnknownIfNonFaulting,
 }
 
 /// Result of presenting one authored event to the selected execution policy.
@@ -3277,7 +3280,9 @@ where
             let checkpointed = next.transaction.as_ref().is_some_and(|transaction| {
                 matches!(
                     transaction.model,
-                    TransactionModel::Restartable | TransactionModel::PermittedMemorySubset
+                    TransactionModel::Restartable
+                        | TransactionModel::PermittedMemorySubset
+                        | TransactionModel::Aarch64StructuredStore
                 )
             });
             let (mut memory, mut effects) = if checkpointed {
@@ -3297,13 +3302,27 @@ where
                 edge: route.edge,
                 memory: &route.memory,
             };
-            match self.context.effects.exceptional_transition(
-                &self.context.memory,
-                self.program.arena_mut(),
-                &mut memory,
-                &mut effects,
-                transition,
-            ) {
+            let decision = if route.memory.unknown_if_nonfaulting.is_empty() {
+                self.context.effects.exceptional_transition(
+                    &self.context.memory,
+                    self.program.arena_mut(),
+                    &mut memory,
+                    &mut effects,
+                    transition,
+                )
+            } else if let Some(SymbolicExecutionEvent::Memory(fault)) = next.events.last() {
+                self.context.effects.unknown_memory_exceptional_transition(
+                    &self.context.memory,
+                    self.program.arena_mut(),
+                    &mut memory,
+                    &mut effects,
+                    transition,
+                    fault,
+                )
+            } else {
+                Ok(EffectDecision::Unsupported)
+            };
+            match decision {
                 Err(error) => {
                     self.finish(next, policy_exit(error), BTreeMap::new());
                     continue;
@@ -3375,6 +3394,7 @@ where
         let visibility = match transaction.model {
             TransactionModel::Restartable => EventVisibility::RolledBack,
             TransactionModel::PermittedMemorySubset => EventVisibility::OptionallyVisible,
+            TransactionModel::Aarch64StructuredStore => EventVisibility::UnknownIfNonFaulting,
             TransactionModel::Progressive => return,
         };
         for event in path.events[transaction.checkpoint_events..].iter_mut() {

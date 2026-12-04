@@ -1,0 +1,66 @@
+language asem 1.0;
+module arm64.conditional_fault;
+
+// FEAT_CFLT checks the executing EL's EnCF0 controls before evaluating the
+// condition. Exception entry remains guest-owned after the typed trap.
+opaque intrinsic check_access {
+    identity: "aarch64.cflt.access";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (registers, flags, ordering, external, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+fault comparison_fault = "aarch64.conditional_fault" trigger software class fault;
+fault flags_fault = "aarch64.conditional_fault.flt" trigger software class fault;
+
+template compare<Predicate: cmp>() {
+    opaque () = check_access() : bits<1>;
+    let left = read operand 0 : bits<dst_width>;
+    let right = read operand 1 : bits<dst_width>;
+    let take = cmp Predicate(left, right);
+    trap comparison_fault payload exception_immediate encoded_operand(2) : bits<16> when take;
+}
+
+template test_bit<Predicate: cmp>() {
+    opaque () = check_access() : bits<1>;
+    let source = read operand 0 : bits<dst_width>;
+    let index = const imm_of_operand(1) : bits<dst_width>;
+    let shifted = binop lshr(source, index) : bits<dst_width>;
+    let bit = trunc(shifted) : bits<1>;
+    let zero = const 0 : bits<1>;
+    let take = cmp Predicate(bit, zero);
+    trap comparison_fault payload exception_immediate encoded_operand(2) : bits<16> when take;
+}
+
+pattern FLT {
+    opaque () = check_access() : bits<1>;
+    let take = eval_cond insn_predicate;
+    trap flags_fault payload exception_immediate encoded_operand(0) : bits<16> when take;
+}
+
+program CFLTGT route "CFLTGT" = compare<sgt>();
+program CFLTLT route "CFLTLT" = compare<slt>();
+program CFLTGE route "CFLTGE" = compare<sge>();
+program CFLTHI route "CFLTHI" = compare<ugt>();
+program CFLTLO route "CFLTLO" = compare<ult>();
+program CFLTHS route "CFLTHS" = compare<uge>();
+program CFLTEQ route "CFLTEQ" = compare<eq>();
+program CFLTNE route "CFLTNE" = compare<ne>();
+program TFLTZ route "TFLTZ" = test_bit<eq>();
+program TFLTNZ route "TFLTNZ" = test_bit<ne>();

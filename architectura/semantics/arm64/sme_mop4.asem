@@ -145,6 +145,12 @@ template quarter_outer_product(bits: width, source_bits: width, sparse: width, f
         let index = binop add(index, tile) : bits<8>;
         let acc_row = read reg ZA[index] : bits<2048>;
         let row_number = const row : bits<16>;
+        static if mul(sparse, eq(div(bits, source_bits), 2)) {
+            let zn00 = vec_extract(zn[0], mul(row, 2)) : bits<source_bits>;
+            let zn01 = vec_extract(zn[0], add(mul(row, 2), 1)) : bits<source_bits>;
+            let zn10 = vec_extract(zn[1], mul(row, 2)) : bits<source_bits>;
+            let zn11 = vec_extract(zn[1], add(mul(row, 2), 1)) : bits<source_bits>;
+        }
         static if sparse {
         } else {
             let lower = cmp uge(row_number, half);
@@ -179,15 +185,14 @@ template quarter_outer_product(bits: width, source_bits: width, sparse: width, f
                         expand storage_element(zn[div(part, 2)], position, source_bits, 4) -> (a);
                     } else {
                         let which = vec_extract(pick, div(div(bits, source_bits), 2)) : bits<1>;
-                        let zn_col = select(which, zn[1], zn[0]);
-                        let k = const sub(div(bits, source_bits), 1) : bits<16>;
-                        let position = binop and(position, k) : bits<16>;
                         static if eq(div(bits, source_bits), 1) {
+                            let zn_col = select(which, zn[1], zn[0]);
                             let a = vec_extract(zn_col, row) : bits<source_bits>;
                         } else {
-                            let k = const mul(row, div(bits, source_bits)) : bits<16>;
-                            let position = binop add(position, k) : bits<16>;
-                            expand storage_element(zn_col, position, source_bits, 4) -> (a);
+                            let second = vec_extract(pick, 0) : bits<1>;
+                            let left = select(second, zn01, zn00);
+                            let right = select(second, zn11, zn10);
+                            let a = select(which, right, left);
                         }
                     }
                     let k = const 0 : bits<source_bits>;
@@ -348,6 +353,7 @@ program FMOP4S_SS_1X1 route "FMOP4S.ss.1x1" = quarter_outer_product(32, 32, 0, 1
 program FMOP4S_SS_1X2 route "FMOP4S.ss.1x2" = quarter_outer_product(32, 32, 0, 1, 2, 1, 0, 0, 0, 1, 1, 16387, 16);
 program FMOP4S_SS_2X1 route "FMOP4S.ss.2x1" = quarter_outer_product(32, 32, 0, 2, 1, 1, 0, 0, 0, 1, 1, 16387, 16);
 program FMOP4S_SS_2X2 route "FMOP4S.ss.2x2" = quarter_outer_product(32, 32, 0, 2, 2, 1, 0, 0, 0, 1, 1, 16387, 16);
+program FTMOPA_HB route "FTMOPA.hb" = quarter_outer_product(16, 8, 1, 2, 1, 1, 0, 1, 0, 0, 0, 36867, 16);
 program FTMOPA_HH route "FTMOPA.hh" = quarter_outer_product(16, 16, 1, 2, 1, 1, 0, 0, 0, 0, 0, 33027, 16);
 program FTMOPA_SB route "FTMOPA.sb" = quarter_outer_product(32, 8, 1, 2, 1, 1, 0, 1, 0, 0, 0, 163843, 32);
 program FTMOPA_SH route "FTMOPA.sh" = quarter_outer_product(32, 16, 1, 2, 1, 1, 0, 0, 0, 0, 0, 32771, 16);

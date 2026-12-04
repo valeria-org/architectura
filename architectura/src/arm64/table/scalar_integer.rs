@@ -76,9 +76,8 @@ pub(super) const ENTRIES: &[SemEntry] = &[
     SemEntry::sem("CSET", Pattern::CondSet, OpKind::Zext, F::None),
     SemEntry::sem("CSETM", Pattern::CondSet, OpKind::Sext, F::None),
     // ── scalar integer: bitfield ──
-    // The raw `UBFM`/`SBFM`/`BFM` have no program: farm64 always
-    // alias-resolves them to the forms below (`UBFX`/`SBFX`/`LSL`/`SXTB`/…), which
-    // are all ported, so these base mnemonics are never actually decoded here.
+    // Alternate decoder views can supply the base forms and their immr/imms.
+    // farm64 emits the preferred aliases.
     SemEntry::native("UBFM"),
     SemEntry::native("SBFM"),
     SemEntry::native("BFM"),

@@ -1,0 +1,54 @@
+language asem 1.0;
+module arm64.memory_address;
+
+opaque intrinsic prepare_address {
+    identity: "aarch64.memory.address";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, address, value, value, predicate);
+    outputs: (value defined, value defined);
+    registers: (all_architectural_state read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, flags, ordering, external, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// The first two implicit inputs describe the address form and post-index
+// displacement. The original memory operand still supplies register extension,
+// scaling and the ordinary effective address.
+fragment prepare_memory(mem: const, enabled: value) -> (address, updated) {
+    let base = memory_base operand mem;
+    let raw = effective_address operand mem;
+    let flags = read operand add(mem, 1) : bits<4>;
+    let delta = read operand add(mem, 2) : bits<64>;
+    opaque (address, updated) = prepare_address(base, raw, flags, delta, enabled) : bits<64>;
+}
+
+// Older synthetic views can lift with the explicit memory operand alone.
+fragment prepare_single(enabled: value) -> (address, updated) {
+    static if operand_count >= 5 {
+        expand prepare_memory(1, enabled) -> (address, updated);
+    } else {
+        let address = effective_address operand 1;
+        let updated = const 0 : bits<64>;
+    }
+}
+
+fragment commit_single(enabled: value, updated: value) -> () {
+    static if operand_count >= 5 {
+        when enabled { write decoded operand 4 <- updated : bits<64> parent bits<64> preserve; }
+    } else {
+        when enabled { writeback operand 1; }
+    }
+}

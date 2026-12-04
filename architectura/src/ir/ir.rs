@@ -322,6 +322,15 @@ pub enum Node {
 }
 
 impl Node {
+    pub(crate) fn aarch64_load_fault_destinations(
+        &self,
+    ) -> Option<architectura_core::Aarch64StructuredLoadDestinations> {
+        match self {
+            Self::Load { request, .. } => request.aarch64_structured_load_destinations,
+            _ => None,
+        }
+    }
+
     pub(crate) fn guest_atomicity_policy(&self) -> Option<architectura_core::GuestAtomicityPolicy> {
         let request = match self {
             Self::Load { request, .. }

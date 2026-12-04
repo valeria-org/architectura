@@ -221,8 +221,12 @@ template mops(prologue: width, copy: width, cpy: width, tags: width) @identity("
         let t1 = binop or(t1, t0) : bits<1>;
         let t3 = binop add(dst_in, size_in) : bits<64>;
         let dst = select(t1, t3, dst_in);
-        let t3 = binop add(src_in, size_in) : bits<64>;
-        let src = select(t1, t3, src_in);
+        // Only a copy formats a source address. SET takes the original
+        // low byte of Xs even when option A formats the destination.
+        static if copy {
+            let t3 = binop add(src_in, size_in) : bits<64>;
+            let src = select(t1, t3, src_in);
+        }
         let t3 = binop sub(zero, size_in) : bits<64>;
         let size = select(t0, t3, size_in);
         // NZCV: option A is 0b0000; option B is 0b0010 forwards and 0b1010

@@ -157,6 +157,121 @@ opaque intrinsic ls64_store_status {
     };
 }
 
+// FEAT_LSC64B uses the same indivisible transfer with stronger ordering.
+opaque intrinsic ls64_load_acquire {
+    identity: "aarch64.ls64.load_acquire";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: events {
+        event read {
+            address: input(1);
+            data: ();
+            result: output(0);
+            address_space: data;
+            address_width: exact(64);
+            data_width: exact(512);
+            endian: little;
+            class: normal_data;
+            volatility: volatile;
+            ordering: acquire;
+            atomicity: atomic(access, system, full_system);
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic ls64_store_release {
+    identity: "aarch64.ls64.store_release";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(1);
+            data: (input(2));
+            result: none;
+            address_space: data;
+            address_width: exact(64);
+            data_width: exact(512);
+            endian: little;
+            class: normal_data;
+            volatility: volatile;
+            ordering: release;
+            atomicity: atomic(access, system, full_system);
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic ls64_store_status_release {
+    identity: "aarch64.ls64.store_status_release";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(1);
+            data: (input(2));
+            result: none;
+            address_space: data;
+            address_width: exact(64);
+            data_width: exact(512);
+            endian: little;
+            class: normal_data;
+            volatility: volatile;
+            ordering: release;
+            atomicity: atomic(access, system, full_system);
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
 // One doubleword of the 64-byte block; a big-endian guest swaps its bytes.
 fragment pack_lane(packed: inout bits<512>, x: bits<64>, big: bits<1>, index: const) -> (lane) {
     let lane = unop bswap(x) : bits<64>;
@@ -175,7 +290,7 @@ fragment unpack_lane(block: bits<512>, big: bits<1>, index: const) -> (lane, swa
 // `load` is LD64B; otherwise a store of Xt..Xt+7, where `status` (ST64BV,
 // ST64BV0) returns the peripheral's status in Xs (operand 0, which shifts the
 // register list up by one) and `accdata` (ST64BV0) merges ACCDATA_EL1.
-template ls64(load: width, status: width, accdata: width) @identity("aarch64.ls64") {
+template ls64(load: width, status: width, accdata: width, ordered: width) @identity("aarch64.ls64") {
     let word = read operand add(status, 9) : bits<32>;
     opaque (descriptor, big, accdata_value) = ls64_controls(word) : bits<64>;
     let big = trunc(big) : bits<1>;
@@ -210,11 +325,19 @@ template ls64(load: width, status: width, accdata: width) @identity("aarch64.ls6
     }
     let addr = memory_base operand add(status, 8);
     static if status {
-        opaque (result) = ls64_store_status(word, addr, packed, descriptor) : bits<64>;
+        static if ordered {
+            opaque (result) = ls64_store_status_release(word, addr, packed, descriptor) : bits<64>;
+        } else {
+            opaque (result) = ls64_store_status(word, addr, packed, descriptor) : bits<64>;
+        }
         write operand 0 <- result;
     } else {
         static if load {
-            opaque (block) = ls64_load(word, addr, packed, descriptor) : bits<512>;
+            static if ordered {
+                opaque (block) = ls64_load_acquire(word, addr, packed, descriptor) : bits<512>;
+            } else {
+                opaque (block) = ls64_load(word, addr, packed, descriptor) : bits<512>;
+            }
             expand unpack_lane(block, big, 0) -> (lane, swapped);
             expand unpack_lane(block, big, 1) -> (lane, swapped);
             expand unpack_lane(block, big, 2) -> (lane, swapped);
@@ -224,14 +347,22 @@ template ls64(load: width, status: width, accdata: width) @identity("aarch64.ls6
             expand unpack_lane(block, big, 6) -> (lane, swapped);
             expand unpack_lane(block, big, 7) -> (lane, swapped);
         } else {
-            opaque () = ls64_store(word, addr, packed, descriptor) : bits<64>;
+            static if ordered {
+                opaque () = ls64_store_release(word, addr, packed, descriptor) : bits<64>;
+            } else {
+                opaque () = ls64_store(word, addr, packed, descriptor) : bits<64>;
+            }
         }
     }
     finish fallthrough;
 }
 
-// load, status, accdata
-program LD64B   @slots(18) route "LD64B"   = ls64(1, 0, 0);
-program ST64B   @slots(18) route "ST64B"   = ls64(0, 0, 0);
-program ST64BV  @slots(18) route "ST64BV"  = ls64(0, 1, 0);
-program ST64BV0 @slots(18) route "ST64BV0" = ls64(0, 1, 1);
+// load, status, accdata, ordered
+program LD64B    @slots(18) route "LD64B"    = ls64(1, 0, 0, 0);
+program ST64B    @slots(18) route "ST64B"    = ls64(0, 0, 0, 0);
+program ST64BV   @slots(18) route "ST64BV"   = ls64(0, 1, 0, 0);
+program ST64BV0  @slots(18) route "ST64BV0"  = ls64(0, 1, 1, 0);
+program LDA64B   @slots(18) route "LDA64B"   = ls64(1, 0, 0, 1);
+program STL64B   @slots(18) route "STL64B"   = ls64(0, 0, 0, 1);
+program STL64BV  @slots(18) route "STL64BV"  = ls64(0, 1, 0, 1);
+program STL64BV0 @slots(18) route "STL64BV0" = ls64(0, 1, 1, 1);

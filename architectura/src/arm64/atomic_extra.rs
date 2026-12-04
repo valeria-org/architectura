@@ -8,6 +8,7 @@ struct Form {
     bits: u16,
     acquire: bool,
     release: bool,
+    load_barrier_read_excluded: bool,
 }
 #[cfg(feature = "arm64")]
 fn form(insn: &farm64::Instruction) -> Option<Form> {
@@ -64,12 +65,17 @@ fn form(insn: &farm64::Instruction) -> Option<Form> {
         _ => return None,
     };
     let w = insn.word();
+    let load_barrier_read_excluded = match kind {
+        0..=3 => w & 31 == 31,
+        4 => w >> 16 & 31 == 31,
+        _ => false,
+    };
     let acquire = if kind == 6 {
         w & (1 << 15) != 0
     } else if kind == 7 {
         false
     } else {
-        w & (1 << if kind < 4 { 23 } else { 22 }) != 0 && (kind >= 4 || w & 31 != 31)
+        w & (1 << if kind < 4 { 23 } else { 22 }) != 0 && !load_barrier_read_excluded
     };
     let release = if kind == 7 {
         w & (1 << 15) != 0
@@ -83,11 +89,16 @@ fn form(insn: &farm64::Instruction) -> Option<Form> {
         bits,
         acquire,
         release,
+        load_barrier_read_excluded,
     })
 }
 #[cfg(feature = "arm64")]
 pub fn program_for(insn: &farm64::Instruction) -> Option<&'static SemProgram> {
     Some(program(form(insn)?))
+}
+#[cfg(feature = "arm64")]
+pub(crate) fn load_barrier_read_excluded(insn: &farm64::Instruction) -> bool {
+    form(insn).is_some_and(|form| form.load_barrier_read_excluded)
 }
 #[cfg(feature = "arm64")]
 pub fn operands(insn: &farm64::Instruction) -> Option<Vec<architectura_core::OperandView>> {
@@ -103,6 +114,12 @@ pub fn operands(insn: &farm64::Instruction) -> Option<Vec<architectura_core::Ope
     out.push(architectura_core::OperandView::Immediate(
         architectura_core::DecodedImmediate::try_from_u64(insn.word().into(), 32).ok()?,
     ));
+    if f.kind == 7 {
+        let architectura_core::OperandView::Memory(memory) = out.get(2)? else {
+            return None;
+        };
+        out.push(architectura_core::OperandView::Register(memory.base?));
+    }
     Some(out)
 }
 pub fn prototype_for(n: &str) -> Option<&'static SemProgram> {
@@ -122,6 +139,7 @@ pub fn prototype_for(n: &str) -> Option<&'static SemProgram> {
         bits: 64,
         acquire: n == "LDATXR",
         release: n == "STLTXR",
+        load_barrier_read_excluded: false,
     }))
 }
 fn program(f: Form) -> &'static SemProgram {

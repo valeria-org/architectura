@@ -7,18 +7,21 @@ use architectura::arm64::{
     ARM64_MANIFEST, ARM64_SEMANTICS,
 };
 use architectura::reference::{
-    execute_sem_program, ArchitecturallyVisibleState, BitVector, ConcreteEnvironment,
-    ExecutionEvent, FaultInjectingEnvironment, MemoryAccessKind, NthMemoryFault,
+    execute_sem_program, ArchitecturallyVisibleState, BitVector, ChoiceEnvironment,
+    ConcreteEnvironment, EnvironmentError, ExecutionEvent, FaultInjectingEnvironment,
+    FloatingPointEnvironment, FloatingPointRequest, MemoryAccessKind, MemoryEnvironment,
+    MemoryStoreProgress, MemoryWriteFragment, NthMemoryFault, OpaqueEnvironment, OpaqueInvocation,
     ReferenceCompletion, ReferenceEmitterConfig, ReferenceExitSource, ReferenceMemoryMutation,
-    ReferenceProgramInput, ReferenceTraceEvent, StateDelta,
+    ReferenceProgramInput, ReferenceTraceEvent, RegisterEnvironment, StateDelta,
 };
 use architectura::x86::{
     profile_of as x86_profile_of, programs as x86_programs, regmap as x86_regmap, LONG64,
     X86_MANIFEST, X86_SEMANTICS,
 };
 use architectura_core::{
-    AddrSpace, BinaryMode, FaultClass, FaultKind, FaultTrigger, FlowClass, InsnView, MemoryView,
-    NoState, OperandView, RegisterDesc,
+    AddrSpace, Atomicity, BinaryMode, ChoiceContext, ChoiceSpec, FaultClass, FaultKind,
+    FaultTrigger, FlowClass, GuestAtomicityPolicy, InsnView, MemoryAccessRequest, MemoryView,
+    NoState, OperandView, RegisterDesc, RegisterWritePolicy,
 };
 
 static PAGE_FAULT: FaultKind = FaultKind::new("test.page", FaultTrigger::Page, FaultClass::Fault);
@@ -79,6 +82,120 @@ fn arm_entry(mnemonic: &str) -> &'static architectura_core::SemEntry {
         .unwrap_or_else(|| panic!("missing {mnemonic} semantic entry"))
 }
 
+struct SecondPairStoreFault(ConcreteEnvironment);
+
+impl RegisterEnvironment for SecondPairStoreFault {
+    fn read_register(&mut self, reg: RegisterDesc) -> Result<BitVector, EnvironmentError> {
+        self.0.read_register(reg)
+    }
+
+    fn write_register(
+        &mut self,
+        reg: RegisterDesc,
+        value: &BitVector,
+        policy: RegisterWritePolicy,
+    ) -> Result<Option<BitVector>, EnvironmentError> {
+        self.0.write_register(reg, value, policy)
+    }
+}
+
+impl ChoiceEnvironment for SecondPairStoreFault {
+    fn choose(
+        &mut self,
+        spec: ChoiceSpec,
+        context: ChoiceContext,
+    ) -> Result<BitVector, EnvironmentError> {
+        self.0.choose(spec, context)
+    }
+}
+
+impl OpaqueEnvironment for SecondPairStoreFault {
+    fn invoke_opaque(
+        &mut self,
+        invocation: OpaqueInvocation<'_>,
+    ) -> Result<Vec<BitVector>, EnvironmentError> {
+        self.0.invoke_opaque(invocation)
+    }
+}
+
+impl FloatingPointEnvironment for SecondPairStoreFault {
+    fn evaluate_fp(
+        &mut self,
+        request: &FloatingPointRequest,
+    ) -> Result<BitVector, EnvironmentError> {
+        self.0.evaluate_fp(request)
+    }
+}
+
+impl MemoryEnvironment for SecondPairStoreFault {
+    fn preflight_guest_atomicity(
+        &self,
+        policy: GuestAtomicityPolicy,
+    ) -> Result<(), EnvironmentError> {
+        self.0.preflight_guest_atomicity(policy)
+    }
+
+    fn memory_store_progress_bound(
+        &self,
+        address: &BitVector,
+        value: &BitVector,
+        request: &MemoryAccessRequest,
+    ) -> Result<Option<u16>, EnvironmentError> {
+        self.0.memory_store_progress_bound(address, value, request)
+    }
+
+    fn store_memory_progress(
+        &mut self,
+        address: &BitVector,
+        value: &BitVector,
+        request: &MemoryAccessRequest,
+    ) -> Result<MemoryStoreProgress, EnvironmentError> {
+        assert_eq!(request.data_width_bits, 128);
+        assert_eq!(
+            request.atomicity,
+            Atomicity::GuestDefined {
+                policy: architectura::arm64::pair_memory::GPR_PAIR,
+                group: None,
+            }
+        );
+        let mut first = request.clone();
+        first.atomicity = Atomicity::NonAtomic;
+        first.data_width_bits = 64;
+        let value = BitVector::from_u64(value.low_u64(), 64).unwrap();
+        let previous = self.0.store_memory(address, &value, &first)?;
+        Ok(MemoryStoreProgress {
+            writes: vec![MemoryWriteFragment {
+                offset_bytes: 0,
+                width_bits: 64,
+                previous,
+                aarch64_asimd_access: None,
+            }],
+            fault: Some(EnvironmentError::architectural_memory_fault(
+                PAGE_FAULT,
+                MemoryAccessKind::Store,
+                2,
+            )),
+        })
+    }
+
+    fn load_memory(
+        &mut self,
+        address: &BitVector,
+        request: &MemoryAccessRequest,
+    ) -> Result<BitVector, EnvironmentError> {
+        self.0.load_memory(address, request)
+    }
+
+    fn store_memory(
+        &mut self,
+        address: &BitVector,
+        value: &BitVector,
+        request: &MemoryAccessRequest,
+    ) -> Result<Option<BitVector>, EnvironmentError> {
+        self.0.store_memory(address, value, request)
+    }
+}
+
 #[test]
 fn stp_second_access_fault_retains_the_first_store_as_permitted_subset() {
     let base = xreg(5);
@@ -92,10 +209,7 @@ fn stp_second_access_fault_retains_the_first_store_as_permitted_subset() {
     inner
         .set_register(xreg(1), BitVector::from_u64(0x2222, 64).unwrap())
         .unwrap();
-    let mut environment = FaultInjectingEnvironment::new(
-        inner,
-        NthMemoryFault::stores(NonZeroUsize::new(2).unwrap(), PAGE_FAULT),
-    );
+    let mut environment = SecondPairStoreFault(inner);
     let mut state = NoState;
     let insn = pair_insn(5);
     let execution = execute_sem_program(
@@ -130,7 +244,7 @@ fn stp_second_access_fault_retains_the_first_store_as_permitted_subset() {
             ordinal: 2,
             address,
             ..
-        }) if address.low_u64() == 0x4008
+        }) if address.low_u64() == 0x4000
     ));
     let ArchitecturallyVisibleState::PermittedMemorySubset {
         known_visible,
@@ -142,20 +256,18 @@ fn stp_second_access_fault_retains_the_first_store_as_permitted_subset() {
     assert_eq!(known_visible, StateDelta::default());
     assert!(matches!(
         optionally_visible.as_slice(),
-        [ReferenceMemoryMutation::Store { delta, .. }]
+        [ReferenceMemoryMutation::StoreFragment { delta, .. }]
             if delta.address.low_u64() == 0x4000 && delta.value.low_u64() == 0x1111
     ));
-    assert_eq!(environment.selected_accesses(), 2);
-    assert!(environment.injected());
     assert_eq!(
         environment
-            .inner()
+            .0
             .memory_byte(AddrSpace::Data, &BitVector::from_u64(0x4000, 64).unwrap()),
         Some(0x11)
     );
     assert_eq!(
         environment
-            .inner()
+            .0
             .memory_byte(AddrSpace::Data, &BitVector::from_u64(0x4008, 64).unwrap()),
         None,
         "the faulting second store must not mutate concrete memory"
@@ -163,7 +275,7 @@ fn stp_second_access_fault_retains_the_first_store_as_permitted_subset() {
 }
 
 #[test]
-fn ldp_second_access_fault_precedes_both_destination_writes() {
+fn ldp_transfer_fault_precedes_both_destination_writes() {
     let base = xreg(5);
     let mut inner = ConcreteEnvironment::new();
     inner
@@ -178,7 +290,7 @@ fn ldp_second_access_fault_precedes_both_destination_writes() {
         .unwrap();
     let mut environment = FaultInjectingEnvironment::new(
         inner,
-        NthMemoryFault::loads(NonZeroUsize::new(2).unwrap(), PAGE_FAULT),
+        NthMemoryFault::loads(NonZeroUsize::new(1).unwrap(), PAGE_FAULT),
     );
     let mut state = NoState;
     let insn = pair_insn(5);
@@ -206,7 +318,7 @@ fn ldp_second_access_fault_precedes_both_destination_writes() {
             if exit.kind == PAGE_FAULT
                 && exit.source == ReferenceExitSource::MemoryAccessFault
     ));
-    assert_eq!(execution.outcome.stats.memory_reads, 1);
+    assert_eq!(execution.outcome.stats.memory_reads, 0);
     assert!(execution.outcome.state_delta.registers.is_empty());
     assert!(execution
         .outcome
@@ -221,10 +333,10 @@ fn ldp_second_access_fault_precedes_both_destination_writes() {
         execution.trace.last(),
         Some(ReferenceTraceEvent::MemoryFault {
             access: MemoryAccessKind::Load,
-            ordinal: 2,
+            ordinal: 1,
             address,
             ..
-        }) if address.low_u64() == 0x5008
+        }) if address.low_u64() == 0x5000
     ));
 }
 

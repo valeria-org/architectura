@@ -2622,6 +2622,12 @@ fn aarch64_rcpc_memory_executes_integer_fp_and_post_index_forms() {
                         | data;
                     machine.load(0x1000, &word.to_le_bytes());
                     let outcome = machine.step();
+                    if !address.is_multiple_of(count as u64) {
+                        assert_eq!(outcome.exit, abi::EXIT_FAULT, "{word:08x}: {outcome:?}");
+                        assert_eq!(machine.get("x5"), 0x4000);
+                        assert!(machine.register_writes().is_empty());
+                        continue;
+                    }
                     assert_eq!(outcome.exit, abi::EXIT_NEXT, "{word:08x}: {outcome:?}");
                     assert_eq!(machine.get("x5"), 0x4000);
                     if load {

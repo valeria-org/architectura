@@ -3205,6 +3205,7 @@ impl Parser<'_> {
             "restartable" => architectura_core::TransactionModel::Restartable,
             "progressive" => architectura_core::TransactionModel::Progressive,
             "permitted_memory_subset" => architectura_core::TransactionModel::PermittedMemorySubset,
+            "aarch64_structured_store" => architectura_core::TransactionModel::Aarch64StructuredStore,
             other => {
                 return Err(self.error(value.span, format!("unknown transaction model `{other}`")));
             }
@@ -4229,13 +4230,17 @@ impl Parser<'_> {
                 let operand = self.parse_pred_operand_index("operand_imm_zero")?;
                 Ok(PredExpr::OperandImmZero(operand))
             }
-            "operand_register_is" => {
-                self.expect(&TokenKind::LParen, "after `operand_register_is`")?;
+            "operand_register_is" | "memory_base_is" => {
+                self.expect(&TokenKind::LParen, "before the operand index")?;
                 let operand = self.expect_int("a literal operand index")?;
                 self.expect(&TokenKind::Comma, "before the register name")?;
                 let register = self.expect_ident("a declared register name")?;
                 self.expect(&TokenKind::RParen, "after the register name")?;
-                Ok(PredExpr::OperandRegisterIs { operand, register })
+                Ok(if head.node == "memory_base_is" {
+                    PredExpr::MemoryBaseIs { operand, register }
+                } else {
+                    PredExpr::OperandRegisterIs { operand, register }
+                })
             }
             "operand_register_in_range" => {
                 self.expect(&TokenKind::LParen, "after `operand_register_in_range`")?;

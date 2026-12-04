@@ -1,25 +1,58 @@
 language asem 1.0;
 module arm64.unprivileged_memory;
 
-// Signed imm9 byte offsets are retained by effective_address. The access
-// policy asks a guest adapter to apply the EL/UAO/HCR unprivileged rules;
-// it is neither ordinary LDUR/STUR memory nor unconditional EL0 access.
+opaque intrinsic prepare {
+    identity: "aarch64.memory.unprivileged.address";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, address, predicate);
+    outputs: (value defined);
+    registers: (all_architectural_state read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, flags, ordering, external, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// AddressAdd uses the access descriptor's EL. The memory event retains the
+// logical VA for the guest's permission and translation checks.
+fragment address() -> (address) {
+    static if operand_count >= 3 {
+        let raw = effective_address operand 1;
+        let base = memory_base operand 1;
+        let sp = read operand 2 : bits<1>;
+        opaque (address) = prepare(base, raw, sp) : bits<64>;
+    } else {
+        let address = effective_address operand 1;
+    }
+}
+
 template load_unprivileged() {
-    let address = effective_address operand 1;
+    expand address() -> (address);
     let loaded = load(address) : bits<operand_width(1)> unprivileged;
     let value = zext(loaded) : bits<operand_width(0)>;
     write operand 0 <- value;
     finish fallthrough;
 }
 template load_signed_unprivileged() {
-    let address = effective_address operand 1;
+    expand address() -> (address);
     let loaded = load(address) : bits<operand_width(1)> unprivileged;
     let value = sext(loaded) : bits<operand_width(0)>;
     write operand 0 <- value;
     finish fallthrough;
 }
 template store_unprivileged() {
-    let address = effective_address operand 1;
+    expand address() -> (address);
     let source = read operand 0 : bits<operand_width(0)>;
     let value = trunc(source) : bits<operand_width(1)>;
     store(address, value) unprivileged;

@@ -383,7 +383,9 @@ fn has_non_atomic_transaction(ops: &[architectura_core::MicroOpRef<'_>]) -> bool
     for op in ops {
         match op {
             architectura_core::MicroOpRef::Transaction {
-                model: TransactionModel::Progressive | TransactionModel::PermittedMemorySubset,
+                model: TransactionModel::Progressive
+                    | TransactionModel::PermittedMemorySubset
+                    | TransactionModel::Aarch64StructuredStore,
             } => return true,
             architectura_core::MicroOpRef::StaticIf { then, els, .. }
                 if has_non_atomic_transaction(then) || has_non_atomic_transaction(els) =>
@@ -466,7 +468,8 @@ fn walk_fault_order(
             | MicroOpRef::StoreLinear { .. }
             | MicroOpRef::StoreContract { .. }
             | MicroOpRef::StoreContractCond { .. }
-            | MicroOpRef::StoreExcl { .. } => Some(("memory store", false)),
+            | MicroOpRef::StoreExcl { .. }
+            | MicroOpRef::StoreExclCond { .. } => Some(("memory store", false)),
             MicroOpRef::ProbeWrite { .. } => Some(("probe_write", true)),
             MicroOpRef::AtomicRmw { .. } | MicroOpRef::AtomicCmpxchg { .. } => {
                 Some(("atomic memory operation", true))
@@ -537,6 +540,7 @@ fn walk_fault_order(
             | MicroOpRef::StoreContract { .. }
             | MicroOpRef::StoreContractCond { .. }
             | MicroOpRef::StoreExcl { .. }
+            | MicroOpRef::StoreExclCond { .. }
             | MicroOpRef::AtomicRmw { .. }
             | MicroOpRef::AtomicCmpxchg { .. } => {
                 state.mem_store.get_or_insert("memory store");

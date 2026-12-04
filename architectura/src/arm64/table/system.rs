@@ -13,21 +13,19 @@ pub(super) const ENTRIES: &[SemEntry] = &[
     SemEntry::native("MRS"),
     SemEntry::native("MSR"),
     // NOP and generic HINT have no modeled architectural state change. YIELD is
-    // a scheduling hint: source-form-preserving recompilers must retain it
-    // (`semantics/arm64/execution_hints.asem`). Wait/event and synchronization
-    // instructions have no program and are refused, so consumers cannot erase
-    // them as exact no-ops. PRFM/PRFUM are native rows shadowed by a structured
-    // cache-visible prefetch program in `program_for`.
+    // a scheduling hint. It and the wait/event and synchronization hints
+    // preserve their decoded forms through `semantics/arm64/execution_hints.asem`.
+    // PRFM/PRFUM have a structured cache-visible prefetch program.
     SemEntry::nop("NOP"),
     SemEntry::nop("HINT"),
     SemEntry::preserve_form("YIELD"),
-    SemEntry::sys("WFE", &[]),
-    SemEntry::sys("WFI", &[]),
-    SemEntry::sys("SEV", &[]),
-    SemEntry::sys("SEVL", &[]),
-    SemEntry::sys("ESB", &[]),
-    SemEntry::sys("PSB", &[]),
-    SemEntry::sys("CSDB", &[]),
+    SemEntry::preserve_form("WFE"),
+    SemEntry::preserve_form("WFI"),
+    SemEntry::preserve_form("SEV"),
+    SemEntry::preserve_form("SEVL"),
+    SemEntry::preserve_form("ESB"),
+    SemEntry::preserve_form("PSB"),
+    SemEntry::preserve_form("CSDB"),
     SemEntry::native("PRFM"),
     SemEntry::native("PRFUM"),
 ];
@@ -53,3 +51,30 @@ pub(super) const CRC_AND_FLAG_ENTRIES: &[SemEntry] = &[
 pub(super) const UNDEFINED_ENTRIES: &[SemEntry] = &[SemEntry::native("UDF")];
 
 pub(super) const RESERVATION_CLEAR_ENTRIES: &[SemEntry] = &[SemEntry::native("CLREX")];
+
+pub(super) const SUPPLEMENTAL_ENTRIES: &[SemEntry] = &[
+    SemEntry::nop("HINTE"),
+    SemEntry::native("PACIA171615"),
+    SemEntry::native("PACIB171615"),
+    SemEntry::native("AUTIA171615"),
+    SemEntry::native("AUTIB171615"),
+    SemEntry::native("LDA64B"),
+    SemEntry::native("STL64B"),
+    SemEntry::native("STL64BV"),
+    SemEntry::native("STL64BV0"),
+    SemEntry::native("CFLTGT"),
+    SemEntry::native("CFLTLT"),
+    SemEntry::native("CFLTGE"),
+    SemEntry::native("CFLTHI"),
+    SemEntry::native("CFLTLO"),
+    SemEntry::native("CFLTHS"),
+    SemEntry::native("CFLTEQ"),
+    SemEntry::native("CFLTNE"),
+    SemEntry::native("FLT"),
+    SemEntry::native("TFLTZ"),
+    SemEntry::native("TFLTNZ"),
+    SemEntry::native("LDAPRO"),
+    SemEntry::native("STLRO"),
+    SemEntry::native("SLBND"),
+    SemEntry::native("SRLS"),
+];

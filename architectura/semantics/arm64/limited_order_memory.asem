@@ -1,26 +1,25 @@
 language asem 1.0;
 module arm64.limited_order_memory;
-import "registers.asem";
+import "memory_address.asem";
 
 // FEAT_LOR preserves the limited-region descriptor, separate from the
 // system-wide single-copy atomicity guarantee. A guest adapter resolves
-// LORegion state and physical addresses. ZR suppresses acquisition only.
+// LORegion state and physical addresses.
 template load_acquire() {
-    let address = effective_address operand 1;
-    static if operand_register_is(0, ZR) {
-        let loaded = load(address) : bits<operand_width(1)> ordered relaxed_limited_region;
-    } else {
-        let loaded = load(address) : bits<operand_width(1)> ordered acquire_limited_region;
-    }
+    let enabled = const 1 : bits<1>;
+    expand prepare_single(enabled) -> (address, updated);
+    let loaded = load(address) : bits<operand_width(1)> ordered acquire_limited_region guest_atomicity(1, 1346437125);
     let value = zext(loaded) : bits<operand_width(0)>;
     write operand 0 <- value;
     finish fallthrough;
 }
 
 template store_release() {
-    let address = effective_address operand 1;
+    transaction permitted_memory_subset;
+    let enabled = const 1 : bits<1>;
+    expand prepare_single(enabled) -> (address, updated);
     let value = read operand 0 : bits<operand_width(1)>;
-    store(address, value) ordered release_limited_region;
+    store(address, value) ordered release_limited_region guest_atomicity(1, 1346437125);
     finish fallthrough;
 }
 
@@ -30,3 +29,66 @@ program LDLARH route "LDLARH" = load_acquire();
 program STLLR route "STLLR" = store_release();
 program STLLRB route "STLLRB" = store_release();
 program STLLRH route "STLLRH" = store_release();
+
+opaque intrinsic lor_read {
+    identity: "aarch64.lor.read";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: (value defined);
+    registers: (all_architectural_state read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, flags, ordering, external, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic lor_write {
+    identity: "aarch64.lor.write";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value, value);
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, flags, ordering, external, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+template read_region_register() {
+    let word = read operand 2 : bits<32>;
+    opaque (value) = lor_read(word) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template write_region_register() {
+    let word = read operand 2 : bits<32>;
+    let value = read operand 1 : bits<64>;
+    opaque () = lor_write(word, value) : bits<64>;
+    finish fallthrough;
+}
+
+program MRS_lor route "MRS.lor" = read_region_register();
+program MSR_lor route "MSR.lor" = write_region_register();

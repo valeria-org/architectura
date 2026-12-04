@@ -44,7 +44,7 @@ extern "C" {
 /* Bumped by every compatible revision of the ABI: new functions, constants,
  * and fields appended to options records. Revision 1 added optimization
  * options (archsem_optimize_options). */
-#define ARCHSEM_ABI_MINOR_VERSION 9u
+#define ARCHSEM_ABI_MINOR_VERSION 10u
 #define ARCHSEM_NO_SOURCE_LINE UINT32_MAX
 
 /* The ABI revision the loaded library implements. Compare it against
@@ -141,7 +141,8 @@ archsem_status archsem_lifter_new(archsem_arch arch, uint32_t flags, archsem_lif
 void archsem_lifter_free(archsem_lifter *lifter);
 
 /* The decoder extensions `arch` defines ("sse2", "avx", ... / "neon", "fp",
- * "lse"). Names are static; an unknown arch has none. */
+ * "lse", "flagm", "flagm2", "hinte", "pauth_lr", "lsc64b", "cflt",
+ * "sve_lrcpc"). Names are static; an unknown arch has none. */
 size_t archsem_arch_extension_count(archsem_arch arch);
 const char *archsem_arch_extension_name(archsem_arch arch, size_t index);
 
@@ -951,11 +952,18 @@ const archsem_fp_info *archsem_fragment_node_fp(const archsem_fragment *fragment
 #define ARCHSEM_RESERVATION_UNKNOWN 5u
 #define ARCHSEM_RESERVATION_OTHER 0xFFFFFFFFu
 
+#define ARCHSEM_AARCH64_ASIMD_ACCESS_PRESENT 1u
+#define ARCHSEM_AARCH64_ASIMD_ACCESS_TAGCHECKED 2u
+#define ARCHSEM_AARCH64_ASIMD_ACCESS_PAN_APPLIES 4u
+#define ARCHSEM_AARCH64_ASIMD_ACCESS_STRUCTURED_OFFSET_PRESENT 8u
+#define ARCHSEM_AARCH64_ASIMD_ACCESS_STRUCTURED_OFFSET_BYTES(value) (((value) >> 8) & 255u)
+
 typedef struct archsem_memory_access {
     uint32_t struct_size;
     uint32_t access_class; /* ARCHSEM_ACCESS_CLASS_* */
     uint16_t vendor_class; /* ARCHSEM_ACCESS_CLASS_VENDOR */
-    uint16_t reserved;
+    uint8_t structured_store_member_index; /* zero-based element within an AArch64 structured store */
+    uint8_t structured_store_member_count; /* zero for other accesses */
     uint32_t alignment; /* ARCHSEM_ALIGNMENT_* */
     uint32_t alignment_boundary;
     uint32_t alignment_unit; /* ARCHSEM_ALIGNMENT_UNIT_* */
@@ -972,7 +980,12 @@ typedef struct archsem_memory_access {
     archsem_value_id condition;
     uint32_t transfer_mask; /* ARCHSEM_TRANSFER_MASK_* */
     uint32_t reservation;   /* ARCHSEM_RESERVATION_* */
-    uint32_t reserved2;
+    /* One if the explicit read is excluded from preceding AArch64 DMB LD/DSB LD reads. */
+    uint32_t aarch64_load_barrier_read_excluded;
+    /* One for an explicit AArch64 LDNP read. */
+    uint32_t aarch64_non_temporal_pair_read;
+    /* ARCHSEM_AARCH64_ASIMD_ACCESS_* bits from the static descriptor. */
+    uint32_t aarch64_asimd_access;
 } archsem_memory_access;
 
 const archsem_memory_access *archsem_fragment_node_memory(const archsem_fragment *fragment,
@@ -1000,7 +1013,23 @@ const archsem_memory_access *archsem_fragment_node_memory(const archsem_fragment
 #define ARCHSEM_FENCE_COMPLETION_SYNCHRONIZE_INSTRUCTION_STREAM 2u
 #define ARCHSEM_FENCE_COMPLETION_CUSTOM 3u
 #define ARCHSEM_FENCE_COMPLETION_UNKNOWN 4u
+#define ARCHSEM_FENCE_COMPLETION_AARCH64_DATA_SYNCHRONIZATION 5u
 #define ARCHSEM_FENCE_COMPLETION_OTHER 0xFFFFFFFFu
+
+#define ARCHSEM_AARCH64_DSB_MAINTENANCE_NOT_APPLICABLE 0u
+#define ARCHSEM_AARCH64_DSB_MAINTENANCE_NONE 1u
+#define ARCHSEM_AARCH64_DSB_MAINTENANCE_NON_SHAREABLE 2u
+#define ARCHSEM_AARCH64_DSB_MAINTENANCE_INNER_SHAREABLE 3u
+#define ARCHSEM_AARCH64_DSB_MAINTENANCE_OUTER_SHAREABLE 4u
+#define ARCHSEM_AARCH64_DSB_MAINTENANCE_OTHER 0xFFFFFFFFu
+
+#define ARCHSEM_AARCH64_DSB_XS_NOT_APPLICABLE 0u
+/* Ordinary DSB requires XS=0 completion only when FEAT_XS, EL0/EL1,
+ * IsHCRXEL2Enabled(), and HCRX_EL2.FnXS all hold. */
+#define ARCHSEM_AARCH64_DSB_XS_BY_HCRX_EL2 1u
+/* Explicit DSB nXS always selects XS=0 and requires FEAT_XS. */
+#define ARCHSEM_AARCH64_DSB_XS_ZERO 2u
+#define ARCHSEM_AARCH64_DSB_XS_OTHER 0xFFFFFFFFu
 
 typedef struct archsem_fence_info {
     uint32_t struct_size;
@@ -1011,6 +1040,9 @@ typedef struct archsem_fence_info {
     uint32_t access;       /* ARCHSEM_FENCE_ACCESS_*: what it orders */
     uint32_t completion;   /* ARCHSEM_FENCE_COMPLETION_* */
     uint32_t reserved;
+    /* Fields present since ABI 1.10. Check struct_size before reading. */
+    uint32_t aarch64_dsb_maintenance; /* ARCHSEM_AARCH64_DSB_MAINTENANCE_* */
+    uint32_t aarch64_dsb_xs;          /* ARCHSEM_AARCH64_DSB_XS_* */
 } archsem_fence_info;
 
 const archsem_fence_info *archsem_fragment_node_fence(const archsem_fragment *fragment,
@@ -1491,6 +1523,7 @@ typedef struct archsem_register_ssa archsem_register_ssa;
 #define ARCHSEM_SSA_DEF_WRITE 2u   /* written by (block, fragment, node) */
 #define ARCHSEM_SSA_DEF_CLOBBER 3u /* clobbered by an opaque operation there */
 #define ARCHSEM_SSA_DEF_PHI 4u     /* merged at `block` */
+#define ARCHSEM_SSA_DEF_PRECISE_LOAD_FAULT 5u /* UNKNOWN on the fault's exceptional edge */
 #define ARCHSEM_SSA_DEF_OTHER 0xFFFFFFFFu
 
 #define ARCHSEM_SSA_EDGE_ENTRY 0u
@@ -1559,6 +1592,8 @@ typedef struct archsem_memory_ssa archsem_memory_ssa;
 #define ARCHSEM_MEMORY_DEF_PHI 3u              /* merged at `block` */
 #define ARCHSEM_MEMORY_DEF_PERMITTED_SUBSET 4u /* an unknown permitted subset of stores
                                                   became visible (not an exact version) */
+#define ARCHSEM_MEMORY_DEF_UNKNOWN_IF_NONFAULTING 5u /* nonfaulting units of candidate stores
+                                                        may have arbitrary values */
 #define ARCHSEM_MEMORY_DEF_OTHER 0xFFFFFFFFu
 
 #define ARCHSEM_MEMORY_AT_READ 0u        /* the version the access reads */
@@ -1568,8 +1603,9 @@ typedef struct archsem_memory_ssa archsem_memory_ssa;
 #define ARCHSEM_MEMORY_AT_BLOCK_ENTRY 4u
 #define ARCHSEM_MEMORY_AT_BLOCK_EXIT 5u
 /* On the exceptional edge of (block, fragment, node): either exactly EXACT,
- * or the KNOWN stores plus any in-order subset of the optional mutations,
- * summarized for successors as SUCCESSOR. */
+ * or a KNOWN baseline and opaque SUCCESSOR versions. A SUCCESSOR definition
+ * distinguishes optional store effects from arbitrary values in nonfaulting
+ * units. The latter can include units of the store that reported the fault. */
 #define ARCHSEM_MEMORY_AT_EXCEPTIONAL_EXACT 6u
 #define ARCHSEM_MEMORY_AT_EXCEPTIONAL_KNOWN 7u
 #define ARCHSEM_MEMORY_AT_EXCEPTIONAL_SUCCESSOR 8u
@@ -1615,8 +1651,10 @@ typedef struct archsem_memory_mutation {
     uint32_t block;
     uint32_t fragment;
     uint32_t node;
-    uint32_t order; /* position among the event's optional mutations */
-    /* The store that may be visible, and one class it touches. */
+    uint32_t order; /* authored position among the candidate stores */
+    /* A store footprint and one class it touches. Inspect the class's
+     * SUCCESSOR definition to distinguish optional writes from UNKNOWN
+     * values in the nonfaulting units of that footprint. */
     uint32_t mutation_block;
     uint32_t mutation_fragment;
     uint32_t mutation_node;
@@ -2155,7 +2193,7 @@ typedef int (*archsem_opaque_fn)(void *context, const archsem_opaque_call *call,
                                  uint64_t *const *outputs);
 void archsem_machine_set_opaque_handler(archsem_machine *machine, archsem_opaque_fn handler,
                                         void *context);
-/* Explicit AArch64 value/state bindings. Feature bits 0..57:
+/* Explicit AArch64 value/state bindings. Feature bits 0..62:
  * SVE, SME, SVE2, SVE2p1, SME2, SME2p1, SME2p2, LUT, LUTv2, FP8,
  * SSVE_AES, SSVE_FEXPA, SME_I16I64, SME_F16F16, SME_F64F64, SME_B16B16,
  * BF16, SME_MOP4, SME_TMOP, SME_I16I32, SME_F8F16, SME_F8F32, AFP, EBF16,
@@ -2163,13 +2201,21 @@ void archsem_machine_set_opaque_handler(archsem_machine *machine, archsem_opaque
  * SVE_B16MM, F8FMA, F8DP2, F8DP4, F8MM4, F8MM8, SSVE_FP8FMA,
  * SSVE_FP8DOT2, SSVE_FP8DOT4, FPMR, LRCPC3, CMH, MOPS, MTE, MOPS_GO,
  * S1POE2, TEV, APPLE_AMX, GXF, FHM, AdvSIMD, SVE_B16B16, FAMINMAX, RPRES,
- * LSCP, SVE_AES2.
+ * LSCP, SVE_AES2, LSC64B, SVE_LRCPC, RLCS, CFLT, SVE_BFSCALE.
  * Permissions bits 0..6: SVE, SME, SIMD, FA64, ZT0,
  * halted, IsSVEEnabled. VL/SVL are in bits. An opaque handler takes priority;
  * exception routing and other memory/system services retain their handler.
  * Unknown bits or invalid lengths are rejected without changing the policy. */
 archsem_status archsem_machine_bind_arm64(archsem_machine *machine, uint16_t vl, uint16_t svl,
                                         uint64_t features, uint8_t permissions, archsem_error **error);
+/* Select SVE2.2 on an AArch64 machine after configuring its guest binding.
+ * implemented accepts 0 or 1. This capability has its own field. */
+archsem_status archsem_machine_bind_arm64_sve2p2(archsem_machine *machine,
+    uint8_t implemented, archsem_error **error);
+/* Configure FEAT_SVE_BitPerm and FEAT_SSVE_BitPerm on a bound AArch64 guest.
+ * Both arguments accept 0 or 1. */
+archsem_status archsem_machine_bind_arm64_bit_permute(archsem_machine *machine,
+    uint8_t sve, uint8_t streaming, archsem_error **error);
 /* Select M1/M2/M3/M4 AMX value behavior (generation 1..4). SET enables AMX.
  * Its X/Y/Z state is available through the amx_x/amx_y/amx_z register banks.
  * Memory uses this machine's byte image; opaque handlers take priority. */
@@ -2182,6 +2228,38 @@ archsem_status archsem_machine_bind_apple_amx(archsem_machine *machine, uint32_t
 archsem_status archsem_machine_bind_arm64_memory(archsem_machine *machine, uint32_t flags,
     uint64_t address_mask, uint64_t pre_bytes, uint64_t post_bytes, uint64_t block_bytes,
     archsem_error **error);
+/* Select AdvSIMD structure alignment checking (0 or 1) and the Normal-memory
+ * LSE2 granule. A zero granule selects pre-LSE2. Use UINT64_MAX for unbounded. */
+archsem_status archsem_machine_bind_arm64_asimd_memory(archsem_machine *machine,
+    uint8_t alignment_check, uint64_t lse2_granule_bytes, archsem_error **error);
+/* Configure checked pointer arithmetic for the current access regime.
+ * effective_sctlr2 is the selected SCTLR2 value, or zero when disabled.
+ * flags: EL0 controls=1, halted PE=2, checked structured AddressIncrement=4.
+ * Bind the AArch64 guest to run CPA instructions.
+ * Opaque handlers take priority. */
+archsem_status archsem_machine_bind_arm64_cpa(archsem_machine *machine, uint64_t id_aa64isar3_el1,
+    uint64_t effective_sctlr2, uint8_t flags, archsem_error **error);
+/* Initialize the LORegion descriptors from LORID_EL1 and the effective PA
+ * width. Priority is 0 for lowest index or 1 for highest index when ranges
+ * overlap. The initial register access context is Non-secure EL1. */
+archsem_status archsem_machine_bind_arm64_lor(archsem_machine *machine, uint64_t lorid_el1,
+    uint8_t pa_bits, uint8_t descriptor_priority, archsem_error **error);
+/* Change the effective LORegion register access controls. Flags are FEAT_LOR
+ * enabled=1, EL3 present=2, EL2 enabled=4, effective HCR_EL2.TLOR=8, fine-grained
+ * traps enabled=16, EL3 high-priority UNDEFINED=32, EL3 UNDEFINED=64. */
+archsem_status archsem_machine_set_arm64_lor_access(archsem_machine *machine, uint8_t current_el,
+    uint8_t flags, uint64_t scr_el3, uint64_t hfgrtr_el2, uint64_t hfgwtr_el2,
+    archsem_error **error);
+/* Query the region of an already translated memory unit. physical_space is
+ * Non-secure=0, Secure=1, Realm=2, Root=3. cached_enable is the current bank
+ * value=0, cached disabled=1, cached enabled=2. UINT16_MAX denotes no region. */
+archsem_status archsem_machine_arm64_loregion(const archsem_machine *machine, uint64_t address,
+    uint8_t physical_space, uint8_t cached_enable, uint16_t *region, archsem_error **error);
+/* Configure DC ZVA for the flat Normal memory image. bs is DCZID_EL0.BS (0..9).
+ * trap_el is 0 when allowed or 1/2 for the effective exception target.
+ * Bind the AArch64 guest and memory policy first. Opaque handlers take priority. */
+archsem_status archsem_machine_bind_arm64_dczva(archsem_machine *machine, uint8_t bs,
+    uint8_t trap_el, archsem_error **error);
 /* Single-agent atomic oracle: THE=1, D128=2, LSFE=4, protection=8,
  * WRITEFAILEDRCWCAS=16. No external agent may observe its byte image during
  * prepare/finish. Memory policy must also be configured. */

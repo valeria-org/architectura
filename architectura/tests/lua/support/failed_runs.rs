@@ -102,7 +102,7 @@ fn direct_memory_faults_preserve_access_ordinal_address_and_emitter_visibility()
                     0
                 };
             assert!(execution.trace.iter().any(|event| matches!(event,
-                ReferenceTraceEvent::MemoryFault { kind, access: a, ordinal: n, address: at, request }
+                ReferenceTraceEvent::MemoryFault { kind, access: a, ordinal: n, address: at, request, .. }
                 if *kind == fault && *a == access && *n == ordinal
                     && at.low_u64() == address && request.data_width_bits == 128)));
             assert!(execution.outcome.state_delta.memory.is_empty());

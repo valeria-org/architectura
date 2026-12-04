@@ -581,6 +581,12 @@ fn build_ssa(
                     site.fragment as u32,
                     node_of(site.block, site.fragment, site.event),
                 ),
+                SsaDefSite::PreciseLoadFault(site) => (
+                    abi::SSA_DEF_PRECISE_LOAD_FAULT,
+                    site.block.0,
+                    site.fragment as u32,
+                    node_of(site.block, site.fragment, site.event),
+                ),
                 SsaDefSite::Phi(block) => (abi::SSA_DEF_PHI, block.0, u32::MAX, u32::MAX),
                 #[allow(unreachable_patterns)]
                 _ => (abi::SSA_DEF_OTHER, u32::MAX, u32::MAX, u32::MAX),
@@ -868,6 +874,9 @@ fn build_memory_ssa(
                 MemoryTokenSite::PermittedSubset { site, class } => {
                     (abi::MEMORY_DEF_PERMITTED_SUBSET, class, at(site))
                 }
+                MemoryTokenSite::UnknownIfNonFaulting { site, class } => {
+                    (abi::MEMORY_DEF_UNKNOWN_IF_NONFAULTING, class, at(site))
+                }
                 #[allow(unreachable_patterns)]
                 _ => (
                     abi::MEMORY_DEF_OTHER,
@@ -927,6 +936,11 @@ fn build_memory_ssa(
             ExceptionalMemorySsaState::PermittedSubset {
                 known_visible,
                 optionally_visible,
+                successor,
+            }
+            | ExceptionalMemorySsaState::UnknownIfNonFaulting {
+                checkpoint: known_visible,
+                candidates: optionally_visible,
                 successor,
             } => {
                 push(abi::MEMORY_AT_EXCEPTIONAL_KNOWN, at(*site), known_visible);

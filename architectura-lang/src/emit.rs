@@ -2196,6 +2196,11 @@ fn build_op(
             let (w, event) = (build_imm(w), build_atomic_event(event));
             quote!(StoreExcl { dst: #dst, addr: #addr, src: #src, w: #w, event: #event })
         }
+        MicroOpRef::StoreExclCond { dst, addr, src, cond, w, event } => {
+            let (dst, addr, src, cond) = (lit(dst), lit(addr), lit(src), lit(cond));
+            let (w, event) = (build_imm(w), build_atomic_event(event));
+            quote!(StoreExclCond { dst: #dst, addr: #addr, src: #src, cond: #cond, w: #w, event: #event })
+        }
         MicroOpRef::AtomicCmpxchg {
             old,
             ok,
@@ -2409,6 +2414,10 @@ fn build_pred(pred: architectura_core::vm::BuildPred) -> TokenStream {
         BuildPred::OperandRegisterIs { op, id } => {
             let (op, id) = (lit(op), build_register_id(id));
             quote!(architectura_core::vm::BuildPred::OperandRegisterIs { op: #op, id: #id })
+        }
+        BuildPred::MemoryBaseIs { op, id } => {
+            let (op, id) = (lit(op), build_register_id(id));
+            quote!(architectura_core::vm::BuildPred::MemoryBaseIs { op: #op, id: #id })
         }
         BuildPred::OperandRegisterInRange { op, first, count } => {
             let (op, first, count) = (lit(op), build_register_id(first), lit(count));

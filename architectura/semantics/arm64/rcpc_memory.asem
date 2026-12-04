@@ -1,8 +1,118 @@
 language asem 1.0;
 module arm64.rcpc_memory;
 import "registers.asem";
+import "memory_address.asem";
 
 register V0 = physical 256 arch 1;
+
+// Word and unmodified base. The guest checks access and SP
+// before adding imm9, and returns the address to use for the transfer.
+opaque intrinsic simd_prepare {
+    identity: "aarch64.rcpc.simd.prepare";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value, address);
+    outputs: (value defined);
+    default_output: value defined;
+    registers: (all_architectural_state read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, flags, ordering, external, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic simd_load {
+    identity: "aarch64.rcpc.simd.load";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value, address);
+    outputs: (value defined);
+    default_output: value defined;
+    registers: ();
+    memory: events {
+        event read {
+            address: input(1);
+            data: ();
+            result: output(0);
+            address_space: data;
+            address_width: exact(64);
+            data_width: range(8, 128);
+            endian: unknown;
+            class: normal_data;
+            volatility: non_volatile;
+            ordering: acquire_per_location;
+            atomicity: guest_defined(1, 1346437124);
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (memory, ordering, external, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic simd_store {
+    identity: "aarch64.rcpc.simd.store";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value, address, memory_data);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(1);
+            data: (input(2));
+            result: none;
+            address_space: data;
+            address_width: exact(64);
+            data_width: range(8, 128);
+            endian: unknown;
+            class: normal_data;
+            volatility: non_volatile;
+            ordering: release;
+            atomicity: guest_defined(1, 1346437124);
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (memory, ordering, external, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+fragment simd_address() -> (word, address) {
+    let word = read operand 2 : bits<32>;
+    let base = memory_base operand 1;
+    opaque (address) = simd_prepare(word, base) : bits<64>;
+}
 
 // Only the post-index GPR alias enters this branch. Rt's full X parent is
 // exactly the base; UNKNOWN may set its high 32 bits even for a Wt load.
@@ -15,8 +125,8 @@ template load_with_overlap(signed: width) {
         let undefined = cmp eq(selection, undefined_code);
         fault OVERLAP_UNDEFINED when undefined;
         let commit = cmp ult(selection, undefined_code);
-        let address = effective_address operand 1;
-        let loaded = load_cond(address, commit) : bits<operand_width(1)> ordered acquire_per_location;
+        expand prepare_single(commit) -> (address, updated);
+        let loaded = load_cond(address, commit) : bits<operand_width(1)> ordered acquire_per_location guest_atomicity(1, 1346437125);
         let value = zext(loaded) : bits<64>;
         static if operand_width(0) >= 64 {
             when commit { write decoded operand 0 <- value : bits<64> parent bits<64> preserve; }
@@ -35,48 +145,34 @@ template load_with_overlap(signed: width) {
     }
 }
 
-// AcquirePC is a distinct ordering. A Q transfer is two independently atomic
-// 64-bit halves, never one 128-bit event; its complete observation-order and
-// fault choices remain a partial boundary. A ZR destination keeps the access
-// and its faults but loses acquire. SIMD&FP destinations zero the rest of the
-// 128-bit register; GPR destinations zero- or sign-extend per `signed`.
+// SIMD&FP uses the guest's ordered SIMD policy for alignment and indivisible
+// units. The request keeps one value in architectural byte order and does
+// not impose an observation order between units. A ZR destination discards
+// only the register result. GPR destinations zero- or sign-extend per `signed`.
 fragment rcpc_transfer {
-    let address = effective_address operand 1;
-    static if operand_width(0) >= 128 {
-        let low = load(address) : bits<64> ordered acquire_per_location;
-        let stride = const 8 : bits<addr_width>;
-        let high_address = binop add(address, stride) : bits<addr_width>;
-        let high = load(high_address) : bits<64> ordered acquire_per_location;
-        let value = zext(low) : bits<128>;
-        let high_wide = zext(high) : bits<128>;
-        let shift = const 64 : bits<128>;
-        let shifted = binop shl(high_wide, shift) : bits<128>;
-        let value = binop or(value, shifted) : bits<128>;
-    } else {
-        static if operand_register_is(0, ZR) {
-            let value = load(address) : bits<operand_width(1)> ordered relaxed;
-        } else {
-            let value = load(address) : bits<operand_width(1)> ordered acquire_per_location;
-        }
-    }
     static if operand_register_in_range(0, V0, 32) {
+        expand simd_address() -> (word, address);
+        opaque (value) = simd_load(word, address) : bits<operand_width(1)>;
         static if operand_width(0) >= 128 {
             write operand 0 <- value;
         } else {
             write decoded operand 0 <- value : bits<operand_width(0)> parent bits<128> zero_extend;
         }
     } else {
+        let enabled = const 1 : bits<1>;
+        expand prepare_single(enabled) -> (address, updated);
+        let value = load(address) : bits<operand_width(1)> ordered acquire_per_location guest_atomicity(1, 1346437125);
         static if signed {
             let extended = sext(value) : bits<operand_width(0)>;
         } else {
             let extended = zext(value) : bits<operand_width(0)>;
         }
         write operand 0 <- extended;
-    }
-    static if writeback_overlaps_register(0, 1) {
-        // Generic-template suppression; RCpc3 LDAPR uses load_with_overlap.
-    } else {
-        writeback operand 1;
+        static if writeback_overlaps_register(0, 1) {
+            // RCpc3 LDAPR uses the overlap template to select writeback.
+        } else {
+            expand commit_single(enabled, updated) -> ();
+        }
     }
     finish fallthrough;
 }
@@ -87,19 +183,15 @@ template rcpc_load(signed: width) {
 
 template store_release() {
     transaction permitted_memory_subset;
-    let address = effective_address operand 1;
-    let value = read operand 0 : bits<operand_width(1)>;
-    static if operand_width(0) >= 128 {
-        let low = trunc(value) : bits<64>;
-        let shift = const 64 : bits<128>;
-        let shifted = binop lshr(value, shift) : bits<128>;
-        let high = trunc(shifted) : bits<64>;
-        let stride = const 8 : bits<addr_width>;
-        let high_address = binop add(address, stride) : bits<addr_width>;
-        store(address, low) ordered release;
-        store(high_address, high) ordered release;
+    static if operand_register_in_range(0, V0, 32) {
+        expand simd_address() -> (word, address);
+        let value = read operand 0 : bits<operand_width(1)>;
+        opaque () = simd_store(word, address, value) : bits<operand_width(1)>;
     } else {
-        store(address, value) ordered release;
+        let enabled = const 1 : bits<1>;
+        expand prepare_single(enabled) -> (address, updated);
+        let value = read operand 0 : bits<operand_width(1)>;
+        store(address, value) ordered release guest_atomicity(1, 1346437125);
     }
     finish fallthrough;
 }
@@ -107,10 +199,11 @@ template store_release() {
 // Exact-width release store; the unscaled forms have no writeback, so the
 // shared `writeback` step is the identity (same program as STLRB/STLRH).
 template store_narrow_release() {
-    let address = effective_address operand 1;
+    transaction permitted_memory_subset;
+    let enabled = const 1 : bits<1>;
+    expand prepare_single(enabled) -> (address, updated);
     let value = read operand 0 : bits<operand_width(1)>;
-    store(address, value) ordered release;
-    writeback operand 1;
+    store(address, value) ordered release guest_atomicity(1, 1346437125);
     finish fallthrough;
 }
 

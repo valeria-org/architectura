@@ -9,7 +9,7 @@
 //! The set is shared between forks until one of them adds a condition, so cloning a path's state
 //! is cheap.
 
-use architectura_core::ChoiceDomainRef;
+use architectura_core::{BinOp, ChoiceDomainRef, CmpOp};
 use bitwright::{Assumptions, BitVec, Facts, KnownBits, Query, SRange, Truth, URange, Width};
 
 use crate::symex::{ExprArena, ExprError, ExprId};
@@ -48,7 +48,11 @@ impl FeasibilityState {
             return Ok(true);
         }
         self.assume_domains(arena)?;
-        let value = arena.meaning(condition)?.value;
+        let value = arena
+            .meaning(condition)?
+            .value
+            .scalar()
+            .expect("a path condition is one bit");
         self.constraints
             .assume_true(&mut arena.shadow.borrow_mut().cx, value)
             .map_err(lift)?;
@@ -81,7 +85,11 @@ impl FeasibilityState {
         if self.constraints.is_infeasible() {
             return Ok(None);
         }
-        let value = arena.meaning(condition)?.value;
+        let value = arena
+            .meaning(condition)?
+            .value
+            .scalar()
+            .expect("a path condition is one bit");
         let mut sh = arena.shadow.borrow_mut();
         for (query, answer) in [
             (Query::IsNonZero(value), true),
@@ -105,6 +113,19 @@ impl FeasibilityState {
                 continue;
             };
             let bits = arena.bits(id)?;
+            if bits > Width::MAX_BITS {
+                if let Some(condition) = wide_domain(arena, id, bits, spec.request.domain)? {
+                    let value = arena
+                        .meaning(condition)?
+                        .value
+                        .scalar()
+                        .expect("a choice condition is one bit");
+                    self.constraints
+                        .assume_true(&mut arena.shadow.borrow_mut().cx, value)
+                        .map_err(lift)?;
+                }
+                continue;
+            }
             let w = Width::new(bits).map_err(|_| ExprError::InvalidWidth { bits })?;
             let v = |limbs: &[u64]| BitVec::wrapping_from_limbs(w, limbs);
             let facts = match spec.request.domain {
@@ -120,7 +141,11 @@ impl FeasibilityState {
                     .reduce(|a, b| a.join(&b).unwrap_or(Facts::top(w))),
                 _ => continue,
             };
-            let value = arena.meaning(id)?.value;
+            let value = arena
+                .meaning(id)?
+                .value
+                .scalar()
+                .expect("the choice fits in one limb");
             let mut sh = arena.shadow.borrow_mut();
             let cx = &mut sh.cx;
             match facts {
@@ -148,6 +173,45 @@ impl FeasibilityState {
         }
         Ok(())
     }
+}
+
+fn wide_domain(
+    arena: &mut ExprArena,
+    choice: ExprId,
+    bits: u16,
+    domain: ChoiceDomainRef<'_>,
+) -> Result<Option<ExprId>, ExprError> {
+    let condition = match domain {
+        ChoiceDomainRef::Any => return Ok(None),
+        ChoiceDomainRef::Masked {
+            known_zero,
+            known_one,
+        } => {
+            let zero = arena.constant(known_zero, bits)?;
+            let one = arena.constant(known_one, bits)?;
+            let mask = arena.binary(BinOp::Or, zero, one)?;
+            let selected = arena.binary(BinOp::And, choice, mask)?;
+            arena.compare(CmpOp::Eq, selected, one)?
+        }
+        ChoiceDomainRef::UnsignedRange { min, max } => {
+            let min = arena.constant(min, bits)?;
+            let max = arena.constant(max, bits)?;
+            let above = arena.compare(CmpOp::UGe, choice, min)?;
+            let below = arena.compare(CmpOp::ULe, choice, max)?;
+            arena.binary(BinOp::And, above, below)?
+        }
+        ChoiceDomainRef::Finite(values) => {
+            let mut any = arena.zero(1)?;
+            for value in values {
+                let expected = arena.constant(value.limbs, bits)?;
+                let equal = arena.compare(CmpOp::Eq, choice, expected)?;
+                any = arena.binary(BinOp::Or, any, equal)?;
+            }
+            any
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(condition))
 }
 
 #[cfg(test)]
