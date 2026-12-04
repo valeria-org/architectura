@@ -7,6 +7,8 @@ import "atomic_alu.asem";
 // signed word displacement at the operand width, sign-extend (or truncate) it
 // to the address size and add it there, then select the bit in that
 // operand-sized word.  The immediate forms stay within the decoded word.
+// ZF follows the same preservation policy as the unlocked forms in
+// scalar_shifts_bitops.asem. QEMU TCG preserves it for all three locked forms.
 
 // The bit offset is a signed index into a bit string (SDM BT, Table 3-2): the
 // word is at `EA + (opsize/8) * (offset SAR log2(opsize))`. The displacement is

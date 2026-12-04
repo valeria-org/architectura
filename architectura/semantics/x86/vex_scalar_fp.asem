@@ -1,24 +1,7 @@
 language asem 1.0;
 module x86.vex_scalar_fp;
-import "registers.asem";
-
-// Folds `active_raised` (the lane's status after its write-mask gate).
-fragment accumulate_mxcsr_status(active_raised: value) {
-    let mxcsr_one      = const 1 : bits<32>;
-    let mxcsr_four     = const 4 : bits<32>;
-    let mxcsr_mid_mask = const 30 : bits<32>;
-    let mxcsr_sub_mask = const 32 : bits<32>;
-    let mxcsr_invalid  = binop and(active_raised, mxcsr_one) : bits<32>;
-    let mxcsr_middle   = binop and(active_raised, mxcsr_mid_mask) : bits<32>;
-    let mxcsr_middle   = binop shl(mxcsr_middle, mxcsr_one) : bits<32>;
-    let mxcsr_denormal = binop and(active_raised, mxcsr_sub_mask) : bits<32>;
-    let mxcsr_denormal = binop lshr(mxcsr_denormal, mxcsr_four) : bits<32>;
-    let mxcsr_folded   = binop or(mxcsr_invalid, mxcsr_middle) : bits<32>;
-    let mxcsr_folded   = binop or(mxcsr_folded, mxcsr_denormal) : bits<32>;
-    let mxcsr_status   = read reg MXCSR : bits<32>;
-    let mxcsr_status   = binop or(mxcsr_status, mxcsr_folded) : bits<32>;
-    write reg MXCSR <- mxcsr_status : bits<32>;
-}
+import "mxcsr.asem";
+import "fp_binary_special.asem";
 
 // Fold `raised` unless the encoding suppresses all exceptions: EVEX `{sae}`
 // (VMINSS/VMAXSS) and `{er}`, which implies it, raise nothing and leave the
@@ -26,33 +9,14 @@ fragment accumulate_mxcsr_status(active_raised: value) {
 // (`IF k1[0] OR *no writemask* THEN DEST[..] := op ELSE …`), so it raises
 // nothing either: `raised` is gated by `active` (k1[0]; all-ones without a
 // write mask, so VEX forms always fold).
-fragment fold_status_unless_sae(active: value, raised: value) {
+fragment complete_scalar_mxcsr_status(active: value, raised: value) {
     static if suppresses_all_exceptions {
     } else {
         let masked_quiet = const 0 : bits<32>;
         let active_raised = select(active, raised, masked_quiet);
-        expand accumulate_mxcsr_status(active_raised);
+        expand complete_mxcsr_status(active_raised);
     }
 }
-
-// MXCSR.RC is named by every arithmetic op in this module, via
-// `round(control_reg MXCSR)`.
-//
-// addps.pdf (and divps/mulps/subps/sqrtps), EVEX Operation:
-//   IF (VL = 512) AND (EVEX.b = 1) THEN SET_ROUNDING_MODE_FOR_THIS_INSTRUCTION(EVEX.RC);
-//   ELSE SET_ROUNDING_MODE_FOR_THIS_INSTRUCTION(MXCSR.RC); FI;
-// The `{er}` arm models the first branch; the `else` arm now names MXCSR rather
-// than reaching a rounding-free `vec_fp_binop`/`fp_binop`, which carried no
-// `RoundSrc` at all and so recorded no MXCSR read — an omission in a summary
-// documented as a conservative *may*-effect set, i.e. the unsound direction.
-//
-// The packed half needed a new micro-op. `VecFpBinOpEx` carries a rounding
-// source and deliberately **no status slot**: what a packed IEEE exception
-// status means (one per lane, or one for the whole vector) is still an open
-// architectural question, and naming a rounding source does not depend on
-// answering it — every other packed `*Ex` op is shaped the same way. Because
-// `RoundMode::Dynamic` resolves to the untagged intrinsic name, the emitted IR
-// for the dynamic case is unchanged; only the declared dependency is new.
 
 // VEX/EVEX scalar floating-point arithmetic.  The low element is computed
 // from SRC1 (operand 1) and SRC2 (operand 2), while bits above that element
@@ -60,7 +24,7 @@ fragment fold_status_unless_sae(active: value, raised: value) {
 // it, and a masked-off memory SRC2 is loaded conditionally for fault
 // suppression.
 
-template vex_scalar_binop_add(elem_bits: width) {
+template vex_scalar_binop_add(elem_bits: width, mant_bits: width) {
     let upper = read operand 1 : bits<128>;
     let mask = read write_mask : bits<64>;
     let one = const 1 : bits<64>;
@@ -77,10 +41,15 @@ template vex_scalar_binop_add(elem_bits: width) {
         let rhs = vec_extract(source, 0) : bits<elem_bits>;
     }
     static if has_embedded_rounding {
-        let computed = fp_binop_ex add(lhs, rhs) : bits<elem_bits> round(embedded, control_reg MXCSR);
+        let computed = fp_binop_ex add(lhs, rhs) : bits<elem_bits> round(embedded, control_reg MXCSR) daz(MXCSR) status(raised);
     } else {
-        let computed = fp_binop_ex add(lhs, rhs) : bits<elem_bits> round(control_reg MXCSR) status(raised);
+        let computed = fp_binop_ex add(lhs, rhs) : bits<elem_bits> round(control_reg MXCSR) daz(MXCSR) status(raised);
     }
+    expand simd_sum_overflow_precision(lhs, rhs, raised, elem_bits, mant_bits) -> (raised);
+    expand simd_underflow_control() -> (underflow_masked, flush_subnormals);
+    expand simd_arithmetic_underflow(computed, raised, elem_bits, mant_bits,
+        underflow_masked, flush_subnormals) -> (rounded_result, rounded_status);
+    let (computed, raised) = binary_fp_nan_result(lhs, rhs, rounded_result, rounded_status);
     static if has_write_mask {
         static if mask_zeroing {
             let fallback = const 0 : bits<elem_bits>;
@@ -93,12 +62,13 @@ template vex_scalar_binop_add(elem_bits: width) {
         let selected = snapshot(computed) : bits<elem_bits>;
     }
     let result = vec_insert(upper, selected, 0);
+    expand complete_scalar_mxcsr_status(active, raised);
     write operand 0 <- result;
-    expand fold_status_unless_sae(active, raised);
+
     finish fallthrough;
 }
 
-template vex_scalar_binop_sub(elem_bits: width) {
+template vex_scalar_binop_sub(elem_bits: width, mant_bits: width) {
     let upper = read operand 1 : bits<128>;
     let mask = read write_mask : bits<64>;
     let one = const 1 : bits<64>;
@@ -115,10 +85,15 @@ template vex_scalar_binop_sub(elem_bits: width) {
         let rhs = vec_extract(source, 0) : bits<elem_bits>;
     }
     static if has_embedded_rounding {
-        let computed = fp_binop_ex sub(lhs, rhs) : bits<elem_bits> round(embedded, control_reg MXCSR);
+        let computed = fp_binop_ex sub(lhs, rhs) : bits<elem_bits> round(embedded, control_reg MXCSR) daz(MXCSR) status(raised);
     } else {
-        let computed = fp_binop_ex sub(lhs, rhs) : bits<elem_bits> round(control_reg MXCSR) status(raised);
+        let computed = fp_binop_ex sub(lhs, rhs) : bits<elem_bits> round(control_reg MXCSR) daz(MXCSR) status(raised);
     }
+    expand simd_sum_overflow_precision(lhs, rhs, raised, elem_bits, mant_bits) -> (raised);
+    expand simd_underflow_control() -> (underflow_masked, flush_subnormals);
+    expand simd_arithmetic_underflow(computed, raised, elem_bits, mant_bits,
+        underflow_masked, flush_subnormals) -> (rounded_result, rounded_status);
+    let (computed, raised) = binary_fp_nan_result(lhs, rhs, rounded_result, rounded_status);
     static if has_write_mask {
         static if mask_zeroing {
             let fallback = const 0 : bits<elem_bits>;
@@ -131,12 +106,13 @@ template vex_scalar_binop_sub(elem_bits: width) {
         let selected = snapshot(computed) : bits<elem_bits>;
     }
     let result = vec_insert(upper, selected, 0);
+    expand complete_scalar_mxcsr_status(active, raised);
     write operand 0 <- result;
-    expand fold_status_unless_sae(active, raised);
+
     finish fallthrough;
 }
 
-template vex_scalar_binop_mul(elem_bits: width) {
+template vex_scalar_binop_mul(elem_bits: width, mant_bits: width) {
     let upper = read operand 1 : bits<128>;
     let mask = read write_mask : bits<64>;
     let one = const 1 : bits<64>;
@@ -153,10 +129,15 @@ template vex_scalar_binop_mul(elem_bits: width) {
         let rhs = vec_extract(source, 0) : bits<elem_bits>;
     }
     static if has_embedded_rounding {
-        let computed = fp_binop_ex mul(lhs, rhs) : bits<elem_bits> round(embedded, control_reg MXCSR);
+        let computed = fp_binop_ex mul(lhs, rhs) : bits<elem_bits> round(embedded, control_reg MXCSR) daz(MXCSR) status(raised);
     } else {
-        let computed = fp_binop_ex mul(lhs, rhs) : bits<elem_bits> round(control_reg MXCSR) status(raised);
+        let computed = fp_binop_ex mul(lhs, rhs) : bits<elem_bits> round(control_reg MXCSR) daz(MXCSR) status(raised);
     }
+    expand simd_product_range_precision(lhs, rhs, raised, elem_bits, mant_bits) -> (raised);
+    expand simd_underflow_control() -> (underflow_masked, flush_subnormals);
+    expand simd_arithmetic_underflow(computed, raised, elem_bits, mant_bits,
+        underflow_masked, flush_subnormals) -> (rounded_result, rounded_status);
+    let (computed, raised) = binary_fp_nan_result(lhs, rhs, rounded_result, rounded_status);
     static if has_write_mask {
         static if mask_zeroing {
             let fallback = const 0 : bits<elem_bits>;
@@ -169,12 +150,13 @@ template vex_scalar_binop_mul(elem_bits: width) {
         let selected = snapshot(computed) : bits<elem_bits>;
     }
     let result = vec_insert(upper, selected, 0);
+    expand complete_scalar_mxcsr_status(active, raised);
     write operand 0 <- result;
-    expand fold_status_unless_sae(active, raised);
+
     finish fallthrough;
 }
 
-template vex_scalar_binop_div(elem_bits: width) {
+template vex_scalar_binop_div(elem_bits: width, mant_bits: width) {
     let upper = read operand 1 : bits<128>;
     let mask = read write_mask : bits<64>;
     let one = const 1 : bits<64>;
@@ -191,10 +173,15 @@ template vex_scalar_binop_div(elem_bits: width) {
         let rhs = vec_extract(source, 0) : bits<elem_bits>;
     }
     static if has_embedded_rounding {
-        let computed = fp_binop_ex div(lhs, rhs) : bits<elem_bits> round(embedded, control_reg MXCSR);
+        let computed = fp_binop_ex div(lhs, rhs) : bits<elem_bits> round(embedded, control_reg MXCSR) daz(MXCSR) status(raised);
     } else {
-        let computed = fp_binop_ex div(lhs, rhs) : bits<elem_bits> round(control_reg MXCSR) status(raised);
+        let computed = fp_binop_ex div(lhs, rhs) : bits<elem_bits> round(control_reg MXCSR) daz(MXCSR) status(raised);
     }
+    expand simd_division_range_precision(lhs, rhs, raised, elem_bits, mant_bits) -> (raised);
+    expand simd_underflow_control() -> (underflow_masked, flush_subnormals);
+    expand simd_arithmetic_underflow(computed, raised, elem_bits, mant_bits,
+        underflow_masked, flush_subnormals) -> (rounded_result, rounded_status);
+    let (computed, raised) = binary_fp_nan_result(lhs, rhs, rounded_result, rounded_status);
     static if has_write_mask {
         static if mask_zeroing {
             let fallback = const 0 : bits<elem_bits>;
@@ -207,8 +194,9 @@ template vex_scalar_binop_div(elem_bits: width) {
         let selected = snapshot(computed) : bits<elem_bits>;
     }
     let result = vec_insert(upper, selected, 0);
+    expand complete_scalar_mxcsr_status(active, raised);
     write operand 0 <- result;
-    expand fold_status_unless_sae(active, raised);
+
     finish fallthrough;
 }
 
@@ -255,7 +243,7 @@ template vex_scalar_binop_min(elem_bits: width, mant_bits: width) {
     let raised = binop or(raised, raised_uno) : bits<32>;
     let any_nan = trunc(unordered) : bits<1>;
     let any_nan_ie = zext(any_nan) : bits<32>;
-    let raised = binop or(raised, any_nan_ie) : bits<32>;
+    let raised = select(any_nan, any_nan_ie, raised);
     let computed = select(take_lhs, lhs, rhs);
     static if has_write_mask {
         static if mask_zeroing {
@@ -269,8 +257,9 @@ template vex_scalar_binop_min(elem_bits: width, mant_bits: width) {
         let selected = snapshot(computed) : bits<elem_bits>;
     }
     let result = vec_insert(upper, selected, 0);
+    expand complete_scalar_mxcsr_status(active, raised);
     write operand 0 <- result;
-    expand fold_status_unless_sae(active, raised);
+
     finish fallthrough;
 }
 
@@ -317,7 +306,7 @@ template vex_scalar_binop_max(elem_bits: width, mant_bits: width) {
     let raised = binop or(raised, raised_uno) : bits<32>;
     let any_nan = trunc(unordered) : bits<1>;
     let any_nan_ie = zext(any_nan) : bits<32>;
-    let raised = binop or(raised, any_nan_ie) : bits<32>;
+    let raised = select(any_nan, any_nan_ie, raised);
     let computed = select(take_lhs, lhs, rhs);
     static if has_write_mask {
         static if mask_zeroing {
@@ -331,8 +320,9 @@ template vex_scalar_binop_max(elem_bits: width, mant_bits: width) {
         let selected = snapshot(computed) : bits<elem_bits>;
     }
     let result = vec_insert(upper, selected, 0);
+    expand complete_scalar_mxcsr_status(active, raised);
     write operand 0 <- result;
-    expand fold_status_unless_sae(active, raised);
+
     finish fallthrough;
 }
 
@@ -352,9 +342,9 @@ template vex_scalar_sqrt(elem_bits: width) {
         let source = vec_extract(vector, 0) : bits<elem_bits>;
     }
     static if has_embedded_rounding {
-        let computed = fp_unop_ex sqrt(source) : bits<elem_bits> round(embedded, control_reg MXCSR);
+        let computed = fp_unop_ex sqrt(source) : bits<elem_bits> round(embedded, control_reg MXCSR) daz(MXCSR);
     } else {
-        let computed = fp_unop_ex sqrt(source) : bits<elem_bits> round(control_reg MXCSR) status(raised);
+        let computed = fp_unop_ex sqrt(source) : bits<elem_bits> round(control_reg MXCSR) daz(MXCSR) status(raised);
     }
     static if has_write_mask {
         static if mask_zeroing {
@@ -368,19 +358,20 @@ template vex_scalar_sqrt(elem_bits: width) {
         let selected = snapshot(computed) : bits<elem_bits>;
     }
     let result = vec_insert(upper, selected, 0);
+    expand complete_scalar_mxcsr_status(active, raised);
     write operand 0 <- result;
-    expand fold_status_unless_sae(active, raised);
+
     finish fallthrough;
 }
 
-program VADDSS route "VADDSS" = vex_scalar_binop_add(32);
-program VADDSD route "VADDSD" = vex_scalar_binop_add(64);
-program VSUBSS route "VSUBSS" = vex_scalar_binop_sub(32);
-program VSUBSD route "VSUBSD" = vex_scalar_binop_sub(64);
-program VMULSS route "VMULSS" = vex_scalar_binop_mul(32);
-program VMULSD route "VMULSD" = vex_scalar_binop_mul(64);
-program VDIVSS route "VDIVSS" = vex_scalar_binop_div(32);
-program VDIVSD route "VDIVSD" = vex_scalar_binop_div(64);
+program VADDSS route "VADDSS" = vex_scalar_binop_add(32, 23);
+program VADDSD route "VADDSD" = vex_scalar_binop_add(64, 52);
+program VSUBSS route "VSUBSS" = vex_scalar_binop_sub(32, 23);
+program VSUBSD route "VSUBSD" = vex_scalar_binop_sub(64, 52);
+program VMULSS route "VMULSS" = vex_scalar_binop_mul(32, 23);
+program VMULSD route "VMULSD" = vex_scalar_binop_mul(64, 52);
+program VDIVSS route "VDIVSS" = vex_scalar_binop_div(32, 23);
+program VDIVSD route "VDIVSD" = vex_scalar_binop_div(64, 52);
 program VMINSS route "VMINSS" = vex_scalar_binop_min(32, 23);
 program VMINSD route "VMINSD" = vex_scalar_binop_min(64, 52);
 program VMAXSS route "VMAXSS" = vex_scalar_binop_max(32, 23);
@@ -402,6 +393,7 @@ form VADDSS_XMM_XMM_XMMM32 for VADDSS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VADDSD_XMM_XMM_XMMM64 for VADDSD {
     decoder "VEX_Vaddsd_xmm_xmm_xmmm64";
@@ -415,6 +407,7 @@ form VADDSD_XMM_XMM_XMMM64 for VADDSD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSUBSS_XMM_XMM_XMMM32 for VSUBSS {
     decoder "VEX_Vsubss_xmm_xmm_xmmm32";
@@ -428,6 +421,7 @@ form VSUBSS_XMM_XMM_XMMM32 for VSUBSS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSUBSD_XMM_XMM_XMMM64 for VSUBSD {
     decoder "VEX_Vsubsd_xmm_xmm_xmmm64";
@@ -441,6 +435,7 @@ form VSUBSD_XMM_XMM_XMMM64 for VSUBSD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VMULSS_XMM_XMM_XMMM32 for VMULSS {
     decoder "VEX_Vmulss_xmm_xmm_xmmm32";
@@ -454,6 +449,7 @@ form VMULSS_XMM_XMM_XMMM32 for VMULSS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VMULSD_XMM_XMM_XMMM64 for VMULSD {
     decoder "VEX_Vmulsd_xmm_xmm_xmmm64";
@@ -467,6 +463,7 @@ form VMULSD_XMM_XMM_XMMM64 for VMULSD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VDIVSS_XMM_XMM_XMMM32 for VDIVSS {
     decoder "VEX_Vdivss_xmm_xmm_xmmm32";
@@ -480,6 +477,7 @@ form VDIVSS_XMM_XMM_XMMM32 for VDIVSS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VDIVSD_XMM_XMM_XMMM64 for VDIVSD {
     decoder "VEX_Vdivsd_xmm_xmm_xmmm64";
@@ -493,6 +491,7 @@ form VDIVSD_XMM_XMM_XMMM64 for VDIVSD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VMINSS_XMM_XMM_XMMM32 for VMINSS {
     decoder "VEX_Vminss_xmm_xmm_xmmm32";
@@ -508,6 +507,7 @@ form VMINSS_XMM_XMM_XMMM32 for VMINSS {
     // denormal); a form catalog that omits it describes an instruction with
     // no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VMINSD_XMM_XMM_XMMM64 for VMINSD {
     decoder "VEX_Vminsd_xmm_xmm_xmmm64";
@@ -523,6 +523,7 @@ form VMINSD_XMM_XMM_XMMM64 for VMINSD {
     // denormal); a form catalog that omits it describes an instruction with
     // no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VMAXSS_XMM_XMM_XMMM32 for VMAXSS {
     decoder "VEX_Vmaxss_xmm_xmm_xmmm32";
@@ -538,6 +539,7 @@ form VMAXSS_XMM_XMM_XMMM32 for VMAXSS {
     // denormal); a form catalog that omits it describes an instruction with
     // no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VMAXSD_XMM_XMM_XMMM64 for VMAXSD {
     decoder "VEX_Vmaxsd_xmm_xmm_xmmm64";
@@ -553,6 +555,7 @@ form VMAXSD_XMM_XMM_XMMM64 for VMAXSD {
     // denormal); a form catalog that omits it describes an instruction with
     // no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSQRTSS_XMM_XMM_XMMM32 for VSQRTSS {
     decoder "VEX_Vsqrtss_xmm_xmm_xmmm32";
@@ -566,6 +569,7 @@ form VSQRTSS_XMM_XMM_XMMM32 for VSQRTSS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSQRTSD_XMM_XMM_XMMM64 for VSQRTSD {
     decoder "VEX_Vsqrtsd_xmm_xmm_xmmm64";
@@ -579,6 +583,7 @@ form VSQRTSD_XMM_XMM_XMMM64 for VSQRTSD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 
 form VSQRTSS_XMM_K1Z_XMM_XMMM32_ER for VSQRTSS {
@@ -597,6 +602,7 @@ form VSQRTSS_XMM_K1Z_XMM_XMMM32_ER for VSQRTSS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSQRTSD_XMM_K1Z_XMM_XMMM64_ER for VSQRTSD {
     decoder "EVEX_Vsqrtsd_xmm_k1z_xmm_xmmm64_er";
@@ -614,6 +620,7 @@ form VSQRTSD_XMM_K1Z_XMM_XMMM64_ER for VSQRTSD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VADDSS_XMM_K1Z_XMM_XMMM32_ER for VADDSS {
     decoder "EVEX_Vaddss_xmm_k1z_xmm_xmmm32_er";
@@ -631,6 +638,7 @@ form VADDSS_XMM_K1Z_XMM_XMMM32_ER for VADDSS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VADDSD_XMM_K1Z_XMM_XMMM64_ER for VADDSD {
     decoder "EVEX_Vaddsd_xmm_k1z_xmm_xmmm64_er";
@@ -648,6 +656,7 @@ form VADDSD_XMM_K1Z_XMM_XMMM64_ER for VADDSD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VMULSS_XMM_K1Z_XMM_XMMM32_ER for VMULSS {
     decoder "EVEX_Vmulss_xmm_k1z_xmm_xmmm32_er";
@@ -665,6 +674,7 @@ form VMULSS_XMM_K1Z_XMM_XMMM32_ER for VMULSS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VMULSD_XMM_K1Z_XMM_XMMM64_ER for VMULSD {
     decoder "EVEX_Vmulsd_xmm_k1z_xmm_xmmm64_er";
@@ -682,6 +692,7 @@ form VMULSD_XMM_K1Z_XMM_XMMM64_ER for VMULSD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSUBSS_XMM_K1Z_XMM_XMMM32_ER for VSUBSS {
     decoder "EVEX_Vsubss_xmm_k1z_xmm_xmmm32_er";
@@ -699,6 +710,7 @@ form VSUBSS_XMM_K1Z_XMM_XMMM32_ER for VSUBSS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSUBSD_XMM_K1Z_XMM_XMMM64_ER for VSUBSD {
     decoder "EVEX_Vsubsd_xmm_k1z_xmm_xmmm64_er";
@@ -716,6 +728,7 @@ form VSUBSD_XMM_K1Z_XMM_XMMM64_ER for VSUBSD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VMINSS_XMM_K1Z_XMM_XMMM32_SAE for VMINSS {
     decoder "EVEX_Vminss_xmm_k1z_xmm_xmmm32_sae";
@@ -735,6 +748,7 @@ form VMINSS_XMM_K1Z_XMM_XMMM32_SAE for VMINSS {
     // denormal); a form catalog that omits it describes an instruction with
     // no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VMINSD_XMM_K1Z_XMM_XMMM64_SAE for VMINSD {
     decoder "EVEX_Vminsd_xmm_k1z_xmm_xmmm64_sae";
@@ -754,6 +768,7 @@ form VMINSD_XMM_K1Z_XMM_XMMM64_SAE for VMINSD {
     // denormal); a form catalog that omits it describes an instruction with
     // no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VDIVSS_XMM_K1Z_XMM_XMMM32_ER for VDIVSS {
     decoder "EVEX_Vdivss_xmm_k1z_xmm_xmmm32_er";
@@ -771,6 +786,7 @@ form VDIVSS_XMM_K1Z_XMM_XMMM32_ER for VDIVSS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VDIVSD_XMM_K1Z_XMM_XMMM64_ER for VDIVSD {
     decoder "EVEX_Vdivsd_xmm_k1z_xmm_xmmm64_er";
@@ -788,6 +804,7 @@ form VDIVSD_XMM_K1Z_XMM_XMMM64_ER for VDIVSD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VMAXSS_XMM_K1Z_XMM_XMMM32_SAE for VMAXSS {
     decoder "EVEX_Vmaxss_xmm_k1z_xmm_xmmm32_sae";
@@ -807,6 +824,7 @@ form VMAXSS_XMM_K1Z_XMM_XMMM32_SAE for VMAXSS {
     // denormal); a form catalog that omits it describes an instruction with
     // no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VMAXSD_XMM_K1Z_XMM_XMMM64_SAE for VMAXSD {
     decoder "EVEX_Vmaxsd_xmm_k1z_xmm_xmmm64_sae";
@@ -826,4 +844,5 @@ form VMAXSD_XMM_K1Z_XMM_XMMM64_SAE for VMAXSD {
     // denormal); a form catalog that omits it describes an instruction with
     // no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }

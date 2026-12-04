@@ -15,7 +15,7 @@ import "choices.asem";
 // Rn[79:64] with ones. Operand reads and faultable memory accesses precede
 // those updates, so a faulting access publishes nothing. EMMS and FEMMS
 // (APM Vol. 5: "the functions of the FEMMS and EMMS instructions are
-// identical") tag every register empty and reset TOP.
+// identical") tag every register empty. The TOP action follows choice 8911.
 //
 // Rows whose every encoding names an MMX register (3DNow!, Cyrix EMMI, the
 // SSE bridge forms, PSHUFW, ...) route by mnemonic. Rows shared with a 128-bit
@@ -107,8 +107,9 @@ fragment mmx_write_destination(value: bits<64>) {
 
 // ───────────────────────── EMMS / FEMMS ─────────────────────────
 
-// EMMS/FEMMS: deliver pending #MF, mark all tags empty, and reset TOP to 0 on
-// Intel (key 8911 = 1) or preserve TOP on AMD (key 8911 = 0).
+// EMMS/FEMMS: deliver pending #MF and mark all tags empty. Choice 8911 selects
+// reset to TOP = 0 (Intel Core i5-9600KF) or preservation (QEMU TCG 11.1 with
+// both AMD and Intel CPU models).
 template mmx_empty() {
     expand mmx_wait_check();
     let empty_tags = const 65535 : bits<16>;

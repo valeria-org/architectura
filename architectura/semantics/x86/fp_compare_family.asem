@@ -1,6 +1,7 @@
 language asem 1.0;
 module x86.fp_compare_family;
 import "mxcsr.asem";
+import "fp_binary_special.asem";
 
 // MXCSR.DAZ applies to every source operand of these compares (SDM Vol. 1
 // 10.2.3.4: denormal sources become a zero of the same sign before any
@@ -49,6 +50,7 @@ template sse_fp_compare(elem_bits: width, log2_lanes: width, mant_bits: width) {
         let flush_now = binop and(flush_tiny, daz) : bits<1>;
         let flush_zero = binop xor(rhs_lane, flush_magnitude) : bits<elem_bits>;
         let rhs_lane = select(flush_now, flush_zero, rhs_lane);
+        let (lhs_lane, rhs_lane) = compare_nan_operands(lhs_lane, rhs_lane);
         static if operand_imm_bit(2, 2) {
             static if operand_imm_bit(2, 1) {
                 static if operand_imm_bit(2, 0) {
@@ -150,6 +152,7 @@ template sse_fp_compare_scalar(elem_bits: width, mant_bits: width) {
     let flush_now = binop and(flush_tiny, daz) : bits<1>;
     let flush_zero = binop xor(rhs_lane, flush_magnitude) : bits<elem_bits>;
     let rhs_lane = select(flush_now, flush_zero, rhs_lane);
+    let (lhs_lane, rhs_lane) = compare_nan_operands(lhs_lane, rhs_lane);
     static if operand_imm_bit(2, 2) {
         static if operand_imm_bit(2, 1) {
             static if operand_imm_bit(2, 0) {
@@ -266,6 +269,7 @@ template vex_fp_compare_packed(elem_bits: width, log2_lanes: width, mant_bits: w
             let flush_now = binop and(flush_tiny, daz) : bits<1>;
             let flush_zero = binop xor(rhs_lane, flush_magnitude) : bits<elem_bits>;
             let rhs_lane = select(flush_now, flush_zero, rhs_lane);
+            let (lhs_lane, rhs_lane) = compare_nan_operands(lhs_lane, rhs_lane);
             static if operand_imm_bit(3, 3) {
                 static if operand_imm_bit(3, 2) {
                     static if operand_imm_bit(3, 1) {
@@ -512,6 +516,7 @@ template vex_fp_compare_packed(elem_bits: width, log2_lanes: width, mant_bits: w
             let flush_now = binop and(flush_tiny, daz) : bits<1>;
             let flush_zero = binop xor(rhs_lane, flush_magnitude) : bits<elem_bits>;
             let rhs_lane = select(flush_now, flush_zero, rhs_lane);
+            let (lhs_lane, rhs_lane) = compare_nan_operands(lhs_lane, rhs_lane);
             // A masked-off lane is not compared, so it raises nothing: its
             // status is folded into `raised` only when its k1 bit is set.
             let raised_before = snapshot(raised) : bits<32>;
@@ -730,12 +735,8 @@ template vex_fp_compare_packed(elem_bits: width, log2_lanes: width, mant_bits: w
         // merge behaviour), so the raw compare bits are ANDed with k1. A form
         // without `{k}` reads an all-ones write mask, leaving this a no-op.
         let result = binop and(result, write_mask) : bits<64>;
+        expand complete_mxcsr_status(raised);
         write operand 0 <- result;
-        static if suppresses_all_exceptions {
-            // `{sae}` raises nothing and leaves the sticky flags alone.
-        } else {
-            expand accumulate_mxcsr_status(raised);
-        }
         finish fallthrough;
     }
 }
@@ -768,6 +769,7 @@ template vex_fp_compare_scalar(elem_bits: width, mant_bits: width) {
         let flush_now = binop and(flush_tiny, daz) : bits<1>;
         let flush_zero = binop xor(rhs_lane, flush_magnitude) : bits<elem_bits>;
         let rhs_lane = select(flush_now, flush_zero, rhs_lane);
+        let (lhs_lane, rhs_lane) = compare_nan_operands(lhs_lane, rhs_lane);
         static if operand_imm_bit(3, 3) {
             static if operand_imm_bit(3, 2) {
                 static if operand_imm_bit(3, 1) {
@@ -1014,6 +1016,7 @@ template vex_fp_compare_scalar(elem_bits: width, mant_bits: width) {
         let flush_now = binop and(flush_tiny, daz) : bits<1>;
         let flush_zero = binop xor(rhs_lane, flush_magnitude) : bits<elem_bits>;
         let rhs_lane = select(flush_now, flush_zero, rhs_lane);
+        let (lhs_lane, rhs_lane) = compare_nan_operands(lhs_lane, rhs_lane);
         static if operand_imm_bit(3, 3) {
             static if operand_imm_bit(3, 2) {
                 static if operand_imm_bit(3, 1) {
@@ -1223,12 +1226,8 @@ template vex_fp_compare_scalar(elem_bits: width, mant_bits: width) {
         let zero_pred = const 0 : bits<1>;
         let selected = select(active, predicate, zero_pred);
         let mask = zext(selected) : bits<64>;
+        expand complete_mxcsr_status(raised);
         write operand 0 <- mask;
-        static if suppresses_all_exceptions {
-            // `{sae}` raises nothing and leaves the sticky flags alone.
-        } else {
-            expand accumulate_mxcsr_status(raised);
-        }
         finish fallthrough;
     }
 }
@@ -1414,6 +1413,7 @@ form VCMPPS_KR_K1_XMM_XMMM128_IMM8 for VCMPPS {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCMPPS_KR_K1_YMM_YMMM256_IMM8 for VCMPPS {
     decoder "EVEX_Vcmpps_kr_k1_ymm_ymmm256b32_imm8";
@@ -1432,6 +1432,7 @@ form VCMPPS_KR_K1_YMM_YMMM256_IMM8 for VCMPPS {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCMPPS_KR_K1_ZMM_ZMMM512_IMM8_SAE for VCMPPS {
     decoder "EVEX_Vcmpps_kr_k1_zmm_zmmm512b32_imm8_sae";
@@ -1451,6 +1452,7 @@ form VCMPPS_KR_K1_ZMM_ZMMM512_IMM8_SAE for VCMPPS {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCMPPD_KR_K1_XMM_XMMM128_IMM8 for VCMPPD {
     decoder "EVEX_Vcmppd_kr_k1_xmm_xmmm128b64_imm8";
@@ -1469,6 +1471,7 @@ form VCMPPD_KR_K1_XMM_XMMM128_IMM8 for VCMPPD {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCMPPD_KR_K1_YMM_YMMM256_IMM8 for VCMPPD {
     decoder "EVEX_Vcmppd_kr_k1_ymm_ymmm256b64_imm8";
@@ -1487,6 +1490,7 @@ form VCMPPD_KR_K1_YMM_YMMM256_IMM8 for VCMPPD {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCMPPD_KR_K1_ZMM_ZMMM512_IMM8_SAE for VCMPPD {
     decoder "EVEX_Vcmppd_kr_k1_zmm_zmmm512b64_imm8_sae";
@@ -1506,6 +1510,7 @@ form VCMPPD_KR_K1_ZMM_ZMMM512_IMM8_SAE for VCMPPD {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 
 form VCMPSS_KR_K1_XMM_XMMM32_IMM8_SAE for VCMPSS {
@@ -1525,6 +1530,7 @@ form VCMPSS_KR_K1_XMM_XMMM32_IMM8_SAE for VCMPSS {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCMPSD_KR_K1_XMM_XMMM64_IMM8_SAE for VCMPSD {
     decoder "EVEX_Vcmpsd_kr_k1_xmm_xmmm64_imm8_sae";
@@ -1543,4 +1549,5 @@ form VCMPSD_KR_K1_XMM_XMMM64_IMM8_SAE for VCMPSD {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }

@@ -3704,25 +3704,25 @@ mod vm_tests {
         };
         let intrin = |r: &ActionRecorder, n: &str| r.actions.iter().any(|a| intrinsic_named(a, n));
         assert!(
-            intrin(
+            !intrin(
                 &run(vec![v(0), v(1)], "VGETEXPPS", &VGETEXPPS),
                 "x86.vgetexpps"
             ),
-            "unary FP helper"
+            "GETEXP is an exact DSL program"
         );
         assert!(
-            intrin(
+            !intrin(
                 &run(vec![v(0), v(1), v(2)], "VSCALEFPS", &VSCALEFPS),
                 "x86.vscalefps"
             ),
-            "binary FP helper"
+            "SCALEF is an exact DSL program"
         );
         assert!(
-            intrin(
+            !intrin(
                 &run(vec![v(0), v(1), v(2), imm(2)], "VRANGEPS", &VRANGEPS),
                 "x86.vrangeps"
             ),
-            "binary+imm FP helper"
+            "VRANGE is an exact DSL program"
         );
         let rec = run(vec![k(1), v(0), imm(3)], "VFPCLASSPS", &VFPCLASSPS);
         assert!(
@@ -4208,23 +4208,7 @@ mod vm_tests {
     }
 
     #[test]
-    fn opaque_fidelity_distinguishes_pure_implementation_and_hidden_state() {
-        let pure = first_authored_opaque(&VGETEXPPS);
-        assert_eq!(pure.reason, OpaqueReasonCode::ArchitectureIntrinsic);
-        assert_eq!(pure.fidelity.determinism, DeterminismClass::Deterministic);
-        assert_eq!(
-            pure.outputs[0].state,
-            architectura_core::OpaqueOutputState::Defined
-        );
-        // Its only hidden register is MXCSR (DAZ/rounding in, sticky status out),
-        // never the whole architectural state.
-        assert!(!pure.registers.is_empty());
-        assert!(pure.registers.iter().all(|effect| matches!(
-            effect.target,
-            OpaqueRegisterTarget::Slice(register) if register.id.cid == regmap::MXCSR
-        )));
-        assert!(!pure.volatile);
-
+    fn opaque_fidelity_distinguishes_implementation_and_hidden_state() {
         let approximation = first_authored_opaque(&RCPPS);
         assert_eq!(
             approximation.reason,
@@ -8142,8 +8126,8 @@ mod vm_tests {
         assert_eq!(n_named(&run(0), "x86.vcvtps2ph"), 0);
     }
 
-    /// Scalar AVX-512 FP helpers + reciprocals + RNDSCALE/FIXUPIMM: lane-0 opaque
-    /// intrinsic with the correct source dataflow + upper-bits merge.
+    /// Scalar AVX-512 FP specials preserve the upper lanes; reciprocal
+    /// estimates retain their implementation-defined opaque boundary.
     #[test]
     fn scalar_fp_opaque_dataflow() {
         let v = |c: u32| {
@@ -8164,25 +8148,24 @@ mod vm_tests {
             )
             .1
         };
-        // Opaque helpers have nonempty `dsts` → recorded as IntrinsicMulti (match both).
         let has = |r: &ActionRecorder, n: &str| r.actions.iter().any(|a| intrinsic_named(a, n));
         let merged =
             |r: &ActionRecorder| r.actions.iter().any(|a| intrinsic_named(a, "vec.insert"));
         let wrote_k1 = |r: &ActionRecorder| {
             r.actions.iter().any(|a| matches!(a, SemanticAction::WriteReg { reg, .. } if reg.id.cid == regmap::K_BASE + 1))
         };
-        // Helper unary/binary/imm forms: lane-0 intrinsic + merge.
+        // Exact unary, binary and immediate forms merge their scalar result.
         let r = run(vec![v(0), v(1), v(2)], "VGETEXPSS", &VGETEXPSS);
-        assert!(has(&r, "x86.vgetexpps") && merged(&r));
+        assert!(!has(&r, "x86.vgetexpps") && merged(&r));
         let r = run(vec![v(0), v(1), v(2)], "VSCALEFSD", &VSCALEFSD);
-        assert!(has(&r, "x86.vscalefpd") && merged(&r));
+        assert!(!has(&r, "x86.vscalefpd") && merged(&r));
         let r = run(vec![v(0), v(1), v(2), imm(1)], "VGETMANTSS", &VGETMANTSS);
-        assert!(has(&r, "x86.vgetmantps") && merged(&r));
+        assert!(!has(&r, "x86.vgetmantps") && merged(&r));
         let r = run(vec![v(0), v(1), v(2), imm(2)], "VRANGESD", &VRANGESD);
-        assert!(has(&r, "x86.vrangepd") && merged(&r));
+        assert!(!has(&r, "x86.vrangepd") && merged(&r));
         // VFPCLASS → K reg (no merge).
         let r = run(vec![k(1), v(0), imm(3)], "VFPCLASSSS", &VFPCLASSSS);
-        assert!(has(&r, "x86.vfpclassps") && wrote_k1(&r));
+        assert!(wrote_k1(&r));
         // Reciprocal estimates: SSE 2-op and VEX 3-op share the intrinsic name.
         assert!(has(&run(vec![v(0), v(1)], "RCPSS", &RCPSS), "x86.rcpss"));
         assert!(has(
@@ -8190,22 +8173,19 @@ mod vm_tests {
             "x86.rcpss"
         ));
         // Packed vs scalar RNDSCALE / FIXUPIMM.
-        assert!(has(
-            &run(vec![v(0), v(1), imm(0x13)], "VRNDSCALEPS", &VRNDSCALEPS),
-            "x86.vrndscaleps"
-        ));
+        let _p = run(vec![v(0), v(1), imm(0x13)], "VRNDSCALEPS", &VRNDSCALEPS);
         let s = run(
             vec![v(0), v(1), v(2), imm(0x13)],
             "VRNDSCALESS",
             &VRNDSCALESS,
         );
-        assert!(has(&s, "x86.vrndscaless") && merged(&s));
-        assert!(has(
+        assert!(merged(&s));
+        assert!(!has(
             &run(vec![v(0), v(1), v(2), imm(2)], "VFIXUPIMMPS", &VFIXUPIMMPS),
             "x86.vfixupimmps"
         ));
         let s = run(vec![v(0), v(1), v(2), imm(2)], "VFIXUPIMMSD", &VFIXUPIMMSD);
-        assert!(has(&s, "x86.vfixupimmsd") && merged(&s));
+        assert!(!has(&s, "x86.vfixupimmsd") && merged(&s));
     }
 
     /// `CMPXCHG8B`/`CMPXCHG16B`: load the wide operand, compare both halves against

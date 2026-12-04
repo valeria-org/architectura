@@ -19,10 +19,12 @@ import "choices.asem";
 //
 // The accumulator is written only on failure: a 32-bit write zero-extends, so
 // writing the equal value on success would clear RAX[63:32]. A 32-bit register
-// destination is written on success; on failure in 64-bit mode Intel writes it
-// back (`DEST := TEMP`, zero-extending bits 63:32) while AMD leaves it
-// untouched, which is implementation-defined choice key 8711 (1 = written
-// back). Outside 64-bit mode the upper half is not architecturally visible.
+// destination is written on success. On failure in 64-bit mode, choice 8711
+// selects whether the explicit destination is also rewritten and zero-extended,
+// as a literal reading of the Intel SDM's `DEST := TEMP` would suggest. Intel
+// Coffee Lake and QEMU TCG with either vendor string preserve its upper half,
+// consistent with the AMD APM's accumulator-only update for this path.
+// Outside 64-bit mode the upper half is not architecturally visible.
 // The memory destination is written before the accumulator so an address that
 // uses rAX is formed from its original value.
 template cmpxchg() {

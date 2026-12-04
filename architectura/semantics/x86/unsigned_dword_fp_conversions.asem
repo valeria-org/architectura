@@ -16,21 +16,16 @@ template fp32_to_u32_round() {
         // EVEX.b static rounding implies SAE, so the `{er}` arm raises no
         // exception and leaves MXCSR alone; only the MXCSR.RC path folds.
         static if has_embedded_rounding {
-            let converted = fp_to_int_ex unsigned(element) : bits<32> round(embedded, control_reg MXCSR);
+            let converted = fp_to_int_ex unsigned(element) : bits<32> round(embedded, control_reg MXCSR) daz(MXCSR);
         } else {
-            let converted = fp_to_int_ex unsigned(element) : bits<32> round(control_reg MXCSR) status(step);
+            let converted = fp_to_int_ex unsigned(element) : bits<32> round(control_reg MXCSR) daz(MXCSR) status(step);
             let gated = lane_status_gate(write_mask, step, quiet);
             let raised = binop or(raised, gated) : bits<32>;
         }
         let result = vec_insert(result, converted, lane);
     }
+    expand complete_fp_to_integer_status(raised);
     write masked operand 0 <- result lanes(32, shr(operand_width(0), 5));
-    static if suppresses_all_exceptions {
-        // `{sae}` — and `{er}`, which implies it — raise no exception
-        // and leave the sticky flags alone.
-    } else {
-        expand accumulate_mxcsr_status(raised);
-    }
     finish fallthrough;
 }
 
@@ -49,13 +44,8 @@ template fp32_to_u32_trunc() {
         let raised = binop or(raised, gated) : bits<32>;
         let result = vec_insert(result, converted, lane);
     }
+    expand complete_fp_to_integer_status(raised);
     write masked operand 0 <- result lanes(32, shr(operand_width(0), 5));
-    static if suppresses_all_exceptions {
-        // A `{sae}` encoding raises no exception and leaves the
-        // sticky flags alone, even though its rounding is fixed.
-    } else {
-        expand accumulate_mxcsr_status(raised);
-    }
     finish fallthrough;
 }
 
@@ -89,9 +79,9 @@ template fp64_to_u32_round() {
         // EVEX.b static rounding implies SAE, so the `{er}` arm raises no
         // exception and leaves sticky flags alone; MXCSR.DAZ still applies.
         static if has_embedded_rounding {
-            let converted = fp_to_int_ex unsigned(element) : bits<32> round(embedded, control_reg MXCSR);
+            let converted = fp_to_int_ex unsigned(element) : bits<32> round(embedded, control_reg MXCSR) daz(MXCSR);
         } else {
-            let converted = fp_to_int_ex unsigned(element) : bits<32> round(control_reg MXCSR) status(step);
+            let converted = fp_to_int_ex unsigned(element) : bits<32> round(control_reg MXCSR) daz(MXCSR) status(step);
             let gated = select(active, step, quiet);
             let raised = binop or(raised, gated) : bits<32>;
         }
@@ -103,13 +93,8 @@ template fp64_to_u32_round() {
         }
         let result = vec_insert(result, selected, lane);
     }
+    expand complete_fp_to_integer_status(raised);
     write operand 0 <- result;
-    static if suppresses_all_exceptions {
-        // `{sae}` — and `{er}`, which implies it — raise no exception
-        // and leave the sticky flags alone.
-    } else {
-        expand accumulate_mxcsr_status(raised);
-    }
     finish fallthrough;
 }
 
@@ -146,13 +131,8 @@ template fp64_to_u32_trunc() {
         }
         let result = vec_insert(result, selected, lane);
     }
+    expand complete_fp_to_integer_status(raised);
     write operand 0 <- result;
-    static if suppresses_all_exceptions {
-        // A `{sae}` encoding raises no exception and leaves the
-        // sticky flags alone, even though its rounding is fixed.
-    } else {
-        expand accumulate_mxcsr_status(raised);
-    }
     finish fallthrough;
 }
 
@@ -217,6 +197,7 @@ form VCVTPS2UDQ_XMM_K1Z_XMMM128 for VCVTPS2UDQ {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTPS2UDQ_YMM_K1Z_YMMM256 for VCVTPS2UDQ {
     decoder "EVEX_Vcvtps2udq_ymm_k1z_ymmm256b32";
@@ -231,6 +212,7 @@ form VCVTPS2UDQ_YMM_K1Z_YMMM256 for VCVTPS2UDQ {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTPS2UDQ_ZMM_K1Z_ZMMM512_ER for VCVTPS2UDQ {
     decoder "EVEX_Vcvtps2udq_zmm_k1z_zmmm512b32_er";
@@ -246,6 +228,7 @@ form VCVTPS2UDQ_ZMM_K1Z_ZMMM512_ER for VCVTPS2UDQ {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTTPS2UDQ_XMM_K1Z_XMMM128 for VCVTTPS2UDQ {
     decoder "EVEX_Vcvttps2udq_xmm_k1z_xmmm128b32";
@@ -260,6 +243,7 @@ form VCVTTPS2UDQ_XMM_K1Z_XMMM128 for VCVTTPS2UDQ {
     // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
     // but the sticky exception flags accumulate this conversion's IEEE status.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTTPS2UDQ_YMM_K1Z_YMMM256 for VCVTTPS2UDQ {
     decoder "EVEX_Vcvttps2udq_ymm_k1z_ymmm256b32";
@@ -274,6 +258,7 @@ form VCVTTPS2UDQ_YMM_K1Z_YMMM256 for VCVTTPS2UDQ {
     // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
     // but the sticky exception flags accumulate this conversion's IEEE status.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTTPS2UDQ_ZMM_K1Z_ZMMM512_SAE for VCVTTPS2UDQ {
     decoder "EVEX_Vcvttps2udq_zmm_k1z_zmmm512b32_sae";
@@ -289,6 +274,7 @@ form VCVTTPS2UDQ_ZMM_K1Z_ZMMM512_SAE for VCVTTPS2UDQ {
     // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
     // but the sticky exception flags accumulate this conversion's IEEE status.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTPD2UDQ_XMM_K1Z_XMMM128 for VCVTPD2UDQ {
     decoder "EVEX_Vcvtpd2udq_xmm_k1z_xmmm128b64";
@@ -303,6 +289,7 @@ form VCVTPD2UDQ_XMM_K1Z_XMMM128 for VCVTPD2UDQ {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTPD2UDQ_XMM_K1Z_YMMM256 for VCVTPD2UDQ {
     decoder "EVEX_Vcvtpd2udq_xmm_k1z_ymmm256b64";
@@ -317,6 +304,7 @@ form VCVTPD2UDQ_XMM_K1Z_YMMM256 for VCVTPD2UDQ {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTPD2UDQ_YMM_K1Z_ZMMM512_ER for VCVTPD2UDQ {
     decoder "EVEX_Vcvtpd2udq_ymm_k1z_zmmm512b64_er";
@@ -332,6 +320,7 @@ form VCVTPD2UDQ_YMM_K1Z_ZMMM512_ER for VCVTPD2UDQ {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTTPD2UDQ_XMM_K1Z_XMMM128 for VCVTTPD2UDQ {
     decoder "EVEX_Vcvttpd2udq_xmm_k1z_xmmm128b64";
@@ -346,6 +335,7 @@ form VCVTTPD2UDQ_XMM_K1Z_XMMM128 for VCVTTPD2UDQ {
     // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
     // but the sticky exception flags accumulate this conversion's IEEE status.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTTPD2UDQ_XMM_K1Z_YMMM256 for VCVTTPD2UDQ {
     decoder "EVEX_Vcvttpd2udq_xmm_k1z_ymmm256b64";
@@ -360,6 +350,7 @@ form VCVTTPD2UDQ_XMM_K1Z_YMMM256 for VCVTTPD2UDQ {
     // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
     // but the sticky exception flags accumulate this conversion's IEEE status.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTTPD2UDQ_YMM_K1Z_ZMMM512_SAE for VCVTTPD2UDQ {
     decoder "EVEX_Vcvttpd2udq_ymm_k1z_zmmm512b64_sae";
@@ -375,6 +366,7 @@ form VCVTTPD2UDQ_YMM_K1Z_ZMMM512_SAE for VCVTTPD2UDQ {
     // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
     // but the sticky exception flags accumulate this conversion's IEEE status.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTUDQ2PS_XMM_K1Z_XMMM128 for VCVTUDQ2PS {
     decoder "EVEX_Vcvtudq2ps_xmm_k1z_xmmm128b32";

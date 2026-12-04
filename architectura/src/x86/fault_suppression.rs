@@ -42,7 +42,7 @@ pub(crate) fn memory_fault_suppression(
         return None;
     }
     let mnemonic = insn.mnemonic();
-    if no_fault_suppression(insn, mnemonic) {
+    if no_fault_suppression(insn, mnemonic) || is_explicit_vector_broadcast(mnemonic) {
         return None;
     }
     let size_bits = u16::try_from(insn.memory_size().size() * 8).ok()?;
@@ -52,8 +52,8 @@ pub(crate) fn memory_fault_suppression(
             lanes,
         });
     }
-    if is_broadcast_instruction(mnemonic) {
-        // Element `e` of the tuple feeds every destination lane `j ≡ e (mod n)`.
+    if is_integer_scalar_broadcast(mnemonic) {
+        // The scalar feeds every destination lane.
         let element_bits = u16::try_from(insn.memory_size().element_size() * 8).ok()?;
         let destination_bits = u16::try_from(insn.op0_register().size() * 8).ok()?;
         return Some(MemoryFaultSuppression {
@@ -208,9 +208,8 @@ fn whole_if_active(mnemonic: Mnemonic) -> Option<u16> {
     }
 }
 
-/// Explicit broadcasts (class E6): a memory tuple replicated across the
-/// destination.
-fn is_broadcast_instruction(mnemonic: Mnemonic) -> bool {
+/// The Asem programs author the accesses for selectable explicit broadcasts.
+fn is_explicit_vector_broadcast(mnemonic: Mnemonic) -> bool {
     use Mnemonic::*;
     matches!(
         mnemonic,
@@ -226,9 +225,13 @@ fn is_broadcast_instruction(mnemonic: Mnemonic) -> bool {
             | Vbroadcasti32x8
             | Vbroadcasti64x2
             | Vbroadcasti64x4
-            | Vpbroadcastb
-            | Vpbroadcastw
-            | Vpbroadcastd
-            | Vpbroadcastq
+    )
+}
+
+fn is_integer_scalar_broadcast(mnemonic: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(
+        mnemonic,
+        Vpbroadcastb | Vpbroadcastw | Vpbroadcastd | Vpbroadcastq
     )
 }

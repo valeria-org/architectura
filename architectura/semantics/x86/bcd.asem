@@ -10,10 +10,12 @@ import "registers.asem";
 // routes write `RAX` at 16 bits and the AL-only routes at 8 bits; a sub-32-bit
 // GPR write preserves the remaining bits of EAX/RAX.
 //
-// Semantics follow the Intel SDM Vol. 2A pseudocode. AAA and AAS use the
-// documented AX-wide adjust (`AX <- AX + 106H` / `AX <- AX - 6; AH <- AH - 1`),
-// so a carry or borrow out of AL propagates into AH exactly as on current
-// processors. Flags the SDM lists as undefined are fresh `unspecified` choices.
+// The Intel SDM Vol. 2A specifies an AX-wide adjustment for AAA and AAS.
+// QEMU TCG 11.1 and an Intel Core i5-9600KF also propagate an AL carry or borrow
+// into AH. The AMD APM and the original Intel ASM86 manual describe separate
+// byte adjustments, which match recorded execution on an AMD D8088.
+// Undefined status flags are fresh `unspecified` choices. QEMU preserves the
+// undefined AAA/AAS flags, while the measured Intel CPU updates PF and ZF.
 
 // AAM with a zero immediate base raises the shared `DE` fault
 // (`registers.asem`), the same one DIV/IDIV raise.
@@ -155,10 +157,13 @@ template das() {
     finish fallthrough;
 }
 
-// AAM imm8: AH <- AL / imm8; AL <- AL MOD imm8. A zero base raises #DE before
-// any architectural write. The division uses a sanitized divisor, as DIV does,
-// so no partial operation is evaluated on the faulting path. SF/ZF/PF follow
-// the new AL; OF, AF, and CF are undefined.
+// AAM imm8: AH <- AL / imm8; AL <- AL MOD imm8. Intel SDM Vol. 2A and AMD APM
+// Vol. 3 use the immediate byte as an unsigned base. D4 80 with AL = 80H
+// produces AX = 0100H on Intel hardware and Unicorn 2.1.4. QEMU TCG 11.1
+// sign-extends the base and produces AX = 0080H for that input.
+// A zero base raises #DE before any architectural write. The sanitized
+// divisor keeps the operation total on the faulting path. SF/ZF/PF follow
+// the new AL. OF, AF, and CF are undefined.
 template aam() {
     let base = read operand 0 : bits<8>;
     let al = read reg RAX : bits<8>;
@@ -211,8 +216,10 @@ template aad() {
     finish fallthrough;
 }
 
-// SALC (undocumented D6): AL <- CF ? FFH : 00H. No flag changes. Intel and AMD
-// both implement it outside 64-bit mode with this fixed behavior.
+// SALC (D6): AL <- CF ? FFH : 00H. SALC preserves flags. AMD APM Vol. 2,
+// "Invalid Instructions in 64-Bit Mode", lists this legacy opcode and its
+// dependence on CF. The result and flag preservation match QEMU and Intel
+// compatibility-mode execution.
 template salc() {
     let cf_in = read flag carry;
     let all_ones = const 255 : bits<8>;

@@ -947,10 +947,10 @@ fn scalef_cases() -> [ScalefCase; 3] {
     ]
 }
 
-/// VSCALEF{SH,SS,SD} and VSCALEF{PH,PS,PD} zmm with `{er}`: the program hands
-/// the encoded RC to the `{er}` primitive (selector 0..3), the result is the
-/// subnormal product rounded by that mode in every lane, and nothing reaches
-/// MXCSR although every product is inexact and tiny.
+/// VSCALEF{SH,SS,SD} and VSCALEF{PH,PS,PD} zmm with `{er}`: the result is
+/// rounded by the encoded RC in every lane, and nothing reaches MXCSR.
+/// The FP16 forms still hand the selector to an opaque primitive; FP32/64
+/// compute the result directly in the DSL.
 #[test]
 fn vscalef_er_rounds_by_the_encoded_rc() {
     for case in scalef_cases() {
@@ -999,10 +999,14 @@ fn vscalef_er_rounds_by_the_encoded_rc() {
                     read(&mut environment, mxcsr_register()).low_u64(),
                     MXCSR_DEFAULT
                 );
-                assert_eq!(
-                    environment.scalef_calls,
-                    [(case.identity.to_owned(), selector)]
-                );
+                if case.element == 16 {
+                    assert_eq!(
+                        environment.scalef_calls,
+                        [(case.identity.to_owned(), selector)]
+                    );
+                } else {
+                    assert!(environment.scalef_calls.is_empty());
+                }
             }
             // Packed zmm: lane i scales sources[i % 4].
             let lanes = usize::from(512 / case.element);
@@ -1030,10 +1034,14 @@ fn vscalef_er_rounds_by_the_encoded_rc() {
                 read(&mut environment, mxcsr_register()).low_u64(),
                 MXCSR_DEFAULT
             );
-            assert_eq!(
-                environment.scalef_calls,
-                [(case.identity.to_owned(), selector)]
-            );
+            if case.element == 16 {
+                assert_eq!(
+                    environment.scalef_calls,
+                    [(case.identity.to_owned(), selector)]
+                );
+            } else {
+                assert!(environment.scalef_calls.is_empty());
+            }
         }
     }
 }

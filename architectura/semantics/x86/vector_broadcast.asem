@@ -1,5 +1,65 @@
 language asem 1.0;
 module x86.vector_broadcast;
+import "choices.asem";
+
+// Intel SDM class E6 allows fault suppression for explicit broadcasts. The
+// AMD APM Rev. 3.26 instead specifies unconditional reads for VBROADCASTSS/SD,
+// F32X2/F32X4/F64X2 and I32X2/I32X4. Other block forms use element suppression
+// under the AMD setting. Bochs reads the entire block when any lane is active.
+fragment read_explicit_broadcast(
+    block_bits: const, elem_bits: const, elem_log2: const, amd_unconditional: const
+) -> (source) {
+    static if has_write_mask {
+        static if operand_is_memory(1) {
+            let policy = choose EVEX_BROADCAST_MEMORY_POLICY;
+            let address = effective_address operand 1;
+            let mask = read write_mask : bits<64>;
+            let low_mask = trunc(mask) : bits<shr(operand_width(0), elem_log2)>;
+            let zero_lanes = const 0 : bits<shr(operand_width(0), elem_log2)>;
+            let any_active = cmp ne(low_mask, zero_lanes);
+            static if amd_unconditional {
+                let amd_policy = const 2 : bits<2>;
+                let full_unconditional = cmp eq(policy, amd_policy);
+            } else {
+                let full_unconditional = const 0 : bits<1>;
+            }
+            static if eq(block_bits, elem_bits) {
+                let read_source = binop or(any_active, full_unconditional) : bits<1>;
+                let source = load_cond(address, read_source) : bits<block_bits>;
+            } else {
+                let bochs_policy = const 1 : bits<2>;
+                let whole_when_active = cmp eq(policy, bochs_policy);
+                let full_active = binop and(whole_when_active, any_active) : bits<1>;
+                let full_read = binop or(full_active, full_unconditional) : bits<1>;
+                let full_source = load_cond(address, full_read) : bits<block_bits>;
+                let split = unop not(full_read) : bits<1>;
+                let used = zext(low_mask) : bits<64>;
+                let folded = snapshot(used) : bits<64>;
+                static for block in 1 .. div(operand_width(0), block_bits) {
+                    let shift = const mul(block, div(block_bits, elem_bits)) : bits<64>;
+                    let block_mask = binop lshr(used, shift) : bits<64>;
+                    let folded = binop or(folded, block_mask) : bits<64>;
+                }
+                let split_source = const 0 : bits<block_bits>;
+                static for element in 0 .. div(block_bits, elem_bits) {
+                    let bit_index = const element : bits<64>;
+                    let shifted = binop lshr(folded, bit_index) : bits<64>;
+                    let used_element = trunc(shifted) : bits<1>;
+                    let active = binop and(split, used_element) : bits<1>;
+                    let delta = const mul(element, div(elem_bits, 8)) : bits<addr_width>;
+                    let element_address = binop add(address, delta) : bits<addr_width>;
+                    let value = load_cond(element_address, active) : bits<elem_bits>;
+                    let split_source = vec_insert(split_source, value, element);
+                }
+                let source = select(full_read, full_source, split_source);
+            }
+        } else {
+            let source = read operand 1 : bits<block_bits>;
+        }
+    } else {
+        let source = read operand 1 : bits<block_bits>;
+    }
+}
 
 template broadcast(elem_bits: width, log2_lanes: width) {
     let scalar = read operand 1 : bits<elem_bits>;
@@ -8,11 +68,18 @@ template broadcast(elem_bits: width, log2_lanes: width) {
     finish fallthrough;
 }
 
+template broadcast_sd() {
+    expand read_explicit_broadcast(64, 64, 6, 1) -> (source);
+    let result = vec_broadcast(source) lanes(64, shr(operand_width(0), 6));
+    write masked operand 0 <- result lanes(64, shr(operand_width(0), 6));
+    finish fallthrough;
+}
+
 program VPBROADCASTB route "VPBROADCASTB" = broadcast(8, 3);
 program VPBROADCASTW route "VPBROADCASTW" = broadcast(16, 4);
 program VPBROADCASTD route "VPBROADCASTD" = broadcast(32, 5);
 program VPBROADCASTQ route "VPBROADCASTQ" = broadcast(64, 6);
-program VBROADCASTSD route "VBROADCASTSD" = broadcast(64, 6);
+program VBROADCASTSD route "VBROADCASTSD" = broadcast_sd();
 program VBROADCAST128 route "VBROADCAST128" = broadcast(128, 7);
 program VBROADCASTF128 route "VBROADCASTF128" = broadcast(128, 7);
 program VBROADCASTI128 route "VBROADCASTI128" = broadcast(128, 7);
@@ -136,6 +203,7 @@ form EVEX_VBROADCASTSD_YMM_K1Z_XMMM64 for VBROADCASTSD {
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<64>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VBROADCASTSD_ZMM_K1Z_XMMM64 for VBROADCASTSD {
     decoder "EVEX_Vbroadcastsd_zmm_k1z_xmmm64";
@@ -146,6 +214,7 @@ form EVEX_VBROADCASTSD_ZMM_K1Z_XMMM64 for VBROADCASTSD {
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<64>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VPBROADCASTD_XMM_K1Z_XMMM32 for VPBROADCASTD {
     decoder "EVEX_Vpbroadcastd_xmm_k1z_xmmm32";

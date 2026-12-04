@@ -18,20 +18,16 @@ template avx_packed_fp_unary(elem_bits: width, log2_lanes: width) {
         let active = trunc(lane_shifted) : bits<1>;
         let elem = vec_extract(source, lane) : bits<elem_bits>;
         static if has_embedded_rounding {
-            let result = fp_unop_ex sqrt(elem) : bits<elem_bits> round(embedded, control_reg MXCSR);
+            let result = fp_unop_ex sqrt(elem) : bits<elem_bits> round(embedded, control_reg MXCSR) daz(MXCSR);
         } else {
-            let result = fp_unop_ex sqrt(elem) : bits<elem_bits> round(control_reg MXCSR) status(step);
+            let result = fp_unop_ex sqrt(elem) : bits<elem_bits> round(control_reg MXCSR) daz(MXCSR) status(step);
             let gated = select(active, step, quiet);
             let raised = binop or(raised, gated) : bits<32>;
         }
         let scratch = vec_insert(scratch, result, lane);
     }
+    expand complete_mxcsr_status(raised);
     write masked operand 0 <- scratch lanes(elem_bits, shr(operand_width(0), log2_lanes));
-    // `{er}` implies SAE: nothing is raised and the sticky flags stay put.
-    static if suppresses_all_exceptions {
-    } else {
-        expand accumulate_mxcsr_status(raised);
-    }
     finish fallthrough;
 }
 
@@ -49,6 +45,7 @@ form VSQRTPS_XMM_XMMM128 for VSQRTPS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 
 form VSQRTPS_YMM_YMMM256 for VSQRTPS {
@@ -62,6 +59,7 @@ form VSQRTPS_YMM_YMMM256 for VSQRTPS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 
 form VSQRTPD_XMM_XMMM128 for VSQRTPD {
@@ -75,6 +73,7 @@ form VSQRTPD_XMM_XMMM128 for VSQRTPD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 
 form VSQRTPD_YMM_YMMM256 for VSQRTPD {
@@ -88,6 +87,7 @@ form VSQRTPD_YMM_YMMM256 for VSQRTPD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 
 // EVEX VSQRTP[SD].  The 128/256-bit encodings take an embedded broadcast on the
@@ -108,6 +108,7 @@ form VSQRTPS_XMM_K1Z_XMMM128 for VSQRTPS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSQRTPS_YMM_K1Z_YMMM256 for VSQRTPS {
     decoder "EVEX_Vsqrtps_ymm_k1z_ymmm256b32";
@@ -124,6 +125,7 @@ form VSQRTPS_YMM_K1Z_YMMM256 for VSQRTPS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSQRTPS_ZMM_K1Z_ZMMM512_ER for VSQRTPS {
     decoder "EVEX_Vsqrtps_zmm_k1z_zmmm512b32_er";
@@ -141,6 +143,7 @@ form VSQRTPS_ZMM_K1Z_ZMMM512_ER for VSQRTPS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSQRTPD_XMM_K1Z_XMMM128 for VSQRTPD {
     decoder "EVEX_Vsqrtpd_xmm_k1z_xmmm128b64";
@@ -157,6 +160,7 @@ form VSQRTPD_XMM_K1Z_XMMM128 for VSQRTPD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSQRTPD_YMM_K1Z_YMMM256 for VSQRTPD {
     decoder "EVEX_Vsqrtpd_ymm_k1z_ymmm256b64";
@@ -173,6 +177,7 @@ form VSQRTPD_YMM_K1Z_YMMM256 for VSQRTPD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSQRTPD_ZMM_K1Z_ZMMM512_ER for VSQRTPD {
     decoder "EVEX_Vsqrtpd_zmm_k1z_zmmm512b64_er";
@@ -190,4 +195,5 @@ form VSQRTPD_ZMM_K1Z_ZMMM512_ER for VSQRTPD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }

@@ -61,16 +61,125 @@ fragment fma_alternating_addend(c: value, magnitude_mask: value, infinity_bits: 
     }
 }
 
+fragment fma_precision_control() -> (daz, range_masks) {
+    let control = read reg MXCSR : bits<32>;
+    let daz_bit = const 6 : bits<32>;
+    let daz_word = binop lshr(control, daz_bit) : bits<32>;
+    let daz = trunc(daz_word) : bits<1>;
+    let range_mask_offset = const 8 : bits<32>;
+    let range_masks = binop lshr(control, range_mask_offset) : bits<32>;
+}
+
+// Decode a finite source as significand * 2^(exponent - bias - mantissa_bits).
+fragment fma_exact_term(raw: value, daz: value, magnitude_mask: value) -> (significand, exponent) {
+    let zero = const 0 : bits<elem_bits>;
+    let one = const 1 : bits<16>;
+    let hidden_bit = const shl(1, mantissa_bits) : bits<elem_bits>;
+    let fraction_mask = const mask(mantissa_bits) : bits<elem_bits>;
+    let fraction = binop and(raw, fraction_mask) : bits<elem_bits>;
+    let magnitude = binop and(raw, magnitude_mask) : bits<elem_bits>;
+    let exponent_shift = const mantissa_bits : bits<elem_bits>;
+    let exp = binop lshr(magnitude, exponent_shift) : bits<elem_bits>;
+    let subnormal_or_zero = cmp eq(exp, zero);
+    let exponent = trunc(exp) : bits<16>;
+    let exponent = select(subnormal_or_zero, one, exponent);
+    let hidden = select(subnormal_or_zero, zero, hidden_bit);
+    let significand = binop or(fraction, hidden) : bits<elem_bits>;
+    let flush = binop and(daz, subnormal_or_zero) : bits<1>;
+    let significand = select(flush, zero, significand);
+}
+
+// With unmasked overflow or underflow, PE reports rounding at the format's
+// precision with an unbounded exponent. The neutral status instead reports
+// rounding of the delivered encoding, which can add PE on an exact result.
+fragment fma_range_precision(a: value, b: value, addend: value, status: value, daz: value,
+                             range_masks: value, magnitude_mask: value, sign_bit: value,
+                             precision: const, wide: const) -> (corrected) {
+    let (a_significand, a_exp) = fma_exact_term(a, daz, magnitude_mask);
+    let (b_significand, b_exp) = fma_exact_term(b, daz, magnitude_mask);
+    let (c_significand, c_exp) = fma_exact_term(addend, daz, magnitude_mask);
+    let a_wide = zext(a_significand) : bits<wide>;
+    let b_wide = zext(b_significand) : bits<wide>;
+    let product = binop mul(a_wide, b_wide) : bits<wide>;
+    let addend_wide = zext(c_significand) : bits<wide>;
+
+    // Align only when both terms contribute. Their significands span at
+    // most 2p (product) and p (addend) bits. With a quantum gap over 3p,
+    // the nonzero low term forces a span greater than p even after a borrow.
+    // Otherwise an integer of 5p+2 bits can hold their signed sum exactly.
+    let zero_wide = const 0 : bits<wide>;
+    let zero16 = const 0 : bits<16>;
+    let product_nonzero = cmp ne(product, zero_wide);
+    let addend_nonzero = cmp ne(addend_wide, zero_wide);
+    let both_terms = binop and(product_nonzero, addend_nonzero) : bits<1>;
+    let bias_and_mantissa = const add(mask(sub(sub(elem_bits, mantissa_bits), 2)), mantissa_bits) : bits<16>;
+    let product_fields = binop add(a_exp, b_exp) : bits<16>;
+    let c_field = binop add(c_exp, bias_and_mantissa) : bits<16>;
+    let offset = binop sub(product_fields, c_field) : bits<16>;
+    let offset = select(both_terms, offset, zero16);
+    let shift_addend = cmp slt(offset, zero16);
+    let negative_offset = unop neg(offset) : bits<16>;
+    let distance = select(shift_addend, negative_offset, offset);
+    let limit = const mul(3, precision) : bits<16>;
+    let separated = cmp ugt(distance, limit);
+    let safe_distance = select(separated, zero16, distance);
+    let distance = zext(safe_distance) : bits<wide>;
+    let shift_mask = const sub(mul(elem_bits, 4), 1) : bits<wide>;
+    let distance = binop and(distance, shift_mask) : bits<wide>;
+    let product_shift = select(shift_addend, zero_wide, distance);
+    let addend_shift = select(shift_addend, distance, zero_wide);
+    let product = binop shl(product, product_shift) : bits<wide>;
+    let addend_wide = binop shl(addend_wide, addend_shift) : bits<wide>;
+    let product_sign = binop xor(a, b) : bits<elem_bits>;
+    let relative_sign = binop xor(product_sign, addend) : bits<elem_bits>;
+    let sign = binop and(relative_sign, sign_bit) : bits<elem_bits>;
+    let zero = const 0 : bits<elem_bits>;
+    let opposite_signs = cmp ne(sign, zero);
+    let negative_addend = unop neg(addend_wide) : bits<wide>;
+    let signed_addend = select(opposite_signs, negative_addend, addend_wide);
+    let sum = binop add(product, signed_addend) : bits<wide>;
+    let negative_sum = cmp slt(sum, zero_wide);
+    let neg_sum = unop neg(sum) : bits<wide>;
+    let magnitude = select(negative_sum, neg_sum, sum);
+
+    let leading = unop clz(magnitude) : bits<wide>;
+    let trailing = unop ctz(magnitude) : bits<wide>;
+    let width = const wide : bits<wide>;
+    let significant = binop sub(width, leading) : bits<wide>;
+    let significant = binop sub(significant, trailing) : bits<wide>;
+    let precision_bits = const precision : bits<wide>;
+    let fits = cmp ule(significant, precision_bits);
+    let is_zero = cmp eq(magnitude, zero_wide);
+    let fits = binop or(fits, is_zero) : bits<1>;
+    let exact = binop andnot(fits, separated) : bits<1>;
+    let range_bits = const 12 : bits<32>;
+    let range = binop and(status, range_bits) : bits<32>;
+    let unmasked = binop andnot(range, range_masks) : bits<32>;
+    let zero32 = const 0 : bits<32>;
+    let range_fault = cmp ne(unmasked, zero32);
+    let clear_precision = binop and(exact, range_fault) : bits<1>;
+    let precision_bit = const 16 : bits<32>;
+    let without_precision = binop andnot(status, precision_bit) : bits<32>;
+    let corrected = select(clear_precision, without_precision, status);
+}
+
 // FMA3 packed family: VFMADD / VFMSUB / VFNMADD / VFNMSUB / VFMADDSUB /
 // VFMSUBADD in 132/213/231 order (`is132`, `is213`, else 231). Each lane is one
 // fused operation rounded once; a masked-off lane raises nothing, so the MXCSR
-// sticky status is the union over active lanes only. `{er}` implies SAE: no
-// status is raised and MXCSR is left alone.
+// sticky status is the union over active lanes only. Embedded rounding
+// suppresses exception delivery and sticky status updates.
 template avx_fma_packed(elem_bits: width, log2_lanes: width, mantissa_bits: width, is132: width, is213: width, negate_product: width, negate_addend: width, alternating: width, even_subtracts: width) {
     let src0 = read operand 0 : bits<operand_width(0)>;
     let src1 = read operand 1 : bits<operand_width(0)>;
     let src2 = read vector operand 2 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
     let write_mask = read write_mask : bits<64>;
+    expand simd_underflow_control() -> (underflow_masked, flush_subnormals);
+    static if has_embedded_rounding {
+        let daz = const 0 : bits<1>;
+        let range_masks = const 0 : bits<32>;
+    } else {
+        expand fma_precision_control() -> (daz, range_masks);
+    }
     let (sign_bit, magnitude_mask, infinity_bits) = fma_float_constants();
     let quiet = const 0 : bits<32>;
     let raised = const 0 : bits<32>;
@@ -102,21 +211,20 @@ template avx_fma_packed(elem_bits: width, log2_lanes: width, mantissa_bits: widt
             let addend = fma_addend(c, magnitude_mask, infinity_bits, sign_bit);
         }
         static if has_embedded_rounding {
-            let value = fp_fma_ex(multiplicand, b, addend) : bits<elem_bits> round(embedded, control_reg MXCSR);
-            let step = const 0 : bits<32>;
+            let value = fp_fma_ex(multiplicand, b, addend) : bits<elem_bits> round(embedded, control_reg MXCSR) daz(MXCSR) status(step);
         } else {
-            let value = fp_fma_ex(multiplicand, b, addend) : bits<elem_bits> round(control_reg MXCSR) status(step);
+            let value = fp_fma_ex(multiplicand, b, addend) : bits<elem_bits> round(control_reg MXCSR) daz(MXCSR) status(step);
+            expand fma_range_precision(multiplicand, b, addend, step, daz, range_masks, magnitude_mask, sign_bit,
+                add(mantissa_bits, 1), mul(elem_bits, 5)) -> (step);
         }
-        let gated = select(active, step, quiet);
+        expand simd_arithmetic_underflow(value, step, elem_bits, mantissa_bits,
+            underflow_masked, flush_subnormals) -> (rounded_result, rounded_status);
+        let gated = select(active, rounded_status, quiet);
         let raised = binop or(raised, gated) : bits<32>;
-        let result = vec_insert(result, value, lane);
+        let result = vec_insert(result, rounded_result, lane);
     }
+    expand complete_mxcsr_status(raised);
     write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
-    static if has_embedded_rounding {
-        // `{er}` implies SAE: the sticky flags are left alone.
-    } else {
-        expand accumulate_mxcsr_status(raised);
-    }
     finish fallthrough;
 }
 
@@ -127,6 +235,7 @@ template scalar_fma(elem_bits: width, mantissa_bits: width, is132: width, is213:
     let dst = read operand 0 : bits<128>;
     let src1 = read operand 1 : bits<128>;
     let write_mask = read write_mask : bits<64>;
+    expand simd_underflow_control() -> (underflow_masked, flush_subnormals);
     let mask_one = const 1 : bits<64>;
     let mask_low = binop and(write_mask, mask_one) : bits<64>;
     let mask_zero = const 0 : bits<64>;
@@ -157,26 +266,26 @@ template scalar_fma(elem_bits: width, mantissa_bits: width, is132: width, is213:
     let multiplicand = fma_product_operand(a, magnitude_mask, infinity_bits, sign_bit);
     let addend = fma_addend(c, magnitude_mask, infinity_bits, sign_bit);
     static if has_embedded_rounding {
-        let value = fp_fma_ex(multiplicand, b, addend) : bits<elem_bits> round(embedded, control_reg MXCSR);
-        let step = const 0 : bits<32>;
+        let value = fp_fma_ex(multiplicand, b, addend) : bits<elem_bits> round(embedded, control_reg MXCSR) daz(MXCSR) status(step);
     } else {
-        let value = fp_fma_ex(multiplicand, b, addend) : bits<elem_bits> round(control_reg MXCSR) status(step);
+        let value = fp_fma_ex(multiplicand, b, addend) : bits<elem_bits> round(control_reg MXCSR) daz(MXCSR) status(step);
+        expand fma_precision_control() -> (daz, range_masks);
+        expand fma_range_precision(multiplicand, b, addend, step, daz, range_masks, magnitude_mask, sign_bit,
+            add(mantissa_bits, 1), mul(elem_bits, 5)) -> (step);
     }
     static if mask_zeroing {
         let fallback = const 0 : bits<elem_bits>;
     } else {
         let fallback = vec_extract(dst, 0) : bits<elem_bits>;
     }
-    let selected = select(active, value, fallback);
+    expand simd_arithmetic_underflow(value, step, elem_bits, mantissa_bits,
+        underflow_masked, flush_subnormals) -> (rounded_result, rounded_status);
+    let selected = select(active, rounded_result, fallback);
     let merged = vec_insert(dst, selected, 0);
+    let quiet = const 0 : bits<32>;
+    let raised = select(active, rounded_status, quiet);
+    expand complete_mxcsr_status(raised);
     write operand 0 <- merged;
-    static if has_embedded_rounding {
-        // `{er}` implies SAE: the sticky flags are left alone.
-    } else {
-        let quiet = const 0 : bits<32>;
-        let raised = select(active, step, quiet);
-        expand accumulate_mxcsr_status(raised);
-    }
     finish fallthrough;
 }
 
@@ -258,6 +367,7 @@ form VFMADD132PS_XMM_XMM_XMMM128 for VFMADD132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD132PS_YMM_YMM_YMMM256 for VFMADD132PS {
     decoder "VEX_Vfmadd132ps_ymm_ymm_ymmm256";
@@ -271,6 +381,7 @@ form VFMADD132PS_YMM_YMM_YMMM256 for VFMADD132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD132PD_XMM_XMM_XMMM128 for VFMADD132PD {
     decoder "VEX_Vfmadd132pd_xmm_xmm_xmmm128";
@@ -284,6 +395,7 @@ form VFMADD132PD_XMM_XMM_XMMM128 for VFMADD132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD132PD_YMM_YMM_YMMM256 for VFMADD132PD {
     decoder "VEX_Vfmadd132pd_ymm_ymm_ymmm256";
@@ -297,6 +409,7 @@ form VFMADD132PD_YMM_YMM_YMMM256 for VFMADD132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD213PS_XMM_XMM_XMMM128 for VFMADD213PS {
     decoder "VEX_Vfmadd213ps_xmm_xmm_xmmm128";
@@ -310,6 +423,7 @@ form VFMADD213PS_XMM_XMM_XMMM128 for VFMADD213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD213PS_YMM_YMM_YMMM256 for VFMADD213PS {
     decoder "VEX_Vfmadd213ps_ymm_ymm_ymmm256";
@@ -323,6 +437,7 @@ form VFMADD213PS_YMM_YMM_YMMM256 for VFMADD213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD213PD_XMM_XMM_XMMM128 for VFMADD213PD {
     decoder "VEX_Vfmadd213pd_xmm_xmm_xmmm128";
@@ -336,6 +451,7 @@ form VFMADD213PD_XMM_XMM_XMMM128 for VFMADD213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD213PD_YMM_YMM_YMMM256 for VFMADD213PD {
     decoder "VEX_Vfmadd213pd_ymm_ymm_ymmm256";
@@ -349,6 +465,7 @@ form VFMADD213PD_YMM_YMM_YMMM256 for VFMADD213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD231PS_XMM_XMM_XMMM128 for VFMADD231PS {
     decoder "VEX_Vfmadd231ps_xmm_xmm_xmmm128";
@@ -362,6 +479,7 @@ form VFMADD231PS_XMM_XMM_XMMM128 for VFMADD231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD231PS_YMM_YMM_YMMM256 for VFMADD231PS {
     decoder "VEX_Vfmadd231ps_ymm_ymm_ymmm256";
@@ -375,6 +493,7 @@ form VFMADD231PS_YMM_YMM_YMMM256 for VFMADD231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD231PD_XMM_XMM_XMMM128 for VFMADD231PD {
     decoder "VEX_Vfmadd231pd_xmm_xmm_xmmm128";
@@ -388,6 +507,7 @@ form VFMADD231PD_XMM_XMM_XMMM128 for VFMADD231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD231PD_YMM_YMM_YMMM256 for VFMADD231PD {
     decoder "VEX_Vfmadd231pd_ymm_ymm_ymmm256";
@@ -401,6 +521,7 @@ form VFMADD231PD_YMM_YMM_YMMM256 for VFMADD231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB132PS_XMM_XMM_XMMM128 for VFMSUB132PS {
     decoder "VEX_Vfmsub132ps_xmm_xmm_xmmm128";
@@ -414,6 +535,7 @@ form VFMSUB132PS_XMM_XMM_XMMM128 for VFMSUB132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB132PS_YMM_YMM_YMMM256 for VFMSUB132PS {
     decoder "VEX_Vfmsub132ps_ymm_ymm_ymmm256";
@@ -427,6 +549,7 @@ form VFMSUB132PS_YMM_YMM_YMMM256 for VFMSUB132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB132PD_XMM_XMM_XMMM128 for VFMSUB132PD {
     decoder "VEX_Vfmsub132pd_xmm_xmm_xmmm128";
@@ -440,6 +563,7 @@ form VFMSUB132PD_XMM_XMM_XMMM128 for VFMSUB132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB132PD_YMM_YMM_YMMM256 for VFMSUB132PD {
     decoder "VEX_Vfmsub132pd_ymm_ymm_ymmm256";
@@ -453,6 +577,7 @@ form VFMSUB132PD_YMM_YMM_YMMM256 for VFMSUB132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB213PS_XMM_XMM_XMMM128 for VFMSUB213PS {
     decoder "VEX_Vfmsub213ps_xmm_xmm_xmmm128";
@@ -466,6 +591,7 @@ form VFMSUB213PS_XMM_XMM_XMMM128 for VFMSUB213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB213PS_YMM_YMM_YMMM256 for VFMSUB213PS {
     decoder "VEX_Vfmsub213ps_ymm_ymm_ymmm256";
@@ -479,6 +605,7 @@ form VFMSUB213PS_YMM_YMM_YMMM256 for VFMSUB213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB213PD_XMM_XMM_XMMM128 for VFMSUB213PD {
     decoder "VEX_Vfmsub213pd_xmm_xmm_xmmm128";
@@ -492,6 +619,7 @@ form VFMSUB213PD_XMM_XMM_XMMM128 for VFMSUB213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB213PD_YMM_YMM_YMMM256 for VFMSUB213PD {
     decoder "VEX_Vfmsub213pd_ymm_ymm_ymmm256";
@@ -505,6 +633,7 @@ form VFMSUB213PD_YMM_YMM_YMMM256 for VFMSUB213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB231PS_XMM_XMM_XMMM128 for VFMSUB231PS {
     decoder "VEX_Vfmsub231ps_xmm_xmm_xmmm128";
@@ -518,6 +647,7 @@ form VFMSUB231PS_XMM_XMM_XMMM128 for VFMSUB231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB231PS_YMM_YMM_YMMM256 for VFMSUB231PS {
     decoder "VEX_Vfmsub231ps_ymm_ymm_ymmm256";
@@ -531,6 +661,7 @@ form VFMSUB231PS_YMM_YMM_YMMM256 for VFMSUB231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB231PD_XMM_XMM_XMMM128 for VFMSUB231PD {
     decoder "VEX_Vfmsub231pd_xmm_xmm_xmmm128";
@@ -544,6 +675,7 @@ form VFMSUB231PD_XMM_XMM_XMMM128 for VFMSUB231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB231PD_YMM_YMM_YMMM256 for VFMSUB231PD {
     decoder "VEX_Vfmsub231pd_ymm_ymm_ymmm256";
@@ -557,6 +689,7 @@ form VFMSUB231PD_YMM_YMM_YMMM256 for VFMSUB231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD132PS_XMM_XMM_XMMM128 for VFNMADD132PS {
     decoder "VEX_Vfnmadd132ps_xmm_xmm_xmmm128";
@@ -570,6 +703,7 @@ form VFNMADD132PS_XMM_XMM_XMMM128 for VFNMADD132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD132PS_YMM_YMM_YMMM256 for VFNMADD132PS {
     decoder "VEX_Vfnmadd132ps_ymm_ymm_ymmm256";
@@ -583,6 +717,7 @@ form VFNMADD132PS_YMM_YMM_YMMM256 for VFNMADD132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD132PD_XMM_XMM_XMMM128 for VFNMADD132PD {
     decoder "VEX_Vfnmadd132pd_xmm_xmm_xmmm128";
@@ -596,6 +731,7 @@ form VFNMADD132PD_XMM_XMM_XMMM128 for VFNMADD132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD132PD_YMM_YMM_YMMM256 for VFNMADD132PD {
     decoder "VEX_Vfnmadd132pd_ymm_ymm_ymmm256";
@@ -609,6 +745,7 @@ form VFNMADD132PD_YMM_YMM_YMMM256 for VFNMADD132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD213PS_XMM_XMM_XMMM128 for VFNMADD213PS {
     decoder "VEX_Vfnmadd213ps_xmm_xmm_xmmm128";
@@ -622,6 +759,7 @@ form VFNMADD213PS_XMM_XMM_XMMM128 for VFNMADD213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD213PS_YMM_YMM_YMMM256 for VFNMADD213PS {
     decoder "VEX_Vfnmadd213ps_ymm_ymm_ymmm256";
@@ -635,6 +773,7 @@ form VFNMADD213PS_YMM_YMM_YMMM256 for VFNMADD213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD213PD_XMM_XMM_XMMM128 for VFNMADD213PD {
     decoder "VEX_Vfnmadd213pd_xmm_xmm_xmmm128";
@@ -648,6 +787,7 @@ form VFNMADD213PD_XMM_XMM_XMMM128 for VFNMADD213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD213PD_YMM_YMM_YMMM256 for VFNMADD213PD {
     decoder "VEX_Vfnmadd213pd_ymm_ymm_ymmm256";
@@ -661,6 +801,7 @@ form VFNMADD213PD_YMM_YMM_YMMM256 for VFNMADD213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD231PS_XMM_XMM_XMMM128 for VFNMADD231PS {
     decoder "VEX_Vfnmadd231ps_xmm_xmm_xmmm128";
@@ -674,6 +815,7 @@ form VFNMADD231PS_XMM_XMM_XMMM128 for VFNMADD231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD231PS_YMM_YMM_YMMM256 for VFNMADD231PS {
     decoder "VEX_Vfnmadd231ps_ymm_ymm_ymmm256";
@@ -687,6 +829,7 @@ form VFNMADD231PS_YMM_YMM_YMMM256 for VFNMADD231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD231PD_XMM_XMM_XMMM128 for VFNMADD231PD {
     decoder "VEX_Vfnmadd231pd_xmm_xmm_xmmm128";
@@ -700,6 +843,7 @@ form VFNMADD231PD_XMM_XMM_XMMM128 for VFNMADD231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD231PD_YMM_YMM_YMMM256 for VFNMADD231PD {
     decoder "VEX_Vfnmadd231pd_ymm_ymm_ymmm256";
@@ -713,6 +857,7 @@ form VFNMADD231PD_YMM_YMM_YMMM256 for VFNMADD231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB132PS_XMM_XMM_XMMM128 for VFNMSUB132PS {
     decoder "VEX_Vfnmsub132ps_xmm_xmm_xmmm128";
@@ -726,6 +871,7 @@ form VFNMSUB132PS_XMM_XMM_XMMM128 for VFNMSUB132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB132PS_YMM_YMM_YMMM256 for VFNMSUB132PS {
     decoder "VEX_Vfnmsub132ps_ymm_ymm_ymmm256";
@@ -739,6 +885,7 @@ form VFNMSUB132PS_YMM_YMM_YMMM256 for VFNMSUB132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB132PD_XMM_XMM_XMMM128 for VFNMSUB132PD {
     decoder "VEX_Vfnmsub132pd_xmm_xmm_xmmm128";
@@ -752,6 +899,7 @@ form VFNMSUB132PD_XMM_XMM_XMMM128 for VFNMSUB132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB132PD_YMM_YMM_YMMM256 for VFNMSUB132PD {
     decoder "VEX_Vfnmsub132pd_ymm_ymm_ymmm256";
@@ -765,6 +913,7 @@ form VFNMSUB132PD_YMM_YMM_YMMM256 for VFNMSUB132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB213PS_XMM_XMM_XMMM128 for VFNMSUB213PS {
     decoder "VEX_Vfnmsub213ps_xmm_xmm_xmmm128";
@@ -778,6 +927,7 @@ form VFNMSUB213PS_XMM_XMM_XMMM128 for VFNMSUB213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB213PS_YMM_YMM_YMMM256 for VFNMSUB213PS {
     decoder "VEX_Vfnmsub213ps_ymm_ymm_ymmm256";
@@ -791,6 +941,7 @@ form VFNMSUB213PS_YMM_YMM_YMMM256 for VFNMSUB213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB213PD_XMM_XMM_XMMM128 for VFNMSUB213PD {
     decoder "VEX_Vfnmsub213pd_xmm_xmm_xmmm128";
@@ -804,6 +955,7 @@ form VFNMSUB213PD_XMM_XMM_XMMM128 for VFNMSUB213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB213PD_YMM_YMM_YMMM256 for VFNMSUB213PD {
     decoder "VEX_Vfnmsub213pd_ymm_ymm_ymmm256";
@@ -817,6 +969,7 @@ form VFNMSUB213PD_YMM_YMM_YMMM256 for VFNMSUB213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB231PS_XMM_XMM_XMMM128 for VFNMSUB231PS {
     decoder "VEX_Vfnmsub231ps_xmm_xmm_xmmm128";
@@ -830,6 +983,7 @@ form VFNMSUB231PS_XMM_XMM_XMMM128 for VFNMSUB231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB231PS_YMM_YMM_YMMM256 for VFNMSUB231PS {
     decoder "VEX_Vfnmsub231ps_ymm_ymm_ymmm256";
@@ -843,6 +997,7 @@ form VFNMSUB231PS_YMM_YMM_YMMM256 for VFNMSUB231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB231PD_XMM_XMM_XMMM128 for VFNMSUB231PD {
     decoder "VEX_Vfnmsub231pd_xmm_xmm_xmmm128";
@@ -856,6 +1011,7 @@ form VFNMSUB231PD_XMM_XMM_XMMM128 for VFNMSUB231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB231PD_YMM_YMM_YMMM256 for VFNMSUB231PD {
     decoder "VEX_Vfnmsub231pd_ymm_ymm_ymmm256";
@@ -869,6 +1025,7 @@ form VFNMSUB231PD_YMM_YMM_YMMM256 for VFNMSUB231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB132PS_XMM_XMM_XMMM128 for VFMADDSUB132PS {
     decoder "VEX_Vfmaddsub132ps_xmm_xmm_xmmm128";
@@ -882,6 +1039,7 @@ form VFMADDSUB132PS_XMM_XMM_XMMM128 for VFMADDSUB132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB132PS_YMM_YMM_YMMM256 for VFMADDSUB132PS {
     decoder "VEX_Vfmaddsub132ps_ymm_ymm_ymmm256";
@@ -895,6 +1053,7 @@ form VFMADDSUB132PS_YMM_YMM_YMMM256 for VFMADDSUB132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB132PD_XMM_XMM_XMMM128 for VFMADDSUB132PD {
     decoder "VEX_Vfmaddsub132pd_xmm_xmm_xmmm128";
@@ -908,6 +1067,7 @@ form VFMADDSUB132PD_XMM_XMM_XMMM128 for VFMADDSUB132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB132PD_YMM_YMM_YMMM256 for VFMADDSUB132PD {
     decoder "VEX_Vfmaddsub132pd_ymm_ymm_ymmm256";
@@ -921,6 +1081,7 @@ form VFMADDSUB132PD_YMM_YMM_YMMM256 for VFMADDSUB132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB213PS_XMM_XMM_XMMM128 for VFMADDSUB213PS {
     decoder "VEX_Vfmaddsub213ps_xmm_xmm_xmmm128";
@@ -934,6 +1095,7 @@ form VFMADDSUB213PS_XMM_XMM_XMMM128 for VFMADDSUB213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB213PS_YMM_YMM_YMMM256 for VFMADDSUB213PS {
     decoder "VEX_Vfmaddsub213ps_ymm_ymm_ymmm256";
@@ -947,6 +1109,7 @@ form VFMADDSUB213PS_YMM_YMM_YMMM256 for VFMADDSUB213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB213PD_XMM_XMM_XMMM128 for VFMADDSUB213PD {
     decoder "VEX_Vfmaddsub213pd_xmm_xmm_xmmm128";
@@ -960,6 +1123,7 @@ form VFMADDSUB213PD_XMM_XMM_XMMM128 for VFMADDSUB213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB213PD_YMM_YMM_YMMM256 for VFMADDSUB213PD {
     decoder "VEX_Vfmaddsub213pd_ymm_ymm_ymmm256";
@@ -973,6 +1137,7 @@ form VFMADDSUB213PD_YMM_YMM_YMMM256 for VFMADDSUB213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB231PS_XMM_XMM_XMMM128 for VFMADDSUB231PS {
     decoder "VEX_Vfmaddsub231ps_xmm_xmm_xmmm128";
@@ -986,6 +1151,7 @@ form VFMADDSUB231PS_XMM_XMM_XMMM128 for VFMADDSUB231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB231PS_YMM_YMM_YMMM256 for VFMADDSUB231PS {
     decoder "VEX_Vfmaddsub231ps_ymm_ymm_ymmm256";
@@ -999,6 +1165,7 @@ form VFMADDSUB231PS_YMM_YMM_YMMM256 for VFMADDSUB231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB231PD_XMM_XMM_XMMM128 for VFMADDSUB231PD {
     decoder "VEX_Vfmaddsub231pd_xmm_xmm_xmmm128";
@@ -1012,6 +1179,7 @@ form VFMADDSUB231PD_XMM_XMM_XMMM128 for VFMADDSUB231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB231PD_YMM_YMM_YMMM256 for VFMADDSUB231PD {
     decoder "VEX_Vfmaddsub231pd_ymm_ymm_ymmm256";
@@ -1025,6 +1193,7 @@ form VFMADDSUB231PD_YMM_YMM_YMMM256 for VFMADDSUB231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD132PS_XMM_XMM_XMMM128 for VFMSUBADD132PS {
     decoder "VEX_Vfmsubadd132ps_xmm_xmm_xmmm128";
@@ -1038,6 +1207,7 @@ form VFMSUBADD132PS_XMM_XMM_XMMM128 for VFMSUBADD132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD132PS_YMM_YMM_YMMM256 for VFMSUBADD132PS {
     decoder "VEX_Vfmsubadd132ps_ymm_ymm_ymmm256";
@@ -1051,6 +1221,7 @@ form VFMSUBADD132PS_YMM_YMM_YMMM256 for VFMSUBADD132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD132PD_XMM_XMM_XMMM128 for VFMSUBADD132PD {
     decoder "VEX_Vfmsubadd132pd_xmm_xmm_xmmm128";
@@ -1064,6 +1235,7 @@ form VFMSUBADD132PD_XMM_XMM_XMMM128 for VFMSUBADD132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD132PD_YMM_YMM_YMMM256 for VFMSUBADD132PD {
     decoder "VEX_Vfmsubadd132pd_ymm_ymm_ymmm256";
@@ -1077,6 +1249,7 @@ form VFMSUBADD132PD_YMM_YMM_YMMM256 for VFMSUBADD132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD213PS_XMM_XMM_XMMM128 for VFMSUBADD213PS {
     decoder "VEX_Vfmsubadd213ps_xmm_xmm_xmmm128";
@@ -1090,6 +1263,7 @@ form VFMSUBADD213PS_XMM_XMM_XMMM128 for VFMSUBADD213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD213PS_YMM_YMM_YMMM256 for VFMSUBADD213PS {
     decoder "VEX_Vfmsubadd213ps_ymm_ymm_ymmm256";
@@ -1103,6 +1277,7 @@ form VFMSUBADD213PS_YMM_YMM_YMMM256 for VFMSUBADD213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD213PD_XMM_XMM_XMMM128 for VFMSUBADD213PD {
     decoder "VEX_Vfmsubadd213pd_xmm_xmm_xmmm128";
@@ -1116,6 +1291,7 @@ form VFMSUBADD213PD_XMM_XMM_XMMM128 for VFMSUBADD213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD213PD_YMM_YMM_YMMM256 for VFMSUBADD213PD {
     decoder "VEX_Vfmsubadd213pd_ymm_ymm_ymmm256";
@@ -1129,6 +1305,7 @@ form VFMSUBADD213PD_YMM_YMM_YMMM256 for VFMSUBADD213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD231PS_XMM_XMM_XMMM128 for VFMSUBADD231PS {
     decoder "VEX_Vfmsubadd231ps_xmm_xmm_xmmm128";
@@ -1142,6 +1319,7 @@ form VFMSUBADD231PS_XMM_XMM_XMMM128 for VFMSUBADD231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD231PS_YMM_YMM_YMMM256 for VFMSUBADD231PS {
     decoder "VEX_Vfmsubadd231ps_ymm_ymm_ymmm256";
@@ -1155,6 +1333,7 @@ form VFMSUBADD231PS_YMM_YMM_YMMM256 for VFMSUBADD231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD231PD_XMM_XMM_XMMM128 for VFMSUBADD231PD {
     decoder "VEX_Vfmsubadd231pd_xmm_xmm_xmmm128";
@@ -1168,6 +1347,7 @@ form VFMSUBADD231PD_XMM_XMM_XMMM128 for VFMSUBADD231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD231PD_YMM_YMM_YMMM256 for VFMSUBADD231PD {
     decoder "VEX_Vfmsubadd231pd_ymm_ymm_ymmm256";
@@ -1181,6 +1361,7 @@ form VFMSUBADD231PD_YMM_YMM_YMMM256 for VFMSUBADD231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD132SS_XMM_XMM_XMMM32 for VFMADD132SS {
     decoder "VEX_Vfmadd132ss_xmm_xmm_xmmm32";
@@ -1194,6 +1375,7 @@ form VFMADD132SS_XMM_XMM_XMMM32 for VFMADD132SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD132SD_XMM_XMM_XMMM64 for VFMADD132SD {
     decoder "VEX_Vfmadd132sd_xmm_xmm_xmmm64";
@@ -1207,6 +1389,7 @@ form VFMADD132SD_XMM_XMM_XMMM64 for VFMADD132SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD213SS_XMM_XMM_XMMM32 for VFMADD213SS {
     decoder "VEX_Vfmadd213ss_xmm_xmm_xmmm32";
@@ -1220,6 +1403,7 @@ form VFMADD213SS_XMM_XMM_XMMM32 for VFMADD213SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD213SD_XMM_XMM_XMMM64 for VFMADD213SD {
     decoder "VEX_Vfmadd213sd_xmm_xmm_xmmm64";
@@ -1233,6 +1417,7 @@ form VFMADD213SD_XMM_XMM_XMMM64 for VFMADD213SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD231SS_XMM_XMM_XMMM32 for VFMADD231SS {
     decoder "VEX_Vfmadd231ss_xmm_xmm_xmmm32";
@@ -1246,6 +1431,7 @@ form VFMADD231SS_XMM_XMM_XMMM32 for VFMADD231SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD231SD_XMM_XMM_XMMM64 for VFMADD231SD {
     decoder "VEX_Vfmadd231sd_xmm_xmm_xmmm64";
@@ -1259,6 +1445,7 @@ form VFMADD231SD_XMM_XMM_XMMM64 for VFMADD231SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB132SS_XMM_XMM_XMMM32 for VFMSUB132SS {
     decoder "VEX_Vfmsub132ss_xmm_xmm_xmmm32";
@@ -1272,6 +1459,7 @@ form VFMSUB132SS_XMM_XMM_XMMM32 for VFMSUB132SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB132SD_XMM_XMM_XMMM64 for VFMSUB132SD {
     decoder "VEX_Vfmsub132sd_xmm_xmm_xmmm64";
@@ -1285,6 +1473,7 @@ form VFMSUB132SD_XMM_XMM_XMMM64 for VFMSUB132SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB213SS_XMM_XMM_XMMM32 for VFMSUB213SS {
     decoder "VEX_Vfmsub213ss_xmm_xmm_xmmm32";
@@ -1298,6 +1487,7 @@ form VFMSUB213SS_XMM_XMM_XMMM32 for VFMSUB213SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB213SD_XMM_XMM_XMMM64 for VFMSUB213SD {
     decoder "VEX_Vfmsub213sd_xmm_xmm_xmmm64";
@@ -1311,6 +1501,7 @@ form VFMSUB213SD_XMM_XMM_XMMM64 for VFMSUB213SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB231SS_XMM_XMM_XMMM32 for VFMSUB231SS {
     decoder "VEX_Vfmsub231ss_xmm_xmm_xmmm32";
@@ -1324,6 +1515,7 @@ form VFMSUB231SS_XMM_XMM_XMMM32 for VFMSUB231SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB231SD_XMM_XMM_XMMM64 for VFMSUB231SD {
     decoder "VEX_Vfmsub231sd_xmm_xmm_xmmm64";
@@ -1337,6 +1529,7 @@ form VFMSUB231SD_XMM_XMM_XMMM64 for VFMSUB231SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD132SS_XMM_XMM_XMMM32 for VFNMADD132SS {
     decoder "VEX_Vfnmadd132ss_xmm_xmm_xmmm32";
@@ -1350,6 +1543,7 @@ form VFNMADD132SS_XMM_XMM_XMMM32 for VFNMADD132SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD132SD_XMM_XMM_XMMM64 for VFNMADD132SD {
     decoder "VEX_Vfnmadd132sd_xmm_xmm_xmmm64";
@@ -1363,6 +1557,7 @@ form VFNMADD132SD_XMM_XMM_XMMM64 for VFNMADD132SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD213SS_XMM_XMM_XMMM32 for VFNMADD213SS {
     decoder "VEX_Vfnmadd213ss_xmm_xmm_xmmm32";
@@ -1376,6 +1571,7 @@ form VFNMADD213SS_XMM_XMM_XMMM32 for VFNMADD213SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD213SD_XMM_XMM_XMMM64 for VFNMADD213SD {
     decoder "VEX_Vfnmadd213sd_xmm_xmm_xmmm64";
@@ -1389,6 +1585,7 @@ form VFNMADD213SD_XMM_XMM_XMMM64 for VFNMADD213SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD231SS_XMM_XMM_XMMM32 for VFNMADD231SS {
     decoder "VEX_Vfnmadd231ss_xmm_xmm_xmmm32";
@@ -1402,6 +1599,7 @@ form VFNMADD231SS_XMM_XMM_XMMM32 for VFNMADD231SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD231SD_XMM_XMM_XMMM64 for VFNMADD231SD {
     decoder "VEX_Vfnmadd231sd_xmm_xmm_xmmm64";
@@ -1415,6 +1613,7 @@ form VFNMADD231SD_XMM_XMM_XMMM64 for VFNMADD231SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB132SS_XMM_XMM_XMMM32 for VFNMSUB132SS {
     decoder "VEX_Vfnmsub132ss_xmm_xmm_xmmm32";
@@ -1428,6 +1627,7 @@ form VFNMSUB132SS_XMM_XMM_XMMM32 for VFNMSUB132SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB132SD_XMM_XMM_XMMM64 for VFNMSUB132SD {
     decoder "VEX_Vfnmsub132sd_xmm_xmm_xmmm64";
@@ -1441,6 +1641,7 @@ form VFNMSUB132SD_XMM_XMM_XMMM64 for VFNMSUB132SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB213SS_XMM_XMM_XMMM32 for VFNMSUB213SS {
     decoder "VEX_Vfnmsub213ss_xmm_xmm_xmmm32";
@@ -1454,6 +1655,7 @@ form VFNMSUB213SS_XMM_XMM_XMMM32 for VFNMSUB213SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB213SD_XMM_XMM_XMMM64 for VFNMSUB213SD {
     decoder "VEX_Vfnmsub213sd_xmm_xmm_xmmm64";
@@ -1467,6 +1669,7 @@ form VFNMSUB213SD_XMM_XMM_XMMM64 for VFNMSUB213SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB231SS_XMM_XMM_XMMM32 for VFNMSUB231SS {
     decoder "VEX_Vfnmsub231ss_xmm_xmm_xmmm32";
@@ -1480,6 +1683,7 @@ form VFNMSUB231SS_XMM_XMM_XMMM32 for VFNMSUB231SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB231SD_XMM_XMM_XMMM64 for VFNMSUB231SD {
     decoder "VEX_Vfnmsub231sd_xmm_xmm_xmmm64";
@@ -1493,6 +1697,7 @@ form VFNMSUB231SD_XMM_XMM_XMMM64 for VFNMSUB231SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 
 
@@ -2544,6 +2749,7 @@ form VFMADDSUB132PS_XMM_K1Z_XMM_XMMM128 for VFMADDSUB132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB132PS_YMM_K1Z_YMM_YMMM256 for VFMADDSUB132PS {
     decoder "EVEX_Vfmaddsub132ps_ymm_k1z_ymm_ymmm256b32";
@@ -2561,6 +2767,7 @@ form VFMADDSUB132PS_YMM_K1Z_YMM_YMMM256 for VFMADDSUB132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB132PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFMADDSUB132PS {
     decoder "EVEX_Vfmaddsub132ps_zmm_k1z_zmm_zmmm512b32_er";
@@ -2579,6 +2786,7 @@ form VFMADDSUB132PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFMADDSUB132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB132PD_XMM_K1Z_XMM_XMMM128 for VFMADDSUB132PD {
     decoder "EVEX_Vfmaddsub132pd_xmm_k1z_xmm_xmmm128b64";
@@ -2596,6 +2804,7 @@ form VFMADDSUB132PD_XMM_K1Z_XMM_XMMM128 for VFMADDSUB132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB132PD_YMM_K1Z_YMM_YMMM256 for VFMADDSUB132PD {
     decoder "EVEX_Vfmaddsub132pd_ymm_k1z_ymm_ymmm256b64";
@@ -2613,6 +2822,7 @@ form VFMADDSUB132PD_YMM_K1Z_YMM_YMMM256 for VFMADDSUB132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB132PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFMADDSUB132PD {
     decoder "EVEX_Vfmaddsub132pd_zmm_k1z_zmm_zmmm512b64_er";
@@ -2631,6 +2841,7 @@ form VFMADDSUB132PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFMADDSUB132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD132PS_XMM_K1Z_XMM_XMMM128 for VFMSUBADD132PS {
     decoder "EVEX_Vfmsubadd132ps_xmm_k1z_xmm_xmmm128b32";
@@ -2648,6 +2859,7 @@ form VFMSUBADD132PS_XMM_K1Z_XMM_XMMM128 for VFMSUBADD132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD132PS_YMM_K1Z_YMM_YMMM256 for VFMSUBADD132PS {
     decoder "EVEX_Vfmsubadd132ps_ymm_k1z_ymm_ymmm256b32";
@@ -2665,6 +2877,7 @@ form VFMSUBADD132PS_YMM_K1Z_YMM_YMMM256 for VFMSUBADD132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD132PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFMSUBADD132PS {
     decoder "EVEX_Vfmsubadd132ps_zmm_k1z_zmm_zmmm512b32_er";
@@ -2683,6 +2896,7 @@ form VFMSUBADD132PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFMSUBADD132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD132PD_XMM_K1Z_XMM_XMMM128 for VFMSUBADD132PD {
     decoder "EVEX_Vfmsubadd132pd_xmm_k1z_xmm_xmmm128b64";
@@ -2700,6 +2914,7 @@ form VFMSUBADD132PD_XMM_K1Z_XMM_XMMM128 for VFMSUBADD132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD132PD_YMM_K1Z_YMM_YMMM256 for VFMSUBADD132PD {
     decoder "EVEX_Vfmsubadd132pd_ymm_k1z_ymm_ymmm256b64";
@@ -2717,6 +2932,7 @@ form VFMSUBADD132PD_YMM_K1Z_YMM_YMMM256 for VFMSUBADD132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD132PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFMSUBADD132PD {
     decoder "EVEX_Vfmsubadd132pd_zmm_k1z_zmm_zmmm512b64_er";
@@ -2735,6 +2951,7 @@ form VFMSUBADD132PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFMSUBADD132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD132PS_XMM_K1Z_XMM_XMMM128 for VFMADD132PS {
     decoder "EVEX_Vfmadd132ps_xmm_k1z_xmm_xmmm128b32";
@@ -2752,6 +2969,7 @@ form VFMADD132PS_XMM_K1Z_XMM_XMMM128 for VFMADD132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD132PS_YMM_K1Z_YMM_YMMM256 for VFMADD132PS {
     decoder "EVEX_Vfmadd132ps_ymm_k1z_ymm_ymmm256b32";
@@ -2769,6 +2987,7 @@ form VFMADD132PS_YMM_K1Z_YMM_YMMM256 for VFMADD132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD132PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFMADD132PS {
     decoder "EVEX_Vfmadd132ps_zmm_k1z_zmm_zmmm512b32_er";
@@ -2787,6 +3006,7 @@ form VFMADD132PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFMADD132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD132PD_XMM_K1Z_XMM_XMMM128 for VFMADD132PD {
     decoder "EVEX_Vfmadd132pd_xmm_k1z_xmm_xmmm128b64";
@@ -2804,6 +3024,7 @@ form VFMADD132PD_XMM_K1Z_XMM_XMMM128 for VFMADD132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD132PD_YMM_K1Z_YMM_YMMM256 for VFMADD132PD {
     decoder "EVEX_Vfmadd132pd_ymm_k1z_ymm_ymmm256b64";
@@ -2821,6 +3042,7 @@ form VFMADD132PD_YMM_K1Z_YMM_YMMM256 for VFMADD132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD132PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFMADD132PD {
     decoder "EVEX_Vfmadd132pd_zmm_k1z_zmm_zmmm512b64_er";
@@ -2839,6 +3061,7 @@ form VFMADD132PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFMADD132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD132SS_XMM_K1Z_XMM_XMMM32_ER for VFMADD132SS {
     decoder "EVEX_Vfmadd132ss_xmm_k1z_xmm_xmmm32_er";
@@ -2856,6 +3079,7 @@ form VFMADD132SS_XMM_K1Z_XMM_XMMM32_ER for VFMADD132SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD132SD_XMM_K1Z_XMM_XMMM64_ER for VFMADD132SD {
     decoder "EVEX_Vfmadd132sd_xmm_k1z_xmm_xmmm64_er";
@@ -2873,6 +3097,7 @@ form VFMADD132SD_XMM_K1Z_XMM_XMMM64_ER for VFMADD132SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB132PS_XMM_K1Z_XMM_XMMM128 for VFMSUB132PS {
     decoder "EVEX_Vfmsub132ps_xmm_k1z_xmm_xmmm128b32";
@@ -2890,6 +3115,7 @@ form VFMSUB132PS_XMM_K1Z_XMM_XMMM128 for VFMSUB132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB132PS_YMM_K1Z_YMM_YMMM256 for VFMSUB132PS {
     decoder "EVEX_Vfmsub132ps_ymm_k1z_ymm_ymmm256b32";
@@ -2907,6 +3133,7 @@ form VFMSUB132PS_YMM_K1Z_YMM_YMMM256 for VFMSUB132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB132PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFMSUB132PS {
     decoder "EVEX_Vfmsub132ps_zmm_k1z_zmm_zmmm512b32_er";
@@ -2925,6 +3152,7 @@ form VFMSUB132PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFMSUB132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB132PD_XMM_K1Z_XMM_XMMM128 for VFMSUB132PD {
     decoder "EVEX_Vfmsub132pd_xmm_k1z_xmm_xmmm128b64";
@@ -2942,6 +3170,7 @@ form VFMSUB132PD_XMM_K1Z_XMM_XMMM128 for VFMSUB132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB132PD_YMM_K1Z_YMM_YMMM256 for VFMSUB132PD {
     decoder "EVEX_Vfmsub132pd_ymm_k1z_ymm_ymmm256b64";
@@ -2959,6 +3188,7 @@ form VFMSUB132PD_YMM_K1Z_YMM_YMMM256 for VFMSUB132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB132PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFMSUB132PD {
     decoder "EVEX_Vfmsub132pd_zmm_k1z_zmm_zmmm512b64_er";
@@ -2977,6 +3207,7 @@ form VFMSUB132PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFMSUB132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB132SS_XMM_K1Z_XMM_XMMM32_ER for VFMSUB132SS {
     decoder "EVEX_Vfmsub132ss_xmm_k1z_xmm_xmmm32_er";
@@ -2994,6 +3225,7 @@ form VFMSUB132SS_XMM_K1Z_XMM_XMMM32_ER for VFMSUB132SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB132SD_XMM_K1Z_XMM_XMMM64_ER for VFMSUB132SD {
     decoder "EVEX_Vfmsub132sd_xmm_k1z_xmm_xmmm64_er";
@@ -3011,6 +3243,7 @@ form VFMSUB132SD_XMM_K1Z_XMM_XMMM64_ER for VFMSUB132SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD132PS_XMM_K1Z_XMM_XMMM128 for VFNMADD132PS {
     decoder "EVEX_Vfnmadd132ps_xmm_k1z_xmm_xmmm128b32";
@@ -3028,6 +3261,7 @@ form VFNMADD132PS_XMM_K1Z_XMM_XMMM128 for VFNMADD132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD132PS_YMM_K1Z_YMM_YMMM256 for VFNMADD132PS {
     decoder "EVEX_Vfnmadd132ps_ymm_k1z_ymm_ymmm256b32";
@@ -3045,6 +3279,7 @@ form VFNMADD132PS_YMM_K1Z_YMM_YMMM256 for VFNMADD132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD132PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFNMADD132PS {
     decoder "EVEX_Vfnmadd132ps_zmm_k1z_zmm_zmmm512b32_er";
@@ -3063,6 +3298,7 @@ form VFNMADD132PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFNMADD132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD132PD_XMM_K1Z_XMM_XMMM128 for VFNMADD132PD {
     decoder "EVEX_Vfnmadd132pd_xmm_k1z_xmm_xmmm128b64";
@@ -3080,6 +3316,7 @@ form VFNMADD132PD_XMM_K1Z_XMM_XMMM128 for VFNMADD132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD132PD_YMM_K1Z_YMM_YMMM256 for VFNMADD132PD {
     decoder "EVEX_Vfnmadd132pd_ymm_k1z_ymm_ymmm256b64";
@@ -3097,6 +3334,7 @@ form VFNMADD132PD_YMM_K1Z_YMM_YMMM256 for VFNMADD132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD132PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFNMADD132PD {
     decoder "EVEX_Vfnmadd132pd_zmm_k1z_zmm_zmmm512b64_er";
@@ -3115,6 +3353,7 @@ form VFNMADD132PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFNMADD132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD132SS_XMM_K1Z_XMM_XMMM32_ER for VFNMADD132SS {
     decoder "EVEX_Vfnmadd132ss_xmm_k1z_xmm_xmmm32_er";
@@ -3132,6 +3371,7 @@ form VFNMADD132SS_XMM_K1Z_XMM_XMMM32_ER for VFNMADD132SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD132SD_XMM_K1Z_XMM_XMMM64_ER for VFNMADD132SD {
     decoder "EVEX_Vfnmadd132sd_xmm_k1z_xmm_xmmm64_er";
@@ -3149,6 +3389,7 @@ form VFNMADD132SD_XMM_K1Z_XMM_XMMM64_ER for VFNMADD132SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB132PS_XMM_K1Z_XMM_XMMM128 for VFNMSUB132PS {
     decoder "EVEX_Vfnmsub132ps_xmm_k1z_xmm_xmmm128b32";
@@ -3166,6 +3407,7 @@ form VFNMSUB132PS_XMM_K1Z_XMM_XMMM128 for VFNMSUB132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB132PS_YMM_K1Z_YMM_YMMM256 for VFNMSUB132PS {
     decoder "EVEX_Vfnmsub132ps_ymm_k1z_ymm_ymmm256b32";
@@ -3183,6 +3425,7 @@ form VFNMSUB132PS_YMM_K1Z_YMM_YMMM256 for VFNMSUB132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB132PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFNMSUB132PS {
     decoder "EVEX_Vfnmsub132ps_zmm_k1z_zmm_zmmm512b32_er";
@@ -3201,6 +3444,7 @@ form VFNMSUB132PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFNMSUB132PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB132PD_XMM_K1Z_XMM_XMMM128 for VFNMSUB132PD {
     decoder "EVEX_Vfnmsub132pd_xmm_k1z_xmm_xmmm128b64";
@@ -3218,6 +3462,7 @@ form VFNMSUB132PD_XMM_K1Z_XMM_XMMM128 for VFNMSUB132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB132PD_YMM_K1Z_YMM_YMMM256 for VFNMSUB132PD {
     decoder "EVEX_Vfnmsub132pd_ymm_k1z_ymm_ymmm256b64";
@@ -3235,6 +3480,7 @@ form VFNMSUB132PD_YMM_K1Z_YMM_YMMM256 for VFNMSUB132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB132PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFNMSUB132PD {
     decoder "EVEX_Vfnmsub132pd_zmm_k1z_zmm_zmmm512b64_er";
@@ -3253,6 +3499,7 @@ form VFNMSUB132PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFNMSUB132PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB132SS_XMM_K1Z_XMM_XMMM32_ER for VFNMSUB132SS {
     decoder "EVEX_Vfnmsub132ss_xmm_k1z_xmm_xmmm32_er";
@@ -3270,6 +3517,7 @@ form VFNMSUB132SS_XMM_K1Z_XMM_XMMM32_ER for VFNMSUB132SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB132SD_XMM_K1Z_XMM_XMMM64_ER for VFNMSUB132SD {
     decoder "EVEX_Vfnmsub132sd_xmm_k1z_xmm_xmmm64_er";
@@ -3287,6 +3535,7 @@ form VFNMSUB132SD_XMM_K1Z_XMM_XMMM64_ER for VFNMSUB132SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB213PS_XMM_K1Z_XMM_XMMM128 for VFMADDSUB213PS {
     decoder "EVEX_Vfmaddsub213ps_xmm_k1z_xmm_xmmm128b32";
@@ -3304,6 +3553,7 @@ form VFMADDSUB213PS_XMM_K1Z_XMM_XMMM128 for VFMADDSUB213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB213PS_YMM_K1Z_YMM_YMMM256 for VFMADDSUB213PS {
     decoder "EVEX_Vfmaddsub213ps_ymm_k1z_ymm_ymmm256b32";
@@ -3321,6 +3571,7 @@ form VFMADDSUB213PS_YMM_K1Z_YMM_YMMM256 for VFMADDSUB213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB213PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFMADDSUB213PS {
     decoder "EVEX_Vfmaddsub213ps_zmm_k1z_zmm_zmmm512b32_er";
@@ -3339,6 +3590,7 @@ form VFMADDSUB213PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFMADDSUB213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB213PD_XMM_K1Z_XMM_XMMM128 for VFMADDSUB213PD {
     decoder "EVEX_Vfmaddsub213pd_xmm_k1z_xmm_xmmm128b64";
@@ -3356,6 +3608,7 @@ form VFMADDSUB213PD_XMM_K1Z_XMM_XMMM128 for VFMADDSUB213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB213PD_YMM_K1Z_YMM_YMMM256 for VFMADDSUB213PD {
     decoder "EVEX_Vfmaddsub213pd_ymm_k1z_ymm_ymmm256b64";
@@ -3373,6 +3626,7 @@ form VFMADDSUB213PD_YMM_K1Z_YMM_YMMM256 for VFMADDSUB213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB213PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFMADDSUB213PD {
     decoder "EVEX_Vfmaddsub213pd_zmm_k1z_zmm_zmmm512b64_er";
@@ -3391,6 +3645,7 @@ form VFMADDSUB213PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFMADDSUB213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD213PS_XMM_K1Z_XMM_XMMM128 for VFMSUBADD213PS {
     decoder "EVEX_Vfmsubadd213ps_xmm_k1z_xmm_xmmm128b32";
@@ -3408,6 +3663,7 @@ form VFMSUBADD213PS_XMM_K1Z_XMM_XMMM128 for VFMSUBADD213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD213PS_YMM_K1Z_YMM_YMMM256 for VFMSUBADD213PS {
     decoder "EVEX_Vfmsubadd213ps_ymm_k1z_ymm_ymmm256b32";
@@ -3425,6 +3681,7 @@ form VFMSUBADD213PS_YMM_K1Z_YMM_YMMM256 for VFMSUBADD213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD213PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFMSUBADD213PS {
     decoder "EVEX_Vfmsubadd213ps_zmm_k1z_zmm_zmmm512b32_er";
@@ -3443,6 +3700,7 @@ form VFMSUBADD213PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFMSUBADD213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD213PD_XMM_K1Z_XMM_XMMM128 for VFMSUBADD213PD {
     decoder "EVEX_Vfmsubadd213pd_xmm_k1z_xmm_xmmm128b64";
@@ -3460,6 +3718,7 @@ form VFMSUBADD213PD_XMM_K1Z_XMM_XMMM128 for VFMSUBADD213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD213PD_YMM_K1Z_YMM_YMMM256 for VFMSUBADD213PD {
     decoder "EVEX_Vfmsubadd213pd_ymm_k1z_ymm_ymmm256b64";
@@ -3477,6 +3736,7 @@ form VFMSUBADD213PD_YMM_K1Z_YMM_YMMM256 for VFMSUBADD213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD213PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFMSUBADD213PD {
     decoder "EVEX_Vfmsubadd213pd_zmm_k1z_zmm_zmmm512b64_er";
@@ -3495,6 +3755,7 @@ form VFMSUBADD213PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFMSUBADD213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD213PS_XMM_K1Z_XMM_XMMM128 for VFMADD213PS {
     decoder "EVEX_Vfmadd213ps_xmm_k1z_xmm_xmmm128b32";
@@ -3512,6 +3773,7 @@ form VFMADD213PS_XMM_K1Z_XMM_XMMM128 for VFMADD213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD213PS_YMM_K1Z_YMM_YMMM256 for VFMADD213PS {
     decoder "EVEX_Vfmadd213ps_ymm_k1z_ymm_ymmm256b32";
@@ -3529,6 +3791,7 @@ form VFMADD213PS_YMM_K1Z_YMM_YMMM256 for VFMADD213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD213PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFMADD213PS {
     decoder "EVEX_Vfmadd213ps_zmm_k1z_zmm_zmmm512b32_er";
@@ -3547,6 +3810,7 @@ form VFMADD213PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFMADD213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD213PD_XMM_K1Z_XMM_XMMM128 for VFMADD213PD {
     decoder "EVEX_Vfmadd213pd_xmm_k1z_xmm_xmmm128b64";
@@ -3564,6 +3828,7 @@ form VFMADD213PD_XMM_K1Z_XMM_XMMM128 for VFMADD213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD213PD_YMM_K1Z_YMM_YMMM256 for VFMADD213PD {
     decoder "EVEX_Vfmadd213pd_ymm_k1z_ymm_ymmm256b64";
@@ -3581,6 +3846,7 @@ form VFMADD213PD_YMM_K1Z_YMM_YMMM256 for VFMADD213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD213PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFMADD213PD {
     decoder "EVEX_Vfmadd213pd_zmm_k1z_zmm_zmmm512b64_er";
@@ -3599,6 +3865,7 @@ form VFMADD213PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFMADD213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD213SS_XMM_K1Z_XMM_XMMM32_ER for VFMADD213SS {
     decoder "EVEX_Vfmadd213ss_xmm_k1z_xmm_xmmm32_er";
@@ -3616,6 +3883,7 @@ form VFMADD213SS_XMM_K1Z_XMM_XMMM32_ER for VFMADD213SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD213SD_XMM_K1Z_XMM_XMMM64_ER for VFMADD213SD {
     decoder "EVEX_Vfmadd213sd_xmm_k1z_xmm_xmmm64_er";
@@ -3633,6 +3901,7 @@ form VFMADD213SD_XMM_K1Z_XMM_XMMM64_ER for VFMADD213SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB213PS_XMM_K1Z_XMM_XMMM128 for VFMSUB213PS {
     decoder "EVEX_Vfmsub213ps_xmm_k1z_xmm_xmmm128b32";
@@ -3650,6 +3919,7 @@ form VFMSUB213PS_XMM_K1Z_XMM_XMMM128 for VFMSUB213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB213PS_YMM_K1Z_YMM_YMMM256 for VFMSUB213PS {
     decoder "EVEX_Vfmsub213ps_ymm_k1z_ymm_ymmm256b32";
@@ -3667,6 +3937,7 @@ form VFMSUB213PS_YMM_K1Z_YMM_YMMM256 for VFMSUB213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB213PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFMSUB213PS {
     decoder "EVEX_Vfmsub213ps_zmm_k1z_zmm_zmmm512b32_er";
@@ -3685,6 +3956,7 @@ form VFMSUB213PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFMSUB213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB213PD_XMM_K1Z_XMM_XMMM128 for VFMSUB213PD {
     decoder "EVEX_Vfmsub213pd_xmm_k1z_xmm_xmmm128b64";
@@ -3702,6 +3974,7 @@ form VFMSUB213PD_XMM_K1Z_XMM_XMMM128 for VFMSUB213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB213PD_YMM_K1Z_YMM_YMMM256 for VFMSUB213PD {
     decoder "EVEX_Vfmsub213pd_ymm_k1z_ymm_ymmm256b64";
@@ -3719,6 +3992,7 @@ form VFMSUB213PD_YMM_K1Z_YMM_YMMM256 for VFMSUB213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB213PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFMSUB213PD {
     decoder "EVEX_Vfmsub213pd_zmm_k1z_zmm_zmmm512b64_er";
@@ -3737,6 +4011,7 @@ form VFMSUB213PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFMSUB213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB213SS_XMM_K1Z_XMM_XMMM32_ER for VFMSUB213SS {
     decoder "EVEX_Vfmsub213ss_xmm_k1z_xmm_xmmm32_er";
@@ -3754,6 +4029,7 @@ form VFMSUB213SS_XMM_K1Z_XMM_XMMM32_ER for VFMSUB213SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB213SD_XMM_K1Z_XMM_XMMM64_ER for VFMSUB213SD {
     decoder "EVEX_Vfmsub213sd_xmm_k1z_xmm_xmmm64_er";
@@ -3771,6 +4047,7 @@ form VFMSUB213SD_XMM_K1Z_XMM_XMMM64_ER for VFMSUB213SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD213PS_XMM_K1Z_XMM_XMMM128 for VFNMADD213PS {
     decoder "EVEX_Vfnmadd213ps_xmm_k1z_xmm_xmmm128b32";
@@ -3788,6 +4065,7 @@ form VFNMADD213PS_XMM_K1Z_XMM_XMMM128 for VFNMADD213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD213PS_YMM_K1Z_YMM_YMMM256 for VFNMADD213PS {
     decoder "EVEX_Vfnmadd213ps_ymm_k1z_ymm_ymmm256b32";
@@ -3805,6 +4083,7 @@ form VFNMADD213PS_YMM_K1Z_YMM_YMMM256 for VFNMADD213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD213PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFNMADD213PS {
     decoder "EVEX_Vfnmadd213ps_zmm_k1z_zmm_zmmm512b32_er";
@@ -3823,6 +4102,7 @@ form VFNMADD213PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFNMADD213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD213PD_XMM_K1Z_XMM_XMMM128 for VFNMADD213PD {
     decoder "EVEX_Vfnmadd213pd_xmm_k1z_xmm_xmmm128b64";
@@ -3840,6 +4120,7 @@ form VFNMADD213PD_XMM_K1Z_XMM_XMMM128 for VFNMADD213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD213PD_YMM_K1Z_YMM_YMMM256 for VFNMADD213PD {
     decoder "EVEX_Vfnmadd213pd_ymm_k1z_ymm_ymmm256b64";
@@ -3857,6 +4138,7 @@ form VFNMADD213PD_YMM_K1Z_YMM_YMMM256 for VFNMADD213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD213PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFNMADD213PD {
     decoder "EVEX_Vfnmadd213pd_zmm_k1z_zmm_zmmm512b64_er";
@@ -3875,6 +4157,7 @@ form VFNMADD213PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFNMADD213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD213SS_XMM_K1Z_XMM_XMMM32_ER for VFNMADD213SS {
     decoder "EVEX_Vfnmadd213ss_xmm_k1z_xmm_xmmm32_er";
@@ -3892,6 +4175,7 @@ form VFNMADD213SS_XMM_K1Z_XMM_XMMM32_ER for VFNMADD213SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD213SD_XMM_K1Z_XMM_XMMM64_ER for VFNMADD213SD {
     decoder "EVEX_Vfnmadd213sd_xmm_k1z_xmm_xmmm64_er";
@@ -3909,6 +4193,7 @@ form VFNMADD213SD_XMM_K1Z_XMM_XMMM64_ER for VFNMADD213SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB213PS_XMM_K1Z_XMM_XMMM128 for VFNMSUB213PS {
     decoder "EVEX_Vfnmsub213ps_xmm_k1z_xmm_xmmm128b32";
@@ -3926,6 +4211,7 @@ form VFNMSUB213PS_XMM_K1Z_XMM_XMMM128 for VFNMSUB213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB213PS_YMM_K1Z_YMM_YMMM256 for VFNMSUB213PS {
     decoder "EVEX_Vfnmsub213ps_ymm_k1z_ymm_ymmm256b32";
@@ -3943,6 +4229,7 @@ form VFNMSUB213PS_YMM_K1Z_YMM_YMMM256 for VFNMSUB213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB213PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFNMSUB213PS {
     decoder "EVEX_Vfnmsub213ps_zmm_k1z_zmm_zmmm512b32_er";
@@ -3961,6 +4248,7 @@ form VFNMSUB213PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFNMSUB213PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB213PD_XMM_K1Z_XMM_XMMM128 for VFNMSUB213PD {
     decoder "EVEX_Vfnmsub213pd_xmm_k1z_xmm_xmmm128b64";
@@ -3978,6 +4266,7 @@ form VFNMSUB213PD_XMM_K1Z_XMM_XMMM128 for VFNMSUB213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB213PD_YMM_K1Z_YMM_YMMM256 for VFNMSUB213PD {
     decoder "EVEX_Vfnmsub213pd_ymm_k1z_ymm_ymmm256b64";
@@ -3995,6 +4284,7 @@ form VFNMSUB213PD_YMM_K1Z_YMM_YMMM256 for VFNMSUB213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB213PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFNMSUB213PD {
     decoder "EVEX_Vfnmsub213pd_zmm_k1z_zmm_zmmm512b64_er";
@@ -4013,6 +4303,7 @@ form VFNMSUB213PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFNMSUB213PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB213SS_XMM_K1Z_XMM_XMMM32_ER for VFNMSUB213SS {
     decoder "EVEX_Vfnmsub213ss_xmm_k1z_xmm_xmmm32_er";
@@ -4030,6 +4321,7 @@ form VFNMSUB213SS_XMM_K1Z_XMM_XMMM32_ER for VFNMSUB213SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB213SD_XMM_K1Z_XMM_XMMM64_ER for VFNMSUB213SD {
     decoder "EVEX_Vfnmsub213sd_xmm_k1z_xmm_xmmm64_er";
@@ -4047,6 +4339,7 @@ form VFNMSUB213SD_XMM_K1Z_XMM_XMMM64_ER for VFNMSUB213SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB231PS_XMM_K1Z_XMM_XMMM128 for VFMADDSUB231PS {
     decoder "EVEX_Vfmaddsub231ps_xmm_k1z_xmm_xmmm128b32";
@@ -4064,6 +4357,7 @@ form VFMADDSUB231PS_XMM_K1Z_XMM_XMMM128 for VFMADDSUB231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB231PS_YMM_K1Z_YMM_YMMM256 for VFMADDSUB231PS {
     decoder "EVEX_Vfmaddsub231ps_ymm_k1z_ymm_ymmm256b32";
@@ -4081,6 +4375,7 @@ form VFMADDSUB231PS_YMM_K1Z_YMM_YMMM256 for VFMADDSUB231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB231PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFMADDSUB231PS {
     decoder "EVEX_Vfmaddsub231ps_zmm_k1z_zmm_zmmm512b32_er";
@@ -4099,6 +4394,7 @@ form VFMADDSUB231PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFMADDSUB231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB231PD_XMM_K1Z_XMM_XMMM128 for VFMADDSUB231PD {
     decoder "EVEX_Vfmaddsub231pd_xmm_k1z_xmm_xmmm128b64";
@@ -4116,6 +4412,7 @@ form VFMADDSUB231PD_XMM_K1Z_XMM_XMMM128 for VFMADDSUB231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB231PD_YMM_K1Z_YMM_YMMM256 for VFMADDSUB231PD {
     decoder "EVEX_Vfmaddsub231pd_ymm_k1z_ymm_ymmm256b64";
@@ -4133,6 +4430,7 @@ form VFMADDSUB231PD_YMM_K1Z_YMM_YMMM256 for VFMADDSUB231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADDSUB231PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFMADDSUB231PD {
     decoder "EVEX_Vfmaddsub231pd_zmm_k1z_zmm_zmmm512b64_er";
@@ -4151,6 +4449,7 @@ form VFMADDSUB231PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFMADDSUB231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD231PS_XMM_K1Z_XMM_XMMM128 for VFMSUBADD231PS {
     decoder "EVEX_Vfmsubadd231ps_xmm_k1z_xmm_xmmm128b32";
@@ -4168,6 +4467,7 @@ form VFMSUBADD231PS_XMM_K1Z_XMM_XMMM128 for VFMSUBADD231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD231PS_YMM_K1Z_YMM_YMMM256 for VFMSUBADD231PS {
     decoder "EVEX_Vfmsubadd231ps_ymm_k1z_ymm_ymmm256b32";
@@ -4185,6 +4485,7 @@ form VFMSUBADD231PS_YMM_K1Z_YMM_YMMM256 for VFMSUBADD231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD231PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFMSUBADD231PS {
     decoder "EVEX_Vfmsubadd231ps_zmm_k1z_zmm_zmmm512b32_er";
@@ -4203,6 +4504,7 @@ form VFMSUBADD231PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFMSUBADD231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD231PD_XMM_K1Z_XMM_XMMM128 for VFMSUBADD231PD {
     decoder "EVEX_Vfmsubadd231pd_xmm_k1z_xmm_xmmm128b64";
@@ -4220,6 +4522,7 @@ form VFMSUBADD231PD_XMM_K1Z_XMM_XMMM128 for VFMSUBADD231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD231PD_YMM_K1Z_YMM_YMMM256 for VFMSUBADD231PD {
     decoder "EVEX_Vfmsubadd231pd_ymm_k1z_ymm_ymmm256b64";
@@ -4237,6 +4540,7 @@ form VFMSUBADD231PD_YMM_K1Z_YMM_YMMM256 for VFMSUBADD231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUBADD231PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFMSUBADD231PD {
     decoder "EVEX_Vfmsubadd231pd_zmm_k1z_zmm_zmmm512b64_er";
@@ -4255,6 +4559,7 @@ form VFMSUBADD231PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFMSUBADD231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD231PS_XMM_K1Z_XMM_XMMM128 for VFMADD231PS {
     decoder "EVEX_Vfmadd231ps_xmm_k1z_xmm_xmmm128b32";
@@ -4272,6 +4577,7 @@ form VFMADD231PS_XMM_K1Z_XMM_XMMM128 for VFMADD231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD231PS_YMM_K1Z_YMM_YMMM256 for VFMADD231PS {
     decoder "EVEX_Vfmadd231ps_ymm_k1z_ymm_ymmm256b32";
@@ -4289,6 +4595,7 @@ form VFMADD231PS_YMM_K1Z_YMM_YMMM256 for VFMADD231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD231PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFMADD231PS {
     decoder "EVEX_Vfmadd231ps_zmm_k1z_zmm_zmmm512b32_er";
@@ -4307,6 +4614,7 @@ form VFMADD231PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFMADD231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD231PD_XMM_K1Z_XMM_XMMM128 for VFMADD231PD {
     decoder "EVEX_Vfmadd231pd_xmm_k1z_xmm_xmmm128b64";
@@ -4324,6 +4632,7 @@ form VFMADD231PD_XMM_K1Z_XMM_XMMM128 for VFMADD231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD231PD_YMM_K1Z_YMM_YMMM256 for VFMADD231PD {
     decoder "EVEX_Vfmadd231pd_ymm_k1z_ymm_ymmm256b64";
@@ -4341,6 +4650,7 @@ form VFMADD231PD_YMM_K1Z_YMM_YMMM256 for VFMADD231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD231PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFMADD231PD {
     decoder "EVEX_Vfmadd231pd_zmm_k1z_zmm_zmmm512b64_er";
@@ -4359,6 +4669,7 @@ form VFMADD231PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFMADD231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD231SS_XMM_K1Z_XMM_XMMM32_ER for VFMADD231SS {
     decoder "EVEX_Vfmadd231ss_xmm_k1z_xmm_xmmm32_er";
@@ -4376,6 +4687,7 @@ form VFMADD231SS_XMM_K1Z_XMM_XMMM32_ER for VFMADD231SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMADD231SD_XMM_K1Z_XMM_XMMM64_ER for VFMADD231SD {
     decoder "EVEX_Vfmadd231sd_xmm_k1z_xmm_xmmm64_er";
@@ -4393,6 +4705,7 @@ form VFMADD231SD_XMM_K1Z_XMM_XMMM64_ER for VFMADD231SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB231PS_XMM_K1Z_XMM_XMMM128 for VFMSUB231PS {
     decoder "EVEX_Vfmsub231ps_xmm_k1z_xmm_xmmm128b32";
@@ -4410,6 +4723,7 @@ form VFMSUB231PS_XMM_K1Z_XMM_XMMM128 for VFMSUB231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB231PS_YMM_K1Z_YMM_YMMM256 for VFMSUB231PS {
     decoder "EVEX_Vfmsub231ps_ymm_k1z_ymm_ymmm256b32";
@@ -4427,6 +4741,7 @@ form VFMSUB231PS_YMM_K1Z_YMM_YMMM256 for VFMSUB231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB231PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFMSUB231PS {
     decoder "EVEX_Vfmsub231ps_zmm_k1z_zmm_zmmm512b32_er";
@@ -4445,6 +4760,7 @@ form VFMSUB231PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFMSUB231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB231PD_XMM_K1Z_XMM_XMMM128 for VFMSUB231PD {
     decoder "EVEX_Vfmsub231pd_xmm_k1z_xmm_xmmm128b64";
@@ -4462,6 +4778,7 @@ form VFMSUB231PD_XMM_K1Z_XMM_XMMM128 for VFMSUB231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB231PD_YMM_K1Z_YMM_YMMM256 for VFMSUB231PD {
     decoder "EVEX_Vfmsub231pd_ymm_k1z_ymm_ymmm256b64";
@@ -4479,6 +4796,7 @@ form VFMSUB231PD_YMM_K1Z_YMM_YMMM256 for VFMSUB231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB231PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFMSUB231PD {
     decoder "EVEX_Vfmsub231pd_zmm_k1z_zmm_zmmm512b64_er";
@@ -4497,6 +4815,7 @@ form VFMSUB231PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFMSUB231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB231SS_XMM_K1Z_XMM_XMMM32_ER for VFMSUB231SS {
     decoder "EVEX_Vfmsub231ss_xmm_k1z_xmm_xmmm32_er";
@@ -4514,6 +4833,7 @@ form VFMSUB231SS_XMM_K1Z_XMM_XMMM32_ER for VFMSUB231SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFMSUB231SD_XMM_K1Z_XMM_XMMM64_ER for VFMSUB231SD {
     decoder "EVEX_Vfmsub231sd_xmm_k1z_xmm_xmmm64_er";
@@ -4531,6 +4851,7 @@ form VFMSUB231SD_XMM_K1Z_XMM_XMMM64_ER for VFMSUB231SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD231PS_XMM_K1Z_XMM_XMMM128 for VFNMADD231PS {
     decoder "EVEX_Vfnmadd231ps_xmm_k1z_xmm_xmmm128b32";
@@ -4548,6 +4869,7 @@ form VFNMADD231PS_XMM_K1Z_XMM_XMMM128 for VFNMADD231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD231PS_YMM_K1Z_YMM_YMMM256 for VFNMADD231PS {
     decoder "EVEX_Vfnmadd231ps_ymm_k1z_ymm_ymmm256b32";
@@ -4565,6 +4887,7 @@ form VFNMADD231PS_YMM_K1Z_YMM_YMMM256 for VFNMADD231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD231PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFNMADD231PS {
     decoder "EVEX_Vfnmadd231ps_zmm_k1z_zmm_zmmm512b32_er";
@@ -4583,6 +4906,7 @@ form VFNMADD231PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFNMADD231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD231PD_XMM_K1Z_XMM_XMMM128 for VFNMADD231PD {
     decoder "EVEX_Vfnmadd231pd_xmm_k1z_xmm_xmmm128b64";
@@ -4600,6 +4924,7 @@ form VFNMADD231PD_XMM_K1Z_XMM_XMMM128 for VFNMADD231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD231PD_YMM_K1Z_YMM_YMMM256 for VFNMADD231PD {
     decoder "EVEX_Vfnmadd231pd_ymm_k1z_ymm_ymmm256b64";
@@ -4617,6 +4942,7 @@ form VFNMADD231PD_YMM_K1Z_YMM_YMMM256 for VFNMADD231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD231PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFNMADD231PD {
     decoder "EVEX_Vfnmadd231pd_zmm_k1z_zmm_zmmm512b64_er";
@@ -4635,6 +4961,7 @@ form VFNMADD231PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFNMADD231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD231SS_XMM_K1Z_XMM_XMMM32_ER for VFNMADD231SS {
     decoder "EVEX_Vfnmadd231ss_xmm_k1z_xmm_xmmm32_er";
@@ -4652,6 +4979,7 @@ form VFNMADD231SS_XMM_K1Z_XMM_XMMM32_ER for VFNMADD231SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMADD231SD_XMM_K1Z_XMM_XMMM64_ER for VFNMADD231SD {
     decoder "EVEX_Vfnmadd231sd_xmm_k1z_xmm_xmmm64_er";
@@ -4669,6 +4997,7 @@ form VFNMADD231SD_XMM_K1Z_XMM_XMMM64_ER for VFNMADD231SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB231PS_XMM_K1Z_XMM_XMMM128 for VFNMSUB231PS {
     decoder "EVEX_Vfnmsub231ps_xmm_k1z_xmm_xmmm128b32";
@@ -4686,6 +5015,7 @@ form VFNMSUB231PS_XMM_K1Z_XMM_XMMM128 for VFNMSUB231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB231PS_YMM_K1Z_YMM_YMMM256 for VFNMSUB231PS {
     decoder "EVEX_Vfnmsub231ps_ymm_k1z_ymm_ymmm256b32";
@@ -4703,6 +5033,7 @@ form VFNMSUB231PS_YMM_K1Z_YMM_YMMM256 for VFNMSUB231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB231PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFNMSUB231PS {
     decoder "EVEX_Vfnmsub231ps_zmm_k1z_zmm_zmmm512b32_er";
@@ -4721,6 +5052,7 @@ form VFNMSUB231PS_ZMM_K1Z_ZMM_ZMMM512_ER for VFNMSUB231PS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB231PD_XMM_K1Z_XMM_XMMM128 for VFNMSUB231PD {
     decoder "EVEX_Vfnmsub231pd_xmm_k1z_xmm_xmmm128b64";
@@ -4738,6 +5070,7 @@ form VFNMSUB231PD_XMM_K1Z_XMM_XMMM128 for VFNMSUB231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB231PD_YMM_K1Z_YMM_YMMM256 for VFNMSUB231PD {
     decoder "EVEX_Vfnmsub231pd_ymm_k1z_ymm_ymmm256b64";
@@ -4755,6 +5088,7 @@ form VFNMSUB231PD_YMM_K1Z_YMM_YMMM256 for VFNMSUB231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB231PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFNMSUB231PD {
     decoder "EVEX_Vfnmsub231pd_zmm_k1z_zmm_zmmm512b64_er";
@@ -4773,6 +5107,7 @@ form VFNMSUB231PD_ZMM_K1Z_ZMM_ZMMM512_ER for VFNMSUB231PD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB231SS_XMM_K1Z_XMM_XMMM32_ER for VFNMSUB231SS {
     decoder "EVEX_Vfnmsub231ss_xmm_k1z_xmm_xmmm32_er";
@@ -4790,6 +5125,7 @@ form VFNMSUB231SS_XMM_K1Z_XMM_XMMM32_ER for VFNMSUB231SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFNMSUB231SD_XMM_K1Z_XMM_XMMM64_ER for VFNMSUB231SD {
     decoder "EVEX_Vfnmsub231sd_xmm_k1z_xmm_xmmm64_er";
@@ -4807,4 +5143,5 @@ form VFNMSUB231SD_XMM_K1Z_XMM_XMMM64_ER for VFNMSUB231SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }

@@ -1,10 +1,8 @@
 //! Structural and generated-module parity for the AVX/AVX-512 FP special
-//! family.  The arithmetic of GETEXP/SCALEF/GETMANT/REDUCE/RANGE/RNDSCALE/
-//! FIXUPIMM/FPCLASS and the legacy RCP/RSQRT estimates remains an explicitly
-//! typed opaque intrinsic, while the operand, mask, immediate, and scalar lane
-//! plumbing is verified against the native helper shapes. VRCP14/VRSQRT14 are
-//! exact programs (Intel's reference implementation); archsem-ref
-//! `x86_approximation_reference.rs` checks their values.
+//! family. The legacy RCP/RSQRT estimates retain typed opaque intrinsics;
+//! SCALEF, FIXUPIMM, and the other routes express their numeric operations
+//! and exception behavior in the DSL. The VRCP14/VRSQRT14 value checks live in
+//! archsem-ref's `x86_approximation_reference.rs`.
 
 use std::path::PathBuf;
 
@@ -126,57 +124,6 @@ fn contains(ops: &[MicroOpRef<'_>], predicate: &dyn Fn(&MicroOpRef<'_>) -> bool)
     })
 }
 
-/// The `has_embedded_rounding` split of a SCALEF route: the `{er}` arm's
-/// opaque (fed by `const embedded_rounding`) and the MXCSR arm's opaque.
-fn embedded_rounding_split<'a>(
-    ops: &'a [MicroOpRef<'a>],
-) -> (&'a MicroOpRef<'a>, &'a MicroOpRef<'a>) {
-    let (then, els) = ops
-        .iter()
-        .find_map(|op| match op {
-            MicroOpRef::StaticIf {
-                pred: BuildPred::HasEmbeddedRounding,
-                then,
-                els,
-            } => Some((*then, *els)),
-            _ => None,
-        })
-        .expect("SCALEF routes split on has_embedded_rounding");
-    assert!(then.iter().any(|op| matches!(
-        op,
-        MicroOpRef::Const {
-            val: ImmExprRef::EmbeddedRounding,
-            ..
-        }
-    )));
-    (opaque(then), opaque(els))
-}
-
-/// The `suppresses_all_exceptions` split of a GETEXP/GETMANT/REDUCE/RANGE/
-/// RNDSCALE/FIXUPIMM route: the `{sae}` arm's opaque and the signalling arm's.
-fn sae_split<'a>(ops: &'a [MicroOpRef<'a>]) -> (&'a MicroOpRef<'a>, &'a MicroOpRef<'a>) {
-    let (then, els) = ops
-        .iter()
-        .find_map(|op| match op {
-            MicroOpRef::StaticIf {
-                pred: BuildPred::SuppressAllExceptions,
-                then,
-                els,
-            } => Some((*then, *els)),
-            _ => None,
-        })
-        .expect("exception-raising routes split on suppresses_all_exceptions");
-    (opaque(then), opaque(els))
-}
-
-/// The signalling primitive on the `else` arm and its `.sae` sibling on the
-/// `{sae}` arm.
-fn assert_sae_split(ops: &[MicroOpRef<'_>], identity: &str) {
-    let (suppressed, signalling) = sae_split(ops);
-    assert_opaque(signalling, identity, false);
-    assert_opaque(suppressed, &format!("{identity}.sae"), false);
-}
-
 /// The intrinsics whose SDM page lists a non-empty "SIMD Floating-Point
 /// Exceptions" section, and which therefore set sticky MXCSR status bits.
 ///
@@ -186,25 +133,11 @@ fn assert_sae_split(ops: &[MicroOpRef<'_>], identity: &str) {
 /// `Write`/`Undefined`/`ConservativeClobber`, so a read alone leaves MXCSR
 /// reported preserved across an instruction that modifies it.
 ///
-/// Everything else in this module raises none — verified per instruction:
-/// vfpclass{ps,pd} reads "SIMD Floating-Point Exceptions: None.", as do the
-/// legacy rcp/rsqrt approximations. The split is pinned here so a descriptor
-/// cannot drift back.
+/// The legacy RCP/RSQRT approximations are the opaque primitives that raise
+/// no SIMD floating-point exceptions.
 const RAISES_SIMD_FP_EXCEPTIONS: &[&str] = &[
-    "x86.vgetexpps",
-    "x86.vgetexppd",
     "x86.vscalefps",
     "x86.vscalefpd",
-    "x86.vgetmantps",
-    "x86.vgetmantpd",
-    "x86.vreduceps",
-    "x86.vreducepd",
-    "x86.vrangeps",
-    "x86.vrangepd",
-    "x86.vrndscaleps",
-    "x86.vrndscalepd",
-    "x86.vrndscaless",
-    "x86.vrndscalesd",
     "x86.vfixupimmps",
     "x86.vfixupimmpd",
     "x86.vfixupimmss",
@@ -321,10 +254,8 @@ fn assert_opaque(op: &MicroOpRef<'_>, identity: &str, implementation_defined: bo
              reported preserved across it"
         );
     } else if identity.ends_with(".er") || identity.ends_with(".sae") {
-        // The SCALEF `{er}` primitives round by their RC input and, `{er}`
-        // implying SAE, set no status, but DAZ/FTZ still apply. The `{sae}`
-        // primitives likewise set no status but still honour DAZ (and, for
-        // REDUCE/RNDSCALE with imm8[2] = 1, MXCSR.RC).
+        // SCALEF `{er}` uses its RC input and retains DAZ/FTZ control.
+        // FIXUPIMM `{sae}` keeps its DAZ dependence.
         assert!(
             mxcsr
                 .iter()
@@ -332,7 +263,7 @@ fn assert_opaque(op: &MicroOpRef<'_>, identity: &str, implementation_defined: bo
             "{identity} is DAZ/FTZ-conditional, so it must declare the MXCSR read"
         );
     } else {
-        // The legacy approximations and VFPCLASS: rcpps.pdf states the denormal
+        // For the legacy approximations, rcpps.pdf states the denormal
         // and tiny-result flushes unconditionally, never mentions DAZ, and says
         // the instruction "is not affected by the rounding control bits in the
         // MXCSR register". There is no dependence to declare.
@@ -364,7 +295,7 @@ fn checked_in_module_is_reproducible_from_asem() {
 }
 
 #[test]
-fn all_special_routes_preserve_native_shape_and_opaque_contracts() {
+fn all_special_routes_preserve_native_shape_and_exact_contracts() {
     let unit = architectura_lang::compile_with_loader(
         "avx512_fp_special.asem",
         &source(),
@@ -376,252 +307,147 @@ fn all_special_routes_preserve_native_shape_and_opaque_contracts() {
     )
     .unwrap_or_else(|diagnostics| panic!("Asem source must compile: {}", diagnostics.render()));
 
-    // GETEXP reads the write mask for its predicate input: one slot more.
-    for (name, identity) in [
-        ("VGETEXPPS", "x86.vgetexpps"),
-        ("VGETEXPPD", "x86.vgetexppd"),
-    ] {
+    for name in ["VSCALEFPS", "VSCALEFPD"] {
         let program = route(&unit, name);
-        assert_eq!(program.program.slot_count(), 4, "{name} slots");
+        let ops = program.program.ops();
+        assert!(has_broadcast_branch(ops), "{name} broadcast");
+        assert!(has_masked_write(ops), "{name} mask write");
+        assert!(has_mask_read(ops), "{name} mask read");
         assert!(
-            has_broadcast_branch(program.program.ops()),
-            "{name} broadcast"
+            !contains(ops, &|op| matches!(op, MicroOpRef::OpaqueIntrinsic { .. })),
+            "{name} exact"
         );
-        assert_eq!(program.program.ops().len(), 4, "{name} op count");
-        assert!(has_masked_write(program.program.ops()), "{name} mask write");
-        assert_sae_split(program.program.ops(), identity);
     }
 
-    // SCALEF: `{er}` routes to the `.er` primitive, which takes the encoded RC
-    // as a third (`rounding_control`) input.
-    for (name, identity, elem_bits, _log2_lanes) in [
-        ("VSCALEFPS", "x86.vscalefps", 32, 5),
-        ("VSCALEFPD", "x86.vscalefpd", 64, 6),
-    ] {
+    for name in ["VFIXUPIMMPS", "VFIXUPIMMPD"] {
         let program = route(&unit, name);
-        assert_eq!(program.program.slot_count(), 6, "{name} slots");
-        assert!(
-            has_broadcast_branch(program.program.ops()),
-            "{name} broadcast"
-        );
-        assert_eq!(program.program.ops().len(), 5, "{name} op count");
-        assert!(has_masked_write(program.program.ops()), "{name} mask write");
-        let (embedded, dynamic) = embedded_rounding_split(program.program.ops());
-        assert_opaque(dynamic, identity, false);
-        assert_opaque(embedded, &format!("{identity}.er"), false);
-        let _ = elem_bits;
-    }
-
-    for (name, identity, elem_bits, _log2_lanes) in [
-        ("VGETMANTPS", "x86.vgetmantps", 32, 5),
-        ("VGETMANTPD", "x86.vgetmantpd", 64, 6),
-        ("VREDUCEPS", "x86.vreduceps", 32, 5),
-        ("VREDUCEPD", "x86.vreducepd", 64, 6),
-        ("VRNDSCALEPS", "x86.vrndscaleps", 32, 5),
-        ("VRNDSCALEPD", "x86.vrndscalepd", 64, 6),
-    ] {
-        let program = route(&unit, name);
-        assert_eq!(program.program.slot_count(), 5, "{name} slots");
-        assert!(
-            has_broadcast_branch(program.program.ops()),
-            "{name} broadcast"
-        );
-        assert_eq!(program.program.ops().len(), 5, "{name} op count");
-        assert!(has_masked_write(program.program.ops()), "{name} mask write");
-        assert!(program.program.ops().iter().any(|op| matches!(
-            op,
-            MicroOpRef::Const {
-                val: ImmExprRef::ImmOfOperand(2),
-                ..
-            }
-        )));
-        assert_sae_split(program.program.ops(), identity);
-        let _ = elem_bits;
-    }
-
-    for (name, identity, elem_bits, _log2_lanes) in [
-        ("VRANGEPS", "x86.vrangeps", 32, 5),
-        ("VRANGEPD", "x86.vrangepd", 64, 6),
-    ] {
-        let program = route(&unit, name);
-        assert_eq!(program.program.slot_count(), 6, "{name} slots");
-        assert!(
-            has_broadcast_branch(program.program.ops()),
-            "{name} broadcast"
-        );
-        assert_eq!(program.program.ops().len(), 6, "{name} op count");
-        assert!(has_masked_write(program.program.ops()), "{name} mask write");
-        assert!(program.program.ops().iter().any(|op| matches!(
+        let ops = program.program.ops();
+        assert!(has_broadcast_branch(ops), "{name} broadcast");
+        assert!(has_masked_write(ops), "{name} mask write");
+        assert!(has_mask_read(ops), "{name} mask read");
+        assert!(ops.iter().any(|op| matches!(
             op,
             MicroOpRef::Const {
                 val: ImmExprRef::ImmOfOperand(3),
                 ..
             }
         )));
-        assert_sae_split(program.program.ops(), identity);
-        let _ = elem_bits;
+        assert!(
+            !contains(ops, &|op| matches!(op, MicroOpRef::OpaqueIntrinsic { .. })),
+            "{name} exact"
+        );
     }
 
-    // VFIXUPIMM carries one more binding and op than VRANGE: `FIXUPIMM(DEST,
-    // SRC1, SRC2, imm8)` returns DEST unchanged for token response 0, so DEST is
-    // a data input to the opaque and has to be read explicitly.
-    for (name, identity, elem_bits, _log2_lanes) in [
-        ("VFIXUPIMMPS", "x86.vfixupimmps", 32, 5),
-        ("VFIXUPIMMPD", "x86.vfixupimmpd", 64, 6),
-    ] {
+    for name in ["VFPCLASSPS", "VFPCLASSPD", "VFPCLASSSS", "VFPCLASSSD"] {
         let program = route(&unit, name);
-        assert_eq!(program.program.slot_count(), 7, "{name} slots");
+        let ops = program.program.ops();
+        assert!(has_mask_read(ops), "{name} mask read");
+        assert!(has_write(ops), "{name} mask destination");
+        assert!(contains(ops, &|op| matches!(
+            op,
+            MicroOpRef::ReadReg { .. }
+        )));
         assert!(
-            has_broadcast_branch(program.program.ops()),
-            "{name} broadcast"
+            !contains(ops, &|op| matches!(op, MicroOpRef::OpaqueIntrinsic { .. })),
+            "{name} exact"
         );
-        assert_eq!(program.program.ops().len(), 7, "{name} op count");
-        assert!(has_masked_write(program.program.ops()), "{name} mask write");
-        assert!(program.program.ops().iter().any(|op| matches!(
+        if name.ends_with("PS") || name.ends_with("PD") {
+            assert!(has_broadcast_branch(ops), "{name} broadcast");
+        } else {
+            assert!(has_guarded_memory_branch(ops), "{name} guarded load");
+        }
+    }
+
+    for name in ["VSCALEFSS", "VSCALEFSD"] {
+        let program = route(&unit, name);
+        let ops = program.program.ops();
+        assert!(has_mask_zeroing_branch(ops), "{name} merge/zero");
+        assert!(has_guarded_memory_branch(ops), "{name} guarded load");
+        assert!(
+            !contains(ops, &|op| matches!(op, MicroOpRef::OpaqueIntrinsic { .. })),
+            "{name} exact"
+        );
+    }
+
+    for name in ["VFIXUPIMMSS", "VFIXUPIMMSD"] {
+        let program = route(&unit, name);
+        let ops = program.program.ops();
+        assert!(has_mask_zeroing_branch(ops), "{name} merge/zero");
+        assert!(has_guarded_memory_branch(ops), "{name} guarded load");
+        assert!(ops.iter().any(|op| matches!(
             op,
             MicroOpRef::Const {
                 val: ImmExprRef::ImmOfOperand(3),
                 ..
             }
         )));
-        assert_sae_split(program.program.ops(), identity);
-        let _ = elem_bits;
+        assert!(
+            !contains(ops, &|op| matches!(op, MicroOpRef::OpaqueIntrinsic { .. })),
+            "{name} exact"
+        );
     }
 
-    for (name, identity, elem_bits, _log2_lanes) in [
-        ("VFPCLASSPS", "x86.vfpclassps", 32, 5),
-        ("VFPCLASSPD", "x86.vfpclasspd", 64, 6),
-    ] {
-        // Two ops and one slot more than the raw classification: the mask
-        // destination is zeroing-only, so the result is ANDed with the k1 write
-        // mask before it is written. The `read vector operand` broadcast scalar
-        // has its own slot, so the count is five.
-        let program = route(&unit, name);
-        assert_eq!(program.program.slot_count(), 5, "{name} slots");
-        assert!(
-            has_broadcast_branch(program.program.ops()),
-            "{name} broadcast"
-        );
-        assert_eq!(program.program.ops().len(), 7, "{name} op count");
-        assert!(has_write(program.program.ops()), "{name} mask destination");
-        assert_opaque(opaque(program.program.ops()), identity, false);
-        let _ = elem_bits;
-    }
-
-    for (name, identity) in [
-        ("VGETEXPSS", "x86.vgetexpps"),
-        ("VGETEXPSD", "x86.vgetexppd"),
+    for (name, immediate_operand) in [
+        ("VGETEXPPS", None),
+        ("VGETEXPPD", None),
+        ("VGETEXPSS", None),
+        ("VGETEXPSD", None),
+        ("VGETMANTPS", Some(2)),
+        ("VGETMANTPD", Some(2)),
+        ("VGETMANTSS", Some(3)),
+        ("VGETMANTSD", Some(3)),
+        ("VRANGEPS", Some(3)),
+        ("VRANGEPD", Some(3)),
+        ("VRANGESS", Some(3)),
+        ("VRANGESD", Some(3)),
+        ("VREDUCEPS", Some(2)),
+        ("VREDUCEPD", Some(2)),
+        ("VREDUCESS", Some(3)),
+        ("VREDUCESD", Some(3)),
+        ("VRNDSCALEPS", Some(2)),
+        ("VRNDSCALEPD", Some(2)),
+        ("VRNDSCALESS", Some(3)),
+        ("VRNDSCALESD", Some(3)),
     ] {
         let program = route(&unit, name);
-        // The destination is read only on the merge-masking arm, and the
-        // unmasked arm snapshots the computed element: two ops more, and the
-        // compiler's dense numbering needs fewer slots.
-        assert_eq!(program.program.slot_count(), 14, "{name} slots");
-        assert_eq!(program.program.ops().len(), 12, "{name} op count");
-        assert!(has_mask_read(program.program.ops()), "{name} mask read");
+        let ops = program.program.ops();
+        assert!(has_mask_read(ops), "{name} mask read");
         assert!(
-            has_mask_zeroing_branch(program.program.ops()),
-            "{name} merge/zero"
+            !contains(ops, &|op| matches!(op, MicroOpRef::OpaqueIntrinsic { .. })),
+            "{name} exact"
         );
         assert!(
-            has_guarded_memory_branch(program.program.ops()),
-            "{name} guarded load"
+            contains(ops, &|op| matches!(
+                op,
+                MicroOpRef::StaticIf {
+                    pred: BuildPred::SuppressAllExceptions,
+                    then,
+                    els,
+                    ..
+                } if !contains(then, &|op| matches!(op, MicroOpRef::Commit))
+                    && contains(els, &|op| matches!(op, MicroOpRef::Commit))
+            )),
+            "{name} MXCSR completion gated by SAE"
         );
-        assert_sae_split(program.program.ops(), identity);
-    }
-
-    for (name, identity, _elem_bits) in [
-        ("VSCALEFSS", "x86.vscalefps", 32),
-        ("VSCALEFSD", "x86.vscalefpd", 64),
-    ] {
-        let program = route(&unit, name);
-        assert_eq!(program.program.slot_count(), 16, "{name} slots");
-        assert_eq!(program.program.ops().len(), 13, "{name} op count");
-        assert!(
-            has_mask_zeroing_branch(program.program.ops()),
-            "{name} merge/zero"
-        );
-        assert!(
-            has_guarded_memory_branch(program.program.ops()),
-            "{name} guarded load"
-        );
-        let (embedded, dynamic) = embedded_rounding_split(program.program.ops());
-        assert_opaque(dynamic, identity, false);
-        assert_opaque(embedded, &format!("{identity}.er"), false);
-    }
-
-    for (name, identity, operand) in [
-        ("VGETMANTSS", "x86.vgetmantps", 3),
-        ("VGETMANTSD", "x86.vgetmantpd", 3),
-        ("VREDUCESS", "x86.vreduceps", 3),
-        ("VREDUCESD", "x86.vreducepd", 3),
-        ("VRNDSCALESS", "x86.vrndscaless", 3),
-        ("VRNDSCALESD", "x86.vrndscalesd", 3),
-    ] {
-        let program = route(&unit, name);
-        assert_eq!(program.program.slot_count(), 15, "{name} slots");
-        assert_eq!(program.program.ops().len(), 13, "{name} op count");
-        assert!(
-            has_mask_zeroing_branch(program.program.ops()),
-            "{name} merge/zero"
-        );
-        assert!(
-            has_guarded_memory_branch(program.program.ops()),
-            "{name} guarded load"
-        );
-        assert!(program.program.ops().iter().any(|op| matches!(
-            op,
-            MicroOpRef::Const {
-                val: ImmExprRef::ImmOfOperand(actual),
-                ..
-            } if *actual == operand
-        )));
-        assert_sae_split(program.program.ops(), identity);
-    }
-
-    for (name, identity, slots, op_count) in [
-        ("VRANGESS", "x86.vrangeps", 16, 14),
-        ("VRANGESD", "x86.vrangepd", 16, 14),
-        // Scalar VFIXUPIMM reads DEST lane 0 as a fourth opaque input, since
-        // token response 0 returns DEST unchanged for an active lane.
-        ("VFIXUPIMMSS", "x86.vfixupimmss", 17, 13),
-        ("VFIXUPIMMSD", "x86.vfixupimmsd", 17, 13),
-    ] {
-        let program = route(&unit, name);
-        assert_eq!(program.program.slot_count(), slots, "{name} slots");
-        assert_eq!(program.program.ops().len(), op_count, "{name} op count");
-        assert!(
-            has_mask_zeroing_branch(program.program.ops()),
-            "{name} merge/zero"
-        );
-        assert!(
-            has_guarded_memory_branch(program.program.ops()),
-            "{name} guarded load"
-        );
-        assert!(program.program.ops().iter().any(|op| matches!(
-            op,
-            MicroOpRef::Const {
-                val: ImmExprRef::ImmOfOperand(3),
-                ..
-            }
-        )));
-        assert_sae_split(program.program.ops(), identity);
-    }
-
-    for (name, identity, elem_bits) in [
-        ("VFPCLASSSS", "x86.vfpclassps", 32),
-        ("VFPCLASSSD", "x86.vfpclasspd", 64),
-    ] {
-        let program = route(&unit, name);
-        assert_eq!(program.program.slot_count(), 13, "{name} slots");
-        assert_eq!(program.program.ops().len(), 13, "{name} op count");
-        assert!(has_mask_read(program.program.ops()), "{name} mask read");
-        assert!(
-            has_guarded_memory_branch(program.program.ops()),
-            "{name} guarded load"
-        );
-        assert_opaque(opaque(program.program.ops()), identity, false);
-        let _ = elem_bits;
+        if let Some(operand) = immediate_operand {
+            assert!(
+                contains(ops, &|op| matches!(
+                    op,
+                    MicroOpRef::Const {
+                        val: ImmExprRef::ImmOfOperand(actual),
+                        ..
+                    } if *actual == operand
+                )),
+                "{name} immediate operand {operand}"
+            );
+        }
+        if name.ends_with("PS") || name.ends_with("PD") {
+            assert!(has_broadcast_branch(ops), "{name} broadcast");
+            assert!(has_masked_write(ops), "{name} mask write");
+        } else {
+            assert!(has_mask_zeroing_branch(ops), "{name} merge/zero");
+            assert!(has_guarded_memory_branch(ops), "{name} guarded load");
+        }
     }
 
     for (name, identity) in [

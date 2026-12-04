@@ -28,7 +28,8 @@ choice SYSENTER_IA32E_SUPPORTED = implementation_defined scope machine_profile k
 // BSF / BSR 32-bit destination in 64-bit mode on zero source: 1 preserves R64[63:32]; 0 zero-extends R32.
 choice BIT_SCAN_ZERO_PRESERVES_UPPER32 = implementation_defined scope machine_profile key 8710 : bits<1>;
 
-// CMPXCHG r32, r32 in 64-bit mode on comparison failure: 1 zero-extends EAX into RAX[63:32] anyway; 0 only writes RAX on mismatch/accumulator.
+// CMPXCHG r32, r32 in 64-bit mode on mismatch: 1 also rewrites the explicit
+// destination with zero-extension; 0 writes only the accumulator.
 choice CMPXCHG32_FAIL_WRITES_RAX = implementation_defined scope machine_profile key 8711 : bits<1>;
 
 // SYSCALL in IA-32e mode: 1 clears RFLAGS.RF before saving to R11 or on transition; 0 preserves RF in saved image.
@@ -77,8 +78,12 @@ choice FXSAVE_RESERVED = implementation_defined scope machine_profile key 8909 :
 // FXRSTOR64 FDP canonicalization: 1 sign-extends FDP from FPU_POINTER_BITS; 0 restores all 64 bits.
 choice FDP_RESTORE_CANONICAL = implementation_defined scope machine_profile key 8910 : bits<1>;
 
-// EMMS/FEMMS X87_TOP behavior: 1 resets TOP to 0 (Intel); 0 preserves TOP (AMD).
+// EMMS/FEMMS X87_TOP: 1 clears TOP (Intel Coffee Lake); 0 preserves it (QEMU TCG).
 choice EMMS_RESETS_TOP = implementation_defined scope machine_profile key 8911 : bits<1>;
+
+// Effective AMD fast-FXSR path for this execution (CPL 0 and EFER.FFXSR set).
+// The state-image programs use this input only in 64-bit submode.
+choice FXSR_FAST_XMM_SUPPRESS = environment scope instruction_execution key 8912 : bits<1>;
 
 // Cyrix EMMI PAVEB byte signedness: 1 signed average (pre-v1.3 M2); 0 unsigned average.
 choice EMMI_PAVEB_SIGNED = implementation_defined scope machine_profile key 9000 : bits<1>;
@@ -99,6 +104,26 @@ choice KNC_SCATTER_SUBSET = unspecified scope instruction_execution key 9193 : b
 
 // KNC gather/scatter prefetch subset mask.
 choice KNC_PREFETCH_SUBSET = unspecified scope instruction_execution key 9194 : bits<16>;
+
+// ─────────────────────────── SSE / AVX Memory (9200–9249) ───────────────────────────
+
+// MASKMOVDQU/VMASKMOVDQU: 1 checks write permission for the full destination
+// before any byte stores; 0 checks write permission only for enabled stores.
+choice MASKMOVDQU_PROBE_FULL_DESTINATION = implementation_defined scope instruction_execution key 9200 : bits<1>;
+
+// VEX gather: 1 expands mask signs to full elements before any access;
+// 0 retains the original bits in unvisited active elements on a fault.
+choice VEX_GATHER_NORMALIZES_MASK = implementation_defined scope instruction_execution key 9201 : bits<1>;
+
+// Explicit EVEX broadcasts: 0 uses element suppression per Intel SDM E6,
+// 1 reads the whole tuple if any lane is active (observed in Bochs), and
+// 2 uses the unsuppressed reads specified for certain forms in AMD APM 26568.
+choice EVEX_BROADCAST_MEMORY_POLICY = implementation_defined scope instruction_execution key 9202 values(0, 1, 2) : bits<2>;
+
+// Emulator compatibility only; no native AMD/Intel split is established.
+// For FTZ under SAE, 0 treats underflow as masked (Intel SDM Vol. 1 §15.6.4).
+// 1 retains the original MXCSR.UM when computing the result (Bochs 3.1).
+choice SAE_FTZ_USES_MXCSR_UM = implementation_defined scope instruction_execution key 9203 : bits<1>;
 
 // ───────────────────── System, UINTR & Vendor Crypto (9250–9399) ─────────────────────
 

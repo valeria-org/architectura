@@ -1,1005 +1,19 @@
 language asem 1.0;
 module x86.avx512_fp_special;
 import "registers.asem";
+import "mxcsr.asem";
 
-// MXCSR discipline in this module, split three ways by what each PDF's
-// "SIMD Floating-Point Exceptions" section actually says.
+// VGETEXP, VGETMANT, VRANGE, VREDUCE, VRNDSCALE and VSCALEF compute
+// their results and active-lane exception flags in the DSL. Undecorated
+// forms publish MXCSR before delivering a fault. SAE suppresses both
+// status updates and SIMD faults, and VSCALEF may also take embedded RC.
+// VFIXUPIMM reports IE/ZE in MXCSR with a masked response, under the
+// immediate's control. VFPCLASS reads DAZ and never signals a SIMD fault.
 //
-//  1. The eighteen that raise exceptions — GETEXP, SCALEF, GETMANT, REDUCE,
-//     RANGE, RNDSCALE and FIXUPIMM — declare `conservative_clobber` on MXCSR
-//     and `faults: unknown`.  They read RC/DAZ/FTZ *and* set sticky status
-//     bits, and only a clobber makes the second half sound: `derive_preserved`
-//     (archsem-ir) subtracts an interval only for `Write`, `Undefined` or
-//     `ConservativeClobber`, so a bare `read` leaves MXCSR reported *preserved*
-//     across an instruction that modifies it.  `faults: none` is likewise an
-//     assertion, not an absence — `unknown` is the honest spelling.
-//  2. VRCP14/VRSQRT14 raise none ("SIMD Floating-Point Exceptions: None.") and
-//     are no longer opaque: they are exact programs (see "VRCP14 / VRSQRT14"
-//     below) that read MXCSR.DAZ, and for VRCP14 MXCSR.FTZ, directly.
-//  3. The legacy RCPPS/RSQRTPS/RCPSS/RSQRTSS approximations raise none *and*
-//     have no MXCSR dependence at all: their PDFs state the flushes
-//     unconditionally, never mention DAZ, and say the instruction "is not
-//     affected by the rounding control bits in the MXCSR register". They stay
-//     opaque: the SDM bounds their error (|rel. err| <= 1.5 * 2^-12) without
-//     citing a bit-exact reference, and vendors return different bits (AMD's
-//     and Intel's RCPPS tables differ), so their results are implementation-
-//     defined.
-//
-// EVEX reg-reg forms with EVEX.b=1 ({er}/{sae}) suppress exception signalling,
-// and SPE on VRNDSCALE/VREDUCE suppresses Precision only. The signalling
-// descriptors above cover the memory and undecorated register forms; the
-// decorated register forms call separate primitives instead:
-//  - SCALEF's `{er}`: the encoded RC replaces MXCSR.RC, so the `{er}` path
-//    calls a `*_er` primitive that takes that RC as a `rounding_control` input,
-//    reads MXCSR only for DAZ/FTZ, and — as `{er}` implies SAE — sets no sticky
-//    status and raises nothing.
-//  - GETEXP, GETMANT, REDUCE, RANGE, RNDSCALE and FIXUPIMM `{sae}`: a `*_sae`
-//    primitive with no sticky-status write and `faults: none`. It keeps the
-//    MXCSR read: DAZ still applies under SAE, and REDUCE/RNDSCALE with
-//    imm8[2] = 1 still round by MXCSR.RC.
-//
-// Each signalling descriptor takes the write mask as its last input, with role
-// `predicate`: bit j enables element j. An element the write mask disables is
-// not computed (`IF k1[j] OR *no writemask* THEN … ELSE …`), so the primitive
-// raises nothing and sets no MXCSR flag for it; without the predicate the
-// primitive could not know which elements to leave unevaluated. Packed forms
-// pass the whole 64-bit mask; scalar forms pass it too (only bit 0 is read).
-// A form without `{k}` reads an all-ones write mask.
-
-// AVX/AVX-512 floating-point special operations.  The opaque primitive keeps
-// the operation-specific arithmetic, exception behavior, and implementation
-// profile explicit while the surrounding Asem retains operand widths, EVEX
-// masking, scalar merge/zero rules, immediate control fields, and memory
-// fault suppression.
-
-opaque intrinsic vgetexpps {
-    identity: "x86.vgetexpps";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, predicate);
-    outputs: (value defined);
-    // Reads RC/DAZ/FTZ and sets sticky status bits; the clobber is what keeps
-    // `derive_preserved` from reporting MXCSR untouched (a `read` never subtracts).
-    registers: (register(MXCSR) : bits<32> conservative_clobber);
-    memory: none;
-    // Invalid, Denormal.
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external, faults, fp_status);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_fault_detail, missing_flag_detail);
-    };
-}
-
-// `{sae}` register form of `vgetexpps`: see the module header.
-opaque intrinsic vgetexpps_sae {
-    identity: "x86.vgetexpps.sae";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: ();
-    outputs: (value defined);
-    registers: (register(MXCSR) : bits<32> read);
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
-}
-
-opaque intrinsic vgetexppd {
-    identity: "x86.vgetexppd";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, predicate);
-    outputs: (value defined);
-    // Reads RC/DAZ/FTZ and sets sticky status bits; the clobber is what keeps
-    // `derive_preserved` from reporting MXCSR untouched (a `read` never subtracts).
-    registers: (register(MXCSR) : bits<32> conservative_clobber);
-    memory: none;
-    // Invalid, Denormal.
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external, faults, fp_status);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_fault_detail, missing_flag_detail);
-    };
-}
-
-// `{sae}` register form of `vgetexppd`: see the module header.
-opaque intrinsic vgetexppd_sae {
-    identity: "x86.vgetexppd.sae";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: ();
-    outputs: (value defined);
-    registers: (register(MXCSR) : bits<32> read);
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
-}
-
-opaque intrinsic vscalefps {
-    identity: "x86.vscalefps";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, predicate);
-    outputs: (value defined);
-    // Reads RC/DAZ/FTZ and sets sticky status bits; the clobber is what keeps
-    // `derive_preserved` from reporting MXCSR untouched (a `read` never subtracts).
-    registers: (register(MXCSR) : bits<32> conservative_clobber);
-    memory: none;
-    // Overflow, Underflow, Invalid, Precision, Denormal.
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external, faults, fp_status);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_fault_detail, missing_flag_detail);
-    };
-}
-
-// VSCALEFPS/VSCALEFSS `{er}`: rounds by the EVEX.RC selector input
-// (`embedded_rounding`: 0 RN, 1 RD, 2 RU, 3 RZ) instead of MXCSR.RC, and,
-// because `{er}` implies SAE, reports no exception and leaves the sticky status
-// bits alone. DAZ/FTZ still come from MXCSR, hence the bare read.
-opaque intrinsic vscalefps_er {
-    identity: "x86.vscalefps.er";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, rounding_control);
-    outputs: (value defined);
-    registers: (register(MXCSR) : bits<32> read);
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
-}
-
-opaque intrinsic vscalefpd {
-    identity: "x86.vscalefpd";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, predicate);
-    outputs: (value defined);
-    // Reads RC/DAZ/FTZ and sets sticky status bits; the clobber is what keeps
-    // `derive_preserved` from reporting MXCSR untouched (a `read` never subtracts).
-    registers: (register(MXCSR) : bits<32> conservative_clobber);
-    memory: none;
-    // Overflow, Underflow, Invalid, Precision, Denormal.
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external, faults, fp_status);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_fault_detail, missing_flag_detail);
-    };
-}
-
-// VSCALEFPD/VSCALEFSD `{er}`: see `vscalefps_er`.
-opaque intrinsic vscalefpd_er {
-    identity: "x86.vscalefpd.er";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, rounding_control);
-    outputs: (value defined);
-    registers: (register(MXCSR) : bits<32> read);
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
-}
-
-opaque intrinsic vgetmantps {
-    identity: "x86.vgetmantps";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, predicate);
-    outputs: (value defined);
-    // Reads RC/DAZ/FTZ and sets sticky status bits; the clobber is what keeps
-    // `derive_preserved` from reporting MXCSR untouched (a `read` never subtracts).
-    registers: (register(MXCSR) : bits<32> conservative_clobber);
-    memory: none;
-    // Denormal, Invalid.
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external, faults, fp_status);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_fault_detail, missing_flag_detail);
-    };
-}
-
-// `{sae}` register form of `vgetmantps`: see the module header.
-opaque intrinsic vgetmantps_sae {
-    identity: "x86.vgetmantps.sae";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: ();
-    outputs: (value defined);
-    registers: (register(MXCSR) : bits<32> read);
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
-}
-
-opaque intrinsic vgetmantpd {
-    identity: "x86.vgetmantpd";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, predicate);
-    outputs: (value defined);
-    // Reads RC/DAZ/FTZ and sets sticky status bits; the clobber is what keeps
-    // `derive_preserved` from reporting MXCSR untouched (a `read` never subtracts).
-    registers: (register(MXCSR) : bits<32> conservative_clobber);
-    memory: none;
-    // Denormal, Invalid.
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external, faults, fp_status);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_fault_detail, missing_flag_detail);
-    };
-}
-
-// `{sae}` register form of `vgetmantpd`: see the module header.
-opaque intrinsic vgetmantpd_sae {
-    identity: "x86.vgetmantpd.sae";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: ();
-    outputs: (value defined);
-    registers: (register(MXCSR) : bits<32> read);
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
-}
-
-opaque intrinsic vreduceps {
-    identity: "x86.vreduceps";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, predicate);
-    outputs: (value defined);
-    // Reads RC/DAZ/FTZ and sets sticky status bits; the clobber is what keeps
-    // `derive_preserved` from reporting MXCSR untouched (a `read` never subtracts).
-    registers: (register(MXCSR) : bits<32> conservative_clobber);
-    memory: none;
-    // Invalid, Precision.
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external, faults, fp_status);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_fault_detail, missing_flag_detail);
-    };
-}
-
-// `{sae}` register form of `vreduceps`: see the module header.
-opaque intrinsic vreduceps_sae {
-    identity: "x86.vreduceps.sae";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: ();
-    outputs: (value defined);
-    registers: (register(MXCSR) : bits<32> read);
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
-}
-
-opaque intrinsic vreducepd {
-    identity: "x86.vreducepd";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, predicate);
-    outputs: (value defined);
-    // Reads RC/DAZ/FTZ and sets sticky status bits; the clobber is what keeps
-    // `derive_preserved` from reporting MXCSR untouched (a `read` never subtracts).
-    registers: (register(MXCSR) : bits<32> conservative_clobber);
-    memory: none;
-    // Invalid, Precision.
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external, faults, fp_status);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_fault_detail, missing_flag_detail);
-    };
-}
-
-// `{sae}` register form of `vreducepd`: see the module header.
-opaque intrinsic vreducepd_sae {
-    identity: "x86.vreducepd.sae";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: ();
-    outputs: (value defined);
-    registers: (register(MXCSR) : bits<32> read);
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
-}
-
-opaque intrinsic vrangeps {
-    identity: "x86.vrangeps";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, value, predicate);
-    outputs: (value defined);
-    // Reads RC/DAZ/FTZ and sets sticky status bits; the clobber is what keeps
-    // `derive_preserved` from reporting MXCSR untouched (a `read` never subtracts).
-    registers: (register(MXCSR) : bits<32> conservative_clobber);
-    memory: none;
-    // Invalid, Denormal.
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external, faults, fp_status);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_fault_detail, missing_flag_detail);
-    };
-}
-
-// `{sae}` register form of `vrangeps`: see the module header.
-opaque intrinsic vrangeps_sae {
-    identity: "x86.vrangeps.sae";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: ();
-    outputs: (value defined);
-    registers: (register(MXCSR) : bits<32> read);
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
-}
-
-opaque intrinsic vrangepd {
-    identity: "x86.vrangepd";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, value, predicate);
-    outputs: (value defined);
-    // Reads RC/DAZ/FTZ and sets sticky status bits; the clobber is what keeps
-    // `derive_preserved` from reporting MXCSR untouched (a `read` never subtracts).
-    registers: (register(MXCSR) : bits<32> conservative_clobber);
-    memory: none;
-    // Invalid, Denormal.
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external, faults, fp_status);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_fault_detail, missing_flag_detail);
-    };
-}
-
-// `{sae}` register form of `vrangepd`: see the module header.
-opaque intrinsic vrangepd_sae {
-    identity: "x86.vrangepd.sae";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: ();
-    outputs: (value defined);
-    registers: (register(MXCSR) : bits<32> read);
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
-}
-
-opaque intrinsic vfpclassps {
-    identity: "x86.vfpclassps";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: ();
-    outputs: (value defined);
-    registers: ();
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
-}
-
-opaque intrinsic vfpclasspd {
-    identity: "x86.vfpclasspd";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: ();
-    outputs: (value defined);
-    registers: ();
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
-}
-
-opaque intrinsic vrndscaleps {
-    identity: "x86.vrndscaleps";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, predicate);
-    outputs: (value defined);
-    // Reads RC/DAZ/FTZ and sets sticky status bits; the clobber is what keeps
-    // `derive_preserved` from reporting MXCSR untouched (a `read` never subtracts).
-    registers: (register(MXCSR) : bits<32> conservative_clobber);
-    memory: none;
-    // Invalid, Precision.
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external, faults, fp_status);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_fault_detail, missing_flag_detail);
-    };
-}
-
-// `{sae}` register form of `vrndscaleps`: see the module header.
-opaque intrinsic vrndscaleps_sae {
-    identity: "x86.vrndscaleps.sae";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: ();
-    outputs: (value defined);
-    registers: (register(MXCSR) : bits<32> read);
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
-}
-
-opaque intrinsic vrndscalepd {
-    identity: "x86.vrndscalepd";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, predicate);
-    outputs: (value defined);
-    // Reads RC/DAZ/FTZ and sets sticky status bits; the clobber is what keeps
-    // `derive_preserved` from reporting MXCSR untouched (a `read` never subtracts).
-    registers: (register(MXCSR) : bits<32> conservative_clobber);
-    memory: none;
-    // Invalid, Precision.
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external, faults, fp_status);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_fault_detail, missing_flag_detail);
-    };
-}
-
-// `{sae}` register form of `vrndscalepd`: see the module header.
-opaque intrinsic vrndscalepd_sae {
-    identity: "x86.vrndscalepd.sae";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: ();
-    outputs: (value defined);
-    registers: (register(MXCSR) : bits<32> read);
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
-}
-
-opaque intrinsic vfixupimmps {
-    identity: "x86.vfixupimmps";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, value, value, predicate);
-    outputs: (value defined);
-    // Reads RC/DAZ/FTZ and sets sticky status bits; the clobber is what keeps
-    // `derive_preserved` from reporting MXCSR untouched (a `read` never subtracts).
-    registers: (register(MXCSR) : bits<32> conservative_clobber);
-    memory: none;
-    // Zero, Invalid.
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external, faults, fp_status);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_fault_detail, missing_flag_detail);
-    };
-}
-
-// `{sae}` register form of `vfixupimmps`: see the module header.
-opaque intrinsic vfixupimmps_sae {
-    identity: "x86.vfixupimmps.sae";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, value, value);
-    outputs: (value defined);
-    registers: (register(MXCSR) : bits<32> read);
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
-}
-
-opaque intrinsic vfixupimmpd {
-    identity: "x86.vfixupimmpd";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, value, value, predicate);
-    outputs: (value defined);
-    // Reads RC/DAZ/FTZ and sets sticky status bits; the clobber is what keeps
-    // `derive_preserved` from reporting MXCSR untouched (a `read` never subtracts).
-    registers: (register(MXCSR) : bits<32> conservative_clobber);
-    memory: none;
-    // Zero, Invalid.
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external, faults, fp_status);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_fault_detail, missing_flag_detail);
-    };
-}
-
-// `{sae}` register form of `vfixupimmpd`: see the module header.
-opaque intrinsic vfixupimmpd_sae {
-    identity: "x86.vfixupimmpd.sae";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, value, value);
-    outputs: (value defined);
-    registers: (register(MXCSR) : bits<32> read);
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
-}
-
-opaque intrinsic vrndscaless {
-    identity: "x86.vrndscaless";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, predicate);
-    outputs: (value defined);
-    // Reads RC/DAZ/FTZ and sets sticky status bits; the clobber is what keeps
-    // `derive_preserved` from reporting MXCSR untouched (a `read` never subtracts).
-    registers: (register(MXCSR) : bits<32> conservative_clobber);
-    memory: none;
-    // Invalid, Precision.
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external, faults, fp_status);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_fault_detail, missing_flag_detail);
-    };
-}
-
-// `{sae}` register form of `vrndscaless`: see the module header.
-opaque intrinsic vrndscaless_sae {
-    identity: "x86.vrndscaless.sae";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: ();
-    outputs: (value defined);
-    registers: (register(MXCSR) : bits<32> read);
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
-}
-
-opaque intrinsic vrndscalesd {
-    identity: "x86.vrndscalesd";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, predicate);
-    outputs: (value defined);
-    // Reads RC/DAZ/FTZ and sets sticky status bits; the clobber is what keeps
-    // `derive_preserved` from reporting MXCSR untouched (a `read` never subtracts).
-    registers: (register(MXCSR) : bits<32> conservative_clobber);
-    memory: none;
-    // Invalid, Precision.
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external, faults, fp_status);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_fault_detail, missing_flag_detail);
-    };
-}
-
-// `{sae}` register form of `vrndscalesd`: see the module header.
-opaque intrinsic vrndscalesd_sae {
-    identity: "x86.vrndscalesd.sae";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: ();
-    outputs: (value defined);
-    registers: (register(MXCSR) : bits<32> read);
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
-}
-
-opaque intrinsic vfixupimmss {
-    identity: "x86.vfixupimmss";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, value, value, predicate);
-    outputs: (value defined);
-    // Reads RC/DAZ/FTZ and sets sticky status bits; the clobber is what keeps
-    // `derive_preserved` from reporting MXCSR untouched (a `read` never subtracts).
-    registers: (register(MXCSR) : bits<32> conservative_clobber);
-    memory: none;
-    // Zero, Invalid.
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external, faults, fp_status);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_fault_detail, missing_flag_detail);
-    };
-}
-
-// `{sae}` register form of `vfixupimmss`: see the module header.
-opaque intrinsic vfixupimmss_sae {
-    identity: "x86.vfixupimmss.sae";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, value, value);
-    outputs: (value defined);
-    registers: (register(MXCSR) : bits<32> read);
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
-}
-
-opaque intrinsic vfixupimmsd {
-    identity: "x86.vfixupimmsd";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, value, value, predicate);
-    outputs: (value defined);
-    // Reads RC/DAZ/FTZ and sets sticky status bits; the clobber is what keeps
-    // `derive_preserved` from reporting MXCSR untouched (a `read` never subtracts).
-    registers: (register(MXCSR) : bits<32> conservative_clobber);
-    memory: none;
-    // Zero, Invalid.
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external, faults, fp_status);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_fault_detail, missing_flag_detail);
-    };
-}
-
-// `{sae}` register form of `vfixupimmsd`: see the module header.
-opaque intrinsic vfixupimmsd_sae {
-    identity: "x86.vfixupimmsd.sae";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, value, value);
-    outputs: (value defined);
-    registers: (register(MXCSR) : bits<32> read);
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
-}
+// VRCP14 and VRSQRT14 use the Intel reference coefficient tables and
+// explicit DAZ handling. VRCP14 also reads FTZ. Legacy and VEX RCP/RSQRT
+// estimates use vendor-specific approximations with a documented error
+// bound. Those four primitive results are opaque, with no MXCSR effects.
 
 opaque intrinsic rcpps {
     identity: "x86.rcpps";
@@ -1381,220 +395,818 @@ template packed_vrsqrt14(elem_bits: width, log2_lanes: width, mant_bits: width, 
     finish fallthrough;
 }
 
-template packed_vgetexpps(elem_bits: width, log2_lanes: width) {
-    let source = read vector operand 1 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
-    static if suppresses_all_exceptions {
-        opaque (result) = vgetexpps_sae(source) : bits<operand_width(0)>;
+// Intel SDM Vol. 2C, VGETEXP and VGETMANT, and AMD APM Vol. 4.
+// Normalize a subnormal by moving its highest fraction bit to the hidden
+// bit. Its biased exponent becomes 1 minus the number of shifts.
+fragment getexp_mant_lane(source: value, immediate: value, daz_on: value) -> (computed, raised) {
+    let zero = const 0 : bits<elem_bits>;
+    let one = const 1 : bits<elem_bits>;
+    let bias = const exponent_bias : bits<elem_bits>;
+    let sign_bit = const shl(1, sub(elem_bits, 1)) : bits<elem_bits>;
+    let sign = binop and(source, sign_bit) : bits<elem_bits>;
+    let magnitude = binop andnot(source, sign_bit) : bits<elem_bits>;
+    let infinity = const shl(mask(sub(sub(elem_bits, 1), fraction_bits)), fraction_bits) : bits<elem_bits>;
+    let fraction_width = const fraction_bits : bits<elem_bits>;
+    let fraction_mask = const mask(fraction_bits) : bits<elem_bits>;
+    let quiet_bit = const shl(1, sub(fraction_bits, 1)) : bits<elem_bits>;
+    let fraction = binop and(magnitude, fraction_mask) : bits<elem_bits>;
+    let biased = binop lshr(magnitude, fraction_width) : bits<elem_bits>;
+    let tiny = cmp eq(biased, zero);
+    let exact_zero = cmp eq(magnitude, zero);
+    let flushed = binop and(tiny, daz_on) : bits<1>;
+    let is_zero = binop or(exact_zero, flushed) : bits<1>;
+    let denormal = binop andnot(tiny, is_zero) : bits<1>;
+    let is_infinite = cmp eq(magnitude, infinity);
+    let is_nan = cmp ugt(magnitude, infinity);
+    let quiet = binop and(fraction, quiet_bit) : bits<elem_bits>;
+    let quiet = cmp ne(quiet, zero);
+    let snan = binop andnot(is_nan, quiet) : bits<1>;
+    let qnan = binop or(source, quiet_bit) : bits<elem_bits>;
+    let leading = unop clz(fraction) : bits<elem_bits>;
+    let exponent_width = const sub(sub(elem_bits, 1), fraction_bits) : bits<elem_bits>;
+    let shifts = binop sub(leading, exponent_width) : bits<elem_bits>;
+    let subnormal_exponent = binop sub(one, shifts) : bits<elem_bits>;
+    let normalized_exponent = select(denormal, subnormal_exponent, biased);
+    let unbiased_exponent = binop sub(normalized_exponent, bias) : bits<elem_bits>;
+
+    static if get_mantissa {
+        let fraction_shifted = binop shl(fraction, shifts) : bits<elem_bits>;
+        let fraction_shifted = binop and(fraction_shifted, fraction_mask) : bits<elem_bits>;
+        let normalized_fraction = select(denormal, fraction_shifted, fraction);
+        let fraction_high = binop and(normalized_fraction, quiet_bit) : bits<elem_bits>;
+        let fraction_high = cmp ne(fraction_high, zero);
+        let odd_exponent = trunc(unbiased_exponent) : bits<1>;
+
+        // Interval 1 halves the mantissa for odd exponents. Interval 3
+        // halves it at 1.5 to keep the result in [0.75, 1.5).
+        let interval = trunc(immediate) : bits<2>;
+        let parity_interval = const 1 : bits<2>;
+        let half_interval = const 2 : bits<2>;
+        let three_quarters_interval = const 3 : bits<2>;
+        let parity_interval = cmp eq(interval, parity_interval);
+        let half_interval = cmp eq(interval, half_interval);
+        let three_quarters_interval = cmp eq(interval, three_quarters_interval);
+        let parity_half = binop and(parity_interval, odd_exponent) : bits<1>;
+        let fraction_half = binop and(three_quarters_interval, fraction_high) : bits<1>;
+        let half = binop or(half_interval, parity_half) : bits<1>;
+        let half = binop or(half, fraction_half) : bits<1>;
+        let half_value = zext(half) : bits<elem_bits>;
+        let output_exponent = binop sub(bias, half_value) : bits<elem_bits>;
+        let output_exponent = binop shl(output_exponent, fraction_width) : bits<elem_bits>;
+        let mantissa = binop or(output_exponent, normalized_fraction) : bits<elem_bits>;
+
+        let sign_clear_mask = const 4 : bits<8>;
+        let negative_invalid_mask = const 8 : bits<8>;
+        let zero_byte = const 0 : bits<8>;
+        let force_positive = binop and(immediate, sign_clear_mask) : bits<8>;
+        let force_positive = cmp ne(force_positive, zero_byte);
+        let reject_negative = binop and(immediate, negative_invalid_mask) : bits<8>;
+        let reject_negative = cmp ne(reject_negative, zero_byte);
+        let negative = cmp ne(sign, zero);
+        let negative_invalid = binop and(negative, reject_negative) : bits<1>;
+        let skips_sign_check = binop or(is_zero, is_nan) : bits<1>;
+        let negative_invalid = binop andnot(negative_invalid, skips_sign_check) : bits<1>;
+        let output_sign = select(force_positive, zero, sign);
+        let unit = const shl(exponent_bias, fraction_bits) : bits<elem_bits>;
+        let zero_or_infinite = binop or(is_zero, is_infinite) : bits<1>;
+        let selected = select(zero_or_infinite, unit, mantissa);
+        let signed_result = binop or(output_sign, selected) : bits<elem_bits>;
+        let indefinite = binop or(sign_bit, infinity) : bits<elem_bits>;
+        let indefinite = binop or(indefinite, quiet_bit) : bits<elem_bits>;
+        let numeric = select(negative_invalid, indefinite, signed_result);
+        let invalid = binop or(snan, negative_invalid) : bits<1>;
+        // A rejected negative operand raises Invalid before normalization.
+        let denormal = binop andnot(denormal, negative_invalid) : bits<1>;
     } else {
-        let write_mask = read write_mask : bits<64>;
-        opaque (result) = vgetexpps(source, write_mask) : bits<operand_width(0)>;
+        // Every possible exponent is exactly representable in the lane type.
+        let finite_exponent = int_to_fp signed(unbiased_exponent) : bits<elem_bits>;
+        let negative_infinity = binop or(sign_bit, infinity) : bits<elem_bits>;
+        let nonzero_result = select(is_infinite, infinity, finite_exponent);
+        let numeric = select(is_zero, negative_infinity, nonzero_result);
+        let invalid = snapshot(snan) : bits<1>;
     }
+    let computed = select(is_nan, qnan, numeric);
+    let invalid = zext(invalid) : bits<32>;
+    let denormal_bit = const 32 : bits<32>;
+    let no_status = const 0 : bits<32>;
+    let denormal_status = select(denormal, denormal_bit, no_status);
+    let raised = binop or(invalid, denormal_status) : bits<32>;
+}
+
+template packed_getexp_mant(elem_bits: width, log2_lanes: width, fraction_bits: width, exponent_bias: width, get_mantissa: width) {
+    let source = read vector operand 1 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    static if get_mantissa {
+        let immediate = const imm_of_operand(2) : bits<8>;
+    } else {
+        let immediate = const 0 : bits<8>;
+    }
+    let (daz_on) = read_mxcsr_daz();
+    let mask = read write_mask : bits<64>;
+    let quiet = const 0 : bits<32>;
+    let raised = const 0 : bits<32>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+        let element = vec_extract(source, lane) : bits<elem_bits>;
+        let (computed, lane_status) = getexp_mant_lane(element, immediate, daz_on);
+        let result = vec_insert(result, computed, lane);
+        expand lane_status_gate(mask, lane_status, quiet) -> (active_status);
+        let raised = binop or(raised, active_status) : bits<32>;
+    }
+    expand complete_mxcsr_status(raised);
     write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
     finish fallthrough;
 }
 
-template packed_vgetexppd(elem_bits: width, log2_lanes: width) {
-    let source = read vector operand 1 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
-    static if suppresses_all_exceptions {
-        opaque (result) = vgetexppd_sae(source) : bits<operand_width(0)>;
+fragment scalef_control() -> (rounding, daz_on, overflow_masked, underflow_masked, flush_subnormals) {
+    let control = read reg MXCSR : bits<32>;
+    let (daz_on) = read_mxcsr_daz();
+    let (underflow_masked, flush_subnormals) = simd_underflow_control();
+    static if has_embedded_rounding {
+        let encoded = const embedded_rounding : bits<8>;
+        let rounding = trunc(encoded) : bits<2>;
     } else {
-        let write_mask = read write_mask : bits<64>;
-        opaque (result) = vgetexppd(source, write_mask) : bits<operand_width(0)>;
+        let rc_shift = const 13 : bits<32>;
+        let rc_field = binop lshr(control, rc_shift) : bits<32>;
+        let rounding = trunc(rc_field) : bits<2>;
     }
-    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
-    finish fallthrough;
+    let om_shift = const 10 : bits<32>;
+    let om_field = binop lshr(control, om_shift) : bits<32>;
+    let overflow_masked = trunc(om_field) : bits<1>;
 }
 
-template packed_vscalefps(elem_bits: width, log2_lanes: width) {
+// The unbounded significand of a power-of-two scale is exact. Only packing
+// a finite result outside the normal exponent range can require rounding.
+fragment scalef_finite_lane(magnitude: value, scale: value, negative: value, rounding: value,
+                            overflow_masked: value, underflow_masked: value, flush_subnormals: value) -> (result, raised) {
+    let zero = const 0 : bits<elem_bits>;
+    let one = const 1 : bits<elem_bits>;
+    let hidden_bit = const shl(1, fraction_bits) : bits<elem_bits>;
+    let fraction_mask = const mask(fraction_bits) : bits<elem_bits>;
+    let fraction_width = const fraction_bits : bits<elem_bits>;
+    let exponent_width = const sub(sub(elem_bits, 1), fraction_bits) : bits<elem_bits>;
+    let max_exponent = const mask(sub(sub(elem_bits, 1), fraction_bits)) : bits<elem_bits>;
+    let infinity = binop shl(max_exponent, fraction_width) : bits<elem_bits>;
+    let exponent = binop lshr(magnitude, fraction_width) : bits<elem_bits>;
+    let fraction = binop and(magnitude, fraction_mask) : bits<elem_bits>;
+    let leading = unop clz(fraction) : bits<elem_bits>;
+    let normalize_shift = binop sub(leading, exponent_width) : bits<elem_bits>;
+    let shift_mask = const sub(elem_bits, 1) : bits<elem_bits>;
+    let normalize_shift = binop and(normalize_shift, shift_mask) : bits<elem_bits>;
+    let normalized_fraction = binop shl(fraction, normalize_shift) : bits<elem_bits>;
+    let normal_significand = binop or(fraction, hidden_bit) : bits<elem_bits>;
+    let subnormal_exponent = binop sub(one, normalize_shift) : bits<elem_bits>;
+    let denormal = cmp eq(exponent, zero);
+    let significand = select(denormal, normalized_fraction, normal_significand);
+    let exponent = select(denormal, subnormal_exponent, exponent);
+    let packed_exponent = binop add(exponent, scale) : bits<elem_bits>;
+    let tiny = cmp sle(packed_exponent, zero);
+    let overflow = cmp sge(packed_exponent, max_exponent);
+    let exponent_field = binop shl(packed_exponent, fraction_width) : bits<elem_bits>;
+    let normal_fraction = binop and(significand, fraction_mask) : bits<elem_bits>;
+    let normal = binop or(exponent_field, normal_fraction) : bits<elem_bits>;
+
+    let nearest_mode = const 0 : bits<2>;
+    let down_mode = const 1 : bits<2>;
+    let up_mode = const 2 : bits<2>;
+    let nearest = cmp eq(rounding, nearest_mode);
+    let down = cmp eq(rounding, down_mode);
+    let up = cmp eq(rounding, up_mode);
+    let directed_increment = select(negative, down, up);
+    let towards_infinity = binop or(nearest, directed_increment) : bits<1>;
+    let max_finite = binop sub(infinity, one) : bits<elem_bits>;
+    let overflow_result = select(towards_infinity, infinity, max_finite);
+
+    // At a shift of p+1 or more, every p-bit significand lies below half
+    // a subnormal quantum. Clamp there to retain the directed-rounding case.
+    let residual_shift = binop sub(one, packed_exponent) : bits<elem_bits>;
+    let residual_shift = select(tiny, residual_shift, zero);
+    let max_shift = const add(fraction_bits, 2) : bits<elem_bits>;
+    let shift_too_large = cmp ugt(residual_shift, max_shift);
+    let residual_shift = select(shift_too_large, max_shift, residual_shift);
+    let residual_shift = binop and(residual_shift, shift_mask) : bits<elem_bits>;
+    let unit = binop shl(one, residual_shift) : bits<elem_bits>;
+    let discard_mask = binop sub(unit, one) : bits<elem_bits>;
+    let discarded = binop and(significand, discard_mask) : bits<elem_bits>;
+    let retained = binop lshr(significand, residual_shift) : bits<elem_bits>;
+    let half_unit = binop lshr(unit, one) : bits<elem_bits>;
+    let beyond_half = cmp ugt(discarded, half_unit);
+    let at_half = cmp eq(discarded, half_unit);
+    let retained_odd = trunc(retained) : bits<1>;
+    let odd_tie = binop and(at_half, retained_odd) : bits<1>;
+    let nearest_increment = binop or(beyond_half, odd_tie) : bits<1>;
+    let increase = select(nearest, nearest_increment, directed_increment);
+    let inexact = cmp ne(discarded, zero);
+    let increase = binop and(inexact, increase) : bits<1>;
+    let rounded = zext(increase) : bits<elem_bits>;
+    let subnormal_result = binop add(retained, rounded) : bits<elem_bits>;
+    let subnormal_result = select(flush_subnormals, zero, subnormal_result);
+    let result = select(tiny, subnormal_result, normal);
+    let result = select(overflow, overflow_result, result);
+
+    let inexact_underflow = binop or(inexact, flush_subnormals) : bits<1>;
+    let underflow_unmasked = binop andnot(tiny, underflow_masked) : bits<1>;
+    let underflow_inexact = binop and(tiny, inexact_underflow) : bits<1>;
+    let underflow = binop or(underflow_unmasked, underflow_inexact) : bits<1>;
+    let underflow_precision = binop and(underflow_inexact, underflow_masked) : bits<1>;
+    let overflow_precision = binop and(overflow, overflow_masked) : bits<1>;
+    let precision = binop or(underflow_precision, overflow_precision) : bits<1>;
+    let overflow_bit = const 4 : bits<32>;
+    let underflow_bit = const 8 : bits<32>;
+    let precision_bit = const 16 : bits<32>;
+    let no_status = const 0 : bits<32>;
+    let raised = select(overflow, overflow_bit, no_status);
+    let underflow_status = select(underflow, underflow_bit, no_status);
+    let precision_status = select(precision, precision_bit, no_status);
+    let raised = binop or(raised, underflow_status) : bits<32>;
+    let raised = binop or(raised, precision_status) : bits<32>;
+}
+
+// Intel SDM Vol. 2C, VSCALEF Special Cases, and AMD APM Vol. 4,
+// pp. 1528–1533. DAZ applies to both inputs, while only Src1 can set DE.
+fragment scalef_exponent(magnitude: value, negative: value) -> (scale) {
+    let zero = const 0 : bits<elem_bits>;
+    let bias = const exponent_bias : bits<elem_bits>;
+    let fraction_width = const fraction_bits : bits<elem_bits>;
+    let shift_mask = const sub(elem_bits, 1) : bits<elem_bits>;
+    let fraction_mask = const mask(fraction_bits) : bits<elem_bits>;
+    let hidden_bit = const shl(1, fraction_bits) : bits<elem_bits>;
+    let fraction = binop and(magnitude, fraction_mask) : bits<elem_bits>;
+    let significand = binop or(fraction, hidden_bit) : bits<elem_bits>;
+    let exponent = binop lshr(magnitude, fraction_width) : bits<elem_bits>;
+    let below_one = cmp ult(exponent, bias);
+    // At |rhs| >= 4096 the scale exceeds the full exponent range of both
+    // formats, so its exact magnitude is unnecessary.
+    let threshold = const add(exponent_bias, 12) : bits<elem_bits>;
+    let extreme = cmp uge(exponent, threshold);
+    let exponent = select(extreme, threshold, exponent);
+    let exponent = select(below_one, bias, exponent);
+    let integer_bits = binop sub(exponent, bias) : bits<elem_bits>;
+    let shift = binop sub(fraction_width, integer_bits) : bits<elem_bits>;
+    let shift = binop and(shift, shift_mask) : bits<elem_bits>;
+    let integer = binop lshr(significand, shift) : bits<elem_bits>;
+    let integer = select(below_one, zero, integer);
+    let one = const 1 : bits<elem_bits>;
+    let step = binop shl(one, shift) : bits<elem_bits>;
+    let discard_mask = binop sub(step, one) : bits<elem_bits>;
+    let remainder = binop and(significand, discard_mask) : bits<elem_bits>;
+    let has_remainder = cmp ne(remainder, zero);
+    let nonzero = cmp ne(magnitude, zero);
+    let has_remainder = select(below_one, nonzero, has_remainder);
+    let round_away = binop and(negative, has_remainder) : bits<1>;
+    let extra = zext(round_away) : bits<elem_bits>;
+    let absolute_scale = binop add(integer, extra) : bits<elem_bits>;
+    let limit = const 4096 : bits<elem_bits>;
+    let absolute_scale = select(extreme, limit, absolute_scale);
+    let signed_scale = binop sub(zero, absolute_scale) : bits<elem_bits>;
+    let scale = select(negative, signed_scale, absolute_scale);
+}
+
+fragment scalef_lane(lhs: value, rhs: value, daz_on: value, rounding: value,
+                     overflow_masked: value, underflow_masked: value, flush_subnormals: value) -> (computed, raised) {
+    let (a, a_mag, a_key, a_nan, a_snan, a_denormal) = range_operand(lhs, daz_on);
+    let (b, b_mag, b_key, b_nan, b_snan, b_denormal) = range_operand(rhs, daz_on);
+    let zero = const 0 : bits<elem_bits>;
+    let infinity = const shl(mask(sub(sub(elem_bits, 1), fraction_bits)), fraction_bits) : bits<elem_bits>;
+    let sign_bit = const shl(1, sub(elem_bits, 1)) : bits<elem_bits>;
+    let quiet_bit = const shl(1, sub(fraction_bits, 1)) : bits<elem_bits>;
+    let a_sign = binop and(a, sign_bit) : bits<elem_bits>;
+    let b_sign = binop and(b, sign_bit) : bits<elem_bits>;
+    let a_negative = cmp ne(a_sign, zero);
+    let b_negative = cmp ne(b_sign, zero);
+    let a_zero = cmp eq(a_mag, zero);
+    let b_zero = cmp eq(b_mag, zero);
+    let a_infinite = cmp eq(a_mag, infinity);
+    let b_infinite = cmp eq(b_mag, infinity);
+    let any_nan = binop or(a_nan, b_nan) : bits<1>;
+    let snan = binop or(a_snan, b_snan) : bits<1>;
+
+    let (scale) = scalef_exponent(b_mag, b_negative);
+    let (finite_result, finite_status) = scalef_finite_lane(a_mag, scale, a_negative, rounding, overflow_masked, underflow_masked, flush_subnormals);
+    let finite_result = binop or(a_sign, finite_result) : bits<elem_bits>;
+    let pass_lhs = binop or(a_zero, a_infinite) : bits<1>;
+    let pass_lhs = binop or(pass_lhs, b_zero) : bits<1>;
+    let finite_result = select(pass_lhs, a, finite_result);
+
+    let invalid_zero = binop andnot(a_zero, b_negative) : bits<1>;
+    let invalid_infinite = binop and(a_infinite, b_negative) : bits<1>;
+    let invalid_scale = binop or(invalid_zero, invalid_infinite) : bits<1>;
+    let invalid_scale = binop and(invalid_scale, b_infinite) : bits<1>;
+    let canonical_nan = binop or(sign_bit, infinity) : bits<elem_bits>;
+    let canonical_nan = binop or(canonical_nan, quiet_bit) : bits<elem_bits>;
+    let infinite_scale = select(b_negative, zero, infinity);
+    let signed_scale = binop or(infinite_scale, a_sign) : bits<elem_bits>;
+    let infinite_result = select(a_nan, infinite_scale, signed_scale);
+    let numeric_result = select(b_infinite, infinite_result, finite_result);
+    let numeric_result = select(invalid_scale, canonical_nan, numeric_result);
+
+    let propagate_a = binop andnot(a_nan, b_infinite) : bits<1>;
+    let propagate = binop or(propagate_a, b_nan) : bits<1>;
+    let propagate = binop or(propagate, snan) : bits<1>;
+    let nan_payload = select(a_nan, a, b);
+    let quiet_nan = binop or(nan_payload, quiet_bit) : bits<elem_bits>;
+    let computed = select(propagate, quiet_nan, numeric_result);
+
+    let invalid = binop or(snan, invalid_scale) : bits<1>;
+    let invalid_status = zext(invalid) : bits<32>;
+    let denormal = binop andnot(a_denormal, b_nan) : bits<1>;
+    let denormal_bit = const 32 : bits<32>;
+    let no_status = const 0 : bits<32>;
+    let denormal_status = select(denormal, denormal_bit, no_status);
+    let exceptional = binop or(any_nan, b_infinite) : bits<1>;
+    let no_range = binop or(pass_lhs, exceptional) : bits<1>;
+    let range_status = select(no_range, no_status, finite_status);
+    let raised = binop or(invalid_status, denormal_status) : bits<32>;
+    let raised = binop or(raised, range_status) : bits<32>;
+}
+
+template packed_vscalef(elem_bits: width, log2_lanes: width, fraction_bits: width, exponent_bias: width) {
     let lhs = read operand 1 : bits<operand_width(0)>;
     let rhs = read vector operand 2 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
-    static if has_embedded_rounding {
-        let rounding = const embedded_rounding : bits<8>;
-        opaque (result) = vscalefps_er(lhs, rhs, rounding) : bits<operand_width(0)>;
-    } else {
-        let write_mask = read write_mask : bits<64>;
-        opaque (result) = vscalefps(lhs, rhs, write_mask) : bits<operand_width(0)>;
+    let (rounding, daz_on, overflow_masked, underflow_masked, flush_subnormals) = scalef_control();
+    let mask = read write_mask : bits<64>;
+    let quiet = const 0 : bits<32>;
+    let result = const 0 : bits<operand_width(0)>;
+    let raised = const 0 : bits<32>;
+    static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+        let a = vec_extract(lhs, lane) : bits<elem_bits>;
+        let b = vec_extract(rhs, lane) : bits<elem_bits>;
+        let (computed, lane_status) = scalef_lane(a, b, daz_on, rounding, overflow_masked, underflow_masked, flush_subnormals);
+        let result = vec_insert(result, computed, lane);
+        expand lane_status_gate(mask, lane_status, quiet) -> (active_status);
+        let raised = binop or(raised, active_status) : bits<32>;
     }
+    expand complete_mxcsr_status(raised);
     write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
     finish fallthrough;
 }
 
-template packed_vscalefpd(elem_bits: width, log2_lanes: width) {
-    let lhs = read operand 1 : bits<operand_width(0)>;
-    let rhs = read vector operand 2 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
-    static if has_embedded_rounding {
-        let rounding = const embedded_rounding : bits<8>;
-        opaque (result) = vscalefpd_er(lhs, rhs, rounding) : bits<operand_width(0)>;
-    } else {
-        let write_mask = read write_mask : bits<64>;
-        opaque (result) = vscalefpd(lhs, rhs, write_mask) : bits<operand_width(0)>;
-    }
-    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
-    finish fallthrough;
+fragment range_operand(source: value, daz_on: value) -> (value, magnitude, order_key, nan, snan, denormal) {
+    let zero = const 0 : bits<elem_bits>;
+    let sign_bit = const shl(1, sub(elem_bits, 1)) : bits<elem_bits>;
+    let sign = binop and(source, sign_bit) : bits<elem_bits>;
+    let negative = cmp ne(sign, zero);
+    let magnitude = binop andnot(source, sign_bit) : bits<elem_bits>;
+    let minimum_normal = const shl(1, fraction_bits) : bits<elem_bits>;
+    let tiny = cmp ult(magnitude, minimum_normal);
+    let nonzero = cmp ne(magnitude, zero);
+    let denormal = binop and(tiny, nonzero) : bits<1>;
+    let flushed = binop and(denormal, daz_on) : bits<1>;
+    let denormal = binop andnot(denormal, daz_on) : bits<1>;
+    let magnitude = select(flushed, zero, magnitude);
+    let value = binop or(sign, magnitude) : bits<elem_bits>;
+    let infinity = const shl(mask(sub(sub(elem_bits, 1), fraction_bits)), fraction_bits) : bits<elem_bits>;
+    let nan = cmp ugt(magnitude, infinity);
+    let quiet_bit = const shl(1, sub(fraction_bits, 1)) : bits<elem_bits>;
+    let quiet_field = binop and(magnitude, quiet_bit) : bits<elem_bits>;
+    let quiet = cmp ne(quiet_field, zero);
+    let snan = binop andnot(nan, quiet) : bits<1>;
+    // The unsigned key puts negative values below positive values, with
+    // negative magnitudes in reverse order. Thus -0 sorts below +0.
+    let negative_key = unop not(value) : bits<elem_bits>;
+    let positive_key = binop xor(value, sign_bit) : bits<elem_bits>;
+    let order_key = select(negative, negative_key, positive_key);
 }
 
-template packed_vgetmantps(elem_bits: width, log2_lanes: width) {
-    let source = read vector operand 1 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
-    let immediate = const imm_of_operand(2) : bits<8>;
-    static if suppresses_all_exceptions {
-        opaque (result) = vgetmantps_sae(source, immediate) : bits<operand_width(0)>;
-    } else {
-        let write_mask = read write_mask : bits<64>;
-        opaque (result) = vgetmantps(source, immediate, write_mask) : bits<operand_width(0)>;
-    }
-    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
-    finish fallthrough;
+// Intel SDM Vol. 2C, VRANGE Tables 5-21 through 5-23, and AMD APM
+// Vol. 4, VRANGEPD. Magnitude ties use the signed order for both
+// absolute comparison modes.
+fragment range_lane(lhs: value, rhs: value, immediate: value, daz_on: value) -> (computed, raised) {
+    let (a, a_mag, a_key, a_nan, a_snan, a_denormal) = range_operand(lhs, daz_on);
+    let (b, b_mag, b_key, b_nan, b_snan, b_denormal) = range_operand(rhs, daz_on);
+    let do_max = trunc(immediate) : bits<1>;
+    let abs_offset = const 1 : bits<8>;
+    let abs_field = binop lshr(immediate, abs_offset) : bits<8>;
+    let compare_abs = trunc(abs_field) : bits<1>;
+    let magnitudes_differ = cmp ne(a_mag, b_mag);
+    let by_magnitude = binop and(compare_abs, magnitudes_differ) : bits<1>;
+    let a_order = select(by_magnitude, a_mag, a_key);
+    let b_order = select(by_magnitude, b_mag, b_key);
+    let a_below = cmp ult(a_order, b_order);
+    let choose_a = binop xor(a_below, do_max) : bits<1>;
+    let compare_value = select(choose_a, a, b);
+    let without_a_nan = select(a_nan, b, compare_value);
+    let compare_value = select(b_nan, a, without_a_nan);
+
+    let sign_bit = const shl(1, sub(elem_bits, 1)) : bits<elem_bits>;
+    let sign_offset = const 2 : bits<8>;
+    let sign_field = binop lshr(immediate, sign_offset) : bits<8>;
+    let sign_control = trunc(sign_field) : bits<2>;
+    let use_a = const 0 : bits<2>;
+    let use_compare = const 1 : bits<2>;
+    let force_negative = const 3 : bits<2>;
+    let from_a = cmp eq(sign_control, use_a);
+    let from_compare = cmp eq(sign_control, use_compare);
+    let negative = cmp eq(sign_control, force_negative);
+    let zero = const 0 : bits<elem_bits>;
+    let forced_sign = select(negative, sign_bit, zero);
+    let a_sign = binop and(a, sign_bit) : bits<elem_bits>;
+    let result_sign = binop and(compare_value, sign_bit) : bits<elem_bits>;
+    let adjusted_sign = select(from_compare, result_sign, forced_sign);
+    let adjusted_sign = select(from_a, a_sign, adjusted_sign);
+    let result_magnitude = binop andnot(compare_value, sign_bit) : bits<elem_bits>;
+    let signed_result = binop or(result_magnitude, adjusted_sign) : bits<elem_bits>;
+
+    // A signaling NaN bypasses sign selection. Any NaN suppresses the
+    // denormal exception that the other operand would otherwise raise.
+    let invalid = binop or(a_snan, b_snan) : bits<1>;
+    let any_nan = binop or(a_nan, b_nan) : bits<1>;
+    let denormal = binop or(a_denormal, b_denormal) : bits<1>;
+    let denormal = binop andnot(denormal, any_nan) : bits<1>;
+    let snan_bits = select(a_snan, a, b);
+    let quiet_bit = const shl(1, sub(fraction_bits, 1)) : bits<elem_bits>;
+    let qnan = binop or(snan_bits, quiet_bit) : bits<elem_bits>;
+    let computed = select(invalid, qnan, signed_result);
+    let invalid_status = zext(invalid) : bits<32>;
+    let denormal_bit = const 32 : bits<32>;
+    let no_status = const 0 : bits<32>;
+    let denormal_status = select(denormal, denormal_bit, no_status);
+    let raised = binop or(invalid_status, denormal_status) : bits<32>;
 }
 
-template packed_vgetmantpd(elem_bits: width, log2_lanes: width) {
-    let source = read vector operand 1 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
-    let immediate = const imm_of_operand(2) : bits<8>;
-    static if suppresses_all_exceptions {
-        opaque (result) = vgetmantpd_sae(source, immediate) : bits<operand_width(0)>;
-    } else {
-        let write_mask = read write_mask : bits<64>;
-        opaque (result) = vgetmantpd(source, immediate, write_mask) : bits<operand_width(0)>;
-    }
-    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
-    finish fallthrough;
-}
-
-template packed_vreduceps(elem_bits: width, log2_lanes: width) {
-    let source = read vector operand 1 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
-    let immediate = const imm_of_operand(2) : bits<8>;
-    static if suppresses_all_exceptions {
-        opaque (result) = vreduceps_sae(source, immediate) : bits<operand_width(0)>;
-    } else {
-        let write_mask = read write_mask : bits<64>;
-        opaque (result) = vreduceps(source, immediate, write_mask) : bits<operand_width(0)>;
-    }
-    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
-    finish fallthrough;
-}
-
-template packed_vreducepd(elem_bits: width, log2_lanes: width) {
-    let source = read vector operand 1 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
-    let immediate = const imm_of_operand(2) : bits<8>;
-    static if suppresses_all_exceptions {
-        opaque (result) = vreducepd_sae(source, immediate) : bits<operand_width(0)>;
-    } else {
-        let write_mask = read write_mask : bits<64>;
-        opaque (result) = vreducepd(source, immediate, write_mask) : bits<operand_width(0)>;
-    }
-    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
-    finish fallthrough;
-}
-
-template packed_vrangeps(elem_bits: width, log2_lanes: width) {
+template packed_vrange(elem_bits: width, log2_lanes: width, fraction_bits: width) {
     let lhs = read operand 1 : bits<operand_width(0)>;
     let rhs = read vector operand 2 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
     let immediate = const imm_of_operand(3) : bits<8>;
-    static if suppresses_all_exceptions {
-        opaque (result) = vrangeps_sae(lhs, rhs, immediate) : bits<operand_width(0)>;
-    } else {
-        let write_mask = read write_mask : bits<64>;
-        opaque (result) = vrangeps(lhs, rhs, immediate, write_mask) : bits<operand_width(0)>;
+    let (daz_on) = read_mxcsr_daz();
+    let mask = read write_mask : bits<64>;
+    let quiet = const 0 : bits<32>;
+    let raised = const 0 : bits<32>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+        let a = vec_extract(lhs, lane) : bits<elem_bits>;
+        let b = vec_extract(rhs, lane) : bits<elem_bits>;
+        let (computed, lane_status) = range_lane(a, b, immediate, daz_on);
+        let result = vec_insert(result, computed, lane);
+        expand lane_status_gate(mask, lane_status, quiet) -> (active_status);
+        let raised = binop or(raised, active_status) : bits<32>;
     }
+    expand complete_mxcsr_status(raised);
     write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
     finish fallthrough;
 }
 
-template packed_vrangepd(elem_bits: width, log2_lanes: width) {
-    let lhs = read operand 1 : bits<operand_width(0)>;
-    let rhs = read vector operand 2 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
-    let immediate = const imm_of_operand(3) : bits<8>;
-    static if suppresses_all_exceptions {
-        opaque (result) = vrangepd_sae(lhs, rhs, immediate) : bits<operand_width(0)>;
-    } else {
-        let write_mask = read write_mask : bits<64>;
-        opaque (result) = vrangepd(lhs, rhs, immediate, write_mask) : bits<operand_width(0)>;
-    }
-    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
-    finish fallthrough;
+fragment read_mxcsr_daz() -> (daz_on) {
+    let mxcsr = read reg MXCSR : bits<32>;
+    let daz_mask = const 64 : bits<32>;
+    let daz = binop and(mxcsr, daz_mask) : bits<32>;
+    let zero = const 0 : bits<32>;
+    let daz_on = cmp ne(daz, zero);
 }
 
-template packed_vfpclassps(elem_bits: width, log2_lanes: width) {
+// A negative subnormal matches both the subnormal and negative-finite
+// categories. DAZ replaces either sign of subnormal with the corresponding zero.
+fragment fpclass_predicate(source: value, immediate: value, daz_on: value) -> (classified) {
+    let zero = const 0 : bits<elem_bits>;
+    let magnitude_mask = const mask(sub(elem_bits, 1)) : bits<elem_bits>;
+    let smallest_normal = const shl(1, fraction_bits) : bits<elem_bits>;
+    let infinity = const shl(mask(sub(sub(elem_bits, 1), fraction_bits)), fraction_bits) : bits<elem_bits>;
+    let quiet_mask = const shl(1, sub(fraction_bits, 1)) : bits<elem_bits>;
+    let magnitude = binop and(source, magnitude_mask) : bits<elem_bits>;
+    let negative = cmp slt(source, zero);
+    let tiny = cmp ult(magnitude, smallest_normal);
+    let zero_input = cmp eq(magnitude, zero);
+    let daz_zero = binop and(tiny, daz_on) : bits<1>;
+    let is_zero = binop or(zero_input, daz_zero) : bits<1>;
+    let is_nan = cmp ugt(magnitude, infinity);
+    let is_special = cmp uge(magnitude, infinity);
+    let quiet_bit = binop and(magnitude, quiet_mask) : bits<elem_bits>;
+    let is_quiet = cmp ne(quiet_bit, zero);
+
+    let quiet_nan = const 0x01 : bits<8>;
+    let positive_zero = const 0x02 : bits<8>;
+    let negative_zero = const 0x04 : bits<8>;
+    let positive_infinity = const 0x08 : bits<8>;
+    let negative_infinity = const 0x10 : bits<8>;
+    let subnormal = const 0x20 : bits<8>;
+    let negative_finite = const 0x40 : bits<8>;
+    let signaling_nan = const 0x80 : bits<8>;
+    let no_class = const 0 : bits<8>;
+    let nan_class = select(is_quiet, quiet_nan, signaling_nan);
+    let infinity_class = select(negative, negative_infinity, positive_infinity);
+    let special_class = select(is_nan, nan_class, infinity_class);
+    let signed_class = select(negative, negative_finite, no_class);
+    let subnormal_class = select(tiny, subnormal, no_class);
+    let finite_class = binop or(signed_class, subnormal_class) : bits<8>;
+    let zero_class = select(negative, negative_zero, positive_zero);
+    let finite_class = select(is_zero, zero_class, finite_class);
+    let classes = select(is_special, special_class, finite_class);
+    let matches = binop and(classes, immediate) : bits<8>;
+    let classified = cmp ne(matches, no_class);
+}
+
+template packed_vfpclass(elem_bits: width, log2_lanes: width, fraction_bits: width) {
     let source = read vector operand 1 : lanes(elem_bits, shr(operand_vector_width(1), log2_lanes));
     let immediate = const imm_of_operand(2) : bits<8>;
-    opaque (result) = vfpclassps(source, immediate) : bits<64>;
-    // The mask destination is zeroing-only: the SDM writes 0 to every
-    // element the k1 write mask excludes, so the classification is ANDed
-    // with the mask exactly as the scalar VFPCLASS templates do.
+    let (daz_on) = read_mxcsr_daz();
+    let result = const 0 : bits<64>;
+    static for lane in 0 .. shr(operand_vector_width(1), log2_lanes) {
+        let element = vec_extract(source, lane) : bits<elem_bits>;
+        let (classified) = fpclass_predicate(element, immediate, daz_on);
+        let widened = zext(classified) : bits<64>;
+        let lane_bit = const lane : bits<64>;
+        let positioned = binop shl(widened, lane_bit) : bits<64>;
+        let result = binop or(result, positioned) : bits<64>;
+    }
+    // The mask destination always zeroes the lanes excluded by the writemask.
     let predicate = read write_mask : bits<64>;
     let result = binop and(result, predicate) : bits<64>;
     write operand 0 <- result;
     finish fallthrough;
 }
 
-template packed_vfpclasspd(elem_bits: width, log2_lanes: width) {
-    let source = read vector operand 1 : lanes(elem_bits, shr(operand_vector_width(1), log2_lanes));
-    let immediate = const imm_of_operand(2) : bits<8>;
-    opaque (result) = vfpclasspd(source, immediate) : bits<64>;
-    // The mask destination is zeroing-only: the SDM writes 0 to every
-    // element the k1 write mask excludes, so the classification is ANDed
-    // with the mask exactly as the scalar VFPCLASS templates do.
-    let predicate = read write_mask : bits<64>;
-    let result = binop and(result, predicate) : bits<64>;
-    write operand 0 <- result;
-    finish fallthrough;
+fragment rndscale_control(immediate: value) -> (quantum_exponent, rounding, daz_on, spe) {
+    let mxcsr = read reg MXCSR : bits<32>;
+    let daz_offset = const 6 : bits<32>;
+    let daz_word = binop lshr(mxcsr, daz_offset) : bits<32>;
+    let daz_on = trunc(daz_word) : bits<1>;
+    let rc_offset = const 13 : bits<32>;
+    let rc_word = binop lshr(mxcsr, rc_offset) : bits<32>;
+    let mxcsr_rounding = trunc(rc_word) : bits<2>;
+    let immediate_rounding = trunc(immediate) : bits<2>;
+    let rs_offset = const 2 : bits<8>;
+    let rs_word = binop lshr(immediate, rs_offset) : bits<8>;
+    let use_mxcsr = trunc(rs_word) : bits<1>;
+    let rounding = select(use_mxcsr, mxcsr_rounding, immediate_rounding);
+    let spe_offset = const 3 : bits<8>;
+    let spe_word = binop lshr(immediate, spe_offset) : bits<8>;
+    let spe = trunc(spe_word) : bits<1>;
+    let scale_offset = const 4 : bits<8>;
+    let scale_byte = binop lshr(immediate, scale_offset) : bits<8>;
+    let scale = zext(scale_byte) : bits<elem_bits>;
+    let bias = const exponent_bias : bits<elem_bits>;
+    let quantum_exponent = binop sub(bias, scale) : bits<elem_bits>;
 }
 
-template packed_vrndscaleps(elem_bits: width, log2_lanes: width) {
-    let source = read vector operand 1 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
-    let immediate = const imm_of_operand(2) : bits<8>;
-    static if suppresses_all_exceptions {
-        opaque (result) = vrndscaleps_sae(source, immediate) : bits<operand_width(0)>;
+// Round to multiples of 2^-M without materializing the scaled float. At or
+// above that quantum, clearing significand bits truncates to a multiple and
+// adding one unit also handles a carry into the exponent. Below the quantum,
+// the only possible magnitudes are zero and the quantum itself.
+fragment rndscale_lane(source: value, quantum_exponent: value, rounding: value, daz_on: value, spe: value) -> (computed, raised) {
+    let zero = const 0 : bits<elem_bits>;
+    let one = const 1 : bits<elem_bits>;
+    let fraction_width = const fraction_bits : bits<elem_bits>;
+    let hidden_bit = const shl(1, fraction_bits) : bits<elem_bits>;
+    let sign_bit = const shl(1, sub(elem_bits, 1)) : bits<elem_bits>;
+    let infinity = const shl(mask(sub(sub(elem_bits, 1), fraction_bits)), fraction_bits) : bits<elem_bits>;
+    let quiet_bit = const shl(1, sub(fraction_bits, 1)) : bits<elem_bits>;
+    let sign = binop and(source, sign_bit) : bits<elem_bits>;
+    let negative = cmp ne(sign, zero);
+    let magnitude = binop andnot(source, sign_bit) : bits<elem_bits>;
+    let exp_zero = cmp ult(magnitude, hidden_bit);
+    let daz_zero = binop and(exp_zero, daz_on) : bits<1>;
+    let magnitude = select(daz_zero, zero, magnitude);
+
+    let rc_nearest = const 0 : bits<2>;
+    let rc_down = const 1 : bits<2>;
+    let rc_up = const 2 : bits<2>;
+    let nearest = cmp eq(rounding, rc_nearest);
+    let rounding_down = cmp eq(rounding, rc_down);
+    let rounding_up = cmp eq(rounding, rc_up);
+    let directed_increment = select(negative, rounding_down, rounding_up);
+
+    let exponent = binop lshr(magnitude, fraction_width) : bits<elem_bits>;
+    let first_exact_exponent = binop add(quantum_exponent, fraction_width) : bits<elem_bits>;
+    let fractional = cmp ult(exponent, first_exact_exponent);
+    let discarded_bits = binop sub(first_exact_exponent, exponent) : bits<elem_bits>;
+    let discarded_bits = select(fractional, discarded_bits, zero);
+    // The below-quantum case can have a larger shift and uses its own result.
+    let shift_mask = const sub(elem_bits, 1) : bits<elem_bits>;
+    let shift = binop and(discarded_bits, shift_mask) : bits<elem_bits>;
+    let unit = binop shl(one, shift) : bits<elem_bits>;
+    let discard_mask = binop sub(unit, one) : bits<elem_bits>;
+    let remainder = binop and(magnitude, discard_mask) : bits<elem_bits>;
+    let truncated = binop andnot(magnitude, discard_mask) : bits<elem_bits>;
+    let half_unit = binop lshr(unit, one) : bits<elem_bits>;
+    let over_half = cmp ugt(remainder, half_unit);
+    let equal_half = cmp eq(remainder, half_unit);
+    let odd_bit = binop and(truncated, unit) : bits<elem_bits>;
+    let explicit_odd = cmp ne(odd_bit, zero);
+    // At the quantum's exponent the final retained bit is the implicit one.
+    let implicit_odd = cmp eq(exponent, quantum_exponent);
+    let odd = binop or(explicit_odd, implicit_odd) : bits<1>;
+    let odd_tie = binop and(equal_half, odd) : bits<1>;
+    let nearest_increment = binop or(over_half, odd_tie) : bits<1>;
+    let increment = select(nearest, nearest_increment, directed_increment);
+    let inexact = cmp ne(remainder, zero);
+    let increment = binop and(inexact, increment) : bits<1>;
+    let added = select(increment, unit, zero);
+    let rounded = binop add(truncated, added) : bits<elem_bits>;
+
+    let quantum = binop shl(quantum_exponent, fraction_width) : bits<elem_bits>;
+    let half_quantum = binop sub(quantum, hidden_bit) : bits<elem_bits>;
+    let below_quantum = cmp ult(magnitude, quantum);
+    let above_half_quantum = cmp ugt(magnitude, half_quantum);
+    let nonzero = cmp ne(magnitude, zero);
+    let directed_small = binop and(nonzero, directed_increment) : bits<1>;
+    let round_to_quantum = select(nearest, above_half_quantum, directed_small);
+    let small_result = select(round_to_quantum, quantum, zero);
+    let rounded = select(below_quantum, small_result, rounded);
+    let rounded_signed = binop or(sign, rounded) : bits<elem_bits>;
+
+    let is_nan = cmp ugt(magnitude, infinity);
+    let finite = cmp ult(magnitude, infinity);
+    let quieted = binop or(source, quiet_bit) : bits<elem_bits>;
+    let special = select(is_nan, quieted, source);
+    let computed = select(finite, rounded_signed, special);
+    let quiet = binop and(source, quiet_bit) : bits<elem_bits>;
+    let signaling = cmp eq(quiet, zero);
+    let invalid = binop and(is_nan, signaling) : bits<1>;
+    let changed = cmp ne(magnitude, rounded);
+    let inexact = binop and(finite, changed) : bits<1>;
+    let precision = binop andnot(inexact, spe) : bits<1>;
+    let invalid_status = zext(invalid) : bits<32>;
+    let precision_status = zext(precision) : bits<32>;
+    let precision_offset = const 4 : bits<32>;
+    let precision_status = binop shl(precision_status, precision_offset) : bits<32>;
+    let raised = binop or(invalid_status, precision_status) : bits<32>;
+}
+
+// Intel SDM Vol. 2C, VREDUCE, and AMD APM Vol. 4, VREDUCEPD/PS/SD/SS.
+// Quantize to a multiple of 2^-M, then subtract in the same rounding mode.
+// The quantization can signal Invalid on SNaN. Only the subtraction and
+// its FTZ response can contribute Precision.
+fragment reduce_lane(source: value, quantum_exponent: value, rounding: value, daz_on: value, spe: value,
+                     underflow_masked: value, flush_subnormals: value) -> (computed, raised) {
+    let (rounded, round_status) = rndscale_lane(source, quantum_exponent, rounding, daz_on, spe);
+    static if operand_imm_bit(immediate_operand, 2) {
+        let difference = fp_binop_ex sub(source, rounded) : bits<elem_bits> round(control_reg MXCSR) daz(MXCSR) status(sub_status);
     } else {
-        let write_mask = read write_mask : bits<64>;
-        opaque (result) = vrndscaleps(source, immediate, write_mask) : bits<operand_width(0)>;
+        static if operand_is_immediate(2) {
+            let difference = fp_binop_ex sub(source, rounded) : bits<elem_bits> round(operand 2) daz(MXCSR) status(sub_status);
+        } else {
+            let difference = fp_binop_ex sub(source, rounded) : bits<elem_bits> round(operand 3) daz(MXCSR) status(sub_status);
+        }
     }
+    expand simd_arithmetic_underflow(difference, sub_status, elem_bits, fraction_bits, underflow_masked, flush_subnormals) -> (difference, range_status);
+    let magnitude_mask = const mask(sub(elem_bits, 1)) : bits<elem_bits>;
+    let magnitude = binop and(source, magnitude_mask) : bits<elem_bits>;
+    let infinity = const shl(mask(sub(sub(elem_bits, 1), fraction_bits)), fraction_bits) : bits<elem_bits>;
+    let finite = cmp ult(magnitude, infinity);
+    let is_nan = cmp ugt(magnitude, infinity);
+    let zero = const 0 : bits<elem_bits>;
+    let exceptional = select(is_nan, rounded, zero);
+    let computed = select(finite, difference, exceptional);
+    let invalid_mask = const 1 : bits<32>;
+    let precision_mask = const 16 : bits<32>;
+    let invalid = binop and(round_status, invalid_mask) : bits<32>;
+    let precision = binop and(range_status, precision_mask) : bits<32>;
+    let reports_precision = binop andnot(finite, spe) : bits<1>;
+    let no_status = const 0 : bits<32>;
+    let precision = select(reports_precision, precision, no_status);
+    let raised = binop or(invalid, precision) : bits<32>;
+}
+
+template packed_rndscale_reduce(elem_bits: width, log2_lanes: width, fraction_bits: width, exponent_bias: width, reduce: width, immediate_operand: width) {
+    let source = read vector operand 1 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    let immediate = const imm_of_operand(immediate_operand) : bits<8>;
+    let (quantum_exponent, rounding, daz_on, spe) = rndscale_control(immediate);
+    static if reduce {
+        let (underflow_masked, flush_subnormals) = simd_underflow_control();
+    }
+    let mask = read write_mask : bits<64>;
+    let result = const 0 : bits<operand_width(0)>;
+    let raised = const 0 : bits<32>;
+    static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+        let element = vec_extract(source, lane) : bits<elem_bits>;
+        static if reduce {
+            let (computed, lane_status) = reduce_lane(element, quantum_exponent, rounding, daz_on, spe, underflow_masked, flush_subnormals);
+        } else {
+            let (computed, lane_status) = rndscale_lane(element, quantum_exponent, rounding, daz_on, spe);
+        }
+        let result = vec_insert(result, computed, lane);
+        let lane_bit = const lane : bits<64>;
+        let shifted = binop lshr(mask, lane_bit) : bits<64>;
+        let active = trunc(shifted) : bits<1>;
+        let merged = binop or(raised, lane_status) : bits<32>;
+        let raised = select(active, merged, raised);
+    }
+    expand complete_mxcsr_status(raised);
     write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
     finish fallthrough;
 }
 
-template packed_vrndscalepd(elem_bits: width, log2_lanes: width) {
-    let source = read vector operand 1 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
-    let immediate = const imm_of_operand(2) : bits<8>;
-    static if suppresses_all_exceptions {
-        opaque (result) = vrndscalepd_sae(source, immediate) : bits<operand_width(0)>;
-    } else {
-        let write_mask = read write_mask : bits<64>;
-        opaque (result) = vrndscalepd(source, immediate, write_mask) : bits<operand_width(0)>;
+// Token order is QNaN, SNaN, zero, +1, -Inf, +Inf, negative, positive.
+// The immediate controls IE and ZE independently of the response table.
+table fixup_invalid_mask : bits<8> = { 0, 0x10, 0x02, 0x08, 0x20, 0x80, 0x40, 0 };
+table fixup_zero_divide_mask : bits<8> = { 0, 0, 0x01, 0x04, 0, 0, 0, 0 };
+
+// Responses 0, 1, 2 and 6 depend on the input lane.
+table fixup_response_f32 : bits<32> = {
+    0, 0, 0, 0xffc00000, 0xff800000, 0x7f800000, 0, 0x80000000,
+    0, 0xbf800000, 0x3f800000, 0x3f000000, 0x42b40000, 0x3fc90fdb, 0x7f7fffff, 0xff7fffff
+};
+table fixup_response_f64 : bits<64> = {
+    0, 0, 0, 0xfff8000000000000, 0xfff0000000000000, 0x7ff0000000000000, 0, 0x8000000000000000,
+    0, 0xbff0000000000000, 0x3ff0000000000000, 0x3fe0000000000000, 0x4056800000000000,
+    0x3ff921fb54442d18, 0x7fefffffffffffff, 0xffefffffffffffff
+};
+
+// Intel SDM Vol. 2C, VFIXUPIMM, and AMD APM Vol. 4, pp. 920–928.
+fragment fixup_lane(old: value, source: value, response_table: value, immediate: value, daz_on: value) -> (computed, raised) {
+    let zero = const 0 : bits<elem_bits>;
+    let sign_bit = const shl(1, sub(elem_bits, 1)) : bits<elem_bits>;
+    let sign = binop and(source, sign_bit) : bits<elem_bits>;
+    let negative = cmp ne(sign, zero);
+    let magnitude = binop andnot(source, sign_bit) : bits<elem_bits>;
+    let min_normal = const shl(1, fraction_bits) : bits<elem_bits>;
+    let tiny = cmp ult(magnitude, min_normal);
+    let flush = binop and(tiny, daz_on) : bits<1>;
+    let magnitude = select(flush, zero, magnitude);
+    let normalized_source = binop or(magnitude, sign) : bits<elem_bits>;
+    let infinity = const shl(mask(sub(sub(elem_bits, 1), fraction_bits)), fraction_bits) : bits<elem_bits>;
+    let quiet_bit = const shl(1, sub(fraction_bits, 1)) : bits<elem_bits>;
+    let one = const shl(exponent_bias, fraction_bits) : bits<elem_bits>;
+    let is_zero = cmp eq(magnitude, zero);
+    let is_one = cmp eq(normalized_source, one);
+    let is_infinite = cmp eq(magnitude, infinity);
+    let is_nan = cmp ugt(magnitude, infinity);
+    let quiet_field = binop and(magnitude, quiet_bit) : bits<elem_bits>;
+    let is_quiet = cmp ne(quiet_field, zero);
+
+    let qnan_token = const 0 : bits<3>;
+    let snan_token = const 1 : bits<3>;
+    let zero_token = const 2 : bits<3>;
+    let one_token = const 3 : bits<3>;
+    let neg_inf_token = const 4 : bits<3>;
+    let pos_inf_token = const 5 : bits<3>;
+    let negative_token = const 6 : bits<3>;
+    let positive_token = const 7 : bits<3>;
+    let finite_token = select(negative, negative_token, positive_token);
+    let finite_token = select(is_one, one_token, finite_token);
+    let finite_token = select(is_zero, zero_token, finite_token);
+    let infinite_token = select(negative, neg_inf_token, pos_inf_token);
+    let numeric_token = select(is_infinite, infinite_token, finite_token);
+    let nan_token = select(is_quiet, qnan_token, snan_token);
+    let token = select(is_nan, nan_token, numeric_token);
+
+    let table_shift = zext(token) : bits<elem_bits>;
+    let four = const 4 : bits<elem_bits>;
+    let table_shift = binop mul(table_shift, four) : bits<elem_bits>;
+    let response_bits = binop lshr(response_table, table_shift) : bits<elem_bits>;
+    let response = trunc(response_bits) : bits<4>;
+    let constant = const 0 : bits<elem_bits>;
+    static for action in { 3, 4, 5, 7, 9, 10, 11, 12, 13, 14, 15 } {
+        let code = const action : bits<4>;
+        let matches = cmp eq(response, code);
+        static if sub(elem_bits, 32) {
+            let value = const fixup_response_f64[action] : bits<64>;
+        } else {
+            let value = const fixup_response_f32[action] : bits<32>;
+        }
+        let constant = select(matches, value, constant);
     }
-    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
-    finish fallthrough;
+    let preserve_code = const 0 : bits<4>;
+    let pass_code = const 1 : bits<4>;
+    let quiet_code = const 2 : bits<4>;
+    let signed_inf_code = const 6 : bits<4>;
+    let preserve = cmp eq(response, preserve_code);
+    let pass = cmp eq(response, pass_code);
+    let quiet = cmp eq(response, quiet_code);
+    let signed_inf = cmp eq(response, signed_inf_code);
+    let source_infinity = binop or(sign, infinity) : bits<elem_bits>;
+    let source_qnan = binop or(normalized_source, infinity) : bits<elem_bits>;
+    let source_qnan = binop or(source_qnan, quiet_bit) : bits<elem_bits>;
+    let computed = select(signed_inf, source_infinity, constant);
+    let computed = select(quiet, source_qnan, computed);
+    let computed = select(pass, normalized_source, computed);
+    let computed = select(preserve, old, computed);
+
+    let token_index = zext(token) : bits<8>;
+    let invalid_mask = lut fixup_invalid_mask(token_index) : bits<8>;
+    let zero_divide_mask = lut fixup_zero_divide_mask(token_index) : bits<8>;
+    let invalid_bits = binop and(immediate, invalid_mask) : bits<8>;
+    let zero_divide_bits = binop and(immediate, zero_divide_mask) : bits<8>;
+    let zero = const 0 : bits<8>;
+    let invalid = cmp ne(invalid_bits, zero);
+    let zero_divide = cmp ne(zero_divide_bits, zero);
+    let invalid_status = zext(invalid) : bits<32>;
+    let zero_divide_status = zext(zero_divide) : bits<32>;
+    let status_shift = const 1 : bits<32>;
+    let zero_divide_status = binop shl(zero_divide_status, status_shift) : bits<32>;
+    let raised = binop or(invalid_status, zero_divide_status) : bits<32>;
 }
 
-template packed_vfixupimmps(elem_bits: width, log2_lanes: width) {
+template packed_vfixupimm(elem_bits: width, log2_lanes: width, fraction_bits: width, exponent_bias: width) {
     let lhs = read operand 1 : bits<operand_width(0)>;
     let rhs = read vector operand 2 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
     let immediate = const imm_of_operand(3) : bits<8>;
-    // FIXUPIMM_SP(DEST, SRC1, SRC2, imm8): token response 0 returns DEST
-    // unchanged for an ACTIVE lane, so DEST is a required data input.
     let dest = read operand 0 : bits<operand_width(0)>;
-    static if suppresses_all_exceptions {
-        opaque (result) = vfixupimmps_sae(dest, lhs, rhs, immediate) : bits<operand_width(0)>;
-    } else {
-        let write_mask = read write_mask : bits<64>;
-        opaque (result) = vfixupimmps(dest, lhs, rhs, immediate, write_mask) : bits<operand_width(0)>;
+    let (daz_on) = read_mxcsr_daz();
+    let mask = read write_mask : bits<64>;
+    let quiet = const 0 : bits<32>;
+    let raised = const 0 : bits<32>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+        let old = vec_extract(dest, lane) : bits<elem_bits>;
+        let source = vec_extract(lhs, lane) : bits<elem_bits>;
+        let table = vec_extract(rhs, lane) : bits<elem_bits>;
+        let (computed, lane_status) = fixup_lane(old, source, table, immediate, daz_on);
+        let result = vec_insert(result, computed, lane);
+        expand lane_status_gate(mask, lane_status, quiet) -> (active_status);
+        let raised = binop or(raised, active_status) : bits<32>;
     }
-    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
-    finish fallthrough;
-}
-
-template packed_vfixupimmpd(elem_bits: width, log2_lanes: width) {
-    let lhs = read operand 1 : bits<operand_width(0)>;
-    let rhs = read vector operand 2 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
-    let immediate = const imm_of_operand(3) : bits<8>;
-    // FIXUPIMM_DP(DEST, SRC1, SRC2, imm8): token response 0 returns DEST
-    // unchanged for an ACTIVE lane, so DEST is a required data input.
-    let dest = read operand 0 : bits<operand_width(0)>;
-    static if suppresses_all_exceptions {
-        opaque (result) = vfixupimmpd_sae(dest, lhs, rhs, immediate) : bits<operand_width(0)>;
-    } else {
-        let write_mask = read write_mask : bits<64>;
-        opaque (result) = vfixupimmpd(dest, lhs, rhs, immediate, write_mask) : bits<operand_width(0)>;
-    }
+    // VFIXUPIMM treats MXCSR exception masks as set.
+    expand fold_status_unless_sae(raised);
     write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
     finish fallthrough;
 }
@@ -1667,13 +1279,10 @@ template scalar_vrsqrt14(elem_bits: width, mant_bits: width, exp_bits: width, bi
     finish fallthrough;
 }
 
-template scalar_vgetexpss(elem_bits: width) {
+template scalar_getexp_mant(elem_bits: width, fraction_bits: width, exponent_bias: width, get_mantissa: width) {
     let upper = read operand 1 : bits<128>;
     let mask = read write_mask : bits<64>;
-    let one = const 1 : bits<64>;
-    let masked = binop and(mask, one) : bits<64>;
-    let zero = const 0 : bits<64>;
-    let active = cmp ne(masked, zero);
+    let active = trunc(mask) : bits<1>;
     static if operand_is_memory(2) {
         let address = effective_address operand 2;
         let source = load_cond(address, active) : bits<elem_bits>;
@@ -1681,11 +1290,16 @@ template scalar_vgetexpss(elem_bits: width) {
         let source_vector = read operand 2 : bits<128>;
         let source = vec_extract(source_vector, 0) : bits<elem_bits>;
     }
-    static if suppresses_all_exceptions {
-        opaque (computed) = vgetexpps_sae(source) : bits<elem_bits>;
+    static if get_mantissa {
+        let immediate = const imm_of_operand(3) : bits<8>;
     } else {
-        opaque (computed) = vgetexpps(source, mask) : bits<elem_bits>;
+        let immediate = const 0 : bits<8>;
     }
+    let (daz_on) = read_mxcsr_daz();
+    let (computed, raised) = getexp_mant_lane(source, immediate, daz_on);
+    let no_status = const 0 : bits<32>;
+    let raised = select(active, raised, no_status);
+    expand complete_mxcsr_status(raised);
     static if has_write_mask {
         static if mask_zeroing {
             let fallback = const 0 : bits<elem_bits>;
@@ -1702,48 +1316,10 @@ template scalar_vgetexpss(elem_bits: width) {
     finish fallthrough;
 }
 
-template scalar_vgetexpsd(elem_bits: width) {
+template scalar_vscalef(elem_bits: width, fraction_bits: width, exponent_bias: width) {
     let upper = read operand 1 : bits<128>;
     let mask = read write_mask : bits<64>;
-    let one = const 1 : bits<64>;
-    let masked = binop and(mask, one) : bits<64>;
-    let zero = const 0 : bits<64>;
-    let active = cmp ne(masked, zero);
-    static if operand_is_memory(2) {
-        let address = effective_address operand 2;
-        let source = load_cond(address, active) : bits<elem_bits>;
-    } else {
-        let source_vector = read operand 2 : bits<128>;
-        let source = vec_extract(source_vector, 0) : bits<elem_bits>;
-    }
-    static if suppresses_all_exceptions {
-        opaque (computed) = vgetexppd_sae(source) : bits<elem_bits>;
-    } else {
-        opaque (computed) = vgetexppd(source, mask) : bits<elem_bits>;
-    }
-    static if has_write_mask {
-        static if mask_zeroing {
-            let fallback = const 0 : bits<elem_bits>;
-        } else {
-            let old = read operand 0 : bits<128>;
-            let fallback = vec_extract(old, 0) : bits<elem_bits>;
-        }
-        let selected = select(active, computed, fallback);
-    } else {
-        let selected = snapshot(computed) : bits<elem_bits>;
-    }
-    let result = vec_insert(upper, selected, 0);
-    write operand 0 <- result;
-    finish fallthrough;
-}
-
-template scalar_vscalefss(elem_bits: width) {
-    let upper = read operand 1 : bits<128>;
-    let mask = read write_mask : bits<64>;
-    let one = const 1 : bits<64>;
-    let masked = binop and(mask, one) : bits<64>;
-    let zero = const 0 : bits<64>;
-    let active = cmp ne(masked, zero);
+    let active = trunc(mask) : bits<1>;
     let lhs = vec_extract(upper, 0) : bits<elem_bits>;
     static if operand_is_memory(2) {
         let address = effective_address operand 2;
@@ -1752,12 +1328,11 @@ template scalar_vscalefss(elem_bits: width) {
         let source_vector = read operand 2 : bits<128>;
         let rhs = vec_extract(source_vector, 0) : bits<elem_bits>;
     }
-    static if has_embedded_rounding {
-        let rounding = const embedded_rounding : bits<8>;
-        opaque (computed) = vscalefps_er(lhs, rhs, rounding) : bits<elem_bits>;
-    } else {
-        opaque (computed) = vscalefps(lhs, rhs, mask) : bits<elem_bits>;
-    }
+    let (rounding, daz_on, overflow_masked, underflow_masked, flush_subnormals) = scalef_control();
+    let (computed, raised) = scalef_lane(lhs, rhs, daz_on, rounding, overflow_masked, underflow_masked, flush_subnormals);
+    let no_status = const 0 : bits<32>;
+    let raised = select(active, raised, no_status);
+    expand complete_mxcsr_status(raised);
     static if has_write_mask {
         static if mask_zeroing {
             let fallback = const 0 : bits<elem_bits>;
@@ -1774,194 +1349,10 @@ template scalar_vscalefss(elem_bits: width) {
     finish fallthrough;
 }
 
-template scalar_vscalefsd(elem_bits: width) {
+template scalar_vrange(elem_bits: width, fraction_bits: width) {
     let upper = read operand 1 : bits<128>;
     let mask = read write_mask : bits<64>;
-    let one = const 1 : bits<64>;
-    let masked = binop and(mask, one) : bits<64>;
-    let zero = const 0 : bits<64>;
-    let active = cmp ne(masked, zero);
-    let lhs = vec_extract(upper, 0) : bits<elem_bits>;
-    static if operand_is_memory(2) {
-        let address = effective_address operand 2;
-        let rhs = load_cond(address, active) : bits<elem_bits>;
-    } else {
-        let source_vector = read operand 2 : bits<128>;
-        let rhs = vec_extract(source_vector, 0) : bits<elem_bits>;
-    }
-    static if has_embedded_rounding {
-        let rounding = const embedded_rounding : bits<8>;
-        opaque (computed) = vscalefpd_er(lhs, rhs, rounding) : bits<elem_bits>;
-    } else {
-        opaque (computed) = vscalefpd(lhs, rhs, mask) : bits<elem_bits>;
-    }
-    static if has_write_mask {
-        static if mask_zeroing {
-            let fallback = const 0 : bits<elem_bits>;
-        } else {
-            let old = read operand 0 : bits<128>;
-            let fallback = vec_extract(old, 0) : bits<elem_bits>;
-        }
-        let selected = select(active, computed, fallback);
-    } else {
-        let selected = snapshot(computed) : bits<elem_bits>;
-    }
-    let result = vec_insert(upper, selected, 0);
-    write operand 0 <- result;
-    finish fallthrough;
-}
-
-template scalar_vgetmantss(elem_bits: width) {
-    let upper = read operand 1 : bits<128>;
-    let mask = read write_mask : bits<64>;
-    let one = const 1 : bits<64>;
-    let masked = binop and(mask, one) : bits<64>;
-    let zero = const 0 : bits<64>;
-    let active = cmp ne(masked, zero);
-    static if operand_is_memory(2) {
-        let address = effective_address operand 2;
-        let source = load_cond(address, active) : bits<elem_bits>;
-    } else {
-        let source_vector = read operand 2 : bits<128>;
-        let source = vec_extract(source_vector, 0) : bits<elem_bits>;
-    }
-    let immediate = const imm_of_operand(3) : bits<8>;
-    static if suppresses_all_exceptions {
-        opaque (computed) = vgetmantps_sae(source, immediate) : bits<elem_bits>;
-    } else {
-        opaque (computed) = vgetmantps(source, immediate, mask) : bits<elem_bits>;
-    }
-    static if has_write_mask {
-        static if mask_zeroing {
-            let fallback = const 0 : bits<elem_bits>;
-        } else {
-            let old = read operand 0 : bits<128>;
-            let fallback = vec_extract(old, 0) : bits<elem_bits>;
-        }
-        let selected = select(active, computed, fallback);
-    } else {
-        let selected = snapshot(computed) : bits<elem_bits>;
-    }
-    let result = vec_insert(upper, selected, 0);
-    write operand 0 <- result;
-    finish fallthrough;
-}
-
-template scalar_vgetmantsd(elem_bits: width) {
-    let upper = read operand 1 : bits<128>;
-    let mask = read write_mask : bits<64>;
-    let one = const 1 : bits<64>;
-    let masked = binop and(mask, one) : bits<64>;
-    let zero = const 0 : bits<64>;
-    let active = cmp ne(masked, zero);
-    static if operand_is_memory(2) {
-        let address = effective_address operand 2;
-        let source = load_cond(address, active) : bits<elem_bits>;
-    } else {
-        let source_vector = read operand 2 : bits<128>;
-        let source = vec_extract(source_vector, 0) : bits<elem_bits>;
-    }
-    let immediate = const imm_of_operand(3) : bits<8>;
-    static if suppresses_all_exceptions {
-        opaque (computed) = vgetmantpd_sae(source, immediate) : bits<elem_bits>;
-    } else {
-        opaque (computed) = vgetmantpd(source, immediate, mask) : bits<elem_bits>;
-    }
-    static if has_write_mask {
-        static if mask_zeroing {
-            let fallback = const 0 : bits<elem_bits>;
-        } else {
-            let old = read operand 0 : bits<128>;
-            let fallback = vec_extract(old, 0) : bits<elem_bits>;
-        }
-        let selected = select(active, computed, fallback);
-    } else {
-        let selected = snapshot(computed) : bits<elem_bits>;
-    }
-    let result = vec_insert(upper, selected, 0);
-    write operand 0 <- result;
-    finish fallthrough;
-}
-
-template scalar_vreducess(elem_bits: width) {
-    let upper = read operand 1 : bits<128>;
-    let mask = read write_mask : bits<64>;
-    let one = const 1 : bits<64>;
-    let masked = binop and(mask, one) : bits<64>;
-    let zero = const 0 : bits<64>;
-    let active = cmp ne(masked, zero);
-    static if operand_is_memory(2) {
-        let address = effective_address operand 2;
-        let source = load_cond(address, active) : bits<elem_bits>;
-    } else {
-        let source_vector = read operand 2 : bits<128>;
-        let source = vec_extract(source_vector, 0) : bits<elem_bits>;
-    }
-    let immediate = const imm_of_operand(3) : bits<8>;
-    static if suppresses_all_exceptions {
-        opaque (computed) = vreduceps_sae(source, immediate) : bits<elem_bits>;
-    } else {
-        opaque (computed) = vreduceps(source, immediate, mask) : bits<elem_bits>;
-    }
-    static if has_write_mask {
-        static if mask_zeroing {
-            let fallback = const 0 : bits<elem_bits>;
-        } else {
-            let old = read operand 0 : bits<128>;
-            let fallback = vec_extract(old, 0) : bits<elem_bits>;
-        }
-        let selected = select(active, computed, fallback);
-    } else {
-        let selected = snapshot(computed) : bits<elem_bits>;
-    }
-    let result = vec_insert(upper, selected, 0);
-    write operand 0 <- result;
-    finish fallthrough;
-}
-
-template scalar_vreducesd(elem_bits: width) {
-    let upper = read operand 1 : bits<128>;
-    let mask = read write_mask : bits<64>;
-    let one = const 1 : bits<64>;
-    let masked = binop and(mask, one) : bits<64>;
-    let zero = const 0 : bits<64>;
-    let active = cmp ne(masked, zero);
-    static if operand_is_memory(2) {
-        let address = effective_address operand 2;
-        let source = load_cond(address, active) : bits<elem_bits>;
-    } else {
-        let source_vector = read operand 2 : bits<128>;
-        let source = vec_extract(source_vector, 0) : bits<elem_bits>;
-    }
-    let immediate = const imm_of_operand(3) : bits<8>;
-    static if suppresses_all_exceptions {
-        opaque (computed) = vreducepd_sae(source, immediate) : bits<elem_bits>;
-    } else {
-        opaque (computed) = vreducepd(source, immediate, mask) : bits<elem_bits>;
-    }
-    static if has_write_mask {
-        static if mask_zeroing {
-            let fallback = const 0 : bits<elem_bits>;
-        } else {
-            let old = read operand 0 : bits<128>;
-            let fallback = vec_extract(old, 0) : bits<elem_bits>;
-        }
-        let selected = select(active, computed, fallback);
-    } else {
-        let selected = snapshot(computed) : bits<elem_bits>;
-    }
-    let result = vec_insert(upper, selected, 0);
-    write operand 0 <- result;
-    finish fallthrough;
-}
-
-template scalar_vrangess(elem_bits: width) {
-    let upper = read operand 1 : bits<128>;
-    let mask = read write_mask : bits<64>;
-    let one = const 1 : bits<64>;
-    let masked = binop and(mask, one) : bits<64>;
-    let zero = const 0 : bits<64>;
-    let active = cmp ne(masked, zero);
+    let active = trunc(mask) : bits<1>;
     let lhs = vec_extract(upper, 0) : bits<elem_bits>;
     static if operand_is_memory(2) {
         let address = effective_address operand 2;
@@ -1971,11 +1362,11 @@ template scalar_vrangess(elem_bits: width) {
         let rhs = vec_extract(source_vector, 0) : bits<elem_bits>;
     }
     let immediate = const imm_of_operand(3) : bits<8>;
-    static if suppresses_all_exceptions {
-        opaque (computed) = vrangeps_sae(lhs, rhs, immediate) : bits<elem_bits>;
-    } else {
-        opaque (computed) = vrangeps(lhs, rhs, immediate, mask) : bits<elem_bits>;
-    }
+    let (daz_on) = read_mxcsr_daz();
+    let (computed, raised) = range_lane(lhs, rhs, immediate, daz_on);
+    let no_status = const 0 : bits<32>;
+    let raised = select(active, raised, no_status);
+    expand complete_mxcsr_status(raised);
     static if has_write_mask {
         static if mask_zeroing {
             let fallback = const 0 : bits<elem_bits>;
@@ -1992,49 +1383,9 @@ template scalar_vrangess(elem_bits: width) {
     finish fallthrough;
 }
 
-template scalar_vrangesd(elem_bits: width) {
-    let upper = read operand 1 : bits<128>;
+template scalar_vfpclass(elem_bits: width, fraction_bits: width) {
     let mask = read write_mask : bits<64>;
-    let one = const 1 : bits<64>;
-    let masked = binop and(mask, one) : bits<64>;
-    let zero = const 0 : bits<64>;
-    let active = cmp ne(masked, zero);
-    let lhs = vec_extract(upper, 0) : bits<elem_bits>;
-    static if operand_is_memory(2) {
-        let address = effective_address operand 2;
-        let rhs = load_cond(address, active) : bits<elem_bits>;
-    } else {
-        let source_vector = read operand 2 : bits<128>;
-        let rhs = vec_extract(source_vector, 0) : bits<elem_bits>;
-    }
-    let immediate = const imm_of_operand(3) : bits<8>;
-    static if suppresses_all_exceptions {
-        opaque (computed) = vrangepd_sae(lhs, rhs, immediate) : bits<elem_bits>;
-    } else {
-        opaque (computed) = vrangepd(lhs, rhs, immediate, mask) : bits<elem_bits>;
-    }
-    static if has_write_mask {
-        static if mask_zeroing {
-            let fallback = const 0 : bits<elem_bits>;
-        } else {
-            let old = read operand 0 : bits<128>;
-            let fallback = vec_extract(old, 0) : bits<elem_bits>;
-        }
-        let selected = select(active, computed, fallback);
-    } else {
-        let selected = snapshot(computed) : bits<elem_bits>;
-    }
-    let result = vec_insert(upper, selected, 0);
-    write operand 0 <- result;
-    finish fallthrough;
-}
-
-template scalar_vfpclassss(elem_bits: width) {
-    let mask = read write_mask : bits<64>;
-    let one = const 1 : bits<64>;
-    let masked = binop and(mask, one) : bits<64>;
-    let zero = const 0 : bits<64>;
-    let active = cmp ne(masked, zero);
+    let active = trunc(mask) : bits<1>;
     static if operand_is_memory(1) {
         let address = effective_address operand 1;
         let source = load_cond(address, active) : bits<elem_bits>;
@@ -2043,43 +1394,18 @@ template scalar_vfpclassss(elem_bits: width) {
         let source = vec_extract(source_vector, 0) : bits<elem_bits>;
     }
     let immediate = const imm_of_operand(2) : bits<8>;
-    opaque (classified) = vfpclassps(source, immediate) : bits<1>;
-    let false_value = const 0 : bits<1>;
-    let selected = select(active, classified, false_value);
+    let (daz_on) = read_mxcsr_daz();
+    let (classified) = fpclass_predicate(source, immediate, daz_on);
+    let selected = binop and(active, classified) : bits<1>;
     let result = zext(selected) : bits<64>;
     write operand 0 <- result;
     finish fallthrough;
 }
 
-template scalar_vfpclasssd(elem_bits: width) {
-    let mask = read write_mask : bits<64>;
-    let one = const 1 : bits<64>;
-    let masked = binop and(mask, one) : bits<64>;
-    let zero = const 0 : bits<64>;
-    let active = cmp ne(masked, zero);
-    static if operand_is_memory(1) {
-        let address = effective_address operand 1;
-        let source = load_cond(address, active) : bits<elem_bits>;
-    } else {
-        let source_vector = read operand 1 : bits<128>;
-        let source = vec_extract(source_vector, 0) : bits<elem_bits>;
-    }
-    let immediate = const imm_of_operand(2) : bits<8>;
-    opaque (classified) = vfpclasspd(source, immediate) : bits<1>;
-    let false_value = const 0 : bits<1>;
-    let selected = select(active, classified, false_value);
-    let result = zext(selected) : bits<64>;
-    write operand 0 <- result;
-    finish fallthrough;
-}
-
-template scalar_vrndscaless(elem_bits: width) {
+template scalar_rndscale_reduce(elem_bits: width, fraction_bits: width, exponent_bias: width, reduce: width, immediate_operand: width) {
     let upper = read operand 1 : bits<128>;
     let mask = read write_mask : bits<64>;
-    let one = const 1 : bits<64>;
-    let masked = binop and(mask, one) : bits<64>;
-    let zero = const 0 : bits<64>;
-    let active = cmp ne(masked, zero);
+    let active = trunc(mask) : bits<1>;
     static if operand_is_memory(2) {
         let address = effective_address operand 2;
         let source = load_cond(address, active) : bits<elem_bits>;
@@ -2087,12 +1413,17 @@ template scalar_vrndscaless(elem_bits: width) {
         let source_vector = read operand 2 : bits<128>;
         let source = vec_extract(source_vector, 0) : bits<elem_bits>;
     }
-    let immediate = const imm_of_operand(3) : bits<8>;
-    static if suppresses_all_exceptions {
-        opaque (computed) = vrndscaless_sae(source, immediate) : bits<elem_bits>;
+    let immediate = const imm_of_operand(immediate_operand) : bits<8>;
+    let (quantum_exponent, rounding, daz_on, spe) = rndscale_control(immediate);
+    static if reduce {
+        let (underflow_masked, flush_subnormals) = simd_underflow_control();
+        let (computed, raised) = reduce_lane(source, quantum_exponent, rounding, daz_on, spe, underflow_masked, flush_subnormals);
     } else {
-        opaque (computed) = vrndscaless(source, immediate, mask) : bits<elem_bits>;
+        let (computed, raised) = rndscale_lane(source, quantum_exponent, rounding, daz_on, spe);
     }
+    let no_status = const 0 : bits<32>;
+    let raised = select(active, raised, no_status);
+    expand complete_mxcsr_status(raised);
     static if has_write_mask {
         static if mask_zeroing {
             let fallback = const 0 : bits<elem_bits>;
@@ -2109,50 +1440,11 @@ template scalar_vrndscaless(elem_bits: width) {
     finish fallthrough;
 }
 
-template scalar_vrndscalesd(elem_bits: width) {
-    let upper = read operand 1 : bits<128>;
-    let mask = read write_mask : bits<64>;
-    let one = const 1 : bits<64>;
-    let masked = binop and(mask, one) : bits<64>;
-    let zero = const 0 : bits<64>;
-    let active = cmp ne(masked, zero);
-    static if operand_is_memory(2) {
-        let address = effective_address operand 2;
-        let source = load_cond(address, active) : bits<elem_bits>;
-    } else {
-        let source_vector = read operand 2 : bits<128>;
-        let source = vec_extract(source_vector, 0) : bits<elem_bits>;
-    }
-    let immediate = const imm_of_operand(3) : bits<8>;
-    static if suppresses_all_exceptions {
-        opaque (computed) = vrndscalesd_sae(source, immediate) : bits<elem_bits>;
-    } else {
-        opaque (computed) = vrndscalesd(source, immediate, mask) : bits<elem_bits>;
-    }
-    static if has_write_mask {
-        static if mask_zeroing {
-            let fallback = const 0 : bits<elem_bits>;
-        } else {
-            let old = read operand 0 : bits<128>;
-            let fallback = vec_extract(old, 0) : bits<elem_bits>;
-        }
-        let selected = select(active, computed, fallback);
-    } else {
-        let selected = snapshot(computed) : bits<elem_bits>;
-    }
-    let result = vec_insert(upper, selected, 0);
-    write operand 0 <- result;
-    finish fallthrough;
-}
-
-template scalar_vfixupimmss(elem_bits: width) {
+template scalar_vfixupimm(elem_bits: width, fraction_bits: width, exponent_bias: width) {
     let old = read operand 0 : bits<128>;
     let upper = read operand 1 : bits<128>;
     let mask = read write_mask : bits<64>;
-    let one = const 1 : bits<64>;
-    let masked = binop and(mask, one) : bits<64>;
-    let zero = const 0 : bits<64>;
-    let active = cmp ne(masked, zero);
+    let active = trunc(mask) : bits<1>;
     let lhs = vec_extract(upper, 0) : bits<elem_bits>;
     static if operand_is_memory(2) {
         let address = effective_address operand 2;
@@ -2164,63 +1456,20 @@ template scalar_vfixupimmss(elem_bits: width) {
     let immediate = const imm_of_operand(3) : bits<8>;
     // DEST lane 0 is a data input: token response 0 returns it unchanged.
     let dest_lane = vec_extract(old, 0) : bits<elem_bits>;
-    static if suppresses_all_exceptions {
-        opaque (computed) = vfixupimmss_sae(dest_lane, lhs, rhs, immediate) : bits<elem_bits>;
-    } else {
-        opaque (computed) = vfixupimmss(dest_lane, lhs, rhs, immediate, mask) : bits<elem_bits>;
-    }
+    let (daz_on) = read_mxcsr_daz();
+    let (computed, raised) = fixup_lane(dest_lane, lhs, rhs, immediate, daz_on);
+    let no_status = const 0 : bits<32>;
+    let raised = select(active, raised, no_status);
+    expand fold_status_unless_sae(raised);
     static if mask_zeroing {
         let fallback = const 0 : bits<elem_bits>;
-        let selected = select(active, computed, fallback);
-        let result = vec_insert(upper, selected, 0);
-        write operand 0 <- result;
-        finish fallthrough;
     } else {
-        let fallback = vec_extract(old, 0) : bits<elem_bits>;
-        let selected = select(active, computed, fallback);
-        let result = vec_insert(upper, selected, 0);
-        write operand 0 <- result;
-        finish fallthrough;
+        let fallback = snapshot(dest_lane) : bits<elem_bits>;
     }
-}
-
-template scalar_vfixupimmsd(elem_bits: width) {
-    let old = read operand 0 : bits<128>;
-    let upper = read operand 1 : bits<128>;
-    let mask = read write_mask : bits<64>;
-    let one = const 1 : bits<64>;
-    let masked = binop and(mask, one) : bits<64>;
-    let zero = const 0 : bits<64>;
-    let active = cmp ne(masked, zero);
-    let lhs = vec_extract(upper, 0) : bits<elem_bits>;
-    static if operand_is_memory(2) {
-        let address = effective_address operand 2;
-        let rhs = load_cond(address, active) : bits<elem_bits>;
-    } else {
-        let source_vector = read operand 2 : bits<128>;
-        let rhs = vec_extract(source_vector, 0) : bits<elem_bits>;
-    }
-    let immediate = const imm_of_operand(3) : bits<8>;
-    // DEST lane 0 is a data input: token response 0 returns it unchanged.
-    let dest_lane = vec_extract(old, 0) : bits<elem_bits>;
-    static if suppresses_all_exceptions {
-        opaque (computed) = vfixupimmsd_sae(dest_lane, lhs, rhs, immediate) : bits<elem_bits>;
-    } else {
-        opaque (computed) = vfixupimmsd(dest_lane, lhs, rhs, immediate, mask) : bits<elem_bits>;
-    }
-    static if mask_zeroing {
-        let fallback = const 0 : bits<elem_bits>;
-        let selected = select(active, computed, fallback);
-        let result = vec_insert(upper, selected, 0);
-        write operand 0 <- result;
-        finish fallthrough;
-    } else {
-        let fallback = vec_extract(old, 0) : bits<elem_bits>;
-        let selected = select(active, computed, fallback);
-        let result = vec_insert(upper, selected, 0);
-        write operand 0 <- result;
-        finish fallthrough;
-    }
+    let selected = select(active, computed, fallback);
+    let result = vec_insert(upper, selected, 0);
+    write operand 0 <- result;
+    finish fallthrough;
 }
 
 template packed_rcpps(elem_bits: width, log2_lanes: width) {
@@ -2281,42 +1530,42 @@ program VRCP14PS route "VRCP14PS" = packed_vrcp14(32, 5, 23, 8, 127);
 program VRCP14PD route "VRCP14PD" = packed_vrcp14(64, 6, 52, 11, 1023);
 program VRSQRT14PS route "VRSQRT14PS" = packed_vrsqrt14(32, 5, 23, 8, 127);
 program VRSQRT14PD route "VRSQRT14PD" = packed_vrsqrt14(64, 6, 52, 11, 1023);
-program VGETEXPPS route "VGETEXPPS" = packed_vgetexpps(32, 5);
-program VGETEXPPD route "VGETEXPPD" = packed_vgetexppd(64, 6);
-program VSCALEFPS route "VSCALEFPS" = packed_vscalefps(32, 5);
-program VSCALEFPD route "VSCALEFPD" = packed_vscalefpd(64, 6);
-program VGETMANTPS route "VGETMANTPS" = packed_vgetmantps(32, 5);
-program VGETMANTPD route "VGETMANTPD" = packed_vgetmantpd(64, 6);
-program VREDUCEPS route "VREDUCEPS" = packed_vreduceps(32, 5);
-program VREDUCEPD route "VREDUCEPD" = packed_vreducepd(64, 6);
-program VRANGEPS route "VRANGEPS" = packed_vrangeps(32, 5);
-program VRANGEPD route "VRANGEPD" = packed_vrangepd(64, 6);
-program VFPCLASSPS route "VFPCLASSPS" = packed_vfpclassps(32, 5);
-program VFPCLASSPD route "VFPCLASSPD" = packed_vfpclasspd(64, 6);
-program VRNDSCALEPS route "VRNDSCALEPS" = packed_vrndscaleps(32, 5);
-program VRNDSCALEPD route "VRNDSCALEPD" = packed_vrndscalepd(64, 6);
-program VFIXUPIMMPS route "VFIXUPIMMPS" = packed_vfixupimmps(32, 5);
-program VFIXUPIMMPD route "VFIXUPIMMPD" = packed_vfixupimmpd(64, 6);
+program VGETEXPPS route "VGETEXPPS" = packed_getexp_mant(32, 5, 23, 127, 0);
+program VGETEXPPD route "VGETEXPPD" = packed_getexp_mant(64, 6, 52, 1023, 0);
+program VSCALEFPS route "VSCALEFPS" = packed_vscalef(32, 5, 23, 127);
+program VSCALEFPD route "VSCALEFPD" = packed_vscalef(64, 6, 52, 1023);
+program VGETMANTPS route "VGETMANTPS" = packed_getexp_mant(32, 5, 23, 127, 1);
+program VGETMANTPD route "VGETMANTPD" = packed_getexp_mant(64, 6, 52, 1023, 1);
+program VREDUCEPS route "VREDUCEPS" = packed_rndscale_reduce(32, 5, 23, 127, 1, 2);
+program VREDUCEPD route "VREDUCEPD" = packed_rndscale_reduce(64, 6, 52, 1023, 1, 2);
+program VRANGEPS route "VRANGEPS" = packed_vrange(32, 5, 23);
+program VRANGEPD route "VRANGEPD" = packed_vrange(64, 6, 52);
+program VFPCLASSPS route "VFPCLASSPS" = packed_vfpclass(32, 5, 23);
+program VFPCLASSPD route "VFPCLASSPD" = packed_vfpclass(64, 6, 52);
+program VRNDSCALEPS route "VRNDSCALEPS" = packed_rndscale_reduce(32, 5, 23, 127, 0, 2);
+program VRNDSCALEPD route "VRNDSCALEPD" = packed_rndscale_reduce(64, 6, 52, 1023, 0, 2);
+program VFIXUPIMMPS route "VFIXUPIMMPS" = packed_vfixupimm(32, 5, 23, 127);
+program VFIXUPIMMPD route "VFIXUPIMMPD" = packed_vfixupimm(64, 6, 52, 1023);
 program VRCP14SS route "VRCP14SS" = scalar_vrcp14(32, 23, 8, 127);
 program VRCP14SD route "VRCP14SD" = scalar_vrcp14(64, 52, 11, 1023);
 program VRSQRT14SS route "VRSQRT14SS" = scalar_vrsqrt14(32, 23, 8, 127);
 program VRSQRT14SD route "VRSQRT14SD" = scalar_vrsqrt14(64, 52, 11, 1023);
-program VGETEXPSS route "VGETEXPSS" = scalar_vgetexpss(32);
-program VGETEXPSD route "VGETEXPSD" = scalar_vgetexpsd(64);
-program VSCALEFSS route "VSCALEFSS" = scalar_vscalefss(32);
-program VSCALEFSD route "VSCALEFSD" = scalar_vscalefsd(64);
-program VGETMANTSS route "VGETMANTSS" = scalar_vgetmantss(32);
-program VGETMANTSD route "VGETMANTSD" = scalar_vgetmantsd(64);
-program VREDUCESS route "VREDUCESS" = scalar_vreducess(32);
-program VREDUCESD route "VREDUCESD" = scalar_vreducesd(64);
-program VRANGESS route "VRANGESS" = scalar_vrangess(32);
-program VRANGESD route "VRANGESD" = scalar_vrangesd(64);
-program VFPCLASSSS route "VFPCLASSSS" = scalar_vfpclassss(32);
-program VFPCLASSSD route "VFPCLASSSD" = scalar_vfpclasssd(64);
-program VRNDSCALESS route "VRNDSCALESS" = scalar_vrndscaless(32);
-program VRNDSCALESD route "VRNDSCALESD" = scalar_vrndscalesd(64);
-program VFIXUPIMMSS route "VFIXUPIMMSS" = scalar_vfixupimmss(32);
-program VFIXUPIMMSD route "VFIXUPIMMSD" = scalar_vfixupimmsd(64);
+program VGETEXPSS route "VGETEXPSS" = scalar_getexp_mant(32, 23, 127, 0);
+program VGETEXPSD route "VGETEXPSD" = scalar_getexp_mant(64, 52, 1023, 0);
+program VSCALEFSS route "VSCALEFSS" = scalar_vscalef(32, 23, 127);
+program VSCALEFSD route "VSCALEFSD" = scalar_vscalef(64, 52, 1023);
+program VGETMANTSS route "VGETMANTSS" = scalar_getexp_mant(32, 23, 127, 1);
+program VGETMANTSD route "VGETMANTSD" = scalar_getexp_mant(64, 52, 1023, 1);
+program VREDUCESS route "VREDUCESS" = scalar_rndscale_reduce(32, 23, 127, 1, 3);
+program VREDUCESD route "VREDUCESD" = scalar_rndscale_reduce(64, 52, 1023, 1, 3);
+program VRANGESS route "VRANGESS" = scalar_vrange(32, 23);
+program VRANGESD route "VRANGESD" = scalar_vrange(64, 52);
+program VFPCLASSSS route "VFPCLASSSS" = scalar_vfpclass(32, 23);
+program VFPCLASSSD route "VFPCLASSSD" = scalar_vfpclass(64, 52);
+program VRNDSCALESS route "VRNDSCALESS" = scalar_rndscale_reduce(32, 23, 127, 0, 3);
+program VRNDSCALESD route "VRNDSCALESD" = scalar_rndscale_reduce(64, 52, 1023, 0, 3);
+program VFIXUPIMMSS route "VFIXUPIMMSS" = scalar_vfixupimm(32, 23, 127);
+program VFIXUPIMMSD route "VFIXUPIMMSD" = scalar_vfixupimm(64, 52, 1023);
 program RCPPS route "RCPPS" = packed_rcpps(32, 5);
 program RSQRTPS route "RSQRTPS" = packed_rsqrtps(32, 5);
 program VRCPPS route "VRCPPS" = packed_rcpps(32, 5);
@@ -2432,9 +1681,8 @@ form VSCALEFPS_XMM_K1Z_XMM_XMMM128B32 for VSCALEFPS {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSCALEFPS_YMM_K1Z_YMM_YMMM256B32 for VSCALEFPS {
     decoder "EVEX_Vscalefps_ymm_k1z_ymm_ymmm256b32";
@@ -2450,9 +1698,8 @@ form VSCALEFPS_YMM_K1Z_YMM_YMMM256B32 for VSCALEFPS {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSCALEFPS_ZMM_K1Z_ZMM_ZMMM512B32_ER for VSCALEFPS {
     decoder "EVEX_Vscalefps_zmm_k1z_zmm_zmmm512b32_er";
@@ -2468,9 +1715,8 @@ form VSCALEFPS_ZMM_K1Z_ZMM_ZMMM512B32_ER for VSCALEFPS {
     evex_b broadcast operand 2 bits<32> register rounding optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSCALEFPD_XMM_K1Z_XMM_XMMM128B64 for VSCALEFPD {
     decoder "EVEX_Vscalefpd_xmm_k1z_xmm_xmmm128b64";
@@ -2486,9 +1732,8 @@ form VSCALEFPD_XMM_K1Z_XMM_XMMM128B64 for VSCALEFPD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSCALEFPD_YMM_K1Z_YMM_YMMM256B64 for VSCALEFPD {
     decoder "EVEX_Vscalefpd_ymm_k1z_ymm_ymmm256b64";
@@ -2504,9 +1749,8 @@ form VSCALEFPD_YMM_K1Z_YMM_YMMM256B64 for VSCALEFPD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSCALEFPD_ZMM_K1Z_ZMM_ZMMM512B64_ER for VSCALEFPD {
     decoder "EVEX_Vscalefpd_zmm_k1z_zmm_zmmm512b64_er";
@@ -2522,9 +1766,8 @@ form VSCALEFPD_ZMM_K1Z_ZMM_ZMMM512B64_ER for VSCALEFPD {
     evex_b broadcast operand 2 bits<64> register rounding optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSCALEFSS_XMM_K1Z_XMM_XMMM32_ER for VSCALEFSS {
     decoder "EVEX_Vscalefss_xmm_k1z_xmm_xmmm32_er";
@@ -2539,9 +1782,8 @@ form VSCALEFSS_XMM_K1Z_XMM_XMMM32_ER for VSCALEFSS {
     rounding(nearest, down, up, zero);
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSCALEFSD_XMM_K1Z_XMM_XMMM64_ER for VSCALEFSD {
     decoder "EVEX_Vscalefsd_xmm_k1z_xmm_xmmm64_er";
@@ -2556,9 +1798,8 @@ form VSCALEFSD_XMM_K1Z_XMM_XMMM64_ER for VSCALEFSD {
     rounding(nearest, down, up, zero);
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VGETEXPPS_XMM_K1Z_XMMM128B32 for VGETEXPPS {
     decoder "EVEX_Vgetexpps_xmm_k1z_xmmm128b32";
@@ -2573,9 +1814,8 @@ form VGETEXPPS_XMM_K1Z_XMMM128B32 for VGETEXPPS {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VGETEXPPS_YMM_K1Z_YMMM256B32 for VGETEXPPS {
     decoder "EVEX_Vgetexpps_ymm_k1z_ymmm256b32";
@@ -2590,9 +1830,8 @@ form VGETEXPPS_YMM_K1Z_YMMM256B32 for VGETEXPPS {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VGETEXPPS_ZMM_K1Z_ZMMM512B32_SAE for VGETEXPPS {
     decoder "EVEX_Vgetexpps_zmm_k1z_zmmm512b32_sae";
@@ -2607,9 +1846,8 @@ form VGETEXPPS_ZMM_K1Z_ZMMM512B32_SAE for VGETEXPPS {
     evex_b broadcast operand 1 bits<32> register sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VGETEXPPD_XMM_K1Z_XMMM128B64 for VGETEXPPD {
     decoder "EVEX_Vgetexppd_xmm_k1z_xmmm128b64";
@@ -2624,9 +1862,8 @@ form VGETEXPPD_XMM_K1Z_XMMM128B64 for VGETEXPPD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VGETEXPPD_YMM_K1Z_YMMM256B64 for VGETEXPPD {
     decoder "EVEX_Vgetexppd_ymm_k1z_ymmm256b64";
@@ -2641,9 +1878,8 @@ form VGETEXPPD_YMM_K1Z_YMMM256B64 for VGETEXPPD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VGETEXPPD_ZMM_K1Z_ZMMM512B64_SAE for VGETEXPPD {
     decoder "EVEX_Vgetexppd_zmm_k1z_zmmm512b64_sae";
@@ -2658,9 +1894,8 @@ form VGETEXPPD_ZMM_K1Z_ZMMM512B64_SAE for VGETEXPPD {
     evex_b broadcast operand 1 bits<64> register sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VGETEXPSS_XMM_K1Z_XMM_XMMM32_SAE for VGETEXPSS {
     decoder "EVEX_Vgetexpss_xmm_k1z_xmm_xmmm32_sae";
@@ -2675,9 +1910,8 @@ form VGETEXPSS_XMM_K1Z_XMM_XMMM32_SAE for VGETEXPSS {
     sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VGETEXPSD_XMM_K1Z_XMM_XMMM64_SAE for VGETEXPSD {
     decoder "EVEX_Vgetexpsd_xmm_k1z_xmm_xmmm64_sae";
@@ -2692,9 +1926,8 @@ form VGETEXPSD_XMM_K1Z_XMM_XMMM64_SAE for VGETEXPSD {
     sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VRCP14PS_XMM_K1Z_XMMM128B32 for VRCP14PS {
     decoder "EVEX_Vrcp14ps_xmm_k1z_xmmm128b32";
@@ -2978,8 +2211,7 @@ form VRNDSCALEPS_XMM_K1Z_XMMM128B32_IMM8 for VRNDSCALEPS {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
+    // RC and DAZ are inputs. Without SAE, the active lanes can set IE or PE.
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VRNDSCALEPS_YMM_K1Z_YMMM256B32_IMM8 for VRNDSCALEPS {
@@ -2996,8 +2228,7 @@ form VRNDSCALEPS_YMM_K1Z_YMMM256B32_IMM8 for VRNDSCALEPS {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
+    // RC and DAZ are inputs. Without SAE, the active lanes can set IE or PE.
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VRNDSCALEPS_ZMM_K1Z_ZMMM512B32_IMM8_SAE for VRNDSCALEPS {
@@ -3014,8 +2245,7 @@ form VRNDSCALEPS_ZMM_K1Z_ZMMM512B32_IMM8_SAE for VRNDSCALEPS {
     evex_b broadcast operand 1 bits<32> register sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
+    // RC and DAZ are inputs. Without SAE, the active lanes can set IE or PE.
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VRNDSCALEPD_XMM_K1Z_XMMM128B64_IMM8 for VRNDSCALEPD {
@@ -3032,8 +2262,7 @@ form VRNDSCALEPD_XMM_K1Z_XMMM128B64_IMM8 for VRNDSCALEPD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
+    // RC and DAZ are inputs. Without SAE, the active lanes can set IE or PE.
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VRNDSCALEPD_YMM_K1Z_YMMM256B64_IMM8 for VRNDSCALEPD {
@@ -3050,8 +2279,7 @@ form VRNDSCALEPD_YMM_K1Z_YMMM256B64_IMM8 for VRNDSCALEPD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
+    // RC and DAZ are inputs. Without SAE, the active lanes can set IE or PE.
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VRNDSCALEPD_ZMM_K1Z_ZMMM512B64_IMM8_SAE for VRNDSCALEPD {
@@ -3068,8 +2296,7 @@ form VRNDSCALEPD_ZMM_K1Z_ZMMM512B64_IMM8_SAE for VRNDSCALEPD {
     evex_b broadcast operand 1 bits<64> register sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
+    // RC and DAZ are inputs. Without SAE, the active lanes can set IE or PE.
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VRNDSCALESS_XMM_K1Z_XMM_XMMM32_IMM8_SAE for VRNDSCALESS {
@@ -3086,8 +2313,7 @@ form VRNDSCALESS_XMM_K1Z_XMM_XMMM32_IMM8_SAE for VRNDSCALESS {
     sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
+    // RC and DAZ are inputs. Without SAE, the active lanes can set IE or PE.
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VRNDSCALESD_XMM_K1Z_XMM_XMMM64_IMM8_SAE for VRNDSCALESD {
@@ -3104,8 +2330,7 @@ form VRNDSCALESD_XMM_K1Z_XMM_XMMM64_IMM8_SAE for VRNDSCALESD {
     sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
+    // RC and DAZ are inputs. Without SAE, the active lanes can set IE or PE.
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VGETMANTPS_XMM_K1Z_XMMM128B32_IMM8 for VGETMANTPS {
@@ -3122,9 +2347,8 @@ form VGETMANTPS_XMM_K1Z_XMMM128B32_IMM8 for VGETMANTPS {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VGETMANTPS_YMM_K1Z_YMMM256B32_IMM8 for VGETMANTPS {
     decoder "EVEX_Vgetmantps_ymm_k1z_ymmm256b32_imm8";
@@ -3140,9 +2364,8 @@ form VGETMANTPS_YMM_K1Z_YMMM256B32_IMM8 for VGETMANTPS {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VGETMANTPS_ZMM_K1Z_ZMMM512B32_IMM8_SAE for VGETMANTPS {
     decoder "EVEX_Vgetmantps_zmm_k1z_zmmm512b32_imm8_sae";
@@ -3158,9 +2381,8 @@ form VGETMANTPS_ZMM_K1Z_ZMMM512B32_IMM8_SAE for VGETMANTPS {
     evex_b broadcast operand 1 bits<32> register sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VGETMANTPD_XMM_K1Z_XMMM128B64_IMM8 for VGETMANTPD {
     decoder "EVEX_Vgetmantpd_xmm_k1z_xmmm128b64_imm8";
@@ -3176,9 +2398,8 @@ form VGETMANTPD_XMM_K1Z_XMMM128B64_IMM8 for VGETMANTPD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VGETMANTPD_YMM_K1Z_YMMM256B64_IMM8 for VGETMANTPD {
     decoder "EVEX_Vgetmantpd_ymm_k1z_ymmm256b64_imm8";
@@ -3194,9 +2415,8 @@ form VGETMANTPD_YMM_K1Z_YMMM256B64_IMM8 for VGETMANTPD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VGETMANTPD_ZMM_K1Z_ZMMM512B64_IMM8_SAE for VGETMANTPD {
     decoder "EVEX_Vgetmantpd_zmm_k1z_zmmm512b64_imm8_sae";
@@ -3212,9 +2432,8 @@ form VGETMANTPD_ZMM_K1Z_ZMMM512B64_IMM8_SAE for VGETMANTPD {
     evex_b broadcast operand 1 bits<64> register sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VGETMANTSS_XMM_K1Z_XMM_XMMM32_IMM8_SAE for VGETMANTSS {
     decoder "EVEX_Vgetmantss_xmm_k1z_xmm_xmmm32_imm8_sae";
@@ -3230,9 +2449,8 @@ form VGETMANTSS_XMM_K1Z_XMM_XMMM32_IMM8_SAE for VGETMANTSS {
     sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VGETMANTSD_XMM_K1Z_XMM_XMMM64_IMM8_SAE for VGETMANTSD {
     decoder "EVEX_Vgetmantsd_xmm_k1z_xmm_xmmm64_imm8_sae";
@@ -3248,9 +2466,8 @@ form VGETMANTSD_XMM_K1Z_XMM_XMMM64_IMM8_SAE for VGETMANTSD {
     sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VRANGEPS_XMM_K1Z_XMM_XMMM128B32_IMM8 for VRANGEPS {
     decoder "EVEX_Vrangeps_xmm_k1z_xmm_xmmm128b32_imm8";
@@ -3267,9 +2484,8 @@ form VRANGEPS_XMM_K1Z_XMM_XMMM128B32_IMM8 for VRANGEPS {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VRANGEPS_YMM_K1Z_YMM_YMMM256B32_IMM8 for VRANGEPS {
     decoder "EVEX_Vrangeps_ymm_k1z_ymm_ymmm256b32_imm8";
@@ -3286,9 +2502,8 @@ form VRANGEPS_YMM_K1Z_YMM_YMMM256B32_IMM8 for VRANGEPS {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VRANGEPS_ZMM_K1Z_ZMM_ZMMM512B32_IMM8_SAE for VRANGEPS {
     decoder "EVEX_Vrangeps_zmm_k1z_zmm_zmmm512b32_imm8_sae";
@@ -3305,9 +2520,8 @@ form VRANGEPS_ZMM_K1Z_ZMM_ZMMM512B32_IMM8_SAE for VRANGEPS {
     evex_b broadcast operand 2 bits<32> register sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VRANGEPD_XMM_K1Z_XMM_XMMM128B64_IMM8 for VRANGEPD {
     decoder "EVEX_Vrangepd_xmm_k1z_xmm_xmmm128b64_imm8";
@@ -3324,9 +2538,8 @@ form VRANGEPD_XMM_K1Z_XMM_XMMM128B64_IMM8 for VRANGEPD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VRANGEPD_YMM_K1Z_YMM_YMMM256B64_IMM8 for VRANGEPD {
     decoder "EVEX_Vrangepd_ymm_k1z_ymm_ymmm256b64_imm8";
@@ -3343,9 +2556,8 @@ form VRANGEPD_YMM_K1Z_YMM_YMMM256B64_IMM8 for VRANGEPD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VRANGEPD_ZMM_K1Z_ZMM_ZMMM512B64_IMM8_SAE for VRANGEPD {
     decoder "EVEX_Vrangepd_zmm_k1z_zmm_zmmm512b64_imm8_sae";
@@ -3362,9 +2574,8 @@ form VRANGEPD_ZMM_K1Z_ZMM_ZMMM512B64_IMM8_SAE for VRANGEPD {
     evex_b broadcast operand 2 bits<64> register sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VRANGESS_XMM_K1Z_XMM_XMMM32_IMM8_SAE for VRANGESS {
     decoder "EVEX_Vrangess_xmm_k1z_xmm_xmmm32_imm8_sae";
@@ -3380,9 +2591,8 @@ form VRANGESS_XMM_K1Z_XMM_XMMM32_IMM8_SAE for VRANGESS {
     sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VRANGESD_XMM_K1Z_XMM_XMMM64_IMM8_SAE for VRANGESD {
     decoder "EVEX_Vrangesd_xmm_k1z_xmm_xmmm64_imm8_sae";
@@ -3398,9 +2608,8 @@ form VRANGESD_XMM_K1Z_XMM_XMMM64_IMM8_SAE for VRANGESD {
     sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFIXUPIMMPS_XMM_K1Z_XMM_XMMM128B32_IMM8 for VFIXUPIMMPS {
     decoder "EVEX_Vfixupimmps_xmm_k1z_xmm_xmmm128b32_imm8";
@@ -3417,8 +2626,6 @@ form VFIXUPIMMPS_XMM_K1Z_XMM_XMMM128B32_IMM8 for VFIXUPIMMPS {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VFIXUPIMMPS_YMM_K1Z_YMM_YMMM256B32_IMM8 for VFIXUPIMMPS {
@@ -3436,8 +2643,6 @@ form VFIXUPIMMPS_YMM_K1Z_YMM_YMMM256B32_IMM8 for VFIXUPIMMPS {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VFIXUPIMMPS_ZMM_K1Z_ZMM_ZMMM512B32_IMM8_SAE for VFIXUPIMMPS {
@@ -3455,8 +2660,6 @@ form VFIXUPIMMPS_ZMM_K1Z_ZMM_ZMMM512B32_IMM8_SAE for VFIXUPIMMPS {
     evex_b broadcast operand 2 bits<32> register sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VFIXUPIMMPD_XMM_K1Z_XMM_XMMM128B64_IMM8 for VFIXUPIMMPD {
@@ -3474,8 +2677,6 @@ form VFIXUPIMMPD_XMM_K1Z_XMM_XMMM128B64_IMM8 for VFIXUPIMMPD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VFIXUPIMMPD_YMM_K1Z_YMM_YMMM256B64_IMM8 for VFIXUPIMMPD {
@@ -3493,8 +2694,6 @@ form VFIXUPIMMPD_YMM_K1Z_YMM_YMMM256B64_IMM8 for VFIXUPIMMPD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VFIXUPIMMPD_ZMM_K1Z_ZMM_ZMMM512B64_IMM8_SAE for VFIXUPIMMPD {
@@ -3512,8 +2711,6 @@ form VFIXUPIMMPD_ZMM_K1Z_ZMM_ZMMM512B64_IMM8_SAE for VFIXUPIMMPD {
     evex_b broadcast operand 2 bits<64> register sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VFIXUPIMMSS_XMM_K1Z_XMM_XMMM32_IMM8_SAE for VFIXUPIMMSS {
@@ -3530,8 +2727,6 @@ form VFIXUPIMMSS_XMM_K1Z_XMM_XMMM32_IMM8_SAE for VFIXUPIMMSS {
     sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VFIXUPIMMSD_XMM_K1Z_XMM_XMMM64_IMM8_SAE for VFIXUPIMMSD {
@@ -3548,8 +2743,6 @@ form VFIXUPIMMSD_XMM_K1Z_XMM_XMMM64_IMM8_SAE for VFIXUPIMMSD {
     sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VREDUCEPS_XMM_K1Z_XMMM128B32_IMM8 for VREDUCEPS {
@@ -3566,9 +2759,8 @@ form VREDUCEPS_XMM_K1Z_XMMM128B32_IMM8 for VREDUCEPS {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VREDUCEPS_YMM_K1Z_YMMM256B32_IMM8 for VREDUCEPS {
     decoder "EVEX_Vreduceps_ymm_k1z_ymmm256b32_imm8";
@@ -3584,9 +2776,8 @@ form VREDUCEPS_YMM_K1Z_YMMM256B32_IMM8 for VREDUCEPS {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VREDUCEPS_ZMM_K1Z_ZMMM512B32_IMM8_SAE for VREDUCEPS {
     decoder "EVEX_Vreduceps_zmm_k1z_zmmm512b32_imm8_sae";
@@ -3602,9 +2793,8 @@ form VREDUCEPS_ZMM_K1Z_ZMMM512B32_IMM8_SAE for VREDUCEPS {
     evex_b broadcast operand 1 bits<32> register sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VREDUCEPD_XMM_K1Z_XMMM128B64_IMM8 for VREDUCEPD {
     decoder "EVEX_Vreducepd_xmm_k1z_xmmm128b64_imm8";
@@ -3620,9 +2810,8 @@ form VREDUCEPD_XMM_K1Z_XMMM128B64_IMM8 for VREDUCEPD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VREDUCEPD_YMM_K1Z_YMMM256B64_IMM8 for VREDUCEPD {
     decoder "EVEX_Vreducepd_ymm_k1z_ymmm256b64_imm8";
@@ -3638,9 +2827,8 @@ form VREDUCEPD_YMM_K1Z_YMMM256B64_IMM8 for VREDUCEPD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VREDUCEPD_ZMM_K1Z_ZMMM512B64_IMM8_SAE for VREDUCEPD {
     decoder "EVEX_Vreducepd_zmm_k1z_zmmm512b64_imm8_sae";
@@ -3656,9 +2844,8 @@ form VREDUCEPD_ZMM_K1Z_ZMMM512B64_IMM8_SAE for VREDUCEPD {
     evex_b broadcast operand 1 bits<64> register sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VREDUCESS_XMM_K1Z_XMM_XMMM32_IMM8_SAE for VREDUCESS {
     decoder "EVEX_Vreducess_xmm_k1z_xmm_xmmm32_imm8_sae";
@@ -3674,9 +2861,8 @@ form VREDUCESS_XMM_K1Z_XMM_XMMM32_IMM8_SAE for VREDUCESS {
     sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VREDUCESD_XMM_K1Z_XMM_XMMM64_IMM8_SAE for VREDUCESD {
     decoder "EVEX_Vreducesd_xmm_k1z_xmm_xmmm64_imm8_sae";
@@ -3692,9 +2878,8 @@ form VREDUCESD_XMM_K1Z_XMM_XMMM64_IMM8_SAE for VREDUCESD {
     sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the opaque operation reads RC/DAZ/FTZ and sets sticky status
-    // bits (`conservative_clobber` on its descriptor).
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VFPCLASSPS_KR_K1_XMMM128B32_IMM8 for VFPCLASSPS {
     decoder "EVEX_Vfpclassps_kr_k1_xmmm128b32_imm8";
@@ -3709,6 +2894,7 @@ form VFPCLASSPS_KR_K1_XMMM128B32_IMM8 for VFPCLASSPS {
     evex_b broadcast operand 1 bits<32> optional;
     mask operand 0 : bits<64> zeroing forbidden;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form VFPCLASSPS_KR_K1_YMMM256B32_IMM8 for VFPCLASSPS {
     decoder "EVEX_Vfpclassps_kr_k1_ymmm256b32_imm8";
@@ -3723,6 +2909,7 @@ form VFPCLASSPS_KR_K1_YMMM256B32_IMM8 for VFPCLASSPS {
     evex_b broadcast operand 1 bits<32> optional;
     mask operand 0 : bits<64> zeroing forbidden;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form VFPCLASSPS_KR_K1_ZMMM512B32_IMM8 for VFPCLASSPS {
     decoder "EVEX_Vfpclassps_kr_k1_zmmm512b32_imm8";
@@ -3737,6 +2924,7 @@ form VFPCLASSPS_KR_K1_ZMMM512B32_IMM8 for VFPCLASSPS {
     evex_b broadcast operand 1 bits<32> optional;
     mask operand 0 : bits<64> zeroing forbidden;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form VFPCLASSPD_KR_K1_XMMM128B64_IMM8 for VFPCLASSPD {
     decoder "EVEX_Vfpclasspd_kr_k1_xmmm128b64_imm8";
@@ -3751,6 +2939,7 @@ form VFPCLASSPD_KR_K1_XMMM128B64_IMM8 for VFPCLASSPD {
     evex_b broadcast operand 1 bits<64> optional;
     mask operand 0 : bits<64> zeroing forbidden;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form VFPCLASSPD_KR_K1_YMMM256B64_IMM8 for VFPCLASSPD {
     decoder "EVEX_Vfpclasspd_kr_k1_ymmm256b64_imm8";
@@ -3765,6 +2954,7 @@ form VFPCLASSPD_KR_K1_YMMM256B64_IMM8 for VFPCLASSPD {
     evex_b broadcast operand 1 bits<64> optional;
     mask operand 0 : bits<64> zeroing forbidden;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form VFPCLASSPD_KR_K1_ZMMM512B64_IMM8 for VFPCLASSPD {
     decoder "EVEX_Vfpclasspd_kr_k1_zmmm512b64_imm8";
@@ -3779,6 +2969,7 @@ form VFPCLASSPD_KR_K1_ZMMM512B64_IMM8 for VFPCLASSPD {
     evex_b broadcast operand 1 bits<64> optional;
     mask operand 0 : bits<64> zeroing forbidden;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form VFPCLASSSS_KR_K1_XMMM32_IMM8 for VFPCLASSSS {
     decoder "EVEX_Vfpclassss_kr_k1_xmmm32_imm8";
@@ -3791,6 +2982,7 @@ form VFPCLASSSS_KR_K1_XMMM32_IMM8 for VFPCLASSSS {
     operand 2 read imm any : bits<8>;
     mask operand 0 : bits<64> zeroing forbidden;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form VFPCLASSSD_KR_K1_XMMM64_IMM8 for VFPCLASSSD {
     decoder "EVEX_Vfpclasssd_kr_k1_xmmm64_imm8";
@@ -3803,4 +2995,5 @@ form VFPCLASSSD_KR_K1_XMMM64_IMM8 for VFPCLASSSD {
     operand 2 read imm any : bits<8>;
     mask operand 0 : bits<64> zeroing forbidden;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "MXCSR" reg read system : bits<32>;
 }

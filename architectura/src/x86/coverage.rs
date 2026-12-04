@@ -285,14 +285,11 @@ pub fn audited_fidelity_for_form(entry: &SemEntry, atomicity_exact: bool) -> Sem
             // enforces. What may still be missing is the sticky exception status
             // (IE/DE/ZE/OE/UE/PE) and the masks plus #XM delivery.
             //
-            // A program that binds the IEEE status of every floating-point op it
-            // performs, and folds it into MXCSR, has modelled the status facet;
-            // its residual is the fault facet alone, because an *unmasked*
-            // exception delivers #XM instead of setting the sticky bit and the
-            // masks are not read anywhere. A program with even one unbound
-            // status has not: an unbound status is the absence of a model, not a
-            // claim that nothing was raised, so the state and flag facets stay
-            // named too.
+            // Binding every IEEE status and folding it into MXCSR models the
+            // status facet. Some programs also commit that state and deliver
+            // #XM/#UD for unmasked exceptions. This family-level review still
+            // retains the fault facet for unmodelled delivery or ISA enablement.
+            // An unbound status leaves the state and flag facets open as well.
             let reasons = if features.floating_point_status_unmodeled {
                 FidelityReasons::MISSING_ARCHITECTURAL_STATE
                     .union(FidelityReasons::MISSING_FLAG_DETAIL)

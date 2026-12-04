@@ -1,6 +1,7 @@
 language asem 1.0;
 module x86.scalar_fp_binary;
 import "mxcsr.asem";
+import "fp_binary_special.asem";
 
 // MXCSR.RC is named by every arithmetic op in this module, via
 // `round(control_reg MXCSR)`.
@@ -23,12 +24,13 @@ import "mxcsr.asem";
 
 // Scalar FP binary operations: operate on lane 0 only and preserve the
 // destination vector's upper bits.
-template scalar_fp_add(elem_bits: width) {
+template scalar_fp_add(elem_bits: width, mant_bits: width) {
     let dst       = read operand 0 : bits<128>;
     let src       = read operand 1 : bits<128>;
     let dst_lane  = vec_extract(dst, 0) : bits<elem_bits>;
     let src_lane  = vec_extract(src, 0) : bits<elem_bits>;
-    let result    = fp_binop_ex add(dst_lane, src_lane) : bits<elem_bits> round(control_reg MXCSR) status(raised);
+    let computed = fp_binop_ex add(dst_lane, src_lane) : bits<elem_bits> round(control_reg MXCSR) status(status);
+    let (result, raised) = binary_fp_nan_result(dst_lane, src_lane, computed, status);
     let merged    = vec_insert(dst, result, 0);
     write operand 0 <- merged;
 
@@ -36,12 +38,13 @@ template scalar_fp_add(elem_bits: width) {
     finish fallthrough;
 }
 
-template scalar_fp_sub(elem_bits: width) {
+template scalar_fp_sub(elem_bits: width, mant_bits: width) {
     let dst       = read operand 0 : bits<128>;
     let src       = read operand 1 : bits<128>;
     let dst_lane  = vec_extract(dst, 0) : bits<elem_bits>;
     let src_lane  = vec_extract(src, 0) : bits<elem_bits>;
-    let result    = fp_binop_ex sub(dst_lane, src_lane) : bits<elem_bits> round(control_reg MXCSR) status(raised);
+    let computed = fp_binop_ex sub(dst_lane, src_lane) : bits<elem_bits> round(control_reg MXCSR) status(status);
+    let (result, raised) = binary_fp_nan_result(dst_lane, src_lane, computed, status);
     let merged    = vec_insert(dst, result, 0);
     write operand 0 <- merged;
 
@@ -49,12 +52,13 @@ template scalar_fp_sub(elem_bits: width) {
     finish fallthrough;
 }
 
-template scalar_fp_mul(elem_bits: width) {
+template scalar_fp_mul(elem_bits: width, mant_bits: width) {
     let dst       = read operand 0 : bits<128>;
     let src       = read operand 1 : bits<128>;
     let dst_lane  = vec_extract(dst, 0) : bits<elem_bits>;
     let src_lane  = vec_extract(src, 0) : bits<elem_bits>;
-    let result    = fp_binop_ex mul(dst_lane, src_lane) : bits<elem_bits> round(control_reg MXCSR) status(raised);
+    let computed = fp_binop_ex mul(dst_lane, src_lane) : bits<elem_bits> round(control_reg MXCSR) status(status);
+    let (result, raised) = binary_fp_nan_result(dst_lane, src_lane, computed, status);
     let merged    = vec_insert(dst, result, 0);
     write operand 0 <- merged;
 
@@ -62,12 +66,13 @@ template scalar_fp_mul(elem_bits: width) {
     finish fallthrough;
 }
 
-template scalar_fp_div(elem_bits: width) {
+template scalar_fp_div(elem_bits: width, mant_bits: width) {
     let dst       = read operand 0 : bits<128>;
     let src       = read operand 1 : bits<128>;
     let dst_lane  = vec_extract(dst, 0) : bits<elem_bits>;
     let src_lane  = vec_extract(src, 0) : bits<elem_bits>;
-    let result    = fp_binop_ex div(dst_lane, src_lane) : bits<elem_bits> round(control_reg MXCSR) status(raised);
+    let computed = fp_binop_ex div(dst_lane, src_lane) : bits<elem_bits> round(control_reg MXCSR) status(status);
+    let (result, raised) = binary_fp_nan_result(dst_lane, src_lane, computed, status);
     let merged    = vec_insert(dst, result, 0);
     write operand 0 <- merged;
 
@@ -121,9 +126,8 @@ template scalar_fp_min(elem_bits: width, mant_bits: width) {
     let unordered = fp_compare uno(dst_lane, src_lane) : bits<elem_bits> status(raised_uno);
     let raised    = binop or(raised, raised_uno) : bits<32>;
     let any_nan_ie = zext(unordered) : bits<32>;
-    // INVALID is bit 0 of the neutral layout and IE is bit 0 of MXCSR, so
-    // merging here — before the permutation — lands it in the right place.
-    let raised     = binop or(raised, any_nan_ie) : bits<32>;
+    // Either NaN signals IE and takes precedence over DE from its peer.
+    let raised     = select(unordered, any_nan_ie, raised);
     let merged    = vec_insert(dst, result, 0);
     write operand 0 <- merged;
 
@@ -134,9 +138,7 @@ template scalar_fp_min(elem_bits: width, mant_bits: width) {
     // construction ("IEEE, quiet"), so `olt` reports INVALID only for an sNaN
     // operand, and it also carries DE for a subnormal input. But minps.pdf
     // lists "Invalid (including QNaN source operand)": x86 MIN/MAX raise IE for
-    // *any* NaN, quiet ones included. The `uno` term below supplies exactly
-    // that missing half, and IE is bit 0 of MXCSR, which is where INVALID
-    // already lands, so it is simply OR-ed in.
+    // *any* NaN, quiet ones included. The unordered path reports IE alone.
     //
     expand accumulate_mxcsr_status(raised);
     finish fallthrough;
@@ -157,9 +159,8 @@ template scalar_fp_max(elem_bits: width, mant_bits: width) {
     let unordered = fp_compare uno(dst_lane, src_lane) : bits<elem_bits> status(raised_uno);
     let raised    = binop or(raised, raised_uno) : bits<32>;
     let any_nan_ie = zext(unordered) : bits<32>;
-    // INVALID is bit 0 of the neutral layout and IE is bit 0 of MXCSR, so
-    // merging here — before the permutation — lands it in the right place.
-    let raised     = binop or(raised, any_nan_ie) : bits<32>;
+    // Either NaN signals IE and takes precedence over DE from its peer.
+    let raised     = select(unordered, any_nan_ie, raised);
     let merged    = vec_insert(dst, result, 0);
     write operand 0 <- merged;
 
@@ -170,22 +171,20 @@ template scalar_fp_max(elem_bits: width, mant_bits: width) {
     // construction ("IEEE, quiet"), so `olt` reports INVALID only for an sNaN
     // operand, and it also carries DE for a subnormal input. But minps.pdf
     // lists "Invalid (including QNaN source operand)": x86 MIN/MAX raise IE for
-    // *any* NaN, quiet ones included. The `uno` term below supplies exactly
-    // that missing half, and IE is bit 0 of MXCSR, which is where INVALID
-    // already lands, so it is simply OR-ed in.
+    // *any* NaN, quiet ones included. The unordered path reports IE alone.
     //
     expand accumulate_mxcsr_status(raised);
     finish fallthrough;
 }
 
-program ADDSS route "ADDSS" = scalar_fp_add(32);
-program ADDSD route "ADDSD" = scalar_fp_add(64);
-program SUBSS route "SUBSS" = scalar_fp_sub(32);
-program SUBSD route "SUBSD" = scalar_fp_sub(64);
-program MULSS route "MULSS" = scalar_fp_mul(32);
-program MULSD route "MULSD" = scalar_fp_mul(64);
-program DIVSS route "DIVSS" = scalar_fp_div(32);
-program DIVSD route "DIVSD" = scalar_fp_div(64);
+program ADDSS route "ADDSS" = scalar_fp_add(32, 23);
+program ADDSD route "ADDSD" = scalar_fp_add(64, 52);
+program SUBSS route "SUBSS" = scalar_fp_sub(32, 23);
+program SUBSD route "SUBSD" = scalar_fp_sub(64, 52);
+program MULSS route "MULSS" = scalar_fp_mul(32, 23);
+program MULSD route "MULSD" = scalar_fp_mul(64, 52);
+program DIVSS route "DIVSS" = scalar_fp_div(32, 23);
+program DIVSD route "DIVSD" = scalar_fp_div(64, 52);
 program MINSS route "MINSS" = scalar_fp_min(32, 23);
 program MINSD route "MINSD" = scalar_fp_min(64, 52);
 program MAXSS route "MAXSS" = scalar_fp_max(32, 23);

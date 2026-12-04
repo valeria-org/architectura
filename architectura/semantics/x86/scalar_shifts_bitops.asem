@@ -306,21 +306,16 @@ template rotate_carry(is_left: width) {
     let result_top_bit = trunc(result_top) : bits<1>;
     let source_top = binop lshr(source_with_zero, result_top_index) : bits<dst_width>;
     let source_top_bit = trunc(source_top) : bits<1>;
-    // RCL/RCR, like ROL/ROR, only ever set CF and OF. CF's "prior value" arm is
-    // exactly `carry_with_zero` (the flag read at entry) — the block's own
-    // guarded-preserve read produces the same value, one read instead of two.
-    //
-    // OF is affected whenever the *masked* count is nonzero: defined for a
-    // masked count of one, undefined above it — including a masked count such
-    // as 9 or 18 (8-bit) or 17 (16-bit) whose rotation modulo the field width is
-    // zero, so OF is an unspecified choice there rather than left unchanged.
-    let masked_nonzero = cmp ne(masked_count, zero);
+    // The Intel SDM and AMD APM describe zero-bit carry rotates as preserving
+    // flags. A rotation by a whole carry field also has an effective count of
+    // zero. QEMU TCG and Intel Coffee Lake preserve both CF and OF in these
+    // cases. Otherwise the masked count still determines whether OF is defined.
     static if is_left {
         flags {
             carry     <- shifted_carry_bit when effective_nonzero;
             overflow  <- select(masked_is_one,
                             xor(result_top_bit, shifted_carry_bit),
-                            undefined) when masked_nonzero;
+                            undefined) when effective_nonzero;
             rest      <- preserve;
         }
     } else {
@@ -328,7 +323,7 @@ template rotate_carry(is_left: width) {
             carry     <- shifted_carry_bit when effective_nonzero;
             overflow  <- select(masked_is_one,
                             xor(source_top_bit, carry_with_zero),
-                            undefined) when masked_nonzero;
+                            undefined) when effective_nonzero;
             rest      <- preserve;
         }
     }
@@ -383,9 +378,10 @@ fragment bit_string_add_at_address_size(byte_offset: value) -> (word_address) {
     let word_address = binop add(moved_wide, segment_base) : bits<addr_width>;
 }
 
-// The tested bit becomes CF; ZF is unaffected; OF, SF, AF and PF are undefined
-// for every form (SDM BT/BTS/BTR/BTC), including the memory bit-string forms,
-// whose OF used to be hard-coded clear.
+// The tested bit becomes CF. Intel SDM Vol. 2 specifies preserved ZF for
+// BT/BTS/BTR/BTC. AMD APM Vol. 3 leaves ZF undefined, for which preservation
+// is one allowed result. QEMU TCG with either vendor string and Intel Coffee
+// Lake preserve ZF. OF, SF, AF and PF remain unspecified.
 fragment bit_test_flags(value: value, bit_index: value) {
     let shifted = binop lshr(value, bit_index) : bits<dst_width>;
     let one = const 1 : bits<dst_width>;

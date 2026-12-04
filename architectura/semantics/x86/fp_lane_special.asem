@@ -291,9 +291,11 @@ template movdup_avx_high() {
     finish fallthrough;
 }
 
+// ROUND*/VROUND* can set IE for an SNaN and PE for an inexact rounding.
+// The denormal-operand exception is not reported, even with DAZ clear
+// (Intel SDM Vol. 2, ROUNDPS/ROUNDPD/ROUNDSS/ROUNDSD).
 template round_sse_packed(elem_bits: width, lanes: width, mant_bits: width) {
     let source = read operand 1 : bits<128>;
-    let raised = const 0 : bits<32>;
     // MXCSR.DAZ (bit 6) reads a denormal source element as a zero of its sign
     // in both rounding arms; the imm8 arm names no control register, so the
     // flush is explicit. ROUND produces no tiny result, so FTZ has no effect.
@@ -316,12 +318,12 @@ template round_sse_packed(elem_bits: width, lanes: width, mant_bits: width) {
     } else {
         let result = vec_fp_unop_ex round(source) lanes(elem_bits, lanes) round(operand 2) status(step);
     }
-    let raised = binop or(raised, step) : bits<32>;
     static if operand_imm_bit(2, 3) {
-        let round_inexact = const 16 : bits<32>;
-        let round_keep = unop not(round_inexact) : bits<32>;
-        let raised = binop and(raised, round_keep) : bits<32>;
+        let exception_mask = const 1 : bits<32>;
+    } else {
+        let exception_mask = const 17 : bits<32>;
     }
+    let raised = binop and(step, exception_mask) : bits<32>;
     expand accumulate_mxcsr_status(raised);
     write operand 0 <- result;
     finish fallthrough;
@@ -329,7 +331,6 @@ template round_sse_packed(elem_bits: width, lanes: width, mant_bits: width) {
 
 template round_avx_packed(elem_bits: width, log2_lanes: width, mant_bits: width) {
     let source = read operand 1 : bits<operand_width(0)>;
-    let raised = const 0 : bits<32>;
     // MXCSR.DAZ (bit 6) reads a denormal source element as a zero of its sign
     // in both rounding arms; the imm8 arm names no control register, so the
     // flush is explicit. ROUND produces no tiny result, so FTZ has no effect.
@@ -352,12 +353,12 @@ template round_avx_packed(elem_bits: width, log2_lanes: width, mant_bits: width)
     } else {
         let result = vec_fp_unop_ex round(source) lanes(elem_bits, shr(operand_width(0), log2_lanes)) round(operand 2) status(step);
     }
-    let raised = binop or(raised, step) : bits<32>;
     static if operand_imm_bit(2, 3) {
-        let round_inexact = const 16 : bits<32>;
-        let round_keep = unop not(round_inexact) : bits<32>;
-        let raised = binop and(raised, round_keep) : bits<32>;
+        let exception_mask = const 1 : bits<32>;
+    } else {
+        let exception_mask = const 17 : bits<32>;
     }
+    let raised = binop and(step, exception_mask) : bits<32>;
     expand accumulate_mxcsr_status(raised);
     write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
     finish fallthrough;
@@ -367,7 +368,6 @@ template round_sse_scalar(elem_bits: width, mant_bits: width) {
     let destination = read operand 0 : bits<128>;
     let source = read operand 1 : bits<128>;
     let elem = vec_extract(source, 0) : bits<elem_bits>;
-    let raised = const 0 : bits<32>;
     // MXCSR.DAZ (bit 6) reads a denormal source as a zero of its sign in both
     // rounding arms; the imm8 arm names no control register, so the flush is
     // explicit. ROUND produces no tiny result, so FTZ has no effect.
@@ -388,12 +388,12 @@ template round_sse_scalar(elem_bits: width, mant_bits: width) {
         let rounded = fp_unop_ex round(elem) : bits<elem_bits> round(operand 2) status(step);
     }
     let result = vec_insert(destination, rounded, 0);
-    let raised = binop or(raised, step) : bits<32>;
     static if operand_imm_bit(2, 3) {
-        let round_inexact = const 16 : bits<32>;
-        let round_keep = unop not(round_inexact) : bits<32>;
-        let raised = binop and(raised, round_keep) : bits<32>;
+        let exception_mask = const 1 : bits<32>;
+    } else {
+        let exception_mask = const 17 : bits<32>;
     }
+    let raised = binop and(step, exception_mask) : bits<32>;
     expand accumulate_mxcsr_status(raised);
     write operand 0 <- result;
     finish fallthrough;
@@ -403,7 +403,6 @@ template round_avx_scalar(elem_bits: width, mant_bits: width) {
     let destination = read operand 1 : bits<128>;
     let source = read operand 2 : bits<128>;
     let elem = vec_extract(source, 0) : bits<elem_bits>;
-    let raised = const 0 : bits<32>;
     // MXCSR.DAZ (bit 6) reads a denormal source as a zero of its sign in both
     // rounding arms; the imm8 arm names no control register, so the flush is
     // explicit. ROUND produces no tiny result, so FTZ has no effect.
@@ -424,12 +423,12 @@ template round_avx_scalar(elem_bits: width, mant_bits: width) {
         let rounded = fp_unop_ex round(elem) : bits<elem_bits> round(operand 3) status(step);
     }
     let result = vec_insert(destination, rounded, 0);
-    let raised = binop or(raised, step) : bits<32>;
     static if operand_imm_bit(3, 3) {
-        let round_inexact = const 16 : bits<32>;
-        let round_keep = unop not(round_inexact) : bits<32>;
-        let raised = binop and(raised, round_keep) : bits<32>;
+        let exception_mask = const 1 : bits<32>;
+    } else {
+        let exception_mask = const 17 : bits<32>;
     }
+    let raised = binop and(step, exception_mask) : bits<32>;
     expand accumulate_mxcsr_status(raised);
     write masked operand 0 <- result lanes(128, 1);
     finish fallthrough;

@@ -161,20 +161,10 @@ fn every_fp16_encoding_resolves_to_a_program() {
             "{code:?} -> {} has no program",
             entry.mnemonic
         );
-        // The numeric specials keep the same opaque boundary as their PS/PD
-        // forms; everything else is exact.
-        let opaque = [
-            "VGETEXP",
-            "VGETMANT",
-            "VREDUCE",
-            "VRNDSCALE",
-            "VSCALEF",
-            "VFPCLASS",
-            "VRCP",
-            "VRSQRT",
-        ]
-        .iter()
-        .any(|prefix| entry.mnemonic.starts_with(prefix));
+        // The remaining numeric specials retain explicit opaque boundaries.
+        let opaque = ["VRNDSCALE", "VSCALEF", "VRCP", "VRSQRT"]
+            .iter()
+            .any(|prefix| entry.mnemonic.starts_with(prefix));
         let expected = if opaque {
             architectura_core::SemanticCoverage::OpaqueDataflow
         } else {
@@ -283,12 +273,16 @@ fn fp16_narrowing_routes_by_vector_length() {
 }
 
 #[test]
-fn fp16_special_operations_keep_their_opaque_boundaries() {
+fn fp16_exact_classification_and_opaque_estimate_boundaries() {
     let (_, rec) = lift(CORPUS[15].0, LONG64);
-    assert!(rec
+    assert!(!rec
         .actions
         .iter()
         .any(|action| action.intrinsic_name() == Some("x86.vfpclassph")));
+    assert!(rec.actions.iter().any(|action| matches!(
+        action,
+        SemanticAction::WriteReg { reg, .. } if reg.id.cid == regmap::K_BASE + 1
+    )));
     let (_, rec) = lift(CORPUS[26].0, LONG64);
     assert_eq!(named(&rec, "x86.vrcpph"), 1);
     assert!(!rec.actions.iter().any(|action| matches!(

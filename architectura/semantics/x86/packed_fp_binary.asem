@@ -26,10 +26,44 @@ import "mxcsr.asem";
 // `VecFpBinOp` over the operand's lanes, where it used to be a per-lane
 // extract/fp_binop/insert unroll.
 
-template packed_fp_add(elem_bits: width, lane_count: width) {
+// In a lane containing a NaN, the non-NaN source cannot contribute DE.
+// Keep both NaNs when present so either SNaN still contributes IE.
+fragment packed_nan_operands(lhs: value, rhs: value) -> (lhs_fp, rhs_fp, lhs_nan, rhs_nan) {
+    let magnitude_lane = const mask(sub(elem_bits, 1)) : bits<elem_bits>;
+    let infinity_lane = const xor(mask(sub(elem_bits, 1)), mask(mant_bits)) : bits<elem_bits>;
+    let magnitude = vec_broadcast(magnitude_lane) lanes(elem_bits, lane_count);
+    let infinity = vec_broadcast(infinity_lane) lanes(elem_bits, lane_count);
+    let lhs_magnitude = binop and(lhs, magnitude) : bits<128>;
+    let rhs_magnitude = binop and(rhs, magnitude) : bits<128>;
+    let lhs_nan = vec_compare ugt(lhs_magnitude, infinity) lanes(elem_bits, lane_count);
+    let rhs_nan = vec_compare ugt(rhs_magnitude, infinity) lanes(elem_bits, lane_count);
+    let only_rhs_nan = binop andnot(rhs_nan, lhs_nan) : bits<128>;
+    let only_lhs_nan = binop andnot(lhs_nan, rhs_nan) : bits<128>;
+    let lhs_fp = binop andnot(lhs, only_rhs_nan) : bits<128>;
+    let rhs_fp = binop andnot(rhs, only_lhs_nan) : bits<128>;
+}
+
+// The first NaN source supplies the quieted payload in its lane (Intel SDM
+// Vol. 1 Table 4-7, AMD APM Vol. 1, NaN handling for SSE instructions).
+fragment packed_nan_result(lhs: value, rhs: value, lhs_nan: value, rhs_nan: value, computed: value) -> (result) {
+    let any_nan = binop or(lhs_nan, rhs_nan) : bits<128>;
+    let quiet_lane = const shl(1, sub(mant_bits, 1)) : bits<elem_bits>;
+    let quiet_mask = vec_broadcast(quiet_lane) lanes(elem_bits, lane_count);
+    let first_payload = binop and(lhs, lhs_nan) : bits<128>;
+    let second_payload = binop andnot(rhs, lhs_nan) : bits<128>;
+    let payload = binop or(first_payload, second_payload) : bits<128>;
+    let quieted = binop or(payload, quiet_mask) : bits<128>;
+    let nan_lanes = binop and(quieted, any_nan) : bits<128>;
+    let other_lanes = binop andnot(computed, any_nan) : bits<128>;
+    let result = binop or(nan_lanes, other_lanes) : bits<128>;
+}
+
+template packed_fp_add(elem_bits: width, lane_count: width, mant_bits: width) {
     let lhs = read operand 0 : bits<128>;
     let rhs = read operand 1 : bits<128>;
-    let acc = vec_fp_binop_ex add(lhs, rhs) lanes(elem_bits, lane_count) round(control_reg MXCSR) status(raised);
+    let (lhs_fp, rhs_fp, lhs_nan, rhs_nan) = packed_nan_operands(lhs, rhs);
+    let computed = vec_fp_binop_ex add(lhs_fp, rhs_fp) lanes(elem_bits, lane_count) round(control_reg MXCSR) status(raised);
+    let acc = packed_nan_result(lhs, rhs, lhs_nan, rhs_nan, computed);
     write operand 0 <- acc;
 
     // One status for the whole vector: the union of what every lane raised.
@@ -37,10 +71,12 @@ template packed_fp_add(elem_bits: width, lane_count: width) {
     finish fallthrough;
 }
 
-template packed_fp_sub(elem_bits: width, lane_count: width) {
+template packed_fp_sub(elem_bits: width, lane_count: width, mant_bits: width) {
     let lhs = read operand 0 : bits<128>;
     let rhs = read operand 1 : bits<128>;
-    let acc = vec_fp_binop_ex sub(lhs, rhs) lanes(elem_bits, lane_count) round(control_reg MXCSR) status(raised);
+    let (lhs_fp, rhs_fp, lhs_nan, rhs_nan) = packed_nan_operands(lhs, rhs);
+    let computed = vec_fp_binop_ex sub(lhs_fp, rhs_fp) lanes(elem_bits, lane_count) round(control_reg MXCSR) status(raised);
+    let acc = packed_nan_result(lhs, rhs, lhs_nan, rhs_nan, computed);
     write operand 0 <- acc;
 
     // One status for the whole vector: the union of what every lane raised.
@@ -48,10 +84,12 @@ template packed_fp_sub(elem_bits: width, lane_count: width) {
     finish fallthrough;
 }
 
-template packed_fp_mul(elem_bits: width, lane_count: width) {
+template packed_fp_mul(elem_bits: width, lane_count: width, mant_bits: width) {
     let lhs = read operand 0 : bits<128>;
     let rhs = read operand 1 : bits<128>;
-    let acc = vec_fp_binop_ex mul(lhs, rhs) lanes(elem_bits, lane_count) round(control_reg MXCSR) status(raised);
+    let (lhs_fp, rhs_fp, lhs_nan, rhs_nan) = packed_nan_operands(lhs, rhs);
+    let computed = vec_fp_binop_ex mul(lhs_fp, rhs_fp) lanes(elem_bits, lane_count) round(control_reg MXCSR) status(raised);
+    let acc = packed_nan_result(lhs, rhs, lhs_nan, rhs_nan, computed);
     write operand 0 <- acc;
 
     // One status for the whole vector: the union of what every lane raised.
@@ -59,10 +97,12 @@ template packed_fp_mul(elem_bits: width, lane_count: width) {
     finish fallthrough;
 }
 
-template packed_fp_div(elem_bits: width, lane_count: width) {
+template packed_fp_div(elem_bits: width, lane_count: width, mant_bits: width) {
     let lhs = read operand 0 : bits<128>;
     let rhs = read operand 1 : bits<128>;
-    let acc = vec_fp_binop_ex div(lhs, rhs) lanes(elem_bits, lane_count) round(control_reg MXCSR) status(raised);
+    let (lhs_fp, rhs_fp, lhs_nan, rhs_nan) = packed_nan_operands(lhs, rhs);
+    let computed = vec_fp_binop_ex div(lhs_fp, rhs_fp) lanes(elem_bits, lane_count) round(control_reg MXCSR) status(raised);
+    let acc = packed_nan_result(lhs, rhs, lhs_nan, rhs_nan, computed);
     write operand 0 <- acc;
 
     // One status for the whole vector: the union of what every lane raised.
@@ -109,12 +149,9 @@ template packed_fp_min(elem_bits: width, lane_count: width, mant_bits: width) {
     let lhs_raw = read operand 0 : bits<128>;
     let rhs_raw = read operand 1 : bits<128>;
     let (lhs, rhs) = daz_flush_packed(lhs_raw, rhs_raw);
-    let take_lhs = vec_fp_compare olt(lhs, rhs) lanes(elem_bits, lane_count) status(raised);
-    // Its own status is bound and merged too: both comparisons observe the same
-    // lanes, so the union is unchanged, and leaving one unbound would report the
-    // program as not modelling exception status at all.
-    let unordered = vec_fp_compare uno(lhs, rhs) lanes(elem_bits, lane_count) status(raised_uno);
-    let raised = binop or(raised, raised_uno) : bits<32>;
+    let (lhs_fp, rhs_fp, lhs_nan, rhs_nan) = packed_nan_operands(lhs, rhs);
+    let take_lhs = vec_fp_compare olt(lhs_fp, rhs_fp) lanes(elem_bits, lane_count) status(raised);
+    let unordered = binop or(lhs_nan, rhs_nan) : bits<128>;
     let no_nan = const 0 : bits<128>;
     let any_nan = cmp ne(unordered, no_nan);
     let any_nan_ie = zext(any_nan) : bits<32>;
@@ -126,16 +163,7 @@ template packed_fp_min(elem_bits: width, lane_count: width, mant_bits: width) {
     let acc = binop or(from_lhs, from_rhs) : bits<128>;
     write operand 0 <- acc;
 
-    // One IEEE status for the whole vector, from two sources.
-    //
-    // The compare's own status covers what the *quiet* predicate raises:
-    // `FpCmp` is a quiet vocabulary by construction, so `olt` reports INVALID
-    // only for an sNaN lane, plus DE for a subnormal one. minps.pdf lists
-    // "Invalid (including QNaN source operand)", so x86 MIN/MAX raise IE for
-    // *any* NaN. The `uno` term supplies that missing half: its per-lane mask is
-    // nonzero exactly when some lane had a NaN, which is the union the vector
-    // status reports anyway. IE is bit 0 of MXCSR, where INVALID already lands.
-    //
+    // The ordered lanes can contribute DE. Either NaN signals IE in its lane.
     expand accumulate_mxcsr_status(raised);
     finish fallthrough;
 }
@@ -144,12 +172,9 @@ template packed_fp_max(elem_bits: width, lane_count: width, mant_bits: width) {
     let lhs_raw = read operand 0 : bits<128>;
     let rhs_raw = read operand 1 : bits<128>;
     let (lhs, rhs) = daz_flush_packed(lhs_raw, rhs_raw);
-    let take_lhs = vec_fp_compare ogt(lhs, rhs) lanes(elem_bits, lane_count) status(raised);
-    // Its own status is bound and merged too: both comparisons observe the same
-    // lanes, so the union is unchanged, and leaving one unbound would report the
-    // program as not modelling exception status at all.
-    let unordered = vec_fp_compare uno(lhs, rhs) lanes(elem_bits, lane_count) status(raised_uno);
-    let raised = binop or(raised, raised_uno) : bits<32>;
+    let (lhs_fp, rhs_fp, lhs_nan, rhs_nan) = packed_nan_operands(lhs, rhs);
+    let take_lhs = vec_fp_compare ogt(lhs_fp, rhs_fp) lanes(elem_bits, lane_count) status(raised);
+    let unordered = binop or(lhs_nan, rhs_nan) : bits<128>;
     let no_nan = const 0 : bits<128>;
     let any_nan = cmp ne(unordered, no_nan);
     let any_nan_ie = zext(any_nan) : bits<32>;
@@ -161,28 +186,19 @@ template packed_fp_max(elem_bits: width, lane_count: width, mant_bits: width) {
     let acc = binop or(from_lhs, from_rhs) : bits<128>;
     write operand 0 <- acc;
 
-    // One IEEE status for the whole vector, from two sources.
-    //
-    // The compare's own status covers what the *quiet* predicate raises:
-    // `FpCmp` is a quiet vocabulary by construction, so `olt` reports INVALID
-    // only for an sNaN lane, plus DE for a subnormal one. minps.pdf lists
-    // "Invalid (including QNaN source operand)", so x86 MIN/MAX raise IE for
-    // *any* NaN. The `uno` term supplies that missing half: its per-lane mask is
-    // nonzero exactly when some lane had a NaN, which is the union the vector
-    // status reports anyway. IE is bit 0 of MXCSR, where INVALID already lands.
-    //
+    // The ordered lanes can contribute DE. Either NaN signals IE in its lane.
     expand accumulate_mxcsr_status(raised);
     finish fallthrough;
 }
 
-program ADDPS route "ADDPS" = packed_fp_add(32, 4);
-program ADDPD route "ADDPD" = packed_fp_add(64, 2);
-program SUBPS route "SUBPS" = packed_fp_sub(32, 4);
-program SUBPD route "SUBPD" = packed_fp_sub(64, 2);
-program MULPS route "MULPS" = packed_fp_mul(32, 4);
-program MULPD route "MULPD" = packed_fp_mul(64, 2);
-program DIVPS route "DIVPS" = packed_fp_div(32, 4);
-program DIVPD route "DIVPD" = packed_fp_div(64, 2);
+program ADDPS route "ADDPS" = packed_fp_add(32, 4, 23);
+program ADDPD route "ADDPD" = packed_fp_add(64, 2, 52);
+program SUBPS route "SUBPS" = packed_fp_sub(32, 4, 23);
+program SUBPD route "SUBPD" = packed_fp_sub(64, 2, 52);
+program MULPS route "MULPS" = packed_fp_mul(32, 4, 23);
+program MULPD route "MULPD" = packed_fp_mul(64, 2, 52);
+program DIVPS route "DIVPS" = packed_fp_div(32, 4, 23);
+program DIVPD route "DIVPD" = packed_fp_div(64, 2, 52);
 program MINPS route "MINPS" = packed_fp_min(32, 4, 23);
 program MINPD route "MINPD" = packed_fp_min(64, 2, 52);
 program MAXPS route "MAXPS" = packed_fp_max(32, 4, 23);

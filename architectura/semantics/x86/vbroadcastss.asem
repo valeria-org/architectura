@@ -1,9 +1,10 @@
 language asem 1.0;
 module x86.vbroadcastss;
+import "vector_broadcast.asem";
 
 template vbroadcastss() {
-    let scalar = read operand 1 : bits<32>;
-    let vector = vec_broadcast(scalar) lanes(32, shr(operand_width(0), 5));
+    expand read_explicit_broadcast(32, 32, 5, 1) -> (source);
+    let vector = vec_broadcast(source) lanes(32, shr(operand_width(0), 5));
     // VEX encodings carry no write mask and keep the plain full-width write;
     // EVEX {k1}{z} merges or zeroes per 32-bit element.
     static if has_write_mask {
@@ -63,6 +64,7 @@ form EVEX_VBROADCASTSS_XMM_K1Z_XMMM32 for VBROADCASTSS {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<32>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VBROADCASTSS_YMM_K1Z_XMMM32 for VBROADCASTSS {
     decoder "EVEX_Vbroadcastss_ymm_k1z_xmmm32";
@@ -73,6 +75,7 @@ form EVEX_VBROADCASTSS_YMM_K1Z_XMMM32 for VBROADCASTSS {
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<32>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form EVEX_VBROADCASTSS_ZMM_K1Z_XMMM32 for VBROADCASTSS {
     decoder "EVEX_Vbroadcastss_zmm_k1z_xmmm32";
@@ -83,4 +86,5 @@ form EVEX_VBROADCASTSS_ZMM_K1Z_XMMM32 for VBROADCASTSS {
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<32>;
     mask operand 0 : bits<64> zeroing optional;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
