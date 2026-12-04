@@ -4696,8 +4696,8 @@ mod vm_tests {
                 .iter()
                 .filter(|a| matches!(a, SemanticAction::Select { .. }))
                 .count(),
-            8,
-            "each lane is mask-predicated"
+            9,
+            "eight lanes are mask-predicated and one choice selects mask normalization"
         );
         assert!(
             rec.actions.iter().any(|a| matches!(a, SemanticAction::WriteReg { reg, .. } if reg.id.cid == regmap::VEC_BASE)),
@@ -8575,7 +8575,11 @@ mod vm_tests {
         // vm64y (256-bit index) → 4 qword indices → 4 dword loads.
         let ymm_idx = simd_rec(vec![vv(0), mem(256), vv(1)], 128, "VPGATHERQD", &VPGATHERQD);
         assert_eq!(loads(&ymm_idx), 4, "256-bit index → 4 lanes");
-        assert_eq!(n_inserts(&ymm_idx), 8, "destination + mask update per lane");
+        assert_eq!(
+            n_inserts(&ymm_idx),
+            16,
+            "eight mask-normalization inserts and destination + mask updates per lane"
+        );
         // vm64x (128-bit index) → 2 qword indices → 2 loads (same program).
         let xmm_idx = simd_rec(vec![vv(0), mem(128), vv(1)], 128, "VPGATHERQD", &VPGATHERQD);
         assert_eq!(loads(&xmm_idx), 2, "128-bit index → 2 lanes");

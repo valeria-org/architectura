@@ -430,7 +430,11 @@ fragment getexp_mant_lane(source: value, immediate: value, daz_on: value) -> (co
     let unbiased_exponent = binop sub(normalized_exponent, bias) : bits<elem_bits>;
 
     static if get_mantissa {
-        let fraction_shifted = binop shl(fraction, shifts) : bits<elem_bits>;
+        // The fraction-zero path never selects this value, but the neutral
+        // shift is still evaluated and must have an in-range count.
+        let shift_mask = const sub(elem_bits, 1) : bits<elem_bits>;
+        let bounded_shifts = binop and(shifts, shift_mask) : bits<elem_bits>;
+        let fraction_shifted = binop shl(fraction, bounded_shifts) : bits<elem_bits>;
         let fraction_shifted = binop and(fraction_shifted, fraction_mask) : bits<elem_bits>;
         let normalized_fraction = select(denormal, fraction_shifted, fraction);
         let fraction_high = binop and(normalized_fraction, quiet_bit) : bits<elem_bits>;

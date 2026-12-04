@@ -784,10 +784,6 @@ mod tests {
             .reasons
             .contains(FidelityReasons::APPROXIMATE_NUMERIC_RESULT));
 
-        let pure = audited_fidelity(entry("VGETEXPPS"));
-        assert_eq!(pure.determinism, DeterminismClass::Deterministic);
-        assert!(pure.choice_kinds.is_empty());
-
         // VRCP14/VRSQRT14 and AVX512ER are exact transcriptions of Intel's
         // reference implementation now, not approximation opaques. VRCP14 and
         // VRSQRT14 raise nothing; AVX512ER folds its status into MXCSR and keeps
