@@ -12,32 +12,6 @@ import "fp_common.asem";
 // the destination is written. Saturating SVE integer operations never update
 // FPSR.QC.
 
-// EXPAND (SVE2.2) feature/streaming-mode access check; the guest raises any
-// trap before the destination is written.
-opaque intrinsic expand_access {
-    identity: "aarch64.sve.expand.access";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: ();
-    outputs: ();
-    default_output: value defined;
-    registers: ();
-    memory: none;
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: true;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (external, faults, ordering);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
-    };
-}
-
 // FEAT_CPA: validates FEAT_SVE/FEAT_CPA and snapshots EffectiveCPTA (bit 0)
 // and EffectiveCPTM (bit 1) for PSTATE.EL from the translation regime, HCR
 // and SCTLR controls. It supplies control bits only, never pointer values.
@@ -427,34 +401,24 @@ template sve_absolute_difference(signed: width) @no_hoist {
     finish fallthrough;
 }
 
-// SDIV/UDIV(R): division by zero gives zero; signed division divides the
-// magnitudes and negates when the signs differ (INT_MIN / -1 wraps).
+// SVE writes zero for a zero divisor and uses wrapping negation for -1.
+// Guard the partial IR divide with the same divisor checks as scalar SDIV.
 fragment sve_divide_elements(dividend: value, divisor: value, signed: const) -> (result) {
-    let wide_zero = const 0 : bits<mul(elem_bits, 2)>;
-    let wide_one = const 1 : bits<mul(elem_bits, 2)>;
+    let zero = const 0 : bits<elem_bits>;
+    let one = const 1 : bits<elem_bits>;
+    let by_zero = cmp eq(divisor, zero);
+    let safe_divisor = select(by_zero, one, divisor);
     static if signed {
-        let dividend_negative = vec_extract(dividend, sub(elem_bits, 1)) : bits<1>;
-        let divisor_negative = vec_extract(divisor, sub(elem_bits, 1)) : bits<1>;
-        let magnitude_n = unop neg(dividend) : bits<elem_bits>;
-        let magnitude_n = select(dividend_negative, magnitude_n, dividend);
-        let magnitude_n = zext(magnitude_n) : bits<mul(elem_bits, 2)>;
-        let magnitude_d = unop neg(divisor) : bits<elem_bits>;
-        let magnitude_d = select(divisor_negative, magnitude_d, divisor);
-        let magnitude_d = zext(magnitude_d) : bits<mul(elem_bits, 2)>;
+        let all_ones = const mask(elem_bits) : bits<elem_bits>;
+        let by_minus_one = cmp eq(divisor, all_ones);
+        let safe_signed_divisor = select(by_minus_one, one, safe_divisor);
+        let quotient = binop sdiv(dividend, safe_signed_divisor) : bits<elem_bits>;
+        let negated = unop neg(dividend) : bits<elem_bits>;
+        let quotient = select(by_minus_one, negated, quotient);
     } else {
-        let magnitude_n = zext(dividend) : bits<mul(elem_bits, 2)>;
-        let magnitude_d = zext(divisor) : bits<mul(elem_bits, 2)>;
+        let quotient = binop udiv(dividend, safe_divisor) : bits<elem_bits>;
     }
-    let by_zero = cmp eq(magnitude_d, wide_zero);
-    let safe_divisor = binop umax(magnitude_d, wide_one) : bits<mul(elem_bits, 2)>;
-    let quotient = binop udiv(magnitude_n, safe_divisor) : bits<mul(elem_bits, 2)>;
-    static if signed {
-        let negate = binop xor(dividend_negative, divisor_negative) : bits<1>;
-        let negated = unop neg(quotient) : bits<mul(elem_bits, 2)>;
-        let quotient = select(negate, negated, quotient);
-    }
-    let quotient = select(by_zero, wide_zero, quotient);
-    let result = trunc(quotient) : bits<elem_bits>;
+    let result = select(by_zero, zero, quotient);
 }
 
 template sve_divide(signed: width, reverse: width) @no_hoist {
@@ -1203,7 +1167,7 @@ template sve_polynomial_multiply() @no_hoist {
 
 // BEXT (kind 0), BDEP (1) and BGRP (2) bit permutations.
 template sve_bit_permute(kind: width) @no_hoist {
-    expand sve_begin(0, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    expand sve_begin(13, 2048, 1) -> (vl, zd, zn, zero, one, elements, zero_upper);
     expand sve_read_second(2, 0) -> (zm);
     static for lane in 0 .. div(2048, elem_bits) {
         let a = vec_extract(zn, lane) : bits<elem_bits>;
@@ -1556,27 +1520,48 @@ template sve_table(two: width, extend: width, segment: width) @no_hoist {
     finish fallthrough;
 }
 
+// Insert at the current packed position through the one matching 512-bit
+// chunk. The position increases only after an active element is inserted.
+fragment sve_compact_insert(packed: inout bits<2048>, candidate: value, position: bits<16>, active: bits<1>) {
+    let width = const elem_bits : bits<16>;
+    let offset = binop mul(position, width) : bits<16>;
+    let chunk_shift = const 9 : bits<16>;
+    let chunk = binop lshr(offset, chunk_shift) : bits<16>;
+    let mask = const 511 : bits<16>;
+    let within = binop and(offset, mask) : bits<16>;
+    let shift = zext(within) : bits<512>;
+    let insert = zext(candidate) : bits<512>;
+    let insert = binop shl(insert, shift) : bits<512>;
+    let empty = const 0 : bits<512>;
+    static for part in 0 .. 4 {
+        let part_index = const part : bits<16>;
+        let hit = cmp eq(chunk, part_index);
+        let write = binop and(hit, active) : bits<1>;
+        let selected = select(write, insert, empty);
+        let prior = vec_extract(packed, part) : bits<512>;
+        let updated = binop or(prior, selected) : bits<512>;
+        let packed = vec_insert(packed, updated, part);
+    }
+}
+
 // COMPACT: active elements of Zn packed to the low elements, rest zero.
-template sve_compact() @no_hoist {
-    expand sve_begin(0, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+template sve_compact(access: width) @no_hoist {
+    expand sve_begin(access, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
     let pg = read operand 1 : bits<256>;
+    let packed = const 0 : bits<2048>;
+    let position = const 0 : bits<16>;
     static for lane in 0 .. div(2048, elem_bits) {
-        let a = vec_extract(zn, lane) : bits<elem_bits>;
-        let wanted = const lane : bits<16>;
-        let packed = const 0 : bits<16>;
-        let result = const 0 : bits<elem_bits>;
-        static for element in 0 .. div(2048, elem_bits) {
-            let index = const element : bits<16>;
-            let in_range = cmp ult(index, elements);
-            let governing = vec_extract(pg, mul(element, div(elem_bits, 8))) : bits<1>;
-            let active = binop and(in_range, governing) : bits<1>;
-            let slot_matches = cmp eq(packed, wanted);
-            let take = binop and(active, slot_matches) : bits<1>;
-            let candidate = vec_extract(zn, element) : bits<elem_bits>;
-            let result = select(take, candidate, result);
-            let step = zext(active) : bits<16>;
-            let packed = binop add(packed, step) : bits<16>;
-        }
+        let index = const lane : bits<16>;
+        let in_range = cmp ult(index, elements);
+        let governing = vec_extract(pg, mul(lane, div(elem_bits, 8))) : bits<1>;
+        let active = binop and(in_range, governing) : bits<1>;
+        let candidate = vec_extract(zn, lane) : bits<elem_bits>;
+        expand sve_compact_insert(inout packed, candidate, position, active);
+        let step = zext(active) : bits<16>;
+        let position = binop add(position, step) : bits<16>;
+    }
+    static for lane in 0 .. div(2048, elem_bits) {
+        let result = vec_extract(packed, lane) : bits<elem_bits>;
         expand sve_merge(zd, result, elements, zero, zero_upper);
     }
     write operand 0 <- zd;
@@ -1586,17 +1571,12 @@ template sve_compact() @no_hoist {
 // EXPAND: active destination elements take consecutive Zn elements, inactive
 // ones zero.
 template sve_expand() @no_hoist {
-    expand sve_begin(0, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
+    expand sve_begin(12, 2048, 2) -> (vl, zd, zn, zero, one, elements, zero_upper);
     let pg = read operand 1 : bits<256>;
     let consumed = const 0 : bits<16>;
-    opaque () = expand_access() : bits<1>;
     static for lane in 0 .. div(2048, elem_bits) {
-        let a = vec_extract(zn, lane) : bits<elem_bits>;
-        let last_element = const div(2048, elem_bits) : bits<16>;
-        let unit = const 1 : bits<16>;
-        let last_element = binop sub(last_element, unit) : bits<16>;
-        let position = binop umin(consumed, last_element) : bits<16>;
-        expand sve_dynamic_element(zn, position, elem_bits) -> (result);
+        // The number of previously consumed elements never exceeds lane.
+        expand sve_dynamic_element_compact(zn, consumed, elem_bits) -> (result);
         let governing = vec_extract(pg, mul(lane, div(elem_bits, 8))) : bits<1>;
         let index = const lane : bits<16>;
         let in_range = cmp ult(index, elements);
@@ -2190,8 +2170,8 @@ template sve_histogram_segment() @no_hoist {
 // ADDPT/SUBPT (predicated and unpredicated), MADPT (Zdn * Zm + Za) and MLAPT
 // (Zda + Zn * Zm). `predicated` also covers the MADPT/MLAPT mnemonic rows.
 template sve_checked_pointer(predicated: width, subtract: width, madpt: width, mlapt: width) @no_hoist {
-    expand sve_begin(1, 2048, add(1, predicated)) -> (vl, zd, zn, zero, one, elements, zero_upper);
     opaque (cpa) = cpa_controls() : bits<2>;
+    expand sve_begin(1, 2048, add(1, predicated)) -> (vl, zd, zn, zero, one, elements, zero_upper);
     let cpta = vec_extract(cpa, 0) : bits<1>;
     let cptm = vec_extract(cpa, 1) : bits<1>;
     static if predicated {
@@ -2572,7 +2552,8 @@ program SUNPKHI_UNPK @identity("aarch64.sve.sveunpk.m") route "SUNPKHI.unpk" = s
 program SUNPKLO_UNPK @identity("aarch64.sve.sveunpk.m") route "SUNPKLO.unpk" = sve_unpack(1, 0);
 program UUNPKHI_UNPK @identity("aarch64.sve.sveunpk.m") route "UUNPKHI.unpk" = sve_unpack(0, 1);
 program UUNPKLO_UNPK @identity("aarch64.sve.sveunpk.m") route "UUNPKLO.unpk" = sve_unpack(0, 0);
-program COMPACT_SVE @identity("aarch64.sve.svecompact.m") route "COMPACT.sve" = sve_compact();
+program COMPACT_SVE @identity("aarch64.sve.svecompact.m") route "COMPACT.sve" = sve_compact(10);
+program COMPACT_NARROW @identity("aarch64.sve.svecompact.narrow") route "COMPACT.bh" = sve_compact(11);
 program SPLICE_DES @identity("aarch64.sve.svesplicedes.m") route "SPLICE.des" = sve_splice();
 program SPLICE_CON @identity("aarch64.sve.svesplicecon.m") route "SPLICE.con" = sve_splice();
 program EXT_DES @identity("aarch64.sve.sveextdes.m") route "EXT.des" = sve_extract();

@@ -510,7 +510,7 @@ opaque intrinsic pacm_controls {
 // `sign`, `authenticate`, `generic` is set, none for XPAC (`computes` is
 // clear only for XPAC); at most one of `branch`, `link`, `ret`, `load`,
 // `eret`, `data` (the result goes to Xd); `writeback` for pre-indexed LDRA*.
-template pointer_auth(base: width, sign: width, authenticate: width, computes: width, generic: width, branch: width, link: width, ret: width, load: width, writeback: width, eret: width, data: width) @identity("aarch64.pauth") {
+template pointer_auth(base: width, sign: width, authenticate: width, computes: width, generic: width, branch: width, link: width, ret: width, load: width, writeback: width, eret: width, data: width, explicit_second: width) @identity("aarch64.pauth") {
     let pointer = read operand base : bits<64>;
     let modifier = read operand add(base, 1) : bits<64>;
     let word = read operand add(base, 2) : bits<32>;
@@ -539,7 +539,13 @@ template pointer_auth(base: width, sign: width, authenticate: width, computes: w
     opaque (key0, key1, extension_mask, extension_bits, insertion_mask, flags, canonical_mask, flip_mask, bit55_value, bit55_mask, error_mask, error_bits, modifier2) = pauth_context(word, pointer, modifier, pc, secondary, overlap) : bits<64>;
     let enabled = vec_extract(flags, 0) : bits<1>;
     let pauth2 = vec_extract(flags, 1) : bits<1>;
-    let use_modifier2 = vec_extract(flags, 4) : bits<1>;
+    static if explicit_second {
+        // The dedicated 171615 encodings unconditionally use X15.
+        let use_modifier2 = const 1 : bits<1>;
+        let modifier2 = snapshot(secondary) : bits<64>;
+    } else {
+        let use_modifier2 = vec_extract(flags, 4) : bits<1>;
+    }
     // Give the pointer its canonical extension bits.
     let keep = unop not(extension_mask) : bits<64>;
     let pointer = binop and(pointer, keep) : bits<64>;
@@ -551,8 +557,8 @@ template pointer_auth(base: width, sign: width, authenticate: width, computes: w
             // PACGA signs the original Xn.
             let pointer = snapshot(original_pointer) : bits<64>;
         }
-        // With modifier2 (PACM / LR forms) the modifier is
-        // modifier<35:4> : modifier2<36:5>.
+        // ComputePAC2QARMA uses modifier2[36:5] as the high half and
+        // modifier[35:4] as the low half.
         let combined = const 4 : bits<64>;
         let combined = binop lshr(modifier, combined) : bits<64>;
         let low_word = const 0xffffffff : bits<64>;
@@ -701,14 +707,16 @@ template pacm() @identity("aarch64.pauth.pacm") {
 }
 
 //                                          base    sign aut computes generic branch link ret load wb eret data
-program PAC route "PAC" = pointer_auth(           0, 1,   0,  1,       0,      0,     0,   0,  0,   0, 0, 1);
-program AUT route "AUT" = pointer_auth(           0, 0,   1,  1,       0,      0,     0,   0,  0,   0, 0, 1);
-program XPAC route "XPAC" = pointer_auth(         0, 0,   0,  0,       0,      0,     0,   0,  0,   0, 0, 1);
-program PACGA route "PACGA" = pointer_auth(       1, 0,   0,  1,       1,      0,     0,   0,  0,   0, 0, 1);
-program BRA route "BRA" = pointer_auth(           0, 0,   1,  1,       0,      1,     0,   0,  0,   0, 0, 0);
-program BLRA route "BLRA" = pointer_auth(         0, 0,   1,  1,       0,      0,     1,   0,  0,   0, 0, 0);
-program RETA route "RETA" = pointer_auth(         0, 0,   1,  1,       0,      0,     0,   1,  0,   0, 0, 0);
-program LDRA @identity("aarch64.pauth.load") route "LDRA" = pointer_auth(1, 0, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0);
-program LDRA_PRE @identity("aarch64.pauth.load") route "LDRA.pre" = pointer_auth(1, 0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0);
-program ERETA @identity("aarch64.pauth.exception_return") route "ERETA" = pointer_auth(0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0);
+program PAC route "PAC" = pointer_auth(           0, 1,   0,  1,       0,      0,     0,   0,  0,   0, 0, 1, 0);
+program AUT route "AUT" = pointer_auth(           0, 0,   1,  1,       0,      0,     0,   0,  0,   0, 0, 1, 0);
+program PAC_171615 route "PAC.171615" = pointer_auth(0, 1,  0,  1,       0,      0,     0,   0,  0,   0, 0, 1, 1);
+program AUT_171615 route "AUT.171615" = pointer_auth(0, 0,  1,  1,       0,      0,     0,   0,  0,   0, 0, 1, 1);
+program XPAC route "XPAC" = pointer_auth(         0, 0,   0,  0,       0,      0,     0,   0,  0,   0, 0, 1, 0);
+program PACGA route "PACGA" = pointer_auth(       1, 0,   0,  1,       1,      0,     0,   0,  0,   0, 0, 1, 0);
+program BRA route "BRA" = pointer_auth(           0, 0,   1,  1,       0,      1,     0,   0,  0,   0, 0, 0, 0);
+program BLRA route "BLRA" = pointer_auth(         0, 0,   1,  1,       0,      0,     1,   0,  0,   0, 0, 0, 0);
+program RETA route "RETA" = pointer_auth(         0, 0,   1,  1,       0,      0,     0,   1,  0,   0, 0, 0, 0);
+program LDRA @identity("aarch64.pauth.load") route "LDRA" = pointer_auth(1, 0, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0);
+program LDRA_PRE @identity("aarch64.pauth.load") route "LDRA.pre" = pointer_auth(1, 0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0);
+program ERETA @identity("aarch64.pauth.exception_return") route "ERETA" = pointer_auth(0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0);
 program PACM route "PACM" = pacm();

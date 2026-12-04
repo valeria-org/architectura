@@ -194,12 +194,15 @@ impl Simplifier {
     /// simplified instead.
     fn whole(&mut self, arena: &mut ExprArena, id: ExprId) -> Result<Option<ExprId>, ExprError> {
         let m = arena.base_meaning(id)?;
-        let roots: Vec<Expr> = std::iter::once(m.value).chain(m.invalid).collect();
+        let Some(original) = m.value.scalar() else {
+            return Ok(None);
+        };
+        let roots: Vec<Expr> = std::iter::once(original).chain(m.invalid).collect();
         let Some(out) = self.run(arena, &roots) else {
             return Ok(None);
         };
         let (value, guard) = (out[0], out.get(1).copied());
-        if value == m.value {
+        if value == original {
             // The engine found nothing at the root; a node below may still be improved when
             // the root may be invalid (the value above it was only kept for its guard).
             return Ok(m.invalid.is_none().then_some(id));
@@ -326,7 +329,7 @@ impl Lifter {
                     bitwright::BinOp::RotR => BinOp::Ror,
                     // The high half of the double-width product.
                     op @ (bitwright::BinOp::UMulHi | bitwright::BinOp::SMulHi) => {
-                        if bits > crate::symex::MAX_EXPR_BITS / 2 {
+                        if bits > bitwright::Width::MAX_BITS / 2 {
                             return Ok(None);
                         }
                         let wide = if op == bitwright::BinOp::UMulHi {

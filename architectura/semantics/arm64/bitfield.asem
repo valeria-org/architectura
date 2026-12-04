@@ -1,15 +1,50 @@
 language asem 1.0;
 module arm64.bitfield;
 
-// AArch64 bitfield move/extract/insert family. farm64 always resolves the raw
-// UBFM/SBFM/BFM encodings to these aliases, which are direct per-alias
-// formulas built from ordinary shifts/masks/ORs at the destination width;
-// each program has exactly one
-// destination write. lsb and width are decoded immediates read via
+// AArch64 bitfield move/extract/insert family. The alias forms use
+// decoded lsb and width immediates read via
 // `imm_of_operand`: for UBFX/SBFX/UBFIZ/SBFIZ, operand 2 carries lsb and
 // operand 3 carries width; for BFI/BFXIL (Merge kind), the same convention
 // holds and operand 0 is also read first as the current destination value
 // (Rd) so it can be partially preserved.
+
+// The base forms take immr and imms as decoded operands 2 and 3. Their
+// encodings make DecodeBitMasks' element size equal to the register width,
+// so the masks do not need replication.
+template bitfield_move(signed: width, merge: width) {
+    let src = read operand 1 : bits<dst_width>;
+    let rotate = const imm_of_operand(2) : bits<dst_width>;
+    let ones = const mask(add(imm_of_operand(3), 1)) : bits<dst_width>;
+    let wmask = binop ror(ones, rotate) : bits<dst_width>;
+    let tmask = const mask(add(and(sub(imm_of_operand(3), imm_of_operand(2)), sub(dst_width, 1)), 1)) : bits<dst_width>;
+    let field_mask = binop and(wmask, tmask) : bits<dst_width>;
+    let rotated = binop ror(src, rotate) : bits<dst_width>;
+    let field = binop and(rotated, field_mask) : bits<dst_width>;
+
+    static if merge {
+        let dst = read operand 0 : bits<dst_width>;
+        let preserved = binop andnot(dst, field_mask) : bits<dst_width>;
+        let result = binop or(field, preserved) : bits<dst_width>;
+        write operand 0 <- result;
+    } else {
+        static if signed {
+            let sign_shift = const sub(sub(dst_width, 1), imm_of_operand(3)) : bits<dst_width>;
+            let last = const sub(dst_width, 1) : bits<dst_width>;
+            let sign = binop shl(src, sign_shift) : bits<dst_width>;
+            let extended = binop ashr(sign, last) : bits<dst_width>;
+            let upper = binop andnot(extended, tmask) : bits<dst_width>;
+            let result = binop or(field, upper) : bits<dst_width>;
+            write operand 0 <- result;
+        } else {
+            write operand 0 <- field;
+        }
+    }
+    finish fallthrough;
+}
+
+program UBFM route "UBFM" = bitfield_move(0, 0);
+program SBFM route "SBFM" = bitfield_move(1, 0);
+program BFM route "BFM" = bitfield_move(0, 1);
 
 // EXTR Rd, Rn, Rm, #lsb = low bits of (Rn:Rm) >> lsb. A zero lsb is a plain
 // copy of Rm; it is a separate static arm because `Rn << dst_width` would be an

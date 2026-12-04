@@ -548,6 +548,23 @@ pub trait EffectPolicy<M: MemoryPolicy> {
     ) -> Result<EffectDecision, PolicyError> {
         Ok(EffectDecision::Unsupported)
     }
+
+    /// Apply a checkpoint-based exceptional transition whose eligible memory
+    /// units may have arbitrary values. Implementations resolve the candidate
+    /// accesses and preserve units that would raise an exception or debug event.
+    /// The fault carries the address and request of the reported store
+    /// element, which identify the base and extent of the whole instruction.
+    fn unknown_memory_exceptional_transition(
+        &self,
+        _memory: &M,
+        _arena: &mut ExprArena,
+        _memory_state: &mut M::State,
+        _state: &mut Self::State,
+        _transition: ExceptionalTransition<'_>,
+        _fault: &crate::symex::SymbolicMemoryEvent<ExprId>,
+    ) -> Result<EffectDecision, PolicyError> {
+        Ok(EffectDecision::Unsupported)
+    }
 }
 
 /// Conservative advanced-effect policy used by [`ExecutionContext::default`].

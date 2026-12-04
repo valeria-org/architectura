@@ -1,5 +1,6 @@
 language asem 1.0;
 module arm64.structured_memory;
+import "registers.asem";
 
 // NEON structured load/store (`LD1`-`LD4`, `LD1R`-`LD4R`, `ST1`-`ST4`), both
 // multiple- and single-structure forms, with or without post-index
@@ -10,11 +11,89 @@ module arm64.structured_memory;
 // structures across the list; `LDnR` loads one structure and replicates each
 // element to every lane of its register.
 //
-// A multi-register store may fault part-way: the architecture permits any
-// subset of its element writes to have been performed, so stores declare the
-// permitted-memory-subset transaction model.
+// The store transaction retains the full footprint of locations that can
+// become UNKNOWN on a precise exception, subject to each single-copy atomic
+// access completing without an exception or debug event (Arm DDI 0487 RTNVSL).
+
+register SP = physical 31 arch 1;
+
+opaque intrinsic access {
+    identity: "aarch64.simd.structure.access";
+    revision: 0;
+    reason: external_environment;
+    inputs: (predicate);
+    outputs: ();
+    registers: (register(SM) : bits<1> read, register(SP) : bits<64> read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, ordering, external, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic postindex_address {
+    identity: "aarch64.simd.structure.postindex_address";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, value);
+    outputs: (value defined);
+    registers: (all_architectural_state read);
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: false;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: (none);
+        facets: (registers, flags, external);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+fragment check_access() -> () {
+    static if memory_base_is(1, SP) {
+        let uses_sp = const 1 : bits<1>;
+    } else {
+        let uses_sp = const 0 : bits<1>;
+    }
+    opaque () = access(uses_sp) : bits<1>;
+}
+
+fragment checked_postindex(delta_operand: const) -> (updated) {
+    let base = memory_base operand 1;
+    let delta = read operand delta_operand : bits<64>;
+    opaque (updated) = postindex_address(base, delta) : bits<64>;
+}
+
+fragment commit_postindex() -> () {
+    static if operand_has_writeback(1) {
+        static if operand_count >= 5 {
+            expand checked_postindex(3) -> (updated);
+            write decoded operand 4 <- updated : bits<64> parent bits<64> preserve;
+        } else {
+            static if operand_count >= 4 {
+                expand checked_postindex(2) -> (updated);
+                write decoded operand 3 <- updated : bits<64> parent bits<64> preserve;
+            }
+        }
+    }
+}
 
 template load(interleave: width, replicate: width) {
+    expand check_access();
     static if replicate {
         structured_load(list: operand 0, mem: operand 1, interleave: false, replicate: true);
     } else {
@@ -24,25 +103,28 @@ template load(interleave: width, replicate: width) {
             structured_load(list: operand 0, mem: operand 1, interleave: false, replicate: false);
         }
     }
+    expand commit_postindex();
     finish fallthrough;
 }
 
 template store(interleave: width) {
-    transaction permitted_memory_subset;
+    transaction aarch64_structured_store;
+    expand check_access();
     static if interleave {
         structured_store(list: operand 0, mem: operand 1, interleave: true);
     } else {
         structured_store(list: operand 0, mem: operand 1, interleave: false);
     }
+    expand commit_postindex();
     finish fallthrough;
 }
 
-program LD1 @slots(1) route "LD1" = load(0, 0);
-program LD2 @slots(1) route "LD2" = load(1, 0);
-program LD3 @slots(1) route "LD3" = load(1, 0);
-program LD4 @slots(1) route "LD4" = load(1, 0);
-program LD1R @slots(1) route "LD1R" = load(0, 1);
-program ST1 @slots(1) route "ST1" = store(0);
-program ST2 @slots(1) route "ST2" = store(1);
-program ST3 @slots(1) route "ST3" = store(1);
-program ST4 @slots(1) route "ST4" = store(1);
+program LD1 @slots(3) route "LD1" = load(0, 0);
+program LD2 @slots(3) route "LD2" = load(1, 0);
+program LD3 @slots(3) route "LD3" = load(1, 0);
+program LD4 @slots(3) route "LD4" = load(1, 0);
+program LD1R @slots(3) route "LD1R" = load(0, 1);
+program ST1 @slots(3) route "ST1" = store(0);
+program ST2 @slots(3) route "ST2" = store(1);
+program ST3 @slots(3) route "ST3" = store(1);
+program ST4 @slots(3) route "ST4" = store(1);

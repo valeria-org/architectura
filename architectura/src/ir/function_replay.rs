@@ -903,6 +903,8 @@ mod tests {
                 cross_fragment_transactions: true,
                 progressive_exceptional_state: true,
                 permitted_memory_subset_exceptional_state: true,
+                unknown_nonfaulting_memory_exceptional_state: false,
+                unknown_register_exceptional_state: false,
                 canonical_prefix_progress: true,
                 instruction_execution_choice_groups: false,
             })

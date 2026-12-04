@@ -9,21 +9,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use architectura_core::{
-    evaluate_binop, evaluate_compare, evaluate_unop, BitVecConversion, ExactBitVec, ExactEval,
-    RegisterId, SemanticFidelity, SemanticSite,
+    evaluate_binop, evaluate_compare, evaluate_unop, BitVecConversion, BitVecError, ExactBitVec,
+    ExactEval, RegisterId, SemanticFidelity, SemanticSite, MAX_EXACT_BITS,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use smallvec::SmallVec;
 
 use crate::symex::{
-    ConcolicValue, InstructionValidationArtifact, InstructionValidationArtifactVersion,
-    InstructionValidationBoundary, InstructionValidationChoice,
-    InstructionValidationChoiceQuantifier, InstructionValidationChoiceSelector,
-    InstructionValidationControlCompletion, InstructionValidationControlTarget,
-    InstructionValidationError, InstructionValidationEventSite, InstructionValidationIdentity,
-    InstructionValidationInputSource, InstructionValidationLimits, InstructionValidationStateDelta,
-    InstructionValidationValueSite, ProofChoiceDomain, ProofExecutionEvent, ProofMemoryOperation,
-    ProofOutputKind, ProofRootKind, ProofTermName, ProofTermOp, SymbolicOrigin,
+    ConcolicValue, ExprArena, ExprError, ExprId, InstructionValidationArtifact,
+    InstructionValidationArtifactVersion, InstructionValidationBoundary,
+    InstructionValidationChoice, InstructionValidationChoiceQuantifier,
+    InstructionValidationChoiceSelector, InstructionValidationControlCompletion,
+    InstructionValidationControlTarget, InstructionValidationError, InstructionValidationEventSite,
+    InstructionValidationIdentity, InstructionValidationInputSource, InstructionValidationLimits,
+    InstructionValidationStateDelta, InstructionValidationValueSite, ProofChoiceDomain,
+    ProofExecutionEvent, ProofMemoryOperation, ProofOutputKind, ProofRootKind, ProofTermName,
+    ProofTermOp, SymbolicOrigin,
 };
 
 pub const INSTRUCTION_COUNTEREXAMPLE_ARTIFACT_SCHEMA: &str =
@@ -980,7 +982,7 @@ fn validate_value(
     limits: &InstructionCounterexampleLimits,
 ) -> Result<(), InstructionCounterexampleError> {
     value
-        .to_exact()
+        .validate_canonical()
         .map_err(|error| invalid(field, format!("invalid canonical bit-vector: {error}")))?;
     if value.bits() != bits {
         return Err(invalid(
@@ -1065,17 +1067,11 @@ fn evaluate_term(
     evaluated: &[InstructionCounterexampleTermValue],
     model: &InstructionCounterexampleModel,
 ) -> Result<InstructionCounterexampleTermValue, InstructionCounterexampleError> {
-    let exact =
-        |name: &ProofTermName| -> Result<Option<ExactBitVec>, InstructionCounterexampleError> {
-            term_value(evaluated, name)?
-                .as_value()
-                .map(ConcolicValue::to_exact)
-                .transpose()
-                .map_err(|error| invalid("model.terms", error.to_string()))
-        };
+    let operand =
+        |name| Ok::<_, InstructionCounterexampleError>(term_value(evaluated, name)?.as_value());
     let result = match op {
         ProofTermOp::Constant { limbs } => {
-            let value = ExactBitVec::new(bits, limbs)
+            let value = ConcolicValue::try_new(bits, limbs)
                 .map_err(|error| invalid("model.terms", error.to_string()))?;
             if value.limbs() != limbs {
                 return Err(invalid(
@@ -1083,7 +1079,7 @@ fn evaluate_term(
                     "constant limbs are not canonical",
                 ));
             }
-            InstructionCounterexampleTermValue::Value(concolic_from_exact(value)?)
+            InstructionCounterexampleTermValue::Value(value)
         }
         ProofTermOp::Symbol { .. } => {
             let assignment = model
@@ -1101,55 +1097,57 @@ fn evaluate_term(
                 .ok_or_else(|| invalid("model.choices", "choice term has no assignment"))?;
             InstructionCounterexampleTermValue::Value(assignment.value.clone())
         }
-        ProofTermOp::Binary { op, left, right } => match (exact(left)?, exact(right)?) {
-            (Some(left), Some(right)) => exact_eval(evaluate_binop(*op, left, right))?,
-            _ => InstructionCounterexampleTermValue::Invalid,
-        },
-        ProofTermOp::Unary { op, value } => match exact(value)? {
-            Some(value) => exact_eval(evaluate_unop(*op, value))?,
-            None => InstructionCounterexampleTermValue::Invalid,
-        },
-        ProofTermOp::Compare { op, left, right } => match (exact(left)?, exact(right)?) {
-            (Some(left), Some(right)) => exact_eval(evaluate_compare(*op, left, right))?,
-            _ => InstructionCounterexampleTermValue::Invalid,
-        },
-        ProofTermOp::ZeroExtend { value } => match exact(value)? {
-            Some(value) => InstructionCounterexampleTermValue::Value(concolic_from_exact(
-                value
-                    .convert(BitVecConversion::ZeroExtend, bits)
-                    .map_err(|error| invalid("model.terms", error.to_string()))?,
-            )?),
-            None => InstructionCounterexampleTermValue::Invalid,
-        },
-        ProofTermOp::SignExtend { value } => match exact(value)? {
-            Some(value) => InstructionCounterexampleTermValue::Value(concolic_from_exact(
-                value
-                    .convert(BitVecConversion::SignExtend, bits)
-                    .map_err(|error| invalid("model.terms", error.to_string()))?,
-            )?),
-            None => InstructionCounterexampleTermValue::Invalid,
-        },
-        ProofTermOp::Truncate { value } => match exact(value)? {
-            Some(value) => InstructionCounterexampleTermValue::Value(concolic_from_exact(
-                value
-                    .convert(BitVecConversion::Truncate, bits)
-                    .map_err(|error| invalid("model.terms", error.to_string()))?,
-            )?),
-            None => InstructionCounterexampleTermValue::Invalid,
-        },
+        ProofTermOp::Binary { op, left, right } => evaluate_operation(
+            bits,
+            [operand(left)?, operand(right)?],
+            |values| evaluate_binop(*op, values[0], values[1]),
+            |arena, values| arena.binary(*op, values[0], values[1]),
+        )?,
+        ProofTermOp::Unary { op, value } => evaluate_operation(
+            bits,
+            [operand(value)?],
+            |values| evaluate_unop(*op, values[0]),
+            |arena, values| arena.unary(*op, values[0]),
+        )?,
+        ProofTermOp::Compare { op, left, right } => evaluate_operation(
+            bits,
+            [operand(left)?, operand(right)?],
+            |values| evaluate_compare(*op, values[0], values[1]),
+            |arena, values| arena.compare(*op, values[0], values[1]),
+        )?,
+        ProofTermOp::ZeroExtend { value }
+        | ProofTermOp::SignExtend { value }
+        | ProofTermOp::Truncate { value } => {
+            let kind = match op {
+                ProofTermOp::ZeroExtend { .. } => BitVecConversion::ZeroExtend,
+                ProofTermOp::SignExtend { .. } => BitVecConversion::SignExtend,
+                _ => BitVecConversion::Truncate,
+            };
+            evaluate_operation(
+                bits,
+                [operand(value)?],
+                |values| values[0].convert(kind, bits).map(ExactEval::Value),
+                |arena, values| match kind {
+                    BitVecConversion::ZeroExtend => arena.zext(values[0], bits),
+                    BitVecConversion::SignExtend => arena.sext(values[0], bits),
+                    BitVecConversion::Truncate => arena.trunc(values[0], bits),
+                },
+            )?
+        }
         ProofTermOp::Select {
             condition,
             if_true,
             if_false,
-        } => match (exact(condition)?, exact(if_true)?, exact(if_false)?) {
+        } => match (operand(condition)?, operand(if_true)?, operand(if_false)?) {
             (Some(condition), Some(if_true), Some(if_false)) => {
-                InstructionCounterexampleTermValue::Value(concolic_from_exact(
-                    if condition.is_zero() {
+                InstructionCounterexampleTermValue::Value(
+                    if condition.limbs() == [0] {
                         if_false
                     } else {
                         if_true
-                    },
-                )?)
+                    }
+                    .clone(),
+                )
             }
             _ => InstructionCounterexampleTermValue::Invalid,
         },
@@ -1183,6 +1181,73 @@ fn evaluate_term(
         ));
     }
     Ok(result)
+}
+
+fn evaluate_operation<const N: usize>(
+    bits: u16,
+    inputs: [Option<&ConcolicValue>; N],
+    scalar: impl FnOnce(&[ExactBitVec]) -> Result<ExactEval, BitVecError>,
+    wide: impl FnOnce(&mut ExprArena, &[ExprId]) -> Result<ExprId, ExprError>,
+) -> Result<InstructionCounterexampleTermValue, InstructionCounterexampleError> {
+    let Some(inputs) = inputs.into_iter().collect::<Option<SmallVec<[_; 2]>>>() else {
+        return Ok(InstructionCounterexampleTermValue::Invalid);
+    };
+    if bits <= MAX_EXACT_BITS && inputs.iter().all(|value| value.bits() <= MAX_EXACT_BITS) {
+        let operands = inputs
+            .iter()
+            .map(|value| value.to_exact())
+            .collect::<Result<SmallVec<[_; 2]>, _>>()
+            .map_err(|error| invalid("model.terms", error.to_string()))?;
+        return exact_eval(scalar(&operands));
+    }
+
+    // The logical-width shadow folds only a concrete operation here. No model
+    // value is admitted merely because an operation could not be evaluated.
+    let mut arena = ExprArena::default();
+    let expression_error = |error: ExprError| invalid("model.terms", error.to_string());
+    let operands = inputs
+        .iter()
+        .map(|value| arena.constant(value.limbs(), value.bits()))
+        .collect::<Result<SmallVec<[_; 2]>, _>>()
+        .map_err(expression_error)?;
+    let result = wide(&mut arena, &operands).map_err(expression_error)?;
+    if arena.bits(result).map_err(expression_error)? != bits {
+        return Err(invalid(
+            "validation.proof.terms",
+            "exact operation result width disagrees with term width",
+        ));
+    }
+    if let Some(guard) = arena
+        .base_meaning(result)
+        .map_err(expression_error)?
+        .invalid
+    {
+        let value = arena
+            .shadow
+            .borrow_mut()
+            .cx
+            .as_const(guard)
+            .map_err(|error| invalid("model.terms", error.to_string()))?;
+        if value.is_some_and(|value| !value.is_zero()) {
+            return Ok(InstructionCounterexampleTermValue::Invalid);
+        }
+        return Err(invalid(
+            "model.terms",
+            "concrete operation did not decide definedness",
+        ));
+    }
+    let limbs = arena
+        .constant_limbs(result)
+        .map_err(expression_error)?
+        .ok_or_else(|| {
+            invalid(
+                "model.terms",
+                "concrete operation did not reduce to a value",
+            )
+        })?;
+    let value = ConcolicValue::try_new(bits, limbs)
+        .map_err(|error| invalid("model.terms", error.to_string()))?;
+    Ok(InstructionCounterexampleTermValue::Value(value))
 }
 
 fn term_value<'a>(

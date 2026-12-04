@@ -87,6 +87,7 @@ fn form(insn: &farm64::Instruction) -> Option<Form> {
                 "pacia1716" | "pacib1716" | "paciasp" | "pacibsp" | "paciaz" | "pacibz" => 0,
                 "autia1716" | "autib1716" | "autiasp" | "autibsp" | "autiaz" | "autibz" => 1,
                 "xpaclri" => 2,
+                "pacm" => 4,
                 _ => return None,
             }
         }
@@ -200,6 +201,8 @@ pub fn operands(insn: &farm64::Instruction) -> Option<Vec<architectura_core::Ope
 }
 pub fn prototype_for(name: &str) -> Option<&'static SemProgram> {
     let (kind, flow) = match name {
+        "PACIA171615" | "PACIB171615" => return program_for_171615(false),
+        "AUTIA171615" | "AUTIB171615" => return program_for_171615(true),
         "PACIA" | "PACIB" | "PACDA" | "PACDB" | "PACIZA" | "PACIZB" | "PACDZA" | "PACDZB"
         | "PACIA1716" | "PACIB1716" | "PACIASP" | "PACIBSP" | "PACIAZ" | "PACIBZ" | "PACIASPPC"
         | "PACIBSPPC" | "PACNBIASPPC" | "PACNBIBSPPC" => (0, 0),
@@ -223,6 +226,13 @@ pub fn prototype_for(name: &str) -> Option<&'static SemProgram> {
         implicit: false,
         writeback: false,
     }))
+}
+pub(crate) fn program_for_171615(authenticate: bool) -> Option<&'static SemProgram> {
+    generated::program_for(if authenticate {
+        "AUT.171615"
+    } else {
+        "PAC.171615"
+    })
 }
 /// Kind: 0 PAC, 1 AUT, 2 XPAC, 3 PACGA, 4 PACM. Flow: 0 data, 1 branch,
 /// 2 branch with link, 3 return, 4 load, 5 exception return.

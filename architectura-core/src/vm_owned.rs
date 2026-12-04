@@ -749,6 +749,14 @@ pub enum OwnedMicroOp {
         w: OwnedImmExpr,
         event: AtomicEventSpec,
     },
+    StoreExclCond {
+        dst: Slot,
+        addr: Slot,
+        src: Slot,
+        cond: Slot,
+        w: OwnedImmExpr,
+        event: AtomicEventSpec,
+    },
     AtomicCmpxchg {
         old: Slot,
         ok: Slot,
@@ -1396,6 +1404,9 @@ impl OwnedMicroOp {
                 w: w.project(arena),
                 event,
             },
+            OwnedMicroOp::StoreExclCond { dst, addr, src, cond, w, event } => {
+                MicroOpRef::StoreExclCond { dst, addr, src, cond, w: w.project(arena), event }
+            }
             OwnedMicroOp::AtomicCmpxchg {
                 old,
                 ok,
@@ -2360,9 +2371,7 @@ impl ExecutableProgram {
                 );
             }
         }
-        if report.requires_atomic_contracts {
-            ctx.emitter.preflight_atomic_contract()?;
-        }
+        crate::vm::preflight_atomics(&report, ctx.emitter)?;
         if report.requires_fence_contracts {
             ctx.emitter.preflight_fence_contract()?;
         }
@@ -2605,9 +2614,7 @@ impl ExecutableRepeatProgram {
                 );
             }
         }
-        if report.requires_atomic_contracts {
-            ctx.emitter.preflight_atomic_contract()?;
-        }
+        crate::vm::preflight_atomics(&report, ctx.emitter)?;
         if report.requires_fence_contracts {
             ctx.emitter.preflight_fence_contract()?;
         }

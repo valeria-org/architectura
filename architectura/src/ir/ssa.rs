@@ -53,6 +53,8 @@ pub enum SsaDefSite {
     ResetEdge(SsaEdge),
     Write(EventSite),
     Clobber { site: EventSite, index: usize },
+    /// UNKNOWN on the exceptional edge, independent of successful-path writes.
+    PreciseLoadFault(EventSite),
     Phi(BlockId),
 }
 
@@ -158,7 +160,13 @@ impl RegisterSsa {
                             declared_registers.extend(descriptor.explicit_register_clobbers());
                             declared_registers.extend(descriptor.explicitly_read_registers());
                         }
-                        _ => {}
+                        _ => {
+                            if let Some(destinations) = node.aarch64_load_fault_destinations() {
+                                vars.extend(
+                                    destinations.registers().map(|reg| register_view(reg, file).parent),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -214,7 +222,10 @@ impl RegisterSsa {
 
         let mut write_defs = BTreeMap::new();
         let mut clobber_defs = BTreeMap::new();
+        let mut fault_defs = BTreeMap::new();
         for (&block_id, block) in &function.blocks {
+            let exceptional_sites: BTreeSet<_> =
+                block.exceptional_edges.iter().map(|edge| edge.site).collect();
             for (fragment_index, fragment) in block.fragments.iter().enumerate() {
                 for (event, node) in fragment.nodes_with_ids() {
                     let site = EventSite {
@@ -222,6 +233,18 @@ impl RegisterSsa {
                         fragment: fragment_index,
                         event,
                     };
+                    if exceptional_sites.contains(&site)
+                        && let Some(destinations) = node.aarch64_load_fault_destinations()
+                    {
+                        let definitions = destinations
+                            .registers()
+                            .map(|reg| {
+                                let parent = register_view(reg, file).parent;
+                                (parent, fresh(parent, SsaDefSite::PreciseLoadFault(site)))
+                            })
+                            .collect();
+                        fault_defs.insert(site, definitions);
+                    }
                     match node {
                         Node::WriteReg { reg, policy, .. }
                         | Node::WriteRegCond { reg, policy, .. } => {
@@ -302,6 +325,7 @@ impl RegisterSsa {
                     incoming.clone(),
                     &write_defs,
                     &clobber_defs,
+                    &fault_defs,
                 );
                 if entry_state.get(&block_id) != Some(&incoming) {
                     entry_state.insert(block_id, incoming);
@@ -431,6 +455,7 @@ fn scan_states(
     mut state: BTreeMap<ParentReg, SsaValue>,
     writes: &BTreeMap<EventSite, (SsaValue, ParentReg)>,
     clobbers: &ClobberDefs,
+    fault_defs: &BTreeMap<EventSite, BTreeMap<ParentReg, SsaValue>>,
 ) -> (
     BTreeMap<ParentReg, SsaValue>,
     BTreeMap<crate::ir::ExceptionalSite, BTreeMap<ParentReg, SsaValue>>,
@@ -456,18 +481,18 @@ fn scan_states(
                 fragment: fragment_index,
                 event: fragment.node_id(node_index).expect("validated fragment"),
             };
-            let exceptional_site = crate::ir::EventSite {
-                block: block_id,
-                fragment: fragment_index,
-                event: fragment.node_id(node_index).expect("validated fragment"),
-            };
-            if exceptional_sites.contains(&exceptional_site) {
+            if exceptional_sites.contains(&site) {
                 let visible = match fragment.transaction {
                     architectura_core::TransactionModel::Restartable
-                    | architectura_core::TransactionModel::PermittedMemorySubset => &checkpoint,
+                    | architectura_core::TransactionModel::PermittedMemorySubset
+                    | architectura_core::TransactionModel::Aarch64StructuredStore => &checkpoint,
                     architectura_core::TransactionModel::Progressive => &state,
                 };
-                exceptional.insert(exceptional_site, visible.clone());
+                let mut visible = visible.clone();
+                if let Some(definitions) = fault_defs.get(&site) {
+                    visible.extend(definitions);
+                }
+                exceptional.insert(site, visible);
             }
             match node {
                 Node::Commit => checkpoint = state.clone(),
@@ -493,7 +518,8 @@ fn scan_states(
         if exceptional_sites.contains(&terminal_site) {
             let visible = match fragment.transaction {
                 architectura_core::TransactionModel::Restartable
-                | architectura_core::TransactionModel::PermittedMemorySubset => &checkpoint,
+                | architectura_core::TransactionModel::PermittedMemorySubset
+                | architectura_core::TransactionModel::Aarch64StructuredStore => &checkpoint,
                 architectura_core::TransactionModel::Progressive => &state,
             };
             exceptional.insert(terminal_site, visible.clone());

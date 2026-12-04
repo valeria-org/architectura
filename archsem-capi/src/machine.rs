@@ -18,10 +18,14 @@ use std::collections::BTreeMap;
 use std::ptr;
 
 use architectura::ir::{register_view, Fragment, ParentReg, RegisterView, WriteKind};
+use architectura::reference::aarch64_asimd_access::{
+    AsimdStructuredAccessPlan, AsimdStructuredMemoryControls,
+};
 use architectura::reference::{
-    ArchitecturallyVisibleState, BitVector, ChoiceEnvironment, ConcreteEnvironment,
-    EnvironmentError, FloatingPointEnvironment, FloatingPointRequest, MemoryEnvironment,
-    OpaqueEnvironment, OpaqueInvocation, ReferenceCompletion, ReferenceEmitter,
+    Aarch64AsimdByteAccess, ArchitecturallyVisibleState, BitVector, ChoiceEnvironment,
+    ConcreteEnvironment, EnvironmentError, FloatingPointEnvironment, FloatingPointRequest,
+    MemoryAccessKind, MemoryEnvironment, MemoryStoreProgress, MemoryWriteFragment,
+    ObservedOpaqueResult, OpaqueEnvironment, OpaqueInvocation, ReferenceCompletion, ReferenceEmitter,
     ReferenceEmitterConfig, RegisterEnvironment, StateDelta,
 };
 use architectura_core::ops::{FpCmp, FpUnOp, RoundMode};
@@ -153,6 +157,7 @@ pub struct Machine {
     )>,
     arm64_fp_trace: Vec<(FloatingPointRequest, u32)>,
     pub(crate) arm64_services: architectura::reference::aarch64_guest::State,
+    pub(crate) arm64_asimd_memory: Option<AsimdStructuredMemoryControls>,
     /// The `ARCHSEM_ARCH_*` a lifter must match to step this machine; `None`
     /// for a machine made for a lifted function of another platform.
     arch: Option<u32>,
@@ -277,6 +282,7 @@ impl Machine {
             named_guest_services: BTreeMap::new(),
             arm64_bindings: None,
             arm64_services: architectura::reference::aarch64_guest::State::default(),
+            arm64_asimd_memory: None,
             apple_amx: None,
             arm64_fp_trace: Vec::new(),
             arch,
@@ -478,9 +484,71 @@ impl Machine {
     }
 
     fn access_bytes(
+        &self,
         request: &MemoryAccessRequest,
         address: &BitVector,
+        resolved_backing: Option<u64>,
     ) -> Result<(u8, u16, u64, usize, u64), EnvironmentError> {
+        use architectura::arm64::pair_memory::{PairMemoryError, PairMemoryPolicy, GPR_ORDERED, LSCP_PAIR, SIMD_ORDERED};
+        use architectura_core::MemoryOrdering;
+        if let architectura_core::Atomicity::GuestDefined { policy, group } = request.atomicity {
+            let compatible = if policy == GPR_ORDERED {
+                matches!(request.endian, MemoryEndian::Little | MemoryEndian::Big)
+                    && matches!(request.ordering, MemoryOrdering::Acquire | MemoryOrdering::AcquirePerLocation
+                        | MemoryOrdering::AcquireLimitedRegion | MemoryOrdering::Release | MemoryOrdering::ReleaseLimitedRegion)
+            } else if matches!(policy, LSCP_PAIR | SIMD_ORDERED) {
+                matches!(request.endian, MemoryEndian::Little | MemoryEndian::Big)
+                    && match request.ordering {
+                        MemoryOrdering::AcquirePerLocation | MemoryOrdering::Release => true,
+                        MemoryOrdering::Acquire | MemoryOrdering::Relaxed => policy == LSCP_PAIR,
+                        _ => false,
+                    }
+            } else {
+                request.endian == MemoryEndian::Little
+                    && request.ordering == MemoryOrdering::Unordered
+            };
+            if group.is_some()
+                || request.address_space != AddrSpace::Data
+                || request.address_width_bits != 64
+                || !compatible
+            {
+                return Err(EnvironmentError::unsupported(
+                    "guest atomicity",
+                    "request does not match the A64 transfer policy",
+                ));
+            }
+            match PairMemoryPolicy::FLAT_BASELINE.resolve(
+                policy,
+                address.low_u64(),
+                request.data_width_bits,
+            ) {
+                Ok(_) => {}
+                Err(PairMemoryError::AlignmentFault) => {
+                    use architectura::reference::MemoryAccessKind;
+                    use architectura_core::{FaultClass, FaultKind, FaultTrigger};
+                    let access = if matches!(request.ordering, MemoryOrdering::Release | MemoryOrdering::ReleaseLimitedRegion) {
+                        MemoryAccessKind::Store
+                    } else {
+                        MemoryAccessKind::Load
+                    };
+                    return Err(EnvironmentError::architectural_memory_fault(
+                        FaultKind::new(
+                            PairMemoryPolicy::alignment_fault_name(policy),
+                            FaultTrigger::Alignment,
+                            FaultClass::Fault,
+                        ),
+                        access,
+                        1,
+                    ));
+                }
+                Err(error) => {
+                    return Err(EnvironmentError::unsupported(
+                        "guest atomicity",
+                        format!("{error:?}"),
+                    ))
+                }
+            }
+        }
         if request.privilege != architectura_core::MemoryPrivilegePolicy::Current {
             return Err(EnvironmentError::unsupported(
                 "memory privilege",
@@ -520,10 +588,21 @@ impl Machine {
         } else {
             (1u64 << request.address_width_bits) - 1
         };
+        let backing = if let Some(backing) = resolved_backing {
+            backing
+        } else {
+            let controls = self.arm64_services.ordered_simd_memory();
+            let logical = controls.structured_address(address.low_u64(), request)?;
+            if request.aarch64_asimd_access.is_some() {
+                logical & controls.address_mask
+            } else {
+                logical
+            }
+        };
         Ok((
             space,
             vendor,
-            address.low_u64() & mask,
+            backing & mask,
             usize::from(request.data_width_bits / 8),
             mask,
         ))
@@ -542,6 +621,111 @@ impl Machine {
                 "unknown byte order",
             )),
         }
+    }
+
+    fn store_memory_at(
+        &mut self,
+        address: &BitVector,
+        value: &BitVector,
+        request: &MemoryAccessRequest,
+        resolved_backing: Option<u64>,
+    ) -> Result<Option<BitVector>, EnvironmentError> {
+        let (space, vendor, base, count, mask) =
+            self.access_bytes(request, address, resolved_backing)?;
+        if value.bits() != request.data_width_bits {
+            return Err(EnvironmentError::failure(
+                "memory write",
+                "value width differs from the request",
+            ));
+        }
+        let limbs = value.limbs();
+        let mut previous = Some(vec![0u64; limbs_for(request.data_width_bits)]);
+        for index in 0..count {
+            let byte_address = base.wrapping_add(index as u64) & mask;
+            let value_index = Self::byte_order(request, count, index)?;
+            let byte = (limbs[value_index / 8] >> (8 * (value_index % 8))) as u8;
+            let key = (space, vendor, byte_address);
+            let old = self.memory.insert(key, byte);
+            match (old, previous.as_mut()) {
+                (Some(old), Some(previous)) => {
+                    previous[value_index / 8] |= u64::from(old) << (8 * (value_index % 8));
+                }
+                (None, _) => previous = None,
+                _ => {}
+            }
+            if let Some(journal) = self.journal.as_mut() {
+                journal.push(Undo::Memory(key, old));
+            }
+        }
+        previous
+            .map(|limbs| bitvector(&limbs, request.data_width_bits, "memory write"))
+            .transpose()
+    }
+
+    fn load_memory_at(
+        &mut self,
+        address: &BitVector,
+        request: &MemoryAccessRequest,
+        resolved_backing: Option<u64>,
+    ) -> Result<BitVector, EnvironmentError> {
+        let (space, vendor, base, count, mask) =
+            self.access_bytes(request, address, resolved_backing)?;
+        let mut limbs = vec![0u64; limbs_for(request.data_width_bits)];
+        for index in 0..count {
+            let byte_address = base.wrapping_add(index as u64) & mask;
+            let byte = match self.memory.get(&(space, vendor, byte_address)) {
+                Some(&byte) => byte,
+                None if self.zero_memory => 0,
+                None => {
+                    self.unmapped.get_or_insert(byte_address);
+                    return Err(EnvironmentError::unsupported(
+                        "memory read",
+                        format!("byte at {byte_address:#x} is not mapped"),
+                    ));
+                }
+            };
+            let value_index = Self::byte_order(request, count, index)?;
+            limbs[value_index / 8] |= u64::from(byte) << (8 * (value_index % 8));
+        }
+        bitvector(&limbs, request.data_width_bits, "memory read")
+    }
+
+    fn arm64_asimd_plan(
+        &self,
+        address: &BitVector,
+        request: &MemoryAccessRequest,
+        kind: MemoryAccessKind,
+    ) -> Result<Option<AsimdStructuredAccessPlan>, EnvironmentError> {
+        let controls = self.arm64_services.ordered_simd_memory();
+        let Some(policy) = self.arm64_asimd_memory.or_else(|| {
+            controls
+                .cpa
+                .checks_address_increment()
+                .then(AsimdStructuredMemoryControls::default)
+        }) else {
+            return Ok(None);
+        };
+        policy.plan(controls, address.low_u64(), request, kind)
+    }
+
+    fn arm64_asimd_store_backing(
+        &self,
+        address: &BitVector,
+        request: &MemoryAccessRequest,
+    ) -> Result<Option<u64>, EnvironmentError> {
+        let Some(plan) = self.arm64_asimd_plan(address, request, MemoryAccessKind::Store)? else {
+            return Ok(None);
+        };
+        if plan.is_split() {
+            return Err(EnvironmentError::unsupported(
+                "AdvSIMD structured store",
+                "split access requires store progress",
+            ));
+        }
+        let logical = plan.units().next().unwrap().logical_address;
+        Ok(Some(
+            logical & self.arm64_services.ordered_simd_memory().address_mask,
+        ))
     }
 
     // ── fragments ────────────────────────────────────────────────────────
@@ -572,8 +756,17 @@ impl Machine {
             self.write_register(write.register, write.value.limbs(), write.policy)?;
         }
         for store in &delta.memory {
-            self.store_memory(&store.address, &store.value, &store.request)
-                .map_err(|error| error.to_string())?;
+            let result = if let Some(access) = store.aarch64_asimd_access {
+                self.store_memory_at(
+                    &store.address,
+                    &store.value,
+                    &store.request,
+                    Some(access.backing_address),
+                )
+            } else {
+                self.store_memory(&store.address, &store.value, &store.request)
+            };
+            result.map_err(|error| error.to_string())?;
         }
         Ok(())
     }
@@ -586,8 +779,17 @@ impl Machine {
             });
         }
         for store in &delta.memory {
+            let backing = if let Some(access) = store.aarch64_asimd_access {
+                Some(access.backing_address)
+            } else {
+                let Ok(backing) = self.arm64_asimd_store_backing(&store.address, &store.request)
+                else {
+                    continue;
+                };
+                backing
+            };
             let Ok((space, vendor, address, count, _)) =
-                Self::access_bytes(&store.request, &store.address)
+                self.access_bytes(&store.request, &store.address, backing)
             else {
                 continue;
             };
@@ -672,7 +874,9 @@ impl Machine {
             match visible {
                 ArchitecturallyVisibleState::Exact(delta)
                 | ArchitecturallyVisibleState::CanonicalPrefix(delta) => Some(delta.clone()),
-                ArchitecturallyVisibleState::PermittedMemorySubset { known_visible, .. } => {
+                ArchitecturallyVisibleState::PermittedMemorySubset { known_visible, .. }
+                | ArchitecturallyVisibleState::Aarch64StructuredStoreFault { known_visible, .. }
+                | ArchitecturallyVisibleState::Aarch64StructuredLoadFault { known_visible, .. } => {
                     Some(known_visible.clone())
                 }
                 ArchitecturallyVisibleState::Unsupported {
@@ -1128,30 +1332,113 @@ impl RegisterEnvironment for Machine {
 }
 
 impl MemoryEnvironment for Machine {
+    fn memory_endian(&self, request: &MemoryAccessRequest) -> MemoryEndian {
+        architectura::reference::aarch64_memory::guest_data_endian(
+            request,
+            self.arm64_services.ordered_simd_memory(),
+        )
+    }
+
+    fn preflight_guest_atomicity(
+        &self,
+        policy: architectura_core::GuestAtomicityPolicy,
+    ) -> Result<(), EnvironmentError> {
+        if architectura::arm64::pair_memory::PairMemoryPolicy::recognizes(policy) {
+            Ok(())
+        } else {
+            Err(EnvironmentError::unsupported(
+                "guest atomicity policy",
+                "the flat machine resolves A64 register pairs and ordered transfers",
+            ))
+        }
+    }
+
     fn load_memory(
         &mut self,
         address: &BitVector,
         request: &MemoryAccessRequest,
     ) -> Result<BitVector, EnvironmentError> {
-        let (space, vendor, base, count, mask) = Self::access_bytes(request, address)?;
-        let mut limbs = vec![0u64; limbs_for(request.data_width_bits)];
-        for index in 0..count {
-            let byte_address = base.wrapping_add(index as u64) & mask;
-            let byte = match self.memory.get(&(space, vendor, byte_address)) {
-                Some(&byte) => byte,
-                None if self.zero_memory => 0,
-                None => {
-                    self.unmapped.get_or_insert(byte_address);
-                    return Err(EnvironmentError::unsupported(
-                        "memory read",
-                        format!("byte at {byte_address:#x} is not mapped"),
-                    ));
-                }
-            };
-            let value_index = Self::byte_order(request, count, index)?;
-            limbs[value_index / 8] |= u64::from(byte) << (8 * (value_index % 8));
+        let Some(plan) = self.arm64_asimd_plan(address, request, MemoryAccessKind::Load)? else {
+            return self.load_memory_at(address, request, None);
+        };
+        let address_mask = self.arm64_services.ordered_simd_memory().address_mask;
+        if !plan.is_split() {
+            let backing = plan.units().next().unwrap().logical_address & address_mask;
+            return self.load_memory_at(address, request, Some(backing));
         }
-        bitvector(&limbs, request.data_width_bits, "memory read")
+        let mut byte_request = request.clone();
+        byte_request.data_width_bits = 8;
+        let byte_count = usize::from(request.data_width_bits / 8);
+        let mut value = 0u64;
+        for byte in plan.units() {
+            let backing = byte.logical_address & address_mask;
+            let loaded = self.load_memory_at(address, &byte_request, Some(backing))?;
+            let index = Self::byte_order(request, byte_count, usize::from(byte.offset_bytes))?;
+            value |= loaded.low_u64() << (index * 8);
+        }
+        bitvector(&[value], request.data_width_bits, "AdvSIMD structured load")
+    }
+
+    fn memory_store_progress_bound(
+        &self,
+        address: &BitVector,
+        _value: &BitVector,
+        request: &MemoryAccessRequest,
+    ) -> Result<Option<u16>, EnvironmentError> {
+        Ok(self
+            .arm64_asimd_plan(address, request, MemoryAccessKind::Store)?
+            .filter(|plan| plan.is_split())
+            .map(AsimdStructuredAccessPlan::unit_count))
+    }
+
+    fn store_memory_progress(
+        &mut self,
+        address: &BitVector,
+        value: &BitVector,
+        request: &MemoryAccessRequest,
+    ) -> Result<MemoryStoreProgress, EnvironmentError> {
+        let plan = self
+            .arm64_asimd_plan(address, request, MemoryAccessKind::Store)?
+            .filter(|plan| plan.is_split())
+            .ok_or_else(|| {
+                EnvironmentError::unsupported("store progress", "missing byte access plan")
+            })?;
+        if value.bits() != request.data_width_bits {
+            return Err(EnvironmentError::failure(
+                "memory write",
+                "value width differs from the request",
+            ));
+        }
+        let address_mask = self.arm64_services.ordered_simd_memory().address_mask;
+        let mut byte_request = request.clone();
+        byte_request.data_width_bits = 8;
+        self.access_bytes(&byte_request, address, Some(0))?;
+        let byte_count = usize::from(request.data_width_bits / 8);
+        let mut writes = Vec::with_capacity(byte_count);
+        for byte in plan.units() {
+            let backing_address = byte.logical_address & address_mask;
+            let index = Self::byte_order(request, byte_count, usize::from(byte.offset_bytes))?;
+            let value = bitvector(
+                &[(value.low_u64() >> (index * 8)) & 255],
+                8,
+                "AdvSIMD byte store",
+            )?;
+            let previous = self.store_memory_at(address, &value, &byte_request, Some(backing_address))?;
+            writes.push(MemoryWriteFragment {
+                offset_bytes: byte.offset_bytes,
+                width_bits: 8,
+                previous,
+                aarch64_asimd_access: Some(Aarch64AsimdByteAccess {
+                    offset_bytes: byte.offset_bytes,
+                    effective_address: byte.logical_address,
+                    backing_address,
+                }),
+            });
+        }
+        Ok(MemoryStoreProgress {
+            writes,
+            fault: None,
+        })
     }
 
     fn store_memory(
@@ -1160,35 +1447,8 @@ impl MemoryEnvironment for Machine {
         value: &BitVector,
         request: &MemoryAccessRequest,
     ) -> Result<Option<BitVector>, EnvironmentError> {
-        let (space, vendor, base, count, mask) = Self::access_bytes(request, address)?;
-        if value.bits() != request.data_width_bits {
-            return Err(EnvironmentError::failure(
-                "memory write",
-                "value width differs from the request",
-            ));
-        }
-        let limbs = value.limbs();
-        let mut previous = Some(vec![0u64; limbs_for(request.data_width_bits)]);
-        for index in 0..count {
-            let byte_address = base.wrapping_add(index as u64) & mask;
-            let value_index = Self::byte_order(request, count, index)?;
-            let byte = (limbs[value_index / 8] >> (8 * (value_index % 8))) as u8;
-            let key = (space, vendor, byte_address);
-            let old = self.memory.insert(key, byte);
-            match (old, previous.as_mut()) {
-                (Some(old), Some(previous)) => {
-                    previous[value_index / 8] |= u64::from(old) << (8 * (value_index % 8));
-                }
-                (None, _) => previous = None,
-                _ => {}
-            }
-            if let Some(journal) = self.journal.as_mut() {
-                journal.push(Undo::Memory(key, old));
-            }
-        }
-        previous
-            .map(|limbs| bitvector(&limbs, request.data_width_bits, "memory write"))
-            .transpose()
+        let backing = self.arm64_asimd_store_backing(address, request)?;
+        self.store_memory_at(address, value, request, backing)
     }
 
     /// Every addressable byte of the machine image is writable (a store maps
@@ -1198,7 +1458,11 @@ impl MemoryEnvironment for Machine {
         address: &BitVector,
         request: &MemoryAccessRequest,
     ) -> Result<(), EnvironmentError> {
-        Self::access_bytes(request, address).map(|_| ())
+        let address_mask = self.arm64_services.ordered_simd_memory().address_mask;
+        let backing = self
+            .arm64_asimd_plan(address, request, MemoryAccessKind::Store)?
+            .map(|plan| plan.units().next().unwrap().logical_address & address_mask);
+        self.access_bytes(request, address, backing).map(|_| ())
     }
 }
 
@@ -1675,6 +1939,7 @@ impl Machine {
                 request,
                 previous,
                 value,
+                aarch64_asimd_access: None,
             });
         }
         Ok(architectura::reference::OpaqueResult {
@@ -1685,6 +1950,31 @@ impl Machine {
     }
 }
 impl OpaqueEnvironment for Machine {
+    fn opaque_memory_trace_bound(&self, invocation: OpaqueInvocation<'_>) -> Option<usize> {
+        self.arm64_bindings.as_ref()?;
+        if self.opaque.is_some() || self.selected_guest_service(invocation).is_some() {
+            return None;
+        }
+        self.arm64_services.memory_trace_bound(invocation)
+    }
+
+    fn invoke_opaque_observed(
+        &mut self,
+        invocation: OpaqueInvocation<'_>,
+    ) -> Result<ObservedOpaqueResult, EnvironmentError> {
+        if self.opaque_memory_trace_bound(invocation).is_some()
+            && let Some(bindings) = self.arm64_bindings.clone()
+        {
+            let mut services = std::mem::take(&mut self.arm64_services);
+            let result = services.invoke_observed(self, &bindings, invocation);
+            self.arm64_services = services;
+            if let Some(report) = result? {
+                return Ok(report);
+            }
+        }
+        self.invoke_opaque_with_effects(invocation).map(Into::into)
+    }
+
     fn opaque_effect_bound(
         &self,
         invocation: OpaqueInvocation<'_>,
@@ -1692,9 +1982,26 @@ impl OpaqueEnvironment for Machine {
         if let Some((_, bound)) = self.selected_guest_service(invocation) {
             return Ok(Some(bound));
         }
+        if architectura::reference::aarch64_memory::is_address(invocation)
+            || invocation.descriptor.identity.name
+                == architectura::reference::aarch64_memory::STRUCTURED_SIMD_ACCESS
+        {
+            return Ok(Some(0));
+        }
         if self.opaque.is_none()
             && self.arm64_bindings.is_some()
             && let Some(bound) = self.arm64_services.effect_bound(invocation)
+        {
+            return Ok(Some(bound));
+        }
+        if self.opaque.is_none()
+            && let Some(bound) = self.arm64_services.limited_order_effect_bound(invocation)
+        {
+            return Ok(Some(bound));
+        }
+        if self.opaque.is_none()
+            && let Some(bound) =
+                architectura::reference::aarch64_memory::effect_bound(invocation)
         {
             return Ok(Some(bound));
         }
@@ -1726,13 +2033,30 @@ impl OpaqueEnvironment for Machine {
         if self.selected_guest_service(invocation).is_some() {
             return self.invoke_guest_service(invocation);
         }
-        if self.opaque.is_none()
+        let built_in = self.opaque.is_none()
+            || architectura::reference::aarch64_memory::is_address(invocation)
+            || invocation.descriptor.identity.name
+                == architectura::reference::aarch64_memory::STRUCTURED_SIMD_ACCESS;
+        if built_in
             && let Some(bindings) = self.arm64_bindings.clone()
         {
             let mut services = std::mem::take(&mut self.arm64_services);
             let result = services.invoke(self, &bindings, invocation);
             self.arm64_services = services;
             if let Some(report) = result? {
+                return Ok(report);
+            }
+        }
+        if built_in {
+            if self.arm64_bindings.is_none()
+                && let Some(report) = self.arm64_services.invoke_limited_order(invocation)?
+            {
+                return Ok(report);
+            }
+            let memory = self.arm64_services.ordered_simd_memory();
+            if let Some(report) =
+                architectura::reference::aarch64_memory::invoke(self, invocation, memory, None)?
+            {
                 return Ok(report);
             }
         }
@@ -1803,6 +2127,7 @@ impl OpaqueEnvironment for Machine {
                     if let Some(next) = next {
                         effects.memory.push(architectura::reference::MemoryDelta {
                             address: BitVector::from_u64(key.2, 64).expect("64-bit address"),
+                            aarch64_asimd_access: None,
                             request: MemoryAccessRequest::new(
                                 match key.0 {
                                     abi::ADDRESS_SPACE_CODE => AddrSpace::Code,

@@ -121,15 +121,7 @@ template acquire_pair() {
     }
     fault OVERLAP_UNDEFINED when undefined;
     let address = effective_address operand 2;
-    static if operand_register_is(0, ZR) {
-        static if operand_register_is(1, ZR) {
-            let packed = load_cond(address, commit) : bits<mul(operand_width(0), 2)> ordered relaxed guest_atomicity(1, 1380122625);
-        } else {
-            let packed = load_cond(address, commit) : bits<mul(operand_width(0), 2)> ordered acquire_per_location guest_atomicity(1, 1380122625);
-        }
-    } else {
-        let packed = load_cond(address, commit) : bits<mul(operand_width(0), 2)> ordered acquire_per_location guest_atomicity(1, 1380122625);
-    }
+    let packed = load_cond(address, commit) : bits<mul(operand_width(0), 2)> ordered acquire_per_location guest_atomicity(1, 1380122625);
     static if operands_same_register(0, 1) {
         let arbitrary_results = choose unspecified : bits<mul(operand_width(0), 2)>;
         let packed = select(unknown_results, arbitrary_results, packed);

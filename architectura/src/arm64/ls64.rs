@@ -3,6 +3,108 @@
 //! per-doubleword guest-endian swaps, the bound status and region support)
 //! are authored in `semantics/arm64/memext_ls64.asem`.
 use architectura_core::SemProgram;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderedTransfer {
+    Load,
+    Store,
+    StoreStatus,
+    StoreAccdata,
+}
+
+impl OrderedTransfer {
+    /// FEAT_LSC64B instructions from the Arm A64 encoding diagrams.
+    pub fn decode(word: u32) -> Option<Self> {
+        let rt = word & 31;
+        if rt > 22 || rt & 1 != 0 {
+            return None;
+        }
+        Some(match word & 0xffff_fc00 {
+            0xf8bf_d000 => Self::Load,
+            0xf87f_9000 => Self::Store,
+            _ => match word & 0xffe0_fc00 {
+                0xf860_b000 => Self::StoreStatus,
+                0xf860_a000 => Self::StoreAccdata,
+                _ => return None,
+            },
+        })
+    }
+
+    pub const fn mnemonic(self) -> &'static str {
+        match self {
+            Self::Load => "LDA64B",
+            Self::Store => "STL64B",
+            Self::StoreStatus => "STL64BV",
+            Self::StoreAccdata => "STL64BV0",
+        }
+    }
+
+    pub const fn identity(self) -> &'static str {
+        match self {
+            Self::Load => "ArmLda64b",
+            Self::Store => "ArmStl64b",
+            Self::StoreStatus => "ArmStl64bv",
+            Self::StoreAccdata => "ArmStl64bv0",
+        }
+    }
+
+    #[cfg(feature = "arm64")]
+    pub(crate) const fn guest_kind(self) -> u8 {
+        match self {
+            Self::Load => 4,
+            Self::Store => 5,
+            Self::StoreStatus => 6,
+            Self::StoreAccdata => 7,
+        }
+    }
+
+    pub(crate) fn operands(self, word: u32) -> Vec<architectura_core::OperandView> {
+        use crate::arm64::regmap::gpr;
+        use architectura_core::{DecodedImmediate, MemoryView, OperandView};
+        let mut operands = Vec::new();
+        if matches!(self, Self::StoreStatus | Self::StoreAccdata) {
+            let rs = (word >> 16) & 31;
+            let status = if rs == 31 {
+                crate::arm64::regmap::XZR
+            } else {
+                rs
+            };
+            operands.push(OperandView::Register(gpr(status, 64)));
+        }
+        let rt = word & 31;
+        operands.extend((rt..rt + 8).map(|reg| OperandView::Register(gpr(reg, 64))));
+        let rn = (word >> 5) & 31; // The architectural SP has canonical index 31.
+        operands.push(OperandView::Memory(MemoryView::base(gpr(rn, 64), 512)));
+        operands.push(OperandView::Immediate(
+            DecodedImmediate::try_from_u64(word.into(), 32).unwrap(),
+        ));
+        operands
+    }
+
+    pub(crate) fn disassembly(self, word: u32) -> String {
+        let transfer = word & 31;
+        let rn = (word >> 5) & 31;
+        let base = if rn == 31 {
+            "sp".to_string()
+        } else {
+            format!("x{rn}")
+        };
+        let status = if matches!(self, Self::StoreStatus | Self::StoreAccdata) {
+            let rs = (word >> 16) & 31;
+            if rs == 31 {
+                "xzr, ".to_string()
+            } else {
+                format!("x{rs}, ")
+            }
+        } else {
+            String::new()
+        };
+        format!(
+            "{} {status}x{transfer}, [{base}]",
+            self.mnemonic().to_ascii_lowercase()
+        )
+    }
+}
 #[cfg(feature = "arm64")]
 fn form(insn: &farm64::Instruction) -> Option<u8> {
     use farm64::Code;
@@ -23,7 +125,9 @@ fn form(insn: &farm64::Instruction) -> Option<u8> {
 }
 #[cfg(feature = "arm64")]
 pub(crate) fn guest_form(i: &farm64::Instruction) -> Option<u8> {
-    form(i)
+    OrderedTransfer::decode(i.word())
+        .map(OrderedTransfer::guest_kind)
+        .or_else(|| form(i))
 }
 #[cfg(feature = "arm64")]
 pub fn program_for(insn: &farm64::Instruction) -> Option<&'static SemProgram> {

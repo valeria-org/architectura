@@ -6,10 +6,10 @@
 use architectura_core::{
     AddrSpace, AddressSpaceAliasGroup, AddressSpaceDesc, AddressingModel, ArchManifest,
     Architecture, ArchitectureProfileDesc, ArchitectureProfileId, CarryPolarity, CpuMode,
-    DecoderModeId, Endian, ExceptionModel, Extension, Flag, FlagDesc, FlagModel, FlagWritePolicy,
-    MemoryAccessClass, ModeDesc, ModeProfile, PrivilegeLevel, PrivilegeModel, RegisterBank,
-    RegisterFile, RegisterRole, SegSemantics, StackDirection, StackModel, SubRegMap, WriteRules,
-    WritebackKind,
+    DecodeFeature, DecoderModeId, Endian, ExceptionModel, Extension, Flag, FlagDesc, FlagModel,
+    FlagWritePolicy, MemoryAccessClass, ModeDesc, ModeProfile, PrivilegeLevel, PrivilegeModel,
+    RegisterBank, RegisterFile, RegisterRole, SegSemantics, StackDirection, StackModel, SubRegMap,
+    WriteRules, WritebackKind,
 };
 
 use crate::arm64::regmap;
@@ -242,10 +242,59 @@ const RINGS: &[PrivilegeLevel] = &[
     },
 ];
 
+/// Decoder capability for CFINV, RMIF, SETF8 and SETF16.
+pub const ARM64_FEATURE_FLAGM: DecodeFeature = DecodeFeature(3);
+/// Decoder capability for AXFLAG and XAFLAG. Also enables FlagM instructions.
+pub const ARM64_FEATURE_FLAGM2: DecodeFeature = DecodeFeature(4);
+/// Decoder capability for extended hints outside the legacy HINT space.
+pub const ARM64_FEATURE_HINTE: DecodeFeature = DecodeFeature(5);
+/// Decoder capability for pointer authentication with a second modifier.
+pub const ARM64_FEATURE_PAUTH_LR: DecodeFeature = DecodeFeature(6);
+/// Decoder capability for 64-byte load-acquire and store-release transfers.
+pub const ARM64_FEATURE_LSC64B: DecodeFeature = DecodeFeature(7);
+/// Decoder capability for conditional faults based on integer comparisons or NZCV.
+pub const ARM64_FEATURE_CFLT: DecodeFeature = DecodeFeature(8);
+/// Decoder capability for SVE octaword acquire/release transfers.
+pub const ARM64_FEATURE_SVE_LRCPC: DecodeFeature = DecodeFeature(9);
+/// Decoder capability for the explicit DSB nXS encodings.
+pub const ARM64_FEATURE_XS: DecodeFeature = DecodeFeature(10);
+/// No-offset load-acquire RCpc instructions.
+pub const ARM64_FEATURE_LRCPC: DecodeFeature = DecodeFeature(17);
+/// Integer unscaled RCpc transfers, including the no-offset forms.
+pub const ARM64_FEATURE_LRCPC2: DecodeFeature = DecodeFeature(18);
+/// RCpc writeback, pair and SIMD transfers, including the earlier levels.
+pub const ARM64_FEATURE_LRCPC3: DecodeFeature = DecodeFeature(19);
+/// Acquire and release register pairs introduced independently by FEAT_LSCP.
+pub const ARM64_FEATURE_LSCP: DecodeFeature = DecodeFeature(20);
+/// Scalar and SVE checked pointer arithmetic instructions from FEAT_CPA.
+pub const ARM64_FEATURE_CPA: DecodeFeature = DecodeFeature(21);
+/// Intent-to-read semantics for the specified immediate-form PRFM hint.
+pub const ARM64_FEATURE_PCDPHINT: DecodeFeature = DecodeFeature(22);
+
 const EXTENSIONS: &[Extension] = &[
     Extension::new("neon"),
     Extension::new("fp"),
     Extension::new("lse"),
+    Extension::new("flagm"),
+    Extension::new("flagm2"),
+    Extension::new("hinte"),
+    Extension::new("pauth_lr"),
+    Extension::new("lsc64b"),
+    Extension::new("cflt"),
+    Extension::new("sve_lrcpc"),
+    Extension::new("xs"),
+    Extension::new("tlbios"),
+    Extension::new("tlbirange"),
+    Extension::new("tlbiw"),
+    Extension::new("tlbid"),
+    Extension::new("d128"),
+    Extension::new("rme"),
+    Extension::new("lrcpc"),
+    Extension::new("lrcpc2"),
+    Extension::new("lrcpc3"),
+    Extension::new("lscp"),
+    Extension::new("cpa"),
+    Extension::new("pcdphint"),
 ];
 
 pub const ARM64_PROFILE_BASE: ArchitectureProfileId = ArchitectureProfileId::new(0);
@@ -384,7 +433,7 @@ pub const ARM64_MANIFEST: ArchManifest = ArchManifest {
     flag_model: FlagModel {
         flags: FLAGS,
         write_policy: FlagWritePolicy::AllOrNothing,
-        // The one genuine divergence: on subtraction, C is *clear* on borrow.
+        // A64 subtraction clears C on borrow.
         carry_polarity: CarryPolarity::BorrowClear,
         vendor_profiles: None,
     },

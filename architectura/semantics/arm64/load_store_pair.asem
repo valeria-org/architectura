@@ -1,31 +1,278 @@
 language asem 1.0;
 module arm64.load_store_pair;
+import "registers.asem";
+import "memory_address.asem";
 
-// AArch64 load/store register-pair family. Each program issues two memory accesses at addresses one
-// register-width apart: the first at the decoded effective address of
-// operand 2 (the memory operand, which already encodes base + immediate
-// offset per the addressing-mode decode), the second at `first + dst_width/8`
-// bytes (LDP/STP) or `first + 4` bytes (LDPSW, whose element stride is fixed
-// at 4 bytes regardless of destination width).
-//
-// Each program ends with a `writeback operand 2;` statement, which lowers
-// straight to `MicroOpRef::ApplyWriteback { op: 2 }` and conditionally
-// commits the pre-/post-indexed address-register update encoded in the
-// decoded memory operand (a no-op for the plain offset addressing form).
+register V0 = physical 256 arch 1;
 
-// LDP Xt1, Xt2, [Xn, #imm] -- load a consecutive register pair.
-// LDNP shares this program (its non-temporal hint is not an architectural
-// memory event), so the route selector maps LDNP onto this route.
-pattern LDP {
-    let addr   = effective_address operand 2;
-    let val1   = load(addr) : bits<dst_width>;
-    let stride = const shr(dst_width, 3) : bits<addr_width>;
-    let addr2  = binop add(addr, stride) : bits<addr_width>;
-    let val2   = load(addr2) : bits<dst_width>;
+// Transfer the pair as one address-ordered packed access. The guest resolves
+// the indivisible unit size from the instruction class, alignment, memory
+// attributes, LSE2 granule and LS64WB. The first register always corresponds
+// to the low-address member, including in the guest's big-endian mode.
+// The policy's value packs member 0 in the low bits and each member in
+// register byte order. The guest applies endianness inside each member.
+
+fragment pair_address(transfer: value) -> (addr, updated) {
+    static if operand_count >= 6 {
+        expand prepare_memory(2, transfer) -> (addr, updated);
+    } else {
+        let addr = effective_address operand 2;
+        let updated = const 0 : bits<64>;
+    }
+}
+
+fragment pair_writeback(transfer: value, updated: value) -> () {
+    static if operand_count >= 6 {
+        when transfer { write decoded operand 5 <- updated : bits<64> parent bits<64> preserve; }
+    } else {
+        when transfer { writeback operand 2; }
+    }
+}
+
+fragment read_pair(element_bits: const, guarded: const, transfer: value) -> (data1, data2, updated) {
+    expand pair_address(transfer) -> (addr, updated);
+    static if operand_register_in_range(0, V0, 32) {
+        static if guarded {
+            let packed = load_cond(addr, transfer) : bits<mul(element_bits, 2)> guest_atomicity(1, 1346437122);
+        } else {
+            let packed = load(addr) : bits<mul(element_bits, 2)> guest_atomicity(1, 1346437122);
+        }
+    } else {
+        static if guarded {
+            let packed = load_cond(addr, transfer) : bits<mul(element_bits, 2)> guest_atomicity(1, 1346437121);
+        } else {
+            let packed = load(addr) : bits<mul(element_bits, 2)> guest_atomicity(1, 1346437121);
+        }
+    }
+    let data1 = vec_extract(packed, 0) : bits<element_bits>;
+    let data2 = vec_extract(packed, 1) : bits<element_bits>;
+}
+
+fragment write_pair(guarded: const, transfer: value, val1: value, val2: value) -> (updated) {
+    expand pair_address(transfer) -> (addr, updated);
+    let packed = const 0 : bits<mul(dst_width, 2)>;
+    let packed = vec_insert(packed, val1, 0);
+    let packed = vec_insert(packed, val2, 1);
+    static if operand_register_in_range(0, V0, 32) {
+        static if guarded {
+            store_cond(addr, packed, transfer) guest_atomicity(1, 1346437122);
+        } else {
+            store(addr, packed) guest_atomicity(1, 1346437122);
+        }
+    } else {
+        static if guarded {
+            store_cond(addr, packed, transfer) guest_atomicity(1, 1346437121);
+        } else {
+            store(addr, packed) guest_atomicity(1, 1346437121);
+        }
+    }
+}
+
+// A64 LDP, LDNP and LDPSW constrain two independent overlaps. If writeback
+// overlap selects UNDEF or NOP, decode ends before considering equal Rt/Rt2.
+fragment choose_pair_load_wb {
+    let selection = choose constrained_unpredictable scope instruction_execution key 0x4136_344c_4450_5742 : bits<2>;
+    let unknown_code = const 1 : bits<2>;
+    let undefined_code = const 2 : bits<2>;
+    let wb_unknown = cmp eq(selection, unknown_code);
+    let wb_transfer = cmp ult(selection, undefined_code);
+    let wb_undef = cmp eq(selection, undefined_code);
+}
+
+fragment choose_pair_load {
+    static if writeback_overlaps_register(0, 2) {
+        expand choose_pair_load_wb;
+    } else {
+        static if writeback_overlaps_register(1, 2) {
+            expand choose_pair_load_wb;
+        } else {
+            let wb_unknown = const 0 : bits<1>;
+            let wb_transfer = const 1 : bits<1>;
+            let wb_undef = const 0 : bits<1>;
+        }
+    }
+    static if operands_same_register(0, 1) {
+        // 0=UNKNOWN, 1=UNDEF, 2=NOP.
+        let selection = choose constrained_unpredictable scope instruction_execution key 0x4136_344c_4450_5254 values(0, 1, 2) : bits<2>;
+        let zero = const 0 : bits<2>;
+        let one = const 1 : bits<2>;
+        let rt_transfer = cmp eq(selection, zero);
+        let rt_undef = cmp eq(selection, one);
+        let rt_undef = binop and(wb_transfer, rt_undef) : bits<1>;
+        let undefined = binop or(wb_undef, rt_undef) : bits<1>;
+        let transfer = binop and(wb_transfer, rt_transfer) : bits<1>;
+    } else {
+        let undefined = snapshot(wb_undef) : bits<1>;
+        let transfer = snapshot(wb_transfer) : bits<1>;
+    }
+    fault OVERLAP_UNDEFINED when undefined;
+    let unknown_base = binop and(transfer, wb_unknown) : bits<1>;
+}
+
+fragment commit_pair_load(non_temporal: const, transfer: value, val1: value, val2: value) -> () {
+    static if operand_register_in_range(0, V0, 32) {
+        static if operand_width(0) >= 128 {
+            when transfer {
+                write decoded operand 0 <- val1 : bits<128> parent bits<128> preserve;
+                static if operands_same_register(0, 1) {
+                } else {
+                    write decoded operand 1 <- val2 : bits<128> parent bits<128> preserve;
+                }
+            }
+        } else {
+            when transfer {
+                write decoded operand 0 <- val1 : bits<dst_width> parent bits<128> zero_extend;
+                static if operands_same_register(0, 1) {
+                } else {
+                    write decoded operand 1 <- val2 : bits<dst_width> parent bits<128> zero_extend;
+                }
+            }
+        }
+    } else {
+        static if operand_width(0) >= 64 {
+            when transfer {
+                write decoded operand 0 <- val1 : bits<64> parent bits<64> preserve;
+                static if non_temporal {
+                    static if operands_same_register(0, 1) {
+                    } else {
+                        write decoded operand 1 <- val2 : bits<64> parent bits<64> preserve;
+                    }
+                } else {
+                    write decoded operand 1 <- val2 : bits<64> parent bits<64> preserve;
+                }
+            }
+        } else {
+            when transfer {
+                write decoded operand 0 <- val1 : bits<32> parent bits<64> zero_extend;
+                static if non_temporal {
+                    static if operands_same_register(0, 1) {
+                    } else {
+                        write decoded operand 1 <- val2 : bits<32> parent bits<64> zero_extend;
+                    }
+                } else {
+                    write decoded operand 1 <- val2 : bits<32> parent bits<64> zero_extend;
+                }
+            }
+        }
+    }
+}
+
+fragment load_pair_overlapped(element_bits: const, signed: const, non_temporal: const) {
+    expand choose_pair_load;
+    expand read_pair(element_bits, 1, transfer) -> (data1, data2, updated);
+    static if operands_same_register(0, 1) {
+        let data1 = choose unspecified : bits<element_bits>;
+        static if operand_register_in_range(0, V0, 32) {
+        } else {
+            static if non_temporal {
+            } else {
+                let data2 = choose unspecified : bits<element_bits>;
+            }
+        }
+    }
+    static if signed {
+        let val1 = sext(data1) : bits<64>;
+        let val2 = sext(data2) : bits<64>;
+        when transfer {
+            write decoded operand 0 <- val1 : bits<64> parent bits<64> preserve;
+            write decoded operand 1 <- val2 : bits<64> parent bits<64> preserve;
+        }
+    } else {
+        let val1 = snapshot(data1) : bits<element_bits>;
+        let val2 = snapshot(data2) : bits<element_bits>;
+        expand commit_pair_load(non_temporal, transfer, val1, val2) -> ();
+    }
+    static if writeback_overlaps_register(0, 2) {
+        let arbitrary = choose unspecified : bits<64>;
+        static if operand_width(0) >= 64 {
+            when unknown_base { write decoded operand 0 <- arbitrary : bits<64> parent bits<64> preserve; }
+        } else {
+            when unknown_base { write decoded operand 0 <- arbitrary : bits<64> parent bits<64> zero_extend; }
+        }
+    } else {
+        static if writeback_overlaps_register(1, 2) {
+            let arbitrary = choose unspecified : bits<64>;
+            static if operand_width(1) >= 64 {
+                when unknown_base { write decoded operand 1 <- arbitrary : bits<64> parent bits<64> preserve; }
+            } else {
+                when unknown_base { write decoded operand 1 <- arbitrary : bits<64> parent bits<64> zero_extend; }
+            }
+        } else {
+            expand pair_writeback(transfer, updated) -> ();
+        }
+    }
+}
+
+fragment load_pair_plain(element_bits: const, signed: const) {
+    let transfer = const 1 : bits<1>;
+    expand read_pair(element_bits, 0, transfer) -> (data1, data2, updated);
+    static if signed {
+        let val1 = sext(data1) : bits<64>;
+        let val2 = sext(data2) : bits<64>;
+    } else {
+        let val1 = snapshot(data1) : bits<element_bits>;
+        let val2 = snapshot(data2) : bits<element_bits>;
+    }
     write operand 0 <- val1;
     write operand 1 <- val2;
-    writeback operand 2;
+    expand pair_writeback(transfer, updated) -> ();
+}
+
+fragment load_pair(element_bits: const, signed: const, non_temporal: const) {
+    static if operands_same_register(0, 1) {
+        expand load_pair_overlapped(element_bits, signed, non_temporal);
+    } else {
+        static if writeback_overlaps_register(0, 2) {
+            expand load_pair_overlapped(element_bits, signed, non_temporal);
+        } else {
+            static if writeback_overlaps_register(1, 2) {
+                expand load_pair_overlapped(element_bits, signed, non_temporal);
+            } else {
+                expand load_pair_plain(element_bits, signed);
+            }
+        }
+    }
+}
+
+pattern LDP {
+    expand load_pair(dst_width, 0, 0);
     finish fallthrough;
+}
+
+pattern LDNP {
+    expand load_pair(dst_width, 0, 1);
+    finish fallthrough;
+}
+
+fragment store_pair_overlapped {
+    // 0=NONE, 1=UNKNOWN for the aliasing data register(s), 2=UNDEF, 3=NOP.
+    let selection = choose constrained_unpredictable scope instruction_execution key 0x4136_3453_5450_5742 : bits<2>;
+    let one = const 1 : bits<2>;
+    let two = const 2 : bits<2>;
+    let unknown = cmp eq(selection, one);
+    let undefined = cmp eq(selection, two);
+    fault OVERLAP_UNDEFINED when undefined;
+    let transfer = cmp ult(selection, two);
+    let val1 = read operand 0 : bits<dst_width>;
+    let val2 = read operand 1 : bits<dst_width>;
+    static if writeback_overlaps_register(0, 2) {
+        let arbitrary1 = choose unspecified : bits<dst_width>;
+        let val1 = select(unknown, arbitrary1, val1);
+    }
+    static if writeback_overlaps_register(1, 2) {
+        let arbitrary2 = choose unspecified : bits<dst_width>;
+        let val2 = select(unknown, arbitrary2, val2);
+    }
+    expand write_pair(1, transfer, val1, val2) -> (updated);
+    expand pair_writeback(transfer, updated) -> ();
+}
+
+fragment store_pair_plain {
+    let val1   = read operand 0 : bits<dst_width>;
+    let val2   = read operand 1 : bits<dst_width>;
+    let transfer = const 1 : bits<1>;
+    expand write_pair(0, transfer, val1, val2) -> (updated);
+    expand pair_writeback(transfer, updated) -> ();
 }
 
 // STP Rt1, Rt2, [Xn, #imm] -- store a consecutive register pair.
@@ -33,29 +280,21 @@ pattern LDP {
 // architectural memory event), so the route selector maps STNP here.
 pattern STP {
     transaction permitted_memory_subset;
-    let addr   = effective_address operand 2;
-    let val1   = read operand 0 : bits<dst_width>;
-    store(addr, val1);
-    let stride = const shr(dst_width, 3) : bits<addr_width>;
-    let addr2  = binop add(addr, stride) : bits<addr_width>;
-    let val2   = read operand 1 : bits<dst_width>;
-    store(addr2, val2);
-    writeback operand 2;
+    static if writeback_overlaps_register(0, 2) {
+        expand store_pair_overlapped;
+    } else {
+        static if writeback_overlaps_register(1, 2) {
+            expand store_pair_overlapped;
+        } else {
+            expand store_pair_plain;
+        }
+    }
     finish fallthrough;
 }
 
 // LDPSW Xt1, Xt2, [Xn, #imm] -- load a pair of 32-bit words, each sign-extended
 // to 64. Element stride is fixed at 4 bytes (not dst_width/8).
 pattern LDPSW {
-    let addr    = effective_address operand 2;
-    let word1   = load(addr) : bits<32>;
-    let val1    = sext(word1) : bits<dst_width>;
-    let stride  = const 4 : bits<addr_width>;
-    let addr2   = binop add(addr, stride) : bits<addr_width>;
-    let word2   = load(addr2) : bits<32>;
-    let val2    = sext(word2) : bits<dst_width>;
-    write operand 0 <- val1;
-    write operand 1 <- val2;
-    writeback operand 2;
+    expand load_pair(32, 1, 0);
     finish fallthrough;
 }

@@ -1,8 +1,8 @@
 use core::fmt;
 
 use architectura_core::{
-    run_program_with_limits, ArchManifest, ArchState, AtomicOp, BinOp, BinaryMode,
-    ChoiceBindingError, ChoiceContext, ChoiceId, ChoiceRequest, CmpOp, ControlMapError,
+    run_program_with_limits, Aarch64StructuredLoadDestinations, ArchManifest, ArchState, AtomicOp,
+    BinOp, BinaryMode, ChoiceBindingError, ChoiceContext, ChoiceId, ChoiceRequest, CmpOp, ControlMapError,
     ControlTarget, DecodeTransitionIntent, FaultClass, FaultKind, FenceRequest, FpCmp, FpOp,
     FpUnOp, ImageReader, InsnView, IrEmitter, LiftCtx, LiftError, MemoryAccessRequest,
     MemoryEventContract, ModeProfile, OpaqueExecutionId, OpaqueIntrinsic, ProgressModel,
@@ -15,7 +15,7 @@ use smallvec::SmallVec;
 use crate::reference::{
     broadcast, evaluate_binop, evaluate_compare, evaluate_select, evaluate_unop, extract_element,
     insert_element, lut, mask_blend, shuffle_bytes, vector_binop, vector_compare, vector_reduce,
-    vector_shift_var, vector_unop, BitVector, EnvironmentError, EvaluationError, ExecutionConfig,
+    vector_shift_var, vector_unop, AtomicMemoryOperation, BitVector, EnvironmentError, EvaluationError, ExecutionConfig,
     ExecutionEvent, ExecutionLimit, ExecutionOutcome, ExecutionSession, FloatingPointRequest,
     MemoryAccessKind, ReferenceEnvironment, ReferenceError, StateDelta, VectorShape,
 };
@@ -241,6 +241,7 @@ pub enum ReferenceTraceEvent {
         ordinal: usize,
         address: BitVector,
         request: MemoryAccessRequest,
+        aarch64_asimd_access: Option<super::Aarch64AsimdFaultAccess>,
     },
     /// An attempted load fault was reported to the graph; execution continued.
     SuppressedMemoryFault {
@@ -248,6 +249,7 @@ pub enum ReferenceTraceEvent {
         ordinal: usize,
         address: BitVector,
         request: MemoryAccessRequest,
+        aarch64_asimd_access: Option<super::Aarch64AsimdFaultAccess>,
     },
     TransactionModel(TransactionModel),
     ProgressModel(ProgressModel),
@@ -382,6 +384,23 @@ pub enum ArchitecturallyVisibleState {
     PermittedMemorySubset {
         known_visible: StateDelta,
         optionally_visible: Vec<ReferenceMemoryMutation>,
+    },
+    /// State through the latest checkpoint, with UNKNOWN bytes permitted in
+    /// nonfaulting single-copy atomic units of the entire structured store.
+    /// `request` identifies the reported element and the number and width of
+    /// elements. The guest determines which physical units would fault,
+    /// including when one element spans multiple units.
+    Aarch64StructuredStoreFault {
+        known_visible: StateDelta,
+        base: BitVector,
+        request: MemoryAccessRequest,
+    },
+    /// State through the latest checkpoint, with UNKNOWN values in the
+    /// complete AdvSIMD destination list. Raw execution can still expose a
+    /// particular implementation's register updates.
+    Aarch64StructuredLoadFault {
+        known_visible: StateDelta,
+        destinations: Aarch64StructuredLoadDestinations,
     },
     Unsupported {
         boundary: ReferenceVisibilityBoundary,
@@ -678,11 +697,20 @@ impl<'a, E: ReferenceEnvironment> ReferenceEmitter<'a, E> {
         execution: OpaqueExecutionId,
         report: Result<crate::reference::OpaqueResult, EnvironmentError>,
     ) -> SmallVec<[ReferenceValue; 4]> {
+        self.complete_opaque_observed(execution, report.map(Into::into))
+    }
+
+    /// Complete a pending guest service with its admitted memory trace.
+    pub fn complete_opaque_observed(
+        &mut self,
+        execution: OpaqueExecutionId,
+        report: Result<crate::reference::ObservedOpaqueResult, EnvironmentError>,
+    ) -> SmallVec<[ReferenceValue; 4]> {
         let Some(descriptor) = self.session.pending_opaque().map(|p| p.descriptor.clone()) else {
             self.fail(ReferenceError::NoPendingOpaque);
             return SmallVec::new();
         };
-        let result = self.session.complete_opaque(execution, report);
+        let result = self.session.complete_opaque_observed(execution, report);
         self.finish_opaque_result(descriptor, result)
     }
 
@@ -781,6 +809,7 @@ impl<'a, E: ReferenceEnvironment> ReferenceEmitter<'a, E> {
         } else {
             visible_state_at_completion(
                 &outcome,
+                &self.trace,
                 self.architectural_exit,
                 self.metadata.transaction_model,
                 self.metadata.progress_model,
@@ -1068,6 +1097,34 @@ impl<'a, E: ReferenceEnvironment> ReferenceEmitter<'a, E> {
         active
     }
 
+    fn execute_unprivileged_atomic(
+        &mut self,
+        address: ReferenceValue,
+        event: &MemoryEventContract<ReferenceValue>,
+        operation: AtomicMemoryOperation<&BitVector>,
+    ) -> Option<BitVector> {
+        let request = self.session.resolve_memory_endian(event.request());
+        let address = self.exact_value(&address, request.address_width_bits, "atomic address")?;
+        if !self.reserve_trace(1) {
+            return None;
+        }
+        match self.session.unprivileged_atomic_memory(
+            &address,
+            &request,
+            event.descriptor(),
+            operation,
+        ) {
+            Ok(value) => {
+                self.push_external();
+                Some(value)
+            }
+            Err(error) => {
+                self.handle_memory_error(error, MemoryAccessKind::Store, address, request);
+                None
+            }
+        }
+    }
+
     fn handle_memory_error(
         &mut self,
         error: ReferenceError,
@@ -1080,6 +1137,7 @@ impl<'a, E: ReferenceEnvironment> ReferenceEmitter<'a, E> {
                 kind,
                 access,
                 ordinal,
+                aarch64_asimd_access,
             }) if access == expected_access => {
                 if self.reserve_trace(1) && self.charge_pure() {
                     self.trace.push(ReferenceTraceEvent::MemoryFault {
@@ -1088,6 +1146,7 @@ impl<'a, E: ReferenceEnvironment> ReferenceEmitter<'a, E> {
                         ordinal,
                         address,
                         request,
+                        aarch64_asimd_access,
                     });
                     self.architectural_exit = Some(ReferenceArchitecturalExit {
                         kind,
@@ -1110,6 +1169,7 @@ impl<'a, E: ReferenceEnvironment> ReferenceEmitter<'a, E> {
 
 fn visible_state_at_completion(
     outcome: &ExecutionOutcome,
+    trace: &[ReferenceTraceEvent],
     exit: Option<ReferenceArchitecturalExit>,
     transaction: TransactionModel,
     progress: ProgressModel,
@@ -1125,6 +1185,25 @@ fn visible_state_at_completion(
     let Some(exit) = exit else {
         return ArchitecturallyVisibleState::Exact(raw);
     };
+    if exit.kind.class == FaultClass::Fault
+        && exit.source == ReferenceExitSource::MemoryAccessFault
+        && let Some(destinations) = trace.iter().rev().find_map(|event| match event {
+            ReferenceTraceEvent::MemoryFault {
+                access: MemoryAccessKind::Load,
+                request,
+                ..
+            } => request.aarch64_structured_load_destinations,
+            _ => None,
+        })
+    {
+        return ArchitecturallyVisibleState::Aarch64StructuredLoadFault {
+            known_visible: state_delta_through_event(
+                outcome,
+                last_commit_external_event.unwrap_or_default(),
+            ),
+            destinations,
+        };
+    }
     match exit.kind.class {
         FaultClass::Trap => ArchitecturallyVisibleState::Exact(raw),
         FaultClass::Abort => ArchitecturallyVisibleState::Unsupported {
@@ -1154,9 +1233,11 @@ fn visible_state_at_completion(
                 let event_count = last_commit_external_event.unwrap_or_default();
                 let known_visible = state_delta_through_event(outcome, event_count);
                 // The permitted subset concerns byte-memory mutations. A
-                // completed external monitor clear needs its own rollback
+                // completed external monitor mutation needs its own rollback
                 // adapter; do not silently omit it from that subset.
-                if known_visible.reservation_clears != raw.reservation_clears {
+                if known_visible.reservation_clears != raw.reservation_clears
+                    || known_visible.reservation_establishes != raw.reservation_establishes
+                {
                     return ArchitecturallyVisibleState::Unsupported {
                         boundary: ReferenceVisibilityBoundary::RestartableRollbackRequired,
                         known_visible_prefix: known_visible,
@@ -1165,6 +1246,43 @@ fn visible_state_at_completion(
                 ArchitecturallyVisibleState::PermittedMemorySubset {
                     known_visible,
                     optionally_visible: memory_mutations_after_event(outcome, event_count),
+                }
+            }
+            TransactionModel::Aarch64StructuredStore => {
+                let known_visible = state_delta_through_event(
+                    outcome,
+                    last_commit_external_event.unwrap_or_default(),
+                );
+                let footprint = trace.iter().rev().find_map(|event| {
+                    let ReferenceTraceEvent::MemoryFault {
+                        access: MemoryAccessKind::Store,
+                        address,
+                        request,
+                        ..
+                    } = event
+                    else {
+                        return None;
+                    };
+                    let member = request.structured_store_member?;
+                    let offset_bytes =
+                        u64::from(member.index) * u64::from(request.data_width_bits / 8);
+                    let offset = BitVector::from_u64(offset_bytes, address.bits()).ok()?;
+                    let base = evaluate_binop(BinOp::Sub, address, &offset).ok()?;
+                    Some((base, request.clone()))
+                });
+                if let Some((base, request)) = footprint {
+                    ArchitecturallyVisibleState::Aarch64StructuredStoreFault {
+                        known_visible,
+                        base,
+                        request,
+                    }
+                } else if known_visible == raw {
+                    ArchitecturallyVisibleState::Exact(known_visible)
+                } else {
+                    ArchitecturallyVisibleState::Unsupported {
+                        boundary: ReferenceVisibilityBoundary::AbortVisibilityUnknown,
+                        known_visible_prefix: known_visible,
+                    }
                 }
             }
         },
@@ -1189,6 +1307,10 @@ fn memory_mutations_after_event(
                 event_index,
                 delta: delta.clone(),
             }],
+            ExecutionEvent::MemoryAtomic { write: Some(delta), .. }
+            | ExecutionEvent::MemoryStoreExclusive { write: Some(delta), .. } => {
+                vec![ReferenceMemoryMutation::Store { event_index, delta: delta.clone() }]
+            }
             ExecutionEvent::MemoryStoreProgress {
                 address,
                 request,
@@ -1240,6 +1362,14 @@ fn state_delta_through_event(outcome: &ExecutionOutcome, event_count: usize) -> 
         match event {
             ExecutionEvent::RegisterWrite(delta) => visible.registers.push(delta.clone()),
             ExecutionEvent::MemoryStore(delta) => visible.memory.push(delta.clone()),
+            ExecutionEvent::MemoryAtomic { write: Some(delta), .. } => visible.memory.push(delta.clone()),
+            ExecutionEvent::MemoryLoadExclusive { mark, .. } => {
+                visible.reservation_establishes.push(mark.clone());
+            }
+            ExecutionEvent::MemoryStoreExclusive { reservation, write, .. } => {
+                visible.reservation_clears.push(*reservation);
+                visible.memory.extend(write.iter().cloned());
+            }
             ExecutionEvent::MemoryStoreProgress { writes, .. } => {
                 visible.memory.extend(writes.iter().cloned())
             }
@@ -1255,6 +1385,7 @@ fn state_delta_through_event(outcome: &ExecutionOutcome, event_count: usize) -> 
                 visible
                     .reservation_clears
                     .extend(delta.reservation_clears.iter().copied());
+                visible.reservation_establishes.extend(delta.reservation_establishes.iter().cloned());
             }
             _ => {}
         }
@@ -1540,7 +1671,8 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
         if !self.reserve_trace(1) {
             return ReferenceValue::unavailable(request.data_width_bits);
         }
-        match self.session.load_memory(&address, &request) {
+        let request = self.session.resolve_memory_endian(&request);
+        match self.session.load_memory_resolved(&address, &request) {
             Ok(value) => {
                 self.push_external();
                 ReferenceValue::concrete(value)
@@ -1615,14 +1747,15 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
         ) else {
             return unavailable();
         };
-        let active = Self::active_request(&request);
+        let resolved = self.session.resolve_memory_endian(&request);
+        let active = Self::active_request(&resolved);
         self.trace.push(ReferenceTraceEvent::GuardedMemory {
             load: true,
             condition,
-            request: request.clone(),
+            request: resolved.clone(),
             taken: true,
         });
-        match self.session.load_memory(&address, &active) {
+        match self.session.load_memory_resolved(&address, &active) {
             Ok(value) => {
                 self.push_external();
                 (
@@ -1634,12 +1767,14 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
                 kind,
                 access: MemoryAccessKind::Load,
                 ordinal,
+                aarch64_asimd_access,
             })) => {
                 self.trace.push(ReferenceTraceEvent::SuppressedMemoryFault {
                     kind,
                     ordinal,
                     address,
-                    request,
+                    request: resolved,
+                    aarch64_asimd_access,
                 });
                 (
                     ReferenceValue::concrete(
@@ -1667,10 +1802,11 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
         else {
             return;
         };
+        let request = self.session.resolve_memory_endian(&request);
         let plan = match self.session.plan_memory_store(&address, &value, &request) {
             Ok(plan) => plan,
             Err(error) => {
-                self.fail(error);
+                self.handle_memory_error(error, MemoryAccessKind::Store, address, request);
                 return;
             }
         };
@@ -1729,8 +1865,9 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
         ) else {
             return ReferenceValue::unavailable(request.data_width_bits);
         };
+        let request = self.session.resolve_memory_endian(&request);
         let active = Self::active_request(&request);
-        match self.session.load_memory(&address, &active) {
+        match self.session.load_memory_resolved(&address, &active) {
             Ok(value) => {
                 self.trace.push(ReferenceTraceEvent::GuardedMemory {
                     load: true,
@@ -1806,11 +1943,12 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
         else {
             return;
         };
+        let request = self.session.resolve_memory_endian(&request);
         let active = Self::active_request(&request);
         let plan = match self.session.plan_memory_store(&address, &value, &active) {
             Ok(plan) => plan,
             Err(error) => {
-                self.fail(error);
+                self.handle_memory_error(error, MemoryAccessKind::Store, address, active);
                 return;
             }
         };
@@ -1894,8 +2032,9 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
         else {
             return;
         };
+        let request = self.session.resolve_memory_endian(&request);
         let active = Self::active_request(&request);
-        match self.session.probe_store_memory(&address, &active) {
+        match self.session.probe_store_memory_resolved(&address, &active) {
             Ok(()) => {
                 if let Some(condition) = condition {
                     self.trace.push(ReferenceTraceEvent::GuardedWriteProbe {
@@ -2113,6 +2252,25 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
                      observes memory, which makes the load-modify-store specialization exact",
                     ),
             )
+        }
+    }
+
+    fn preflight_unprivileged_atomic_contract(
+        &self,
+    ) -> Result<(), architectura_core::BackendCapabilityError> {
+        if self.session.supports_unprivileged_atomics() {
+            Ok(())
+        } else {
+            self.preflight_atomic_contract()
+        }
+    }
+
+    fn preflight_unprivileged_exclusive_contract(&self) -> Result<(), architectura_core::BackendCapabilityError> {
+        if self.session.supports_unprivileged_exclusives() {
+            Ok(())
+        } else {
+            Err(architectura_core::BackendCapabilityError::new("unprivileged exclusive transfer")
+                .with_detail("reservation effects require a guest monitor adapter"))
         }
     }
 
@@ -2703,6 +2861,16 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
     ) -> Self::Value {
         let request = event.request().clone();
         let bits = request.data_width_bits;
+        if request.privilege == architectura_core::MemoryPrivilegePolicy::Unprivileged
+            && self.session.supports_unprivileged_atomics()
+        {
+            let Some(operand) = self.exact_value(&value, op.value_bits(bits), "atomic operand") else {
+                return ReferenceValue::unavailable(bits);
+            };
+            let operation = AtomicMemoryOperation::ReadModifyWrite { op, value: &operand };
+            return self.execute_unprivileged_atomic(address, &event, operation)
+                .map_or_else(|| ReferenceValue::unavailable(bits), ReferenceValue::concrete);
+        }
         if !self.config.sequential_atomics {
             return self.boundary_value(
                 bits,
@@ -2726,6 +2894,7 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
         plain.ordering = architectura_core::MemoryOrdering::Unordered;
 
         let loaded = self.load(address.clone(), plain.clone());
+        plain.aarch64_load_barrier_read_excluded = false;
         let Some(previous) = self.exact_value(&loaded, bits, "atomic read-modify-write load")
         else {
             return ReferenceValue::unavailable(bits);
@@ -2816,27 +2985,89 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
 
     fn load_exclusive(
         &mut self,
-        _address: Self::Value,
+        address: Self::Value,
         event: MemoryEventContract<Self::Value>,
     ) -> Self::Value {
-        self.boundary_value(
-            event.request().data_width_bits,
-            ReferenceBoundary::LoadExclusive,
-            "reservation monitors require an explicit memory-model adapter",
-        )
+        let request = self.session.resolve_memory_endian(event.request());
+        let bits = request.data_width_bits;
+        if request.privilege != architectura_core::MemoryPrivilegePolicy::Unprivileged
+            || !self.session.supports_unprivileged_exclusives()
+        {
+            return self.boundary_value(bits, ReferenceBoundary::LoadExclusive, "reservation monitors require an explicit memory-model adapter");
+        }
+        let Some(address) = self.exact_value(&address, request.address_width_bits, "load-exclusive address") else {
+            return ReferenceValue::unavailable(bits);
+        };
+        if !self.reserve_trace(1) {
+            return ReferenceValue::unavailable(bits);
+        }
+        match self.session.load_unprivileged_exclusive(&address, &request, event.descriptor()) {
+            Ok(value) => {
+                self.push_external();
+                ReferenceValue::concrete(value)
+            }
+            Err(error) => {
+                self.handle_memory_error(error, MemoryAccessKind::Load, address, request);
+                ReferenceValue::unavailable(bits)
+            }
+        }
     }
 
     fn store_exclusive(
         &mut self,
-        _address: Self::Value,
-        _value: Self::Value,
-        _event: MemoryEventContract<Self::Value>,
+        address: Self::Value,
+        value: Self::Value,
+        event: MemoryEventContract<Self::Value>,
     ) -> Self::Value {
-        self.boundary_value(
-            1,
-            ReferenceBoundary::StoreExclusive,
-            "reservation monitors require an explicit memory-model adapter",
-        )
+        let unavailable = || ReferenceValue::unavailable(1);
+        let request = self.session.resolve_memory_endian(event.request());
+        if request.privilege != architectura_core::MemoryPrivilegePolicy::Unprivileged
+            || !self.session.supports_unprivileged_exclusives()
+        {
+            return self.boundary_value(1, ReferenceBoundary::StoreExclusive, "reservation monitors require an explicit memory-model adapter");
+        }
+        let condition = if let Some(predicate) = &event.inputs().predicate {
+            let Some(condition) = self.exact_value(predicate, 1, "store-exclusive predicate") else {
+                return unavailable();
+            };
+            if condition.is_zero() {
+                if !matches!(request.guard, architectura_core::GuardPolicy::Conditional {
+                    false_effect: architectura_core::FalseGuardEffect::SuppressAccessAndFaults, ..
+                }) || event.descriptor().false_status != architectura_core::FalseStatusValue::Failure {
+                    return self.boundary_value(1, ReferenceBoundary::ConditionalMemory, "unsupported false store-exclusive contract");
+                }
+                if !self.reserve_trace(1) || !self.charge_pure() {
+                    return unavailable();
+                }
+                self.trace.push(ReferenceTraceEvent::GuardedMemory { load: false, condition, request, taken: false });
+                return ReferenceValue::concrete(BitVector::from_u64(0, 1).unwrap());
+            }
+            Some(condition)
+        } else {
+            None
+        };
+        let Some(address) = self.exact_value(&address, request.address_width_bits, "store-exclusive address") else {
+            return unavailable();
+        };
+        let Some(value) = self.exact_value(&value, request.data_width_bits, "store-exclusive data") else {
+            return unavailable();
+        };
+        if !self.reserve_trace(1 + usize::from(condition.is_some())) {
+            return unavailable();
+        }
+        match self.session.store_unprivileged_exclusive(&address, &value, &request, event.descriptor()) {
+            Ok(stored) => {
+                if let Some(condition) = condition {
+                    self.trace.push(ReferenceTraceEvent::GuardedMemory { load: false, condition, request, taken: true });
+                }
+                self.push_external();
+                ReferenceValue::concrete(BitVector::from_u64(u64::from(stored), 1).unwrap())
+            }
+            Err(error) => {
+                self.handle_memory_error(error, MemoryAccessKind::Store, address, request);
+                unavailable()
+            }
+        }
     }
 
     fn fp_binop_ex(
@@ -3261,6 +3492,35 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
     ) -> (Self::Value, Self::Value) {
         let request = event.request().clone();
         let bits = request.data_width_bits;
+        if request.privilege == architectura_core::MemoryPrivilegePolicy::Unprivileged
+            && self.session.supports_unprivileged_atomics()
+        {
+            let unavailable = || {
+                (
+                    ReferenceValue::unavailable(bits),
+                    ReferenceValue::unavailable(1),
+                )
+            };
+            let Some(expected) = self.exact_value(&expected, bits, "compare-exchange expected")
+            else {
+                return unavailable();
+            };
+            let Some(desired) = self.exact_value(&desired, bits, "compare-exchange desired") else {
+                return unavailable();
+            };
+            let operation = AtomicMemoryOperation::CompareExchange {
+                expected: &expected,
+                desired: &desired,
+            };
+            let Some(old) = self.execute_unprivileged_atomic(address, &event, operation) else {
+                return unavailable();
+            };
+            let success = BitVector::from_u64(u64::from(old == expected), 1).unwrap();
+            return (
+                ReferenceValue::concrete(old),
+                ReferenceValue::concrete(success),
+            );
+        }
         if !self.config.sequential_atomics {
             self.unsupported(
                 ReferenceBoundary::CompareExchange,
@@ -3277,6 +3537,7 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
         plain.ordering = architectura_core::MemoryOrdering::Unordered;
 
         let loaded = self.load(address.clone(), plain.clone());
+        plain.aarch64_load_barrier_read_excluded = false;
         let unavailable = || {
             (
                 ReferenceValue::unavailable(bits),

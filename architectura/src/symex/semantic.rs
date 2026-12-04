@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::simplify::KnownBits;
-use architectura_core::{BinOp, CmpOp, ExactBitVec};
+use architectura_core::{BinOp, CmpOp, ExactBitVec, MAX_EXACT_BITS};
 use smallvec::SmallVec;
 
 use crate::symex::{ExprArena, ExprError, ExprFactDb, ExprFactError, ExprFacts, ExprId, ExprView};
@@ -692,7 +692,7 @@ impl SemanticExprArena {
         for (index, (&(role, bits), expected_role)) in
             output_spec.iter().zip(descriptor.output_roles).enumerate()
         {
-            if role != *expected_role || !(1..=ExprArena::MAX_BITS).contains(&bits) {
+            if role != *expected_role || !(1..=MAX_EXACT_BITS).contains(&bits) {
                 return Err(SemanticExprError::InvalidDescriptorOutput {
                     op: operation,
                     output: index,
@@ -809,6 +809,9 @@ impl SemanticExprArena {
         }
         let expanded = self.expand_available(root)?;
         let bits = self.expressions.bits(expanded)?;
+        if bits > MAX_EXACT_BITS {
+            return Ok(None);
+        }
         Ok(self
             .expressions
             .constant_limbs(expanded)?
@@ -945,7 +948,7 @@ fn validate_builtin_invocation(
 ) -> Result<(u16, SemanticOutputSpec), SemanticExprError> {
     let op = builtin_from_id(operation).ok_or(SemanticExprError::UnknownOperation(operation))?;
     let width = arena.bits(args[0])?;
-    if width == 0 || width > ExprArena::MAX_BITS {
+    if width == 0 || width > MAX_EXACT_BITS {
         return Err(SemanticExprError::InvalidWidth {
             op: operation,
             width,
@@ -962,7 +965,7 @@ fn validate_builtin_invocation(
         }
         SemanticOp::MulWideU | SemanticOp::MulWideS => {
             expect_width(arena, operation, args, 1, width)?;
-            if u32::from(width) * 2 > u32::from(ExprArena::MAX_BITS) {
+            if u32::from(width) * 2 > u32::from(MAX_EXACT_BITS) {
                 return Err(SemanticExprError::InvalidWidth {
                     op: operation,
                     width,

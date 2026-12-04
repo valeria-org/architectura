@@ -565,20 +565,20 @@ opaque intrinsic wfet_binding {
     reason: external_environment;
     inputs: ();
     outputs: ();
-    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
-    memory: unknown;
+    registers: ();
+    memory: none;
     faults: unknown;
-    control: fall_through;
+    control: unknown;
     choices: none;
     volatile: true;
     fidelity: {
         coverage: opaque_dataflow;
         determinism: unknown;
         choice_kinds: (none);
-        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        facets: (external, ordering, faults, control, progress);
         approximation: unknown;
         evidence: (none);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+        reasons: (opaque_primitive, missing_architectural_state);
     };
 }
 
@@ -588,20 +588,20 @@ opaque intrinsic wfit_binding {
     reason: external_environment;
     inputs: ();
     outputs: ();
-    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
-    memory: unknown;
+    registers: ();
+    memory: none;
     faults: unknown;
-    control: fall_through;
+    control: unknown;
     choices: none;
     volatile: true;
     fidelity: {
         coverage: opaque_dataflow;
         determinism: unknown;
         choice_kinds: (none);
-        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        facets: (external, ordering, faults, control, progress);
         approximation: unknown;
         evidence: (none);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+        reasons: (opaque_primitive, missing_architectural_state);
     };
 }
 

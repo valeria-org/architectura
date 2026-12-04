@@ -365,6 +365,7 @@ impl MemoryEnvironment for Environment {
                 offset_bytes,
                 width_bits,
                 previous: None,
+                aarch64_asimd_access: None,
             });
             self.completion_order.push(offset_bytes);
         }
@@ -1091,11 +1092,7 @@ fn ldiapp_order_overlap_and_faults_match_independent_state_oracle() {
                                         width,
                                         same_pair: same,
                                         expected_key: key,
-                                        ordering: if t == 31 && t2 == 31 {
-                                            MemoryOrdering::Relaxed
-                                        } else {
-                                            MemoryOrdering::AcquirePerLocation
-                                        },
+                                        ordering: MemoryOrdering::AcquirePerLocation,
                                     };
                                     env.base
                                         .concrete

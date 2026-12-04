@@ -48,6 +48,11 @@ fn form(insn: &farm64::Instruction) -> Option<Op> {
 }
 #[cfg(feature = "arm64")]
 pub fn program_for(insn: &farm64::Instruction) -> Option<&'static SemProgram> {
+    if let Some(tlbi) = super::tlbi::Tlbi::from_word(insn.word())
+        && tlbi.paired()
+    {
+        return generated::program_for("TLBIP");
+    }
     form(insn)?;
     route(insn.mnemonic().name())
 }

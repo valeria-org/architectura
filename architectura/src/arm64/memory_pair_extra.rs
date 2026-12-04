@@ -1,4 +1,4 @@
-//! Unprivileged THE/LSUI and LSCP register-pair transfers: decoded-form
+//! Unprivileged LSUI and LSCP register-pair transfers: decoded-form
 //! selection and operand plumbing. The pair event, independent GPR/V commits
 //! and writeback are authored in `semantics/arm64/memext_memory_pair_extra.asem`.
 use architectura_core::SemProgram;
@@ -18,15 +18,11 @@ fn form(insn: &farm64::Instruction) -> Option<Form> {
         Code::SttpqPost | Code::SttpqOff | Code::SttpqPre | Code::Sttnpq => (false, 128),
         Code::LdapPair | Code::LdappPair | Code::StlpPair => {
             let load = insn.code() != Code::StlpPair;
-            // Published Decode uses AND: either XZR suppresses acquire.
-            let acquire = insn.word() & 31 != 31 && (insn.word() >> 16) & 31 != 31;
             return Some(Form {
                 load,
                 bits: 64,
                 lscp: if !load {
                     3
-                } else if !acquire {
-                    4
                 } else if insn.code() == Code::LdapPair {
                     1
                 } else {
@@ -107,8 +103,8 @@ fn program(f: Form) -> &'static SemProgram {
     crate::arm64::programs::memext_memory_pair_extra::program_for(route(f.load, f.bits, f.lscp))
         .expect("every unprivileged/LSCP pair form has a generated route")
 }
-/// The generated route for a pair form. `lscp` is 0 for THE/LSUI pairs, else
-/// 1 LDAP, 2 LDAPP, 3 STLP, 4 an LSCP load whose acquire was dropped.
+/// The generated route for a pair form. `lscp` is 0 for LSUI pairs, else
+/// 1 LDAP, 2 LDAPP, 3 STLP.
 pub(crate) fn route(load: bool, bits: u16, lscp: u8) -> &'static str {
     match (lscp, load, bits) {
         (0, true, 64) => "UNPRIV_PAIR_LOAD_X",
@@ -118,6 +114,6 @@ pub(crate) fn route(load: bool, bits: u16, lscp: u8) -> &'static str {
         (1, ..) => "LDAP_PAIR",
         (2, ..) => "LDAPP_PAIR",
         (3, ..) => "STLP_PAIR",
-        _ => "LSCP_PAIR_RELAXED",
+        _ => unreachable!("invalid LSCP route"),
     }
 }

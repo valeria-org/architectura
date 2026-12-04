@@ -501,6 +501,7 @@ canonical_unit_enum!(crate::TransactionModel, "transaction model", {
     crate::TransactionModel::Restartable => "restartable",
     crate::TransactionModel::Progressive => "progressive",
     crate::TransactionModel::PermittedMemorySubset => "permitted-memory-subset",
+    crate::TransactionModel::Aarch64StructuredStore => "aarch64-structured-store",
 });
 
 canonical_unit_enum!(crate::ProgressModel, "progress model", {
@@ -1435,6 +1436,20 @@ impl CanonicalEncode for crate::FenceCompletion {
             Self::OrderingOnly => encoder.tag("ordering-only"),
             Self::CompleteAccesses => encoder.tag("complete-accesses"),
             Self::SynchronizeInstructionStream => encoder.tag("synchronize-instruction-stream"),
+            Self::Aarch64DataSynchronization { maintenance, xs } => {
+                use crate::{Aarch64DsbMaintenance as Maintenance, Aarch64DsbXs as Xs};
+                encoder.tag("aarch64-data-synchronization")?;
+                encoder.tag(match maintenance {
+                    Maintenance::None => "no-maintenance",
+                    Maintenance::NonShareable => "non-shareable",
+                    Maintenance::InnerShareable => "inner-shareable",
+                    Maintenance::OuterShareable => "outer-shareable",
+                })?;
+                encoder.tag(match xs {
+                    Xs::ByHcrxEl2 => "by-hcrx-el2",
+                    Xs::XsZero => "xs-zero",
+                })
+            }
             Self::Custom(value) => {
                 encoder.tag("custom")?;
                 encoder.u16(*value)
@@ -1458,6 +1473,31 @@ impl CanonicalEncode for crate::FenceRequest {
 
 impl CanonicalEncode for crate::MemoryAccessRequest {
     fn encode_canonical(&self, encoder: &mut CanonicalEncoder) -> Result<(), CanonicalError> {
+        if let Some(member) = self.structured_store_member {
+            encoder.tag("structured-store-member")?;
+            encoder.u16(member.index)?;
+            encoder.u16(member.count)?;
+        }
+        if let Some(destinations) = self.aarch64_structured_load_destinations {
+            encoder.tag("aarch64-structured-load-destinations")?;
+            destinations.first.encode_canonical(encoder)?;
+            encoder.u8(destinations.count)?;
+        }
+        if let Some(access) = self.aarch64_asimd_access {
+            encoder.tag("aarch64-asimd-access")?;
+            encoder.bool(access.tagchecked)?;
+            encoder.bool(access.pan_applies)?;
+            if let Some(offset) = access.structured_offset_bytes {
+                encoder.tag("aarch64-asimd-structured-offset-bytes")?;
+                encoder.u8(offset)?;
+            }
+        }
+        if self.aarch64_load_barrier_read_excluded {
+            encoder.tag("aarch64-load-barrier-read-excluded")?;
+        }
+        if self.aarch64_non_temporal_pair_read {
+            encoder.tag("aarch64-non-temporal-pair-read")?;
+        }
         // Ordinary requests retain their revision-2 encoding, whose permission
         // policy was implicitly current-context. Non-current policies use a
         // new, disjoint leading tag so older readers reject them rather than
@@ -2013,6 +2053,11 @@ impl CanonicalEncode for crate::BuildPred {
             }
             P::OperandRegisterIs { op, id } => {
                 encoder.tag("operand-register-is")?;
+                encoder.u8(*op)?;
+                id.encode_canonical(encoder)
+            }
+            P::MemoryBaseIs { op, id } => {
+                encoder.tag("memory-base-is")?;
                 encoder.u8(*op)?;
                 id.encode_canonical(encoder)
             }
@@ -3066,6 +3111,9 @@ impl CanonicalEncode for crate::MicroOpRef<'_> {
                 w,
                 event,
             } => canonical_fields!(encoder, "store-exclusive", dst, addr, src, w, event),
+            M::StoreExclCond { dst, addr, src, cond, w, event } => {
+                canonical_fields!(encoder, "guarded-store-exclusive", dst, addr, src, cond, w, event)
+            }
             M::AtomicCmpxchg {
                 old,
                 ok,

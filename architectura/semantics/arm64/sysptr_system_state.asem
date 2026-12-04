@@ -226,6 +226,47 @@ opaque intrinsic dc_state {
     };
 }
 
+// Keep the generic DC service identity and operands for existing callbacks.
+// The ZVA form has one variable-size footprint. Its aligned base depends on
+// DCZID_EL0.BS, so the original address operand isn't the event's base.
+opaque intrinsic dc_zva_state {
+    identity: "aarch64.system.dc.state";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: events {
+        event write {
+            address: none;
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: exact(64);
+            data_width: range(32, 16384);
+            endian: unknown;
+            class: normal_data;
+            volatility: volatile;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, registers, flags, memory, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
 opaque intrinsic dvp_state {
     identity: "aarch64.system.dvp.state";
     revision: 0;
@@ -671,6 +712,13 @@ program CFP @slots(4) @identity("aarch64.system.cfp.state") route "CFP" = system
 program COSP @slots(4) @identity("aarch64.system.cosp.state") route "COSP" = system_state<cosp_state>();
 program CPP @slots(4) @identity("aarch64.system.cpp.state") route "CPP" = system_state<cpp_state>();
 program DC @slots(4) @identity("aarch64.system.dc.state") route "DC" = system_state<dc_state>();
+template data_cache_zero() {
+    transaction progressive;
+    expand system_inputs;
+    opaque () = dc_zva_state(word, source, pc) : bits<64>;
+    finish fallthrough;
+}
+program DC_ZVA @slots(4) @identity("aarch64.system.dc.zva") route "DC.zva" = data_cache_zero();
 program DVP @slots(4) @identity("aarch64.system.dvp.state") route "DVP" = system_state<dvp_state>();
 program GIC @slots(4) @identity("aarch64.system.gic.state") route "GIC" = system_state<gic_state>();
 program GSB @slots(4) @identity("aarch64.system.gsb.state") route "GSB" = system_state<gsb_state>();

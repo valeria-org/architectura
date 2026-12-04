@@ -1,34 +1,34 @@
 language asem 1.0;
 module arm64.memext_atomic_extra;
 
-// FEAT_THE/FEAT_LSUI unprivileged integer atomics (LDTADD, LDTCLR, LDTSET,
+// FEAT_LSUI unprivileged integer atomics (LDTADD, LDTCLR, LDTSET,
 // SWPT, CAST, CASPT and their ordering variants) and the unprivileged
 // exclusive-monitor transfers (LDTXR/LDATXR, STTXR/STLTXR).
 //
 // Every access is a typed atomic event in the Unprivileged regime: the
 // AArch64_IsUnprivAccessPriv policy is retained by the event, so permission,
 // tag and translation faults belong to it. Ordering is explicit per route:
-// the decoder resolves A/L (including the Rt == XZR rule that drops the
-// acquire of an LD-form) when it selects the route.
+// the decoder resolves A/L and suppresses acquire when the destination
+// of a single-register RMW or compare exchange is the zero register.
 //
 // Operands: the decoded operands followed by the exact instruction word.
 //   LDT<op>/SWPT: 0 = Rs, 1 = Rt, 2 = [Xn], 3 = word.
 //   CAST:         0 = Rs, 1 = Rt, 2 = [Xn], 3 = word.
 //   CASPT:        0..3 = Rs, Rs+1, Rt, Rt+1, 4 = [Xn], 5 = word.
 //   LDTXR:        0 = Rt, 1 = [Xn], 2 = word.
-//   STTXR:        0 = Ws, 1 = Rt, 2 = [Xn], 3 = word.
+//   STTXR:        0 = Ws, 1 = Rt, 2 = [Xn], 3 = word, 4 = Xn.
 
-// word/address -> big-endian:u1. Checks the exact THE/LSUI feature and
+// word/address -> big-endian:u1. Checks the LSUI feature and
 // execution controls and SP alignment. Retains AArch64_IsUnprivAccessPriv
 // policy in the typed event's Unprivileged regime; permission, tag and
 // translation faults belong to that event. The endian result must agree with
 // the guest memory request.
 opaque intrinsic unprivileged_atomic_access {
     identity: "aarch64.unprivileged_atomic.access";
-    revision: 0;
+    revision: 1;
     reason: external_environment;
-    inputs: ();
-    outputs: ();
+    inputs: (value, address);
+    outputs: (predicate defined);
     registers: (all_architectural_state read);
     memory: none;
     faults: unknown;
@@ -43,6 +43,31 @@ opaque intrinsic unprivileged_atomic_access {
         approximation: unknown;
         evidence: ();
         reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Word, base, data-overlap and base-overlap choices. The result gives
+// the execute, unknown-data and unknown-address bits in that order.
+opaque intrinsic unprivileged_exclusive_store_setup {
+    identity: "aarch64.unprivileged_exclusive.store_setup";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value, address, value, value);
+    outputs: (value defined);
+    registers: (all_architectural_state read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, ordering, registers, flags, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state);
     };
 }
 
@@ -354,17 +379,47 @@ template ldtxr(w: width, acq: width) @identity("aarch64.unprivileged_atomic") {
 // reservation 0; Ws = 0 on success, 1 on failure.
 template sttxr(w: width, rel: width) @identity("aarch64.unprivileged_atomic") {
     let word = read operand 3 : bits<32>;
-    let addr = memory_base operand 2;
-    opaque (big) = unprivileged_atomic_access(word, addr) : bits<1>;
-    let value = read operand 1 : bits<w>;
-    static if rel {
-        store_excl (status) = (addr, value) using ut_sttxr_release : bits<w>;
+    let base = memory_base operand 2;
+    static if operands_same_register(0, 1) {
+        let data_choice = choose constrained_unpredictable scope instruction_execution key 0x4136_3454_5844_4154 values(0, 1, 2) : bits<2>;
+        let arbitrary_data = choose unspecified : bits<w>;
     } else {
-        store_excl (status) = (addr, value) using ut_sttxr_relaxed : bits<w>;
+        let data_choice = const 0 : bits<2>;
+        let arbitrary_data = const 0 : bits<w>;
+    }
+    static if operand_count >= 5 {
+        static if operands_same_register(0, 4) {
+            let base_choice = choose constrained_unpredictable scope instruction_execution key 0x4136_3454_5842_4153 values(0, 1, 2) : bits<2>;
+            let arbitrary_address = choose unspecified : bits<64>;
+        } else {
+            let base_choice = const 0 : bits<2>;
+            let arbitrary_address = const 0 : bits<64>;
+        }
+    } else {
+        let base_choice = const 0 : bits<2>;
+        let arbitrary_address = const 0 : bits<64>;
+    }
+    opaque (desc) = unprivileged_exclusive_store_setup(word, base, data_choice, base_choice) : bits<8>;
+    let execute = vec_extract(desc, 0) : bits<1>;
+    let unknown_data = vec_extract(desc, 1) : bits<1>;
+    let unknown_address = vec_extract(desc, 2) : bits<1>;
+    let addr = select(unknown_address, arbitrary_address, base);
+    let value = read operand 1 : bits<w>;
+    let value = select(unknown_data, arbitrary_data, value);
+    static if rel {
+        when execute {
+            store_excl (status) = (addr, value) using ut_sttxr_release : bits<w>;
+        }
+    } else {
+        when execute {
+            store_excl (status) = (addr, value) using ut_sttxr_relaxed : bits<w>;
+        }
     }
     let status = unop not(status) : bits<1>;
     let status = zext(status) : bits<32>;
-    write operand 0 <- status;
+    when execute {
+        write decoded operand 0 <- status : bits<32> parent bits<64> zero_extend;
+    }
     finish fallthrough;
 }
 
@@ -410,9 +465,9 @@ program CASPLT @slots(13) route "CASPLT" = caspt(0, 1);
 program CASPALT @slots(13) route "CASPALT" = caspt(1, 1);
 program LDTXR_32 @slots(13) route "LDTXR.32" = ldtxr(32, 0);
 program LDATXR_32 @slots(13) route "LDATXR.32" = ldtxr(32, 1);
-program STTXR_32 @slots(13) route "STTXR.32" = sttxr(32, 0);
-program STLTXR_32 @slots(13) route "STLTXR.32" = sttxr(32, 1);
+program STTXR_32 route "STTXR.32" = sttxr(32, 0);
+program STLTXR_32 route "STLTXR.32" = sttxr(32, 1);
 program LDTXR_64 @slots(13) route "LDTXR.64" = ldtxr(64, 0);
 program LDATXR_64 @slots(13) route "LDATXR.64" = ldtxr(64, 1);
-program STTXR_64 @slots(13) route "STTXR.64" = sttxr(64, 0);
-program STLTXR_64 @slots(13) route "STLTXR.64" = sttxr(64, 1);
+program STTXR_64 route "STTXR.64" = sttxr(64, 0);
+program STLTXR_64 route "STLTXR.64" = sttxr(64, 1);

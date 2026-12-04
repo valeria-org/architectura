@@ -17,18 +17,55 @@
 
 use architectura_core::{BinOp, CmpOp, UnOp};
 use bitwright::{BitVec, CmpOpExt, Context, Expr, SymbolKey, Width};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::symex::expr::{ExprArena, ExprError, ExprKind, ExprNode};
 use crate::symex::ExprId;
 
+mod wide;
+
 /// The bitwright meaning of one arena node.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Meaning {
     /// The value wherever the node is defined.
-    pub(crate) value: Expr,
+    pub(crate) value: ShadowValue,
     /// 1 exactly when the node is invalid; `None` when it never is.
     pub(crate) invalid: Option<Expr>,
+}
+
+/// One logical bit vector. Wide values use low-first bitwright values of
+/// `Width::MAX_BITS` bits, except for a possibly shorter last limb.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ShadowValue {
+    Scalar(Expr),
+    Wide(Arc<[Expr]>),
+}
+
+impl ShadowValue {
+    pub(crate) fn scalar(&self) -> Option<Expr> {
+        match self {
+            Self::Scalar(value) => Some(*value),
+            Self::Wide(_) => None,
+        }
+    }
+
+    pub(crate) fn limbs(&self) -> &[Expr] {
+        match self {
+            Self::Scalar(value) => std::slice::from_ref(value),
+            Self::Wide(values) => values,
+        }
+    }
+
+    pub(crate) fn constant_limbs(&self, cx: &Context) -> Result<Option<Vec<u64>>, ExprError> {
+        let mut result = Vec::new();
+        for &limb in self.limbs() {
+            let Some(value) = cx.as_const(limb).map_err(lift)? else {
+                return Ok(None);
+            };
+            result.extend_from_slice(value.limbs());
+        }
+        Ok(Some(result))
+    }
 }
 
 /// The arena's bitwright context and the memo of interpreted meanings.
@@ -68,19 +105,19 @@ impl ShadowCell {
 }
 
 /// The key of an arena symbol in the bitwright context.
-pub(crate) fn symbol_key(symbol: u32) -> SymbolKey {
-    SymbolKey::U64(u64::from(symbol))
+fn symbol_key(symbol: u32) -> u64 {
+    u64::from(symbol)
 }
 
 /// The key of a materialized architectural choice: its own node, a stable produced value.
-pub(crate) fn choice_key(node: ExprId) -> SymbolKey {
-    SymbolKey::U64((1 << 63) | node.index() as u64)
+fn choice_key(node: ExprId) -> u64 {
+    (1 << 63) | node.index() as u64
 }
 
 /// The key of a node whose meaning is not modelled here: a semantic projection (no registry is
 /// visible here) or an operator this translation does not know.
-pub(crate) fn opaque_key(node: ExprId) -> SymbolKey {
-    SymbolKey::U64((1 << 62) | node.index() as u64)
+fn opaque_key(node: ExprId) -> u64 {
+    (1 << 62) | node.index() as u64
 }
 
 /// The key of the unknown definedness of an opaque node.
@@ -111,7 +148,7 @@ fn missing(what: &str) -> ExprError {
 
 impl Shadow {
     fn get(&self, id: ExprId) -> Option<Meaning> {
-        self.memo.get(id.index()).copied().flatten()
+        self.memo.get(id.index()).cloned().flatten()
     }
 
     fn set(&mut self, id: ExprId, m: Meaning) {
@@ -123,8 +160,8 @@ impl Shadow {
 
     /// An opaque value for node `n`, invalid when an input is or when its own unknown
     /// definedness says so.
-    fn opaque(&mut self, n: ExprId, w: Width, inner: Option<Expr>) -> Result<Meaning, ExprError> {
-        let value = self.cx.symbol(opaque_key(n), w).map_err(lift)?;
+    fn opaque(&mut self, n: ExprId, bits: u16, inner: Option<Expr>) -> Result<Meaning, ExprError> {
+        let value = wide::symbol(&mut self.cx, opaque_key(n), bits)?;
         let unknown = self.unknown_validity(n)?;
         Ok(Meaning {
             value,
@@ -181,22 +218,19 @@ impl Shadow {
         interpret: bool,
     ) -> Result<Option<Meaning>, ExprError> {
         let sh = self;
-        let w = width(node.bits)?;
+        let bits = node.bits;
         let kid = |sh: &Shadow, c: ExprId| -> Result<Meaning, ExprError> {
             kid(sh, c).ok_or_else(|| missing("an input"))
         };
         Ok(Some(match &node.kind {
-            ExprKind::Constant(limbs) => {
-                let v = BitVec::from_limbs(w, limbs).map_err(|e| lift(e.into()))?;
-                Meaning {
-                    value: sh.cx.constant(&v).map_err(lift)?,
-                    invalid: None,
-                }
-            }
+            ExprKind::Constant(limbs) => Meaning {
+                value: wide::constant(&mut sh.cx, limbs, bits)?,
+                invalid: None,
+            },
             ExprKind::Symbol(symbol) => {
                 let Some(n) = n else { return Ok(None) };
                 Meaning {
-                    value: sh.cx.symbol(symbol_key(symbol.0), w).map_err(lift)?,
+                    value: wide::symbol(&mut sh.cx, symbol_key(symbol.0), bits)?,
                     // A derived symbol stands for a value whose definedness is unknown.
                     invalid: if node.may_be_invalid {
                         Some(sh.unknown_validity(n)?)
@@ -208,33 +242,43 @@ impl Shadow {
             ExprKind::Choice(_) => {
                 let Some(n) = n else { return Ok(None) };
                 Meaning {
-                    value: sh.cx.symbol(choice_key(n), w).map_err(lift)?,
+                    value: wide::symbol(&mut sh.cx, choice_key(n), bits)?,
                     invalid: None,
                 }
             }
             ExprKind::Binary { op, a, b } => {
                 let (ma, mb) = (kid(sh, *a)?, kid(sh, *b)?);
                 let inner = sh.either(ma.invalid, mb.invalid)?;
-                match binary(&mut sh.cx, *op, ma.value, mb.value)? {
+                let result = match (ma.value.scalar(), mb.value.scalar()) {
+                    (Some(a), Some(b)) if bits <= Width::MAX_BITS => binary(&mut sh.cx, *op, a, b)?
+                        .map(|(value, trap)| (ShadowValue::Scalar(value), trap)),
+                    _ => Some(wide::binary(&mut sh.cx, *op, &ma.value, &mb.value, bits)?),
+                };
+                match result {
                     Some((value, trap)) => Meaning {
                         value,
                         invalid: sh.either(inner, trap)?,
                     },
                     None => match n {
-                        Some(n) => sh.opaque(n, w, inner)?,
+                        Some(n) => sh.opaque(n, bits, inner)?,
                         None => return Ok(None),
                     },
                 }
             }
             ExprKind::Unary { op, value } => {
                 let m = kid(sh, *value)?;
-                match unary(&mut sh.cx, *op, m.value, w)? {
+                let result = match m.value.scalar() {
+                    Some(value) => unary(&mut sh.cx, *op, value, width(bits)?)?
+                        .map(|(value, trap)| (ShadowValue::Scalar(value), trap)),
+                    None => Some(wide::unary(&mut sh.cx, *op, &m.value, bits)?),
+                };
+                match result {
                     Some((value, trap)) => Meaning {
                         value,
                         invalid: sh.either(m.invalid, trap)?,
                     },
                     None => match n {
-                        Some(n) => sh.opaque(n, w, m.invalid)?,
+                        Some(n) => sh.opaque(n, bits, m.invalid)?,
                         None => return Ok(None),
                     },
                 }
@@ -242,32 +286,32 @@ impl Shadow {
             ExprKind::Compare { op, a, b } => {
                 let (ma, mb) = (kid(sh, *a)?, kid(sh, *b)?);
                 let inner = sh.either(ma.invalid, mb.invalid)?;
-                match compare(*op) {
-                    Some(op) => Meaning {
-                        value: sh.cx.cmp(op, ma.value, mb.value).map_err(lift)?,
+                let value = match (ma.value.scalar(), mb.value.scalar()) {
+                    (Some(a), Some(b)) => compare(*op)
+                        .map(|op| sh.cx.cmp(op, a, b).map_err(lift))
+                        .transpose()?,
+                    _ => Some(wide::compare(&mut sh.cx, *op, &ma.value, &mb.value)?),
+                };
+                match value {
+                    Some(value) => Meaning {
+                        value: ShadowValue::Scalar(value),
                         invalid: inner,
                     },
                     None => match n {
-                        Some(n) => sh.opaque(n, w, inner)?,
+                        Some(n) => sh.opaque(n, bits, inner)?,
                         None => return Ok(None),
                     },
                 }
             }
             ExprKind::Zext { value } | ExprKind::Sext { value } | ExprKind::Trunc { value } => {
                 let m = kid(sh, *value)?;
-                let from = sh.cx.width(m.value).map_err(lift)?;
-                let v = if from == w {
-                    m.value
-                } else {
-                    match node.kind {
-                        ExprKind::Zext { .. } => sh.cx.zext(m.value, w),
-                        ExprKind::Sext { .. } => sh.cx.sext(m.value, w),
-                        _ => sh.cx.trunc(m.value, w),
-                    }
-                    .map_err(lift)?
-                };
                 Meaning {
-                    value: v,
+                    value: wide::convert(
+                        &mut sh.cx,
+                        &m.value,
+                        bits,
+                        matches!(node.kind, ExprKind::Sext { .. }),
+                    )?,
                     invalid: m.invalid,
                 }
             }
@@ -280,7 +324,13 @@ impl Shadow {
                 // Strict: an invalid input makes the select invalid, whichever arm is taken.
                 let inner = sh.either(mc.invalid, mt.invalid)?;
                 Meaning {
-                    value: sh.cx.select(mc.value, mt.value, mf.value).map_err(lift)?,
+                    value: wide::select(
+                        &mut sh.cx,
+                        mc.value.scalar().expect("a select condition is one bit"),
+                        &mt.value,
+                        &mf.value,
+                        bits,
+                    )?,
                     invalid: sh.either(inner, mf.invalid)?,
                 }
             }
@@ -293,21 +343,25 @@ impl Shadow {
                 for &a in args.iter() {
                     let m = kid(sh, a)?;
                     invalid = sh.either(invalid, m.invalid)?;
-                    values.push(m.value);
+                    values.push(m.value.scalar());
                 }
                 // An operation the registry made meaningful is a bitwright extension call.
                 if interpret
                     && let Some(&(ext, _)) = sh.semantics.get(op)
+                    && let Some(values) = values.into_iter().collect::<Option<Vec<_>>>()
                     && let Ok(value) = sh.cx.ext_output(ext, usize::from(*output), &values)
-                    && sh.cx.width(value).map_err(lift)? == w
+                    && sh.cx.width(value).map_err(lift)?.bits() == bits
                 {
-                    Meaning { value, invalid }
+                    Meaning {
+                        value: ShadowValue::Scalar(value),
+                        invalid,
+                    }
                 } else if node.may_be_invalid {
                     // A partial operation's own definedness is unknown here.
-                    sh.opaque(n, w, invalid)?
+                    sh.opaque(n, bits, invalid)?
                 } else {
                     Meaning {
-                        value: sh.cx.symbol(opaque_key(n), w).map_err(lift)?,
+                        value: wide::symbol(&mut sh.cx, opaque_key(n), bits)?,
                         invalid,
                     }
                 }
@@ -724,11 +778,11 @@ pub(crate) mod tests {
                     [(sx, ex), (sy, ey)].into_iter().collect();
                 let benv: HashMap<SymbolKey, BitVec> = [
                     (
-                        symbol_key(sx.0),
+                        SymbolKey::U64(symbol_key(sx.0)),
                         BitVec::from_limbs(width(bits).unwrap(), ex.limbs()).unwrap(),
                     ),
                     (
-                        symbol_key(sy.0),
+                        SymbolKey::U64(symbol_key(sy.0)),
                         BitVec::from_limbs(width(bits).unwrap(), ey.limbs()).unwrap(),
                     ),
                 ]
@@ -741,7 +795,7 @@ pub(crate) mod tests {
                         .shadow
                         .borrow_mut()
                         .cx
-                        .eval(&[m.value], &benv)
+                        .eval(&[m.value.scalar().unwrap()], &benv)
                         .unwrap()[0];
                     let bad = match m.invalid {
                         Some(g) => {

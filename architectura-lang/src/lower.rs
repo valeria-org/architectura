@@ -2199,13 +2199,6 @@ impl BodyLowering<'_> {
                 });
             }
             Stmt::StoreExcl(store) => {
-                if self.reject_under_guard(
-                    store.span,
-                    "`store_excl`",
-                    "an atomic event cannot be conditionally committed",
-                ) {
-                    return;
-                }
                 let Some(dst) = self.binding_slot(&store.success, None) else {
                     return;
                 };
@@ -2218,12 +2211,9 @@ impl BodyLowering<'_> {
                     return;
                 };
                 self.record_slot_width(dst, Some(ImmExpr::Lit(1)), store.success.span);
-                sink.push(MicroOpRef::StoreExcl {
-                    dst,
-                    addr,
-                    src,
-                    w,
-                    event,
+                sink.push(match self.active_guard {
+                    Some(cond) => MicroOpRef::StoreExclCond { dst, addr, src, cond, w, event },
+                    None => MicroOpRef::StoreExcl { dst, addr, src, w, event },
                 });
             }
             Stmt::Transaction(transaction) => {
@@ -8068,7 +8058,8 @@ impl BodyLowering<'_> {
                 .predicate_operand_index(operand)
                 .map(BuildPred::OperandImmZero),
             PredExpr::PredicateIs(cond) => Some(BuildPred::PredicateIs(cond.node)),
-            PredExpr::OperandRegisterIs { operand, register } => {
+            PredExpr::OperandRegisterIs { operand, register }
+            | PredExpr::MemoryBaseIs { operand, register } => {
                 let op = self.predicate_operand_index(operand)?;
                 let RegRef::Named(id) = self.register(register)? else {
                     self.diagnostics.push(Diagnostic::error(
@@ -8077,7 +8068,11 @@ impl BodyLowering<'_> {
                     ));
                     return None;
                 };
-                Some(BuildPred::OperandRegisterIs { op, id })
+                Some(if matches!(predicate, PredExpr::MemoryBaseIs { .. }) {
+                    BuildPred::MemoryBaseIs { op, id }
+                } else {
+                    BuildPred::OperandRegisterIs { op, id }
+                })
             }
             PredExpr::OperandRegisterInRange {
                 operand,

@@ -1,7 +1,7 @@
 language asem 1.0;
 module arm64.memext_memory_pair_extra;
 
-// FEAT_THE/FEAT_LSUI unprivileged register-pair transfers (LDTP, LDTNP, STTP,
+// FEAT_LSUI unprivileged register-pair transfers (LDTP, LDTNP, STTP,
 // STTNP and their Q forms) and FEAT_LSCP ordered pairs (LDAP, LDAPP, STLP).
 // One pair memory event retains partial visibility; the GPR/V destination
 // commits and the base writeback are independent, each guarded by the
@@ -9,22 +9,17 @@ module arm64.memext_memory_pair_extra;
 //
 // Operands: 0 = Rt, 1 = Rt2, 2 = [Xn], 3 = Xn (writeback base), 4 = word.
 
-// word, original base and encoded displacement -> address, descriptor and
-// writeback address (u64 each). Checks THE/LSUI/FP enablement, constrained
-// overlap alternatives, SP alignment and AddressAdd in published order.
-// Descriptor bits: 0 BE, 1 execute, 2 unknown data1, 3 unknown data2,
-// 4 writeback, 5 unknown WB. Equal load destinations retain LDTNP/LDTP's
-// differing choices; overlapping store data is unknown only for that
-// overlapping source. NOP clears execute/WB and unknown bits; UNDEF faults
-// before alignment/access. No data access or architectural commit. The
-// descriptor retains independent unprivileged permission, tagchecked/
-// non-temporal and SIMD&FP attributes.
+// Word, original base, encoded displacement and constrained overlap choices.
+// Outputs are the logical address, descriptor and writeback address. Bits
+// 0..6 describe endianness, execution, unknown data sources, writeback,
+// unknown writeback and commit of the second load destination. Bits 7 and 8
+// retain tagchecked and the non-temporal hint for the guest descriptor.
 opaque intrinsic unprivileged_pair_setup {
     identity: "aarch64.unprivileged_pair.setup";
-    revision: 0;
+    revision: 1;
     reason: external_environment;
-    inputs: ();
-    outputs: ();
+    inputs: (value, address, value, value, value);
+    outputs: (value defined, value defined, value defined);
     registers: (all_architectural_state read);
     memory: none;
     faults: unknown;
@@ -33,12 +28,12 @@ opaque intrinsic unprivileged_pair_setup {
     volatile: true;
     fidelity: {
         coverage: opaque_dataflow;
-        determinism: unknown;
+        determinism: deterministic;
         choice_kinds: ();
-        facets: (external, ordering, registers, flags, faults);
+        facets: (external, registers, flags, ordering, faults);
         approximation: unknown;
         evidence: ();
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+        reasons: (opaque_primitive, missing_architectural_state);
     };
 }
 
@@ -46,11 +41,12 @@ opaque intrinsic unprivileged_pair_setup {
 // FEAT_LSCP and LDPOVERLAP choices before SP alignment, current privilege,
 // tagchecked = (Rn != 31), guest endianness and pair access attributes. No
 // address displacement or writeback is permitted. Unknown load results set
-// both result bits; NOP clears execute. Acquire follows the published AND of
-// the two non-XZR destinations. The memory event retains its exact ordering.
+// both result bits; NOP clears execute. An XZR destination discards the
+// register value and leaves the memory event's acquire ordering intact.
+// The fourth argument selects UNKNOWN, UNDEF or NOP for duplicate Rt.
 opaque intrinsic lscp_setup {
     identity: "aarch64.lscp.setup";
-    revision: 0;
+    revision: 1;
     reason: external_environment;
     inputs: ();
     outputs: ();
@@ -71,168 +67,11 @@ opaque intrinsic lscp_setup {
     };
 }
 
-// Guarded pair access: active:u1, address:u64, descriptor:u64, data:u128/u256.
-// False active does nothing and reads zero. The unprivileged pair event is
-// non-atomic with the exact architectural pair descriptor and permission
-// regime; it preserves every partial visible store and translation/tag/
-// external abort. Loads return the descriptor's endian-decoded pair value. A
-// fault precedes destination/writeback commits. LSCP events are single-copy
-// atomic per the RCPC3 low-address-first guest policy.
-opaque intrinsic unpriv_pair_load_x {
-    identity: "aarch64.unprivileged_pair.load";
-    revision: 0;
-    reason: external_environment;
-    inputs: ();
-    outputs: ();
-    registers: ();
-    memory: events {
-        event read {
-            address: input(1);
-            data: ();
-            result: output(0);
-            address_space: data;
-            address_width: exact(64);
-            data_width: exact(128);
-            endian: unknown;
-            class: normal_data;
-            volatility: volatile;
-            ordering: unordered;
-            atomicity: non_atomic;
-            may_fault: may_fault;
-        }
-    };
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: true;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: unknown;
-        choice_kinds: ();
-        facets: (external, ordering, memory, faults);
-        approximation: unknown;
-        evidence: ();
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
-    };
-}
-
-opaque intrinsic unpriv_pair_store_x {
-    identity: "aarch64.unprivileged_pair.store";
-    revision: 0;
-    reason: external_environment;
-    inputs: ();
-    outputs: ();
-    registers: ();
-    memory: events {
-        event write {
-            address: input(1);
-            data: (input(3));
-            result: none;
-            address_space: data;
-            address_width: exact(64);
-            data_width: exact(128);
-            endian: unknown;
-            class: normal_data;
-            volatility: volatile;
-            ordering: unordered;
-            atomicity: non_atomic;
-            may_fault: may_fault;
-        }
-    };
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: true;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: unknown;
-        choice_kinds: ();
-        facets: (external, ordering, memory, faults);
-        approximation: unknown;
-        evidence: ();
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
-    };
-}
-
-opaque intrinsic unpriv_pair_load_q {
-    identity: "aarch64.unprivileged_pair.load";
-    revision: 0;
-    reason: external_environment;
-    inputs: ();
-    outputs: ();
-    registers: ();
-    memory: events {
-        event read {
-            address: input(1);
-            data: ();
-            result: output(0);
-            address_space: data;
-            address_width: exact(64);
-            data_width: exact(256);
-            endian: unknown;
-            class: normal_data;
-            volatility: volatile;
-            ordering: unordered;
-            atomicity: non_atomic;
-            may_fault: may_fault;
-        }
-    };
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: true;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: unknown;
-        choice_kinds: ();
-        facets: (external, ordering, memory, faults);
-        approximation: unknown;
-        evidence: ();
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
-    };
-}
-
-opaque intrinsic unpriv_pair_store_q {
-    identity: "aarch64.unprivileged_pair.store";
-    revision: 0;
-    reason: external_environment;
-    inputs: ();
-    outputs: ();
-    registers: ();
-    memory: events {
-        event write {
-            address: input(1);
-            data: (input(3));
-            result: none;
-            address_space: data;
-            address_width: exact(64);
-            data_width: exact(256);
-            endian: unknown;
-            class: normal_data;
-            volatility: volatile;
-            ordering: unordered;
-            atomicity: non_atomic;
-            may_fault: may_fault;
-        }
-    };
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: true;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: unknown;
-        choice_kinds: ();
-        facets: (external, ordering, memory, faults);
-        approximation: unknown;
-        evidence: ();
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
-    };
-}
-
+// LSCP accesses resolve indivisibility from alignment, LSE2 and the memory
+// attributes, independently of their acquire or release ordering.
 opaque intrinsic lscp_load_acquire {
     identity: "aarch64.lscp.load";
-    revision: 0;
+    revision: 1;
     reason: external_environment;
     inputs: ();
     outputs: ();
@@ -249,7 +88,7 @@ opaque intrinsic lscp_load_acquire {
             class: normal_data;
             volatility: volatile;
             ordering: acquire;
-            atomicity: guest_defined(1, 1380122625);
+            atomicity: guest_defined(1, 1346437123);
             may_fault: may_fault;
         }
     };
@@ -270,7 +109,7 @@ opaque intrinsic lscp_load_acquire {
 
 opaque intrinsic lscp_load_acquire_pc {
     identity: "aarch64.lscp.load";
-    revision: 0;
+    revision: 1;
     reason: external_environment;
     inputs: ();
     outputs: ();
@@ -287,7 +126,7 @@ opaque intrinsic lscp_load_acquire_pc {
             class: normal_data;
             volatility: volatile;
             ordering: acquire_per_location;
-            atomicity: guest_defined(1, 1380122625);
+            atomicity: guest_defined(1, 1346437123);
             may_fault: may_fault;
         }
     };
@@ -308,7 +147,7 @@ opaque intrinsic lscp_load_acquire_pc {
 
 opaque intrinsic lscp_store_release {
     identity: "aarch64.lscp.store";
-    revision: 0;
+    revision: 1;
     reason: external_environment;
     inputs: ();
     outputs: ();
@@ -325,45 +164,7 @@ opaque intrinsic lscp_store_release {
             class: normal_data;
             volatility: volatile;
             ordering: release;
-            atomicity: guest_defined(1, 1380122625);
-            may_fault: may_fault;
-        }
-    };
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: true;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: unknown;
-        choice_kinds: ();
-        facets: (external, ordering, memory, faults);
-        approximation: unknown;
-        evidence: ();
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
-    };
-}
-
-opaque intrinsic lscp_load_relaxed {
-    identity: "aarch64.lscp.load";
-    revision: 0;
-    reason: external_environment;
-    inputs: ();
-    outputs: ();
-    registers: ();
-    memory: events {
-        event read {
-            address: input(1);
-            data: ();
-            result: output(0);
-            address_space: data;
-            address_width: exact(64);
-            data_width: exact(128);
-            endian: unknown;
-            class: normal_data;
-            volatility: volatile;
-            ordering: relaxed;
-            atomicity: guest_defined(1, 1380122625);
+            atomicity: guest_defined(1, 1346437123);
             may_fault: may_fault;
         }
     };
@@ -419,7 +220,7 @@ fragment pair_store_data(pair: value, big: bits<1>, unknown1: bits<1>, unknown2:
 
 // Load results unpack in guest memory order; each destination commits
 // independently when the access executed.
-fragment pair_load_commit(pair: value, big: bits<1>, execute: bits<1>, unknown1: bits<1>, unknown2: bits<1>, arbitrary1: value, arbitrary2: value) {
+fragment pair_load_commit(pair: value, big: bits<1>, execute: bits<1>, second_commit: bits<1>, unknown1: bits<1>, unknown2: bits<1>, arbitrary1: value, arbitrary2: value) {
     let first = vec_extract(pair, 0) : bits<w>;
     let second = vec_extract(pair, 1) : bits<w>;
     let data1 = select(big, second, first);
@@ -430,7 +231,7 @@ fragment pair_load_commit(pair: value, big: bits<1>, execute: bits<1>, unknown1:
             write decoded operand 0 <- data1 : bits<128> parent bits<128> preserve;
         }
         let data2 = select(unknown2, arbitrary2, data2);
-        when execute {
+        when second_commit {
             write decoded operand 1 <- data2 : bits<128> parent bits<128> preserve;
         }
     } else {
@@ -438,17 +239,16 @@ fragment pair_load_commit(pair: value, big: bits<1>, execute: bits<1>, unknown1:
             write decoded operand 0 <- data1 : bits<64> parent bits<64> preserve;
         }
         let data2 = select(unknown2, arbitrary2, data2);
-        when execute {
+        when second_commit {
             write decoded operand 1 <- data2 : bits<64> parent bits<64> preserve;
         }
     }
 }
 
 // The base register is written back only for an executed pre/post-index
-// form, with an UNKNOWN value where the setup says so. (The choice keeps the
-// slot after every other temporary, as the hand-written graph had it.)
+// form, with an UNKNOWN value where the setup says so.
 fragment pair_writeback(wb: inout bits<64>, writeback: inout bits<1>, execute: bits<1>, unknown_wb: bits<1>) {
-    let arbitrary_wb @slot(19) = choose unspecified : bits<64>;
+    let arbitrary_wb = choose unspecified : bits<64>;
     let wb = select(unknown_wb, arbitrary_wb, wb);
     let writeback = binop and(writeback, execute) : bits<1>;
     when writeback {
@@ -456,48 +256,107 @@ fragment pair_writeback(wb: inout bits<64>, writeback: inout bits<1>, execute: b
     }
 }
 
-// `w` is the register width and `pw` = 2 * `w` the pair transfer width;
-// `q` selects the SIMD&FP (Q) destinations. `Setup` is the form's setup
-// boundary and `Access` its guarded pair memory event.
+fragment lsui_writeback_choice(load: const) -> (wb_choice) {
+    static if load {
+        // 0=WBSUPPRESS, 1=UNKNOWN, 2=UNDEF, 3=NOP.
+        let wb_choice = choose constrained_unpredictable scope instruction_execution key 0x4136_3454_4c57_424b : bits<2>;
+    } else {
+        // 0=pre-writeback data, 1=UNKNOWN data, 2=UNDEF, 3=NOP.
+        let wb_choice = choose constrained_unpredictable scope instruction_execution key 0x4136_3454_5357_424b : bits<2>;
+    }
+}
 
-// Pair load: LDTP/LDTNP (unprivileged) and LDAP/LDAPP (LSCP).
-template pair_load<Setup: opaque, Access: opaque>(w: width, pw: width, q: width) {
+fragment lsui_setup(load: const) -> (addr, descriptor, wb) {
     expand pair_operands;
-    opaque (addr, descriptor, wb) = Setup(word, base, disp) : bits<64>;
+    static if writeback_overlaps_register(0, 2) {
+        expand lsui_writeback_choice(load) -> (wb_choice);
+    } else {
+        static if writeback_overlaps_register(1, 2) {
+            expand lsui_writeback_choice(load) -> (wb_choice);
+        } else {
+            let wb_choice = const 0 : bits<2>;
+        }
+    }
+    static if load {
+        static if operands_same_register(0, 1) {
+            // 0=UNKNOWN, 1=UNDEF, 2=NOP.
+            let rt_choice = choose constrained_unpredictable scope instruction_execution key 0x4136_3454_4c52_5432 values(0, 1, 2) : bits<2>;
+        } else {
+            let rt_choice = const 0 : bits<2>;
+        }
+    } else {
+        let rt_choice = const 0 : bits<2>;
+    }
+    opaque (addr, descriptor, wb) = unprivileged_pair_setup(word, base, disp, wb_choice, rt_choice) : bits<64>;
+}
+
+// The instruction has one guarded, unordered instruction-level access. The
+// pair policy supplies the single-copy atomic units even for partial stores.
+template pair_load(w: width, pw: width, q: width) {
+    expand lsui_setup(1) -> (addr, descriptor, wb);
     expand pair_setup_results;
-    opaque (pair) = Access(execute, addr, descriptor, pair) : bits<pw>;
-    expand pair_load_commit(pair, big, execute, unknown1, unknown2, arbitrary1, arbitrary2);
+    static if q {
+        let pair = load_cond(addr, execute) : bits<pw> unprivileged guest_atomicity(1, 1346437122);
+    } else {
+        let pair = load_cond(addr, execute) : bits<pw> unprivileged guest_atomicity(1, 1346437121);
+    }
+    let second_commit = vec_extract(descriptor, 6) : bits<1>;
+    expand pair_load_commit(pair, big, execute, second_commit, unknown1, unknown2, arbitrary1, arbitrary2);
     expand pair_writeback(inout wb, inout writeback, execute, unknown_wb);
     finish fallthrough;
 }
 
-// Pair store: STTP/STTNP (unprivileged) and STLP (LSCP).
-template pair_store<Setup: opaque, Access: opaque>(w: width, pw: width) {
+template pair_store(w: width, pw: width, q: width) {
     transaction permitted_memory_subset;
-    expand pair_operands;
-    opaque (addr, descriptor, wb) = Setup(word, base, disp) : bits<64>;
+    expand lsui_setup(0) -> (addr, descriptor, wb);
     expand pair_setup_results;
     expand pair_store_data(pair, big, unknown1, unknown2, arbitrary1, arbitrary2);
-    opaque () = Access(execute, addr, descriptor, pair) : bits<pw>;
+    static if q {
+        store_cond(addr, pair, execute) unprivileged guest_atomicity(1, 1346437122);
+    } else {
+        store_cond(addr, pair, execute) unprivileged guest_atomicity(1, 1346437121);
+    }
     expand pair_writeback(inout wb, inout writeback, execute, unknown_wb);
     finish fallthrough;
 }
 
-program UNPRIV_PAIR_LOAD_X  @slots(20) @identity("aarch64.unprivileged_pair") route "UNPRIV_PAIR_LOAD_X"
-    = pair_load<unprivileged_pair_setup, unpriv_pair_load_x>(64, 128, 0);
-program UNPRIV_PAIR_STORE_X @slots(20) @identity("aarch64.unprivileged_pair") route "UNPRIV_PAIR_STORE_X"
-    = pair_store<unprivileged_pair_setup, unpriv_pair_store_x>(64, 128);
-program UNPRIV_PAIR_LOAD_Q  @slots(20) @identity("aarch64.unprivileged_pair") route "UNPRIV_PAIR_LOAD_Q"
-    = pair_load<unprivileged_pair_setup, unpriv_pair_load_q>(128, 256, 1);
-program UNPRIV_PAIR_STORE_Q @slots(20) @identity("aarch64.unprivileged_pair") route "UNPRIV_PAIR_STORE_Q"
-    = pair_store<unprivileged_pair_setup, unpriv_pair_store_q>(128, 256);
-// LSCP: LDAP is acquire, LDAPP acquire per location (RCpc); an XZR
-// destination drops the acquire (the published AND of both destinations).
+program UNPRIV_PAIR_LOAD_X  @identity("aarch64.unprivileged_pair") route "UNPRIV_PAIR_LOAD_X"
+    = pair_load(64, 128, 0);
+program UNPRIV_PAIR_STORE_X @identity("aarch64.unprivileged_pair") route "UNPRIV_PAIR_STORE_X"
+    = pair_store(64, 128, 0);
+program UNPRIV_PAIR_LOAD_Q  @identity("aarch64.unprivileged_pair") route "UNPRIV_PAIR_LOAD_Q"
+    = pair_load(128, 256, 1);
+program UNPRIV_PAIR_STORE_Q @identity("aarch64.unprivileged_pair") route "UNPRIV_PAIR_STORE_Q"
+    = pair_store(128, 256, 1);
+template lscp_load<Access: opaque>(w: width, pw: width, q: width) {
+    expand pair_operands;
+    static if operands_same_register(0, 1) {
+        let overlap = choose constrained_unpredictable scope instruction_execution key 4699000763375506004 values(0, 1, 2) : bits<2>;
+    } else {
+        let overlap = const 0 : bits<2>;
+    }
+    opaque (addr, descriptor, wb) = lscp_setup(word, base, disp, overlap) : bits<64>;
+    expand pair_setup_results;
+    opaque (pair) = Access(execute, addr, descriptor, pair) : bits<pw>;
+    expand pair_load_commit(pair, big, execute, execute, unknown1, unknown2, arbitrary1, arbitrary2);
+    finish fallthrough;
+}
+
+template lscp_store(w: width, pw: width) {
+    transaction permitted_memory_subset;
+    expand pair_operands;
+    let overlap = const 0 : bits<2>;
+    opaque (addr, descriptor, wb) = lscp_setup(word, base, disp, overlap) : bits<64>;
+    expand pair_setup_results;
+    expand pair_store_data(pair, big, unknown1, unknown2, arbitrary1, arbitrary2);
+    opaque () = lscp_store_release(execute, addr, descriptor, pair) : bits<pw>;
+    finish fallthrough;
+}
+
+// LDAP is acquire and LDAPP acquire per location (RCpc).
 program LDAP_PAIR           @slots(20) @identity("aarch64.lscp_pair") route "LDAP_PAIR"
-    = pair_load<lscp_setup, lscp_load_acquire>(64, 128, 0);
+    = lscp_load<lscp_load_acquire>(64, 128, 0);
 program LDAPP_PAIR          @slots(20) @identity("aarch64.lscp_pair") route "LDAPP_PAIR"
-    = pair_load<lscp_setup, lscp_load_acquire_pc>(64, 128, 0);
+    = lscp_load<lscp_load_acquire_pc>(64, 128, 0);
 program STLP_PAIR           @slots(20) @identity("aarch64.lscp_pair") route "STLP_PAIR"
-    = pair_store<lscp_setup, lscp_store_release>(64, 128);
-program LSCP_PAIR_RELAXED   @slots(20) @identity("aarch64.lscp_pair") route "LSCP_PAIR_RELAXED"
-    = pair_load<lscp_setup, lscp_load_relaxed>(64, 128, 0);
+    = lscp_store(64, 128);

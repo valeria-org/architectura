@@ -2207,6 +2207,11 @@ pub enum PredExpr {
         operand: Spanned<i64>,
         register: Spanned<String>,
     },
+    /// `memory_base_is(index, NAME)` compares the base of a memory operand.
+    MemoryBaseIs {
+        operand: Spanned<i64>,
+        register: Spanned<String>,
+    },
     OperandRegisterInRange {
         operand: Spanned<i64>,
         register: Spanned<String>,

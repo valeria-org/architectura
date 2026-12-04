@@ -7,6 +7,21 @@ use std::sync::{Mutex, OnceLock};
 
 #[cfg(feature = "arm64")]
 pub fn program_for(insn: &farm64::Instruction) -> Option<&'static SemProgram> {
+    program_for_register_file(insn, true)
+}
+
+#[cfg(feature = "arm64")]
+fn program_for_register_file(
+    insn: &farm64::Instruction,
+    vector_overlap: bool,
+) -> Option<&'static SemProgram> {
+    if crate::arm64::decoder_extensions::Form::decode(insn.word())
+        == Some(crate::arm64::decoder_extensions::Form::ExtendedHint)
+    {
+        // Use the ordinary HINTE table program instead of the native fallback
+        // attached to the same word by an older decoder.
+        return None;
+    }
     let program = crate::arm64::decoder_extensions::program_for(insn.word())
         .or_else(|| crate::arm64::apple::program_for(insn))
         .or_else(|| crate::arm64::tindex::program_for(insn))
@@ -64,7 +79,13 @@ pub fn program_for(insn: &farm64::Instruction) -> Option<&'static SemProgram> {
         .or_else(|| crate::arm64::sme_mop4::program_for(insn))
         .or_else(|| crate::arm64::sme_outer::program_for(insn))
         .or_else(|| crate::arm64::sme_fp_outer::program_for(insn))
-        .or_else(|| crate::arm64::vector_state::program_for_native(insn))?;
+        .or_else(|| {
+            if vector_overlap {
+                crate::arm64::vector_state::program_for_native(insn)
+            } else {
+                None
+            }
+        })?;
     // A concrete definition has one immutable identity. Factory pointers are
     // only an in-process cache key; the public identity uses canonical bytes.
     let key = (
@@ -103,7 +124,10 @@ pub fn program_for(insn: &farm64::Instruction) -> Option<&'static SemProgram> {
     }))
 }
 #[cfg(feature = "arm64")]
-pub fn program_for_view(insn: &dyn InsnView) -> Option<&'static SemProgram> {
+pub fn program_for_view(
+    insn: &dyn InsnView,
+    vector_overlap: bool,
+) -> Option<&'static SemProgram> {
     let bytes = insn.encoding()?;
     if bytes.as_bytes().len() != 4 {
         return None;
@@ -113,10 +137,11 @@ pub fn program_for_view(insn: &dyn InsnView) -> Option<&'static SemProgram> {
         insn.address(),
         farm64::DecoderOptions::NONE,
     );
-    program_for(&decoder.decode())
+    program_for_register_file(&decoder.decode(), vector_overlap)
 }
 fn build_prototype(mnemonic: &str) -> Option<&'static SemProgram> {
     crate::arm64::decoder_extensions::prototype_for(mnemonic)
+        .or_else(|| crate::arm64::conditional_fault::program_for(mnemonic))
         .or_else(|| crate::arm64::apple::prototype_for(mnemonic))
         .or_else(|| crate::arm64::tindex::prototype_for(mnemonic))
         .or_else(|| crate::arm64::sve_latest::prototype_for(mnemonic))

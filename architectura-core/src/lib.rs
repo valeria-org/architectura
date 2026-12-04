@@ -185,8 +185,10 @@ pub use manifest::{
     PrivilegeModel, StackDirection, StackModel, VendorProfiles, WritebackKind,
 };
 pub use memory::{
-    validate_address_space_set, AddressSpaceAliasGroup, AddressSpaceDesc, AddressSpaceEndianPolicy,
-    AddressSpaceManifestError, AddressSpaceResolution, AddressableUnitWidth, AlignmentUnit,
+    validate_address_space_set, Aarch64DsbCompletionSet, Aarch64DsbMaintenance, Aarch64DsbState,
+    Aarch64AsimdAccess, Aarch64DsbXs, Aarch64StructuredLoadDestinations,
+    AddressSpaceAliasGroup, AddressSpaceDesc,
+    AddressSpaceEndianPolicy, AddressSpaceManifestError, AddressSpaceResolution, AddressableUnitWidth, AlignmentUnit,
     AtomicAccess, AtomicDomain, AtomicGroupId, AtomicGroupMembership, AtomicInterleaving,
     AtomicScope, AtomicUnit, Atomicity, CompareExchangeFailureOrdering, EvaluationStrictness,
     FalseGuardEffect, FalseLoadValue, FalseStatusValue, FenceAccess, FenceCompletion, FenceDomain,
@@ -196,8 +198,8 @@ pub use memory::{
     MemoryContractCompleteness, MemoryEndian, MemoryEventBinding, MemoryEventBindings,
     MemoryEventContract, MemoryEventDescriptor, MemoryEventInputs, MemoryEventKind,
     MemoryEventRequirements, MemoryOrdering, MemoryPrivilegePolicy, MemoryValidationError,
-    MemoryValidationReport, MemoryVolatility, ReservationAction, ReservationId, TransferMask,
-    TransferMaskUnit,
+    MemoryValidationReport, MemoryVolatility, ReservationAction, ReservationId,
+    StructuredStoreMember, TransferMask, TransferMaskUnit,
 };
 pub use mode::{CpuMode, DecoderModeId, DynamicModeProvider, ModeDesc, ModeProfile, SegSemantics};
 pub use opaque::{

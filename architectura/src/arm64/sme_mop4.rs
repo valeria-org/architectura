@@ -22,6 +22,7 @@ fn route(insn: &farm64::Instruction) -> Option<&'static str> {
         return sparse.then_some(match insn.code() {
             Code::SmeBftmopaHH => "BFTMOPA.hh",
             Code::SmeBftmopaSH => "BFTMOPA.sh",
+            Code::SmeFtmopaHB => "FTMOPA.hb",
             Code::SmeFtmopaHH => "FTMOPA.hh",
             Code::SmeFtmopaSB => "FTMOPA.sb",
             Code::SmeFtmopaSH => "FTMOPA.sh",
@@ -210,6 +211,7 @@ pub fn tile_operand(insn: &farm64::Instruction) -> Option<u8> {
     route(insn)?;
     match insn.op(0) {
         farm64::Operand::Reg { reg, .. } => Some(reg.number()),
+        farm64::Operand::SmeTile { tile, .. } => Some((tile & 0x0f) as u8),
         _ => None,
     }
 }

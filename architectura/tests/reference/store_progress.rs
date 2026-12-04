@@ -42,6 +42,7 @@ impl Environment {
                         offset_bytes,
                         width_bits,
                         previous: None,
+                        aarch64_asimd_access: None,
                     })
                     .collect(),
                 fault: fault.then(|| {

@@ -4,7 +4,9 @@
 //! for a decoded instruction with at least one operand in a register class (and
 //! none wider than `max_bits`), every write to a class register in a program is
 //! bracketed by the hook's `before_write` and `after_write` op templates, and
-//! the hook's `prologue` is prepended once. ARM64 uses it for the V registers'
+//! the hook's `prologue` runs once. For a structured load it runs at the first
+//! hooked operation so the instruction can check access before reading wider
+//! register state. ARM64 uses it for the V registers'
 //! overlap with the scalable Z storage: a fixed-width write keeps the low
 //! 128 bits the program wrote and zeroes (or, by a constrained-unpredictable
 //! choice, preserves) the storage above it, up to the current vector length.
@@ -462,6 +464,7 @@ struct Rewrite<'h, 'o> {
     operands: &'o [OperandView],
     base: Slot,
     changed: bool,
+    structured_load: bool,
 }
 
 impl Rewrite<'_, '_> {
@@ -556,6 +559,7 @@ impl Rewrite<'_, '_> {
                         return None;
                     }
                     self.changed = true;
+                    self.structured_load = true;
                     for (i, id) in regs.iter().enumerate() {
                         let mut site = self.site(RegRef::Named(*id), None);
                         site.spill = Some((spill.saved, self.base + spill.first + i as Slot));
@@ -587,28 +591,39 @@ fn build(
 ) -> Option<&'static SemProgram> {
     let base = original.n_slots;
     let mut ops = Vec::new();
+    let mut rewrite = Rewrite {
+        hook,
+        operands,
+        base,
+        changed: false,
+        structured_load: false,
+    };
+    let mut boundaries = Vec::new();
+    let mut first_hook = None;
+    for (index, &op) in original.ops.iter().enumerate() {
+        boundaries.push(ops.len() as u32);
+        let changed = rewrite.changed;
+        ops.extend(rewrite.transform(&[op])?);
+        if !changed && rewrite.changed {
+            first_hook = Some(index);
+        }
+    }
+    let first_hook = first_hook?;
+    boundaries.push(ops.len() as u32);
+    let prologue_at = if rewrite.structured_load { first_hook } else { 0 };
+    let mut prologue = Vec::new();
     Site {
         base,
         target: RegRef::StackPointer,
         guard: None,
         spill: None,
     }
-    .emit(hook.prologue, &mut ops);
-    let mut rewrite = Rewrite {
-        hook,
-        operands,
-        base,
-        changed: false,
-    };
-    let mut boundaries = Vec::new();
-    for &op in original.ops {
-        boundaries.push(ops.len() as u32);
-        ops.extend(rewrite.transform(&[op])?);
+    .emit(hook.prologue, &mut prologue);
+    for boundary in &mut boundaries[prologue_at + 1..] {
+        *boundary += prologue.len() as u32;
     }
-    if !rewrite.changed {
-        return None;
-    }
-    boundaries.push(ops.len() as u32);
+    let insertion = boundaries[prologue_at] as usize;
+    ops.splice(insertion..insertion, prologue);
     let mut program = SemProgram::new(base + hook.slots, Box::leak(ops.into_boxed_slice()))
         .with_revision(original.revision());
     if let Some(compound) = original.compound_instruction() {

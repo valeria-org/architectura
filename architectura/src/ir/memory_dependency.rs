@@ -145,6 +145,7 @@ pub enum MemoryDependencySource {
     Event(EventSite),
     Call(BlockId),
     PermittedSubset(EventSite),
+    UnknownIfNonFaulting(EventSite),
 }
 
 /// Reason an edge could not be narrowed to known unit spans.
@@ -158,6 +159,7 @@ pub enum MemoryDependencyFallbackReason {
     IncomparableAddressSpaces,
     CallClobber,
     PermittedSubset,
+    UnknownIfNonFaulting,
 }
 
 /// Memory extent carried by one dependency edge.
@@ -644,6 +646,13 @@ impl DependencyResolver<'_> {
                     target_access,
                     class,
                     MemoryDependencyFallbackReason::PermittedSubset,
+                ),
+                MemoryTokenSite::UnknownIfNonFaulting { site, .. } => self.push_fallback(
+                    MemoryDependencySource::UnknownIfNonFaulting(site),
+                    target,
+                    target_access,
+                    class,
+                    MemoryDependencyFallbackReason::UnknownIfNonFaulting,
                 ),
                 MemoryTokenSite::Phi { .. } => {
                     let inputs = self
@@ -1430,6 +1439,7 @@ fn fallback_rank(reason: MemoryDependencyFallbackReason) -> u8 {
         MemoryDependencyFallbackReason::IncomparableAddressSpaces => 4,
         MemoryDependencyFallbackReason::CallClobber => 5,
         MemoryDependencyFallbackReason::PermittedSubset => 6,
+        MemoryDependencyFallbackReason::UnknownIfNonFaulting => 7,
     }
 }
 

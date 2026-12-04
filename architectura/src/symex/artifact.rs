@@ -1673,6 +1673,7 @@ fn encode_event_visibility(
         crate::symex::EventVisibility::AttemptedOnly => "attempted-only",
         crate::symex::EventVisibility::RolledBack => "rolled-back",
         crate::symex::EventVisibility::OptionallyVisible => "optionally-visible",
+        crate::symex::EventVisibility::UnknownIfNonFaulting => "unknown-if-nonfaulting",
     })
 }
 
@@ -1805,7 +1806,12 @@ fn encode_exceptional_memory(
     memory.progress.encode_canonical(encoder)?;
     encode_mutations(encoder, &memory.known_visible)?;
     encode_mutations(encoder, &memory.optionally_visible)?;
-    encode_mutations(encoder, &memory.rolled_back)
+    encode_mutations(encoder, &memory.rolled_back)?;
+    if !memory.unknown_if_nonfaulting.is_empty() {
+        encoder.tag("unknown-if-nonfaulting")?;
+        encode_mutations(encoder, &memory.unknown_if_nonfaulting)?;
+    }
+    Ok(())
 }
 
 fn encode_mutations(

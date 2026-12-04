@@ -394,6 +394,7 @@ pub(crate) fn admit_program_payload(
                         | AtomicRmw { w, .. }
                         | LoadExcl { w, .. }
                         | StoreExcl { w, .. }
+                        | StoreExclCond { w, .. }
                         | AtomicCmpxchg { w, .. }
                         | FpUnary { w, .. }
                         | FpUnaryEx { w, .. }

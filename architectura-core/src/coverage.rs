@@ -269,6 +269,7 @@ pub fn program_coverage_features(program: &SemProgramRef<'_>) -> ProgramCoverage
                     | MicroOpRef::AtomicRmw { .. }
                     | MicroOpRef::LoadExcl { .. }
                     | MicroOpRef::StoreExcl { .. }
+                    | MicroOpRef::StoreExclCond { .. }
                     | MicroOpRef::AtomicCmpxchg { .. }
                     | MicroOpRef::Fence { .. }
         | MicroOpRef::ClearReservation { .. }

@@ -18,6 +18,7 @@ use core::fmt;
 use crate::manifest::ArchManifest;
 use crate::operand::AddrSpace;
 use crate::ops::MemOrdering;
+use crate::register::{RegisterDesc, RegisterId, RegisterRole};
 use crate::types::Endian;
 
 #[cfg(feature = "serde")]
@@ -651,9 +652,8 @@ pub enum MemoryPrivilegePolicy {
     /// The architecture's ordinary permissions for the current guest context.
     Current,
     /// Apply the architecture's unprivileged-instruction rules. In AArch64
-    /// this requests EL0 permissions at EL1 (or EL2 with effective E2H/TGE=11)
-    /// when effective UAO=0, and current-EL permissions otherwise. This must
-    /// not be interpreted as unconditional EL0 access or ordinary host memory.
+    /// this uses EL0 permissions at EL1 unless UAO or effective NV/NV1 select
+    /// current-EL permissions, and at host EL2 unless UAO selects EL2.
     Unprivileged,
     /// Imported metadata did not retain the permission regime.
     #[default]
@@ -717,9 +717,9 @@ pub enum MemoryOrdering {
     AcquireLimitedRegion,
     /// Arm LORelease, with the same guest LORegion selection requirement.
     ReleaseLimitedRegion,
-    /// A limited-order load with acquisition suppressed (for example LDLAR
-    /// targeting XZR/WZR). The access and its faults still occur, and its
-    /// limited-order descriptor is retained without adding an acquire edge.
+    /// A limited-order load with acquisition suppressed by its source
+    /// contract. The access and its faults still occur, and its limited-order
+    /// descriptor is retained without adding an acquire edge.
     RelaxedLimitedRegion,
 }
 
@@ -1003,6 +1003,11 @@ pub struct MemoryEventDescriptor {
     pub compare_exchange_failure_ordering: CompareExchangeFailureOrdering,
 }
 
+#[cfg(feature = "serde")]
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 impl MemoryEventDescriptor {
     /// An imported event whose node-local facts have not yet been inspected.
     pub const fn new(kind: MemoryEventKind) -> Self {
@@ -1031,6 +1036,7 @@ impl MemoryEventDescriptor {
         self.compare_exchange_failure_ordering = ordering;
         self
     }
+
 }
 
 /// Runtime values attached to a concrete memory event.  Descriptor metadata
@@ -1257,6 +1263,73 @@ pub enum FenceCompletion {
     Custom(u16),
     #[default]
     Unknown,
+    /// A64 DSB has a separate maintenance scope and an XS completion policy.
+    Aarch64DataSynchronization {
+        maintenance: Aarch64DsbMaintenance,
+        xs: Aarch64DsbXs,
+    },
+}
+
+/// Scope for maintenance completion. Ordinary memory accesses use the
+/// observer scope and access class of the surrounding fence request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum Aarch64DsbMaintenance {
+    None,
+    NonShareable,
+    InnerShareable,
+    OuterShareable,
+}
+
+/// How A64 DSB selects which preceding accesses must complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum Aarch64DsbXs {
+    /// Ordinary DSB. Effective HCRX_EL2.FnXS can restrict the completion set.
+    ByHcrxEl2,
+    /// Explicit DSB nXS. This encoding requires FEAT_XS.
+    XsZero,
+}
+
+/// Guest state needed to resolve the XS policy of a DSB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Aarch64DsbState {
+    pub xs_implemented: bool,
+    /// Architectural exception level, EL0 through EL3.
+    pub current_el: u8,
+    /// Result of Arm's IsHCRXEL2Enabled() for this execution context.
+    pub hcrx_el2_enabled: bool,
+    pub hcrx_el2_fnxs: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Aarch64DsbCompletionSet {
+    All,
+    XsZero,
+    Undefined,
+}
+
+impl Aarch64DsbXs {
+    /// Resolve the completion set independently of the DSB ordering effects.
+    pub const fn resolve(self, state: Aarch64DsbState) -> Aarch64DsbCompletionSet {
+        use Aarch64DsbCompletionSet::{All, Undefined, XsZero};
+        match self {
+            Self::XsZero if !state.xs_implemented => Undefined,
+            Self::XsZero => XsZero,
+            Self::ByHcrxEl2
+                if state.xs_implemented
+                    && state.current_el <= 1
+                    && state.hcrx_el2_enabled
+                    && state.hcrx_el2_fnxs =>
+            {
+                XsZero
+            }
+            Self::ByHcrxEl2 => All,
+        }
+    }
 }
 
 /// Complete backend-neutral guest fence/barrier contract.  This deliberately
@@ -1433,6 +1506,64 @@ impl MemoryValidationReport {
     }
 }
 
+/// A member of one contiguous AArch64 structured-store instruction.
+///
+/// The request width gives the element width. Indices describe ascending
+/// virtual addresses and provide the complete footprint even if this access
+/// faults before the following members are issued. They do not specify
+/// single-copy atomic granularity or external observation order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct StructuredStoreMember {
+    pub index: u16,
+    pub count: u16,
+}
+
+/// Static portion of an AArch64 Advanced SIMD memory access descriptor.
+/// The guest resolves address translation, effective permissions and tag
+/// checking for each access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct Aarch64AsimdAccess {
+    /// The decoded form requests tag checking before runtime suppression.
+    pub tagchecked: bool,
+    /// The access is subject to PAN where the current regime enables it.
+    pub pan_applies: bool,
+    /// Byte offset from the original base for AddressIncrement of a
+    /// structured transfer. The event operand supplies the unchecked sum.
+    /// Absent in older serialized requests without increment provenance.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub structured_offset_bytes: Option<u8>,
+}
+
+/// AdvSIMD destination registers that become UNKNOWN on a synchronous Data
+/// Abort or Watchpoint from an element of this structured load (DDI 0487
+/// RTNVSL). Each element refers to the same complete list. The address and
+/// writeback registers are outside this list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct Aarch64StructuredLoadDestinations {
+    pub first: RegisterId,
+    pub count: u8,
+}
+
+impl Aarch64StructuredLoadDestinations {
+    /// Full V registers in instruction-list order, wrapping V31 to V0.
+    pub fn registers(self) -> impl Iterator<Item = RegisterDesc> {
+        let bank_start = self.first.cid & !31;
+        (0..self.count).map(move |index| {
+            let slot = (self.first.cid % 32 + u32::from(index)) % 32;
+            RegisterDesc::physical(bank_start + slot, self.first.arch, 128)
+        })
+    }
+
+    fn is_valid(self) -> bool {
+        (1..=4).contains(&self.count)
+            && self.first.offset == 0
+            && self.first.role == RegisterRole::Physical
+    }
+}
+
 /// Complete backend-neutral contract shared by guest-memory event kinds.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -1454,6 +1585,21 @@ pub struct MemoryAccessRequest {
     pub reservation: ReservationAction,
     #[cfg_attr(feature = "serde", serde(default))]
     pub privilege: MemoryPrivilegePolicy,
+    /// The explicit read still occurs, but it does not precede an AArch64
+    /// DMB LD or DSB LD for ordering purposes. Any write and implicit tag reads
+    /// of the event retain their own ordering rules.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+    pub aarch64_load_barrier_read_excluded: bool,
+    /// Identifies an explicit `LDNP` read. This identifies the affected
+    /// instruction, independently of the observer's ordering rules.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+    pub aarch64_non_temporal_pair_read: bool,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub structured_store_member: Option<StructuredStoreMember>,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub aarch64_structured_load_destinations: Option<Aarch64StructuredLoadDestinations>,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub aarch64_asimd_access: Option<Aarch64AsimdAccess>,
 }
 
 impl MemoryAccessRequest {
@@ -1483,6 +1629,11 @@ impl MemoryAccessRequest {
             atomicity: Atomicity::NonAtomic,
             reservation: ReservationAction::None,
             privilege: MemoryPrivilegePolicy::Current,
+            aarch64_load_barrier_read_excluded: false,
+            aarch64_non_temporal_pair_read: false,
+            structured_store_member: None,
+            aarch64_structured_load_destinations: None,
+            aarch64_asimd_access: None,
         }
     }
 
@@ -1511,6 +1662,11 @@ impl MemoryAccessRequest {
             atomicity: Atomicity::NonAtomic,
             reservation: ReservationAction::None,
             privilege: MemoryPrivilegePolicy::Unknown,
+            aarch64_load_barrier_read_excluded: false,
+            aarch64_non_temporal_pair_read: false,
+            structured_store_member: None,
+            aarch64_structured_load_destinations: None,
+            aarch64_asimd_access: None,
         }
     }
 
@@ -1545,6 +1701,33 @@ impl MemoryAccessRequest {
         }
         if self.data_width_bits == 0 {
             return Err(MemoryValidationError::ZeroDataWidth);
+        }
+        if let Some(member) = self.structured_store_member
+            && (member.index >= member.count
+                || !matches!(self.data_width_bits, 8 | 16 | 32 | 64)
+                || u32::from(member.count) * u32::from(self.data_width_bits) > 512
+                || self.address_width_bits != 64
+                || self.addressable_unit != AddressableUnitWidth::Bits(8))
+        {
+            return Err(MemoryValidationError::InvalidStructuredStoreMember);
+        }
+        if let Some(destinations) = self.aarch64_structured_load_destinations
+            && (!destinations.is_valid()
+                || !matches!(self.data_width_bits, 8 | 16 | 32 | 64)
+                || self.address_width_bits != 64
+                || self.addressable_unit != AddressableUnitWidth::Bits(8))
+        {
+            return Err(MemoryValidationError::InvalidStructuredLoadDestinations);
+        }
+        if let Some(access) = self.aarch64_asimd_access
+            && (self.address_width_bits != 64
+                || self.addressable_unit != AddressableUnitWidth::Bits(8)
+                || !matches!(self.data_width_bits, 8 | 16 | 32 | 64 | 128 | 256)
+                || access.structured_offset_bytes.is_some_and(|offset| {
+                    offset >= 64 || u16::from(offset) % (self.data_width_bits / 8) != 0
+                }))
+        {
+            return Err(MemoryValidationError::InvalidAarch64AsimdAccess);
         }
         if let AddressSpaceResolution::Resolved { name, .. } = &self.space_resolution {
             if name.is_empty() {
@@ -1682,6 +1865,23 @@ fn validate_request_for_event(
     event: Option<MemoryEventDescriptor>,
 ) -> Result<MemoryValidationReport, MemoryValidationError> {
     request.validate()?;
+    if request.aarch64_non_temporal_pair_read && kind != MemoryEventKind::Read {
+        return Err(MemoryValidationError::NonTemporalPairRequiresRead);
+    }
+    if request.structured_store_member.is_some() && kind != MemoryEventKind::Write {
+        return Err(MemoryValidationError::InvalidStructuredStoreMember);
+    }
+    if request.aarch64_structured_load_destinations.is_some() && kind != MemoryEventKind::Read {
+        return Err(MemoryValidationError::InvalidStructuredLoadDestinations);
+    }
+    if request.aarch64_asimd_access.is_some()
+        && !matches!(
+            kind,
+            MemoryEventKind::Read | MemoryEventKind::Write | MemoryEventKind::WriteProbe
+        )
+    {
+        return Err(MemoryValidationError::InvalidAarch64AsimdAccess);
+    }
 
     let mut completeness = MemoryContractCompleteness::complete();
     collect_unresolved_request_facts(request, kind, &mut completeness);
@@ -2094,6 +2294,10 @@ fn validate_event_binding(
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub enum MemoryValidationError {
+    NonTemporalPairRequiresRead,
+    InvalidStructuredStoreMember,
+    InvalidStructuredLoadDestinations,
+    InvalidAarch64AsimdAccess,
     ZeroAddressWidth,
     ZeroDataWidth,
     ResolvedAddressSpaceNameEmpty,
@@ -2203,6 +2407,16 @@ impl fmt::Display for MemoryValidationError {
         match self {
             Self::ZeroAddressWidth => f.write_str("memory address width must be non-zero"),
             Self::ZeroDataWidth => f.write_str("memory data width must be non-zero"),
+            Self::NonTemporalPairRequiresRead => {
+                f.write_str("the AArch64 non-temporal pair read annotation requires a read event")
+            }
+            Self::InvalidStructuredStoreMember => {
+                f.write_str("invalid AArch64 structured store footprint")
+            }
+            Self::InvalidStructuredLoadDestinations => {
+                f.write_str("invalid AArch64 structured load destinations")
+            }
+            Self::InvalidAarch64AsimdAccess => f.write_str("invalid AArch64 Advanced SIMD access"),
             Self::ResolvedAddressSpaceNameEmpty => {
                 f.write_str("resolved address-space name must be non-empty")
             }

@@ -14,7 +14,7 @@ use architectura_core::{
     ChoiceKind, ChoiceScope, CmpOp, ExactBitVec, FalseGuardEffect, FalseLoadValue, FaultClass,
     FaultKind, FaultTrigger, FenceRequest, GuardPolicy, MemoryAccessRequest, MemoryEventContract,
     MemoryEventKind, RegisterId, ResourceLimits, SemanticFidelity, TransferMask, TransferMaskUnit,
-    UnOp,
+    UnOp, MAX_EXACT_BITS,
 };
 
 use crate::symex::expr::ExprKind;
@@ -1780,22 +1780,30 @@ fn proof_partiality(terms: &[ProofTerm]) -> Result<Vec<bool>, ProofObligationErr
             ProofTermOp::Binary { op, left, right } => {
                 let operand_bits = final_term_bits(terms, left)
                     .expect("binary references were validated before coverage");
-                let operation_partial = binop_may_be_invalid(
-                    *op,
-                    proof_exact_constant(terms, left),
-                    proof_exact_constant(terms, right),
-                    operand_bits,
-                )
-                .map_err(|error| {
-                    invalid_term(term, format!("cannot derive definedness: {error}"))
-                })?;
+                let operation_partial = if operand_bits <= MAX_EXACT_BITS {
+                    binop_may_be_invalid(
+                        *op,
+                        proof_exact_constant(terms, left),
+                        proof_exact_constant(terms, right),
+                        operand_bits,
+                    )
+                    .map_err(|error| {
+                        invalid_term(term, format!("cannot derive definedness: {error}"))
+                    })?
+                } else {
+                    wide_binary_may_be_invalid(terms, *op, right, operand_bits)
+                };
                 inherited(left) || inherited(right) || operation_partial
             }
             ProofTermOp::Unary { op, value } => {
-                inherited(value)
-                    || unop_may_be_invalid(*op, term.bits).map_err(|error| {
+                let operation_partial = if term.bits <= MAX_EXACT_BITS {
+                    unop_may_be_invalid(*op, term.bits).map_err(|error| {
                         invalid_term(term, format!("cannot derive definedness: {error}"))
                     })?
+                } else {
+                    matches!(op, UnOp::Bswap) && !term.bits.is_multiple_of(8)
+                };
+                inherited(value) || operation_partial
             }
             ProofTermOp::Compare { left, right, .. } => inherited(left) || inherited(right),
             ProofTermOp::ZeroExtend { value }
@@ -1813,6 +1821,27 @@ fn proof_partiality(terms: &[ProofTerm]) -> Result<Vec<bool>, ProofObligationErr
         may_be_invalid.push(partial);
     }
     Ok(may_be_invalid)
+}
+
+fn wide_binary_may_be_invalid(
+    terms: &[ProofTerm],
+    op: BinOp,
+    right: &ProofTermName,
+    bits: u16,
+) -> bool {
+    match op {
+        BinOp::Shl | BinOp::LShr | BinOp::AShr | BinOp::Rol | BinOp::Ror => {
+            let Some(ProofTermOp::Constant { limbs }) =
+                final_term(terms, right).map(|term| &term.op)
+            else {
+                return true;
+            };
+            limbs[0] >= u64::from(bits) || limbs[1..].iter().any(|limb| *limb != 0)
+        }
+        // Keep imported wide division conservative. The shadow has no wide division lowering.
+        BinOp::UDiv | BinOp::URem | BinOp::SDiv | BinOp::SRem => true,
+        _ => false,
+    }
 }
 
 pub(crate) fn proof_term_is_potentially_invalid(
@@ -2043,6 +2072,10 @@ fn validate_term(
                 | BinOp::AShr
                 | BinOp::Rol
                 | BinOp::Ror
+                | BinOp::SMin
+                | BinOp::SMax
+                | BinOp::UMin
+                | BinOp::UMax
                 | BinOp::AddSatS
                 | BinOp::AddSatU
                 | BinOp::SubSatS
@@ -2353,7 +2386,9 @@ fn validate_event(terms: &[ProofTerm], event: &ProofExecutionEvent) -> Result<()
             if !mutation
                 && matches!(
                     event.visibility,
-                    EventVisibility::RolledBack | EventVisibility::OptionallyVisible
+                    EventVisibility::RolledBack
+                        | EventVisibility::OptionallyVisible
+                        | EventVisibility::UnknownIfNonFaulting
                 )
             {
                 return Err("non-mutation event has mutation visibility".to_owned());

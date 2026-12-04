@@ -119,14 +119,14 @@ opaque intrinsic zt_byte_store {
 
 opaque intrinsic lane_acquire_load {
     identity: "aarch64.decoder_extension.memory.load";
-    revision: 0;
+    revision: 1;
     reason: external_environment;
     inputs: ();
     outputs: ();
     registers: ();
     memory: events {
         event read {
-            address: none;
+            address: input(1);
             data: ();
             result: output(0);
             address_space: data;
@@ -136,7 +136,7 @@ opaque intrinsic lane_acquire_load {
             class: normal_data;
             volatility: non_volatile;
             ordering: acquire_per_location;
-            atomicity: non_atomic;
+            atomicity: guest_defined(1, 1346437124);
             may_fault: may_fault;
         }
     };
@@ -157,14 +157,14 @@ opaque intrinsic lane_acquire_load {
 
 opaque intrinsic lane_release_store {
     identity: "aarch64.decoder_extension.memory.store";
-    revision: 0;
+    revision: 1;
     reason: external_environment;
     inputs: ();
     outputs: ();
     registers: ();
     memory: events {
         event write {
-            address: none;
+            address: input(1);
             data: (input(3));
             result: none;
             address_space: data;
@@ -174,7 +174,7 @@ opaque intrinsic lane_release_store {
             class: normal_data;
             volatility: non_volatile;
             ordering: release;
-            atomicity: non_atomic;
+            atomicity: guest_defined(1, 1346437124);
             may_fault: may_fault;
         }
     };

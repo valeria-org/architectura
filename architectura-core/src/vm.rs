@@ -317,6 +317,11 @@ pub enum BuildPred {
         op: u8,
         id: RegisterId,
     },
+    /// The decoded memory operand uses this architectural base register.
+    MemoryBaseIs {
+        op: u8,
+        id: RegisterId,
+    },
     /// Operand names a register in `[first.cid, first.cid + count)` with the
     /// same architecture, role, and slice offset. Width aliases are ignored.
     OperandRegisterInRange {
@@ -1258,6 +1263,16 @@ pub enum MicroOpRef<'a> {
         dst: Slot,
         addr: Slot,
         src: Slot,
+        w: ImmExprRef<'a>,
+        event: AtomicEventSpec,
+    },
+    /// A guarded store-exclusive. A false predicate leaves the reservation
+    /// intact, suppresses memory effects and faults, and produces failure.
+    StoreExclCond {
+        dst: Slot,
+        addr: Slot,
+        src: Slot,
+        cond: Slot,
         w: ImmExprRef<'a>,
         event: AtomicEventSpec,
     },
@@ -3034,6 +3049,11 @@ pub(crate) fn leaf_slots<'a>(op: &MicroOpRef<'a>, insn: &dyn InsnView) -> LeafSl
             defs.push(dst);
             uses.extend_from_slice(&[addr, src]);
         }
+        MicroOpRef::StoreExclCond { dst, addr, src, cond, .. } => {
+            effect = LeafEffect::Root;
+            defs.push(dst);
+            uses.extend_from_slice(&[addr, src, cond]);
+        }
         MicroOpRef::AtomicCmpxchg {
             old,
             ok,
@@ -3375,9 +3395,7 @@ fn prepare_program<E: IrEmitter>(
             );
         }
     }
-    if report.requires_atomic_contracts {
-        ctx.emitter.preflight_atomic_contract()?;
-    }
+    preflight_atomics(&report, ctx.emitter)?;
     if report.requires_fence_contracts {
         ctx.emitter.preflight_fence_contract()?;
     }
@@ -3522,6 +3540,22 @@ pub(crate) fn preflight_requirements<E: IrEmitter>(
     Ok(())
 }
 
+pub(crate) fn preflight_atomics<E: IrEmitter>(
+    report: &crate::VerifyReport,
+    emitter: &E,
+) -> Result<(), crate::BackendCapabilityError> {
+    if report.requires_general_atomics {
+        emitter.preflight_atomic_contract()?;
+    }
+    if report.requires_unprivileged_atomics {
+        emitter.preflight_unprivileged_atomic_contract()?;
+    }
+    if report.requires_unprivileged_exclusives {
+        emitter.preflight_unprivileged_exclusive_contract()?;
+    }
+    Ok(())
+}
+
 /// Validate and execute a static repeat body or latch while extending the
 /// parent instruction terminal's semantic provenance path.
 ///
@@ -3566,9 +3600,7 @@ pub fn run_repeat_program_with_limits<E: IrEmitter>(
             );
         }
     }
-    if report.requires_atomic_contracts {
-        ctx.emitter.preflight_atomic_contract()?;
-    }
+    preflight_atomics(&report, ctx.emitter)?;
     if report.requires_fence_contracts {
         ctx.emitter.preflight_fence_contract()?;
     }
@@ -4510,6 +4542,7 @@ fn exec_indexed<'p, E: IrEmitter, H: RuntimeHooks<'p, E>>(
             } => {
                 let bits = width(w, insn, env);
                 let mut request = contract.request(ctx, bits).conventional_guarded_load();
+                request.aarch64_non_temporal_pair_read = insn.aarch64_non_temporal_pair_read();
                 let addr = unsegmented_slot_address(ctx, env, addr, &mut request);
                 let cond = env.get(cond);
                 let v = ctx.emitter.load_cond(addr, cond, request);
@@ -4535,6 +4568,7 @@ fn exec_indexed<'p, E: IrEmitter, H: RuntimeHooks<'p, E>>(
             } => {
                 let bits = width(w, insn, env);
                 let mut request = contract.request(ctx, bits);
+                request.aarch64_non_temporal_pair_read = insn.aarch64_non_temporal_pair_read();
                 let addr = request_address(ctx, env, addr, &mut request, SegmentAccess::Read, None);
                 let v = ctx.emitter.load(addr, request);
                 env.set(dst, v, bits);
@@ -5069,6 +5103,27 @@ fn exec_indexed<'p, E: IrEmitter, H: RuntimeHooks<'p, E>>(
                         ),
                 );
                 let ok = ctx.emitter.store_exclusive(addr, src, contract);
+                env.set(dst, ok, 1);
+            }
+            MicroOpRef::StoreExclCond { dst, addr, src, cond, w, event } => {
+                let bits = width(w, insn, env);
+                let condition = env.get(cond);
+                let address = if ctx.segmentation_active() {
+                    segmented_slot_address(ctx, env, addr, bits, SegmentAccess::Write, Some(condition.clone()))
+                } else {
+                    atomic_address(ctx, env, addr, bits, SegmentAccess::Write)
+                };
+                let descriptor = MemoryEventDescriptor::new(MemoryEventKind::StoreExclusive)
+                    .with_false_status(crate::FalseStatusValue::NotApplicable)
+                    .with_compare_exchange_failure_ordering(CompareExchangeFailureOrdering::NotApplicable);
+                let original = atomic_event_contract(ctx, insn, bits, event, descriptor);
+                let (request, descriptor, _) = original.into_parts();
+                let contract = MemoryEventContract::new(
+                    request.conventional_guarded_store(),
+                    descriptor.with_false_status(crate::FalseStatusValue::Failure),
+                    MemoryEventInputs { predicate: Some(condition), ..MemoryEventInputs::none() },
+                ).expect("verified guarded store-exclusive contract must be valid");
+                let ok = ctx.emitter.store_exclusive(address, env.get(src), contract);
                 env.set(dst, ok, 1);
             }
             MicroOpRef::AtomicCmpxchg {
@@ -5863,6 +5918,7 @@ fn semantic_operand_site(op: MicroOpRef<'_>) -> Option<SemanticOperandSite> {
         MicroOpRef::AtomicRmw { event, .. }
         | MicroOpRef::LoadExcl { event, .. }
         | MicroOpRef::StoreExcl { event, .. }
+        | MicroOpRef::StoreExclCond { event, .. }
         | MicroOpRef::AtomicCmpxchg { event, .. } => {
             (event.memory_operand, SemanticOperandRole::MemoryData)
         }
@@ -6015,6 +6071,10 @@ fn atomic_event_contract<E: IrEmitter>(
     request.atomicity = Atomicity::Atomic(event.access);
     request.reservation = event.reservation;
     request.privilege = event.privilege;
+    request.aarch64_load_barrier_read_excluded = matches!(
+        descriptor.kind,
+        crate::MemoryEventKind::ReadModifyWrite | crate::MemoryEventKind::CompareExchange
+    ) && insn.aarch64_load_barrier_read_excluded();
     MemoryEventContract::new(request, descriptor, MemoryEventInputs::none())
         .expect("verified atomic event contract must be valid")
 }
@@ -6925,6 +6985,10 @@ fn build_pred(pred: BuildPred, insn: &dyn InsnView, env: &Env<impl Clone>) -> bo
         BuildPred::OperandRegisterIs { op, id } => {
             matches!(insn.operand(op as usize), OperandView::Register(register) if register.id == id)
         }
+        BuildPred::MemoryBaseIs { op, id } => {
+            matches!(insn.operand(op as usize), OperandView::Memory(memory)
+                if memory.base.is_some_and(|base| base.id == id))
+        }
         BuildPred::OperandRegisterInRange { op, first, count } => {
             crate::operand::register_in_range(insn.operand(op as usize), first, count)
         }
@@ -7114,6 +7178,9 @@ fn structured_effective_address<E: IrEmitter>(
 
 /// Apply pre/post-index writeback for a structured load/store's memory operand.
 fn structured_writeback<E: IrEmitter>(ctx: &mut LiftCtx<E>, insn: &dyn InsnView, i: u8) {
+    if insn.structured_writeback_in_program() {
+        return;
+    }
     ctx.emitter
         .push_semantic_site_refinement(structured_refinement(
             i,
@@ -7133,20 +7200,46 @@ fn structured_memory_request<E: IrEmitter>(
     data_bits: u16,
 ) -> crate::MemoryAccessRequest {
     match insn.operand(memory_operand) {
-        OperandView::Memory(memory) => ctx.memory_request(&memory, data_bits),
+        OperandView::Memory(memory) => {
+            let mut request = ctx.memory_request(&memory, data_bits);
+            if ctx.arch.id == crate::Architecture::ARM64 {
+                let uses_sp = memory.base.is_some_and(|base| {
+                    base.id == ctx.arch.register_file.stack_pointer.id
+                });
+                request.aarch64_asimd_access = Some(crate::Aarch64AsimdAccess {
+                    tagchecked: memory.writeback != crate::Writeback::None || !uses_sp,
+                    pan_applies: true,
+                    structured_offset_bytes: None,
+                });
+            }
+            request
+        }
         _ => unreachable!("verified structured access operand must be memory"),
     }
 }
 
-/// The memory offset (in elements) of element `s` of register `r` in a structured
-/// access of `n` registers with `lanes` lanes: interleaved forms (`LD2`–`LD4`)
-/// place element `s` of every register adjacently (`s*n + r`); `LD1` stores each
-/// register consecutively (`r*lanes + s`).
-fn struct_index(interleave: bool, s: u64, r: u64, n: u64, lanes: u64) -> u64 {
+fn structured_member_request(
+    request: &crate::MemoryAccessRequest,
+    offset_bytes: u64,
+) -> crate::MemoryAccessRequest {
+    let mut member = request.clone();
+    if let Some(access) = member.aarch64_asimd_access.as_mut() {
+        access.structured_offset_bytes = Some(offset_bytes as u8);
+    }
+    member
+}
+
+/// Decode an ascending memory element index into its register and lane.
+fn structured_element(
+    index: usize,
+    registers: usize,
+    lanes: usize,
+    interleave: bool,
+) -> (usize, u32) {
     if interleave {
-        s * n + r
+        (index % registers, (index / registers) as u32)
     } else {
-        r * lanes + s
+        (index / lanes, (index % lanes) as u32)
     }
 }
 
@@ -7165,12 +7258,24 @@ fn structured_load<E: IrEmitter>(
     if regs.is_empty() {
         return;
     }
+    let indexed_lane = insn.operand_lane(list as usize);
+    let (eb, lanes) = indexed_lane
+        .map(|(bits, _)| (bits, 1))
+        .unwrap_or_else(|| insn.vector_shape().unwrap_or((8, 8)));
+    let ebytes = u64::from((eb / 8).max(1));
+    let base = structured_effective_address(ctx, insn, mem);
+    let mut request = structured_memory_request(ctx, insn, mem as usize, eb);
+    if ctx.arch.id == crate::Architecture::ARM64 {
+        request.aarch64_structured_load_destinations =
+            Some(crate::Aarch64StructuredLoadDestinations {
+                first: regs[0].id,
+                count: regs.len() as u8,
+            });
+    }
+
     // Single-structure form `{Vt.<T>}[i]`: one element per register into lane `i`,
     // preserving the register's other lanes (a read-modify-insert).
-    if let Some((eb, lane)) = insn.operand_lane(list as usize) {
-        let ebytes = (eb / 8).max(1) as u64;
-        let base = structured_effective_address(ctx, insn, mem);
-        let request = structured_memory_request(ctx, insn, mem as usize, eb);
+    if let Some((_, lane)) = indexed_lane {
         for (r, reg) in regs.iter().enumerate() {
             let addr = ctx.emitter.with_semantic_site_refinement(
                 structured_refinement(mem, SemanticOperandRole::Address, Some(lane)),
@@ -7181,7 +7286,7 @@ fn structured_load<E: IrEmitter>(
             );
             let elem = ctx.emitter.with_semantic_site_refinement(
                 structured_refinement(mem, SemanticOperandRole::MemoryData, Some(lane)),
-                |emitter| emitter.load(addr, request.clone()),
+                |emitter| emitter.load(addr, structured_member_request(&request, r as u64 * ebytes)),
             );
             let cur = ctx.emitter.with_semantic_site_refinement(
                 structured_refinement(list, SemanticOperandRole::Read, Some(lane)),
@@ -7198,14 +7303,10 @@ fn structured_load<E: IrEmitter>(
         structured_writeback(ctx, insn, mem);
         return;
     }
-    let (eb, lanes) = insn.vector_shape().unwrap_or((8, 8));
-    let n = regs.len() as u64;
-    let ebytes = (eb / 8).max(1) as u64;
-    let base = structured_effective_address(ctx, insn, mem);
-    let request = structured_memory_request(ctx, insn, mem as usize, eb);
-    for (r, reg) in regs.iter().enumerate() {
-        let total = reg.bits.max(eb.saturating_mul(lanes));
-        if replicate {
+    let written_bits = eb.saturating_mul(lanes);
+    if replicate {
+        for (r, reg) in regs.iter().enumerate() {
+            let total = reg.bits.max(written_bits);
             let addr = ctx.emitter.with_semantic_site_refinement(
                 structured_refinement(mem, SemanticOperandRole::Address, None),
                 |emitter| {
@@ -7215,7 +7316,7 @@ fn structured_load<E: IrEmitter>(
             );
             let elem = ctx.emitter.with_semantic_site_refinement(
                 structured_refinement(mem, SemanticOperandRole::MemoryData, None),
-                |emitter| emitter.load(addr, request.clone()),
+                |emitter| emitter.load(addr, structured_member_request(&request, r as u64 * ebytes)),
             );
             ctx.emitter.with_semantic_site_refinement(
                 structured_refinement(list, SemanticOperandRole::Write, None),
@@ -7223,7 +7324,7 @@ fn structured_load<E: IrEmitter>(
                     let value = emitter.broadcast(elem, eb, lanes);
                     // As in the non-replicating form below, a 64-bit (Q=0)
                     // arrangement clears the rest of the physical register.
-                    let value = if eb.saturating_mul(lanes) < total {
+                    let value = if written_bits < total {
                         emitter.zext(value, total)
                     } else {
                         value
@@ -7231,41 +7332,52 @@ fn structured_load<E: IrEmitter>(
                     emitter.write_reg(*reg, value);
                 },
             );
-        } else {
-            let mut acc = ctx.emitter.with_semantic_site_refinement(
-                structured_refinement(list, SemanticOperandRole::Write, None),
-                |emitter| emitter.imm(0, total),
+        }
+    } else {
+        let mut values = regs
+            .iter()
+            .map(|reg| {
+                let total = reg.bits.max(written_bits);
+                ctx.emitter.with_semantic_site_refinement(
+                    structured_refinement(list, SemanticOperandRole::Write, None),
+                    |emitter| emitter.imm(0, total),
+                )
+            })
+            .collect::<SmallVec<[E::Value; 4]>>();
+        for index in 0..regs.len() * usize::from(lanes) {
+            let (r, lane) = structured_element(index, regs.len(), usize::from(lanes), interleave);
+            let total = regs[r].bits.max(written_bits);
+            let addr = ctx.emitter.with_semantic_site_refinement(
+                structured_refinement(mem, SemanticOperandRole::Address, Some(lane)),
+                |emitter| {
+                    let off = emitter.imm(index as u64 * ebytes, abits);
+                    emitter.binop(BinOp::Add, base.clone(), off, abits)
+                },
             );
-            for s in 0..lanes as u64 {
-                let lane = s as u32;
-                let mem_index = struct_index(interleave, s, r as u64, n, lanes as u64);
-                let addr = ctx.emitter.with_semantic_site_refinement(
-                    structured_refinement(mem, SemanticOperandRole::Address, Some(lane)),
-                    |emitter| {
-                        let off = emitter.imm(mem_index * ebytes, abits);
-                        emitter.binop(BinOp::Add, base.clone(), off, abits)
-                    },
-                );
-                let elem = ctx.emitter.with_semantic_site_refinement(
-                    structured_refinement(mem, SemanticOperandRole::MemoryData, Some(lane)),
-                    |emitter| emitter.load(addr, request.clone()),
-                );
-                acc = ctx.emitter.with_semantic_site_refinement(
-                    structured_refinement(list, SemanticOperandRole::Write, Some(lane)),
-                    |emitter| emitter.insert_element(acc, elem, lane, total),
-                );
-            }
+            let elem = ctx.emitter.with_semantic_site_refinement(
+                structured_refinement(mem, SemanticOperandRole::MemoryData, Some(lane)),
+                |emitter| {
+                    emitter.load(addr, structured_member_request(&request, index as u64 * ebytes))
+                },
+            );
+            values[r] = ctx.emitter.with_semantic_site_refinement(
+                structured_refinement(list, SemanticOperandRole::Write, Some(lane)),
+                |emitter| emitter.insert_element(values[r].clone(), elem, lane, total),
+            );
+        }
+        for (reg, value) in regs.iter().zip(values) {
             ctx.emitter.with_semantic_site_refinement(
                 structured_refinement(list, SemanticOperandRole::Write, None),
-                |emitter| emitter.write_reg(*reg, acc),
+                |emitter| emitter.write_reg(*reg, value),
             );
         }
     }
     structured_writeback(ctx, insn, mem);
 }
 
-/// Interpret NEON `ST1`–`ST4`: the inverse of [`structured_load`] — extract each
-/// register's lanes and store them (interleaving per `interleave`).
+/// Interpret NEON `ST1`–`ST4` in the address order of the Arm pseudocode.
+/// The transaction model describes exceptional visibility independently of
+/// this order, which a sequential executor uses to issue the accesses.
 fn structured_store<E: IrEmitter>(
     ctx: &mut LiftCtx<E>,
     insn: &dyn InsnView,
@@ -7278,63 +7390,53 @@ fn structured_store<E: IrEmitter>(
     if regs.is_empty() {
         return;
     }
-    // Single-structure form `{Vt.<T>}[i]`: store lane `i` of each register.
-    if let Some((eb, lane)) = insn.operand_lane(list as usize) {
-        let ebytes = (eb / 8).max(1) as u64;
-        let base = structured_effective_address(ctx, insn, mem);
-        let request = structured_memory_request(ctx, insn, mem as usize, eb);
-        for (r, reg) in regs.iter().enumerate() {
-            let addr = ctx.emitter.with_semantic_site_refinement(
-                structured_refinement(mem, SemanticOperandRole::Address, Some(lane)),
-                |emitter| {
-                    let off = emitter.imm((r as u64) * ebytes, abits);
-                    emitter.binop(BinOp::Add, base.clone(), off, abits)
-                },
-            );
-            let elem = ctx.emitter.with_semantic_site_refinement(
-                structured_refinement(list, SemanticOperandRole::Read, Some(lane)),
-                |emitter| {
-                    let value = emitter.reg(*reg);
-                    emitter.extract_element(value, lane, eb)
-                },
-            );
-            ctx.emitter.with_semantic_site_refinement(
-                structured_refinement(mem, SemanticOperandRole::MemoryData, Some(lane)),
-                |emitter| emitter.store(addr, elem, request.clone()),
-            );
-        }
-        structured_writeback(ctx, insn, mem);
-        return;
-    }
-    let (eb, lanes) = insn.vector_shape().unwrap_or((8, 8));
-    let n = regs.len() as u64;
-    let ebytes = (eb / 8).max(1) as u64;
+    let indexed_lane = insn.operand_lane(list as usize);
+    let (eb, lanes) = indexed_lane
+        .map(|(bits, _)| (bits, 1))
+        .unwrap_or_else(|| insn.vector_shape().unwrap_or((8, 8)));
+    let ebytes = u64::from((eb / 8).max(1));
     let base = structured_effective_address(ctx, insn, mem);
     let request = structured_memory_request(ctx, insn, mem as usize, eb);
-    for (r, reg) in regs.iter().enumerate() {
-        let value = ctx.emitter.with_semantic_site_refinement(
-            structured_refinement(list, SemanticOperandRole::Read, None),
-            |emitter| emitter.reg(*reg),
-        );
-        for s in 0..lanes as u64 {
-            let lane = s as u32;
-            let mem_index = struct_index(interleave, s, r as u64, n, lanes as u64);
-            let addr = ctx.emitter.with_semantic_site_refinement(
-                structured_refinement(mem, SemanticOperandRole::Address, Some(lane)),
-                |emitter| {
-                    let off = emitter.imm(mem_index * ebytes, abits);
-                    emitter.binop(BinOp::Add, base.clone(), off, abits)
-                },
-            );
-            let elem = ctx.emitter.with_semantic_site_refinement(
-                structured_refinement(list, SemanticOperandRole::Read, Some(lane)),
-                |emitter| emitter.extract_element(value.clone(), lane, eb),
-            );
+    let values = regs
+        .iter()
+        .map(|reg| {
             ctx.emitter.with_semantic_site_refinement(
-                structured_refinement(mem, SemanticOperandRole::MemoryData, Some(lane)),
-                |emitter| emitter.store(addr, elem, request.clone()),
-            );
+                structured_refinement(
+                    list,
+                    SemanticOperandRole::Read,
+                    indexed_lane.map(|(_, lane)| lane),
+                ),
+                |emitter| emitter.reg(*reg),
+            )
+        })
+        .collect::<SmallVec<[E::Value; 4]>>();
+    let lanes = usize::from(lanes);
+    let count = values.len() * lanes;
+    for index in 0..count {
+        let (r, lane) = structured_element(index, values.len(), lanes, interleave);
+        let lane = indexed_lane.map_or(lane, |(_, lane)| lane);
+        let addr = ctx.emitter.with_semantic_site_refinement(
+            structured_refinement(mem, SemanticOperandRole::Address, Some(lane)),
+            |emitter| {
+                let off = emitter.imm(index as u64 * ebytes, abits);
+                emitter.binop(BinOp::Add, base.clone(), off, abits)
+            },
+        );
+        let elem = ctx.emitter.with_semantic_site_refinement(
+            structured_refinement(list, SemanticOperandRole::Read, Some(lane)),
+            |emitter| emitter.extract_element(values[r].clone(), lane, eb),
+        );
+        let mut member_request = structured_member_request(&request, index as u64 * ebytes);
+        if ctx.arch.id == crate::Architecture::ARM64 {
+            member_request.structured_store_member = Some(crate::StructuredStoreMember {
+                index: index as u16,
+                count: count as u16,
+            });
         }
+        ctx.emitter.with_semantic_site_refinement(
+            structured_refinement(mem, SemanticOperandRole::MemoryData, Some(lane)),
+            |emitter| emitter.store(addr, elem, member_request),
+        );
     }
     structured_writeback(ctx, insn, mem);
 }

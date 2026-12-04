@@ -63,10 +63,10 @@ impl NoRegionEnvironment {
     ) -> Result<MemoryAccessRequest, EnvironmentError> {
         assert_eq!(request.privilege, MemoryPrivilegePolicy::Current);
         assert!(request.ordering.is_limited_region());
-        assert!(matches!(
-            request.atomicity,
-            architectura_core::Atomicity::Atomic(_)
-        ));
+        assert_eq!(request.atomicity, architectura_core::Atomicity::GuestDefined {
+            policy: architectura::arm64::pair_memory::GPR_ORDERED,
+            group: None,
+        });
         self.requests.push(request.clone());
         if self.fault {
             return Err(EnvironmentError::architectural_memory_fault(
@@ -108,6 +108,13 @@ impl RegisterEnvironment for NoRegionEnvironment {
     }
 }
 impl MemoryEnvironment for NoRegionEnvironment {
+    fn preflight_guest_atomicity(
+        &self,
+        policy: architectura_core::GuestAtomicityPolicy,
+    ) -> Result<(), EnvironmentError> {
+        self.concrete.preflight_guest_atomicity(policy)
+    }
+
     fn load_memory(
         &mut self,
         address: &BitVector,
@@ -287,8 +294,6 @@ fn limited_order_transfers_preserve_values_aliases_zero_registers_and_contracts(
                         env.requests[0].ordering,
                         if !load {
                             architectura_core::MemoryOrdering::ReleaseLimitedRegion
-                        } else if rd == regmap::XZR {
-                            architectura_core::MemoryOrdering::RelaxedLimitedRegion
                         } else {
                             architectura_core::MemoryOrdering::AcquireLimitedRegion
                         }
@@ -381,8 +386,11 @@ fn limited_order_faults_precede_register_or_memory_commits_even_for_zr() {
 }
 
 #[test]
-fn plain_storage_rejects_loregion_contracts_even_with_atomic_opt_in() {
-    for &(name, transfer, width, _, _) in FORMS {
+fn plain_storage_preserves_loregion_ordering_in_the_execution_trace() {
+    use architectura::reference::ExecutionEvent;
+    use architectura_core::MemoryOrdering;
+
+    for &(name, transfer, width, _, load) in FORMS {
         for rd in [0, regmap::XZR] {
             for atomic in [false, true] {
                 let (_, insn) = setup(transfer, width, rd, 1, 0, 0x1234);
@@ -399,15 +407,14 @@ fn plain_storage_rejects_loregion_contracts_even_with_atomic_opt_in() {
                     .initialize_memory_bytes(AddrSpace::Data, &bits(0x4000), &[0x55; 8])
                     .unwrap();
                 let execution = run(&mut concrete, name, &insn);
-                assert!(
-                    execution.completion.is_err(),
-                    "{name}: {:?}",
-                    execution.completion
-                );
-                assert!(format!("{:?}", execution.completion).contains("limited-region ordering"));
-                assert!(execution.outcome.state_delta.registers.is_empty());
-                assert!(execution.outcome.state_delta.memory.is_empty());
-                assert_eq!(concrete.register(reg(0, 64)), Some(&bits(0x1234)));
+                assert!(matches!(execution.completion, Ok(ReferenceCompletion::Control(_))));
+                let request = execution.outcome.events.iter().find_map(|event| match event {
+                    ExecutionEvent::MemoryLoad { request, .. } |
+                    ExecutionEvent::MemoryStoreProgress { request, .. } => Some(request),
+                    _ => None,
+                }).unwrap();
+                assert_eq!(request.ordering, if load { MemoryOrdering::AcquireLimitedRegion }
+                    else { MemoryOrdering::ReleaseLimitedRegion });
             }
         }
     }

@@ -29,14 +29,16 @@ pub struct MemoryMutation {
 /// mutations from the complete checkpoint segment, excluding the faulting
 /// mutation itself. The list imposes neither an execution-order nor prefix
 /// requirement. `rolled_back` is an ordered suffix guaranteed not to be visible.
-/// The three sets are deliberately distinct so a consumer cannot collapse an
-/// architecture-selected subset to one concrete memory state.
+/// `unknown_if_nonfaulting` describes footprints, whose individual
+/// nonfaulting single-copy atomic units may have arbitrary values. It includes
+/// the faulting logical store when other units of that store might complete.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct ExceptionalMemoryState {
     pub checkpoint: Option<MemoryEffectSite>,
     pub progress: ProgressModel,
     pub known_visible: Vec<MemoryMutation>,
     pub optionally_visible: Vec<MemoryMutation>,
+    pub unknown_if_nonfaulting: Vec<MemoryMutation>,
     pub rolled_back: Vec<MemoryMutation>,
 }
 
@@ -52,7 +54,7 @@ impl Function {
                 .iter()
                 .map(|edge| edge.site)
                 .collect();
-            let permitted_candidates = permitted_subset_candidates(block_id, block, &requested);
+            let candidates = exceptional_candidates(block_id, block, &requested);
             let mut active_region = None;
             let mut checkpoint = None;
             let mut pending = Vec::new();
@@ -71,19 +73,17 @@ impl Function {
                         event: node_id,
                     };
                     if requested.contains(&site) {
-                        let (known_visible, optionally_visible, rolled_back) = classify_pending(
+                        let effects = classify_pending(
                             fragment.transaction,
                             &pending,
-                            permitted_candidates.get(&site).map(Vec::as_slice),
+                            candidates.get(&site).map(Vec::as_slice),
                         );
                         states.insert(
                             site,
                             ExceptionalMemoryState {
                                 checkpoint,
                                 progress: fragment.progress,
-                                known_visible,
-                                optionally_visible,
-                                rolled_back,
+                                ..effects
                             },
                         );
                     }
@@ -100,19 +100,17 @@ impl Function {
                     event: EventId::TERMINAL,
                 };
                 if requested.contains(&terminal) {
-                    let (known_visible, optionally_visible, rolled_back) = classify_pending(
+                    let effects = classify_pending(
                         fragment.transaction,
                         &pending,
-                        permitted_candidates.get(&terminal).map(Vec::as_slice),
+                        candidates.get(&terminal).map(Vec::as_slice),
                     );
                     states.insert(
                         terminal,
                         ExceptionalMemoryState {
                             checkpoint,
                             progress: fragment.progress,
-                            known_visible,
-                            optionally_visible,
-                            rolled_back,
+                            ..effects
                         },
                     );
                 }
@@ -125,42 +123,49 @@ impl Function {
 fn classify_pending(
     transaction: TransactionModel,
     pending: &[MemoryMutation],
-    permitted_candidates: Option<&[MemoryMutation]>,
-) -> (
-    Vec<MemoryMutation>,
-    Vec<MemoryMutation>,
-    Vec<MemoryMutation>,
-) {
+    candidates: Option<&[MemoryMutation]>,
+) -> ExceptionalMemoryState {
+    let mut effects = ExceptionalMemoryState::default();
     match transaction {
-        TransactionModel::Restartable => (Vec::new(), Vec::new(), pending.to_vec()),
-        TransactionModel::Progressive => (pending.to_vec(), Vec::new(), Vec::new()),
-        TransactionModel::PermittedMemorySubset => (
-            Vec::new(),
-            permitted_candidates
-                .expect("every permitted-subset exceptional site has a candidate relation")
-                .to_vec(),
-            Vec::new(),
-        ),
+        TransactionModel::Restartable => effects.rolled_back = pending.to_vec(),
+        TransactionModel::Progressive => effects.known_visible = pending.to_vec(),
+        TransactionModel::PermittedMemorySubset => {
+            effects.optionally_visible = candidates.unwrap_or_default().to_vec();
+        }
+        TransactionModel::Aarch64StructuredStore => {
+            effects.unknown_if_nonfaulting = candidates.unwrap_or_default().to_vec();
+        }
     }
+    effects
 }
 
-fn permitted_subset_candidates(
+fn structured_store(node: &Node) -> bool {
+    matches!(node, Node::Store { request, .. } if request.structured_store_member.is_some())
+}
+
+fn exceptional_candidates(
     block_id: crate::ir::BlockId,
     block: &crate::ir::BasicBlock,
     requested: &std::collections::BTreeSet<ExceptionalSite>,
 ) -> BTreeMap<ExceptionalSite, Vec<MemoryMutation>> {
     fn finish_segment(
-        faults: &mut Vec<ExceptionalSite>,
-        mutations: &mut Vec<MemoryMutation>,
+        faults: &mut Vec<(ExceptionalSite, TransactionModel)>,
+        mutations: &mut Vec<(MemoryMutation, bool)>,
         result: &mut BTreeMap<ExceptionalSite, Vec<MemoryMutation>>,
     ) {
-        for fault in faults.drain(..) {
+        for (fault, transaction) in faults.drain(..) {
             result.insert(
                 fault,
                 mutations
                     .iter()
-                    .copied()
-                    .filter(|mutation| mutation.site != fault)
+                    .filter_map(|(mutation, structured)| {
+                        let eligible = if transaction == TransactionModel::Aarch64StructuredStore {
+                            *structured
+                        } else {
+                            mutation.site != fault
+                        };
+                        eligible.then_some(*mutation)
+                    })
                     .collect(),
             );
         }
@@ -184,18 +189,18 @@ fn permitted_subset_candidates(
                 fragment: fragment_index,
                 event,
             };
+            let structured = structured_store(node);
             if requested.contains(&site)
-                && matches!(
-                    fragment.transaction,
-                    TransactionModel::PermittedMemorySubset
-                )
+                && (fragment.transaction == TransactionModel::PermittedMemorySubset
+                    || fragment.transaction == TransactionModel::Aarch64StructuredStore
+                        && structured)
             {
-                faults.push(site);
+                faults.push((site, fragment.transaction));
             }
             if matches!(node, Node::Commit) {
                 finish_segment(&mut faults, &mut mutations, &mut result);
             } else if let Some(kind) = mutation_kind(node) {
-                mutations.push(MemoryMutation { site, kind });
+                mutations.push((MemoryMutation { site, kind }, structured));
             }
         }
         let terminal = EventSite {
@@ -209,7 +214,7 @@ fn permitted_subset_candidates(
                 TransactionModel::PermittedMemorySubset
             )
         {
-            faults.push(terminal);
+            faults.push((terminal, fragment.transaction));
         }
     }
     finish_segment(&mut faults, &mut mutations, &mut result);

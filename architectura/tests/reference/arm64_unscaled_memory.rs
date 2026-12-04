@@ -244,8 +244,10 @@ fn unscaled_transfer_faults_commit_no_register_or_memory_write() {
 
 #[test]
 fn ordered_transfers_extend_truncate_and_retain_atomic_access_contracts() {
+    use architectura::arm64::pair_memory::GPR_ORDERED;
     use architectura::reference::ExecutionEvent;
     use architectura_core::{Atomicity, MemoryOrdering, MemoryVolatility};
+    let atomicity = Atomicity::GuestDefined { policy: GPR_ORDERED, group: None };
     for (load_name, store_name, transfer) in [
         ("LDARB", "STLRB", 8),
         ("LDARH", "STLRH", 16),
@@ -294,16 +296,9 @@ fn ordered_transfers_extend_truncate_and_retain_atomic_access_contracts() {
                 })
                 .unwrap();
             assert_eq!(request.data_width_bits, transfer);
-            assert_eq!(
-                request.ordering,
-                if zero_destination {
-                    MemoryOrdering::Relaxed
-                } else {
-                    MemoryOrdering::Acquire
-                }
-            );
+            assert_eq!(request.ordering, MemoryOrdering::Acquire);
             assert_eq!(request.volatility, MemoryVolatility::NonVolatile);
-            assert!(matches!(request.atomicity, Atomicity::Atomic(_)));
+            assert_eq!(request.atomicity, atomicity);
             assert_eq!(execution.outcome.stats.memory_reads, 1);
         }
         insn.register = reg(0, register_bits);
@@ -326,7 +321,7 @@ fn ordered_transfers_extend_truncate_and_retain_atomic_access_contracts() {
         let request = &execution.outcome.state_delta.memory[0].request;
         assert_eq!(request.data_width_bits, transfer);
         assert_eq!(request.ordering, MemoryOrdering::Release);
-        assert!(matches!(request.atomicity, Atomicity::Atomic(_)));
+        assert_eq!(request.atomicity, atomicity);
         for (i, &expected) in value.to_le_bytes()[..usize::from(transfer / 8)]
             .iter()
             .enumerate()
@@ -399,8 +394,14 @@ fn ordered_memory_faults_precede_destination_and_pre_index_commit() {
 
 #[test]
 fn rcpc_integer_values_offsets_sign_extension_and_zero_destinations() {
+    use architectura::arm64::pair_memory::{PairMemoryPolicy, ScaGranule};
     use architectura::reference::ExecutionEvent;
     use architectura_core::MemoryOrdering;
+    let policy = PairMemoryPolicy {
+        granule: ScaGranule::Unbounded,
+        non_aligned_access: true,
+        ..PairMemoryPolicy::FLAT_BASELINE
+    };
     for (name, transfer, signed, widths) in [
         ("LDAPRB", 8_u16, false, &[32_u16][..]),
         ("LDAPRH", 16, false, &[32][..]),
@@ -430,7 +431,7 @@ fn rcpc_integer_values_offsets_sign_extension_and_zero_destinations() {
                 } {
                     for zero in [false, true] {
                         let (inner, mut insn) = setup(transfer, register_bits, *offset);
-                        let mut environment = inner.with_sequential_atomic_accesses();
+                        let mut environment = inner.with_arm64_pair_memory(policy);
                         if zero {
                             insn.register = reg(regmap::XZR, register_bits);
                         }
@@ -476,14 +477,7 @@ fn rcpc_integer_values_offsets_sign_extension_and_zero_destinations() {
                             })
                             .unwrap();
                         assert_eq!(request.data_width_bits, transfer);
-                        assert_eq!(
-                            request.ordering,
-                            if zero {
-                                MemoryOrdering::Relaxed
-                            } else {
-                                MemoryOrdering::AcquirePerLocation
-                            }
-                        );
+                        assert_eq!(request.ordering, MemoryOrdering::AcquirePerLocation);
                     }
                 }
             }
@@ -494,7 +488,7 @@ fn rcpc_integer_values_offsets_sign_extension_and_zero_destinations() {
             for zero in [false, true] {
                 let (inner, mut insn) =
                     setup(transfer, if transfer == 64 { 64 } else { 32 }, offset);
-                let mut environment = inner.with_sequential_atomic_accesses();
+                let mut environment = inner.with_arm64_pair_memory(policy);
                 if zero {
                     insn.register = reg(regmap::XZR, insn.register.bits);
                 }

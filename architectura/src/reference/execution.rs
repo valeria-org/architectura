@@ -3,12 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use architectura_core::{
     ChoiceAlternativeRef, ChoiceContext, ChoiceDomainRef, ChoiceId, ChoiceKey, ChoiceRequest,
-    ChoiceScope, ChoiceSpec, FaultKind, MemoryAccessRequest, MemoryValidationError, OpaqueBitWidth,
+    ChoiceScope, ChoiceSpec, FaultKind, MemoryAccessRequest, MemoryEventDescriptor, MemoryValidationError, OpaqueBitWidth,
     OpaqueExecutionId, OpaqueIntrinsic, OpaqueValidationError, RegisterDesc, RegisterWritePolicy,
 };
 
 use crate::reference::environment::{
-    FloatingPointRequest, OpaqueInvocation, OpaqueResult, ReferenceEnvironment,
+    AtomicMemoryEffect, AtomicMemoryOperation, ExclusiveStoreEffect, FloatingPointRequest,
+    ObservedOpaqueResult, OpaqueInvocation, OpaqueMemoryTrace, OpaqueResult, ReferenceEnvironment,
 };
 use crate::reference::{BitVector, EvaluationError, MAX_VALUE_BITS};
 
@@ -87,6 +88,7 @@ pub enum EnvironmentError {
         access: MemoryAccessKind,
         /// One-based ordinal among accesses selected by the injector policy.
         ordinal: usize,
+        aarch64_asimd_access: Option<Aarch64AsimdFaultAccess>,
     },
 }
 
@@ -123,6 +125,22 @@ impl EnvironmentError {
             kind,
             access,
             ordinal,
+            aarch64_asimd_access: None,
+        }
+    }
+
+    /// Attach the subaccess location without replacing the logical element's fault.
+    pub fn at_aarch64_asimd_byte(self, offset_bytes: u16, effective_address: u64) -> Self {
+        match self {
+            Self::ArchitecturalMemoryFault { kind, access, ordinal, .. } => {
+                Self::ArchitecturalMemoryFault {
+                    kind,
+                    access,
+                    ordinal,
+                    aarch64_asimd_access: Some(Aarch64AsimdFaultAccess { offset_bytes, effective_address }),
+                }
+            }
+            error => error,
         }
     }
 }
@@ -151,6 +169,7 @@ impl fmt::Display for EnvironmentError {
                 kind,
                 access,
                 ordinal,
+                ..
             } => write!(
                 formatter,
                 "architectural {access:?} fault {} at selected memory access {ordinal}",
@@ -322,6 +341,135 @@ pub struct MemoryDelta {
     pub request: MemoryAccessRequest,
     pub previous: Option<BitVector>,
     pub value: BitVector,
+    /// Resolution of a completed byte within an AArch64 structured element.
+    pub aarch64_asimd_access: Option<Aarch64AsimdByteAccess>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Aarch64AsimdByteAccess {
+    /// Byte offset from the architectural element's raw address.
+    pub offset_bytes: u16,
+    pub effective_address: u64,
+    pub backing_address: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Aarch64AsimdFaultAccess {
+    /// Byte offset from the architectural element's raw address.
+    pub offset_bytes: u16,
+    pub effective_address: u64,
+}
+
+/// Outcome of an attempted allocation-tag lookup in a concrete ASIMD access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Aarch64TagLookup {
+    Match(u8),
+    SynchronousMismatch(u8),
+    AsynchronousMismatch(u8),
+    Invalid(u8),
+    Unavailable,
+}
+
+/// One observation during the admission or transfer of an ASIMD unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Aarch64AsimdObservation {
+    Tag {
+        unit: Aarch64AsimdByteAccess,
+        backing_granule: u64,
+        logical_tag: u8,
+        outcome: Aarch64TagLookup,
+    },
+    Data {
+        unit: Aarch64AsimdByteAccess,
+        width_bits: u16,
+    },
+}
+
+#[cfg(feature = "arm64-guest")]
+impl Aarch64AsimdObservation {
+    /// Project a returned tag as its own implicit read at the parent instruction.
+    /// The caller can keep the observation index as the event identifier.
+    pub fn implicit_tag_read(
+        self,
+        point: crate::arm64::release_scope::ProgramPoint,
+    ) -> Option<crate::arm64::ordering::MemoryEffect<'static>> {
+        use crate::arm64::ordering::{Access, MemoryEffect};
+        match self {
+            Self::Tag {
+                outcome: Aarch64TagLookup::Match(_)
+                    | Aarch64TagLookup::SynchronousMismatch(_)
+                    | Aarch64TagLookup::AsynchronousMismatch(_),
+                ..
+            } => Some(MemoryEffect {
+                point,
+                access: Access::ImplicitTagRead,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// The ordered observations and final status of one observed memory attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Aarch64AsimdMemoryAttempt {
+    /// Number of ordinary execution events preceding the attempt.
+    pub preceding_events: usize,
+    pub kind: MemoryAccessKind,
+    pub address: BitVector,
+    pub request: MemoryAccessRequest,
+    /// Tag lookup and transfer order in the flat reference adapter. A split
+    /// store admits units before committing writes. The unit identifies which
+    /// lookup and transfer belong together for an architectural relation.
+    pub observations: Vec<Aarch64AsimdObservation>,
+    pub error: Option<EnvironmentError>,
+}
+
+/// One concrete stage-1 translation associated with a reached data access.
+/// A descriptor's index in the walk distinguishes it from the explicit access
+/// and from other reads at the same program point.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Aarch64TranslationAttempt {
+    pub preceding_events: usize,
+    pub request: MemoryAccessRequest,
+    pub walk: super::aarch64_walk::Stage1WalkTrace,
+    pub error: Option<EnvironmentError>,
+}
+
+/// Bounded, call-local sink for a memory environment's auxiliary observations.
+#[derive(Default)]
+pub struct MemoryObservations {
+    bound: Option<usize>,
+    observations: Vec<Aarch64AsimdObservation>,
+    translation: Option<super::aarch64_walk::Stage1WalkTrace>,
+    overflowed: bool,
+}
+
+impl MemoryObservations {
+    pub fn record(&mut self, event: Aarch64AsimdObservation) {
+        if let Some(bound) = self.bound {
+            if self.auxiliary_count() < bound {
+                self.observations.push(event);
+            } else {
+                self.overflowed = true;
+            }
+        }
+    }
+
+    pub fn record_translation(&mut self, walk: super::aarch64_walk::Stage1WalkTrace) {
+        if let Some(bound) = self.bound {
+            if self.translation.is_none()
+                && walk.reads.len() <= bound.saturating_sub(self.auxiliary_count())
+            {
+                self.translation = Some(walk);
+            } else {
+                self.overflowed = true;
+            }
+        }
+    }
+
+    fn auxiliary_count(&self) -> usize {
+        self.observations.len() + self.translation.as_ref().map_or(0, |walk| walk.reads.len())
+    }
 }
 
 /// One completed, independently visible span of a logical byte-addressed
@@ -332,6 +480,7 @@ pub struct MemoryWriteFragment {
     pub offset_bytes: u16,
     pub width_bits: u16,
     pub previous: Option<BitVector>,
+    pub aarch64_asimd_access: Option<Aarch64AsimdByteAccess>,
 }
 
 /// Exact progress from an environment's compound store callback. A successful
@@ -349,8 +498,25 @@ pub struct MemoryStoreProgress {
 pub struct StateDelta {
     pub registers: Vec<RegisterDelta>,
     pub memory: Vec<MemoryDelta>,
-    /// Completed local-monitor state changes in execution order.
+    /// Completed local-monitor clears.
     pub reservation_clears: Vec<architectura_core::ReservationId>,
+    /// Completed reservation establishments. Execution events retain their
+    /// order relative to clears and byte-memory effects.
+    pub reservation_establishes: Vec<ReservationEstablish>,
+}
+
+impl StateDelta {
+    fn mutation_count(&self) -> usize {
+        self.registers.len() + self.memory.len()
+            + self.reservation_clears.len() + self.reservation_establishes.len()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReservationEstablish {
+    pub reservation: architectura_core::ReservationId,
+    pub address: BitVector,
+    pub width_bits: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -367,6 +533,29 @@ pub enum ExecutionEvent {
         value: BitVector,
     },
     MemoryStore(MemoryDelta),
+    MemoryLoadExclusive {
+        mark: ReservationEstablish,
+        request: MemoryAccessRequest,
+        value: BitVector,
+    },
+    /// Failed store-exclusive attempts carry no write or release effect.
+    MemoryStoreExclusive {
+        address: BitVector,
+        request: MemoryAccessRequest,
+        descriptor: MemoryEventDescriptor,
+        reservation: architectura_core::ReservationId,
+        write: Option<MemoryDelta>,
+    },
+    /// One indivisible memory transaction. The original memory event
+    /// descriptor carries the comparison-failure ordering.
+    MemoryAtomic {
+        address: BitVector,
+        request: MemoryAccessRequest,
+        descriptor: MemoryEventDescriptor,
+        operation: AtomicMemoryOperation<BitVector>,
+        observed: BitVector,
+        write: Option<MemoryDelta>,
+    },
     /// A write-permission probe the environment admitted: no data moved and
     /// no memory changed.
     MemoryWriteProbe {
@@ -399,6 +588,7 @@ pub enum ExecutionEvent {
         outputs: Vec<BitVector>,
         effects: Option<StateDelta>,
         fault: Option<EnvironmentError>,
+        memory_trace: Option<OpaqueMemoryTrace>,
     },
     FloatingPoint {
         request: FloatingPointRequest,
@@ -420,14 +610,18 @@ pub struct ExecutionStats {
     pub memory_write_probes: usize,
     pub choice_observations: usize,
     pub opaque_invocations: usize,
+    pub opaque_memory_accesses: usize,
     pub fp_invocations: usize,
     pub reservation_clears: usize,
+    pub reservation_establishes: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ExecutionOutcome {
     pub events: Vec<ExecutionEvent>,
+    pub arm64_asimd_memory_attempts: Vec<Aarch64AsimdMemoryAttempt>,
+    pub arm64_translation_attempts: Vec<Aarch64TranslationAttempt>,
     pub state_delta: StateDelta,
     pub stats: ExecutionStats,
     /// A progress callback violated its reporting contract after it could have
@@ -449,6 +643,9 @@ pub struct ExecutionSession<'a, E> {
     environment: &'a mut E,
     config: ExecutionConfig,
     events: Vec<ExecutionEvent>,
+    arm64_asimd_memory_attempts: Vec<Aarch64AsimdMemoryAttempt>,
+    arm64_translation_attempts: Vec<Aarch64TranslationAttempt>,
+    memory_observation_count: usize,
     state_delta: StateDelta,
     stats: ExecutionStats,
     choices: BTreeMap<ChoiceCacheKey, (ChoiceRequest, BitVector)>,
@@ -467,6 +664,7 @@ struct PendingOpaque {
     descriptor: OpaqueIntrinsic,
     arguments: Vec<BitVector>,
     bound: Option<usize>,
+    memory_trace_bound: Option<usize>,
 }
 
 impl PendingOpaque {
@@ -486,6 +684,9 @@ impl PendingOpaque {
 pub struct ExecutionSessionState {
     config: ExecutionConfig,
     events: Vec<ExecutionEvent>,
+    arm64_asimd_memory_attempts: Vec<Aarch64AsimdMemoryAttempt>,
+    arm64_translation_attempts: Vec<Aarch64TranslationAttempt>,
+    memory_observation_count: usize,
     state_delta: StateDelta,
     stats: ExecutionStats,
     choices: BTreeMap<ChoiceCacheKey, (ChoiceRequest, BitVector)>,
@@ -508,6 +709,9 @@ impl ExecutionSessionState {
         let Self {
             config,
             events,
+            arm64_asimd_memory_attempts,
+            arm64_translation_attempts,
+            memory_observation_count,
             state_delta,
             stats,
             choices,
@@ -519,6 +723,9 @@ impl ExecutionSessionState {
             environment,
             config,
             events,
+            arm64_asimd_memory_attempts,
+            arm64_translation_attempts,
+            memory_observation_count,
             state_delta,
             stats,
             choices,
@@ -536,6 +743,9 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
             environment,
             config,
             events: Vec::new(),
+            arm64_asimd_memory_attempts: Vec::new(),
+            arm64_translation_attempts: Vec::new(),
+            memory_observation_count: 0,
             state_delta: StateDelta::default(),
             stats: ExecutionStats::default(),
             choices: BTreeMap::new(),
@@ -556,6 +766,9 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
             environment: _,
             config,
             events,
+            arm64_asimd_memory_attempts,
+            arm64_translation_attempts,
+            memory_observation_count,
             state_delta,
             stats,
             choices,
@@ -566,6 +779,9 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
         ExecutionSessionState {
             config,
             events,
+            arm64_asimd_memory_attempts,
+            arm64_translation_attempts,
+            memory_observation_count,
             state_delta,
             stats,
             choices,
@@ -645,9 +861,26 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
         address: &BitVector,
         request: &MemoryAccessRequest,
     ) -> Result<BitVector, ReferenceError> {
+        self.load_memory_resolved(address, &self.resolve_memory_endian(request))
+    }
+
+    pub(crate) fn load_memory_resolved(
+        &mut self,
+        address: &BitVector,
+        request: &MemoryAccessRequest,
+    ) -> Result<BitVector, ReferenceError> {
         validate_memory_request(address, request, None)?;
         self.preflight_action(false)?;
-        let value = self.environment.load_memory(address, request)?;
+        let mut observations = self.prepare_memory_observations(request, MemoryAccessKind::Load)?;
+        let result = if observations.bound.is_some() {
+            self.environment.load_memory_observed(address, request, &mut observations)
+        } else {
+            self.environment.load_memory(address, request)
+        };
+        self.record_memory_observations(
+            observations, MemoryAccessKind::Load, address, request, result.as_ref().err(),
+        )?;
+        let value = result?;
         expect_width("memory load", request.data_width_bits, &value)?;
         self.commit_event(ExecutionEvent::MemoryLoad {
             address: address.clone(),
@@ -664,8 +897,157 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
         value: &BitVector,
         request: &MemoryAccessRequest,
     ) -> Result<(), ReferenceError> {
+        let request = &self.resolve_memory_endian(request);
         let plan = self.plan_memory_store(address, value, request)?;
         self.store_memory_with_plan(address, value, request, plan)
+    }
+
+    pub(crate) fn resolve_memory_endian(&self, request: &MemoryAccessRequest) -> MemoryAccessRequest {
+        let mut resolved = request.clone();
+        resolved.endian = self.environment.memory_endian(request);
+        resolved
+    }
+
+    pub(crate) fn supports_unprivileged_atomics(&self) -> bool {
+        self.environment.supports_unprivileged_atomics()
+    }
+
+    pub(crate) fn supports_unprivileged_exclusives(&self) -> bool {
+        self.environment.supports_unprivileged_exclusives()
+    }
+
+    pub(crate) fn load_unprivileged_exclusive(
+        &mut self,
+        address: &BitVector,
+        request: &MemoryAccessRequest,
+        descriptor: MemoryEventDescriptor,
+    ) -> Result<BitVector, ReferenceError> {
+        use architectura_core::ReservationAction;
+        validate_memory_request(address, request, None)?;
+        request.validate_event(descriptor).map_err(ReferenceError::InvalidMemoryContract)?;
+        let ReservationAction::Establish(reservation) = request.reservation else {
+            return Err(EnvironmentError::failure("load-exclusive", "expected an establish action").into());
+        };
+        self.preflight_action(true)?;
+        let value = self.environment.load_unprivileged_exclusive(address, request)?;
+        if let Err(error) = expect_width("load-exclusive value", request.data_width_bits, &value) {
+            self.unreported_memory_effects = true;
+            return Err(error);
+        }
+        let mark = ReservationEstablish { reservation, address: address.clone(), width_bits: request.data_width_bits };
+        self.state_delta.reservation_establishes.push(mark.clone());
+        self.stats.reservation_establishes += 1;
+        self.stats.memory_reads += 1;
+        self.commit_event(ExecutionEvent::MemoryLoadExclusive { mark, request: request.clone(), value: value.clone() });
+        Ok(value)
+    }
+
+    pub(crate) fn store_unprivileged_exclusive(
+        &mut self,
+        address: &BitVector,
+        value: &BitVector,
+        request: &MemoryAccessRequest,
+        descriptor: MemoryEventDescriptor,
+    ) -> Result<bool, ReferenceError> {
+        use architectura_core::ReservationAction;
+        validate_memory_request(address, request, Some(value))?;
+        request.validate_event(descriptor).map_err(ReferenceError::InvalidMemoryContract)?;
+        let ReservationAction::TestAndClear(reservation) = request.reservation else {
+            return Err(EnvironmentError::failure("store-exclusive", "expected a test-and-clear action").into());
+        };
+        self.preflight_action(false)?;
+        self.ensure_limit(ExecutionLimit::StateDeltas, self.state_delta.mutation_count(), 2, self.config.max_state_deltas)?;
+        let effect = self.environment.store_unprivileged_exclusive(address, value, request)?;
+        let write = match effect {
+            ExclusiveStoreEffect::Failed => None,
+            ExclusiveStoreEffect::Stored { previous } => {
+                if let Some(previous) = &previous
+                    && let Err(error) = expect_width("previous store-exclusive value", request.data_width_bits, previous)
+                {
+                    self.unreported_memory_effects = true;
+                    return Err(error);
+                }
+                let delta = MemoryDelta {
+                    address: address.clone(), request: request.clone(), previous, value: value.clone(),
+                    aarch64_asimd_access: None,
+                };
+                self.state_delta.memory.push(delta.clone());
+                self.stats.memory_writes += 1;
+                Some(delta)
+            }
+        };
+        let stored = write.is_some();
+        self.state_delta.reservation_clears.push(reservation);
+        self.stats.reservation_clears += 1;
+        self.commit_event(ExecutionEvent::MemoryStoreExclusive {
+            address: address.clone(), request: request.clone(), descriptor, reservation, write,
+        });
+        Ok(stored)
+    }
+
+    pub(crate) fn unprivileged_atomic_memory(
+        &mut self,
+        address: &BitVector,
+        request: &MemoryAccessRequest,
+        descriptor: MemoryEventDescriptor,
+        operation: AtomicMemoryOperation<&BitVector>,
+    ) -> Result<BitVector, ReferenceError> {
+        validate_memory_request(address, request, None)?;
+        request
+            .validate_event(descriptor)
+            .map_err(ReferenceError::InvalidMemoryContract)?;
+        let bits = request.data_width_bits;
+        let owned_operation = match operation {
+            AtomicMemoryOperation::ReadModifyWrite { op, value } => {
+                expect_width("atomic operand", op.value_bits(bits), value)?;
+                AtomicMemoryOperation::ReadModifyWrite {
+                    op,
+                    value: value.clone(),
+                }
+            }
+            AtomicMemoryOperation::CompareExchange { expected, desired } => {
+                expect_width("compare-exchange expected value", bits, expected)?;
+                expect_width("compare-exchange desired value", bits, desired)?;
+                AtomicMemoryOperation::CompareExchange {
+                    expected: expected.clone(),
+                    desired: desired.clone(),
+                }
+            }
+        };
+        self.preflight_action(true)?;
+        let AtomicMemoryEffect { observed, written } = self
+            .environment
+            .unprivileged_atomic_memory(address, request, descriptor, operation)?;
+        if let Err(error) = expect_width("atomic observed value", bits, &observed).and_then(|_| {
+            written
+                .as_ref()
+                .map_or(Ok(()), |value| expect_width("atomic write", bits, value))
+        }) {
+            self.unreported_memory_effects = true;
+            return Err(error);
+        }
+        let write = written.map(|value| {
+            let delta = MemoryDelta {
+                address: address.clone(),
+                request: request.clone(),
+                previous: Some(observed.clone()),
+                value,
+                aarch64_asimd_access: None,
+            };
+            self.state_delta.memory.push(delta.clone());
+            self.stats.memory_writes += 1;
+            delta
+        });
+        self.stats.memory_reads += 1;
+        self.commit_event(ExecutionEvent::MemoryAtomic {
+            address: address.clone(),
+            request: request.clone(),
+            descriptor,
+            operation: owned_operation,
+            observed: observed.clone(),
+            write,
+        });
+        Ok(observed)
     }
 
     pub(crate) fn plan_memory_store(
@@ -681,17 +1063,16 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
             .memory_store_progress_bound(address, value, request)?;
         if let Some(bound) = plan {
             use architectura_core::{AddressableUnitWidth, Atomicity, MemoryEndian, TransferMask};
+            let compound = matches!(request.atomicity, Atomicity::GuestDefined { group: None, .. })
+                || request.structured_store_member.is_some();
             if request.addressable_unit != AddressableUnitWidth::Bits(8)
                 || !request.data_width_bits.is_multiple_of(8)
                 || !matches!(request.endian, MemoryEndian::Little | MemoryEndian::Big)
                 || !matches!(request.transfer_mask, TransferMask::All)
-                || !matches!(
-                    request.atomicity,
-                    Atomicity::GuestDefined { group: None, .. }
-                )
+                || !compound
             {
                 return Err(ReferenceError::InvalidMemoryStoreProgress(
-                    "progress requires a complete byte transfer with an ungrouped guest policy",
+                    "progress requires a complete byte transfer with an explicit split access contract",
                 ));
             }
             if bound == 0 || bound > request.data_width_bits / 8 {
@@ -732,15 +1113,26 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
             )?;
             self.ensure_limit(
                 ExecutionLimit::StateDeltas,
-                self.state_delta.registers.len()
-                    + self.state_delta.memory.len()
-                    + self.state_delta.reservation_clears.len(),
+                self.state_delta.mutation_count(),
                 usize::from(bound),
                 self.config.max_state_deltas,
             )?;
-            let progress = self
-                .environment
-                .store_memory_progress(address, value, request)?;
+            let mut observations = self.prepare_memory_observations(request, MemoryAccessKind::Store)?;
+            let result = if observations.bound.is_some() {
+                self.environment.store_memory_progress_observed(
+                    address, value, request, &mut observations,
+                )
+            } else {
+                self.environment.store_memory_progress(address, value, request)
+            };
+            let error = match &result {
+                Ok(progress) => progress.fault.as_ref(),
+                Err(error) => Some(error),
+            };
+            self.record_memory_observations(
+                observations, MemoryAccessKind::Store, address, request, error,
+            )?;
+            let progress = result?;
             let writes = match validate_store_progress(address, value, request, bound, &progress) {
                 Ok(writes) => writes,
                 Err(error) => {
@@ -765,7 +1157,16 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
             };
         }
         self.preflight_action(true)?;
-        let previous = self.environment.store_memory(address, value, request)?;
+        let mut observations = self.prepare_memory_observations(request, MemoryAccessKind::Store)?;
+        let result = if observations.bound.is_some() {
+            self.environment.store_memory_observed(address, value, request, &mut observations)
+        } else {
+            self.environment.store_memory(address, value, request)
+        };
+        self.record_memory_observations(
+            observations, MemoryAccessKind::Store, address, request, result.as_ref().err(),
+        )?;
+        let previous = result?;
         if let Some(previous) = &previous {
             expect_width("previous memory value", request.data_width_bits, previous)?;
         }
@@ -774,6 +1175,7 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
             request: request.clone(),
             previous,
             value: value.clone(),
+            aarch64_asimd_access: None,
         };
         self.state_delta.memory.push(delta.clone());
         self.commit_event(ExecutionEvent::MemoryStore(delta));
@@ -784,6 +1186,14 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
     /// Check write permission for `request` at `address` exactly as a store
     /// would, without transferring data or recording a state delta.
     pub fn probe_store_memory(
+        &mut self,
+        address: &BitVector,
+        request: &MemoryAccessRequest,
+    ) -> Result<(), ReferenceError> {
+        self.probe_store_memory_resolved(address, &self.resolve_memory_endian(request))
+    }
+
+    pub(crate) fn probe_store_memory_resolved(
         &mut self,
         address: &BitVector,
         request: &MemoryAccessRequest,
@@ -910,11 +1320,18 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
         if let Some(bound) = bound {
             self.ensure_limit(
                 ExecutionLimit::StateDeltas,
-                self.state_delta.registers.len()
-                    + self.state_delta.memory.len()
-                    + self.state_delta.reservation_clears.len(),
+                self.state_delta.mutation_count(),
                 bound,
                 self.config.max_state_deltas,
+            )?;
+        }
+        let memory_trace_bound = self.environment.opaque_memory_trace_bound(invocation);
+        if let Some(bound) = memory_trace_bound {
+            self.ensure_limit(
+                ExecutionLimit::Events,
+                self.retained_event_count(),
+                bound.saturating_add(1),
+                self.config.max_events,
             )?;
         }
         self.opaque_executions.insert(execution);
@@ -923,6 +1340,7 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
             descriptor: descriptor.clone(),
             arguments: arguments.to_vec(),
             bound,
+            memory_trace_bound,
         });
         Ok(())
     }
@@ -942,6 +1360,15 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
         execution: OpaqueExecutionId,
         result: Result<OpaqueResult, EnvironmentError>,
     ) -> Result<Vec<BitVector>, ReferenceError> {
+        self.complete_opaque_observed(execution, result.map(Into::into))
+    }
+
+    /// Complete a prepared service and include its admitted memory trace.
+    pub fn complete_opaque_observed(
+        &mut self,
+        execution: OpaqueExecutionId,
+        result: Result<ObservedOpaqueResult, EnvironmentError>,
+    ) -> Result<Vec<BitVector>, ReferenceError> {
         let expected = self
             .pending_opaque
             .as_ref()
@@ -958,11 +1385,26 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
             descriptor,
             arguments,
             bound,
+            memory_trace_bound,
         } = self
             .pending_opaque
             .take()
             .ok_or(ReferenceError::NoPendingOpaque)?;
-        let report = result?;
+        // A traced service can already have made writes by completion time.
+        // Keep that boundary visible if any part of its report is invalid.
+        let prior_unreported = self.unreported_memory_effects;
+        self.unreported_memory_effects |= memory_trace_bound.is_some();
+        let ObservedOpaqueResult {
+            result: report,
+            memory_trace,
+        } = result?;
+        self.unreported_memory_effects |= memory_trace.is_some();
+        let observed_reads = validate_opaque_memory_trace(
+            memory_trace.as_ref(),
+            memory_trace_bound,
+            report.effects.as_ref(),
+            &descriptor,
+        )?;
         let outputs = report.outputs;
         if outputs.len() > descriptor.outputs.len()
             || report.fault.is_none() && outputs.len() != descriptor.outputs.len()
@@ -991,8 +1433,7 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
             ));
         }
         if let Some(effects) = &report.effects {
-            let count =
-                effects.registers.len() + effects.memory.len() + effects.reservation_clears.len();
+            let count = effects.mutation_count();
             if bound.is_none_or(|bound| count > bound) {
                 return Err(ReferenceError::InvalidOpaqueEffects(
                     "mutations exceed the preflight bound",
@@ -1040,7 +1481,7 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
                     "non-writing descriptor reported a store",
                 ));
             }
-            if !effects.reservation_clears.is_empty()
+            if (!effects.reservation_clears.is_empty() || !effects.reservation_establishes.is_empty())
                 && !descriptor.registers.iter().any(|effect| {
                     matches!(
                         effect.target,
@@ -1087,9 +1528,11 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
             self.state_delta
                 .reservation_clears
                 .extend(effects.reservation_clears.iter().copied());
+            self.state_delta.reservation_establishes.extend(effects.reservation_establishes.iter().cloned());
             self.stats.register_writes += effects.registers.len();
             self.stats.memory_writes += effects.memory.len();
             self.stats.reservation_clears += effects.reservation_clears.len();
+            self.stats.reservation_establishes += effects.reservation_establishes.len();
         } else if bound.is_some() {
             return Err(ReferenceError::InvalidOpaqueEffects(
                 "bounded service omitted its mutation report",
@@ -1102,8 +1545,11 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
             outputs: outputs.clone(),
             effects: report.effects,
             fault: report.fault.clone(),
+            memory_trace,
         });
         self.stats.opaque_invocations += 1;
+        self.stats.memory_reads += observed_reads;
+        self.unreported_memory_effects = prior_unreported;
         if let Some(fault) = report.fault {
             return Err(ReferenceError::Environment(fault));
         }
@@ -1127,8 +1573,8 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
             .ok_or(ReferenceError::NoPendingOpaque)?
             .invocation();
         let execution = invocation.execution;
-        let report = self.environment.invoke_opaque_with_effects(invocation);
-        self.complete_opaque(execution, report)
+        let report = self.environment.invoke_opaque_observed(invocation);
+        self.complete_opaque_observed(execution, report)
     }
 
     pub fn evaluate_fp(
@@ -1186,10 +1632,74 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
     pub fn finish(self) -> ExecutionOutcome {
         ExecutionOutcome {
             events: self.events,
+            arm64_asimd_memory_attempts: self.arm64_asimd_memory_attempts,
+            arm64_translation_attempts: self.arm64_translation_attempts,
             state_delta: self.state_delta,
             stats: self.stats,
             unreported_memory_effects: self.unreported_memory_effects,
         }
+    }
+
+    fn prepare_memory_observations(
+        &self,
+        request: &MemoryAccessRequest,
+        kind: MemoryAccessKind,
+    ) -> Result<MemoryObservations, ReferenceError> {
+        let bound = match kind {
+            MemoryAccessKind::Load => self.environment.load_memory_observation_bound(request),
+            MemoryAccessKind::Store => self.environment.memory_observation_bound(request),
+        };
+        if let Some(bound) = bound {
+            self.ensure_limit(
+                ExecutionLimit::Events,
+                self.memory_observation_count,
+                bound.saturating_add(1),
+                self.config.max_events,
+            )?;
+        }
+        Ok(MemoryObservations { bound, ..MemoryObservations::default() })
+    }
+
+    fn record_memory_observations(
+        &mut self,
+        observations: MemoryObservations,
+        kind: MemoryAccessKind,
+        address: &BitVector,
+        request: &MemoryAccessRequest,
+        error: Option<&EnvironmentError>,
+    ) -> Result<(), ReferenceError> {
+        if observations.bound.is_none() {
+            return Ok(());
+        }
+        if observations.overflowed {
+            self.unreported_memory_effects = true;
+            return Err(EnvironmentError::failure(
+                "memory observations", "environment exceeded its declared observation bound",
+            ).into());
+        }
+        let asimd = request.aarch64_asimd_access.is_some() || !observations.observations.is_empty();
+        if asimd || observations.translation.is_some() {
+            self.memory_observation_count += observations.auxiliary_count() + 1;
+        }
+        if let Some(walk) = observations.translation {
+            self.arm64_translation_attempts.push(Aarch64TranslationAttempt {
+                preceding_events: self.events.len(),
+                request: request.clone(),
+                walk,
+                error: error.cloned(),
+            });
+        }
+        if asimd {
+            self.arm64_asimd_memory_attempts.push(Aarch64AsimdMemoryAttempt {
+                preceding_events: self.events.len(),
+                kind,
+                address: address.clone(),
+                request: request.clone(),
+                observations: observations.observations,
+                error: error.cloned(),
+            });
+        }
+        Ok(())
     }
 
     fn ensure_no_pending_opaque(&self) -> Result<(), ReferenceError> {
@@ -1210,16 +1720,14 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
         )?;
         self.ensure_limit(
             ExecutionLimit::Events,
-            self.events.len(),
+            self.retained_event_count(),
             1,
             self.config.max_events,
         )?;
         if state_delta {
             self.ensure_limit(
                 ExecutionLimit::StateDeltas,
-                self.state_delta.registers.len()
-                    + self.state_delta.memory.len()
-                    + self.state_delta.reservation_clears.len(),
+                self.state_delta.mutation_count(),
                 1,
                 self.config.max_state_deltas,
             )?;
@@ -1228,9 +1736,16 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
     }
 
     fn commit_event(&mut self, event: ExecutionEvent) {
+        if let ExecutionEvent::Opaque { memory_trace: Some(trace), .. } = &event {
+            self.stats.opaque_memory_accesses += trace.accesses.len();
+        }
         self.events.push(event);
         self.stats.events += 1;
         self.stats.steps += 1;
+    }
+
+    fn retained_event_count(&self) -> usize {
+        self.events.len().saturating_add(self.stats.opaque_memory_accesses)
     }
 
     fn ensure_limit(
@@ -1251,7 +1766,66 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
     }
 }
 
-fn validate_store_progress(
+fn validate_opaque_memory_trace(
+    trace: Option<&OpaqueMemoryTrace>,
+    bound: Option<usize>,
+    effects: Option<&StateDelta>,
+    descriptor: &OpaqueIntrinsic,
+) -> Result<usize, ReferenceError> {
+    let invalid = ReferenceError::InvalidOpaqueEffects;
+    let (trace, bound) = match (trace, bound) {
+        (None, None) => return Ok(0),
+        (Some(trace), Some(bound)) => (trace, bound),
+        _ => return Err(invalid("memory trace does not match admission")),
+    };
+    if trace.accesses.len() > bound {
+        return Err(invalid("memory trace exceeds the admitted bound"));
+    }
+    if !trace.accesses.is_empty() && matches!(descriptor.memory, architectura_core::OpaqueMemoryBehavior::None) {
+        return Err(invalid("non-memory descriptor reported memory accesses"));
+    }
+    let mut writes = effects.into_iter().flat_map(|delta| &delta.memory);
+    let mut reads = 0;
+    for access in &trace.accesses {
+        let event_kind = match access.kind {
+            MemoryAccessKind::Load if descriptor.may_read_memory() => {
+                architectura_core::MemoryEventKind::Read
+            }
+            MemoryAccessKind::Store if descriptor.may_write_memory() => {
+                architectura_core::MemoryEventKind::Write
+            }
+            _ => return Err(invalid("memory trace access is outside the descriptor")),
+        };
+        access
+            .request
+            .validate_for(event_kind)
+            .map_err(ReferenceError::InvalidMemoryContract)?;
+        let value = access.outcome.as_ref().ok();
+        validate_memory_request(&access.virtual_address, &access.request, value)?;
+        expect_width("opaque logical address", access.request.address_width_bits, &access.logical_address)?;
+        match (&access.kind, &access.outcome) {
+            (MemoryAccessKind::Load, Ok(_)) => reads += 1,
+            (MemoryAccessKind::Store, Ok(value)) => {
+                if !writes.next().is_some_and(|write| {
+                    write.address == access.virtual_address
+                        && write.request == access.request
+                        && &write.value == value
+                }) {
+                    return Err(invalid("memory trace write differs from the mutation report"));
+                }
+            }
+            (kind, Err(EnvironmentError::ArchitecturalMemoryFault { access, .. })) if kind == access => {}
+            (_, Err(EnvironmentError::ArchitecturalFault { .. } | EnvironmentError::ArchitecturalValueFault { .. })) => {}
+            _ => return Err(invalid("memory trace reports an invalid access outcome")),
+        }
+    }
+    if writes.next().is_some() {
+        return Err(invalid("memory trace omitted a committed write"));
+    }
+    Ok(reads)
+}
+
+pub(super) fn validate_store_progress(
     address: &BitVector,
     value: &BitVector,
     request: &MemoryAccessRequest,
@@ -1277,6 +1851,13 @@ fn validate_store_progress(
         ));
     }
     let bytes = request.data_width_bits / 8;
+    if let Some(EnvironmentError::ArchitecturalMemoryFault {
+        aarch64_asimd_access: Some(access), ..
+    }) = &progress.fault
+        && (request.aarch64_asimd_access.is_none() || access.offset_bytes >= bytes)
+    {
+        return Err(invalid("invalid AArch64 structured byte fault provenance"));
+    }
     let mut covered = vec![false; usize::from(bytes)];
     let mut writes = Vec::with_capacity(progress.writes.len());
     for fragment in &progress.writes {
@@ -1288,6 +1869,13 @@ fn validate_store_progress(
         let end = u32::from(fragment.offset_bytes) + u32::from(fragment.width_bits / 8);
         if end > u32::from(bytes) {
             return Err(invalid("fragment lies outside the original transfer"));
+        }
+        if fragment.aarch64_asimd_access.is_some_and(|access| {
+            request.aarch64_asimd_access.is_none()
+                || fragment.width_bits != 8
+                || access.offset_bytes != fragment.offset_bytes
+        }) {
+            return Err(invalid("invalid AArch64 structured byte provenance"));
         }
         for cell in &mut covered[usize::from(fragment.offset_bytes)..end as usize] {
             if *cell {
@@ -1307,11 +1895,16 @@ fn validate_store_progress(
         };
         let mut footprint = request.clone();
         footprint.data_width_bits = fragment.width_bits;
+        // A physical write fragment is not a new architectural element.
+        // The root request on MemoryStoreProgress retains the group metadata.
+        footprint.structured_store_member = None;
+        footprint.aarch64_asimd_access = None;
         writes.push(MemoryDelta {
             address: fragment_address,
             request: footprint,
             previous: fragment.previous.clone(),
             value: value.extract_range(value_offset, fragment.width_bits)?,
+            aarch64_asimd_access: fragment.aarch64_asimd_access,
         });
     }
     if progress.fault.is_none() && covered.iter().any(|cell| !cell) {

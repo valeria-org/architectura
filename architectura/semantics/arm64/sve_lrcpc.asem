@@ -1,0 +1,59 @@
+language asem 1.0;
+module arm64.sve_lrcpc;
+import "registers.asem";
+
+opaque intrinsic sve_lrcpc_access {
+    identity: "aarch64.sve.lrcpc.access";
+    revision: 0;
+    reason: architecture_intrinsic;
+    inputs: ();
+    outputs: ();
+    default_output: value defined;
+    registers: (register(SM) : bits<1> read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (registers, external, faults, ordering);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// The guest resolves access/alignment and the indivisibility of the 32-byte
+// transfer. Its ordering survives even when the access splits in memory.
+pattern LDAPRO {
+    opaque (vl) = sve_lrcpc_access() : bits<16>;
+    let address = effective_address operand 1;
+    let data = load(address) : bits<256> ordered acquire_per_location guest_atomicity(1, 1398162177);
+    let previous = read operand 0 : bits<2048>;
+    let result = const 0 : bits<2048>;
+    let result = vec_insert(result, data, 0);
+    let zero_upper = choose constrained_unpredictable scope instruction_execution key 0x5356455a45524f55 : bits<1>;
+    let zero = const 0 : bits<128>;
+    static for part in {2 .. 16} {
+        let boundary = const lit(mul(part, 128)) : bits<16>;
+        let active = cmp ult(boundary, vl);
+        let clear = binop or(active, zero_upper) : bits<1>;
+        let old = vec_extract(previous, part) : bits<128>;
+        let chunk = select(clear, zero, old);
+        let result = vec_insert(result, chunk, part);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+pattern STLRO {
+    opaque (vl) = sve_lrcpc_access() : bits<16>;
+    let source = read operand 0 : bits<2048>;
+    let data = vec_extract(source, 0) : bits<256>;
+    let address = effective_address operand 1;
+    store(address, data) ordered release guest_atomicity(1, 1398162177);
+    finish fallthrough;
+}

@@ -554,6 +554,12 @@ pub struct VerifyReport {
     /// compare-exchange event. A backend must preflight exact atomicity,
     /// reservation, and ordering preservation before emission.
     pub requires_atomic_contracts: bool,
+    /// Atomic RMW or compare exchange in the unprivileged access regime.
+    pub requires_unprivileged_atomics: bool,
+    /// Exclusive loads or stores in the unprivileged access regime.
+    pub requires_unprivileged_exclusives: bool,
+    /// Atomic contracts besides unprivileged RMW and compare exchange.
+    pub requires_general_atomics: bool,
     /// At least one reachable path contains a typed fence. A backend must
     /// preflight its kind, scope, domain, access, and completion preservation.
     pub requires_fence_contracts: bool,
@@ -3976,6 +3982,11 @@ impl<'a> Verifier<'a> {
                     event,
                 } => {
                     self.report.requires_atomic_contracts = true;
+                    if event.privilege == crate::MemoryPrivilegePolicy::Unprivileged {
+                        self.report.requires_unprivileged_atomics = true;
+                    } else {
+                        self.report.requires_general_atomics = true;
+                    }
                     self.operand(event.memory_operand);
                     self.read(&state, addr, n_slots, depth);
                     let value = self.read(&state, val, n_slots, depth);
@@ -3999,20 +4010,34 @@ impl<'a> Verifier<'a> {
                     event,
                 } => {
                     self.report.requires_atomic_contracts = true;
+                    if event.privilege == crate::MemoryPrivilegePolicy::Unprivileged {
+                        self.report.requires_unprivileged_exclusives = true;
+                    } else {
+                        self.report.requires_general_atomics = true;
+                    }
                     self.operand(event.memory_operand);
                     self.read(&state, addr, n_slots, depth);
                     let width = self.width(w, "LoadExcl.w");
                     self.write(&mut state, dst, width, n_slots, depth);
                     state.observe_effect();
                 }
-                MicroOpRef::StoreExcl {
+                op @ (MicroOpRef::StoreExcl {
                     dst,
                     addr,
                     src,
                     w,
                     event,
-                } => {
+                } | MicroOpRef::StoreExclCond { dst, addr, src, w, event, .. }) => {
                     self.report.requires_atomic_contracts = true;
+                    if event.privilege == crate::MemoryPrivilegePolicy::Unprivileged {
+                        self.report.requires_unprivileged_exclusives = true;
+                    } else {
+                        self.report.requires_general_atomics = true;
+                    }
+                    if let MicroOpRef::StoreExclCond { cond, .. } = op {
+                        let condition = self.read(&state, cond, n_slots, depth);
+                        self.expect_one_bit("StoreExclCond predicate", cond, condition);
+                    }
                     self.operand(event.memory_operand);
                     self.read(&state, addr, n_slots, depth);
                     let source = self.read(&state, src, n_slots, depth);
@@ -4032,6 +4057,11 @@ impl<'a> Verifier<'a> {
                     failure_ordering,
                 } => {
                     self.report.requires_atomic_contracts = true;
+                    if event.privilege == crate::MemoryPrivilegePolicy::Unprivileged {
+                        self.report.requires_unprivileged_atomics = true;
+                    } else {
+                        self.report.requires_general_atomics = true;
+                    }
                     self.operand(event.memory_operand);
                     self.read(&state, addr, n_slots, depth);
                     let expected_width = self.read(&state, expected, n_slots, depth);
@@ -5147,7 +5177,8 @@ fn same_pred(left: BuildPred, right: BuildPred) -> bool {
         }
         (Mvex(a), Mvex(b)) => a == b,
         (PredicateIs(a), PredicateIs(b)) => a == b,
-        (OperandRegisterIs { op: a_op, id: a_id }, OperandRegisterIs { op: b_op, id: b_id }) => {
+        (OperandRegisterIs { op: a_op, id: a_id }, OperandRegisterIs { op: b_op, id: b_id })
+        | (MemoryBaseIs { op: a_op, id: a_id }, MemoryBaseIs { op: b_op, id: b_id }) => {
             a_op == b_op && a_id == b_id
         }
         (
@@ -5728,6 +5759,7 @@ fn visit_pred_operands(pred: BuildPred, visitor: &mut impl FnMut(u8)) {
         BuildPred::OperandImmBit { op, .. }
         | BuildPred::OperandWidthGe { op, .. }
         | BuildPred::OperandRegisterIs { op, .. }
+        | BuildPred::MemoryBaseIs { op, .. }
         | BuildPred::OperandRegisterInRange { op, .. }
         | BuildPred::OperandRegisterShiftIs { op, .. }
         | BuildPred::OperandRegisterExtendIs { op, .. } => visitor(op),
@@ -5887,6 +5919,7 @@ fn visit_op_operands(op: MicroOpRef<'_>, visitor: &mut impl FnMut(u8)) {
         MicroOpRef::AtomicRmw { w, event, .. }
         | MicroOpRef::LoadExcl { w, event, .. }
         | MicroOpRef::StoreExcl { w, event, .. }
+        | MicroOpRef::StoreExclCond { w, event, .. }
         | MicroOpRef::AtomicCmpxchg { w, event, .. } => {
             visit_imm_operands(w, visitor);
             visitor(event.memory_operand);
@@ -6275,6 +6308,7 @@ impl<'a> OperandVerifier<'a> {
                 MicroOpRef::AtomicRmw { event, .. }
                 | MicroOpRef::LoadExcl { event, .. }
                 | MicroOpRef::StoreExcl { event, .. }
+                | MicroOpRef::StoreExclCond { event, .. }
                 | MicroOpRef::AtomicCmpxchg { event, .. }
                     if usize::from(event.memory_operand) < self.insn.operand_count() =>
                 {
@@ -6414,6 +6448,10 @@ fn eval_pred_for(
         }
         BuildPred::OperandRegisterIs { op, id } => {
             matches!(operand(op)?, OperandView::Register(register) if register.id == id)
+        }
+        BuildPred::MemoryBaseIs { op, id } => {
+            matches!(operand(op)?, OperandView::Memory(memory)
+                if memory.base.is_some_and(|base| base.id == id))
         }
         BuildPred::OperandRegisterInRange { op, first, count } => {
             crate::operand::register_in_range(operand(op)?, first, count)

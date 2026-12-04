@@ -74,6 +74,7 @@ const TABLE_PARTS: &[&[SemEntry]] = &[
     neon::I8MM_ENTRIES,
     floating_point::RECIPROCAL_ENTRIES,
     scalable::ENTRIES,
+    system::SUPPLEMENTAL_ENTRIES,
 ];
 
 const fn table_len(parts: &[&[SemEntry]]) -> usize {
@@ -141,7 +142,7 @@ mod tests {
 
     #[test]
     fn table_order_and_published_indices_are_stable() {
-        assert_eq!(ARM64_SEMANTICS.len(), 1482);
+        assert_eq!(ARM64_SEMANTICS.len(), 1502);
         assert_eq!(
             mnemonic_order_fingerprint(ARM64_SEMANTICS),
             0x220168f570c931aa

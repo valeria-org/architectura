@@ -25,6 +25,7 @@ mod limited_order_memory {
     include!(concat!(env!("OUT_DIR"), "/arm64/limited_order_memory.rs"));
 }
 pub use limited_order_memory::{LDLAR, LDLARB, LDLARH, STLLR, STLLRB, STLLRH};
+pub(crate) use limited_order_memory::{MRS_lor, MSR_lor};
 #[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
 mod unprivileged_memory {
     include!(concat!(env!("OUT_DIR"), "/arm64/unprivileged_memory.rs"));
@@ -47,7 +48,7 @@ pub use rcpc_pair::{LDIAPP, STILP};
 mod load_store_pair {
     include!(concat!(env!("OUT_DIR"), "/arm64/load_store_pair.rs"));
 }
-pub use load_store_pair::{LDP, LDPSW, STP};
+pub use load_store_pair::{LDNP, LDP, LDPSW, STP};
 #[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
 mod lse_atomics {
     include!(concat!(env!("OUT_DIR"), "/arm64/lse_atomics.rs"));
@@ -82,6 +83,19 @@ pub(crate) mod sysptr_decoder_ext {
 #[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
 pub(crate) mod sysptr_pauth {
     include!(concat!(env!("OUT_DIR"), "/arm64/sysptr_pauth.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod conditional_fault {
+    include!(concat!(env!("OUT_DIR"), "/arm64/conditional_fault.rs"));
+}
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+pub(crate) mod sve_lrcpc {
+    include!(concat!(env!("OUT_DIR"), "/arm64/sve_lrcpc.rs"));
+}
+
+#[allow(unused_imports)]
+pub(crate) mod scoped_release {
+    include!(concat!(env!("OUT_DIR"), "/arm64/scoped_release.rs"));
 }
 #[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
 pub(crate) mod sysptr_pointer {
@@ -215,7 +229,6 @@ pub(crate) mod sve_mem_prefetch {
 /// `LDnR` replicating loads share the `LD1R` route.
 fn memory_program_for(mnemonic: &str) -> Option<&'static SemProgram> {
     let route = match mnemonic {
-        "LDNP" => "LDP",
         "STNP" => "STP",
         "LD2R" | "LD3R" | "LD4R" => "LD1R",
         route => route,
@@ -250,6 +263,14 @@ pub const A64_RCPC3_PAIR_HIGH_FIRST: architectura_core::GuestAtomicityPolicy =
     architectura_core::GuestAtomicityPolicy::new(
         architectura_core::Architecture::ARM64,
         0x5243_0002,
+    );
+/// Resolve the 32-byte SVE octaword transfer using the guest's architectural
+/// alignment and translation attributes. Any split units retain the root
+/// acquire-per-location or release ordering, respectively.
+pub const A64_SVE_LRCPC_OCTAWORD: architectura_core::GuestAtomicityPolicy =
+    architectura_core::GuestAtomicityPolicy::new(
+        architectura_core::Architecture::ARM64,
+        0x5356_4301,
     );
 pub const STILP_OVERLAP_CHOICE_KEY: ChoiceKey = ChoiceKey::new(0x4136_3453_5449_4c50);
 pub const LDIAPP_WB_CHOICE_KEY: ChoiceKey = ChoiceKey::new(0x4136_344c_4449_5742);
@@ -483,7 +504,7 @@ pub use conditional_ops::{CCMN, CCMP, CINC, CNEG, CSINC, CSINV, CSNEG};
 mod bitfield {
     include!(concat!(env!("OUT_DIR"), "/arm64/bitfield.rs"));
 }
-pub use bitfield::{BFI, BFXIL, EXTR, SBFIZ, SBFX, UBFIZ, UBFX};
+pub use bitfield::{BFI, BFM, BFXIL, EXTR, SBFIZ, SBFM, SBFX, UBFIZ, UBFM, UBFX};
 #[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
 mod multiply_scalar {
     include!(concat!(env!("OUT_DIR"), "/arm64/multiply_scalar.rs"));
@@ -704,6 +725,20 @@ pub const STLR_OVERLAP_UNDEFINED: FaultKind = AARCH64_UNDEFINED_INSTRUCTION;
 pub const LDAPR_OVERLAP_CHOICE_KEY: ChoiceKey = ChoiceKey::new(0x4136_344c_4441_5052);
 pub const LDAPR_OVERLAP_UNDEFINED: FaultKind = STLR_OVERLAP_UNDEFINED;
 
+/// LDR, LDRB/H and LDRSB/SH/SW GPR writeback overlap.
+/// 0 = suppress writeback, 1 = unknown X base, 2 = undefined instruction, 3 = NOP.
+pub const LDR_OVERLAP_CHOICE_KEY: ChoiceKey = ChoiceKey::new(0x4136_344c_4452_0000);
+/// STR and STRB/H GPR writeback overlap.
+/// 0 = store original value, 1 = store unknown value, 2 = undefined instruction, 3 = NOP.
+pub const STR_OVERLAP_CHOICE_KEY: ChoiceKey = ChoiceKey::new(0x4136_3453_5452_0000);
+
+/// LDP/LDPSW base overlap, with the same four selections as LDR.
+pub const LDP_WB_CHOICE_KEY: ChoiceKey = ChoiceKey::new(0x4136_344c_4450_5742);
+/// Pair destination overlap: 0 = unknown results, 1 = undefined, 2 = NOP.
+pub const LDP_RT_CHOICE_KEY: ChoiceKey = ChoiceKey::new(0x4136_344c_4450_5254);
+/// STP base overlap, with the same four selections as STR.
+pub const STP_WB_CHOICE_KEY: ChoiceKey = ChoiceKey::new(0x4136_3453_5450_5742);
+
 /// The generated route for a scalar shifted-register form (`<MNEMONIC>.shifted`).
 pub fn shifted_register_program_for(mnemonic: &str) -> Option<&'static SemProgram> {
     Some(match mnemonic {
@@ -822,6 +857,7 @@ pub fn program_for(mnemonic: &str) -> Option<&'static SemProgram> {
         "CSETM" => &CSETM,
         "NOP" => &NOP,
         "HINT" => &HINT,
+        "HINTE" => &scalar_int_alu::HINTE,
         "SBC" => &SBC,
         "SBCS" => &SBCS,
         "NGC" => &NGC,
@@ -903,6 +939,13 @@ pub fn program_for(mnemonic: &str) -> Option<&'static SemProgram> {
         "PRFM" => &PRFM,
         "PRFUM" => &PRFUM,
         "YIELD" => &YIELD,
+        "WFE" => &execution_hints::WFE,
+        "WFI" => &execution_hints::WFI,
+        "SEV" => &execution_hints::SEV,
+        "SEVL" => &execution_hints::SEVL,
+        "ESB" => &execution_hints::ESB,
+        "PSB" => &execution_hints::PSB,
+        "CSDB" => &execution_hints::CSDB,
         "SVC" => &SVC,
         "HVC" => &HVC,
         "SMC" => &SMC,
@@ -1170,6 +1213,9 @@ pub fn program_for(mnemonic: &str) -> Option<&'static SemProgram> {
         "CCMP" => &CCMP,
         "CCMN" => &CCMN,
         "EXTR" => &EXTR,
+        "UBFM" => &UBFM,
+        "SBFM" => &SBFM,
+        "BFM" => &BFM,
         "UBFX" => &UBFX,
         "SBFX" => &SBFX,
         "UBFIZ" => &UBFIZ,
@@ -3089,7 +3135,8 @@ mod vm_tests {
             let descriptor = rec
                 .actions
                 .iter()
-                .find_map(SemanticAction::intrinsic_descriptor)
+                .filter_map(SemanticAction::intrinsic_descriptor)
+                .find(|descriptor| descriptor.identity.name == "arm.prefetch")
                 .expect("prefetch emits one structured descriptor");
             assert!(
                 rec.actions.iter().any(|action| matches!(
@@ -3112,7 +3159,7 @@ mod vm_tests {
             assert_eq!(descriptor.inputs[0].width, OpaqueBitWidth::Exact(5));
             assert_eq!(descriptor.inputs[1].role, OpaqueInputRole::Address);
             assert_eq!(event.address, Some(OpaqueValueRef::Input(1)));
-            assert_eq!(event.may_fault, MayFaultPolicy::MayFault);
+            assert_eq!(event.may_fault, MayFaultPolicy::Never);
             assert!(
                 descriptor.volatile,
                 "prefetch must survive effect-aware DCE"
@@ -4639,7 +4686,7 @@ mod vm_tests {
         assert!(rec.actions.iter().any(|action| matches!(
             action,
             SemanticAction::Transaction {
-                model: TransactionModel::PermittedMemorySubset
+                model: TransactionModel::Aarch64StructuredStore
             }
         )));
 
@@ -4808,7 +4855,7 @@ mod vm_tests {
         assert!(rec.actions.iter().any(|action| matches!(
             action,
             SemanticAction::Transaction {
-                model: TransactionModel::PermittedMemorySubset
+                model: TransactionModel::Aarch64StructuredStore
             }
         )));
     }

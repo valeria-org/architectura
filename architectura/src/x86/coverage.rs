@@ -181,6 +181,7 @@ fn locked_rmw_ops(ops: &[MicroOpRef<'_>]) -> Option<bool> {
             | MicroOpRef::StoreContract { .. }
             | MicroOpRef::LoadExcl { .. }
             | MicroOpRef::StoreExcl { .. }
+            | MicroOpRef::StoreExclCond { .. }
             | MicroOpRef::StructuredLoad { .. }
             | MicroOpRef::StructuredStore { .. }
             | MicroOpRef::Intrinsic { .. }

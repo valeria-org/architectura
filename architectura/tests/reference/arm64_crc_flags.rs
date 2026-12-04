@@ -1,16 +1,56 @@
 //! Scalar polynomial-division CRC oracle and exhaustive NZCV transition checks.
-use architectura::arm64::{profile_of, programs, regmap, A64, ARM64_MANIFEST, ARM64_SEMANTICS};
+use architectura::arm64::decode::Farm64Decoder;
+use architectura::arm64::{
+    profile_of, programs, regmap, A64, ARM64_FEATURE_FLAGM, ARM64_FEATURE_FLAGM2, ARM64_MANIFEST,
+    ARM64_SEMANTICS,
+};
 use architectura::reference::{
     execute_sem_program, BitVector, ConcreteEnvironment, ReferenceCompletion,
     ReferenceEmitterConfig, ReferenceProgramInput,
 };
 use architectura_core::{
-    BinaryMode, DecodedImmediate, FlowClass, InsnView, NoState, OperandView, RegisterDesc,
+    BinaryMode, DecodeContext, DecodedImmediate, Decoder, DecoderFailureKind, EnabledFeatures,
+    FlowClass, InsnView, NoDecodeState, NoState, OperandView, RegisterDesc, ResourceLimits,
 };
 
 #[macro_use]
 #[path = "support/shard.rs"]
 mod shard;
+
+#[test]
+fn decoding_flag_instructions_tracks_the_aarch64_ts_feature_level() {
+    let unchanged_nzcv = [0xeb00_03ff_u32, 0xeb1f_001f]; // Unconditional base SUBS forms.
+    let flagm = [0xd500_401f_u32, 0xba03_8405, 0x3a00_080d, 0x3a00_480d];
+    let flagm2 = [0xd500_405f_u32, 0xd500_403f];
+    for (level, features) in [
+        (0, &[][..]), // QEMU cortex-a53, neoverse-n1, and a64fx.
+        (1, &[ARM64_FEATURE_FLAGM][..]),
+        (2, &[ARM64_FEATURE_FLAGM2][..]), // QEMU max, cortex-a710, and neoverse-n2.
+    ] {
+        let context = DecodeContext::for_manifest(
+            &ARM64_MANIFEST,
+            A64,
+            EnabledFeatures::try_from_iter(features.iter().copied(), &ResourceLimits::STANDARD)
+                .unwrap(),
+            NoDecodeState,
+            &ResourceLimits::STANDARD,
+        )
+        .unwrap();
+        for (minimum, words) in [(0, &unchanged_nzcv[..]), (1, &flagm[..]), (2, &flagm2[..])] {
+            for word in words {
+                let result = Farm64Decoder.decode(&word.to_le_bytes(), 0x1000, &context);
+                if level >= minimum {
+                    assert!(result.is_ok(), "{word:08x}, TS={level}");
+                } else {
+                    assert!(
+                        matches!(result, Err(error) if error.kind == DecoderFailureKind::InvalidEncoding),
+                        "{word:08x}, TS={level}"
+                    );
+                }
+            }
+        }
+    }
+}
 
 struct ScalarInsn {
     operands: Vec<OperandView>,

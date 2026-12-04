@@ -1,14 +1,14 @@
 language asem 1.0;
 module arm64.system_barriers;
+import "memory_address.asem";
 
 // System & barriers: DMB/DSB/ISB, PRFM/PRFUM, SVC/HVC/SMC/BRK/HLT/UDF, CLREX,
 // MRS/MSR. Barriers consume the decoder-supplied fence request; the exception
 // generating instructions trap; MRS/MSR retain exact GPR dataflow around an
 // opaque system-register access keyed by the encoded selector.
 
-// `DMB`/`DSB`/`ISB`: the decoded barrier kind, scope (SY/ISH/LD/ST...) and
-// access set ride as an instruction fence; an unknown fence is the fallback
-// when that metadata is unavailable.
+// The decoded fence supplies the required access classes. DSB also carries
+// the maintenance scope and the guest-resolved XS completion policy.
 template barrier() {
     fence instruction;
     finish fallthrough;
@@ -121,11 +121,9 @@ template msr() {
 
 program MSR @slots(2) route "MSR" = msr();
 
-// `PRFM`/`PRFUM <prfop>, address`: one cache-visible prefetch hint, neither a
-// data load nor a NOP. The implementation chooses the cache footprint, so the
-// event has no data width; base-SP forms keep the SP-alignment fault. Literal
-// PRFM carries the resolved address as an immediate; the other forms carry a
-// memory operand whose effective address is the hint's address.
+// Prefetch requests carry the implementation-selected cache footprint and
+// cannot raise a synchronous memory fault. Literal PRFM uses the resolved PC
+// relative address. Register-based forms apply AddressAdd to the original base.
 opaque intrinsic arm_prefetch {
     identity: "arm.prefetch";
     revision: 0;
@@ -148,7 +146,7 @@ opaque intrinsic arm_prefetch {
             volatility: volatile;
             ordering: not_applicable;
             atomicity: non_atomic;
-            may_fault: may_fault;
+            may_fault: never;
         }
     };
     faults: none;
@@ -159,26 +157,31 @@ opaque intrinsic arm_prefetch {
         coverage: opaque_dataflow;
         determinism: deterministic;
         choice_kinds: (none);
-        facets: (external, memory, ordering, faults);
+        facets: (external, memory, ordering);
         approximation: unknown;
         evidence: (none);
-        reasons: (opaque_primitive, missing_fault_detail);
+        reasons: (opaque_primitive);
     };
 }
 
 template prfm() {
     let hint = read operand 0 : bits<operand_width(0)>;
     static if operand_is_memory(1) {
-        let address @slot(1) = effective_address operand 1;
+        let base = memory_base operand 1;
+        let raw = effective_address operand 1;
+        let flags = const 0 : bits<4>;
+        let delta = const 0 : bits<64>;
+        let enabled = const 1 : bits<1>;
+        opaque (backing, address) = prepare_address(base, raw, flags, delta, enabled) : bits<64>;
     } else {
-        let address @slot(1) = read operand 1 : bits<addr_width>;
+        let address = read operand 1 : bits<addr_width>;
     }
     opaque () = arm_prefetch(hint, address) : bits<addr_width>;
     finish fallthrough;
 }
 
-program PRFM @slots(2) route "PRFM" = prfm();
-program PRFUM @slots(2) route "PRFUM" = prfm();
+program PRFM @slots(8) route "PRFM" = prfm();
+program PRFUM @slots(8) route "PRFUM" = prfm();
 
 // `SVC`/`HVC`/`SMC` #imm: supervisor/hypervisor/secure-monitor calls are
 // unconditional software traps whose preferred return is the next instruction.

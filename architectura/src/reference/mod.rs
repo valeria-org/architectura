@@ -57,9 +57,18 @@ mod vector;
 
 #[cfg(feature = "arm64-guest")]
 pub mod aarch64;
+#[cfg(feature = "arm64-guest")]
+pub mod aarch64_asimd_access;
 pub mod aarch64_crypto;
 #[cfg(feature = "arm64-guest")]
 pub mod aarch64_guest;
+#[cfg(feature = "arm64-guest")]
+pub mod aarch64_hints;
+#[cfg(feature = "arm64-semantics")]
+pub mod aarch64_memory;
+#[cfg(feature = "arm64-semantics")]
+pub mod aarch64_ordered_simd;
+pub mod aarch64_walk;
 
 pub use behavior::{
     compare_instruction_behaviors, BehaviorCaseIdentity, BehaviorComparison,
@@ -80,15 +89,20 @@ pub use emitter::{
     ReferenceProgramInput, ReferenceTraceEvent, ReferenceValue, ReferenceVisibilityBoundary,
 };
 pub use environment::{
-    ChoiceEnvironment, ConcreteEnvironment, FaultInjectingEnvironment, FloatingPointEnvironment,
-    FloatingPointRequest, MemoryAccessFilter, MemoryEnvironment, NthMemoryFault, OpaqueEnvironment,
-    OpaqueInvocation, OpaqueResult, ReferenceEnvironment, RegisterEnvironment,
+    AtomicMemoryEffect, AtomicMemoryOperation, ChoiceEnvironment, ConcreteEnvironment,
+    ExclusiveStoreEffect, FaultInjectingEnvironment, FloatingPointEnvironment,
+    FloatingPointRequest, MemoryAccessFilter, MemoryEnvironment, NthMemoryFault, ObservedOpaqueResult,
+    OpaqueEnvironment, OpaqueInvocation, OpaqueMemoryAccess, OpaqueMemoryOrder, OpaqueMemoryTrace,
+    OpaqueResult, ReferenceEnvironment, RegisterEnvironment,
     UnsupportedEnvironment,
 };
 pub use execution::{
-    ChoiceBoundary, EnvironmentError, ExecutionConfig, ExecutionEvent, ExecutionLimit,
+    Aarch64AsimdByteAccess, Aarch64AsimdFaultAccess, Aarch64AsimdMemoryAttempt,
+    Aarch64AsimdObservation, Aarch64TagLookup, ChoiceBoundary, EnvironmentError, MemoryObservations,
+    Aarch64TranslationAttempt,
+    ExecutionConfig, ExecutionEvent, ExecutionLimit,
     ExecutionOutcome, ExecutionSession, ExecutionSessionState, ExecutionStats, MemoryAccessKind,
-    MemoryDelta, MemoryStoreProgress, MemoryWriteFragment, ReferenceError, RegisterDelta,
+    MemoryDelta, MemoryStoreProgress, MemoryWriteFragment, ReferenceError, RegisterDelta, ReservationEstablish,
     StateDelta,
 };
 pub use vector::{

@@ -30,7 +30,7 @@ abi_constants! {
     /// silently drop a store's faults).
     pub const ABI_VERSION: u32 = 4;
     /// Bumped by every compatible (additive) revision of ABI [`ABI_VERSION`].
-    pub const ABI_MINOR_VERSION: u32 = 9;
+    pub const ABI_MINOR_VERSION: u32 = 10;
     pub const NO_SOURCE_LINE: u32 = u32::MAX;
     pub const GUEST_FAULT_LUA_ERROR: u32 = 7;
     pub const GUEST_FAULT_LUA_GC_ERROR: u32 = 8;
@@ -583,6 +583,7 @@ abi_constants! {
     pub const SSA_DEF_WRITE: u32 = 2;
     pub const SSA_DEF_CLOBBER: u32 = 3;
     pub const SSA_DEF_PHI: u32 = 4;
+    pub const SSA_DEF_PRECISE_LOAD_FAULT: u32 = 5;
     pub const SSA_DEF_OTHER: u32 = u32::MAX;
 
     pub const SSA_EDGE_ENTRY: u32 = 0;
@@ -599,6 +600,7 @@ abi_constants! {
     pub const MEMORY_DEF_CALL: u32 = 2;
     pub const MEMORY_DEF_PHI: u32 = 3;
     pub const MEMORY_DEF_PERMITTED_SUBSET: u32 = 4;
+    pub const MEMORY_DEF_UNKNOWN_IF_NONFAULTING: u32 = 5;
     pub const MEMORY_DEF_OTHER: u32 = u32::MAX;
 
     pub const MEMORY_AT_READ: u32 = 0;
@@ -728,6 +730,10 @@ abi_constants! {
     pub const TRANSFER_MASK_OTHER: u32 = u32::MAX;
 
     pub const RESERVATION_NONE: u32 = 0;
+    pub const AARCH64_ASIMD_ACCESS_PRESENT: u32 = 1;
+    pub const AARCH64_ASIMD_ACCESS_TAGCHECKED: u32 = 2;
+    pub const AARCH64_ASIMD_ACCESS_PAN_APPLIES: u32 = 4;
+    pub const AARCH64_ASIMD_ACCESS_STRUCTURED_OFFSET_PRESENT: u32 = 8;
     pub const RESERVATION_ESTABLISH: u32 = 1;
     pub const RESERVATION_TEST_AND_CLEAR: u32 = 2;
     pub const RESERVATION_CLEAR: u32 = 3;
@@ -757,7 +763,18 @@ abi_constants! {
     pub const FENCE_COMPLETION_SYNCHRONIZE_INSTRUCTION_STREAM: u32 = 2;
     pub const FENCE_COMPLETION_CUSTOM: u32 = 3;
     pub const FENCE_COMPLETION_UNKNOWN: u32 = 4;
+    pub const FENCE_COMPLETION_AARCH64_DATA_SYNCHRONIZATION: u32 = 5;
     pub const FENCE_COMPLETION_OTHER: u32 = u32::MAX;
+    pub const AARCH64_DSB_MAINTENANCE_NOT_APPLICABLE: u32 = 0;
+    pub const AARCH64_DSB_MAINTENANCE_NONE: u32 = 1;
+    pub const AARCH64_DSB_MAINTENANCE_NON_SHAREABLE: u32 = 2;
+    pub const AARCH64_DSB_MAINTENANCE_INNER_SHAREABLE: u32 = 3;
+    pub const AARCH64_DSB_MAINTENANCE_OUTER_SHAREABLE: u32 = 4;
+    pub const AARCH64_DSB_MAINTENANCE_OTHER: u32 = u32::MAX;
+    pub const AARCH64_DSB_XS_NOT_APPLICABLE: u32 = 0;
+    pub const AARCH64_DSB_XS_BY_HCRX_EL2: u32 = 1;
+    pub const AARCH64_DSB_XS_ZERO: u32 = 2;
+    pub const AARCH64_DSB_XS_OTHER: u32 = u32::MAX;
 
     pub const CHOICE_SCOPE_FRESH_PER_OBSERVATION: u32 = 0;
     pub const CHOICE_SCOPE_PRODUCED_VALUE: u32 = 1;
@@ -884,7 +901,10 @@ pub struct MemoryAccess {
     pub access_class: u32,
     /// For `ACCESS_CLASS_VENDOR`.
     pub vendor_class: u16,
-    pub reserved: u16,
+    /// Zero-based index within an AArch64 structured store.
+    pub structured_store_member_index: u8,
+    /// Number of elements in the store, or zero when this is not a member.
+    pub structured_store_member_count: u8,
     /// `ALIGNMENT_*`, with the boundary in `alignment_unit`s.
     pub alignment: u32,
     pub alignment_boundary: u32,
@@ -907,7 +927,12 @@ pub struct MemoryAccess {
     pub transfer_mask: u32,
     /// `RESERVATION_*`.
     pub reservation: u32,
-    pub reserved2: u32,
+    /// One if the explicit read is excluded from preceding AArch64 DMB LD/DSB LD reads.
+    pub aarch64_load_barrier_read_excluded: u32,
+    /// One for an explicit AArch64 LDNP read.
+    pub aarch64_non_temporal_pair_read: u32,
+    /// A combination of `AARCH64_ASIMD_ACCESS_*` bits.
+    pub aarch64_asimd_access: u32,
 }
 
 /// `archsem_fence_info`.
@@ -928,6 +953,10 @@ pub struct FenceInfo {
     /// `FENCE_COMPLETION_*`.
     pub completion: u32,
     pub reserved: u32,
+    /// `AARCH64_DSB_MAINTENANCE_*`.
+    pub aarch64_dsb_maintenance: u32,
+    /// `AARCH64_DSB_XS_*`.
+    pub aarch64_dsb_xs: u32,
 }
 
 /// `archsem_fault_info`: a fault or trap a node raises (or may raise).
@@ -1861,12 +1890,16 @@ record_layouts! {
         register_count, registers, steps, detail,
     }
     MemoryAccess => "archsem_memory_access" {
-        struct_size, access_class, vendor_class, reserved, alignment, alignment_boundary,
+        struct_size, access_class, vendor_class, structured_store_member_index,
+        structured_store_member_count, alignment, alignment_boundary,
         alignment_unit, ordering, atomicity, atomic_scope, atomic_shareability, volatility,
-        guard, false_effect, false_load, condition, transfer_mask, reservation, reserved2,
+        guard, false_effect, false_load, condition, transfer_mask, reservation,
+        aarch64_load_barrier_read_excluded, aarch64_non_temporal_pair_read,
+        aarch64_asimd_access,
     }
     FenceInfo => "archsem_fence_info" {
         struct_size, kind, ordering, scope, shareability, access, completion, reserved,
+        aarch64_dsb_maintenance, aarch64_dsb_xs,
     }
     FaultInfo => "archsem_fault_info" { struct_size, trigger, fault_class, condition, name }
     ChoiceInfo => "archsem_choice_info" {

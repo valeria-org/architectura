@@ -3,8 +3,9 @@
 //! remains responsible for translation, permission checks and architectural faults.
 use crate::arm64::tindex::{PrepareError, TIndexState, Transition, TransitionKind};
 use crate::reference::{
-    BitVector, EnvironmentError, MemoryDelta, MemoryEnvironment, OpaqueInvocation, OpaqueResult,
-    StateDelta,
+    BitVector, EnvironmentError, MemoryAccessKind, MemoryDelta, MemoryEnvironment,
+    ObservedOpaqueResult, OpaqueInvocation, OpaqueMemoryAccess, OpaqueMemoryOrder, OpaqueMemoryTrace,
+    OpaqueResult, StateDelta,
 };
 use crate::reference::{RegisterDelta, RegisterEnvironment};
 use architectura_core::{
@@ -36,6 +37,142 @@ pub struct ExtensionBinding {
     pub execute: ExtensionService,
 }
 
+/// Typed translation maintenance input for a guest extension binding.
+#[derive(Clone, Copy)]
+pub struct TlbiInvocation {
+    pub instruction: crate::arm64::tlbi::Tlbi,
+    pub operand: u128,
+    pub pc: u64,
+}
+
+/// Effective controls for one checked translation-maintenance invocation.
+#[derive(Clone, Copy)]
+pub struct TlbiPolicy<'a> {
+    pub features: &'a architectura_core::EnabledFeatures,
+    pub access: crate::arm64::tlbi::AccessState,
+    pub translation: crate::arm64::tlbi::TranslationState,
+    pub broadcast: crate::arm64::tlbi::BroadcastState,
+    pub domains: crate::arm64::tlbi::DomainRegisters<'a>,
+    pub effective_fnxs: bool,
+    pub reserved_rt: Option<crate::arm64::tlbi::ReservedRtChoice>,
+    pub range: crate::arm64::tlbi::RangeResolution,
+}
+
+/// A checked maintenance operation ready to apply to the guest's caches.
+pub struct PreparedTlbi {
+    pub delivery: crate::arm64::tlbi::Delivery,
+    pub selection: crate::arm64::tlbi::EntrySelection,
+}
+
+impl TlbiInvocation {
+    pub fn decode(invocation: OpaqueInvocation<'_>) -> Result<Option<Self>, EnvironmentError> {
+        let pair = match invocation.descriptor.identity.name.as_str() {
+            "aarch64.system.tlbi.state" => false,
+            "aarch64.system.tlbip.binding" => true,
+            _ => return Ok(None),
+        };
+        let bad_contract = || {
+            EnvironmentError::unsupported(
+                "AArch64 TLBI",
+                "invalid translation maintenance contract",
+            )
+        };
+        if invocation.descriptor.identity.revision != 0 {
+            return Err(bad_contract());
+        }
+        let widths: &[u16] = if pair {
+            &[32, 128, 64, 64, 64]
+        } else {
+            &[32, 64, 64]
+        };
+        contract(invocation, widths, &[])?;
+        let args = invocation.arguments;
+        let instruction = crate::arm64::tlbi::Tlbi::from_word(args[0].low_u64() as u32)
+            .filter(|instruction| instruction.paired() == pair)
+            .ok_or_else(bad_contract)?;
+        let low = u128::from(args[1].low_u64());
+        let (operand, pc) = if pair {
+            let high = args[1].limbs()[1];
+            if high != args[2].low_u64() {
+                return Err(bad_contract());
+            }
+            (low | u128::from(high) << 64, args[3].low_u64())
+        } else {
+            (low, args[2].low_u64())
+        };
+        Ok(Some(Self {
+            instruction,
+            operand,
+            pc,
+        }))
+    }
+
+    /// Check access before resolving cache selection or broadcasting an effect.
+    /// A successful empty result is a retired instruction with no TLB effect.
+    pub fn prepare(self, policy: TlbiPolicy<'_>) -> Result<Option<PreparedTlbi>, EnvironmentError> {
+        use crate::arm64::tlbi::{AccessDecision, BroadcastState, DeliveryError};
+        use architectura_core::{FaultClass, FaultKind, FaultTrigger};
+        let undefined = || fault("aarch64.tlbi.undefined", FaultTrigger::Undefined);
+        let access = self
+            .instruction
+            .resolve_access(policy.features, policy.access);
+        match access {
+            AccessDecision::Undefined => return Err(undefined()),
+            AccessDecision::Trap(trap) => {
+                let name = if trap.target_el == 2 {
+                    "aarch64.tlbi.trap_el2"
+                } else {
+                    "aarch64.tlbi.trap_el3"
+                };
+                return Err(EnvironmentError::architectural_fault_with_value(
+                    FaultKind::new(name, FaultTrigger::Privileged, FaultClass::Fault),
+                    bv(u64::from(trap.esr), 32),
+                ));
+            }
+            _ => {}
+        }
+        let Some(context) = access.translation_context(
+            self.instruction,
+            policy.features,
+            policy.access,
+            policy.translation,
+        ) else {
+            return Ok(None);
+        };
+        let delivery = self
+            .instruction
+            .resolve_delivery(
+                self.operand,
+                BroadcastState {
+                    current_el: policy.access.current_el,
+                    el2_enabled: policy.access.el2_enabled,
+                    tlbid_implemented: context.tlbid_implemented,
+                    ..policy.broadcast
+                },
+                policy.domains,
+                policy.effective_fnxs,
+                policy.reserved_rt,
+            )
+            .map_err(|error| {
+                if error == DeliveryError::Undefined {
+                    undefined()
+                } else {
+                    EnvironmentError::unsupported("AArch64 TLBI delivery", format!("{error:?}"))
+                }
+            })?;
+        let selection = self
+            .instruction
+            .entry_selection(self.operand, context, policy.range)
+            .map_err(|error| {
+                EnvironmentError::unsupported("AArch64 TLBI selection", format!("{error:?}"))
+            })?;
+        Ok(Some(PreparedTlbi {
+            delivery,
+            selection,
+        }))
+    }
+}
+
 /// Allocation tags have a separate byte plane, indexed by the aligned logical
 /// granule address. Each byte contains one four-bit allocation tag.
 pub const ALLOCATION_TAG_SPACE: AddrSpace = AddrSpace::Vendor(0xa64);
@@ -63,10 +200,18 @@ impl MemoryPolicy {
 #[derive(Clone, Debug, Default)]
 pub struct State {
     pub memory: Option<MemoryPolicy>,
+    pub hints: Option<super::aarch64_hints::HintState>,
+    pub unprivileged: Option<super::aarch64_memory::UnprivilegedMemoryPolicy>,
+    pub limited_order: Option<LimitedOrderPolicy>,
+    pub cpa: Option<crate::arm64::CpaPolicy>,
     pub tindex: Option<TIndexPolicy>,
     pub atomic: Option<AtomicPolicy>,
     pub mte: Option<MtePolicy>,
     pub ls64: Option<Ls64Policy>,
+    pub dc_zva: Option<DcZvaPolicy>,
+    /// Resolved CheckCFLTEnabled permission from the executing EL, host mode,
+    /// and SCTLR2.EnCF0. A missing decision requires an explicit guest binding.
+    pub conditional_fault_enabled: Option<bool>,
     /// Caller-supplied architectural trees for lengths whose topology is not
     /// established by the published power-of-two FPReduce helper.
     pub reduction_plans: BTreeMap<(u16, u16), crate::arm64::sve_fp_reduce::ReductionPlan>,
@@ -78,6 +223,13 @@ pub struct State {
     lease: Option<Lease>,
     deferred_mops_fault: Option<(u64, EnvironmentError)>,
     next_token: u64,
+}
+
+/// Per-PE LORegion system register state and effective access controls.
+#[derive(Clone, Debug)]
+pub struct LimitedOrderPolicy {
+    pub regions: crate::arm64::limited_order::RegionBank,
+    pub access: crate::arm64::limited_order::AccessControls,
 }
 /// Resolved device response: whether data transfers and the returned status.
 pub type Ls64Response = fn(u32, u64) -> Result<(bool, u64), EnvironmentError>;
@@ -91,6 +243,68 @@ pub struct Ls64Policy {
     /// bool selects whether this concrete outcome transfers the supplied data.
     pub response: Option<Ls64Response>,
 }
+/// Effective instruction access after resolving DZE, TDZ, TGE and fine-grained traps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DcZvaAccess {
+    Allowed,
+    TrapToEl1,
+    TrapToEl2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DcZvaBlock {
+    pub original_address: u64,
+    pub virtual_base: u64,
+    pub bytes: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DcZvaRegion {
+    Normal { address: u64 },
+    Device,
+}
+
+/// Block translation, write permission, and watchpoint checks before any stores.
+pub type DcZvaTranslate = fn(DcZvaBlock) -> Result<DcZvaRegion, EnvironmentError>;
+/// The synchronous tag check for a byte, given its offset in the original block.
+pub type DcZvaCheckTag =
+    fn(&mut dyn MemoryEnvironment, DcZvaBlock, u16) -> Result<(), EnvironmentError>;
+
+#[derive(Clone, Copy, Debug)]
+pub struct DcZvaPolicy {
+    bytes: u16,
+    pub access: DcZvaAccess,
+    /// Omit for a flat Normal memory image with the configured TBI mask.
+    pub translate: Option<DcZvaTranslate>,
+    /// Omit when the effective access does not check allocation tags.
+    pub check_tag: Option<DcZvaCheckTag>,
+}
+
+impl DcZvaPolicy {
+    pub fn from_dczid_bs(bs: u8, access: DcZvaAccess) -> Result<Self, EnvironmentError> {
+        if bs > 9 {
+            return Err(EnvironmentError::failure(
+                "DC ZVA",
+                "DCZID_EL0.BS exceeds 9",
+            ));
+        }
+        Ok(Self {
+            bytes: 4 << bs,
+            access,
+            translate: None,
+            check_tag: None,
+        })
+    }
+
+    pub fn block(self, original_address: u64) -> DcZvaBlock {
+        DcZvaBlock {
+            original_address,
+            virtual_base: original_address & !(u64::from(self.bytes) - 1),
+            bytes: self.bytes,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct MtePolicy {
     pub enabled: bool,
@@ -236,9 +450,50 @@ fn store<E: MemoryEnvironment>(
         request: r,
         previous,
         value,
+        aarch64_asimd_access: None,
     });
     Ok(())
 }
+
+#[derive(Clone, Copy)]
+struct MopsAddress {
+    logical: u64,
+    virtual_address: u64,
+    offset: u64,
+}
+
+fn mops_access<E: MemoryEnvironment>(
+    env: &mut E,
+    delta: &mut StateDelta,
+    trace: Option<&mut OpaqueMemoryTrace>,
+    address: MopsAddress,
+    request: MemoryAccessRequest,
+    store_value: Option<BitVector>,
+) -> Result<BitVector, EnvironmentError> {
+    let (kind, outcome) = if let Some(value) = store_value {
+        (
+            MemoryAccessKind::Store,
+            store(env, delta, address.virtual_address, value.clone(), request.clone()).map(|()| value),
+        )
+    } else {
+        (
+            MemoryAccessKind::Load,
+            env.load_memory(&bv(address.virtual_address, 64), &request),
+        )
+    };
+    if let Some(trace) = trace {
+        trace.accesses.push(OpaqueMemoryAccess {
+            kind,
+            logical_address: bv(address.logical, 64),
+            virtual_address: bv(address.virtual_address, 64),
+            request,
+            transfer_offset: address.offset,
+            outcome: outcome.clone(),
+        });
+    }
+    outcome
+}
+
 fn contract(
     i: OpaqueInvocation<'_>,
     inputs: &[u16],
@@ -262,7 +517,131 @@ fn contract(
     }
     Ok(())
 }
+
+fn is_dc_zva(i: OpaqueInvocation<'_>) -> bool {
+    i.descriptor.identity.name == "aarch64.system.dc.state"
+        && i.descriptor.identity.revision == 0
+        && i.arguments.first().is_some_and(|word| {
+            word.bits() == 32 && crate::arm64::base_system::is_dc_zva(word.low_u64() as u32)
+        })
+}
+
+fn dc_zva_trap(access: DcZvaAccess, word: u32) -> Option<EnvironmentError> {
+    use architectura_core::{FaultClass, FaultKind, FaultTrigger};
+    let name = match access {
+        DcZvaAccess::Allowed => return None,
+        DcZvaAccess::TrapToEl1 => "aarch64.dczva.trap_el1",
+        DcZvaAccess::TrapToEl2 => "aarch64.dczva.trap_el2",
+    };
+    // AArch64_SystemAccessTrapSyndrome, EC=0x18 and IL=1.
+    let iss = ((word >> 19 & 3) << 20)
+        | ((word >> 5 & 7) << 17)
+        | ((word >> 16 & 7) << 14)
+        | ((word >> 12 & 15) << 10)
+        | ((word & 31) << 5)
+        | ((word >> 8 & 15) << 1)
+        | (word >> 21 & 1);
+    let esr = (0x18 << 26) | (1 << 25) | iss;
+    Some(EnvironmentError::architectural_fault_with_value(
+        FaultKind::new(name, FaultTrigger::Privileged, FaultClass::Fault),
+        bv(u64::from(esr), 32),
+    ))
+}
+
+fn is_cpa_control(i: OpaqueInvocation<'_>) -> bool {
+    i.descriptor.identity.revision == 0
+        && matches!(
+            i.descriptor.identity.name.as_str(),
+            "aarch64.cpa.controls" | "aarch64.cpa.sve.controls"
+        )
+}
+
 impl State {
+    /// Bounds the ordered attempt trace, separately from committed writes.
+    pub fn memory_trace_bound(&self, invocation: OpaqueInvocation<'_>) -> Option<usize> {
+        if invocation.descriptor.identity.name != "aarch64.mops.memory_stage"
+            || invocation.descriptor.identity.revision != 0
+            || self.memory.as_ref()?.mops.is_none()
+            || self.extensions.contains_key(&(
+                invocation.descriptor.identity.name.clone(),
+                invocation.descriptor.identity.revision,
+            ))
+        {
+            return None;
+        }
+        let word = invocation.arguments.first()?.low_u64() as u32;
+        let (kind, _) = crate::arm64::mops::decoded_kind_stage(word)?;
+        let quota = usize::try_from(invocation.arguments.get(6)?.low_u64()).unwrap_or(usize::MAX);
+        Some(match kind {
+            0 | 1 => quota.saturating_mul(2),
+            2 => quota,
+            3 => quota.saturating_add(quota / 16),
+            _ => quota / 16,
+        })
+    }
+
+    /// External mutation bound for a configured LOR system register access.
+    pub fn limited_order_effect_bound(&self, i: OpaqueInvocation<'_>) -> Option<usize> {
+        (self.limited_order.is_some() && i.descriptor.identity.revision == 0
+            && matches!(i.descriptor.identity.name.as_str(), "aarch64.lor.read" | "aarch64.lor.write"))
+        .then_some(0)
+    }
+
+    /// Execute a LOR system register access independently of vector bindings.
+    pub fn invoke_limited_order(
+        &mut self,
+        i: OpaqueInvocation<'_>,
+    ) -> Result<Option<OpaqueResult>, EnvironmentError> {
+        use crate::arm64::limited_order::{RegisterAccess, RegisterFault};
+        use architectura_core::{FaultClass, FaultKind, FaultTrigger};
+        if self.limited_order_effect_bound(i).is_none() {
+            return Ok(None);
+        }
+        let read = i.descriptor.identity.name == "aarch64.lor.read";
+        if read {
+            contract(i, &[32], &[64])?;
+        } else {
+            contract(i, &[32, 64], &[])?;
+        }
+        let access = RegisterAccess::from_word(i.arguments[0].low_u64() as u32)
+            .filter(|access| access.read == read)
+            .ok_or_else(|| EnvironmentError::failure("AArch64 LOR", "invalid register access"))?;
+        let policy = self.limited_order.as_mut().unwrap();
+        let fault = access.check(policy.access).err().map(|error| match error {
+            RegisterFault::Undefined => fault("aarch64.lor.undefined", FaultTrigger::Undefined),
+            RegisterFault::Trap { target_el, esr } => {
+                let name = if target_el == 2 { "aarch64.lor.trap_el2" } else { "aarch64.lor.trap_el3" };
+                EnvironmentError::architectural_fault_with_value(
+                    FaultKind::new(name, FaultTrigger::Privileged, FaultClass::Fault),
+                    bv(u64::from(esr), 32),
+                )
+            }
+        });
+        let mut outputs = Vec::new();
+        if fault.is_none() {
+            if read {
+                outputs.push(bv(policy.regions.read(access.register), 64));
+            } else {
+                policy.regions.write(access.register, i.arguments[1].low_u64());
+            }
+        }
+        Ok(Some(OpaqueResult { outputs, effects: Some(StateDelta::default()), fault }))
+    }
+
+    pub fn ordered_simd_memory(&self) -> super::aarch64_ordered_simd::MemoryControls {
+        let mut controls = super::aarch64_ordered_simd::MemoryControls {
+            cpa: self.cpa.unwrap_or_default(),
+            unprivileged: self.unprivileged,
+            ..Default::default()
+        };
+        if let Some(policy) = &self.memory {
+            controls.endian = policy.endian;
+            controls.enforce_sp_alignment = policy.enforce_sp_alignment;
+            controls.address_mask = policy.address_mask;
+        }
+        controls
+    }
+
     /// Maximum mutations, checked before entering a service. Limits are exact
     /// for single accesses and conservative for the configured MOPS quota.
     pub fn effect_bound(&self, i: OpaqueInvocation<'_>) -> Option<usize> {
@@ -272,12 +651,40 @@ impl State {
         )) {
             return Some(binding.max_mutations);
         }
+        if let Some(hint) = super::aarch64_hints::Hint::decode(i)
+            && self.hints.as_ref().is_some_and(|hints| hints.accepts(hint))
+        {
+            return Some(0);
+        }
+        if let Some(bound) = self.limited_order_effect_bound(i) {
+            return Some(bound);
+        }
+        if let Some(bound) = super::aarch64_memory::effect_bound(i) {
+            return Some(bound);
+        }
+        if self.cpa.is_some() && is_cpa_control(i) {
+            return Some(0);
+        }
+        if let Some(policy) = self.dc_zva
+            && is_dc_zva(i)
+        {
+            return Some(if policy.access == DcZvaAccess::Allowed {
+                usize::from(policy.bytes)
+            } else {
+                0
+            });
+        }
         if matches!(
             i.descriptor.identity.name.as_str(),
             "aarch64.sve.fp.reduction.plan"
                 | "aarch64.sve.fp.quad.reduction.plan"
                 | "aarch64.sve.aes2.key_index"
         ) {
+            return Some(0);
+        }
+        if self.conditional_fault_enabled.is_some()
+            && i.descriptor.identity.name == "aarch64.cflt.access"
+        {
             return Some(0);
         }
         if self.mte.is_some() {
@@ -329,10 +736,16 @@ impl State {
             | "aarch64.mops.controls"
             | "aarch64.mops.stage_quota"
             | "aarch64.mops.deferred_abort" => 0,
-            "aarch64.decoder_extension.memory.store" => 1,
+            "aarch64.decoder_extension.memory.store" => {
+                if i.descriptor.identity.revision == 1 {
+                    8
+                } else {
+                    1
+                }
+            }
             "aarch64.lscp.setup" | "aarch64.lscp.load" => 0,
             "aarch64.lscp.store" => 16,
-            "aarch64.mops.memory_stage" => {
+            "aarch64.mops.memory_stage" if i.descriptor.identity.revision == 0 => {
                 let quota = i.arguments.get(6)?.low_u64();
                 usize::try_from(quota.checked_add(quota / 16)?).ok()?
             }
@@ -347,6 +760,27 @@ impl State {
         b: &crate::arm64::guest::Bindings,
         i: OpaqueInvocation<'_>,
     ) -> Result<Option<OpaqueResult>, EnvironmentError> {
+        self.invoke_inner(env, b, i, None)
+    }
+
+    pub fn invoke_observed<E: GuestEnvironment>(
+        &mut self,
+        env: &mut E,
+        bindings: &crate::arm64::guest::Bindings,
+        invocation: OpaqueInvocation<'_>,
+    ) -> Result<Option<ObservedOpaqueResult>, EnvironmentError> {
+        let mut memory_trace = None;
+        let result = self.invoke_inner(env, bindings, invocation, Some(&mut memory_trace))?;
+        Ok(result.map(|result| ObservedOpaqueResult { result, memory_trace }))
+    }
+
+    fn invoke_inner<E: GuestEnvironment>(
+        &mut self,
+        env: &mut E,
+        b: &crate::arm64::guest::Bindings,
+        i: OpaqueInvocation<'_>,
+        observed: Option<&mut Option<OpaqueMemoryTrace>>,
+    ) -> Result<Option<OpaqueResult>, EnvironmentError> {
         if self.effect_bound(i).is_none() {
             return Ok(None);
         }
@@ -357,11 +791,63 @@ impl State {
             contract(i, &binding.inputs, &binding.outputs)?;
             return (binding.execute)(&mut binding.state, env, i).map(Some);
         }
-        if i.descriptor.identity.revision != 0 {
+        if let Some(hint) = super::aarch64_hints::Hint::decode(i)
+            && let Some(hints) = self.hints.as_mut()
+            && hints.accepts(hint)
+        {
+            contract(i, hint.inputs(), &[])?;
+            return hints.invoke(hint, i).map(Some);
+        }
+        if let Some(result) = self.invoke_limited_order(i)? {
+            return Ok(Some(result));
+        }
+        if super::aarch64_memory::effect_bound(i).is_some() {
+            return super::aarch64_memory::invoke(env, i, self.ordered_simd_memory(), Some(b));
+        }
+        if let Some(cpa) = self.cpa
+            && is_cpa_control(i)
+        {
+            contract(i, &[], &[2])?;
+            let available = cpa.instructions()
+                && (i.descriptor.identity.name == "aarch64.cpa.controls"
+                    || b.scalable.sve_implemented);
+            return Ok(Some(OpaqueResult {
+                outputs: if available {
+                    vec![bv(u64::from(cpa.controls()), 2)]
+                } else {
+                    Vec::new()
+                },
+                effects: Some(StateDelta::default()),
+                fault: (!available).then(undef),
+            }));
+        }
+        if let Some(policy) = self.dc_zva
+            && is_dc_zva(i)
+        {
+            return self.dc_zva_service(env, i, policy).map(Some);
+        }
+        let revision = u32::from(matches!(
+            i.descriptor.identity.name.as_str(),
+            "aarch64.lscp.setup" | "aarch64.lscp.load" | "aarch64.lscp.store"
+                | "aarch64.decoder_extension.memory.load" | "aarch64.decoder_extension.memory.store"
+        ));
+        let legacy = i.descriptor.identity.revision == 0;
+        if !legacy && i.descriptor.identity.revision != revision {
             return Err(EnvironmentError::unsupported(
                 "AArch64 guest service",
                 "unsupported revision",
             ));
+        }
+        if i.descriptor.identity.name == "aarch64.cflt.access" {
+            contract(i, &[], &[])?;
+            if !b.has_feature("CFLT") || self.conditional_fault_enabled != Some(true) {
+                return Err(undef());
+            }
+            return Ok(Some(OpaqueResult {
+                outputs: Vec::new(),
+                effects: Some(StateDelta::default()),
+                fault: None,
+            }));
         }
         if matches!(
             i.descriptor.identity.name.as_str(),
@@ -383,7 +869,7 @@ impl State {
             return self.mte_service(env, b, i).map(Some);
         }
         if i.descriptor.identity.name.starts_with("aarch64.ls64.") {
-            return self.ls64_service(env, i).map(Some);
+            return self.ls64_service(env, b, i).map(Some);
         }
         if i.descriptor.identity.name.starts_with("aarch64.rcw.")
             || i.descriptor.identity.name.starts_with("aarch64.lsfe.")
@@ -402,8 +888,16 @@ impl State {
         let run = (|| -> Result<Vec<BitVector>, EnvironmentError> {
             match name {
                 "aarch64.lscp.setup" => {
-                    contract(i, &[32, 64, 64], &[64, 64, 64])?;
-                    if !b.has_feature("LSCP") {
+                    contract(
+                        i,
+                        if legacy {
+                            &[32, 64, 64]
+                        } else {
+                            &[32, 64, 64, 2]
+                        },
+                        &[64, 64, 64],
+                    )?;
+                    if !(b.has_feature("LSCP") || b.has_feature("LSC64B")) {
                         return Err(undef());
                     }
                     let word = args[0] as u32;
@@ -411,16 +905,23 @@ impl State {
                     if args[2] != 0 {
                         return Err(undef());
                     }
-                    if load && word & 31 == word >> 16 & 31 {
-                        return Err(undef());
-                    }
+                    let unknown = if load && word & 31 == word >> 16 & 31 {
+                        match args.get(3).copied().unwrap_or(1) {
+                            0 => 12,
+                            1 => return Err(undef()),
+                            2 => return Ok(vec![bv(0, 64), bv(0, 64), bv(0, 64)]),
+                            _ => return Err(undef()),
+                        }
+                    } else {
+                        0
+                    };
                     if word >> 5 & 31 == 31 && p.enforce_sp_alignment && args[1] & 15 != 0 {
                         return Err(fault(
                             "aarch64.sp.alignment",
                             architectura_core::FaultTrigger::Alignment,
                         ));
                     }
-                    let descriptor = 2 | u64::from(p.endian == MemoryEndian::Big);
+                    let descriptor = 2 | unknown | u64::from(p.endian == MemoryEndian::Big);
                     Ok(vec![
                         bv(args[1] & p.address_mask, 64),
                         bv(descriptor, 64),
@@ -437,36 +938,48 @@ impl State {
                             vec![]
                         });
                     }
-                    let ordering = match &i.descriptor.memory {
-                        architectura_core::OpaqueMemoryBehavior::Events(events) => events
-                            .first()
-                            .map_or(MemoryOrdering::Unknown, |event| event.ordering),
-                        _ => MemoryOrdering::Unknown,
+                    use crate::arm64::pair_memory::LSCP_PAIR;
+                    use architectura_core::{Atomicity, OpaqueMemoryBehavior};
+                    let policy = Atomicity::GuestDefined {
+                        policy: LSCP_PAIR,
+                        group: None,
                     };
-                    let r = request(AddrSpace::Data, 128, p.endian, ordering);
-                    if load {
-                        Ok(vec![env.load_memory(&bv(args[1] & p.address_mask, 64), &r)?])
-                    } else {
-                        // The pair is non-atomic. Byte events retain all stores
-                        // completed before a later architectural access fault.
-                        for n in 0..16 {
-                            let index = if p.endian == MemoryEndian::Big {
-                                15 - n
-                            } else {
-                                n
-                            };
-                            let value =
-                                i.arguments[3].extract_range(index * 8, 8).map_err(|e| {
-                                    EnvironmentError::failure("LSCP pair", e.to_string())
-                                })?;
-                            store(
-                                env,
-                                &mut delta,
-                                args[1].wrapping_add(u64::from(n)) & p.address_mask,
-                                value,
-                                request(AddrSpace::Data, 8, MemoryEndian::Little, ordering),
-                            )?;
+                    let OpaqueMemoryBehavior::Events(events) = &i.descriptor.memory else {
+                        return Err(EnvironmentError::failure(
+                            "LSCP pair",
+                            "missing memory contract",
+                        ));
+                    };
+                    let [event] = events.as_slice() else {
+                        return Err(EnvironmentError::failure(
+                            "LSCP pair",
+                            "expected one memory event",
+                        ));
+                    };
+                    let declared_policy = if legacy {
+                        Atomicity::GuestDefined {
+                            policy: crate::arm64::programs::A64_RCPC3_PAIR_LOW_FIRST,
+                            group: None,
                         }
+                    } else {
+                        policy
+                    };
+                    if event.atomicity != declared_policy {
+                        return Err(EnvironmentError::failure(
+                            "LSCP pair",
+                            "incorrect atomicity contract",
+                        ));
+                    }
+                    env.preflight_guest_atomicity(LSCP_PAIR)?;
+                    let mut r = request(AddrSpace::Data, 128, p.endian, event.ordering);
+                    r.atomicity = policy;
+                    r.volatility = event.volatility;
+                    if load {
+                        Ok(vec![env.load_memory(&bv(args[1], 64), &r)?])
+                    } else {
+                        super::aarch64_ordered_simd::store_ordered_transfer(
+                            env, &mut delta, &bv(args[1], 64), &i.arguments[3], r,
+                        )?;
                         Ok(vec![])
                     }
                 }
@@ -495,11 +1008,15 @@ impl State {
                             }
                         }
                         crate::arm64::decoder_extensions::Form::Lane { .. } => {
-                            if !b.has_feature("LRCPC3") {
+                            if !b.has_feature("AdvSIMD")
+                                || !(b.has_feature("LRCPC3") || b.has_feature("SVE_LRCPC"))
+                            {
                                 return Err(undef());
                             }
                             b.check_simd_access().map_err(|e| binding(e, b))?;
+                            b.check_streaming_simd(args[2] != 0).map_err(|e| binding(e, b))?;
                         }
+                        _ => return Err(undef()),
                     }
                     if word >> 5 & 31 == 31 && p.enforce_sp_alignment && args[1] & 15 != 0 {
                         return Err(fault(
@@ -528,6 +1045,7 @@ impl State {
                                 MemoryOrdering::Release
                             },
                         ),
+                        _ => return Err(undef()),
                     };
                     contract(
                         i,
@@ -542,7 +1060,7 @@ impl State {
                         return Err(undef());
                     }
                     let address = args[1].wrapping_add(args[2]) & p.address_mask;
-                    let r = request(
+                    let mut r = request(
                         AddrSpace::Data,
                         bits,
                         if bits == 8 {
@@ -552,10 +1070,39 @@ impl State {
                         },
                         ordering,
                     );
+                    if !legacy {
+                        use architectura_core::{Atomicity, OpaqueMemoryBehavior, OpaqueValueRef};
+                        let policy = crate::arm64::pair_memory::SIMD_ORDERED;
+                        let atomicity = Atomicity::GuestDefined {
+                            policy,
+                            group: None,
+                        };
+                        if !matches!(f, crate::arm64::decoder_extensions::Form::Lane { .. })
+                            || args[2] != 0
+                            || address != args[1]
+                            || !matches!(&i.descriptor.memory, OpaqueMemoryBehavior::Events(events)
+                                if matches!(events.as_slice(), [event] if event.atomicity == atomicity
+                                    && event.ordering == ordering
+                                    && event.address == Some(OpaqueValueRef::Input(1))))
+                        {
+                            return Err(EnvironmentError::failure(
+                                "AArch64 ordered SIMD transfer",
+                                "incorrect memory contract",
+                            ));
+                        }
+                        env.preflight_guest_atomicity(policy)?;
+                        r.atomicity = atomicity;
+                    }
                     if load {
                         Ok(vec![env.load_memory(&bv(address, 64), &r)?])
                     } else {
-                        store(env, &mut delta, address, i.arguments[3].clone(), r)?;
+                        if legacy {
+                            store(env, &mut delta, address, i.arguments[3].clone(), r)?;
+                        } else {
+                            super::aarch64_ordered_simd::store_ordered_transfer(
+                                env, &mut delta, &bv(address, 64), &i.arguments[3], r,
+                            )?;
+                        }
                         Ok(vec![])
                     }
                 }
@@ -615,6 +1162,20 @@ impl State {
                     let option_a = args[4] != 0;
                     let forward = args[5] != 0;
                     let quota = args[6];
+                    policy.controls(args[0] as u32).map_err(|error| {
+                        EnvironmentError::failure("MOPS memory stage", format!("{error:?}"))
+                    })?;
+                    let remaining = if option_a && forward {
+                        args[3].wrapping_neg()
+                    } else {
+                        args[3]
+                    };
+                    if quota > remaining || (kind >= 3 && !quota.is_multiple_of(16)) {
+                        return Err(EnvironmentError::failure(
+                            "MOPS memory stage",
+                            "quota is outside the formatted transfer",
+                        ));
+                    }
                     let logical = |pointer: u64, offset: u64| {
                         if option_a {
                             if forward {
@@ -628,7 +1189,15 @@ impl State {
                             pointer.wrapping_sub(offset + 1)
                         }
                     };
-                    let address = |pointer, offset| logical(pointer, offset) & p.address_mask;
+                    let address = |pointer, offset, granule| {
+                        let alignment_mask = if granule { !15 } else { u64::MAX };
+                        let logical = logical(pointer, offset) & alignment_mask;
+                        MopsAddress { logical, virtual_address: logical & p.address_mask, offset }
+                    };
+                    let mut trace = observed.map(|output| output.insert(OpaqueMemoryTrace {
+                        order: if kind < 2 { OpaqueMemoryOrder::Aarch64MopsCopy } else { OpaqueMemoryOrder::None },
+                        accesses: Vec::new(),
+                    }));
                     let mut credit = 0;
                     while credit < quota {
                         let block = policy.block_bytes.min(quota - credit);
@@ -642,14 +1211,18 @@ impl State {
                                 let mut buffered = Vec::new();
                                 for n in 0..block {
                                     let offset = block_start + n;
-                                    match env.load_memory(
-                                        &bv(address(args[2], offset), 64),
-                                        &request(
+                                    match mops_access(
+                                        env,
+                                        &mut delta,
+                                        trace.as_deref_mut(),
+                                        address(args[2], offset, false),
+                                        request(
                                             AddrSpace::Data,
                                             8,
                                             MemoryEndian::Little,
                                             MemoryOrdering::Unordered,
                                         ),
+                                        None,
                                     ) {
                                         Ok(value) => buffered.push(value),
                                         Err(
@@ -668,17 +1241,18 @@ impl State {
                                     }
                                 }
                                 for (n, value) in buffered.into_iter().enumerate() {
-                                    store(
+                                    mops_access(
                                         env,
                                         &mut delta,
-                                        address(args[1], block_start + n as u64),
-                                        value,
+                                        trace.as_deref_mut(),
+                                        address(args[1], block_start + n as u64, false),
                                         request(
                                             AddrSpace::Data,
                                             8,
                                             MemoryEndian::Little,
                                             MemoryOrdering::Unordered,
                                         ),
+                                        Some(value),
                                     )?;
                                     credit += 1;
                                 }
@@ -686,17 +1260,18 @@ impl State {
                                 for n in 0..block {
                                     let offset = block_start + n;
                                     let value = bv(args[2] & 255, 8);
-                                    if let Err(e) = store(
+                                    if let Err(e) = mops_access(
                                         env,
                                         &mut delta,
-                                        address(args[1], offset),
-                                        value,
+                                        trace.as_deref_mut(),
+                                        address(args[1], offset, false),
                                         request(
                                             AddrSpace::Data,
                                             8,
                                             MemoryEndian::Little,
                                             MemoryOrdering::Unordered,
                                         ),
+                                        Some(value),
                                     ) {
                                         if !matches!(
                                             e,
@@ -719,18 +1294,18 @@ impl State {
                                 // MemSetTags visits granules from the high end,
                                 // including after an earlier data write abort.
                                 for n in (0..block / 16).rev().map(|n| n * 16) {
-                                    let a = address(args[1], block_start + n) & !15;
-                                    if let Err(e) = store(
+                                    if let Err(e) = mops_access(
                                         env,
                                         &mut delta,
-                                        a,
-                                        bv(logical(args[1], block_start) >> 56 & 15, 8),
+                                        trace.as_deref_mut(),
+                                        address(args[1], block_start + n, true),
                                         request(
                                             ALLOCATION_TAG_SPACE,
                                             8,
                                             MemoryEndian::Little,
                                             MemoryOrdering::Unordered,
                                         ),
+                                        Some(bv(logical(args[1], block_start) >> 56 & 15, 8)),
                                     ) {
                                         if !matches!(
                                             e,
@@ -803,6 +1378,98 @@ impl State {
             })),
             Err(error) => Err(error),
         }
+    }
+
+    fn dc_zva_service<E: MemoryEnvironment>(
+        &self,
+        env: &mut E,
+        i: OpaqueInvocation<'_>,
+        policy: DcZvaPolicy,
+    ) -> Result<OpaqueResult, EnvironmentError> {
+        use architectura_core::{FaultClass, FaultKind, FaultTrigger, MemoryVolatility};
+
+        contract(i, &[32, 64, 64], &[])?;
+        let word = i.arguments[0].low_u64() as u32;
+        let block = policy.block(if word & 31 == 31 {
+            0
+        } else {
+            i.arguments[1].low_u64()
+        });
+        let mut delta = StateDelta::default();
+        let run = (|| {
+            if let Some(trap) = dc_zva_trap(policy.access, word) {
+                return Err(trap);
+            }
+            let region = if let Some(translate) = policy.translate {
+                translate(block)?
+            } else {
+                let flat = self.memory.as_ref().ok_or_else(|| {
+                    EnvironmentError::unsupported("DC ZVA", "missing flat memory policy")
+                })?;
+                let offset_mask = u64::from(block.bytes) - 1;
+                if flat.address_mask & offset_mask != offset_mask {
+                    return Err(EnvironmentError::failure(
+                        "DC ZVA",
+                        "address mask truncates the block",
+                    ));
+                }
+                DcZvaRegion::Normal {
+                    address: block.virtual_base & flat.address_mask,
+                }
+            };
+            let DcZvaRegion::Normal { address } = region else {
+                return Err(EnvironmentError::architectural_fault_with_value(
+                    FaultKind::new(
+                        "aarch64.dczva.device_alignment",
+                        FaultTrigger::Alignment,
+                        FaultClass::Fault,
+                    ),
+                    bv(block.original_address, 64),
+                ));
+            };
+            if address.checked_add(u64::from(block.bytes) - 1).is_none() {
+                return Err(EnvironmentError::failure(
+                    "DC ZVA",
+                    "translated block wraps",
+                ));
+            }
+
+            let mut r = request(
+                AddrSpace::Data,
+                8,
+                MemoryEndian::Little,
+                MemoryOrdering::Unordered,
+            );
+            r.volatility = MemoryVolatility::Volatile;
+            let zero = bv(0, 8);
+            for offset in 0..block.bytes {
+                if let Some(check_tag) = policy.check_tag {
+                    check_tag(env, block, offset)?;
+                }
+                store(
+                    env,
+                    &mut delta,
+                    address + u64::from(offset),
+                    zero.clone(),
+                    r.clone(),
+                )?;
+            }
+            Ok(())
+        })();
+        let fault = match run {
+            Ok(()) => None,
+            Err(
+                error @ (EnvironmentError::ArchitecturalFault { .. }
+                | EnvironmentError::ArchitecturalValueFault { .. }
+                | EnvironmentError::ArchitecturalMemoryFault { .. }),
+            ) => Some(error),
+            Err(error) => return Err(error),
+        };
+        Ok(OpaqueResult {
+            outputs: vec![],
+            effects: Some(delta),
+            fault,
+        })
     }
     fn topology(&self, i: OpaqueInvocation<'_>) -> Result<BitVector, EnvironmentError> {
         let name = i.descriptor.identity.name.as_str();
@@ -894,6 +1561,7 @@ impl State {
     fn ls64_service<E: MemoryEnvironment>(
         &mut self,
         env: &mut E,
+        bindings: &crate::arm64::guest::Bindings,
         i: OpaqueInvocation<'_>,
     ) -> Result<OpaqueResult, EnvironmentError> {
         let policy = self.ls64.as_ref().unwrap();
@@ -906,8 +1574,11 @@ impl State {
                 .first()
                 .ok_or_else(|| EnvironmentError::failure("LS64", "missing encoding"))?
                 .low_u64() as u32;
-            let kind = crate::arm64::guest::ls64_word(word).ok_or_else(undef)?;
+            let encoding = crate::arm64::guest::ls64_word(word).ok_or_else(undef)?;
+            let ordered = encoding >= 4;
+            let kind = encoding % 4;
             if !policy.implemented
+                || ordered && !bindings.has_feature("LSC64B")
                 || kind == 2 && !policy.status_implemented
                 || kind == 3 && !policy.accdata_implemented
             {
@@ -942,12 +1613,12 @@ impl State {
                 ));
             }
             let address = address & p.address_mask;
-            let mut r = request(
-                AddrSpace::Data,
-                512,
-                MemoryEndian::Little,
-                MemoryOrdering::Unordered,
-            );
+            let ordering = match (ordered, kind == 0) {
+                (true, true) => MemoryOrdering::Acquire,
+                (true, false) => MemoryOrdering::Release,
+                (false, _) => MemoryOrdering::Unordered,
+            };
+            let mut r = request(AddrSpace::Data, 512, MemoryEndian::Little, ordering);
             r.volatility = architectura_core::MemoryVolatility::Volatile;
             r.atomicity =
                 architectura_core::Atomicity::Atomic(architectura_core::AtomicAccess::single(
@@ -1333,12 +2004,14 @@ impl State {
                 {
                     return Err(undef());
                 }
-                let ordering = if word & (1 << 23) != 0 {
+                let excluded = form.load_barrier_read_excluded(word);
+                let ordering = if word & (1 << 23) != 0 && !excluded {
                     MemoryOrdering::Acquire
                 } else {
                     MemoryOrdering::Unordered
                 };
                 let mut r = request(AddrSpace::Data, bits, p.endian, ordering);
+                r.aarch64_load_barrier_read_excluded = excluded;
                 r.atomicity =
                     architectura_core::Atomicity::Atomic(architectura_core::AtomicAccess::single(
                         architectura_core::AtomicUnit::Access,
