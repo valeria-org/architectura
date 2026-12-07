@@ -1682,7 +1682,7 @@ impl Fragment {
             }
 
             if config.eliminate_common_subexpressions
-                && let Some((dst, key)) = expression_key(&node, &self.value_bits)
+                && let Some((dst, key)) = expression_key(&node, &self.value_bits, |value| value)
             {
                 if let Some(&source) = expressions.get(&key) {
                     // A refused merge leaves the first occurrence as the
@@ -2011,7 +2011,7 @@ fn folded_false_load(dst: ValueId, request: &MemoryAccessRequest) -> Option<Node
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-enum ExprKey {
+pub(crate) enum ExprKey {
     Const(u64, u16),
     WideConst(Vec<u64>, u16),
     Bin(BinOp, ValueId, ValueId, u16),
@@ -2037,7 +2037,11 @@ fn canonicalize_node(node: &mut Node) -> bool {
     }
 }
 
-fn expression_key(node: &Node, widths: &[u16]) -> Option<(ValueId, ExprKey)> {
+pub(crate) fn expression_key(
+    node: &Node,
+    widths: &[u16],
+    input: impl Fn(ValueId) -> ValueId,
+) -> Option<(ValueId, ExprKey)> {
     Some(match node {
         Node::Const { dst, value } => (
             *dst,
@@ -2050,18 +2054,23 @@ fn expression_key(node: &Node, widths: &[u16]) -> Option<(ValueId, ExprKey)> {
             a,
             b,
             bits,
-        } => (*dst, ExprKey::Bin(*op, *a, *b, *bits)),
-        Node::UnOp { dst, op, a, bits } => (*dst, ExprKey::Un(*op, *a, *bits)),
+        } => (*dst, ExprKey::Bin(*op, input(*a), input(*b), *bits)),
+        Node::UnOp { dst, op, a, bits } => (*dst, ExprKey::Un(*op, input(*a), *bits)),
         Node::Compare { dst, op, a, b } => (
             *dst,
-            ExprKey::Compare(*op, *a, *b, widths.get(a.0 as usize).copied()?),
+            ExprKey::Compare(
+                *op,
+                input(*a),
+                input(*b),
+                widths.get(a.0 as usize).copied()?,
+            ),
         ),
         Node::Convert {
             dst,
             kind,
             a,
             to_bits,
-        } => (*dst, ExprKey::Convert(*kind, *a, *to_bits)),
+        } => (*dst, ExprKey::Convert(*kind, input(*a), *to_bits)),
         Node::Select {
             dst,
             cond,
@@ -2070,9 +2079,9 @@ fn expression_key(node: &Node, widths: &[u16]) -> Option<(ValueId, ExprKey)> {
         } => (
             *dst,
             ExprKey::Select(
-                *cond,
-                *if_true,
-                *if_false,
+                input(*cond),
+                input(*if_true),
+                input(*if_false),
                 widths.get(dst.0 as usize).copied()?,
             ),
         ),
@@ -2081,7 +2090,10 @@ fn expression_key(node: &Node, widths: &[u16]) -> Option<(ValueId, ExprKey)> {
             vector,
             lane,
             element_bits,
-        } => (*dst, ExprKey::ExtractElement(*vector, *lane, *element_bits)),
+        } => (
+            *dst,
+            ExprKey::ExtractElement(input(*vector), *lane, *element_bits),
+        ),
         Node::InsertElement {
             dst,
             vector,
@@ -2090,7 +2102,7 @@ fn expression_key(node: &Node, widths: &[u16]) -> Option<(ValueId, ExprKey)> {
             total_bits,
         } => (
             *dst,
-            ExprKey::InsertElement(*vector, *element, *lane, *total_bits),
+            ExprKey::InsertElement(input(*vector), input(*element), *lane, *total_bits),
         ),
         // Reads, undefined values, floating-point operations, loads, and opaque
         // values intentionally remain distinct even when structurally equal.

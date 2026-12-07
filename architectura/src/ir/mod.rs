@@ -39,6 +39,8 @@ mod memory;
 mod memory_dependency;
 mod observation;
 mod optimize;
+#[cfg(feature = "simplify")]
+pub(crate) use optimize::expression_key;
 mod origin;
 mod pipeline;
 mod register;
