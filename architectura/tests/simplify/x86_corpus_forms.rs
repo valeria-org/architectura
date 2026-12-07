@@ -318,9 +318,9 @@ fn has_exception_site(fragment: &Fragment) -> bool {
     )
 }
 
-/// iced marks the forms that only execute at CPL 0. A user-mode consumer
-/// sees each of them raise an exception (or leave to a monitor), so the lifted
-/// RTL must carry that path rather than a plain fall-through.
+/// iced marks the forms that only execute at CPL 0. At lower privilege each
+/// raises an exception (or leaves to a monitor), so the lifted RTL must carry
+/// that path rather than a plain fall-through.
 #[test]
 fn cpl0_only_corpus_forms_expose_their_exception() {
     let (privileged, silent): (Vec<Form>, Vec<Form>) = forms()

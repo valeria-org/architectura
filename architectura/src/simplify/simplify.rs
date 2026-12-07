@@ -1190,7 +1190,7 @@ fn rewrite_preserves_pc_provenance(
                 && !value_contains_pc_derived_constant(fragment, *source)
                 && !(matches!(
                     action.rule,
-                    RuleId::SameOperand | RuleId::InsertExtractedLane
+                    RuleId::SameOperand | RuleId::SelectSameArms | RuleId::InsertExtractedLane
                 ) && fragment.nodes[node_index].inputs().iter().any(|input| {
                     *input != *source && value_contains_pc_derived_constant(fragment, *input)
                 }))
@@ -1716,7 +1716,11 @@ fn choose_rewrite(
                 if facts(*cond).is_some_and(|facts| facts.known.is_all_ones()) && stable(*cond) {
                     return alias(RuleId::SelectConstant, *dst, *if_true);
                 }
-                if *if_true == *if_false && stable(*if_true) && stable(*cond) {
+                if analysis.same_value(*if_true, *if_false)
+                    && stable(*if_true)
+                    && stable(*if_false)
+                    && stable(*cond)
+                {
                     return alias(RuleId::SelectSameArms, *dst, *if_true);
                 }
             }
@@ -4262,5 +4266,74 @@ mod tests {
             Node::Select { dst, if_true, .. }
                 if *dst == mask && *if_true == invalid_all_ones
         )));
+    }
+
+    #[test]
+    fn select_same_arms_fires_on_equivalent_subexpressions() {
+        let mut emitter = RtlEmitter::new();
+        let cond = emitter.reg(RegisterDesc::flag(0, 0));
+        let src = RegisterDesc::physical(1, 0, 64);
+        let first = emitter.reg(src);
+        let second = emitter.reg(src);
+        let left = emitter.extract_element(first, 0, 16);
+        let right = emitter.extract_element(second, 0, 16);
+        let selected = emitter.select(cond, left, right);
+        emitter.write_reg(RegisterDesc::physical(2, 0, 16), selected);
+        let mut fragment = emitter.finish_legacy(ControlEffect::FallThrough);
+
+        let report = simplify_fragment(&mut fragment).unwrap();
+        assert_eq!(report.stats.rules.get(RuleId::SelectSameArms), 1);
+        assert!(!fragment
+            .nodes
+            .iter()
+            .any(|node| matches!(node, Node::Select { .. })));
+        assert!(!fragment.nodes.iter().any(
+            |node| matches!(node, Node::ReadReg { reg, .. } if *reg == RegisterDesc::flag(0, 0))
+        ));
+    }
+
+    #[test]
+    fn select_same_arms_refuses_to_drop_pc_derived_condition_or_arm() {
+        // PC-derived condition on a Select whose arms share a value.
+        let mut emitter = RtlEmitter::new();
+        let src = RegisterDesc::physical(1, 0, 64);
+        let first = emitter.reg(src);
+        let second = emitter.reg(src);
+        let left = emitter.extract_element(first, 0, 16);
+        let right = emitter.extract_element(second, 0, 16);
+        emitter.set_semantic_site(Some(pc_derived_test_site(0, 0x1000).as_ref()));
+        let address = emitter.imm(0x1000, 64);
+        emitter.set_semantic_site(Some(provenance_test_site(1).as_ref()));
+        let dynamic = emitter.reg(RegisterDesc::physical(2, 0, 64));
+        let cond = emitter.compare(CmpOp::Eq, address, dynamic);
+        let selected = emitter.select(cond, left, right);
+        let mut fragment = emitter.finish_legacy(ControlEffect::FallThrough);
+        keep(&mut fragment, selected);
+
+        let report = simplify_fragment(&mut fragment).unwrap();
+        assert_eq!(report.stats.rules.get(RuleId::SelectSameArms), 0);
+        assert!(fragment
+            .nodes
+            .iter()
+            .any(|node| matches!(node, Node::Select { dst, .. } if *dst == selected)));
+
+        // PC-derived false arm with a non-PC-derived equal true arm.
+        let mut emitter = RtlEmitter::new();
+        let cond = emitter.reg(RegisterDesc::flag(0, 0));
+        emitter.set_semantic_site(Some(provenance_test_site(1).as_ref()));
+        let plain = emitter.imm(0x1000, 64);
+        emitter.set_semantic_site(Some(pc_derived_test_site(2, 0x1000).as_ref()));
+        let address = emitter.imm(0x1000, 64);
+        emitter.set_semantic_site(Some(provenance_test_site(3).as_ref()));
+        let selected = emitter.select(cond, plain, address);
+        let mut fragment = emitter.finish_legacy(ControlEffect::FallThrough);
+        keep(&mut fragment, selected);
+
+        let report = simplify_fragment(&mut fragment).unwrap();
+        assert_eq!(report.stats.rules.get(RuleId::SelectSameArms), 0);
+        assert!(fragment
+            .nodes
+            .iter()
+            .any(|node| matches!(node, Node::Select { dst, .. } if *dst == selected)));
     }
 }

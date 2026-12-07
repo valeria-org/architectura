@@ -907,7 +907,13 @@ impl State<'_> {
                     Some(1) => self.demand(if_true, d),
                     Some(_) => self.demand(if_false, d),
                     None => {
-                        self.demand_all(cond);
+                        if !(self.facts.same_value(if_true, if_false)
+                            && self.known(cond).is_some()
+                            && self.known(if_true).is_some()
+                            && self.known(if_false).is_some())
+                        {
+                            self.demand_all(cond);
+                        }
                         self.demand(if_true, d);
                         self.demand(if_false, d);
                     }
@@ -1659,5 +1665,54 @@ mod tests {
         }
         let dead = analysis.iter().filter(|(_, mask)| mask.is_empty()).count();
         assert_eq!(dead, 1);
+    }
+
+    #[test]
+    fn select_with_same_value_arms_drops_condition_demand_when_valid() {
+        let valid = fragment(|e| {
+            let cond = e.reg(flag(0));
+            let first = e.reg(gpr(1, 64));
+            let second = e.reg(gpr(1, 64));
+            let left = e.extract_element(first, 0, 16);
+            let right = e.extract_element(second, 0, 16);
+            let selected = e.select(cond, left, right);
+            e.write_reg(gpr(2, 16), selected);
+        });
+        let effects = register_bit_effects(&valid, &OutputDemand::all()).unwrap();
+        let cond_read = effects
+            .reads
+            .iter()
+            .find(|read| read.register == flag(0))
+            .unwrap();
+        assert!(cond_read.demanded.is_empty());
+        let gpr_read = effects
+            .reads
+            .iter()
+            .find(|read| read.register == gpr(1, 64))
+            .unwrap();
+        assert_eq!(gpr_read.demanded.limbs(), &[0xffff]);
+
+        let invalid = fragment(|e| {
+            let dividend = e.reg(gpr(3, 8));
+            let divisor = e.reg(gpr(4, 8));
+            let quotient = e.binop(BinOp::UDiv, dividend, divisor, 8);
+            let zero = e.imm(0, 8);
+            let cond = e.compare(CmpOp::Eq, quotient, zero);
+            let first = e.reg(gpr(1, 64));
+            let second = e.reg(gpr(1, 64));
+            let left = e.extract_element(first, 0, 16);
+            let right = e.extract_element(second, 0, 16);
+            let selected = e.select(cond, left, right);
+            e.write_reg(gpr(2, 16), selected);
+        });
+        let invalid_effects = register_bit_effects(&invalid, &OutputDemand::all()).unwrap();
+        for reg in [gpr(3, 8), gpr(4, 8)] {
+            let read = invalid_effects
+                .reads
+                .iter()
+                .find(|read| read.register == reg)
+                .unwrap();
+            assert_eq!(read.demanded.limbs(), &[0xff], "{reg:?} must stay demanded");
+        }
     }
 }
