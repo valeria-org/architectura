@@ -870,7 +870,10 @@ impl State<'_> {
         if dead {
             return;
         }
-        if outputs.len() == 1 && self.transfer_pure(node, self.demanded(outputs[0])) {
+        if let [dst] = outputs.as_slice()
+            && (self.known(*dst).is_some_and(|known| known.is_constant())
+                || self.transfer_pure(node, self.demanded(*dst)))
+        {
             return;
         }
         for input in node.inputs() {

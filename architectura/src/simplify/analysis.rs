@@ -1,11 +1,13 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fmt;
 
 use crate::ir::{ConvertKind, Fragment, Node, ValidationError, ValueId};
 use architectura_core::{
     binop_may_be_invalid, evaluate_binop, evaluate_compare, evaluate_unop, reflexive_compare,
     unop_may_be_invalid, BinOp, BitVecConversion, ChoiceDomain, CmpOp, ControlGuard,
-    ControlTransferInner, ExactBitVec, ExactEval, OpaqueBitWidth, UnOp,
+    ControlTransferInner, ExactBitVec, ExactEval, OpaqueBitWidth, OpaqueRegisterEffectKind,
+    OpaqueRegisterTarget, RegisterDesc, RegisterRole, RegisterWritePolicy, UnOp,
 };
 
 use architectura_core::known_bits::{KnownBits, UnsignedRange, MAX_BITS};
@@ -84,11 +86,27 @@ impl Flags {
 pub struct KnownBitsAnalysis {
     facts: Vec<Option<ValueFacts>>,
     defined: usize,
+    // Original SSA equivalences remain valid as the simplifier makes
+    // value-preserving replacements and redirects uses.
+    representatives: Vec<ValueId>,
 }
 
 impl KnownBitsAnalysis {
     pub fn get(&self, value: ValueId) -> Option<&ValueFacts> {
         self.facts.get(value.0 as usize)?.as_ref()
+    }
+
+    pub(super) fn representative(&self, value: ValueId) -> ValueId {
+        self.representatives[value.0 as usize]
+    }
+
+    pub(super) fn same_value(&self, a: ValueId, b: ValueId) -> bool {
+        self.representative(a) == self.representative(b)
+    }
+
+    fn is_valid_zero(&self, value: ValueId) -> bool {
+        self.get(value)
+            .is_some_and(|facts| !facts.may_be_invalid && facts.known.is_zero())
     }
 
     pub fn len(&self) -> usize {
@@ -252,12 +270,111 @@ pub(crate) fn analyze_known_bits_validated(
     let mut analysis = KnownBitsAnalysis {
         facts: vec![None; fragment.value_bits.len()],
         defined: 0,
+        representatives: (0..fragment.value_bits.len())
+            .map(|i| ValueId(i as u32))
+            .collect(),
     };
 
+    let mut reads = HashMap::new();
+    let mut expressions = HashMap::new();
     for node in &fragment.nodes {
         transfer_node(fragment, node, &mut analysis);
+        let (dst, representative) = match *node {
+            Node::ReadReg { dst, reg } => (dst, *reads.entry(reg).or_insert(dst)),
+            // Operand snapshots are emitted as Or(x, 0), including on paths
+            // that compare a snapshot to a direct read.
+            Node::BinOp {
+                dst,
+                op: BinOp::Or,
+                a,
+                b,
+                ..
+            } if analysis.is_valid_zero(b) => (dst, analysis.representative(a)),
+            Node::BinOp {
+                dst,
+                op: BinOp::Or,
+                a,
+                b,
+                ..
+            } if analysis.is_valid_zero(a) => (dst, analysis.representative(b)),
+            _ => {
+                if let Some((dst, key)) =
+                    crate::ir::expression_key(node, &fragment.value_bits, |v| {
+                        analysis.representative(v)
+                    })
+                {
+                    (dst, *expressions.entry(key).or_insert(dst))
+                } else {
+                    invalidate_reads(node, &mut reads);
+                    continue;
+                }
+            }
+        };
+        analysis.representatives[dst.0 as usize] = representative;
     }
     Ok(analysis)
+}
+
+/// Invalidate observations of architectural storage, leaving expressions over
+/// the old SSA values available for the rest of the fragment.
+fn invalidate_reads(node: &Node, reads: &mut HashMap<RegisterDesc, ValueId>) {
+    match *node {
+        Node::WriteReg { reg, policy, .. } | Node::WriteRegCond { reg, policy, .. } => {
+            reads.retain(|read, _| !write_overlaps(*read, reg, policy));
+        }
+        Node::IndexedRegisterWrite { bank, .. } => {
+            let base = bank.base();
+            reads.retain(|read, _| {
+                read.id.arch != base.arch
+                    || read.id.role != base.role
+                    || read
+                        .id
+                        .cid
+                        .checked_sub(base.cid)
+                        .is_none_or(|i| i >= u32::from(bank.count()))
+            });
+        }
+        _ => {
+            if let Some(descriptor) = node.intrinsic_descriptor() {
+                for effect in &descriptor.registers {
+                    let policy = match effect.effect {
+                        OpaqueRegisterEffectKind::Read | OpaqueRegisterEffectKind::Preserved => {
+                            continue
+                        }
+                        OpaqueRegisterEffectKind::Write { policy, .. } => policy,
+                        _ => RegisterWritePolicy::Merge,
+                    };
+                    reads.retain(|read, _| match effect.target {
+                        OpaqueRegisterTarget::Slice(reg) | OpaqueRegisterTarget::Flag(reg) => {
+                            !write_overlaps(*read, reg, policy)
+                        }
+                        OpaqueRegisterTarget::Storage(id) => {
+                            read.id.at_offset(0) != id.at_offset(0)
+                        }
+                        OpaqueRegisterTarget::AllFlags => read.id.role != RegisterRole::Flag,
+                        OpaqueRegisterTarget::AllRegisters => read.id.role == RegisterRole::Flag,
+                        _ => false,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn write_overlaps(read: RegisterDesc, written: RegisterDesc, policy: RegisterWritePolicy) -> bool {
+    if read.id.at_offset(0) != written.id.at_offset(0) {
+        return false;
+    }
+    let start = u32::from(written.id.offset);
+    let end = match policy {
+        RegisterWritePolicy::ZeroUpper => return true,
+        // Without a register file a default low-32 write may zero the high
+        // half of a 64-bit parent (X86Nested and ArmLowHalf).
+        RegisterWritePolicy::Default if start == 0 && written.bits == 32 => 64,
+        _ => start + u32::from(written.bits),
+    };
+    let read_start = u32::from(read.id.offset);
+    read_start < end && start < read_start + u32::from(read.bits)
 }
 
 fn unknown(width: u16) -> KnownBits {
@@ -867,7 +984,14 @@ fn transfer_node(fragment: &Fragment, node: &Node, analysis: &mut KnownBitsAnaly
         } => {
             let left = analysis.get(*a).expect("validated definition").clone();
             let right = analysis.get(*b).expect("validated definition").clone();
-            let facts = transfer_binop(*op, &left, &right, *bits, width(fragment, *dst));
+            let facts = transfer_binop(
+                *op,
+                analysis.same_value(*a, *b),
+                &left,
+                &right,
+                *bits,
+                width(fragment, *dst),
+            );
             analysis.insert(*dst, facts);
         }
         Node::UnOp { dst, op, a, bits } => {
@@ -877,7 +1001,10 @@ fn transfer_node(fragment: &Fragment, node: &Node, analysis: &mut KnownBitsAnaly
         Node::Compare { dst, op, a, b } => {
             let left = analysis.get(*a).expect("validated definition").clone();
             let right = analysis.get(*b).expect("validated definition").clone();
-            analysis.insert(*dst, transfer_compare(*op, *a == *b, &left, &right));
+            analysis.insert(
+                *dst,
+                transfer_compare(*op, analysis.same_value(*a, *b), &left, &right),
+            );
         }
         Node::Convert {
             dst,
@@ -1131,14 +1258,48 @@ fn flags_for(analysis: &KnownBitsAnalysis, inputs: &[ValueId]) -> Flags {
     })
 }
 
+pub(super) enum ReflexiveBinOp {
+    Operand,
+    Zero,
+    Ones,
+}
+
+pub(super) fn reflexive_binop(op: BinOp) -> Option<ReflexiveBinOp> {
+    match op {
+        BinOp::And | BinOp::Or | BinOp::UMin | BinOp::UMax | BinOp::SMin | BinOp::SMax => {
+            Some(ReflexiveBinOp::Operand)
+        }
+        BinOp::Sub | BinOp::Xor | BinOp::AndNot | BinOp::SubSatU | BinOp::SubSatS => {
+            Some(ReflexiveBinOp::Zero)
+        }
+        BinOp::Xnor | BinOp::OrNot => Some(ReflexiveBinOp::Ones),
+        _ => None,
+    }
+}
+
 fn transfer_binop(
     op: BinOp,
+    same_value: bool,
     left: &ValueFacts,
     right: &ValueFacts,
     operand_bits: u16,
     result_bits: u16,
 ) -> ValueFacts {
     let mut flags = left.flags().union(right.flags());
+    if same_value
+        && !flags.may_be_invalid
+        && let Some(result) = reflexive_binop(op)
+    {
+        return match result {
+            ReflexiveBinOp::Operand => {
+                ValueFacts::with_known_and_range(left.known, left.unsigned_range, flags)
+            }
+            ReflexiveBinOp::Zero => ValueFacts::with_known(constant(result_bits, &[]), flags),
+            ReflexiveBinOp::Ones => {
+                ValueFacts::with_known(constant(result_bits, &[u64::MAX; LIMBS]), flags)
+            }
+        };
+    }
     if let (Some(left), Some(right)) = (exact_value(left.known), exact_value(right.known)) {
         return match evaluate_binop(op, left, right).expect("validated widths fit the evaluator") {
             ExactEval::Value(value) => ValueFacts::with_known(known_from_exact(value), flags),
@@ -1920,6 +2081,166 @@ mod tests {
     };
 
     use super::*;
+
+    /// Compare a saved value to a fresh read on both analysis entry paths.
+    fn check_read_identity(reg: RegisterDesc, equal: bool, between: impl FnOnce(&mut RtlEmitter)) {
+        let mut e = RtlEmitter::new();
+        let before = e.reg(reg);
+        between(&mut e);
+        let after = e.reg(reg);
+        let cmp = e.compare(CmpOp::Eq, before, after);
+        let result = RegisterDesc::flag(100, 0);
+        e.write_reg(result, cmp);
+        let mut fragment = e.finish_legacy(ControlEffect::FallThrough);
+        for simplified in [false, true] {
+            if simplified {
+                crate::simplify::simplify_fragment(&mut fragment).unwrap();
+            }
+            let Some(Node::WriteReg { value, .. }) = fragment.nodes.last() else {
+                panic!("missing result")
+            };
+            let facts = analyze_known_bits(&fragment).unwrap();
+            assert_eq!(
+                facts.get(*value).unwrap().known.constant_u16(),
+                equal.then_some(1),
+                "{reg:?}, simplified={simplified}"
+            );
+        }
+    }
+
+    #[test]
+    fn register_read_identity_respects_write_slices_and_bank_membership() {
+        use architectura_core::IndexedRegisterBank;
+        let low = RegisterDesc::physical(10, 0, 8);
+        let high = RegisterDesc::new(low.id.at_offset(8), 8);
+        let upper = RegisterDesc::new(low.id.at_offset(32), 32);
+        for (reg, written, policy, equal) in [
+            (low, high, RegisterWritePolicy::Merge, true),
+            (low, low.resize(16), RegisterWritePolicy::Merge, false),
+            (upper, low.resize(32), RegisterWritePolicy::Default, false),
+            (upper, low.resize(32), RegisterWritePolicy::Merge, true),
+            (upper, low, RegisterWritePolicy::ZeroUpper, false),
+        ] {
+            for conditional in [false, true] {
+                check_read_identity(reg, equal, |e| {
+                    let value = e.imm(0, written.bits);
+                    if conditional {
+                        let cond = e.reg(RegisterDesc::flag(3, 0));
+                        e.write_reg_cond_with_policy(written, value, cond, policy);
+                    } else {
+                        e.write_reg_with_policy(written, value, policy);
+                    }
+                });
+            }
+        }
+        let bank = IndexedRegisterBank::new(low.id, 4, 2, 8).unwrap();
+        for (cid, equal) in [(9, true), (10, false), (13, false), (14, true)] {
+            check_read_identity(RegisterDesc::physical(cid, 0, 8), equal, |e| {
+                let index = e.reg(RegisterDesc::physical(5, 0, 2));
+                let value = e.imm(0, 8);
+                e.declare_indexed_register_write(bank, index, value);
+            });
+        }
+    }
+
+    #[test]
+    fn register_read_identity_respects_declared_opaque_effects() {
+        use architectura_core::{OpaqueIntrinsic, OpaqueRegisterEffect, OpaqueValueRef};
+        use OpaqueRegisterEffectKind as E;
+        use OpaqueRegisterTarget as T;
+        let reg = RegisterDesc::physical(2, 0, 8);
+        let high = RegisterDesc::new(reg.id.at_offset(8), 8);
+        let flag = RegisterDesc::flag(2, 0);
+        for (read, target, effect, equal) in [
+            (reg, T::Slice(reg), E::Read, true),
+            (reg, T::Slice(reg), E::Preserved, true),
+            (
+                reg,
+                T::Slice(reg),
+                E::Write {
+                    value: OpaqueValueRef::Input(0),
+                    policy: RegisterWritePolicy::Merge,
+                },
+                false,
+            ),
+            (reg, T::Slice(high), E::Undefined, true),
+            (reg, T::Storage(high.id), E::ConservativeClobber, false),
+            (reg, T::AllFlags, E::Undefined, true),
+            (flag, T::AllRegisters, E::Undefined, true),
+            (flag, T::AllFlags, E::Undefined, false),
+            (reg, T::AllRegisters, E::Undefined, false),
+            (
+                flag,
+                T::AllArchitecturalState,
+                E::ConservativeClobber,
+                false,
+            ),
+        ] {
+            check_read_identity(read, equal, |e| {
+                let mut descriptor =
+                    OpaqueIntrinsic::legacy_effect("clobber", 1, &[reg.id, flag.id], false);
+                descriptor.registers = vec![OpaqueRegisterEffect { target, effect }];
+                let input = e.imm(0, 8);
+                e.opaque_intrinsic(descriptor, &[input]);
+            });
+        }
+    }
+
+    #[test]
+    fn reflexive_transfers_preserve_ranges_and_partial_operation_dependencies() {
+        use architectura_core::{ChoiceKind, ChoiceScope};
+
+        let mut e = RtlEmitter::new();
+        let choice = e.choice(
+            ChoiceTemplate::new(
+                ChoiceKind::Unspecified,
+                ChoiceScope::ProducedValue,
+                None,
+                ChoiceDomain::UnsignedRange {
+                    min: &[3],
+                    max: &[9],
+                },
+            )
+            .resolve(8),
+        );
+        let divisor = e.reg(RegisterDesc::physical(1, 0, 8));
+        let partial = e.binop(BinOp::UDiv, choice, divisor, 8);
+        let mut outputs = Vec::new();
+        for (op, exact) in [
+            (BinOp::And, None),
+            (BinOp::Or, None),
+            (BinOp::UMin, None),
+            (BinOp::UMax, None),
+            (BinOp::SMin, None),
+            (BinOp::SMax, None),
+            (BinOp::Sub, Some(0)),
+            (BinOp::Xor, Some(0)),
+            (BinOp::AndNot, Some(0)),
+            (BinOp::SubSatU, Some(0)),
+            (BinOp::SubSatS, Some(0)),
+            (BinOp::Xnor, Some(255)),
+            (BinOp::OrNot, Some(255)),
+        ] {
+            let defined = e.binop(op, choice, choice, 8);
+            let invalid = e.binop(op, partial, partial, 8);
+            outputs.push((op, exact, defined, invalid));
+        }
+        let analysis = analyze_known_bits(&e.finish_legacy(ControlEffect::FallThrough)).unwrap();
+        for (op, exact, defined, invalid) in outputs {
+            let facts = analysis.get(defined).unwrap();
+            assert!(facts.choice_dependent && !facts.may_be_invalid);
+            if let Some(value) = exact {
+                assert_eq!(facts.known.constant_u16(), Some(value), "{op:?}");
+            } else {
+                assert_eq!(facts, analysis.get(choice).unwrap(), "{op:?}");
+            }
+            let partial = analysis.get(invalid).unwrap();
+            assert!(
+                partial.may_be_invalid && !partial.known.is_constant(),
+                "{op:?}"
+            );
+        }
+    }
 
     #[test]
     fn finite_choice_values_keep_nonprefix_bits_and_zero_pad_alternatives() {

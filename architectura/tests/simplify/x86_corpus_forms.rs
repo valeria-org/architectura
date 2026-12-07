@@ -1,8 +1,6 @@
-//! The x86-64 instruction forms of a real-world user-mode corpus, each checked
-//! end to end: one representative encoding per form (iced `Code`, decoded
-//! operand kinds, and the prefix the occurrence carried) decodes to exactly
-//! that form, lifts through the checked path into valid RTL, and its
-//! register-bit facts hold on the independent `archsem-ref` evaluator.
+//! The x86-64 instruction forms found by static disassembly of a Windows
+//! kernel driver. Representative encodings, same-register operands and imm8
+//! boundaries are decoded, lifted and checked on the reference evaluator.
 //!
 //! The fact check executes every form from zero, all-ones, equal-operand and
 //! random register states and an address-derived memory, then again after
@@ -13,11 +11,12 @@
 //! full demand and with every written flag dropped. A REP form is analysed as
 //! its root, body and latch together and executed whole, for counts 0 to 4.
 //!
-//! Forms iced marks CPL-0-only must also lift with an exception path: the
-//! corpus executes them in user mode for the fault they raise.
+//! CPL-0-only forms must also expose their exception path at lower privilege.
 
 #[path = "support/x86_corpus_forms.rs"]
 mod corpus;
+#[path = "support/x86_corpus_precision.rs"]
+mod precision;
 #[path = "support/x86_reference.rs"]
 mod reference;
 
@@ -26,14 +25,17 @@ use architectura::reference::ReferenceExecution;
 use architectura::simplify::{
     OutputDemand, RegisterBitAnalysis, RegisterReadDemand, RepeatBitAnalysis,
 };
-use architectura::x86::decode::{sem_index, IcedX86Decoder};
+use architectura::x86::decode::{sem_index, IcedInsn, IcedX86Decoder};
 use architectura::x86::{profile_of, regmap, LONG64, X86_MANIFEST, X86_SEMANTICS};
 use architectura_core::{
     lookup, BinaryMode, ControlTransferKind, DecodeContext, DecodeFeature, Decoder,
-    EnabledFeatures, InsnView, LiftCtx, NoDecodeState, NoState, RegisterDesc, RegisterRole,
-    ResourceLimits,
+    EnabledFeatures, InsnView, LiftCtx, NoDecodeState, NoState, OperandView, RegisterDesc,
+    RegisterRole, ResourceLimits,
 };
-use iced_x86::{Code, Encoder, Instruction, OpCodeOperandKind, OpKind, Register, RepPrefixKind};
+use iced_x86::{
+    Code, Encoder, Instruction, InstructionInfoFactory, OpAccess, OpCodeOperandKind, OpKind,
+    Register, RepPrefixKind,
+};
 use reference::{check_write_facts, execute, execute_instruction, lift_repeat, FactCoverage, Rng};
 
 /// Executions per demand and form.
@@ -52,8 +54,7 @@ fn op_kind_named(name: &str) -> OpKind {
         .unwrap_or_else(|| panic!("{name} is not an iced OpKind"))
 }
 
-/// A register of the class `kind` names. Each operand slot gets its own
-/// register so no two explicit operands alias.
+/// Choose distinct registers for the baseline encoding when the slots allow it.
 fn register_for(kind: OpCodeOperandKind, slot: usize) -> Register {
     use Register as R;
     let name = format!("{kind:?}");
@@ -118,10 +119,9 @@ fn string_instruction(code: Code) -> Instruction {
     built.expect("valid string instruction")
 }
 
-/// One representative encoding of a corpus form: `[r8+r9*4+0x40]` for a
-/// memory operand, 5 for an immediate (1 for the fixed-one shifts), and the
-/// occurrence's prefix byte in front.
-fn encode(code: Code, kinds: &[&str], prefix: &str) -> Vec<u8> {
+/// Baseline operands use `[r8+r9*4+0x40]` for ordinary memory and 5 for
+/// general immediates (1 for fixed-one shifts).
+fn instruction(code: Code, kinds: &[&str]) -> Instruction {
     let mut insn = if kinds
         .iter()
         .any(|kind| kind.contains("rsi") || kind.contains("rdi"))
@@ -172,10 +172,19 @@ fn encode(code: Code, kinds: &[&str], prefix: &str) -> Vec<u8> {
         insn
     };
     insn.set_code(code);
+    assert!(
+        insn.op_kinds()
+            .eq(kinds.iter().map(|kind| op_kind_named(kind))),
+        "{code:?} must have the corpus operand kinds {kinds:?}"
+    );
+    insn
+}
+
+fn encode(insn: &Instruction, prefix: &str) -> Vec<u8> {
     let mut encoder = Encoder::new(64);
     encoder
-        .encode(&insn, 0x1000)
-        .unwrap_or_else(|error| panic!("{code:?}: {error}"));
+        .encode(insn, 0x1000)
+        .unwrap_or_else(|error| panic!("{insn:?}: {error}"));
     let mut bytes = encoder.take_buffer();
     let prefix = match prefix {
         "" => return bytes,
@@ -197,26 +206,31 @@ fn encode(code: Code, kinds: &[&str], prefix: &str) -> Vec<u8> {
 /// A corpus form, encoded and lifted.
 struct Form {
     name: String,
-    code: Code,
+    decoded: IcedInsn,
     bytes: Vec<u8>,
     fragment: Fragment,
 }
 
-fn lift(name: &str, kinds: &str, prefix: &str) -> Form {
-    let code = code_named(name);
-    let kinds: Vec<&str> = kinds.split(',').filter(|kind| !kind.is_empty()).collect();
-    let bytes = encode(code, &kinds, prefix);
-    let label = format!("{name} {} {prefix} ({bytes:02x?})", kinds.join(","));
-
+fn lift(insn: &Instruction, prefix: &str) -> Form {
+    let code = insn.code();
+    let bytes = encode(insn, prefix);
+    let label = format!("{code:?} {prefix} ({bytes:02x?})");
     let native = iced_x86::Decoder::with_ip(64, &bytes, 0x1000, 0).decode();
-    assert_eq!(native.code(), code, "{label}: decodes to its own form");
     assert_eq!(native.len(), bytes.len(), "{label}: decodes every byte");
-    let decoded_kinds: Vec<OpKind> = (0..native.op_count()).map(|i| native.op_kind(i)).collect();
-    let wanted: Vec<OpKind> = kinds.iter().map(|kind| op_kind_named(kind)).collect();
-    assert_eq!(
-        decoded_kinds, wanted,
-        "{label}: decodes to its operand kinds"
-    );
+    // Encoding XCHG EAX,EAX with opcode 90h produces the architectural NOP.
+    if code == Code::Xchg_r32_EAX && insn.op0_register() == Register::EAX {
+        assert_eq!(native.code(), Code::Nopd, "{label}");
+    } else {
+        assert_eq!(native.code(), code, "{label}: decodes to its own form");
+        for slot in 0..insn.op_count() {
+            assert_eq!(native.op_kind(slot), insn.op_kind(slot), "{label}");
+            if insn.op_kind(slot) == OpKind::Register {
+                assert_eq!(native.op_register(slot), insn.op_register(slot), "{label}");
+            } else if let Ok(value) = insn.try_immediate(slot) {
+                assert_eq!(native.immediate(slot), value, "{label}");
+            }
+        }
+    }
     match prefix {
         "lock" => assert!(native.has_lock_prefix(), "{label}"),
         "rep" => assert!(native.has_rep_prefix(), "{label}"),
@@ -265,16 +279,21 @@ fn lift(name: &str, kinds: &str, prefix: &str) -> Form {
         .unwrap_or_else(|error| panic!("{label}: invalid RTL: {error:?}"));
     Form {
         name: label,
-        code,
+        decoded: insn,
         bytes,
         fragment,
     }
 }
 
+fn instructions() -> impl Iterator<Item = (Instruction, &'static str)> {
+    corpus::CORPUS_FORMS.iter().map(|&(name, kinds, prefix)| {
+        let kinds: Vec<_> = kinds.split(',').filter(|kind| !kind.is_empty()).collect();
+        (instruction(code_named(name), &kinds), prefix)
+    })
+}
+
 fn forms() -> impl Iterator<Item = Form> {
-    corpus::CORPUS_FORMS
-        .iter()
-        .map(|(name, kinds, prefix)| lift(name, kinds, prefix))
+    instructions().map(|(insn, prefix)| lift(&insn, prefix))
 }
 
 #[test]
@@ -305,7 +324,7 @@ fn has_exception_site(fragment: &Fragment) -> bool {
 #[test]
 fn cpl0_only_corpus_forms_expose_their_exception() {
     let (privileged, silent): (Vec<Form>, Vec<Form>) = forms()
-        .filter(|form| !form.code.op_code().cpl3())
+        .filter(|form| !form.decoded.instruction().code().op_code().cpl3())
         .partition(|form| has_exception_site(&form.fragment));
     let silent: Vec<&str> = silent.iter().map(|form| form.name.as_str()).collect();
     assert!(
@@ -525,4 +544,122 @@ fn corpus_bit_facts_hold_on_the_reference_evaluator() {
         coverage.values > 10_000 && coverage.known_bits > 0 && coverage.ranged > 0,
         "the fact check must cover written values with known bits and ranges"
     );
+}
+
+/// Generate each same-class pair independently, preserving any fixed register
+/// required by the opcode (e.g. CL, EAX or ST0).
+fn aliased_variants(insn: Instruction) -> Vec<(Instruction, u32)> {
+    use OpCodeOperandKind as K;
+    let fixed = |slot| {
+        matches!(
+            insn.code().op_code().op_kind(slot),
+            K::al | K::cl | K::ax | K::dx | K::eax | K::rax | K::st0
+        )
+    };
+    let mut variants = Vec::new();
+    for a in 0..insn.op_count() {
+        for b in a + 1..insn.op_count() {
+            if insn.op_kind(a) != OpKind::Register || insn.op_kind(b) != OpKind::Register {
+                continue;
+            }
+            let (left, right) = (insn.op_register(a), insn.op_register(b));
+            if left.base() != right.base() || (fixed(a) && fixed(b) && left != right) {
+                continue;
+            }
+            let shared = if fixed(b) { right } else { left };
+            let mut variant = insn;
+            variant.set_op_register(a, shared);
+            variant.set_op_register(b, shared);
+            variants.push((variant, a));
+        }
+    }
+    variants
+}
+
+/// iced can report a 32-bit destination as a write to its 64-bit parent.
+/// Include implicit accesses and aggregate them before calling it write-only.
+fn check_iced_demand(form: &Form, operand: u32, factory: &mut InstructionInfoFactory) -> bool {
+    let native = form.decoded.instruction();
+    if native.code() == Code::Nopd {
+        return false; // XCHG EAX,EAX has no register operand after decoding.
+    }
+    let parent = native.op_register(operand).full_register();
+    let mut written = false;
+    for used in factory.info(native).used_registers() {
+        if used.register().full_register() == parent {
+            match used.access() {
+                OpAccess::Read
+                | OpAccess::CondRead
+                | OpAccess::ReadWrite
+                | OpAccess::ReadCondWrite => return false,
+                OpAccess::Write | OpAccess::CondWrite => written = true,
+                _ => {}
+            }
+        }
+    }
+    if written {
+        let OperandView::Register(reg) = form.decoded.operand(operand as usize) else {
+            panic!("{}: expected a register", form.name)
+        };
+        let effects = RegisterBitAnalysis::new(form.fragment.clone())
+            .unwrap()
+            .effects(&OutputDemand::all());
+        for read in effects
+            .reads
+            .iter()
+            .filter(|r| r.register.id.at_offset(0) == reg.id.at_offset(0))
+        {
+            assert!(
+                read.demanded.is_empty(),
+                "{}: iced reports {parent:?} write-only, RTL demands {read:?}",
+                form.name
+            );
+        }
+    }
+    written
+}
+
+#[test]
+fn aliased_corpus_operands_agree_with_iced_and_the_reference_evaluator() {
+    let mut rng = Rng(0xd3c2_9c82_7efd_31bc);
+    let mut coverage = FactCoverage::default();
+    let mut factory = InstructionInfoFactory::new();
+    let mut write_only = 0;
+    for (insn, prefix) in instructions() {
+        for (alias, operand) in aliased_variants(insn) {
+            let form = lift(&alias, prefix);
+            write_only += usize::from(check_iced_demand(&form, operand, &mut factory));
+            check_bit_facts(&form, &mut rng, &mut coverage);
+        }
+    }
+    assert!(write_only > 0);
+}
+
+#[test]
+fn imm8_boundaries_hold_on_the_reference_evaluator() {
+    const BOUNDARIES: &[u8] = &[
+        0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 0x7f, 0x80, 0xff,
+    ];
+    let mut rng = Rng(0x951a_69c3_682b_d254);
+    let mut coverage = FactCoverage::default();
+    for (insn, prefix) in instructions() {
+        for (slot, kind) in insn.op_kinds().enumerate() {
+            if insn.code().op_code().op_kind(slot as u32) == OpCodeOperandKind::imm8_const_1 {
+                continue;
+            }
+            for &value in BOUNDARIES {
+                let mut variant = insn;
+                match kind {
+                    OpKind::Immediate8
+                    | OpKind::Immediate8to16
+                    | OpKind::Immediate8to32
+                    | OpKind::Immediate8to64 => variant.set_immediate8(value),
+                    OpKind::Immediate8_2nd => variant.set_immediate8_2nd(value),
+                    _ => break,
+                }
+                check_bit_facts(&lift(&variant, prefix), &mut rng, &mut coverage);
+            }
+        }
+    }
+    assert!(coverage.known_bits > 0);
 }

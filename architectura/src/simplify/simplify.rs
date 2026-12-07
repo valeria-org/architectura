@@ -9,9 +9,9 @@ use crate::ir::{
     FunctionOriginMapping, FunctionTransformMappings, FunctionTransformPass, FunctionValueMapping,
     FunctionValueSite, Node, OptimizeConfig, OriginId, OriginNodeKind, ValidationError, ValueId,
 };
-use architectura_core::{BinOp, CmpOp, UnOp};
+use architectura_core::{reflexive_compare, BinOp, CmpOp, UnOp};
 
-use crate::simplify::analysis::analyze_known_bits_validated;
+use crate::simplify::analysis::{analyze_known_bits_validated, reflexive_binop, ReflexiveBinOp};
 use crate::simplify::{AnalysisError, KnownBitsAnalysis};
 
 /// Deterministic rules exposed as stable telemetry identities.
@@ -49,6 +49,7 @@ pub enum RuleId {
     ExtractDisjointLane,
     InsertExtractedLane,
     OverwriteInsertedLane,
+    RepeatedRegisterRead,
 }
 
 /// Per-rule decision telemetry for one simplification request.
@@ -1185,7 +1186,14 @@ fn rewrite_preserves_pc_provenance(
                 .node_id(node_index)
                 .and_then(|event| fragment.event_origin(event))
                 .is_some_and(|origin| origin_contains_pc_derived_constant(fragment, origin));
-            !event_has_pc_provenance && !value_contains_pc_derived_constant(fragment, *source)
+            !event_has_pc_provenance
+                && !value_contains_pc_derived_constant(fragment, *source)
+                && !(matches!(
+                    action.rule,
+                    RuleId::SameOperand | RuleId::InsertExtractedLane
+                ) && fragment.nodes[node_index].inputs().iter().any(|input| {
+                    *input != *source && value_contains_pc_derived_constant(fragment, *input)
+                }))
         }
         ActionKind::Replace(replacement)
             if matches!(
@@ -1282,6 +1290,7 @@ fn enabled_rules(config: &SimplifyConfig) -> Vec<RuleId> {
             RuleId::BitwiseIdentity,
             RuleId::BitwiseAnnihilator,
             RuleId::SameOperand,
+            RuleId::RepeatedRegisterRead,
             RuleId::ShiftZero,
             RuleId::DivideOne,
             RuleId::RemainderOne,
@@ -1327,15 +1336,14 @@ fn candidate_rules(node: &Node, config: &SimplifyConfig) -> Vec<RuleId> {
     let mut rules = Vec::new();
     if config.simplify_identities {
         match node {
+            Node::ReadReg { .. } => push_rule(&mut rules, RuleId::RepeatedRegisterRead),
             Node::BinOp { op, .. } => match op {
                 BinOp::Add | BinOp::AddSatS | BinOp::AddSatU => {
                     push_rule(&mut rules, RuleId::AddZero);
                 }
                 BinOp::Sub | BinOp::SubSatS | BinOp::SubSatU => {
                     push_rule(&mut rules, RuleId::SubZero);
-                    if matches!(op, BinOp::Sub) {
-                        push_rule(&mut rules, RuleId::SameOperand);
-                    }
+                    push_rule(&mut rules, RuleId::SameOperand);
                 }
                 BinOp::Mul | BinOp::MulWideU | BinOp::MulWideS => {
                     push_rule(&mut rules, RuleId::MulOne);
@@ -1345,6 +1353,9 @@ fn candidate_rules(node: &Node, config: &SimplifyConfig) -> Vec<RuleId> {
                     push_rule(&mut rules, RuleId::BitwiseIdentity);
                     push_rule(&mut rules, RuleId::BitwiseAnnihilator);
                     push_rule(&mut rules, RuleId::SameOperand);
+                }
+                BinOp::UMin | BinOp::UMax | BinOp::SMin | BinOp::SMax => {
+                    push_rule(&mut rules, RuleId::SameOperand)
                 }
                 BinOp::Xor => {
                     push_rule(&mut rules, RuleId::BitwiseIdentity);
@@ -1463,6 +1474,36 @@ fn rule_dependency_flags(node: &Node, analysis: &KnownBitsAnalysis) -> (bool, bo
         })
 }
 
+/// Check the earlier inserts of a packed result built from lane zero up.
+fn copies_lane_prefix<'a>(
+    mut vector: ValueId,
+    source: ValueId,
+    lanes: u32,
+    bits: u16,
+    definition: impl Fn(ValueId) -> Option<&'a Node>,
+) -> bool {
+    for expected in (0..lanes).rev() {
+        let Some(Node::InsertElement {
+            vector: base,
+            element,
+            lane,
+            ..
+        }) = definition(vector)
+        else {
+            return false;
+        };
+        if *lane != expected
+            || !matches!(definition(*element),
+            Some(Node::ExtractElement { vector, lane, element_bits, .. })
+                if *vector == source && *lane == expected && *element_bits == bits)
+        {
+            return false;
+        }
+        vector = *base;
+    }
+    true
+}
+
 fn lane_bit_range(lane: u32, element_bits: u16) -> Option<(u32, u32)> {
     let start = lane.checked_mul(u32::from(element_bits))?;
     let end = start.checked_add(u32::from(element_bits))?;
@@ -1493,6 +1534,13 @@ fn choose_rewrite(
 
     if config.simplify_identities {
         match node {
+            Node::ReadReg { dst, .. } if analysis.representative(*dst) != *dst => {
+                return alias(
+                    RuleId::RepeatedRegisterRead,
+                    *dst,
+                    analysis.representative(*dst),
+                );
+            }
             Node::BinOp {
                 dst,
                 op,
@@ -1635,28 +1683,20 @@ fn choose_rewrite(
                     _ => {}
                 }
 
-                if *a == *b && stable(*a) {
-                    match op {
-                        BinOp::And | BinOp::Or => {
-                            return alias(RuleId::SameOperand, *dst, *a);
+                if analysis.same_value(*a, *b)
+                    && stable(*a)
+                    && stable(*b)
+                    && let Some(result) = reflexive_binop(*op)
+                {
+                    return match result {
+                        ReflexiveBinOp::Operand => alias(RuleId::SameOperand, *dst, *a),
+                        ReflexiveBinOp::Zero => {
+                            constant_replacement(RuleId::SameOperand, *dst, *bits, &[0])
                         }
-                        BinOp::Sub | BinOp::Xor | BinOp::AndNot => {
-                            return constant_replacement(
-                                RuleId::SameOperand,
-                                *dst,
-                                fragment.bits(*dst)?,
-                                &[0],
-                            );
+                        ReflexiveBinOp::Ones => {
+                            all_ones_replacement(RuleId::SameOperand, *dst, *bits)
                         }
-                        BinOp::Xnor | BinOp::OrNot => {
-                            return all_ones_replacement(
-                                RuleId::SameOperand,
-                                *dst,
-                                fragment.bits(*dst)?,
-                            );
-                        }
-                        _ => {}
-                    }
+                    };
                 }
             }
             Node::Convert {
@@ -1680,13 +1720,16 @@ fn choose_rewrite(
                     return alias(RuleId::SelectSameArms, *dst, *if_true);
                 }
             }
-            Node::Compare { dst, op, a, b } if *a == *b && stable(*a) => {
-                let value = match op {
-                    CmpOp::Eq | CmpOp::ULe | CmpOp::UGe | CmpOp::SLe | CmpOp::SGe => 1,
-                    CmpOp::Ne | CmpOp::ULt | CmpOp::UGt | CmpOp::SLt | CmpOp::SGt => 0,
-                    _ => return None,
-                };
-                return constant_replacement(RuleId::CompareSameOperand, *dst, 1, &[value]);
+            Node::Compare { dst, op, a, b }
+                if analysis.same_value(*a, *b)
+                    && let Some(value) = reflexive_compare(*op, stable(*a) && stable(*b)) =>
+            {
+                return constant_replacement(
+                    RuleId::CompareSameOperand,
+                    *dst,
+                    1,
+                    &[u64::from(value)],
+                );
             }
             Node::Compare { dst, op, a, b } if matches!(op, CmpOp::Eq | CmpOp::Ne) => {
                 let boolean_replacement =
@@ -1827,8 +1870,25 @@ fn choose_rewrite(
             }) = definition(*element)
             {
                 let extracted_range = lane_bit_range(*extracted_lane, *element_bits)?;
-                if *extracted_from == *vector && extracted_range == inserted_range {
-                    return alias(RuleId::InsertExtractedLane, *dst, *vector);
+                if extracted_range == inserted_range {
+                    if *extracted_from == *vector {
+                        return alias(RuleId::InsertExtractedLane, *dst, *vector);
+                    }
+                    // If every lane came back from its original position,
+                    // the final insert restores the source even with a zero seed.
+                    if inserted_range.1 == u32::from(*total_bits)
+                        && fragment.bits(*extracted_from) == Some(*total_bits)
+                        && stable(*vector)
+                        && copies_lane_prefix(
+                            *vector,
+                            *extracted_from,
+                            *lane,
+                            inserted_bits,
+                            definition,
+                        )
+                    {
+                        return alias(RuleId::InsertExtractedLane, *dst, *extracted_from);
+                    }
                 }
             }
 
