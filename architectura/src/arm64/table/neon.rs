@@ -1,4 +1,5 @@
 use super::*;
+use crate::arm64::native_fp::Operation as Fp;
 
 pub(super) const DOT_PRODUCT_ENTRIES: &[SemEntry] =
     &[SemEntry::native("SDOT"), SemEntry::native("UDOT")];
@@ -84,31 +85,31 @@ pub(super) const WIDENING_ENTRIES: &[SemEntry] = &[
     SemEntry::native("SMINV"),
     SemEntry::native("UMINV"),
     // NEON vector floating-point compare-to-mask + fused multiply-accumulate.
-    SemEntry::native("FCMEQ"),
-    SemEntry::native("FCMGT"),
-    SemEntry::native("FCMGE"),
-    SemEntry::native("FCMLT"),
-    SemEntry::native("FCMLE"),
-    SemEntry::native("FACGE"),
-    SemEntry::native("FACGT"),
+    Fp::Fcmeq.entry(),
+    Fp::Fcmgt.entry(),
+    Fp::Fcmge.entry(),
+    Fp::Fcmlt.entry(),
+    Fp::Fcmle.entry(),
+    Fp::Facge.entry(),
+    Fp::Facgt.entry(),
     SemEntry::native("FMLA"),
     SemEntry::native("FMLS"),
     // Directed-rounding FRINT variants + FP absolute difference.
-    SemEntry::native("FRINTP"),
-    SemEntry::native("FRINTM"),
-    SemEntry::native("FRINTZ"),
+    Fp::Frintp.entry(),
+    Fp::Frintm.entry(),
+    Fp::Frintz.entry(),
     SemEntry::native("FABD"),
-    SemEntry::native("FMAXNM"),
-    SemEntry::native("FMINNM"),
+    Fp::Fmaxnm.entry(),
+    Fp::Fminnm.entry(),
     SemEntry::native("FADDP"),
-    SemEntry::native("FMAXP"),
-    SemEntry::native("FMINP"),
-    SemEntry::native("FMAXNMP"),
-    SemEntry::native("FMINNMP"),
-    SemEntry::native("FMAXV"),
-    SemEntry::native("FMINV"),
-    SemEntry::native("FMAXNMV"),
-    SemEntry::native("FMINNMV"),
+    Fp::Fmaxp.entry(),
+    Fp::Fminp.entry(),
+    Fp::Fmaxnmp.entry(),
+    Fp::Fminnmp.entry(),
+    Fp::Fmaxv.entry(),
+    Fp::Fminv.entry(),
+    Fp::Fmaxnmv.entry(),
+    Fp::Fminnmv.entry(),
 ];
 
 pub(super) const EXTENSION_ENTRIES: &[SemEntry] = &[

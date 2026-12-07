@@ -149,6 +149,11 @@ void aarch64() {
     archsem::Lifter optimizing(archsem::Arch::AArch64, {/*optimize=*/true});
     archsem::Fragment add = optimizing.lift({0x20, 0x00, 0x02, 0x8b}, 0x4000);
     CHECK(registers(add, archsem::NodeKind::WriteReg) == std::vector<std::string>{"x0"});
+    CHECK(add.aarch64_native_fp() == nullptr);
+    auto frintx = lifter.lift({0x20, 0x40, 0x27, 0x1e}, 0x4004);
+    const auto *fp = frintx.aarch64_native_fp();
+    CHECK(fp && std::string_view(fp->operation) == "FRINTX");
+    CHECK(fp && fp->encoding == 0x1e274020u && fp->fpcr_mask == 0x03c09107u);
 }
 
 void function_cfg() {

@@ -88,6 +88,15 @@ pub enum OpKind {
     Sext,
     /// Zero-extend.
     Zext,
+    /// The architecture provides a native floating-point identity for the
+    /// whole instruction implemented by this row's program. The row mnemonic
+    /// names the operation. The mask is the union of control-register bits
+    /// affecting its value, cumulative status and traps across those forms.
+    /// The architecture's decoded-form query can narrow that mask.
+    NativeFp {
+        control_register: RegisterId,
+        control_mask: u32,
+    },
 }
 
 /// One semantic-table row.

@@ -30,7 +30,7 @@ abi_constants! {
     /// silently drop a store's faults).
     pub const ABI_VERSION: u32 = 4;
     /// Bumped by every compatible (additive) revision of ABI [`ABI_VERSION`].
-    pub const ABI_MINOR_VERSION: u32 = 10;
+    pub const ABI_MINOR_VERSION: u32 = 11;
     pub const NO_SOURCE_LINE: u32 = u32::MAX;
     pub const GUEST_FAULT_LUA_ERROR: u32 = 7;
     pub const GUEST_FAULT_LUA_GC_ERROR: u32 = 8;
@@ -1755,6 +1755,16 @@ pub struct Control {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
+pub struct Aarch64NativeFp {
+    pub operation: *const c_char,
+    pub encoding: u32,
+    pub fpcr_mask: u32,
+    pub element_bits: u16,
+    pub lanes: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
 pub struct FragmentInfo {
     pub address: u64,
     pub length: u32,
@@ -1973,6 +1983,9 @@ record_layouts! {
         detail,
     }
     Control => "archsem_control" { kind, condition, successors, successor_count, reserved, detail }
+    Aarch64NativeFp => "archsem_aarch64_native_fp" {
+        operation, encoding, fpcr_mask, element_bits, lanes,
+    }
     FragmentInfo => "archsem_fragment_info" {
         address, length, has_address, reserved, mnemonic, disassembly, flow, coverage,
         semantic_row, provider, fidelity, profiles,

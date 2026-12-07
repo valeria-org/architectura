@@ -78,6 +78,7 @@ pub(crate) struct InsnMeta {
     pub length: u32,
     pub mnemonic: String,
     pub disassembly: String,
+    pub native_fp: Option<architectura::arm64::native_fp::NativeFpInstruction>,
     /// `FLOW_*`.
     pub flow: u32,
     /// The semantic-table row, or empty for a decoder-lowered branch.
@@ -842,6 +843,7 @@ fn describe_aarch64(insn: &architectura::arm64::decode::FarmInsn) -> InsnMeta {
     let mut meta = InsnMeta {
         length: native.len() as u32,
         mnemonic: insn.mnemonic_name().to_uppercase(),
+        native_fp: architectura::arm64::native_fp::for_instruction(insn),
         disassembly: architectura::arm64::decoder_extensions::Form::decode(native.word())
             .map(|form| form.disassembly(native.word()))
             .unwrap_or_else(|| sink.as_str().to_string()),
