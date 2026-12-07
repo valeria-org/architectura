@@ -18,6 +18,9 @@
 #![cfg(target_arch = "x86_64")]
 #![cfg(unix)]
 
+#[path = "support/host_vector.rs"]
+mod host_vector;
+
 use std::mem::{offset_of, MaybeUninit};
 use std::ptr;
 use std::sync::{LazyLock, Mutex};
@@ -884,19 +887,7 @@ fn apply_register_delta(state: &mut HostState, delta: &RegisterDelta, encoding: 
         && id.cid < regmap::VEC_BASE + 16
     {
         let vec = (id.cid - regmap::VEC_BASE) as usize;
-        let mut bytes = Vec::new();
-        for limb in delta.value.limbs() {
-            bytes.extend_from_slice(&limb.to_le_bytes());
-        }
-        let count = usize::from(delta.register.bits / 8)
-            .min(32)
-            .min(bytes.len());
-        let vex_zero_upper = matches!(encoding, EncodingKind::VEX | EncodingKind::EVEX)
-            && delta.register.bits <= 128;
-        if delta.policy == RegisterWritePolicy::ZeroUpper || vex_zero_upper {
-            state.ymm[vec] = [0; 32];
-        }
-        state.ymm[vec][..count].copy_from_slice(&bytes[..count]);
+        host_vector::apply_delta(&mut state.ymm[vec], delta, encoding);
     }
 }
 
@@ -1006,16 +997,6 @@ fn gpr_parent(register: RegisterDesc) -> Option<RegisterDesc> {
     Some(regmap::gpr(register.id.cid, 64))
 }
 
-fn vec_parent(register: RegisterDesc) -> Option<RegisterDesc> {
-    if register.id.role != RegisterRole::Physical {
-        return None;
-    }
-    if register.id.cid < regmap::VEC_BASE || register.id.cid >= regmap::VEC_BASE + 16 {
-        return None;
-    }
-    Some(RegisterDesc::physical(register.id.cid, regmap::ARCH, 256))
-}
-
 fn env_fail(op: &'static str, error: impl ToString) -> EnvironmentError {
     EnvironmentError::failure(op, error.to_string())
 }
@@ -1038,13 +1019,6 @@ fn deposit_gpr(full: u64, offset: u16, bits: u16, value: u64) -> u64 {
     }
     let mask = ((1u64 << bits) - 1) << offset;
     (full & !mask) | ((value << offset) & mask)
-}
-
-fn insert_low_vec(parent: &BitVector, value: &BitVector) -> BitVector {
-    let mut limbs = parent.limbs().to_vec();
-    let count = value.limbs().len().min(limbs.len());
-    limbs[..count].copy_from_slice(&value.limbs()[..count]);
-    BitVector::from_limbs(parent.bits(), &limbs).expect("vector insert")
 }
 
 struct HostFpEnv {
@@ -1155,14 +1129,8 @@ impl RegisterEnvironment for HostFpEnv {
                 register.bits,
             ));
         }
-        if let Some(parent) = vec_parent(register) {
-            let full = self.inner.read_register(parent)?;
-            if register.bits == full.bits() {
-                return Ok(full);
-            }
-            return full
-                .truncate(register.bits)
-                .map_err(|error| env_fail("register read", error));
+        if let Some(parent) = host_vector::parent(register) {
+            return host_vector::read(&mut self.inner, parent, register);
         }
         self.inner.read_register(register)
     }
@@ -1204,35 +1172,8 @@ impl RegisterEnvironment for HostFpEnv {
             )?;
             return Ok(Some(previous));
         }
-        if let Some(parent) = vec_parent(register) {
-            let previous_full = match self.inner.read_register(parent) {
-                Ok(value) => value,
-                Err(_) if register.bits == 256 => {
-                    return self
-                        .inner
-                        .write_register(parent, value, RegisterWritePolicy::Default);
-                }
-                Err(_) => {
-                    BitVector::zero(256).map_err(|error| env_fail("register write", error))?
-                }
-            };
-            let previous = if register.bits == previous_full.bits() {
-                previous_full.clone()
-            } else {
-                previous_full
-                    .truncate(register.bits)
-                    .map_err(|error| env_fail("register write", error))?
-            };
-            let next = if policy == RegisterWritePolicy::ZeroUpper || register.bits == 256 {
-                value
-                    .zero_extend(256)
-                    .map_err(|error| env_fail("register write", error))?
-            } else {
-                insert_low_vec(&previous_full, value)
-            };
-            self.inner
-                .write_register(parent, &next, RegisterWritePolicy::Default)?;
-            return Ok(Some(previous));
+        if let Some(parent) = host_vector::parent(register) {
+            return host_vector::write(&mut self.inner, parent, register, value, policy);
         }
         self.inner.write_register(register, value, policy)
     }

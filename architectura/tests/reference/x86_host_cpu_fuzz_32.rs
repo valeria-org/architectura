@@ -63,6 +63,9 @@
 
 #![cfg(all(target_arch = "x86_64", target_os = "linux"))]
 
+#[path = "support/host_vector.rs"]
+mod host_vector;
+
 use std::collections::BTreeMap;
 use std::mem::MaybeUninit;
 use std::ptr;
@@ -1745,16 +1748,6 @@ fn gpr_parent(register: RegisterDesc) -> Option<RegisterDesc> {
     }
 }
 
-fn vec_parent(register: RegisterDesc) -> Option<RegisterDesc> {
-    if register.id.role != RegisterRole::Physical {
-        return None;
-    }
-    if register.id.cid < regmap::VEC_BASE || register.id.cid >= regmap::VEC_BASE + 16 {
-        return None;
-    }
-    Some(RegisterDesc::physical(register.id.cid, regmap::ARCH, 256))
-}
-
 /// The 80-bit physical x87 register that a narrower view of it (the 64-bit
 /// MMX register MMn = Rn[63:0]) aliases.
 fn st_parent(register: RegisterDesc) -> Option<RegisterDesc> {
@@ -1915,14 +1908,8 @@ impl RegisterEnvironment for HostEnv {
                 .truncate(register.bits)
                 .map_err(|error| env_fail("register read", error));
         }
-        if let Some(parent) = vec_parent(register) {
-            let full = self.inner.read_register(parent)?;
-            if register.bits == full.bits() {
-                return Ok(full);
-            }
-            return full
-                .truncate(register.bits)
-                .map_err(|error| env_fail("register read", error));
+        if let Some(parent) = host_vector::parent(register) {
+            return host_vector::read(&mut self.inner, parent, register);
         }
         self.inner
             .read_register(register)
@@ -1988,35 +1975,8 @@ impl RegisterEnvironment for HostEnv {
                 .write_register(parent, &next, RegisterWritePolicy::Default)?;
             return Ok(Some(previous));
         }
-        if let Some(parent) = vec_parent(register) {
-            let previous_full = match self.inner.read_register(parent) {
-                Ok(value) => value,
-                Err(_) if register.bits == 256 => {
-                    return self
-                        .inner
-                        .write_register(parent, value, RegisterWritePolicy::Default);
-                }
-                Err(_) => {
-                    BitVector::zero(256).map_err(|error| env_fail("register write", error))?
-                }
-            };
-            let previous = if register.bits == previous_full.bits() {
-                previous_full.clone()
-            } else {
-                previous_full
-                    .truncate(register.bits)
-                    .map_err(|error| env_fail("register write", error))?
-            };
-            let next = if policy == RegisterWritePolicy::ZeroUpper || register.bits == 256 {
-                value
-                    .zero_extend(256)
-                    .map_err(|error| env_fail("register write", error))?
-            } else {
-                insert_low_vec(&previous_full, value)
-            };
-            self.inner
-                .write_register(parent, &next, RegisterWritePolicy::Default)?;
-            return Ok(Some(previous));
+        if let Some(parent) = host_vector::parent(register) {
+            return host_vector::write(&mut self.inner, parent, register, value, policy);
         }
         self.inner.write_register(register, value, policy)
     }
@@ -2506,18 +2466,7 @@ fn apply_register_delta(state: &mut State, delta: &RegisterDelta, encoding: Enco
         && id.cid < regmap::VEC_BASE + 8
     {
         let vec = (id.cid - regmap::VEC_BASE) as usize;
-        let mut bytes = Vec::new();
-        for limb in delta.value.limbs() {
-            bytes.extend_from_slice(&limb.to_le_bytes());
-        }
-        let count = usize::from(delta.register.bits / 8)
-            .min(32)
-            .min(bytes.len());
-        let vex_zero_upper = encoding == EncodingKind::VEX && delta.register.bits <= 128;
-        if delta.policy == RegisterWritePolicy::ZeroUpper || vex_zero_upper {
-            state.ymm[vec] = [0; 32];
-        }
-        state.ymm[vec][..count].copy_from_slice(&bytes[..count]);
+        host_vector::apply_delta(&mut state.ymm[vec], delta, encoding);
         return;
     }
     if id.role == RegisterRole::System {
