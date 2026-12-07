@@ -142,9 +142,13 @@ mod tests {
 
     #[test]
     fn table_order_and_published_indices_are_stable() {
-        assert_eq!(ARM64_SEMANTICS.len(), 1502);
+        assert_eq!(ARM64_SEMANTICS.len(), 1506);
         assert_eq!(
             mnemonic_order_fingerprint(ARM64_SEMANTICS),
+            0xe5c2_cfb9_f639_786a
+        );
+        assert_eq!(
+            mnemonic_order_fingerprint(&ARM64_SEMANTICS[..1482]),
             0x220168f570c931aa
         );
         // Every previously published index remains stable as families grow.

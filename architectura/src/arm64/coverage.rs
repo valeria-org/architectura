@@ -323,11 +323,16 @@ mod tests {
     }
 
     #[test]
-    fn rcpc3_declares_overlap_choices_and_only_the_remaining_fault_gap() {
+    fn rcpc3_declares_overlap_choices_and_guest_memory_dependencies() {
         for mnemonic in ["STLR", "LDAPR"] {
             let claim = audited_fidelity(entry(mnemonic));
             assert_eq!(claim.coverage, SemanticCoverage::MixedPartial);
-            assert_eq!(claim.reasons, FidelityReasons::MISSING_FAULT_DETAIL);
+            assert_eq!(
+                claim.reasons,
+                FidelityReasons::MISSING_FAULT_DETAIL
+                    .union(FidelityReasons::MISSING_ARCHITECTURAL_STATE)
+                    .union(FidelityReasons::OPAQUE_PRIMITIVE)
+            );
             assert!(claim
                 .choice_kinds
                 .contains(ChoiceKinds::CONSTRAINED_UNPREDICTABLE));
@@ -387,8 +392,8 @@ mod tests {
             ("LDAPR", SemanticCoverage::MixedPartial),
             ("LDAPUR", SemanticCoverage::MixedPartial),
             ("STLUR", SemanticCoverage::MixedPartial),
-            ("LDAPURSB", SemanticCoverage::Exact),
-            ("STLURH", SemanticCoverage::Exact),
+            ("LDAPURSB", SemanticCoverage::MixedPartial),
+            ("STLURH", SemanticCoverage::MixedPartial),
             ("MRS", SemanticCoverage::OpaqueDataflow),
             ("UBFM", SemanticCoverage::Exact),
             ("SBFM", SemanticCoverage::Exact),

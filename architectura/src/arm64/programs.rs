@@ -2839,7 +2839,7 @@ mod vm_tests {
             0
         );
 
-        // LDP/LDNP and STP/STNP: two accesses, both destinations written / both
+        // LDP/LDNP and STP/STNP: one compound request, both destinations written / both
         // sources stored. The non-temporal forms share the architectural
         // dataflow; their allocation hint is intentionally not an observable.
         let rec = record_prog(
@@ -2852,7 +2852,7 @@ mod vm_tests {
         );
         assert_eq!(
             count(&rec, |a| matches!(a, SemanticAction::Load { .. })),
-            2,
+            1,
             "LDP loads a pair"
         );
         assert_eq!(
@@ -2870,7 +2870,7 @@ mod vm_tests {
         );
         assert_eq!(
             count(&rec, |a| matches!(a, SemanticAction::Store { .. })),
-            2,
+            1,
             "STP stores a pair"
         );
         assert!(rec.actions.iter().any(|action| matches!(
@@ -2880,7 +2880,7 @@ mod vm_tests {
             }
         )));
         for (mnemonic, program, expected_loads, expected_stores) in
-            [("LDNP", &LDP, 2, 0), ("STNP", &STP, 0, 2)]
+            [("LDNP", &LDNP, 1, 0), ("STNP", &STP, 0, 1)]
         {
             assert!(std::ptr::eq(program_for(mnemonic).unwrap(), program));
             let rec = record_prog(
@@ -2920,7 +2920,13 @@ mod vm_tests {
             "LDPSW",
             &LDPSW,
         );
-        assert_eq!(count(&rec, |a| matches!(a, SemanticAction::Load { .. })), 2);
+        assert_eq!(
+            count(
+                &rec,
+                |a| matches!(a, SemanticAction::Load { request, .. } if request.data_width_bits == 64)
+            ),
+            1
+        );
         assert_eq!(
             count(&rec, |a| matches!(
                 a,
@@ -2937,9 +2943,8 @@ mod vm_tests {
     /// Adversarially pin the fault boundary of the multi-access forms. Loads and
     /// exclusive events must occur before the register state they produce, and
     /// pair-store writeback must not become visible before both stores complete.
-    /// Structured loads deliberately expose eager intermediate register writes;
-    /// their default restartable region makes those raw writes rollback-required
-    /// if a later element faults.
+    /// On normal completion, structured loads stage all elements before the explicit
+    /// register writes. The guest supplies the register state of a faulting load.
     #[test]
     fn multi_access_and_exclusive_fault_order_is_structural() {
         let positions =
@@ -2966,12 +2971,12 @@ mod vm_tests {
             &ldp,
             &|action| matches!(action, SemanticAction::WriteReg { reg, .. } if reg.id.cid == 0 || reg.id.cid == 1),
         );
-        assert_eq!(loads.len(), 2);
+        assert_eq!(loads.len(), 1);
         assert_eq!(destination_writes.len(), 2);
         assert!(
             destination_writes
                 .iter()
-                .all(|position| *position > loads[1]),
+                .all(|position| *position > loads[0]),
             "a fault in either LDP access precedes both destination writes"
         );
 
@@ -2998,13 +3003,13 @@ mod vm_tests {
         });
         let base_writes = positions(
             &stp,
-            &|action| matches!(action, SemanticAction::WriteReg { reg, .. } if reg.id.cid == 5),
+            &|action| matches!(action, SemanticAction::WriteRegCond { reg, cond: ValueRef::Imm { value: 1, bits: 1 }, .. } if reg.id.cid == 5),
         );
-        assert_eq!(stores.len(), 2);
+        assert_eq!(stores.len(), 1);
         assert_eq!(base_writes.len(), 1);
         assert!(
-            base_writes[0] > stores[1],
-            "STP writeback occurs only after both faulting store sites"
+            base_writes[0] > stores[0],
+            "STP writeback occurs only after the faulting compound store"
         );
 
         let ldxp = record_prog(
@@ -3073,10 +3078,11 @@ mod vm_tests {
         assert_eq!(element_loads.len(), 8);
         assert_eq!(vector_writes.len(), 2);
         assert!(
-            vector_writes[0] > element_loads[3] && vector_writes[0] < element_loads[4],
-            "the eager expansion publishes V0 before V1's accesses; restartable visibility must roll it back on a later fault"
+            vector_writes
+                .iter()
+                .all(|position| *position > element_loads[7]),
+            "both normal-path register writes follow the last LD1 element load"
         );
-        assert!(vector_writes[1] > element_loads[7]);
         assert!(structured.actions.iter().all(|action| !matches!(
             action,
             SemanticAction::Transaction { .. }

@@ -311,6 +311,27 @@ fn validate_atomic_operand_shape(insn: &ValidatedInsn, mnemonic: &str) -> Result
 }
 
 #[cfg(test)]
+fn recorded_memory_address(
+    rec: &crate::record::ActionRecorder,
+) -> (&[u32], &[crate::record::ValueRef]) {
+    let mut calls = rec.actions.iter().filter_map(|action| match action {
+        crate::record::SemanticAction::IntrinsicMulti {
+            descriptor,
+            dsts,
+            args,
+            ..
+        } if descriptor.identity.name == "aarch64.memory.address" => {
+            Some((dsts.as_slice(), args.as_slice()))
+        }
+        _ => None,
+    });
+    let call = calls.next().expect("address preparation");
+    assert!(calls.next().is_none());
+    assert_eq!((call.0.len(), call.1.len()), (2, 5));
+    call
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::record::{ActionRecorder, SemanticAction, ValueRef};
@@ -410,6 +431,45 @@ mod tests {
                 } if dst == wanted && lhs.id.cid == lhs_cid && b == rhs
             )
         })
+    }
+
+    fn check_indexed_address(
+        rec: &ActionRecorder,
+        address: &ValueRef,
+        pre_indexed: bool,
+        displacement: i64,
+    ) -> ValueRef {
+        let (outputs, inputs) = recorded_memory_address(rec);
+        assert_eq!(*address, ValueRef::Temp(outputs[0]));
+        assert!(matches!(&inputs[0], ValueRef::Reg(base) if base.id.cid == 5));
+        if pre_indexed && displacement != 0 {
+            assert!(is_add_of(
+                rec,
+                &inputs[1],
+                5,
+                &ValueRef::Imm {
+                    value: displacement as u64,
+                    bits: 64,
+                }
+            ));
+        } else {
+            assert_eq!(inputs[1], inputs[0]);
+        }
+        assert_eq!(
+            inputs[2],
+            ValueRef::WideImm {
+                limbs: vec![if pre_indexed { 0 } else { 4 }],
+                bits: 4
+            }
+        );
+        assert_eq!(
+            inputs[3],
+            ValueRef::WideImm {
+                limbs: vec![if pre_indexed { 0 } else { displacement as u64 }],
+                bits: 64
+            }
+        );
+        ValueRef::Temp(outputs[1])
     }
 
     /// `SUBS X0, X1, X2` must compute the carry flag with the *inverted* ARM
@@ -632,26 +692,7 @@ mod tests {
                 })
                 .expect("scalar access emits its memory event");
 
-            if pre_indexed && displacement != 0 {
-                assert!(
-                    is_add_of(
-                        &rec,
-                        &address,
-                        5,
-                        &ValueRef::Imm {
-                            value: displacement as u64,
-                            bits: 64,
-                        },
-                    ),
-                    "{mnemonic} pre-index address is base + {displacement}"
-                );
-            } else {
-                assert!(
-                    matches!(address, ValueRef::Reg(id) if id.id.cid == 5),
-                    "{mnemonic} access uses the original base for post-index or zero pre-index"
-                );
-            }
-
+            let update = check_indexed_address(&rec, &address, pre_indexed, displacement);
             let writes: Vec<_> = rec
                 .actions
                 .iter()
@@ -668,18 +709,7 @@ mod tests {
                 memory_pos < writes[0].0,
                 "{mnemonic} memory event precedes writeback"
             );
-            assert!(
-                is_add_of(
-                    &rec,
-                    writes[0].1,
-                    5,
-                    &ValueRef::Imm {
-                        value: displacement as u64,
-                        bits: 64,
-                    },
-                ),
-                "{mnemonic} writes base + {displacement}"
-            );
+            assert_eq!(writes[0].1, &update);
         }
     }
 
@@ -735,34 +765,19 @@ mod tests {
                 "{mnemonic} emits one compound pair transfer"
             );
 
-            if pre_indexed && displacement != 0 {
-                assert!(
-                    is_add_of(
-                        &rec,
-                        &accesses[0].1,
-                        5,
-                        &ValueRef::Imm {
-                            value: displacement as u64,
-                            bits: 64,
-                        },
-                    ),
-                    "{mnemonic} pre-index address is base + {displacement}"
-                );
-            } else {
-                assert!(
-                    matches!(accesses[0].1, ValueRef::Reg(id) if id.id.cid == 5),
-                    "{mnemonic} uses the original base for post-index or zero pre-index"
-                );
-            }
-
+            let update = check_indexed_address(&rec, &accesses[0].1, pre_indexed, displacement);
             let writes: Vec<_> = rec
                 .actions
                 .iter()
                 .enumerate()
                 .filter_map(|(position, action)| match action {
-                    SemanticAction::WriteReg { reg, value, .. } if reg.id.cid == 5 => {
-                        Some((position, value))
-                    }
+                    SemanticAction::WriteReg { reg, value, .. }
+                    | SemanticAction::WriteRegCond {
+                        reg,
+                        value,
+                        cond: ValueRef::Imm { value: 1, bits: 1 },
+                        ..
+                    } if reg.id.cid == 5 => Some((position, value)),
                     _ => None,
                 })
                 .collect();
@@ -771,18 +786,7 @@ mod tests {
                 accesses.iter().all(|(position, _)| *position < writes[0].0),
                 "{mnemonic} completes the pair transfer before writeback"
             );
-            assert!(
-                is_add_of(
-                    &rec,
-                    writes[0].1,
-                    5,
-                    &ValueRef::Imm {
-                        value: displacement as u64,
-                        bits: 64,
-                    },
-                ),
-                "{mnemonic} writes base + {displacement}"
-            );
+            assert_eq!(writes[0].1, &update);
         }
     }
 
@@ -938,7 +942,14 @@ mod tests {
         let vector = RegisterDesc::physical(regmap::VEC_BASE, regmap::ARCH, 64);
 
         for (mnemonic, writeback, update_rhs) in [
-            ("LD1", Writeback::Post, ValueRef::Imm { value: 8, bits: 64 }),
+            (
+                "LD1",
+                Writeback::Post,
+                ValueRef::WideImm {
+                    limbs: vec![8],
+                    bits: 64,
+                },
+            ),
             (
                 "ST1",
                 Writeback::PostRegister(RegisterDesc::physical(6, regmap::ARCH, 64)),
@@ -992,7 +1003,12 @@ mod tests {
                     .all(|position| *position < writes[0].0),
                 "{mnemonic} completes every memory event before writeback"
             );
-            assert!(is_add_of(&rec, writes[0].1, 6, &update_rhs));
+            assert!(rec.actions.iter().any(|action| matches!(action,
+                SemanticAction::Intrinsic { descriptor, dst: Some(dst), args, .. }
+                    if descriptor.identity.name == "aarch64.simd.structure.postindex_address"
+                        && writes[0].1 == &ValueRef::Temp(*dst)
+                        && matches!(args.as_slice(), [ValueRef::Reg(base), delta] if base.id.cid == 6 && delta == &update_rhs)
+            )));
         }
     }
 
@@ -1657,7 +1673,7 @@ mod farm64_tests {
             assert_eq!(memory.writeback, Writeback::Pre);
             assert_eq!(memory.displacement, -i64::from(memory.size_bits / 8));
             let (_, recording) = lift_word(word);
-            assert_eq!(recording.actions.iter().filter(|action| matches!(action, SemanticAction::WriteReg { reg, .. } if reg.id.cid == 5)).count(), 1);
+            assert_eq!(recording.actions.iter().filter(|action| matches!(action, SemanticAction::WriteRegCond { reg, cond: ValueRef::Imm { value: 1, bits: 1 }, .. } if reg.id.cid == 5)).count(), 1);
             lift_word_ir(word);
         }
     }
@@ -1682,9 +1698,9 @@ mod farm64_tests {
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(requests.len(), if width == 128 { 2 } else { 1 });
+            assert_eq!(requests.len(), usize::from(!fp));
             for request in requests {
-                assert_eq!(request.data_width_bits, width.min(64));
+                assert_eq!(request.data_width_bits, width);
                 assert_eq!(
                     request.ordering,
                     if load {
@@ -1693,17 +1709,50 @@ mod farm64_tests {
                         MemoryOrdering::Release
                     }
                 );
-                if !fp {
-                    assert_eq!(request.atomicity, Atomicity::GuestDefined {
+                assert_eq!(
+                    request.atomicity,
+                    Atomicity::GuestDefined {
                         policy: super::pair_memory::GPR_ORDERED,
                         group: None,
-                    });
-                }
+                    }
+                );
                 assert_eq!(
                     request.volatility,
                     architectura_core::MemoryVolatility::NonVolatile
                 );
                 assert_eq!(request.reservation, ReservationAction::None);
+            }
+            if fp {
+                let name = if load {
+                    "aarch64.rcpc.simd.load"
+                } else {
+                    "aarch64.rcpc.simd.store"
+                };
+                let encoding = ValueRef::WideImm {
+                    limbs: vec![u64::from(word)],
+                    bits: 32,
+                };
+                let prepared = recording
+                    .actions
+                    .iter()
+                    .find_map(|action| match action {
+                        SemanticAction::Intrinsic {
+                            descriptor,
+                            dst: Some(dst),
+                            args,
+                            ..
+                        } if descriptor.identity.name == "aarch64.rcpc.simd.prepare"
+                            && args.first() == Some(&encoding) =>
+                        {
+                            Some(ValueRef::Temp(*dst))
+                        }
+                        _ => None,
+                    })
+                    .expect("RCpc SIMD address and permission check");
+                assert!(recording.actions.iter().any(|action| matches!(action,
+                    SemanticAction::Intrinsic { descriptor, args, dst, .. }
+                        if descriptor.identity.name == name && args[0] == encoding && args[1] == prepared && dst.is_some() == load
+                )));
             }
             if fp && load {
                 assert!(recording.actions.iter().any(|action| matches!(action, SemanticAction::WriteReg { reg, .. } if reg.id.cid == regmap::VEC_BASE + (word & 31) && reg.bits == 128)));
@@ -1834,7 +1883,9 @@ mod farm64_tests {
                             }
                         )));
                     } else {
-                        assert_eq!(base_writes, 1);
+                        assert!(recording.actions.iter().any(|action| matches!(action,
+                            SemanticAction::WriteRegCond { reg, cond: ValueRef::Imm { value: 1, bits: 1 }, .. } if reg.id.cid == base
+                        )));
                     }
                 }
             }
@@ -3326,18 +3377,11 @@ mod farm64_tests {
             .collect();
         assert_eq!(writes.len(), 1, "post-index writes X6 exactly once");
         assert!(stores.iter().all(|position| *position < writes[0].0));
-        let ValueRef::Temp(update) = writes[0].1 else {
-            panic!("writeback is the computed X6 + X6 value");
-        };
-        assert!(rec.actions.iter().any(|action| matches!(
-            action,
-            SemanticAction::BinOp {
-                dst,
-                op: BinOp::Add,
-                a: ValueRef::Reg(lhs),
-                b: ValueRef::Reg(rhs),
-                bits: 64,
-            } if dst == update && lhs.id.cid == 6 && rhs.id.cid == 6
+        assert!(rec.actions.iter().any(|action| matches!(action,
+            SemanticAction::Intrinsic { descriptor, dst: Some(dst), args, .. }
+                if descriptor.identity.name == "aarch64.simd.structure.postindex_address"
+                    && writes[0].1 == &ValueRef::Temp(*dst)
+                    && matches!(args.as_slice(), [ValueRef::Reg(lhs), ValueRef::Reg(rhs)] if lhs.id.cid == 6 && rhs.id.cid == 6)
         )));
     }
 

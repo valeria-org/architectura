@@ -343,7 +343,10 @@ mod tests {
     #[test]
     fn access_selection_and_failure_priority_cover_feature_mode_and_permission_combinations() {
         for raw in 0..=u8::MAX {
-            assert_eq!(AccessKind::try_from(raw).is_ok(), raw <= 9);
+            assert_eq!(
+                AccessKind::try_from(raw).is_ok(),
+                raw <= AccessKind::BitPermute as u8
+            );
         }
         for sve in [false, true] {
             for sme in [false, true] {
