@@ -32,7 +32,8 @@ syn.workspace = true
 prettyplease.workspace = true
 
 [dev-dependencies]
-architectura = { path = "../architectura", features = ["arm64", "ir", "reference"] }
+iced-x86.workspace = true
+architectura = { path = "../architectura", features = ["arm64-guest", "ir", "x86"] }
 serde_json.workspace = true
 
 [[test]]

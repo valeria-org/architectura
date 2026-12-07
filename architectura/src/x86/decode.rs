@@ -37,7 +37,12 @@ use crate::x86::table::X86_SEMANTICS;
 
 /// A decoded iced-x86 instruction, viewed through the neutral surface, with
 /// its raw bytes when it was decoded from a byte slice.
-pub struct IcedInsn(Instruction, Option<architectura_core::InsnEncoding>);
+pub struct IcedInsn(
+    Instruction,
+    Option<architectura_core::InsnEncoding>,
+    /// iced-x86 decoder options governing the target's operand behavior.
+    u32,
+);
 
 impl IcedInsn {
     /// Inspect the decoder-native instruction without bypassing this adapter's
@@ -83,12 +88,16 @@ impl IcedInsn {
         });
         insn.set_ip(address);
         insn.set_next_ip(address.wrapping_add(len as u64));
-        Self(insn, None).with_encoding(bytes)
+        Self(insn, None, DecoderOptions::NONE).with_encoding(bytes)
     }
 
     /// The checked construction boundary. `bytes` are the bytes the
     /// instruction was decoded from, when the caller has them.
-    fn checked(insn: Instruction, bytes: Option<&[u8]>) -> Result<Self, DecoderFailure> {
+    fn checked(
+        insn: Instruction,
+        bytes: Option<&[u8]>,
+        decoder_options: u32,
+    ) -> Result<Self, DecoderFailure> {
         if insn.is_invalid() || insn.len() == 0 {
             return Err(DecoderFailure::new(
                 DecoderFailureKind::InvalidEncoding,
@@ -102,7 +111,7 @@ impl IcedInsn {
                     .with_detail(format!("iced produced an invalid immediate: {error}"))
             })?;
         }
-        let checked = Self(insn, None);
+        let checked = Self(insn, None, decoder_options);
         let checked = match bytes {
             Some(bytes) => checked.with_encoding(bytes),
             None => checked,
@@ -133,7 +142,7 @@ impl TryFrom<Instruction> for IcedInsn {
     type Error = DecoderFailure;
 
     fn try_from(insn: Instruction) -> Result<Self, Self::Error> {
-        Self::checked(insn, None)
+        Self::checked(insn, None, DecoderOptions::NONE)
     }
 }
 
@@ -344,7 +353,7 @@ impl InsnView for IcedInsn {
         }
     }
     fn memory_alignment(&self) -> Option<architectura_core::MemoryAlignmentRequirement> {
-        x86_memory_alignment(&self.0)
+        x86_memory_alignment(&self.0, self.2)
     }
     fn operand_size_attribute(&self) -> Option<u16> {
         match self.0.code().op_code().operand_size() {
@@ -491,7 +500,8 @@ const MXCSR_MM_BIT: u16 = 17;
 ///   `mm, xmm/m128` conversions) needs 16-byte alignment unless AMD's
 ///   `MXCSR.MM` is set — except the architecturally unaligned `MOVUPS`,
 ///   `MOVUPD`, `MOVDQU`, `LDDQU` and `PCMPxSTRx`. Narrower scalar/`m64`/`m32`
-///   forms and all VEX/EVEX non-moves carry no requirement.
+///   forms and all VEX/EVEX non-moves carry no requirement. With the AMD
+///   personality, legacy SHA1/SHA256 memory operands also allow unaligned access.
 /// - `MOVDIR64B`: the destination address (register operand 0) must be
 ///   64-byte aligned.
 ///
@@ -500,6 +510,7 @@ const MXCSR_MM_BIT: u16 = 17;
 /// higher-priority enablement `#UD` is not modelled ahead of a guard.
 fn x86_memory_alignment(
     insn: &Instruction,
+    decoder_options: u32,
 ) -> Option<architectura_core::MemoryAlignmentRequirement> {
     use architectura_core::{AlignmentWaiver, MemoryAlignmentRequirement};
     if insn.encoding() == EncodingKind::MVEX {
@@ -559,6 +570,10 @@ fn x86_memory_alignment(
             | Mnemonic::Pcmpistri
             | Mnemonic::Pcmpistrm
     );
+    // The AMD SHA instructions accept unaligned m128, even with MXCSR.MM clear.
+    let unaligned = unaligned
+        || (decoder_options & DecoderOptions::AMD != 0
+            && insn.cpuid_features().contains(&CpuidFeature::SHA));
     let legacy_sse_m128 = encoding == EncodingKind::Legacy
         && bytes == 16
         && insn.code().op_code().op_kind(u32::from(operand)) == OpCodeOperandKind::xmm_or_mem;
@@ -647,6 +662,7 @@ impl IcedX86DecoderWithOptions {
     /// truncated to 16 bits. AMD also has no `REX.W` far `CALL`/`JMP [mem]`
     /// or `LSS`/`LFS`/`LGS` with a 64-bit offset, decodes `UD0` without a
     /// ModRM byte, and reads `LOCK MOV CR0` as `MOV CR8`.
+    /// Its legacy SHA1/SHA256 memory operands permit unaligned access.
     pub const AMD: Self = Self(DecoderOptions::AMD);
 }
 
@@ -719,7 +735,7 @@ fn decode_with_options(
         && options & POP_CS_OPTION != 0
         && let Some(insn) = decode_pop_cs(bytes, address)
     {
-        return IcedInsn::checked(insn, Some(bytes)).map(DecodeOutcome::unchanged);
+        return IcedInsn::checked(insn, Some(bytes), options).map(DecodeOutcome::unchanged);
     }
     let mut dec = IcedDecoder::with_ip(bitness, bytes, address, options & !POP_CS_OPTION);
     if !dec.can_decode() {
@@ -801,7 +817,7 @@ fn decode_with_options(
             )));
         }
     }
-    IcedInsn::checked(insn, Some(bytes)).map(DecodeOutcome::unchanged)
+    IcedInsn::checked(insn, Some(bytes), options).map(DecodeOutcome::unchanged)
 }
 
 /// The length of the #UD instruction at the start of `bytes`, which iced

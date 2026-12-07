@@ -402,6 +402,7 @@ fn gather_third_lane_fault_keeps_two_completed_lane_checkpoints() {
     let destination = x86_vec(0);
     let mask = x86_vec(1);
     let index = x86_vec(2);
+    let mask_parent = RegisterDesc::new(mask.id, 512);
     let mut inner = ConcreteEnvironment::new();
     inner
         .set_register(base_register, BitVector::from_u64(0x6000, 64).unwrap())
@@ -410,7 +411,10 @@ fn gather_third_lane_fault_keeps_two_completed_lane_checkpoints() {
         .set_register(destination, BitVector::zero(256).unwrap())
         .unwrap();
     inner
-        .set_register(mask, packed_u32([0x8000_0000; 8]))
+        .set_register(
+            mask_parent,
+            packed_u32([0x8000_0000; 8]).zero_extend(512).unwrap(),
+        )
         .unwrap();
     inner
         .set_register(index, packed_u32([0, 1, 2, 3, 4, 5, 6, 7]))
@@ -465,14 +469,19 @@ fn gather_third_lane_fault_keeps_two_completed_lane_checkpoints() {
         },
     );
 
-    assert!(matches!(
-        execution.completion,
-        Ok(ReferenceCompletion::ArchitecturalExit(exit))
-            if exit.kind == PAGE_FAULT
-                && exit.source == ReferenceExitSource::MemoryAccessFault
-    ));
+    assert!(
+        matches!(
+            execution.completion,
+            Ok(ReferenceCompletion::ArchitecturalExit(exit))
+                if exit.kind == PAGE_FAULT
+                    && exit.source == ReferenceExitSource::MemoryAccessFault
+        ),
+        "{:?}",
+        execution.completion
+    );
     assert_eq!(execution.outcome.stats.memory_reads, 2);
-    assert_eq!(execution.metadata.commit_checkpoints, 2);
+    // One initial mask checkpoint and two completed lanes.
+    assert_eq!(execution.metadata.commit_checkpoints, 3);
     assert_eq!(execution.outcome.state_delta.registers.len(), 4);
     let ArchitecturallyVisibleState::CanonicalPrefix(visible) = execution.visible_state else {
         panic!("gather must expose the completed canonical lane prefix")
@@ -495,15 +504,16 @@ fn gather_third_lane_fault_keeps_two_completed_lane_checkpoints() {
     assert_eq!(&final_destination.limbs()[1..], &[0, 0, 0]);
     let final_mask = environment
         .inner()
-        .register(mask)
+        .register(mask_parent)
         .expect("two completed lanes publish restart-mask state");
     assert_eq!(final_mask.limbs()[0], 0);
     assert_eq!(
-        &final_mask.limbs()[1..],
+        &final_mask.limbs()[1..4],
         &[
             0x8000_0000_8000_0000,
             0x8000_0000_8000_0000,
             0x8000_0000_8000_0000,
         ]
     );
+    assert_eq!(&final_mask.limbs()[4..], &[0; 4]);
 }

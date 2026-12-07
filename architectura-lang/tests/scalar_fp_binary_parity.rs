@@ -1,18 +1,8 @@
-//! Migration parity for the scalar FP binary family.
-//!
-//! These programs were hand-written in `archsem-x86/src/programs.rs` (the
-//! `scalar_fp!` macro). They are now generated from
-//! `architectura/semantics/x86/scalar_fp_binary.asem`; the separate unary SQRT routes remain
-//! hand-written because `FpUnary` has no Asem surface.
-//!
-//! Two gates: the checked-in generated module is exactly reproducible from
-//! source, and every route is byte-identical to the six-slot lane-0 structure
-//! of the original hand-written program.
+//! Compare decoded scalar FP operations against independently constructed lane programs.
 
 use std::path::PathBuf;
 
-use architectura_core::display_sem_program;
-use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, RegRef, SemProgramRef};
+use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, RegRef};
 use architectura_core::{BinOp, FpCmp, FpOp};
 
 fn repo_root() -> PathBuf {
@@ -33,7 +23,7 @@ fn repo_root() -> PathBuf {
 /// pieces — bit 0 stays, bits 1..4 shift up one, bit 5 shifts down four — and
 /// the result is OR'd into MXCSR rather than replacing it, because the
 /// architectural flags are sticky.
-fn scalar_fp_binary(op: FpOp, elem_bits: i64) -> String {
+fn scalar_fp_binary(op: FpOp, elem_bits: i64) -> architectura_core::SemProgram {
     let ops = [
         MicroOpRef::ReadOp {
             dst: 0,
@@ -104,7 +94,7 @@ fn scalar_fp_binary(op: FpOp, elem_bits: i64) -> String {
         },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
-    format!("{}", display_sem_program(&SemProgramRef::new(16, &ops)))
+    crate::x86_parity::handwritten(16, &ops)
 }
 
 const fn u32_const(dst: u16, val: i64) -> MicroOpRef<'static> {
@@ -171,7 +161,7 @@ fn daz_flush(value: u16, base: u16, elem_bits: i64) -> [MicroOpRef<'static>; 5] 
 /// `FpOp::Min`/`Max` (the NaN-propagating ARM contract), so SRC2 wins on NaN and
 /// on a signed-zero tie. Both sources are first flushed under MXCSR.DAZ, so the
 /// selected operand is the flushed one.
-fn scalar_fp_minmax(pred: FpCmp, elem_bits: i64) -> String {
+fn scalar_fp_minmax(pred: FpCmp, elem_bits: i64) -> architectura_core::SemProgram {
     let (magnitude, min_normal) = match elem_bits {
         32 => (
             ImmExprRef::Mask(&ImmExprRef::Sub(&ImmExprRef::Lit(32), &ImmExprRef::Lit(1))),
@@ -312,7 +302,7 @@ fn scalar_fp_minmax(pred: FpCmp, elem_bits: i64) -> String {
         },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ]);
-    format!("{}", display_sem_program(&SemProgramRef::new(22, &ops)))
+    crate::x86_parity::handwritten(22, &ops)
 }
 
 #[test]
@@ -338,7 +328,7 @@ fn scalar_fp_binary_asem_reproduces_checked_in_module() {
 }
 
 #[test]
-fn each_program_is_the_hand_written_lane_zero_structure() {
+fn decoded_results_match_the_handwritten_programs() {
     let root = repo_root();
     let source =
         std::fs::read_to_string(root.join("architectura/semantics/x86/scalar_fp_binary.asem"))
@@ -369,14 +359,10 @@ fn each_program_is_the_hand_written_lane_zero_structure() {
             .iter()
             .find(|program| program.route == route)
             .unwrap_or_else(|| panic!("{route} present"));
-        // 6 for the lane-0 value path, plus the status slot and the nine the
-        // MXCSR fold binds.
-        assert_eq!(program.program.slot_count(), 16, "{route} slot count");
-        let got = format!("{}", display_sem_program(&program.program.as_program()));
-        assert_eq!(
-            got,
-            scalar_fp_binary(op, elem_bits),
-            "{route} is not the expected hand-written lane-0 structure"
+        crate::x86_parity::compare(
+            route,
+            program.program.clone().leak_static(),
+            &scalar_fp_binary(op, elem_bits),
         );
     }
 
@@ -391,15 +377,10 @@ fn each_program_is_the_hand_written_lane_zero_structure() {
             .iter()
             .find(|program| program.route == route)
             .unwrap_or_else(|| panic!("{route} present"));
-        // The DAZ prelude and both lane flushes, the compare-and-select value
-        // path, both compare statuses, the unordered IE term, and the MXCSR
-        // fold — the latter reusing the flush fragment's released slots.
-        assert_eq!(program.program.slot_count(), 22, "{route} slot count");
-        let got = format!("{}", display_sem_program(&program.program.as_program()));
-        assert_eq!(
-            got,
-            scalar_fp_minmax(pred, elem_bits),
-            "{route} is not the x86 asymmetric compare-and-select structure"
+        crate::x86_parity::compare(
+            route,
+            program.program.clone().leak_static(),
+            &scalar_fp_minmax(pred, elem_bits),
         );
     }
 

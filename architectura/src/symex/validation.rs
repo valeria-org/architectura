@@ -2745,7 +2745,7 @@ fn validation_syntax(
     }
 }
 
-#[cfg(all(test, feature = "x86"))]
+#[cfg(all(test, feature = "x86-semantics"))]
 pub(crate) mod tests {
     use std::collections::HashMap;
 

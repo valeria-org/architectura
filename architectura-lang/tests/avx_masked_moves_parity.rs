@@ -131,17 +131,6 @@ fn masked_store(elem_bits: i64, log2_lanes: i64) -> Vec<MicroOpRef<'static>> {
 
 /// A masked load likewise fetches only the active elements.
 fn masked_load(elem_bits: i64, log2_lanes: i64) -> Vec<MicroOpRef<'static>> {
-    let zeroing = ops(vec![MicroOpRef::Const {
-        dst: 13,
-        val: ImmExprRef::Lit(0),
-        w: ImmExprRef::Lit(elem_bits),
-    }]);
-    let merging = ops(vec![MicroOpRef::VExtract {
-        dst: 13,
-        vec: 9,
-        lane: ImmExprRef::Lane,
-        elem_bits: ImmExprRef::Lit(elem_bits),
-    }]);
     let body = ops(vec![
         MicroOpRef::Const {
             dst: 3,
@@ -178,10 +167,11 @@ fn masked_load(elem_bits: i64, log2_lanes: i64) -> Vec<MicroOpRef<'static>> {
             cond: 5,
             w: ImmExprRef::Lit(elem_bits),
         },
-        MicroOpRef::StaticIf {
-            pred: BuildPred::MaskZeroing,
-            then: zeroing,
-            els: merging,
+        MicroOpRef::VExtract {
+            dst: 13,
+            vec: 9,
+            lane: ImmExprRef::Lane,
+            elem_bits: ImmExprRef::Lit(elem_bits),
         },
         MicroOpRef::Select {
             dst: 14,
@@ -198,10 +188,18 @@ fn masked_load(elem_bits: i64, log2_lanes: i64) -> Vec<MicroOpRef<'static>> {
     ]);
     vec![
         MicroOpRef::EffAddr { dst: 0, op: 1 },
-        MicroOpRef::ReadOp {
-            dst: 9,
-            op: 0,
-            w: ImmExprRef::OperandWidth(0),
+        MicroOpRef::StaticIf {
+            pred: BuildPred::MaskZeroing,
+            then: ops(vec![MicroOpRef::Const {
+                dst: 9,
+                val: ImmExprRef::Lit(0),
+                w: ImmExprRef::OperandWidth(0),
+            }]),
+            els: ops(vec![MicroOpRef::ReadOp {
+                dst: 9,
+                op: 0,
+                w: ImmExprRef::OperandWidth(0),
+            }]),
         },
         MicroOpRef::ReadWriteMask {
             dst: 2,

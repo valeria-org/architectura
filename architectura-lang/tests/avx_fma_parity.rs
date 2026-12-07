@@ -5,7 +5,7 @@
 //!   the VF*NM* product and VF*SUB addend negations skip NaN operands, which
 //!   hardware returns quieted with their own sign;
 //! - every MXCSR-rounded FMA binds its IEEE status and the program folds it into
-//!   MXCSR, while the `{er}` (implied SAE) arm binds none and leaves MXCSR alone;
+//!   MXCSR. Embedded rounding uses the status to resolve underflow and suppresses MXCSR writes;
 //! - the `{er}` FMA still names MXCSR (`EmbeddedWithControlReg`): the encoded
 //!   rounding replaces RC, but DAZ/FTZ keep governing the operation.
 
@@ -34,10 +34,10 @@ struct Census {
     embedded_fmas_without_mxcsr: usize,
     packed_fmas: usize,
     mxcsr_writes: usize,
-    mxcsr_writes_in_embedded_arm: usize,
+    mxcsr_writes_with_sae: usize,
 }
 
-fn walk(ops: &[MicroOpRef<'_>], in_embedded_arm: bool, census: &mut Census) {
+fn walk(ops: &[MicroOpRef<'_>], sae_possible: bool, census: &mut Census) {
     for op in ops {
         match op {
             MicroOpRef::FpUnary {
@@ -65,14 +65,14 @@ fn walk(ops: &[MicroOpRef<'_>], in_embedded_arm: bool, census: &mut Census) {
                 ..
             } if *reg == MXCSR => {
                 census.mxcsr_writes += 1;
-                census.mxcsr_writes_in_embedded_arm += usize::from(in_embedded_arm);
+                census.mxcsr_writes_with_sae += usize::from(sae_possible);
             }
             MicroOpRef::StaticIf { pred, then, els } => {
-                let embedded = matches!(pred, BuildPred::HasEmbeddedRounding);
-                walk(then, in_embedded_arm || embedded, census);
-                walk(els, in_embedded_arm, census);
+                let sae_guard = matches!(pred, BuildPred::SuppressAllExceptions);
+                walk(then, sae_possible, census);
+                walk(els, sae_possible && !sae_guard, census);
             }
-            MicroOpRef::Unroll { body, .. } => walk(body, in_embedded_arm, census),
+            MicroOpRef::Unroll { body, .. } => walk(body, sae_possible, census),
             _ => {}
         }
     }
@@ -119,7 +119,10 @@ fn every_fma_route_fuses_negation_and_folds_mxcsr_status() {
     for program in &unit.programs {
         let route = &program.route;
         let mut census = Census::default();
-        walk(program.program.ops(), false, &mut census);
+        let fma4 = !["132", "213", "231"]
+            .iter()
+            .any(|order| route.contains(order));
+        walk(program.program.ops(), !fma4, &mut census);
         assert_eq!(
             census.sign_flip_negations, 0,
             "{route}: a sign-flip negation would flip a NaN operand's sign"
@@ -141,20 +144,17 @@ fn every_fma_route_fuses_negation_and_folds_mxcsr_status() {
             "{route}: the bound status is folded into MXCSR exactly once"
         );
         assert_eq!(
-            census.bound_embedded_fmas, 0,
-            "{route}: `{{er}}` implies SAE and raises nothing"
+            census.bound_embedded_fmas, census.embedded_fmas,
+            "{route}: the embedded result uses status when resolving underflow"
         );
         assert_eq!(
             census.embedded_fmas_without_mxcsr, 0,
             "{route}: the `{{er}}` FMA keeps MXCSR for DAZ/FTZ"
         );
         assert_eq!(
-            census.mxcsr_writes_in_embedded_arm, 0,
+            census.mxcsr_writes_with_sae, 0,
             "{route}: `{{er}}` leaves MXCSR alone"
         );
-        let fma4 = !["132", "213", "231"]
-            .iter()
-            .any(|order| route.contains(order));
         assert_eq!(
             census.embedded_fmas,
             usize::from(!fma4),

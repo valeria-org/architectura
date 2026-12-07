@@ -95,7 +95,7 @@ fn sve2p3_byte_shift_narrows_execute_through_the_guest_binding() {
             }
             seen.insert(insn.mnemonic_name().to_string());
 
-            let features = (1_u64 << FEATURE_NAMES.len()) - 1;
+            let features = u64::MAX >> (u64::BITS as usize - FEATURE_NAMES.len());
             let bindings = Bindings::configured(vl, vl, features, 0b101_1111, None).unwrap();
             let mut environment = ConcreteEnvironment::new().with_arm64_bindings(bindings);
             let mut seed = u64::from(word) | 1;

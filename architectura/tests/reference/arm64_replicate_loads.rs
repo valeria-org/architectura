@@ -6,7 +6,7 @@ use architectura::arm64::{profile_of, programs, regmap, A64, ARM64_MANIFEST, ARM
 use architectura::reference::{
     execute_sem_program, ArchitecturallyVisibleState, BitVector, ConcreteEnvironment,
     FaultInjectingEnvironment, NthMemoryFault, ReferenceCompletion, ReferenceEmitterConfig,
-    ReferenceEnvironment, ReferenceExecution, ReferenceProgramInput, ReferenceVisibilityBoundary,
+    ReferenceEnvironment, ReferenceExecution, ReferenceProgramInput,
 };
 use architectura_core::{
     AddrSpace, BinaryMode, FaultClass, FaultKind, FaultTrigger, FlowClass, InsnView, MemoryView,
@@ -198,7 +198,7 @@ fn each_element_broadcasts_to_its_register_with_exact_footprint_and_writeback() 
 }
 
 #[test]
-fn any_element_fault_retains_restartable_rollback_contract_without_writeback() {
+fn any_element_fault_names_all_destinations_and_preserves_the_base() {
     let fault = FaultKind::new("test.page", FaultTrigger::Page, FaultClass::Fault);
     for (mnemonic, count) in [("LD2R", 2), ("LD3R", 3), ("LD4R", 4)] {
         for element_bits in [8, 16, 32, 64] {
@@ -214,18 +214,16 @@ fn any_element_fault_retains_restartable_rollback_contract_without_writeback() {
                         assert!(
                             matches!(execution.completion, Ok(ReferenceCompletion::ArchitecturalExit(exit)) if exit.kind == fault)
                         );
-                        // The reference emitter records raw effects and reports
-                        // rollback obligations; consumers apply that contract.
-                        let visible = match &execution.visible_state {
-                            ArchitecturallyVisibleState::Exact(state) => state,
-                            ArchitecturallyVisibleState::Unsupported {
-                                boundary: ReferenceVisibilityBoundary::RestartableRollbackRequired,
-                                known_visible_prefix,
-                            } => known_visible_prefix,
-                            other => panic!("unexpected fault visibility: {other:?}"),
+                        let ArchitecturallyVisibleState::Aarch64StructuredLoadFault {
+                            known_visible,
+                            destinations,
+                        } = &execution.visible_state
+                        else {
+                            panic!("unexpected fault visibility: {:?}", execution.visible_state);
                         };
-                        assert!(visible.registers.is_empty());
-                        assert!(visible.memory.is_empty());
+                        assert_eq!(destinations.registers().collect::<Vec<_>>(), insn.registers);
+                        assert!(known_visible.registers.is_empty());
+                        assert!(known_visible.memory.is_empty());
                         assert_eq!(execution.outcome.state_delta.registers.len(), selected - 1);
                         assert_eq!(environment.inner().register(gpr(5)), Some(&bits(0x4000)));
                         for &register in &insn.registers[selected - 1..] {

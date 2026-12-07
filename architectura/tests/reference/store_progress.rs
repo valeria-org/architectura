@@ -22,6 +22,7 @@ const FAULT: FaultKind =
 
 struct Environment {
     registers: ConcreteEnvironment,
+    policy: GuestAtomicityPolicy,
     report: MemoryStoreProgress,
     bound: u16,
     calls: usize,
@@ -35,6 +36,7 @@ impl Environment {
     fn new(writes: &[(u16, u16)], fault: bool) -> Self {
         Self {
             registers: ConcreteEnvironment::default(),
+            policy: POLICY,
             report: MemoryStoreProgress {
                 writes: writes
                     .iter()
@@ -77,7 +79,7 @@ impl MemoryEnvironment for Environment {
         &self,
         policy: GuestAtomicityPolicy,
     ) -> Result<(), EnvironmentError> {
-        if policy == POLICY {
+        if policy == self.policy {
             Ok(())
         } else {
             Err(EnvironmentError::unsupported("policy", "unknown"))
@@ -125,6 +127,10 @@ impl MemoryEnvironment for Environment {
         _: &BitVector,
         _: &MemoryAccessRequest,
     ) -> Result<BitVector, EnvironmentError> {
+        if self.policy == architectura::arm64::pair_memory::SIMD_ORDERED {
+            self.calls += 1;
+            return Err(self.report.fault.clone().expect("scripted load fault"));
+        }
         Err(EnvironmentError::unsupported("load", "unused"))
     }
     fn store_memory(
@@ -138,11 +144,46 @@ impl MemoryEnvironment for Environment {
     }
 }
 impl ChoiceEnvironment for Environment {
-    fn choose(&mut self, _: ChoiceSpec, _: ChoiceContext) -> Result<BitVector, EnvironmentError> {
-        Err(EnvironmentError::unsupported("choice", "unused"))
+    fn choose(
+        &mut self,
+        spec: ChoiceSpec,
+        context: ChoiceContext,
+    ) -> Result<BitVector, EnvironmentError> {
+        self.registers.choose(spec, context)
     }
 }
 impl OpaqueEnvironment for Environment {
+    fn opaque_effect_bound(
+        &self,
+        invocation: OpaqueInvocation<'_>,
+    ) -> Result<Option<usize>, EnvironmentError> {
+        if let Some(bound) = architectura::reference::aarch64_ordered_simd::effect_bound(invocation)
+        {
+            return Ok(Some(bound));
+        }
+        self.registers.opaque_effect_bound(invocation)
+    }
+
+    fn invoke_opaque_with_effects(
+        &mut self,
+        invocation: OpaqueInvocation<'_>,
+    ) -> Result<architectura::reference::OpaqueResult, EnvironmentError> {
+        match invocation.descriptor.identity.name.as_str() {
+            "aarch64.rcpc.simd.load" | "aarch64.rcpc.simd.store" => {
+                architectura::reference::aarch64_ordered_simd::invoke(
+                    self,
+                    invocation,
+                    Default::default(),
+                    None,
+                )?
+                .ok_or_else(|| {
+                    EnvironmentError::failure("ordered SIMD", "missing transfer service")
+                })
+            }
+            _ => self.registers.invoke_opaque_with_effects(invocation),
+        }
+    }
+
     fn invoke_opaque(
         &mut self,
         _: OpaqueInvocation<'_>,
@@ -690,4 +731,64 @@ fn indivisible_span_remains_one_optional_visibility_unit() {
         matches!(&optionally_visible[0], ReferenceMemoryMutation::StoreFragment { delta, .. }
         if delta.value.bits() == 128 && delta.request.data_width_bits == 128)
     );
+}
+
+#[test]
+fn ordered_simd_q_fault_keeps_the_reported_store_units_and_no_load_result() {
+    use architectura::arm64::regmap;
+    for load in [false, true] {
+        for completed in 0..=1 {
+            let writes = if !load && completed == 1 {
+                &[(0, 64)][..]
+            } else {
+                &[]
+            };
+            let mut env = Environment::new(writes, true);
+            env.policy = architectura::arm64::pair_memory::SIMD_ORDERED;
+            env.registers = super::arm64_unscaled_memory::simd_environment();
+            env.report.fault = Some(EnvironmentError::architectural_memory_fault(
+                FAULT,
+                if load {
+                    MemoryAccessKind::Load
+                } else {
+                    MemoryAccessKind::Store
+                },
+                completed + 1,
+            ));
+            let base = regmap::gpr(1, 64);
+            let dst = RegisterDesc::physical(regmap::VEC_BASE, regmap::ARCH, 128);
+            let old = BitVector::from_u128(u128::MAX, 128).unwrap();
+            env.registers
+                .set_register(base, BitVector::from_u64(0x4000, 64).unwrap())
+                .unwrap();
+            env.registers.set_register(dst, old.clone()).unwrap();
+            env.registers
+                .set_register(regmap::scalable_vector(0), BitVector::zero(2048).unwrap())
+                .unwrap();
+            let result = super::arm64_unscaled_memory::run_ordered_simd(&mut env, 128, 0, 0, load);
+            assert!(
+                matches!(result.completion, Ok(ReferenceCompletion::ArchitecturalExit(exit)) if exit.kind == FAULT),
+                "{:?}",
+                result.completion
+            );
+            assert_eq!(env.calls, 1);
+            assert!(result.outcome.state_delta.registers.is_empty());
+            assert_eq!(env.registers.register(dst), Some(&old));
+            assert_eq!(env.registers.register(base).unwrap().low_u64(), 0x4000);
+            assert_eq!(result.outcome.state_delta.memory.len(), writes.len());
+            if !writes.is_empty() {
+                let delta = &result.outcome.state_delta.memory[0];
+                assert_eq!(
+                    (delta.address.low_u64(), delta.request.data_width_bits),
+                    (0x4000, 64)
+                );
+                assert!(matches!(
+                    result.visible_state,
+                    ArchitecturallyVisibleState::PermittedMemorySubset { .. }
+                ));
+                assert_eq!(env.memory[..8], [0xff; 8]);
+            }
+            assert_eq!(&env.memory[8..16], &[0x5a; 8]);
+        }
+    }
 }

@@ -400,6 +400,23 @@ impl ChoiceEnvironment for Env {
         spec: ChoiceSpec,
         context: ChoiceContext,
     ) -> Result<BitVector, EnvironmentError> {
+        if spec.request.correlation == Some(architectura_core::ChoiceKey::new(
+            architectura::x86::x87_policy::EMMS_RESETS_TOP_KEY,
+        )) {
+            static RESETS_TOP: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+                let start = Mmx {
+                    top: 3,
+                    ..seeds()[0]
+                };
+                match host_execute(&[0x0f, 0x77], &start).top {
+                    0 => true,
+                    3 => false,
+                    top => panic!("unexpected TOP after EMMS: {top}"),
+                }
+            });
+            return BitVector::from_u64(u64::from(*RESETS_TOP), spec.request.bits)
+                .map_err(|e| EnvironmentError::failure("EMMS choice", e.to_string()));
+        }
         self.inner.choose(spec, context)
     }
 }
@@ -445,6 +462,18 @@ fn archsem_execute(bytes: &[u8], start: &Mmx) -> Result<Mmx, String> {
     let mut env = Env {
         inner: ConcreteEnvironment::new(),
     };
+    // Match the native FXRSTOR image used by host_execute for the pending-#MF check.
+    for (cid, word) in [
+        (regmap::FPCW, 0x037f),
+        (regmap::FPSW, u16::from(start.top) << 11),
+    ] {
+        env.inner
+            .set_register(
+                RegisterDesc::physical(cid, regmap::ARCH, 16),
+                BitVector::from_u64(u64::from(word), 16).unwrap(),
+            )
+            .unwrap();
+    }
     for cid in 0..16u32 {
         let value = GPR_CID
             .iter()

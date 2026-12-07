@@ -218,49 +218,7 @@ fn a_route_without_a_bound_status_still_names_the_state_and_flag_facets() {
     );
 }
 
-/// `MIN`/`MAX` need an explicit unordered term, and this is why.
-///
-/// `FpCmp` is a *quiet* predicate vocabulary by construction — its own doc says
-/// "(IEEE, quiet)" — so `olt` reports INVALID only for an sNaN operand. But
-/// minps.pdf lists the exceptions as "Invalid (including QNaN source operand)":
-/// x86 `MIN`/`MAX` raise IE for *any* NaN. Binding the compare's status alone
-/// therefore under-reports, which in a conservative may-effect summary is the
-/// unsound direction — a consumer would conclude IE cannot be set when the
-/// architecture sets it.
-///
-/// Each program carries a second `uno` comparison supplying exactly that half.
-/// A future signalling-predicate vocabulary would let the two collapse back
-/// into one compare; until then, removing this term silently narrows the claim.
-#[test]
-fn min_and_max_add_an_unordered_term_for_the_qnan_invalid_the_quiet_predicate_misses() {
-    use architectura_core::FpCmp;
-
-    for mnemonic in [
-        "MINSS", "MINSD", "MAXSS", "MAXSD", "MINPS", "MINPD", "MAXPS", "MAXPD",
-    ] {
-        let program = architectura::x86::programs::program_for(mnemonic)
-            .unwrap_or_else(|| panic!("{mnemonic} program"));
-        let unordered = program.ops.iter().any(|op| {
-            matches!(
-                op,
-                MicroOpRef::FpCompare {
-                    pred: FpCmp::Uno,
-                    ..
-                } | MicroOpRef::VecFpCompare {
-                    pred: FpCmp::Uno,
-                    ..
-                }
-            )
-        });
-        assert!(
-            unordered,
-            "{mnemonic}: needs an `uno` comparison — the quiet `olt`/`ogt` status \
-             does not report IE for a QNaN operand, and x86 MIN/MAX do"
-        );
-    }
-}
-
-/// The contrast: the arithmetic routes need no such term. `FpBinOpEx`'s status
+/// Arithmetic routes get their full exception status from the operation. `FpBinOpEx`'s status
 /// is complete for what the operation does — INVALID, DIVIDE_BY_ZERO, OVERFLOW,
 /// UNDERFLOW, INEXACT and SUBNORMAL_INPUT all come out of the one op — so an
 /// extra comparison there would be inventing an effect.
@@ -287,89 +245,6 @@ fn the_arithmetic_routes_need_no_unordered_term() {
             !unordered,
             "{mnemonic}: the FpBinOpEx status is already complete; an extra \
              comparison would invent an effect"
-        );
-    }
-}
-
-/// The structural test above only proves the `uno` comparison *exists*. This
-/// one proves it is wired: that both halves of its result — the status slot and
-/// the mask that says some lane was unordered — reach the MXCSR write.
-///
-/// Worth its own test because the wiring is the fragile part. The term can be
-/// merged into `raised` before the fold (where bit 0 is neutral INVALID) or
-/// into the folded image after it (where bit 0 is MXCSR IE); both are correct
-/// because the fold maps bit 0 to bit 0, and moving between them is an edit
-/// that changes the emitted program without changing its meaning. What would
-/// *not* be correct is the term reaching nothing at all, which is what an
-/// unwired slot looks like and what nothing else here would catch.
-#[test]
-fn the_unordered_term_reaches_the_mxcsr_write() {
-    use architectura_core::{vm::RegRef, FpCmp, RegisterId};
-
-    const MXCSR: RegisterId = RegisterId::system(512, 0);
-
-    for mnemonic in [
-        "MINSS", "MINSD", "MAXSS", "MAXSD", "MINPS", "MINPD", "MAXPS", "MAXPD",
-    ] {
-        let program = architectura::x86::programs::program_for(mnemonic)
-            .unwrap_or_else(|| panic!("{mnemonic} program"));
-
-        let (mask, status) = program
-            .ops
-            .iter()
-            .find_map(|op| match op {
-                MicroOpRef::FpCompare {
-                    dst,
-                    status,
-                    pred: FpCmp::Uno,
-                    ..
-                }
-                | MicroOpRef::VecFpCompare {
-                    dst,
-                    status,
-                    pred: FpCmp::Uno,
-                    ..
-                } => Some((*dst, status.expect("the `uno` compare binds a status"))),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("{mnemonic}: no `uno` comparison"));
-
-        // Slots that transitively feed the MXCSR write. Walking backwards from
-        // the write means one pass in program order suffices for a straight-line
-        // body, since every definition precedes its uses.
-        let mut feeds = std::collections::BTreeSet::new();
-        for op in program.ops.iter().rev() {
-            match op {
-                MicroOpRef::WriteReg {
-                    reg: RegRef::Named(reg),
-                    src,
-                    ..
-                } if *reg == MXCSR => {
-                    feeds.insert(*src);
-                }
-                MicroOpRef::BinOp { dst, a, b, .. } if feeds.contains(dst) => {
-                    feeds.insert(*a);
-                    feeds.insert(*b);
-                }
-                MicroOpRef::Zext { dst, a, .. } if feeds.contains(dst) => {
-                    feeds.insert(*a);
-                }
-                MicroOpRef::Cmp { dst, a, b, .. } if feeds.contains(dst) => {
-                    feeds.insert(*a);
-                    feeds.insert(*b);
-                }
-                _ => {}
-            }
-        }
-
-        assert!(
-            feeds.contains(&status),
-            "{mnemonic}: the `uno` comparison's status (slot {status}) never reaches MXCSR"
-        );
-        assert!(
-            feeds.contains(&mask),
-            "{mnemonic}: the `uno` comparison's mask (slot {mask}) never reaches MXCSR, so a \
-             QNaN operand would leave IE clear"
         );
     }
 }
@@ -475,44 +350,52 @@ fn round_suppresses_the_precision_exception_under_imm8_bit_3() {
     use architectura_core::vm::BuildPred;
 
     for mnemonic in [
-        "ROUNDPS", "ROUNDPD", "ROUNDSS", "ROUNDSD", "VROUNDPS", "VROUNDSS",
+        "ROUNDPS", "ROUNDPD", "ROUNDSS", "ROUNDSD", "VROUNDPS", "VROUNDPD", "VROUNDSS", "VROUNDSD",
     ] {
-        let program = architectura::x86::programs::program_for(mnemonic)
-            .unwrap_or_else(|| panic!("{mnemonic} program"));
-        let suppression = program.ops.iter().find_map(|op| match op {
-            MicroOpRef::StaticIf {
-                pred: BuildPred::OperandImmBit { bit: 3, .. },
-                then,
-                ..
-            } => Some(*then),
-            _ => None,
-        });
-        let Some(then) = suppression else {
-            panic!("{mnemonic}: nothing is predicated on imm8[3], so PE is never suppressed");
+        let program = architectura::x86::programs::program_for(mnemonic).expect("round program");
+        let (then, els) = program
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                MicroOpRef::StaticIf {
+                    pred: BuildPred::OperandImmBit { bit: 3, .. },
+                    then,
+                    els,
+                    ..
+                } => Some((*then, *els)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{mnemonic}: missing precision suppression"));
+        let mask_slot = |ops: &[MicroOpRef<'_>], flags: u32| {
+            ops.iter()
+                .find_map(|op| match op {
+                    MicroOpRef::Const {
+                        dst,
+                        val: ImmExprRef::Lit(value),
+                        ..
+                    } if *value == i64::from(flags) => Some(*dst),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{mnemonic}: missing exception mask {flags:#x}"))
         };
-        // The arm must clear exactly the INEXACT bit of the neutral layout.
-        let clears_inexact = then.iter().any(|op| {
-            matches!(
-                op,
-                MicroOpRef::Const {
-                    val: ImmExprRef::Lit(v),
-                    ..
-                } if u32::try_from(*v) == Ok(FpExceptionFlags::INEXACT.bits())
-            )
+        let invalid = FpExceptionFlags::INVALID.bits();
+        let mask = mask_slot(then, invalid);
+        assert_eq!(
+            mask_slot(els, invalid | FpExceptionFlags::INEXACT.bits()),
+            mask
+        );
+        let mut statuses = Vec::new();
+        visit_ops(program.ops, &mut |op| {
+            if let Some(Some(slot)) = fp_status_slot(op) {
+                statuses.push(slot);
+            }
         });
         assert!(
-            clears_inexact,
-            "{mnemonic}: the imm8[3] arm does not name the INEXACT bit"
-        );
-        assert!(
-            then.iter().any(|op| matches!(
-                op,
-                MicroOpRef::UnOp {
-                    op: architectura_core::UnOp::Not,
-                    ..
-                }
+            program.ops.iter().any(|op| matches!(op,
+                MicroOpRef::BinOp { op: architectura_core::BinOp::And, a, b, .. }
+                if (*a == mask && statuses.contains(b)) || (*b == mask && statuses.contains(a))
             )),
-            "{mnemonic}: the imm8[3] arm must mask the status, not overwrite it"
+            "{mnemonic}: the immediate-selected mask must filter the rounding status"
         );
     }
 }

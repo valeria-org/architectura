@@ -63,6 +63,11 @@
 
 #![cfg(all(target_arch = "x86_64", target_os = "linux"))]
 
+#[path = "support/host_profile.rs"]
+mod host_profile;
+#[path = "support/host_vector.rs"]
+mod host_vector;
+
 use std::collections::BTreeMap;
 use std::mem::MaybeUninit;
 use std::ptr;
@@ -76,7 +81,7 @@ use architectura::reference::{
     ReferenceCompletionError, ReferenceEmitter, ReferenceEmitterConfig, ReferenceValue,
     ReferenceVisibilityBoundary, RegisterDelta, RegisterEnvironment,
 };
-use architectura::x86::decode::{sem_index, IcedX86Decoder};
+use architectura::x86::decode::sem_index;
 use architectura::x86::{profile_of, regmap, PROT32, X86_MANIFEST, X86_SEMANTICS};
 use architectura_core::{
     lookup, run_repeat_program_with_limits, AddrSpace, AlignmentUnit, BinaryMode, ChoiceContext,
@@ -88,7 +93,7 @@ use architectura_core::{
     SegmentationModel,
 };
 use iced_x86::{
-    Code, CpuidFeature, Decoder, DecoderOptions, Encoder, EncodingKind, FlowControl, Instruction,
+    Code, CpuidFeature, Decoder, Encoder, EncodingKind, FlowControl, Instruction,
     MemoryOperand, Mnemonic, OpCodeOperandKind, OpKind, Register, RflagsBits,
 };
 
@@ -121,11 +126,6 @@ const STACK_TOP_OFF: u32 = 0x3E0;
 const BRANCH_TARGET_OFF: u32 = 0x20;
 const BOUND_LOW: u32 = 0x100;
 const BOUND_HIGH: u32 = 0x200;
-/// Implementation-defined choice: ENTER probes the final stack top (Intel).
-const ENTER_PROBES_TOP_KEY: u64 = 8850;
-/// Implementation-defined choice: CMPS checks and reads ES:[rDI] before
-/// DS:[rSI] (Intel; `string_ops.asem`).
-const CMPS_ES_FIRST_KEY: u64 = 8851;
 /// Inaccessible bytes on each side of the arena; covers the farthest ENTER
 /// frame (`0xFFFF` bytes below the stack top).
 const GUARD_LEN: usize = 0x11000;
@@ -204,6 +204,15 @@ impl X87 {
         fdp: 0,
         st: [[0; 10]; 8],
     };
+
+    fn signal_image(mut self) -> Self {
+        if host_profile::FX.xsave_zero_idle_pointers && self.fsw & 0x80 == 0 {
+            self.fop = 0;
+            self.fip = 0;
+            self.fdp = 0;
+        }
+        self
+    }
 
     fn top(&self) -> usize {
         usize::from((self.fsw >> 11) & 7)
@@ -845,7 +854,8 @@ fn encode_at(instr: &Instruction, ip: u64) -> Option<Vec<u8>> {
 /// Decode `bytes` at the guest code address so the case's `Instruction`
 /// matches what both executors see.
 fn decode_at_guest(bytes: &[u8]) -> Option<Instruction> {
-    let mut decoder = Decoder::with_ip(32, bytes, u64::from(code_addr()), DecoderOptions::NONE);
+    let mut decoder =
+        Decoder::with_ip(32, bytes, u64::from(code_addr()), host_profile::decoder().0);
     if !decoder.can_decode() {
         return None;
     }
@@ -1233,7 +1243,8 @@ fn random_bytes(seed: &mut u64, len: usize) -> Vec<u8> {
 
 /// Register-only random 32-bit encodings with plain fallthrough.
 fn fuzz_bytes_case(bytes: &[u8]) -> Option<Case> {
-    let mut decoder = Decoder::with_ip(32, bytes, u64::from(code_addr()), DecoderOptions::NONE);
+    let mut decoder =
+        Decoder::with_ip(32, bytes, u64::from(code_addr()), host_profile::decoder().0);
     if !decoder.can_decode() {
         return None;
     }
@@ -1362,6 +1373,9 @@ fn bind_state(instr: &Instruction, state: &mut State) {
     state.gpr[EDI] = arena + EDI_OFF;
     if has_rep(instr) {
         state.gpr[ECX] = 2;
+    }
+    if instr.mnemonic() == Mnemonic::Clzero {
+        state.gpr[EAX] = arena + ESI_OFF + 7;
     }
     if instr.mnemonic() == Mnemonic::Xlatb {
         state.gpr[EBX] = arena + ESI_OFF;
@@ -1745,16 +1759,6 @@ fn gpr_parent(register: RegisterDesc) -> Option<RegisterDesc> {
     }
 }
 
-fn vec_parent(register: RegisterDesc) -> Option<RegisterDesc> {
-    if register.id.role != RegisterRole::Physical {
-        return None;
-    }
-    if register.id.cid < regmap::VEC_BASE || register.id.cid >= regmap::VEC_BASE + 16 {
-        return None;
-    }
-    Some(RegisterDesc::physical(register.id.cid, regmap::ARCH, 256))
-}
-
 /// The 80-bit physical x87 register that a narrower view of it (the 64-bit
 /// MMX register MMn = Rn[63:0]) aliases.
 fn st_parent(register: RegisterDesc) -> Option<RegisterDesc> {
@@ -1915,14 +1919,8 @@ impl RegisterEnvironment for HostEnv {
                 .truncate(register.bits)
                 .map_err(|error| env_fail("register read", error));
         }
-        if let Some(parent) = vec_parent(register) {
-            let full = self.inner.read_register(parent)?;
-            if register.bits == full.bits() {
-                return Ok(full);
-            }
-            return full
-                .truncate(register.bits)
-                .map_err(|error| env_fail("register read", error));
+        if let Some(parent) = host_vector::parent(register) {
+            return host_vector::read(&mut self.inner, parent, register);
         }
         self.inner
             .read_register(register)
@@ -1988,35 +1986,8 @@ impl RegisterEnvironment for HostEnv {
                 .write_register(parent, &next, RegisterWritePolicy::Default)?;
             return Ok(Some(previous));
         }
-        if let Some(parent) = vec_parent(register) {
-            let previous_full = match self.inner.read_register(parent) {
-                Ok(value) => value,
-                Err(_) if register.bits == 256 => {
-                    return self
-                        .inner
-                        .write_register(parent, value, RegisterWritePolicy::Default);
-                }
-                Err(_) => {
-                    BitVector::zero(256).map_err(|error| env_fail("register write", error))?
-                }
-            };
-            let previous = if register.bits == previous_full.bits() {
-                previous_full.clone()
-            } else {
-                previous_full
-                    .truncate(register.bits)
-                    .map_err(|error| env_fail("register write", error))?
-            };
-            let next = if policy == RegisterWritePolicy::ZeroUpper || register.bits == 256 {
-                value
-                    .zero_extend(256)
-                    .map_err(|error| env_fail("register write", error))?
-            } else {
-                insert_low_vec(&previous_full, value)
-            };
-            self.inner
-                .write_register(parent, &next, RegisterWritePolicy::Default)?;
-            return Ok(Some(previous));
+        if let Some(parent) = host_vector::parent(register) {
+            return host_vector::write(&mut self.inner, parent, register, value, policy);
         }
         self.inner.write_register(register, value, policy)
     }
@@ -2063,20 +2034,12 @@ impl ChoiceEnvironment for HostEnv {
         spec: ChoiceSpec,
         context: ChoiceContext,
     ) -> Result<BitVector, EnvironmentError> {
-        // The host is an Intel part: ENTER probes its final stack top
-        // (implementation-defined key 8850 in `control_misc.asem`) and CMPS
-        // accesses ES:[rDI] before DS:[rSI] (key 8851 in `string_ops.asem`).
         let correlation = spec.request.correlation;
-        if correlation == Some(architectura_core::ChoiceKey::new(ENTER_PROBES_TOP_KEY))
-            || correlation == Some(architectura_core::ChoiceKey::new(CMPS_ES_FIRST_KEY))
-        {
-            return BitVector::from_u64(1, spec.request.bits)
-                .map_err(|error| env_fail("choice", error));
+        if correlation.is_some_and(|key| key.0 == PUSH_SREG_ZERO_FILL_KEY) {
+            return BitVector::from_u64(u64::from(*PUSH_SREG_ZERO_FILL), spec.request.bits)
+                .map_err(|error| env_fail("selector push width", error));
         }
-        // x87 implementation choices are this Intel host's.
-        if let Some(value) =
-            correlation.and_then(|key| architectura::x86::x87_policy::intel_core_policy(key.0))
-        {
+        if let Some(value) = correlation.and_then(|key| host_profile::choice(key.0)) {
             return BitVector::from_u64(value, spec.request.bits)
                 .map_err(|error| env_fail("choice", error));
         }
@@ -2506,18 +2469,7 @@ fn apply_register_delta(state: &mut State, delta: &RegisterDelta, encoding: Enco
         && id.cid < regmap::VEC_BASE + 8
     {
         let vec = (id.cid - regmap::VEC_BASE) as usize;
-        let mut bytes = Vec::new();
-        for limb in delta.value.limbs() {
-            bytes.extend_from_slice(&limb.to_le_bytes());
-        }
-        let count = usize::from(delta.register.bits / 8)
-            .min(32)
-            .min(bytes.len());
-        let vex_zero_upper = encoding == EncodingKind::VEX && delta.register.bits <= 128;
-        if delta.policy == RegisterWritePolicy::ZeroUpper || vex_zero_upper {
-            state.ymm[vec] = [0; 32];
-        }
-        state.ymm[vec][..count].copy_from_slice(&bytes[..count]);
+        host_vector::apply_delta(&mut state.ymm[vec], delta, encoding);
         return;
     }
     if id.role == RegisterRole::System {
@@ -2617,7 +2569,10 @@ fn seed_x87(environment: &mut HostEnv, x87: &X87) {
     environment.set_register(regmap::system(regmap::FPU_DS, 16), value16(0));
     // The signal frame restores FIP/FDP with a 64-bit XRSTOR.
     let byte = |value: u64| BitVector::from_u64(value, 8).unwrap();
-    environment.set_register(regmap::system(regmap::FPU_POINTER_BITS, 8), byte(64));
+    environment.set_register(
+        regmap::system(regmap::FPU_POINTER_BITS, 8),
+        byte(host_profile::FX.fip_bits),
+    );
     environment.set_register(regmap::system(regmap::FPU_POINTER_KNOWN_BITS, 8), byte(64));
     environment.set_register(
         regmap::system(regmap::FPU_RESTORE_SSE, 1),
@@ -2696,7 +2651,7 @@ fn execute_archsem_in(
     segments: Option<&[SegCache; 6]>,
 ) -> Result<AsemOutcome, AsemError> {
     let va = u64::from(code_addr());
-    let decoded = IcedX86Decoder
+    let decoded = host_profile::decoder()
         .decode(bytes, va, &decode_context())
         .map_err(|error| AsemError::Refused(format!("decode: {error}")))?;
     let instruction = decoded.instruction;
@@ -3535,6 +3490,7 @@ fn x87_condition_codes_defined(instr: &Instruction) -> bool {
 }
 
 fn compare_x87(instr: &Instruction, host: &X87, asem: &X87) -> Vec<String> {
+    let asem = &asem.signal_image();
     let mut diffs = Vec::new();
     let fsw_mask = if x87_condition_codes_defined(instr) {
         u16::MAX
@@ -3981,11 +3937,34 @@ fn run_corpus(cases: &[Case]) -> (Stats, Vec<Mismatch>) {
     (stats, mismatches)
 }
 
+// A 32-bit segment push can overwrite two or four bytes of its stack slot.
+const PUSH_SREG_ZERO_FILL_KEY: u64 = 8601;
+static PUSH_SREG_ZERO_FILL: LazyLock<bool> = LazyLock::new(|| {
+    let _guard = DIFF_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut start = fill_state(0, 0);
+    let stack = map_low(4096, libc::PROT_READ | libc::PROT_WRITE);
+    start.gpr[ESP] = stack as u32 + 4096;
+    // PUSH 0x1234fedc; POP EAX; PUSH DS; POP EAX.
+    let exit = host::execute(&[0x68, 0xdc, 0xfe, 0x34, 0x12, 0x58, 0x1e, 0x58], &start);
+    assert_eq!(unsafe { libc::munmap(stack as *mut libc::c_void, 4096) }, 0);
+    let HostOutcome::Exit(state) = classify_host(exit) else {
+        panic!("segment push probe did not complete");
+    };
+    assert_eq!(state.gpr[ESP], start.gpr[ESP]);
+    assert_eq!(state.gpr[EAX] as u16, start.seg[SEG_DS]);
+    match state.gpr[EAX] >> 16 {
+        0 => true,
+        0x1234 => false,
+        other => panic!("unexpected upper half of segment push: {other:#x}"),
+    }
+});
+
 fn require_host() {
     assert!(
         std::is_x86_feature_detected!("avx"),
         "the compatibility-mode harness injects YMM state; this host must implement AVX"
     );
+    LazyLock::force(&PUSH_SREG_ZERO_FILL);
 }
 
 /// SHLD/SHRD at every width, register and memory destination (all address
@@ -4350,7 +4329,10 @@ fn compat_mode_trampoline_executes_32bit_code() {
     assert_eq!(state.seg[SEG_SS], USER_DS);
     assert_eq!(state.seg[SEG_DS], USER_DS);
     assert_eq!(state.ymm, start.ymm, "YMM injection must round-trip");
-    assert!(state.x87 == start.x87, "x87 injection must round-trip");
+    assert!(
+        state.x87 == start.x87.signal_image(),
+        "x87 injection must round-trip"
+    );
     assert_eq!(state.gpr[ESP], start.gpr[ESP]);
     // PUSH EAX; the 32-bit slot lands in the arena.
     start.gpr[EAX] = 0xDEAD_BEEF;
@@ -4388,7 +4370,7 @@ fn harness_reports_a_corrupted_archsem_result() {
         |asem| asem.mem[WINDOW_LEN - 1] ^= 1,
         |asem| asem.state.seg[SEG_DS] ^= 4,
         |asem| asem.state.x87.st[5][9] ^= 0x40,
-        |asem| asem.state.x87.fip ^= 1,
+        |asem| asem.state.x87.fcw ^= 1,
     ] {
         let mut mismatches = Vec::new();
         assert_eq!(
@@ -4397,6 +4379,24 @@ fn harness_reports_a_corrupted_archsem_result() {
         );
         assert_eq!(mismatches.len(), 1);
     }
+
+    // A pending x87 exception makes its IP observable in the signal frame
+    // even on CPUs that save zero pointers while FSW.ES is clear.
+    let _guard = DIFF_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut start = fill_state(0, 0);
+    bind_state(&case.instr, &mut start);
+    start.x87.fcw &= !1;
+    start.x87.fsw |= 0x8081;
+    let HostOutcome::Exit(host) = classify_host(host::execute(&bytes, &start)) else {
+        panic!("ADD EAX, EBX did not complete with a pending x87 exception");
+    };
+    assert_eq!(host.x87.fip, start.x87.fip);
+    assert!(compare_x87(&case.instr, &host.x87, &start.x87).is_empty());
+    let mut corrupt = start.x87;
+    corrupt.fip ^= 1;
+    assert!(compare_x87(&case.instr, &host.x87, &corrupt)
+        .iter()
+        .any(|diff| diff.starts_with("x87 fip:")));
 }
 
 #[test]
@@ -5121,16 +5121,8 @@ enum SegOutcome {
     Fault(u64),
 }
 
-/// Run `bytes` from `start` on the host (selectors in `start.seg`) and
-/// through archsem under the architectural segmentation model seeded with
-/// `caches`, then compare. A completion must leave the same registers, flags
-/// and memory window; a fault must have the same vector and error code (or,
-/// for a page fault, a host address inside the hull of every unmapped byte
-/// archsem touched); a segment fault must leave visible exactly the state the
-/// host shows -- everything for a single access, the completed iterations of
-/// a repeated string instruction (with REPE/REPNE CMPS/SCAS status flags at
-/// their pre-instruction values, SDM Vol. 2B REP). `Err` describes the
-/// disagreement.
+/// Execute both paths with the same segment caches and compare architectural
+/// state and memory, including the state visible at a segment fault.
 fn segmented_differential(
     bytes: &[u8],
     start: &State,
@@ -5336,20 +5328,9 @@ struct RepFaultCase {
 
 const REP_FAULT_BASE: u32 = 0x300;
 
-/// REPE/REPNE CMPS/SCAS whose iteration k > 1 hits a segment limit, and CMPS
-/// iterations where both operands fault. SDM Vol. 2B REP/REPE/REPNE: "When a
-/// fault occurs during the execution of a CMPS or SCAS instruction that is
-/// prefixed with REPE or REPNE, the EFLAGS value is restored to the state
-/// prior to the execution of the instruction"; the completed iterations'
-/// count and pointer progress stays visible. The host must show exactly that
-/// (asserted here, so each case really faults after k-1 completed
-/// iterations), and archsem's visible state at the fault must equal the
-/// host's. Every case uses equal compared bytes (CMPS reads the same linear
-/// bytes through DS and ES) or an accumulator absent from the scanned bytes,
-/// so the loop continues into the faulting iteration. The `ss:` cases fault
-/// on both operands at once: the host reports ES:[EDI] (#GP) rather than
-/// SS:[ESI] (#SS), archsem's implementation-defined CMPS order (key 8851)
-/// bound to this Intel host.
+/// Compare the register state and fault vector following completed string
+/// comparisons under segment limits. The SS override distinguishes the two
+/// operand faults when both offsets exceed their limits.
 #[test]
 fn rep_compare_faults_after_completed_iterations_match_the_host_cpu() {
     require_host();
@@ -5507,17 +5488,36 @@ fn rep_compare_faults_after_completed_iterations_match_the_host_cpu() {
         } else {
             case.ecx
         };
-        if outcome != SegOutcome::Fault(case.vector)
+        let es_first = if rep {
+            host_profile::CMPS.rep_es_first
+        } else {
+            host_profile::CMPS.es_first
+        };
+        let vector = if case.ss_limit.is_some() && !es_first {
+            12
+        } else {
+            case.vector
+        };
+        let expected_flags = if host_profile::CMPS.progress_flags && rep && case.completed > 0 {
+            let mut prefix = start;
+            prefix.gpr[ECX] = case.completed;
+            let exit = host::execute(case.bytes, &prefix);
+            assert_eq!(exit.sig, libc::SIGTRAP);
+            exit.state.eflags
+        } else {
+            start.eflags
+        };
+        if outcome != SegOutcome::Fault(vector)
             || host.gpr[ECX] != expected_ecx
-            || host.eflags & STATUS_MASK != start.eflags & STATUS_MASK
+            || host.eflags & STATUS_MASK != expected_flags & STATUS_MASK
         {
             mismatches.push(format!(
                 "{}: host scenario differs: {outcome:?} ecx={:#x} (expected {expected_ecx:#x}) \
-                 eflags={:03x} (start {:03x})",
+                 eflags={:03x} (expected {:03x})",
                 case.name,
                 host.gpr[ECX],
                 host.eflags & STATUS_MASK,
-                start.eflags & STATUS_MASK
+                expected_flags & STATUS_MASK
             ));
         }
     }

@@ -1,12 +1,11 @@
-//! Exact-stream parity for the six unsigned dword packed AVX conversions.
+//! Execution parity for the six unsigned dword packed AVX conversions.
 //!
 //! The lane-by-lane EVEX conversion shapes are shared with the wide (qword)
 //! unit and spelled out once in `common`.
 
 use std::path::PathBuf;
 
-use architectura_core::display_sem_program;
-use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
+use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef};
 use architectura_core::RoundSrc;
 
 mod common;
@@ -45,7 +44,7 @@ fn u32_to_fp(dst: u16, a: u16, status: Option<u16>, round: RoundSrc) -> MicroOpR
 
 /// VCVTUDQ2PD: a dword widens to a double exactly, so this route rounds
 /// nothing and folds nothing.
-fn widen_exact() -> String {
+fn widen_exact() -> architectura_core::SemProgram {
     let body = [
         MicroOpRef::VExtract {
             dst: 3,
@@ -75,7 +74,7 @@ fn widen_exact() -> String {
         },
         MicroOpRef::Unroll {
             count: lanes0_6(),
-            body: &body,
+            body: crate::x86_parity::body(body),
         },
         MicroOpRef::WriteMasked {
             op: 0,
@@ -85,7 +84,7 @@ fn widen_exact() -> String {
         },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
-    format!("{}", display_sem_program(&SemProgramRef::new(5, &ops)))
+    crate::x86_parity::handwritten(5, &ops)
 }
 
 fn lanes0_5() -> ImmExprRef<'static> {
@@ -131,7 +130,7 @@ fn unsigned_dword_fp_conversions_asem_reproduces_checked_in_module() {
 }
 
 #[test]
-fn each_program_is_the_exact_handwritten_unsigned_dword_conversion_stream() {
+fn decoded_results_match_the_handwritten_programs() {
     let root = repo_root();
     let source = std::fs::read_to_string(
         root.join("architectura/semantics/x86/unsigned_dword_fp_conversions.asem"),
@@ -188,8 +187,7 @@ fn each_program_is_the_exact_handwritten_unsigned_dword_conversion_stream() {
             .iter()
             .find(|program| program.route == route)
             .unwrap_or_else(|| panic!("{route} present"));
-        let got = format!("{}", display_sem_program(&program.program.as_program()));
-        assert_eq!(got, expected, "{route} is not the exact handwritten stream");
+        crate::x86_parity::compare(route, program.program.clone().leak_static(), &expected);
     }
     assert_eq!(unit.programs.len(), 6);
 }

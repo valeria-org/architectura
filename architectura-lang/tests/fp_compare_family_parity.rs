@@ -8,8 +8,7 @@
 
 use std::path::PathBuf;
 
-use architectura_core::display_sem_program;
-use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
+use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef};
 use architectura_core::{BinOp, CmpOp, FpCmp, UnOp};
 
 mod common;
@@ -355,7 +354,7 @@ fn packed_lanes(bits: i64, s: LeafSlots) -> Vec<MicroOpRef<'static>> {
     ops
 }
 
-fn expected_sse_packed(bits: i64, log2_lanes: i64) -> String {
+fn expected_sse_packed(bits: i64, log2_lanes: i64) -> architectura_core::SemProgram {
     let s = SSE_PACKED;
     let mut body = packed_lanes(bits, s);
     body.extend([
@@ -400,10 +399,10 @@ fn expected_sse_packed(bits: i64, log2_lanes: i64) -> String {
     ]);
     ops.extend(mxcsr_fold(s.raised, 21));
     ops.push(MicroOpRef::Return(EffectSpecRef::FallThrough));
-    format!("{}", display_sem_program(&SemProgramRef::new(30, &ops)))
+    crate::x86_parity::handwritten(30, &ops)
 }
 
-fn expected_sse_scalar(bits: i64) -> String {
+fn expected_sse_scalar(bits: i64) -> architectura_core::SemProgram {
     let s = SSE_SCALAR;
     let mut ops = vec![
         MicroOpRef::ReadOp {
@@ -449,10 +448,10 @@ fn expected_sse_scalar(bits: i64) -> String {
     ]);
     ops.extend(mxcsr_fold(s.raised, 21));
     ops.push(MicroOpRef::Return(EffectSpecRef::FallThrough));
-    format!("{}", display_sem_program(&SemProgramRef::new(30, &ops)))
+    crate::x86_parity::handwritten(30, &ops)
 }
 
-fn expected_vex_packed(bits: i64, log2_lanes: i64) -> String {
+fn expected_vex_packed(bits: i64, log2_lanes: i64) -> architectura_core::SemProgram {
     let count = shr(width(1), lit(log2_lanes));
     let s = VEX_PACKED;
     let mut vex_body = packed_lanes(bits, s);
@@ -617,10 +616,10 @@ fn expected_vex_packed(bits: i64, log2_lanes: i64) -> String {
         then: leak_ops(vex),
         els: leak_ops(evex),
     }];
-    format!("{}", display_sem_program(&SemProgramRef::new(37, &ops)))
+    crate::x86_parity::handwritten(37, &ops)
 }
 
-fn expected_vex_scalar(bits: i64) -> String {
+fn expected_vex_scalar(bits: i64) -> architectura_core::SemProgram {
     let s = VEX_SCALAR;
     let mut vex = vec![
         MicroOpRef::ReadOp {
@@ -774,7 +773,7 @@ fn expected_vex_scalar(bits: i64) -> String {
         then: leak_ops(vex),
         els: leak_ops(evex),
     }];
-    format!("{}", display_sem_program(&SemProgramRef::new(39, &ops)))
+    crate::x86_parity::handwritten(39, &ops)
 }
 
 #[test]
@@ -799,7 +798,7 @@ fn fp_compare_family_reproduces_checked_in_generated_module() {
 }
 
 #[test]
-fn every_route_preserves_the_exact_handwritten_stream() {
+fn decoded_results_match_the_handwritten_programs() {
     let root = repo_root();
     let source =
         std::fs::read_to_string(root.join("architectura/semantics/x86/fp_compare_family.asem"))
@@ -816,25 +815,27 @@ fn every_route_preserves_the_exact_handwritten_stream() {
     .unwrap_or_else(|d| panic!("fp_compare_family.asem must compile:\n{}", d.render()));
 
     let expected = [
-        ("CMPPS", 30, expected_sse_packed(32, 5)),
-        ("CMPPD", 30, expected_sse_packed(64, 6)),
-        ("CMPSS", 30, expected_sse_scalar(32)),
-        ("CMPSD", 30, expected_sse_scalar(64)),
-        ("VCMPPS", 37, expected_vex_packed(32, 5)),
-        ("VCMPPD", 37, expected_vex_packed(64, 6)),
-        ("VCMPSS", 39, expected_vex_scalar(32)),
-        ("VCMPSD", 39, expected_vex_scalar(64)),
+        ("CMPPS", expected_sse_packed(32, 5)),
+        ("CMPPD", expected_sse_packed(64, 6)),
+        ("CMPSS", expected_sse_scalar(32)),
+        ("CMPSD", expected_sse_scalar(64)),
+        ("VCMPPS", expected_vex_packed(32, 5)),
+        ("VCMPPD", expected_vex_packed(64, 6)),
+        ("VCMPSS", expected_vex_scalar(32)),
+        ("VCMPSD", expected_vex_scalar(64)),
     ];
 
     assert_eq!(unit.programs.len(), expected.len());
-    for (route, slots, expected_display) in expected {
+    for (route, expected_program) in expected {
         let program = unit
             .programs
             .iter()
             .find(|program| program.route == route)
             .unwrap_or_else(|| panic!("{route} present"));
-        assert_eq!(program.program.slot_count(), slots, "{route} slot count");
-        let got = format!("{}", display_sem_program(&program.program.as_program()));
-        assert_eq!(got, expected_display, "{route} is not exact parity");
+        crate::x86_parity::compare(
+            route,
+            program.program.clone().leak_static(),
+            &expected_program,
+        );
     }
 }

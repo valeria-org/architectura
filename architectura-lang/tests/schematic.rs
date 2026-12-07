@@ -132,13 +132,19 @@ fn flag_spelling_follows_the_module_namespace() {
 
 #[test]
 fn a_constant_expression_keeps_its_binding_power_inside_a_fold() {
-    // `LDP`'s second element address is `&op2 + (W >> 3)`. Without the
-    // constant's own precedence this prints as `&op2 + W >> 3`, which reads as
-    // `(&op2 + W) >> 3` — a different address.
-    let text = render(
-        &repo_root().join("architectura/semantics/arm64/load_store_pair.asem"),
-        "LDP",
-    );
+    let source = r#"language asem 1.0;
+module test.precedence;
+template next() {
+    let addr = effective_address operand 2;
+    let stride = const shr(dst_width, 3) : bits<addr_width>;
+    let next = binop add(addr, stride) : bits<addr_width>;
+    let value = load(next) : bits<dst_width>;
+    write operand 1 <- value;
+    finish fallthrough;
+}
+program NEXT route "NEXT" = next();"#;
+    let unit = architectura_lang::compile("precedence.asem", source).unwrap();
+    let text = schematic::schematic(&unit, &unit.programs[0], &Naming::for_unit(&unit));
     assert!(text.contains("load mem[&op2 + (W >> 3)]"), "{text}");
 }
 

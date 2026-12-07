@@ -43,22 +43,22 @@ fn lane_count(op: u8, log2_elem_bytes: i64) -> ImmExprRef<'static> {
 fn expected_maskmov(width: i64, lanes: i64) -> String {
     let body = [
         MicroOpRef::VExtract {
-            dst: 4,
+            dst: 5,
             vec: 1,
             lane: ImmExprRef::Lane,
             elem_bits: lit(8),
         },
         MicroOpRef::VExtract {
-            dst: 5,
+            dst: 6,
             vec: 2,
             lane: ImmExprRef::Lane,
             elem_bits: lit(8),
         },
         MicroOpRef::Cmp {
-            dst: 6,
+            dst: 7,
             op: CmpOp::SLt,
-            a: 5,
-            b: 3,
+            a: 6,
+            b: 4,
         },
         // The per-byte address arithmetic is at the *address size*, not a fixed
         // 64 bits: MASKMOVDQU addresses through DI/EDI/RDI. The
@@ -66,21 +66,21 @@ fn expected_maskmov(width: i64, lanes: i64) -> String {
         // which stepped and wrapped at the wrong width under a 16- or 32-bit
         // address size; `vmaskmov` in the same file always used `AddrWidth`.
         MicroOpRef::Const {
-            dst: 7,
+            dst: 8,
             val: ImmExprRef::Lane,
             w: ImmExprRef::AddrWidth,
         },
         MicroOpRef::BinOp {
-            dst: 8,
+            dst: 9,
             op: BinOp::Add,
             a: 0,
-            b: 7,
+            b: 8,
             w: ImmExprRef::AddrWidth,
         },
         MicroOpRef::StoreCond {
-            addr: 8,
-            src: 4,
-            cond: 6,
+            addr: 9,
+            src: 5,
+            cond: 7,
         },
     ];
     let ops = [
@@ -95,8 +95,23 @@ fn expected_maskmov(width: i64, lanes: i64) -> String {
             op: 2,
             w: lit(width),
         },
-        MicroOpRef::Const {
+        MicroOpRef::Choice {
             dst: 3,
+            w: lit(1),
+            request: architectura_core::ChoiceTemplateRef {
+                kind: architectura_core::ChoiceKind::ImplementationDefined,
+                scope: architectura_core::ChoiceScope::InstructionExecution,
+                correlation: Some(architectura_core::ChoiceKey(9200)),
+                domain: architectura_core::ChoiceDomainRef::Any,
+            },
+        },
+        MicroOpRef::ProbeWrite {
+            addr: 0,
+            cond: Some(3),
+            w: lit(width),
+        },
+        MicroOpRef::Const {
+            dst: 4,
             val: lit(0),
             w: lit(8),
         },
@@ -106,7 +121,7 @@ fn expected_maskmov(width: i64, lanes: i64) -> String {
         },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
-    format!("{}", display_sem_program(&SemProgramRef::new(9, &ops)))
+    format!("{}", display_sem_program(&SemProgramRef::new(10, &ops)))
 }
 
 fn expected_vmaskmov(elem_bits: i64, log2_elem_bytes: i64, bytes: i64) -> String {
@@ -247,8 +262,15 @@ fn masked_memory_asem_reproduces_checked_in_module() {
     let source =
         std::fs::read_to_string(root.join("architectura/semantics/x86/masked_memory.asem"))
             .expect("read masked_memory.asem");
-    let generated = architectura_lang::compile_to_rust("masked_memory.asem", &source)
-        .unwrap_or_else(|d| panic!("masked_memory.asem must compile:\n{}", d.render()));
+    let generated = architectura_lang::compile_to_rust_with_loader(
+        "masked_memory.asem",
+        &source,
+        &architectura_lang::FileLoader::new(
+            "masked_memory.asem",
+            &root.join("architectura/semantics/x86/masked_memory.asem"),
+        ),
+    )
+    .unwrap_or_else(|d| panic!("masked_memory.asem must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -261,8 +283,16 @@ fn each_route_matches_the_exact_handwritten_stream() {
     let source =
         std::fs::read_to_string(root.join("architectura/semantics/x86/masked_memory.asem"))
             .expect("read masked_memory.asem");
-    let unit = architectura_lang::compile("masked_memory.asem", &source)
-        .unwrap_or_else(|d| panic!("must compile:\n{}", d.render()));
+    let unit = architectura_lang::compile_with_loader(
+        "masked_memory.asem",
+        &source,
+        &architectura_lang::RegisterEnv::new(),
+        &architectura_lang::FileLoader::new(
+            "masked_memory.asem",
+            &root.join("architectura/semantics/x86/masked_memory.asem"),
+        ),
+    )
+    .unwrap_or_else(|d| panic!("must compile:\n{}", d.render()));
 
     for (route, expected) in [
         ("MASKMOVDQU", expected_maskmov(128, 16)),

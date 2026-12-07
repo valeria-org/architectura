@@ -280,6 +280,13 @@ fn archsem_run(bytes: &[u8], inputs: [u128; 3]) -> (u128, u32) {
             BitVector::from_u64(u64::from(MXCSR_DEFAULT), 32).unwrap(),
         )
         .unwrap();
+    environment
+        .concrete
+        .set_register(
+            regmap::system(regmap::CR_BASE + 4, 64),
+            BitVector::from_u64(1 << 10, 64).unwrap(), // CR4.OSXMMEXCPT
+        )
+        .unwrap();
     for (index, value) in inputs.iter().enumerate() {
         environment
             .concrete

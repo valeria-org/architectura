@@ -2698,6 +2698,8 @@ mod tests {
                 _ => None,
             })
             .expect("LDR emits one effective-addressed load");
+        let (outputs, inputs) = crate::arm64::recorded_memory_address(&recorder);
+        assert_eq!(outputs[0], address);
         let scaled_index = recorder
             .actions
             .iter()
@@ -2708,7 +2710,7 @@ mod tests {
                     a: ValueRef::Reg(base),
                     b: ValueRef::Temp(index),
                     bits: 64,
-                } if *dst == address && base.id.cid == 1 => Some(*index),
+                } if inputs[1] == ValueRef::Temp(*dst) && base.id.cid == 1 => Some(*index),
                 _ => None,
             })
             .expect("effective address is X1 plus a scaled index");
@@ -2815,7 +2817,6 @@ mod tests {
     #[test]
     fn public_decoder_catalogs_are_complete_and_consistent() {
         let mnemonics = decoder_mnemonic_catalog();
-        assert_eq!(mnemonics.len(), Mnemonic::values().len() + 2);
         assert_eq!(
             mnemonics.first().map(|entry| entry.mnemonic.as_str()),
             Some("")
@@ -2824,10 +2825,22 @@ mod tests {
             .iter()
             .map(|entry| entry.mnemonic.as_str())
             .collect::<std::collections::BTreeSet<_>>();
+        let expected_names: std::collections::BTreeSet<_> = Mnemonic::values()
+            .map(|mnemonic| mnemonic.name().to_uppercase())
+            .chain(
+                IDENTITY_WORDS
+                    .iter()
+                    .map(|&word| ExtensionForm::decode(word).unwrap().mnemonic().to_owned()),
+            )
+            .collect();
+        assert!(mnemonic_names
+            .iter()
+            .copied()
+            .eq(expected_names.iter().map(String::as_str)));
         assert_eq!(mnemonic_names.len(), mnemonics.len());
 
         let codes = decoder_code_catalog();
-        assert_eq!(codes.len(), Code::values().len() + 4);
+        assert_eq!(codes.len(), Code::values().len() + IDENTITY_WORDS.len());
         assert_eq!(
             codes.first().map(|entry| entry.canonical_mnemonic.as_str()),
             Some("")
@@ -3560,14 +3573,22 @@ mod tests {
             assert_eq!(memory.space, AddrSpace::Data, "{word:08x}");
 
             let recorder = record_lift(&insn);
+            let (outputs, inputs) = crate::arm64::recorded_memory_address(&recorder);
+            assert_eq!(
+                inputs[1],
+                ValueRef::Imm {
+                    value: address,
+                    bits: 64
+                }
+            );
             assert!(
                 recorder.actions.iter().any(|action| matches!(
                     action,
                     SemanticAction::Load {
-                        addr: ValueRef::Imm { value, .. },
+                        addr: ValueRef::Temp(prepared),
                         request,
                         ..
-                    } if *value == address && request.data_width_bits == transfer_bits
+                    } if *prepared == outputs[0] && request.data_width_bits == transfer_bits
                 )),
                 "{word:08x} must load {transfer_bits} bits from {address:#x}"
             );

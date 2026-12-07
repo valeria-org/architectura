@@ -252,7 +252,29 @@ fn fences_carry_their_request() {
     let loads = ldar.records(archsem_fragment_node_memory);
     assert_eq!(loads.len(), 1);
     assert_eq!(loads[0].1.ordering, abi::MEMORY_ORDER_ACQUIRE);
-    assert_eq!(loads[0].1.atomicity, abi::ATOMICITY_ATOMIC);
+    // The guest resolves this access using the address and its ordered-GPR policy.
+    assert_eq!(loads[0].1.atomicity, abi::ATOMICITY_OTHER);
+    let mut json = ptr::null();
+    assert_eq!(
+        unsafe { archsem_fragment_json(ldar.fragment, &mut json, ptr::null_mut()) },
+        abi::STATUS_OK
+    );
+    let record: architectura::record::RecordedInstruction =
+        serde_json::from_str(&text(json)).unwrap();
+    let atomicities: Vec<_> = record
+        .semantic_actions()
+        .filter_map(|action| match action {
+            architectura::record::SemanticAction::Load { request, .. } => Some(request.atomicity),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        atomicities,
+        [architectura_core::Atomicity::GuestDefined {
+            policy: architectura::arm64::pair_memory::GPR_ORDERED,
+            group: None,
+        }]
+    );
 }
 
 #[test]

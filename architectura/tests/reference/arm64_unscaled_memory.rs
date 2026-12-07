@@ -590,19 +590,99 @@ fn rcpc_post_index_updates_only_after_load_and_suppresses_overlap() {
     }
 }
 
+pub(super) fn simd_environment() -> ConcreteEnvironment {
+    use architectura::arm64::{
+        guest::{Bindings, FEATURE_NAMES},
+        pair_memory::{PairMemoryPolicy, ScaGranule},
+    };
+    let lrcpc3 = FEATURE_NAMES
+        .iter()
+        .position(|&name| name == "LRCPC3")
+        .unwrap();
+    ConcreteEnvironment::new()
+        .with_arm64_bindings(Bindings::configured(128, 128, 1 << lrcpc3, 4, None).unwrap())
+        .with_arm64_pair_memory(PairMemoryPolicy {
+            granule: ScaGranule::Unbounded,
+            non_aligned_access: true,
+            ..PairMemoryPolicy::FLAT_BASELINE
+        })
+}
+
+pub(super) fn run_ordered_simd(
+    environment: &mut impl architectura::reference::ReferenceEnvironment,
+    width: u16,
+    number: u32,
+    offset: i64,
+    load: bool,
+) -> architectura::reference::ReferenceExecution {
+    use architectura::arm64::{
+        self,
+        decode::{sem_index, Farm64Decoder},
+        ARM64_FEATURE_LRCPC3,
+    };
+    use architectura::reference::ReferenceEmitter;
+    use architectura_core::{
+        DecodeContext, Decoder, EnabledFeatures, LiftCtx, NoDecodeState, ResourceLimits,
+    };
+    let size = match width {
+        8 => 0,
+        16 => 1 << 30,
+        32 => 2 << 30,
+        64 => 3 << 30,
+        128 => 1 << 23,
+        _ => panic!("invalid SIMD width {width}"),
+    };
+    let word =
+        0x1d00_0820_u32 | size | (u32::from(load) << 22) | ((offset as u32 & 0x1ff) << 12) | number;
+    let features = EnabledFeatures::try_from_iter(
+        [architectura_core::DecodeFeature(1), ARM64_FEATURE_LRCPC3],
+        &ResourceLimits::STANDARD,
+    )
+    .unwrap();
+    let decode = DecodeContext::for_manifest(
+        &ARM64_MANIFEST,
+        A64,
+        features,
+        NoDecodeState,
+        &ResourceLimits::STANDARD,
+    )
+    .unwrap();
+    let insn = Farm64Decoder
+        .decode(&word.to_le_bytes(), 0x1000, &decode)
+        .unwrap()
+        .instruction;
+    let entry = &ARM64_SEMANTICS[usize::from(sem_index(insn.instruction()).unwrap().get())];
+    let mut emitter = ReferenceEmitter::new(environment, ReferenceEmitterConfig::default());
+    let control = arm64::lift_checked(
+        &mut LiftCtx {
+            emitter: &mut emitter,
+            arch: &ARM64_MANIFEST,
+            mode: A64,
+            profile: profile_of(A64).unwrap(),
+            insn_va: insn.address(),
+            next_va: insn.next_address(),
+            image: None,
+            binary_mode: BinaryMode::Image,
+            arch_state: &mut NoState,
+        },
+        &insn,
+        entry,
+    );
+    emitter.finish_vm(control)
+}
+
 #[test]
 fn rcpc_fp_transfers_clear_parents_and_keep_two_atomic_q_halves() {
     use architectura::reference::ExecutionEvent;
-    use architectura_core::{Atomicity, MemoryOrdering};
+    use architectura_core::{Atomicity, MemoryOrdering, OpaqueMemoryBehavior, OpaqueValueRef};
     let value = 0xfedc_ba98_7654_3210_0123_4567_89ab_cdef_u128;
     for transfer in [8, 16, 32, 64, 128] {
         for number in [0, 31] {
             for offset in [-256_i64, -1, 0, 255] {
                 for load in [false, true] {
-                    let (inner, mut insn) = setup(transfer, transfer, offset);
-                    let mut environment = inner.with_sequential_atomic_accesses();
+                    let mut environment = simd_environment();
+                    environment.set_register(reg(1, 64), bits(0x4000)).unwrap();
                     let id = regmap::VEC_BASE + number;
-                    insn.register = reg(id, transfer);
                     let initial = if load { u128::MAX } else { value };
                     for width in [8, 16, 32, 64, 128] {
                         environment
@@ -629,11 +709,14 @@ fn rcpc_fp_transfers_clear_parents_and_keep_two_atomic_q_halves() {
                             )
                             .unwrap();
                     }
-                    let execution = run(
-                        &mut environment,
-                        if load { "LDAPUR" } else { "STLUR" },
-                        &insn,
-                    );
+                    environment
+                        .set_register(
+                            regmap::scalable_vector(number),
+                            BitVector::zero(2048).unwrap(),
+                        )
+                        .unwrap();
+                    let execution =
+                        run_ordered_simd(&mut environment, transfer, number, offset, load);
                     assert!(
                         matches!(execution.completion, Ok(ReferenceCompletion::Control(_))),
                         "{transfer}: {:?}",
@@ -661,86 +744,77 @@ fn rcpc_fp_transfers_clear_parents_and_keep_two_atomic_q_halves() {
                         environment.memory_byte(AddrSpace::Data, &bits(address + count as u64)),
                         Some(0x55)
                     );
-                    let requests = execution
-                        .outcome
-                        .events
-                        .iter()
-                        .filter_map(|event| match event {
-                            ExecutionEvent::MemoryLoad { request, .. } if load => Some(request),
-                            ExecutionEvent::MemoryStore(delta) if !load => Some(&delta.request),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>();
-                    assert_eq!(requests.len(), if transfer == 128 { 2 } else { 1 });
-                    for request in requests {
-                        assert_eq!(request.data_width_bits, transfer.min(64));
-                        assert_eq!(
-                            request.ordering,
-                            if load {
-                                MemoryOrdering::AcquirePerLocation
-                            } else {
-                                MemoryOrdering::Release
-                            }
-                        );
-                        assert!(matches!(request.atomicity, Atomicity::Atomic(_)));
+                    let service = if load {
+                        "aarch64.rcpc.simd.load"
+                    } else {
+                        "aarch64.rcpc.simd.store"
+                    };
+                    let mut accesses =
+                        execution
+                            .outcome
+                            .events
+                            .iter()
+                            .filter_map(|event| match event {
+                                ExecutionEvent::Opaque {
+                                    descriptor,
+                                    arguments,
+                                    ..
+                                } if descriptor.identity.name == service => {
+                                    assert_eq!(arguments[1].low_u64(), address);
+                                    assert_eq!(
+                                        if load {
+                                            descriptor.outputs[0].bits
+                                        } else {
+                                            arguments[2].bits()
+                                        },
+                                        transfer
+                                    );
+                                    let OpaqueMemoryBehavior::Events(events) = &descriptor.memory
+                                    else {
+                                        panic!("{descriptor:?}")
+                                    };
+                                    let [access] = events.as_slice() else {
+                                        panic!("{events:?}")
+                                    };
+                                    Some(access)
+                                }
+                                _ => None,
+                            });
+                    let access = accesses.next().unwrap();
+                    assert!(accesses.next().is_none());
+                    assert_eq!(access.address, Some(OpaqueValueRef::Input(1)));
+                    assert_eq!(
+                        access.ordering,
+                        if load {
+                            MemoryOrdering::AcquirePerLocation
+                        } else {
+                            MemoryOrdering::Release
+                        }
+                    );
+                    assert_eq!(
+                        access.atomicity,
+                        Atomicity::GuestDefined {
+                            policy: architectura::arm64::pair_memory::SIMD_ORDERED,
+                            group: None
+                        }
+                    );
+                    if !load {
+                        let widths: Vec<_> = execution
+                            .outcome
+                            .state_delta
+                            .memory
+                            .iter()
+                            .map(|delta| delta.request.data_width_bits)
+                            .collect();
+                        if transfer == 128 && address % 8 == 0 {
+                            assert_eq!(widths, [64, 64]);
+                        } else {
+                            assert_eq!(widths, [transfer]);
+                        }
                     }
                     assert_eq!(environment.register(reg(1, 64)), Some(&bits(0x4000)));
                 }
             }
-        }
-    }
-}
-
-#[test]
-fn rcpc_q_second_half_fault_has_no_load_commit_and_retains_store_subset() {
-    for load in [false, true] {
-        for selected in [1, 2] {
-            let (inner, mut insn) = setup(128, 128, 0);
-            let mut inner = inner.with_sequential_atomic_accesses();
-            insn.register = reg(regmap::VEC_BASE, 128);
-            inner
-                .set_register(insn.register, BitVector::from_u128(u128::MAX, 128).unwrap())
-                .unwrap();
-            inner
-                .initialize_memory_bytes(AddrSpace::Data, &bits(0x4000), &[0x81; 16])
-                .unwrap();
-            let fault = FaultKind::new("test.page", FaultTrigger::Page, FaultClass::Fault);
-            let mut environment = FaultInjectingEnvironment::new(
-                inner,
-                if load {
-                    NthMemoryFault::loads(NonZeroUsize::new(selected).unwrap(), fault)
-                } else {
-                    NthMemoryFault::stores(NonZeroUsize::new(selected).unwrap(), fault)
-                },
-            );
-            let execution = run(
-                &mut environment,
-                if load { "LDAPUR" } else { "STLUR" },
-                &insn,
-            );
-            assert!(
-                matches!(execution.completion, Ok(ReferenceCompletion::ArchitecturalExit(exit)) if exit.kind == fault)
-            );
-            assert!(execution.outcome.state_delta.registers.is_empty());
-            assert_eq!(
-                execution.outcome.state_delta.memory.len(),
-                if load { 0 } else { selected - 1 }
-            );
-            assert_eq!(
-                environment.inner().register(insn.register),
-                Some(&BitVector::from_u128(u128::MAX, 128).unwrap())
-            );
-            assert_eq!(
-                environment.inner().register(reg(1, 64)),
-                Some(&bits(0x4000))
-            );
-            if !load && selected == 2 {
-                assert!(matches!(
-                    execution.visible_state,
-                    architectura::reference::ArchitecturallyVisibleState::PermittedMemorySubset { .. }
-                ));
-            }
-            assert!(environment.injected());
         }
     }
 }

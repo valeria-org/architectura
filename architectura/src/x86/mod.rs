@@ -2614,6 +2614,38 @@ mod iced_tests {
     }
 
     #[test]
+    fn sha_memory_alignment_depends_on_the_decoder_personality() {
+        use crate::x86::decode::IcedX86DecoderWithOptions;
+        let context = decode_context(LONG64);
+        // All seven SHA1/SHA256 memory forms, followed by an aligned AES control.
+        for bytes in [
+            &[0x0f, 0x38, 0xc8, 0x06][..],
+            &[0x0f, 0x38, 0xc9, 0x06],
+            &[0x0f, 0x38, 0xca, 0x06],
+            &[0x0f, 0x3a, 0xcc, 0x06, 0],
+            &[0x0f, 0x38, 0xcb, 0x06],
+            &[0x0f, 0x38, 0xcc, 0x06],
+            &[0x0f, 0x38, 0xcd, 0x06],
+        ] {
+            let intel = IcedX86Decoder
+                .decode(bytes, 0x1000, &context)
+                .unwrap()
+                .instruction;
+            let amd = IcedX86DecoderWithOptions::AMD
+                .decode(bytes, 0x1000, &context)
+                .unwrap()
+                .instruction;
+            assert_eq!(intel.memory_alignment().unwrap().bytes, 16, "{bytes:02x?}");
+            assert_eq!(amd.memory_alignment(), None, "{bytes:02x?}");
+        }
+        let aes = IcedX86DecoderWithOptions::AMD
+            .decode(&[0x66, 0x0f, 0x38, 0xdc, 0x06], 0x1000, &context)
+            .unwrap()
+            .instruction;
+        assert_eq!(aes.memory_alignment().unwrap().bytes, 16);
+    }
+
+    #[test]
     fn amd_decode_honours_the_operand_size_prefix_on_64_bit_near_branches() {
         use crate::x86::decode::IcedX86DecoderWithOptions;
         let amd = IcedX86DecoderWithOptions::AMD;

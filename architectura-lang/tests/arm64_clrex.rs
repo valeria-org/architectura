@@ -23,7 +23,9 @@ use architectura_core::{
 #[path = "support/emitted.rs"]
 mod emitted;
 
-const SOURCE: &str = include_str!("../../architectura/semantics/arm64/system_barriers.asem");
+#[path = "support/system_barriers.rs"]
+mod system_barriers;
+
 const MONITOR: ReservationId = ReservationId(0);
 
 fn decoded(crm: u32) -> FarmInsn {
@@ -178,10 +180,7 @@ impl FloatingPointEnvironment for MonitorEnvironment {
 
 #[test]
 fn every_crm_clears_only_the_local_monitor_in_native_authored_and_optimized_rtl() {
-    let unit = Box::leak(Box::new(
-        architectura_lang::compile("system_barriers.asem", SOURCE)
-            .unwrap_or_else(|d| panic!("{}", d.render())),
-    ));
+    let unit = Box::leak(Box::new(system_barriers::compile()));
     let authored = unit
         .programs
         .iter()
@@ -290,7 +289,7 @@ fn every_crm_clears_only_the_local_monitor_in_native_authored_and_optimized_rtl(
 
 #[test]
 fn portable_program_preserves_typed_monitor_and_verifier_preflight_requirement() {
-    let unit = architectura_lang::compile("system_barriers.asem", SOURCE).unwrap();
+    let unit = system_barriers::compile();
     let wire =
         architectura_lang::package::encode(&architectura_lang::package::build_package(&unit));
     let loaded =
@@ -317,7 +316,8 @@ fn portable_program_preserves_typed_monitor_and_verifier_preflight_requirement()
             .reservation_clears,
         [MONITOR]
     );
-    let rust = architectura_lang::compile_to_rust("system_barriers.asem", SOURCE).unwrap();
+    let rust =
+        architectura_lang::emit::render_module("system_barriers.asem", &unit).unwrap();
     assert!(emitted::contains(
         &rust,
         "ClearReservation { reservation: architectura_core::ReservationId(0) }"

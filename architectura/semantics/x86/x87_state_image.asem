@@ -44,6 +44,8 @@ import "choices.asem";
 //   5 a zero MXCSR_MASK report. Bytes 464..511 are never written.
 // - 8910: whether FXRSTOR64 sign-extends FDP from the implemented pointer
 //   width (`FPU_POINTER_BITS`) as it does FIP.
+// - 8913: FXSAVE can report zero FOP, FIP and FDP with FSW.ES clear.
+//   The internal pointer state remains available to FNSTENV.
 // FIP/FDP bits above the captured precision (`FPU_POINTER_KNOWN_BITS`) were
 // recorded outside the model and are stored as unspecified choices. The
 // 16-bit protected-mode environment has no FOP field: FLDENV/FRSTOR of it
@@ -905,9 +907,16 @@ template fx_save(rex: width) @fidelity(exact, reasons(missing_fault_detail)) {
     let tw = read reg FPTW : bits<16>;
     expand abridged_tags(tw) -> (abridged);
     // FOP bits 10:0; bits 15:11 are zeroed or keep the image's old bits.
+    let zero_idle = choose FXSAVE_ZERO_IDLE_POINTERS;
+    let es_mask = const 128 : bits<16>;
+    let es = binop and(sw, es_mask) : bits<16>;
+    let zero16 = const 0 : bits<16>;
+    let idle = cmp eq(es, zero16);
+    let hide = binop and(zero_idle, idle) : bits<1>;
     let opcode = read reg FPU_OP : bits<16>;
     let opcode_bits = const 2047 : bits<16>;
     let opcode = binop and(opcode, opcode_bits) : bits<16>;
+    let opcode = select(hide, zero16, opcode);
     expand image_byte(base, 6) -> (opcode_at);
     let old_opcode = load(opcode_at) : bits<16>;
     let padding_bits = const 63488 : bits<16>;
@@ -919,11 +928,16 @@ template fx_save(rex: width) @fidelity(exact, reasons(missing_fault_detail)) {
     static if rex {
         expand captured_pointer(full_ip, 64) -> (ip);
         expand captured_pointer(full_dp, 64) -> (dp);
+        let zero64 = const 0 : bits<64>;
+        let ip = select(hide, zero64, ip);
+        let dp = select(hide, zero64, dp);
     } else {
         let ip = trunc(full_ip) : bits<32>;
         expand captured_pointer(ip, 32) -> (ip);
         let dp = trunc(full_dp) : bits<32>;
         expand captured_pointer(dp, 32) -> (dp);
+        let ip = select(hide, zero32, ip);
+        let dp = select(hide, zero32, dp);
     }
     expand physical_stack() -> (st0, st1, st2, st3, st4, st5, st6, st7);
     expand logical_register(top, 0, st0, st1, st2, st3, st4, st5, st6, st7) -> (logical0);

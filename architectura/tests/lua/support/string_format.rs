@@ -121,6 +121,8 @@ fn puc_string_format_text_integer_quotes_and_binary_bytes_match_native() {
         let module = LuaModule::parse(source).unwrap();
         let runtime = LuaRuntime::new(&module, HeapLimits::default()).unwrap();
         let mut e = RuntimeEnvironment::new(ConcreteEnvironment::new(), runtime);
+        // The Lua 5.1/5.2 oracle binaries were built with a 32-bit C long.
+        e.string_pack_profile.long_size = 4;
         let format = e.register_string_format().unwrap();
         let a = e.runtime.heap.intern(b"A").unwrap();
         let binary = e.runtime.heap.intern(b"a\0b").unwrap();

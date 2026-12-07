@@ -45,7 +45,15 @@ fn checked_in_module_is_reproducible() {
     let source =
         std::fs::read_to_string(root.join("architectura/semantics/x86/vector_broadcast.asem"))
             .unwrap();
-    let generated = architectura_lang::compile_to_rust("vector_broadcast.asem", &source).unwrap();
+    let generated = architectura_lang::compile_to_rust_with_loader(
+        "vector_broadcast.asem",
+        &source,
+        &architectura_lang::FileLoader::new(
+            "vector_broadcast.asem",
+            &root.join("architectura/semantics/x86/vector_broadcast.asem"),
+        ),
+    )
+    .unwrap();
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -53,12 +61,21 @@ fn checked_in_module_is_reproducible() {
 }
 
 #[test]
-fn each_route_matches_the_handwritten_stream() {
+fn vector_broadcasts_preserve_the_source_element_and_mask() {
     let root = repo_root();
     let source =
         std::fs::read_to_string(root.join("architectura/semantics/x86/vector_broadcast.asem"))
             .unwrap();
-    let unit = architectura_lang::compile("vector_broadcast.asem", &source).unwrap();
+    let unit = architectura_lang::compile_with_loader(
+        "vector_broadcast.asem",
+        &source,
+        &architectura_lang::RegisterEnv::new(),
+        &architectura_lang::FileLoader::new(
+            "vector_broadcast.asem",
+            &root.join("architectura/semantics/x86/vector_broadcast.asem"),
+        ),
+    )
+    .unwrap();
     for (route, eb, log2) in [
         ("VPBROADCASTB", 8, 3),
         ("VPBROADCASTW", 16, 4),
@@ -74,6 +91,16 @@ fn each_route_matches_the_handwritten_stream() {
             .iter()
             .find(|program| program.route == route)
             .unwrap();
+        if route == "VBROADCASTSD" {
+            crate::x86_parity::check_broadcast(
+                route,
+                program.program.clone().leak_static(),
+                8,
+                8,
+                true,
+            );
+            continue;
+        }
         assert_eq!(
             format!("{}", display_sem_program(&program.program.as_program())),
             expected(eb, log2),

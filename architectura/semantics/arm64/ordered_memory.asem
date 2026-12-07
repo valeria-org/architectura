@@ -11,7 +11,7 @@ template load_acquire() {
     let loaded = load(address) : bits<operand_width(1)> ordered acquire guest_atomicity(1, 1346437125);
     let value = zext(loaded) : bits<operand_width(0)>;
     write operand 0 <- value;
-    expand commit_single(enabled, updated) -> ();
+    expand commit_single(updated) -> ();
     finish fallthrough;
 }
 
@@ -21,7 +21,7 @@ template store_release() {
     expand prepare_single(enabled) -> (address, updated);
     let value = read operand 0 : bits<operand_width(1)>;
     store(address, value) ordered release guest_atomicity(1, 1346437125);
-    expand commit_single(enabled, updated) -> ();
+    expand commit_single(updated) -> ();
     finish fallthrough;
 }
 
@@ -44,13 +44,13 @@ template store_release_with_overlap() {
         let arbitrary = choose unspecified : bits<operand_width(1)>;
         let value = select(unknown, arbitrary, original);
         store_cond(address, value, commit) ordered release guest_atomicity(1, 1346437125);
-        expand commit_single(commit, updated) -> ();
+        expand commit_single_cond(commit, updated) -> ();
     } else {
         let enabled = const 1 : bits<1>;
         expand prepare_single(enabled) -> (address, updated);
         let value = read operand 0 : bits<operand_width(1)>;
         store(address, value) ordered release guest_atomicity(1, 1346437125);
-        expand commit_single(enabled, updated) -> ();
+        expand commit_single(updated) -> ();
     }
     finish fallthrough;
 }

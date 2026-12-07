@@ -88,7 +88,8 @@ const AUTHORED_EXTENSION_WORDS: &[u32] = &[
 
 // Previously sampled words whose form keys changed as admission was completed.
 // Retain their regression evidence even when another word represents the key.
-const RETAINED_REGRESSION_WORDS: &[u32] = &[0x4e80fc00, 0x4f409000];
+const RETAINED_REGRESSION_WORDS: &[u32] =
+    &[0x4e80fc00, 0x4f409000, 0xd800001f, 0xf880001f, 0xf980001f];
 
 fn modeled(mnemonic: &str, entry: &architectura_core::SemEntry) -> bool {
     architectura::arm64::programs::program_for(mnemonic).is_some() || entry.program.is_some()
