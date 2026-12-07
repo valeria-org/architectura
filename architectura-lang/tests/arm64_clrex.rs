@@ -316,8 +316,7 @@ fn portable_program_preserves_typed_monitor_and_verifier_preflight_requirement()
             .reservation_clears,
         [MONITOR]
     );
-    let rust =
-        architectura_lang::emit::render_module("system_barriers.asem", &unit).unwrap();
+    let rust = architectura_lang::emit::render_module("system_barriers.asem", &unit).unwrap();
     assert!(emitted::contains(
         &rust,
         "ClearReservation { reservation: architectura_core::ReservationId(0) }"

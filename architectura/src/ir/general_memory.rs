@@ -167,9 +167,8 @@ impl ExceptionalMemorySsaState {
     pub fn successor_state(&self) -> &MemoryClassState {
         match self {
             Self::Exact(state) => state,
-            Self::PermittedSubset { successor, .. } | Self::UnknownIfNonFaulting { successor, .. } => {
-                successor
-            }
+            Self::PermittedSubset { successor, .. }
+            | Self::UnknownIfNonFaulting { successor, .. } => successor,
         }
     }
 }

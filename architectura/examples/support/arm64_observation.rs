@@ -194,7 +194,9 @@ fn evaluate(decode: &DecodeContext<NoDecodeState>, input: &Value, search: bool) 
         .as_array()
         .into_iter()
         .flatten()
-        .map(|id| DescriptorReadGroup { first: ObservationId(number(id) as usize) })
+        .map(|id| DescriptorReadGroup {
+            first: ObservationId(number(id) as usize),
+        })
         .collect::<Vec<_>>();
     let translation = TranslationProjection {
         intrinsic: &read_edges("tr_ib"),
@@ -247,10 +249,11 @@ fn evaluate(decode: &DecodeContext<NoDecodeState>, input: &Value, search: bool) 
                     "rf": witness.reads_from.iter().map(|edge| [edge.before.0, edge.after.0]).collect::<Vec<_>>(),
                 });
                 if fields.is_some() {
-                    result["tlbi_after"] = json!(
-                        witness.invalidation_order.iter()
-                            .map(|edge| [edge.before.0, edge.after.0]).collect::<Vec<_>>()
-                    );
+                    result["tlbi_after"] = json!(witness
+                        .invalidation_order
+                        .iter()
+                        .map(|edge| [edge.before.0, edge.after.0])
+                        .collect::<Vec<_>>());
                 }
                 result
             }

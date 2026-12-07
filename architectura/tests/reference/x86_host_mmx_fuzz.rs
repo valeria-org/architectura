@@ -400,9 +400,11 @@ impl ChoiceEnvironment for Env {
         spec: ChoiceSpec,
         context: ChoiceContext,
     ) -> Result<BitVector, EnvironmentError> {
-        if spec.request.correlation == Some(architectura_core::ChoiceKey::new(
-            architectura::x86::x87_policy::EMMS_RESETS_TOP_KEY,
-        )) {
+        if spec.request.correlation
+            == Some(architectura_core::ChoiceKey::new(
+                architectura::x86::x87_policy::EMMS_RESETS_TOP_KEY,
+            ))
+        {
             static RESETS_TOP: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
                 let start = Mmx {
                     top: 3,

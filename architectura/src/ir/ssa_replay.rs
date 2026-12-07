@@ -782,14 +782,17 @@ impl<S: RegisterSsaReplaySink> RegisterReplayHooks<S> for StateHooks<'_, S> {
             architectura_core::TransactionModel::Progressive => &*self.state,
         };
         let mut fault_state = None;
-        if let Some(destinations) = self.rtl.node_index(event)
+        if let Some(destinations) = self
+            .rtl
+            .node_index(event)
             .and_then(|index| self.rtl.nodes[index].aarch64_load_fault_destinations())
         {
             let mut state = visible.clone();
             let site = self.event_site(event);
             for register in destinations.registers() {
                 let parent = register_view(register, self.file).parent;
-                let unknown = emitter.fresh_unknown(UnknownReason::PreciseLoadFault { site }, parent)
+                let unknown = emitter
+                    .fresh_unknown(UnknownReason::PreciseLoadFault { site }, parent)
                     .map_err(RegisterSsaReplayError::Sink)?;
                 state.insert(parent, unknown);
             }

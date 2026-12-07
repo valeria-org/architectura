@@ -81,8 +81,18 @@ fn modeled_fp_bits(mnemonic: &str) -> bool {
 fn structured_transfer(mnemonic: &str) -> bool {
     matches!(
         mnemonic,
-        "LD1" | "LD2" | "LD3" | "LD4" | "LD1R" | "LD2R" | "LD3R" | "LD4R"
-            | "ST1" | "ST2" | "ST3" | "ST4"
+        "LD1"
+            | "LD2"
+            | "LD3"
+            | "LD4"
+            | "LD1R"
+            | "LD2R"
+            | "LD3R"
+            | "LD4R"
+            | "ST1"
+            | "ST2"
+            | "ST3"
+            | "ST4"
     )
 }
 
@@ -161,9 +171,22 @@ pub fn audited_fidelity(entry: &SemEntry) -> SemanticFidelity {
             );
             if matches!(
                 entry.mnemonic,
-                "LDR" | "LDRB" | "LDRH" | "LDRSB" | "LDRSH" | "LDRSW"
-                    | "STR" | "STRB" | "STRH" | "LDP" | "LDNP" | "LDPSW" | "STP" | "STNP"
-                    | "STLR" | "LDAPR"
+                "LDR"
+                    | "LDRB"
+                    | "LDRH"
+                    | "LDRSB"
+                    | "LDRSH"
+                    | "LDRSW"
+                    | "STR"
+                    | "STRB"
+                    | "STRH"
+                    | "LDP"
+                    | "LDNP"
+                    | "LDPSW"
+                    | "STP"
+                    | "STNP"
+                    | "STLR"
+                    | "LDAPR"
             ) {
                 claim = claim.with_choice_kinds(
                     ChoiceKinds::CONSTRAINED_UNPREDICTABLE.union(ChoiceKinds::UNSPECIFIED),

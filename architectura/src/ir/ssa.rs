@@ -52,7 +52,10 @@ pub enum SsaDefSite {
     Root(BlockId),
     ResetEdge(SsaEdge),
     Write(EventSite),
-    Clobber { site: EventSite, index: usize },
+    Clobber {
+        site: EventSite,
+        index: usize,
+    },
     /// UNKNOWN on the exceptional edge, independent of successful-path writes.
     PreciseLoadFault(EventSite),
     Phi(BlockId),
@@ -163,7 +166,9 @@ impl RegisterSsa {
                         _ => {
                             if let Some(destinations) = node.aarch64_load_fault_destinations() {
                                 vars.extend(
-                                    destinations.registers().map(|reg| register_view(reg, file).parent),
+                                    destinations
+                                        .registers()
+                                        .map(|reg| register_view(reg, file).parent),
                                 );
                             }
                         }
@@ -224,8 +229,11 @@ impl RegisterSsa {
         let mut clobber_defs = BTreeMap::new();
         let mut fault_defs = BTreeMap::new();
         for (&block_id, block) in &function.blocks {
-            let exceptional_sites: BTreeSet<_> =
-                block.exceptional_edges.iter().map(|edge| edge.site).collect();
+            let exceptional_sites: BTreeSet<_> = block
+                .exceptional_edges
+                .iter()
+                .map(|edge| edge.site)
+                .collect();
             for (fragment_index, fragment) in block.fragments.iter().enumerate() {
                 for (event, node) in fragment.nodes_with_ids() {
                     let site = EventSite {

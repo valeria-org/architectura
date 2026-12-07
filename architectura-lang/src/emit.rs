@@ -2196,7 +2196,14 @@ fn build_op(
             let (w, event) = (build_imm(w), build_atomic_event(event));
             quote!(StoreExcl { dst: #dst, addr: #addr, src: #src, w: #w, event: #event })
         }
-        MicroOpRef::StoreExclCond { dst, addr, src, cond, w, event } => {
+        MicroOpRef::StoreExclCond {
+            dst,
+            addr,
+            src,
+            cond,
+            w,
+            event,
+        } => {
             let (dst, addr, src, cond) = (lit(dst), lit(addr), lit(src), lit(cond));
             let (w, event) = (build_imm(w), build_atomic_event(event));
             quote!(StoreExclCond { dst: #dst, addr: #addr, src: #src, cond: #cond, w: #w, event: #event })

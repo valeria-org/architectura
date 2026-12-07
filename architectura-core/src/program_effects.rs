@@ -1619,8 +1619,7 @@ impl<'a> Inferencer<'a> {
             && matches!(
                 kind,
                 MemoryEventKind::ReadModifyWrite | MemoryEventKind::CompareExchange
-            )
-        {
+            ) {
             self.insn.map(InsnView::aarch64_load_barrier_read_excluded)
         } else {
             None

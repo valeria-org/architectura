@@ -643,7 +643,11 @@ fn validate_behavior_limits(
 
 fn event_count(events: &[ExecutionEvent]) -> usize {
     events.iter().fold(events.len(), |count, event| {
-        if let ExecutionEvent::Opaque { memory_trace: Some(trace), .. } = event {
+        if let ExecutionEvent::Opaque {
+            memory_trace: Some(trace),
+            ..
+        } = event
+        {
             count.saturating_add(trace.accesses.len())
         } else {
             count

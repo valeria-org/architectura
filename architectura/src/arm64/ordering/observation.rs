@@ -24,8 +24,8 @@ mod translation;
 #[cfg(feature = "reference")]
 mod walk;
 pub use bbm::BreakBeforeMakeProjection;
-pub use read_group::DescriptorReadGroup;
 pub use invalidation::TranslationScopePair;
+pub use read_group::DescriptorReadGroup;
 pub use search::{
     ObservationSearch, ObservationSearchError, ObservationSearchResult, ObservationWitness,
 };
@@ -244,7 +244,10 @@ impl std::fmt::Display for ObservationError {
                 write!(formatter, "invalid same-translation-context pair {edge:?}")
             }
             InvalidDescriptorReadGroup(first) => {
-                write!(formatter, "invalid descriptor read group starting at {first:?}")
+                write!(
+                    formatter,
+                    "invalid descriptor read group starting at {first:?}"
+                )
             }
             MissingTranslationProjection(event) => {
                 write!(formatter, "missing translation projection for {event:?}")

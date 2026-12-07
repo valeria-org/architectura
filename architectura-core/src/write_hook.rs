@@ -610,7 +610,11 @@ fn build(
     }
     let first_hook = first_hook?;
     boundaries.push(ops.len() as u32);
-    let prologue_at = if rewrite.structured_load { first_hook } else { 0 };
+    let prologue_at = if rewrite.structured_load {
+        first_hook
+    } else {
+        0
+    };
     let mut prologue = Vec::new();
     Site {
         base,

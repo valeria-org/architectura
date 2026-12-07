@@ -63,10 +63,13 @@ impl NoRegionEnvironment {
     ) -> Result<MemoryAccessRequest, EnvironmentError> {
         assert_eq!(request.privilege, MemoryPrivilegePolicy::Current);
         assert!(request.ordering.is_limited_region());
-        assert_eq!(request.atomicity, architectura_core::Atomicity::GuestDefined {
-            policy: architectura::arm64::pair_memory::GPR_ORDERED,
-            group: None,
-        });
+        assert_eq!(
+            request.atomicity,
+            architectura_core::Atomicity::GuestDefined {
+                policy: architectura::arm64::pair_memory::GPR_ORDERED,
+                group: None,
+            }
+        );
         self.requests.push(request.clone());
         if self.fault {
             return Err(EnvironmentError::architectural_memory_fault(
@@ -407,14 +410,28 @@ fn plain_storage_preserves_loregion_ordering_in_the_execution_trace() {
                     .initialize_memory_bytes(AddrSpace::Data, &bits(0x4000), &[0x55; 8])
                     .unwrap();
                 let execution = run(&mut concrete, name, &insn);
-                assert!(matches!(execution.completion, Ok(ReferenceCompletion::Control(_))));
-                let request = execution.outcome.events.iter().find_map(|event| match event {
-                    ExecutionEvent::MemoryLoad { request, .. } |
-                    ExecutionEvent::MemoryStoreProgress { request, .. } => Some(request),
-                    _ => None,
-                }).unwrap();
-                assert_eq!(request.ordering, if load { MemoryOrdering::AcquireLimitedRegion }
-                    else { MemoryOrdering::ReleaseLimitedRegion });
+                assert!(matches!(
+                    execution.completion,
+                    Ok(ReferenceCompletion::Control(_))
+                ));
+                let request = execution
+                    .outcome
+                    .events
+                    .iter()
+                    .find_map(|event| match event {
+                        ExecutionEvent::MemoryLoad { request, .. }
+                        | ExecutionEvent::MemoryStoreProgress { request, .. } => Some(request),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(
+                    request.ordering,
+                    if load {
+                        MemoryOrdering::AcquireLimitedRegion
+                    } else {
+                        MemoryOrdering::ReleaseLimitedRegion
+                    }
+                );
             }
         }
     }

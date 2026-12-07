@@ -3049,7 +3049,13 @@ pub(crate) fn leaf_slots<'a>(op: &MicroOpRef<'a>, insn: &dyn InsnView) -> LeafSl
             defs.push(dst);
             uses.extend_from_slice(&[addr, src]);
         }
-        MicroOpRef::StoreExclCond { dst, addr, src, cond, .. } => {
+        MicroOpRef::StoreExclCond {
+            dst,
+            addr,
+            src,
+            cond,
+            ..
+        } => {
             effect = LeafEffect::Root;
             defs.push(dst);
             uses.extend_from_slice(&[addr, src, cond]);
@@ -3774,7 +3780,7 @@ pub(crate) enum VmControlEffect<'p, V> {
         body: &'p SemProgramRef<'p>,
         latch: &'p SemProgramRef<'p>,
         entry: crate::SemEntry,
-        parent_site: SemanticSite,
+        parent_site: Box<SemanticSite>,
     },
     LoopLatch {
         cond: V,
@@ -3899,7 +3905,7 @@ fn into_static_effect<V: Clone>(
                 body,
                 latch,
                 entry,
-                parent_site: Some(parent_site),
+                parent_site: Some(*parent_site),
             },
             ControlTarget::NextInstruction,
             DecodeTransitionIntent::Preserve,
@@ -5115,24 +5121,44 @@ fn exec_indexed<'p, E: IrEmitter, H: RuntimeHooks<'p, E>>(
                 let ok = ctx.emitter.store_exclusive(addr, src, contract);
                 env.set(dst, ok, 1);
             }
-            MicroOpRef::StoreExclCond { dst, addr, src, cond, w, event } => {
+            MicroOpRef::StoreExclCond {
+                dst,
+                addr,
+                src,
+                cond,
+                w,
+                event,
+            } => {
                 let bits = width(w, insn, env);
                 let condition = env.get(cond);
                 let address = if ctx.segmentation_active() {
-                    segmented_slot_address(ctx, env, addr, bits, SegmentAccess::Write, Some(condition.clone()))
+                    segmented_slot_address(
+                        ctx,
+                        env,
+                        addr,
+                        bits,
+                        SegmentAccess::Write,
+                        Some(condition.clone()),
+                    )
                 } else {
                     atomic_address(ctx, env, addr, bits, SegmentAccess::Write)
                 };
                 let descriptor = MemoryEventDescriptor::new(MemoryEventKind::StoreExclusive)
                     .with_false_status(crate::FalseStatusValue::NotApplicable)
-                    .with_compare_exchange_failure_ordering(CompareExchangeFailureOrdering::NotApplicable);
+                    .with_compare_exchange_failure_ordering(
+                        CompareExchangeFailureOrdering::NotApplicable,
+                    );
                 let original = atomic_event_contract(ctx, insn, bits, event, descriptor);
                 let (request, descriptor, _) = original.into_parts();
                 let contract = MemoryEventContract::new(
                     request.conventional_guarded_store(),
                     descriptor.with_false_status(crate::FalseStatusValue::Failure),
-                    MemoryEventInputs { predicate: Some(condition), ..MemoryEventInputs::none() },
-                ).expect("verified guarded store-exclusive contract must be valid");
+                    MemoryEventInputs {
+                        predicate: Some(condition),
+                        ..MemoryEventInputs::none()
+                    },
+                )
+                .expect("verified guarded store-exclusive contract must be valid");
                 let ok = ctx.emitter.store_exclusive(address, env.get(src), contract);
                 env.set(dst, ok, 1);
             }
@@ -6164,7 +6190,7 @@ fn finish<'p, V: Clone>(
             body,
             latch,
             entry: *entry,
-            parent_site: terminal_site,
+            parent_site: Box::new(terminal_site),
         },
         EffectSpecRef::LoopLatch { cond } => VmControlEffect::LoopLatch {
             cond: env.get(cond),
@@ -7213,9 +7239,9 @@ fn structured_memory_request<E: IrEmitter>(
         OperandView::Memory(memory) => {
             let mut request = ctx.memory_request(&memory, data_bits);
             if ctx.arch.id == crate::Architecture::ARM64 {
-                let uses_sp = memory.base.is_some_and(|base| {
-                    base.id == ctx.arch.register_file.stack_pointer.id
-                });
+                let uses_sp = memory
+                    .base
+                    .is_some_and(|base| base.id == ctx.arch.register_file.stack_pointer.id);
                 request.aarch64_asimd_access = Some(crate::Aarch64AsimdAccess {
                     tagchecked: memory.writeback != crate::Writeback::None || !uses_sp,
                     pan_applies: true,
@@ -7296,7 +7322,9 @@ fn structured_load<E: IrEmitter>(
             );
             let elem = ctx.emitter.with_semantic_site_refinement(
                 structured_refinement(mem, SemanticOperandRole::MemoryData, Some(lane)),
-                |emitter| emitter.load(addr, structured_member_request(&request, r as u64 * ebytes)),
+                |emitter| {
+                    emitter.load(addr, structured_member_request(&request, r as u64 * ebytes))
+                },
             );
             let cur = ctx.emitter.with_semantic_site_refinement(
                 structured_refinement(list, SemanticOperandRole::Read, Some(lane)),
@@ -7326,7 +7354,9 @@ fn structured_load<E: IrEmitter>(
             );
             let elem = ctx.emitter.with_semantic_site_refinement(
                 structured_refinement(mem, SemanticOperandRole::MemoryData, None),
-                |emitter| emitter.load(addr, structured_member_request(&request, r as u64 * ebytes)),
+                |emitter| {
+                    emitter.load(addr, structured_member_request(&request, r as u64 * ebytes))
+                },
             );
             ctx.emitter.with_semantic_site_refinement(
                 structured_refinement(list, SemanticOperandRole::Write, None),
@@ -7367,7 +7397,10 @@ fn structured_load<E: IrEmitter>(
             let elem = ctx.emitter.with_semantic_site_refinement(
                 structured_refinement(mem, SemanticOperandRole::MemoryData, Some(lane)),
                 |emitter| {
-                    emitter.load(addr, structured_member_request(&request, index as u64 * ebytes))
+                    emitter.load(
+                        addr,
+                        structured_member_request(&request, index as u64 * ebytes),
+                    )
                 },
             );
             values[r] = ctx.emitter.with_semantic_site_refinement(

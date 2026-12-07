@@ -86,6 +86,7 @@ fn no_translation(_: UnprivilegedAccess) -> Result<NormalAccessMapping, Environm
     panic!("a preceding alignment fault should suppress translation")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn observe(
     decode: &DecodeContext<NoDecodeState>,
     out: &mut impl Write,

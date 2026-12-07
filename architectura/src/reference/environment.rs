@@ -1,13 +1,13 @@
 use std::{collections::BTreeMap, num::NonZeroUsize};
 
+#[cfg(feature = "arm64-guest")]
+use architectura_core::ReservationId;
 use architectura_core::{
     AddrSpace, AddressableUnitWidth, AtomicOp, Atomicity, BinOp, ChoiceContext, ChoiceDomainRef,
     ChoiceSpec, FpCmp, FpOp, FpUnOp, GuardPolicy, MemoryAccessRequest, MemoryEndian,
     MemoryEventDescriptor, OpaqueExecutionId, OpaqueIntrinsic, RegisterDesc, RegisterId,
     RegisterWritePolicy, ReservationAction, RoundMode, TransferMask,
 };
-#[cfg(feature = "arm64-guest")]
-use architectura_core::ReservationId;
 
 use crate::reference::{
     evaluate_binop, BitVector, EnvironmentError, EvaluationError, MemoryAccessKind,
@@ -64,7 +64,8 @@ impl OpaqueMemoryTrace {
     /// The C25582 same-VA MOPS edge. Indices identify accesses in this
     /// invocation. A copy's data provenance instead follows transfer offsets.
     pub fn intrinsic_order(&self, before: usize, after: usize) -> bool {
-        let (Some(read), Some(write)) = (self.accesses.get(before), self.accesses.get(after)) else {
+        let (Some(read), Some(write)) = (self.accesses.get(before), self.accesses.get(after))
+        else {
             return false;
         };
         self.order == OpaqueMemoryOrder::Aarch64MopsCopy
@@ -87,7 +88,10 @@ pub struct ObservedOpaqueResult {
 
 impl From<OpaqueResult> for ObservedOpaqueResult {
     fn from(result: OpaqueResult) -> Self {
-        Self { result, memory_trace: None }
+        Self {
+            result,
+            memory_trace: None,
+        }
     }
 }
 
@@ -277,7 +281,10 @@ pub trait MemoryEnvironment {
         _address: &BitVector,
         _request: &MemoryAccessRequest,
     ) -> Result<BitVector, EnvironmentError> {
-        Err(EnvironmentError::unsupported("load-exclusive", "missing typed reservation monitor"))
+        Err(EnvironmentError::unsupported(
+            "load-exclusive",
+            "missing typed reservation monitor",
+        ))
     }
 
     /// Test and clear a reservation and commit its conditional write. An
@@ -288,7 +295,10 @@ pub trait MemoryEnvironment {
         _value: &BitVector,
         _request: &MemoryAccessRequest,
     ) -> Result<ExclusiveStoreEffect, EnvironmentError> {
-        Err(EnvironmentError::unsupported("store-exclusive", "missing typed reservation monitor"))
+        Err(EnvironmentError::unsupported(
+            "store-exclusive",
+            "missing typed reservation monitor",
+        ))
     }
 
     /// Execute an unprivileged RMW or compare exchange as one transaction.
@@ -670,7 +680,8 @@ impl<E: MemoryEnvironment> MemoryEnvironment for FaultInjectingEnvironment<E> {
         observations: &mut MemoryObservations,
     ) -> Result<BitVector, EnvironmentError> {
         self.before_memory_access(MemoryAccessKind::Load)?;
-        self.inner.load_memory_observed(address, request, observations)
+        self.inner
+            .load_memory_observed(address, request, observations)
     }
 
     fn store_memory_observed(
@@ -681,7 +692,8 @@ impl<E: MemoryEnvironment> MemoryEnvironment for FaultInjectingEnvironment<E> {
         observations: &mut MemoryObservations,
     ) -> Result<Option<BitVector>, EnvironmentError> {
         self.before_memory_access(MemoryAccessKind::Store)?;
-        self.inner.store_memory_observed(address, value, request, observations)
+        self.inner
+            .store_memory_observed(address, value, request, observations)
     }
 
     fn store_memory_progress_observed(
@@ -692,7 +704,8 @@ impl<E: MemoryEnvironment> MemoryEnvironment for FaultInjectingEnvironment<E> {
         observations: &mut MemoryObservations,
     ) -> Result<crate::reference::MemoryStoreProgress, EnvironmentError> {
         self.before_memory_access(MemoryAccessKind::Store)?;
-        self.inner.store_memory_progress_observed(address, value, request, observations)
+        self.inner
+            .store_memory_progress_observed(address, value, request, observations)
     }
     fn memory_endian(&self, request: &MemoryAccessRequest) -> MemoryEndian {
         self.inner.memory_endian(request)
@@ -722,7 +735,8 @@ impl<E: MemoryEnvironment> MemoryEnvironment for FaultInjectingEnvironment<E> {
         request: &MemoryAccessRequest,
     ) -> Result<ExclusiveStoreEffect, EnvironmentError> {
         self.before_memory_access(MemoryAccessKind::Store)?;
-        self.inner.store_unprivileged_exclusive(address, value, request)
+        self.inner
+            .store_unprivileged_exclusive(address, value, request)
     }
 
     fn unprivileged_atomic_memory(
@@ -1046,7 +1060,10 @@ impl ConcreteEnvironment {
     ) -> Result<Self, EnvironmentError> {
         let bytes = policy.reservation_granule_bytes;
         if !(4..=2048).contains(&bytes) || bytes == 8 || !bytes.is_power_of_two() {
-            return Err(EnvironmentError::failure("AArch64 exclusive memory", "invalid reservation granule"));
+            return Err(EnvironmentError::failure(
+                "AArch64 exclusive memory",
+                "invalid reservation granule",
+            ));
         }
         self.arm64_exclusive_policy = policy;
         self.arm64_exclusive_mark = None;
@@ -1058,7 +1075,10 @@ impl ConcreteEnvironment {
     #[cfg(feature = "arm64-guest")]
     pub fn notify_arm64_external_exclusive_write(&mut self, backing_address: u64, byte_count: u16) {
         let granule = self.arm64_exclusive_policy.reservation_granule_bytes;
-        if self.arm64_exclusive_mark.is_some_and(|mark| mark.overlaps(backing_address, byte_count, granule)) {
+        if self
+            .arm64_exclusive_mark
+            .is_some_and(|mark| mark.overlaps(backing_address, byte_count, granule))
+        {
             self.arm64_exclusive_mark = None;
         }
     }
@@ -1134,20 +1154,26 @@ impl ConcreteEnvironment {
         address: &BitVector,
         request: &MemoryAccessRequest,
         kind: MemoryAccessKind,
-    ) -> Result<Option<super::aarch64_asimd_access::AsimdStructuredAccessPlan>, EnvironmentError> {
+    ) -> Result<Option<super::aarch64_asimd_access::AsimdStructuredAccessPlan>, EnvironmentError>
+    {
         use super::aarch64_asimd_access::AsimdStructuredMemoryControls;
         if request.aarch64_asimd_access.is_none() {
             return Ok(None);
         }
         let memory = self.arm64_services.ordered_simd_memory();
         let controls = self.arm64_asimd_access_controls.or_else(|| {
-            memory.cpa.checks_address_increment().then_some(AsimdStructuredMemoryControls {
-                alignment_enforced: self.arm64_pair_memory.alignment_enforced,
-                sca_granule: self.arm64_pair_memory.granule,
-                ..AsimdStructuredMemoryControls::default()
-            })
+            memory
+                .cpa
+                .checks_address_increment()
+                .then_some(AsimdStructuredMemoryControls {
+                    alignment_enforced: self.arm64_pair_memory.alignment_enforced,
+                    sca_granule: self.arm64_pair_memory.granule,
+                    ..AsimdStructuredMemoryControls::default()
+                })
         });
-        controls.map_or(Ok(None), |controls| controls.plan(memory, address.low_u64(), request, kind))
+        controls.map_or(Ok(None), |controls| {
+            controls.plan(memory, address.low_u64(), request, kind)
+        })
     }
 
     /// Synchronize pending ASIMD tag faults to a status register accessible
@@ -1205,34 +1231,43 @@ impl ConcreteEnvironment {
         } else {
             logical
         };
-        let adjusted = (logical != address.low_u64())
-            .then(|| BitVector::from_u64(logical, 64).unwrap());
+        let adjusted =
+            (logical != address.low_u64()).then(|| BitVector::from_u64(logical, 64).unwrap());
         let Some(policy) = &self.arm64_asimd_memory else {
-            return Ok(adjusted.map(|backing| super::aarch64_asimd_access::AsimdMemoryAdmission {
-                backing,
-                asynchronous_fault: None,
-                unit: super::Aarch64AsimdByteAccess {
-                    offset_bytes: unit.map_or(0, |unit| unit.offset_bytes),
-                    effective_address: logical,
-                    backing_address: logical,
+            return Ok(adjusted.map(
+                |backing| super::aarch64_asimd_access::AsimdMemoryAdmission {
+                    backing,
+                    asynchronous_fault: None,
+                    unit: super::Aarch64AsimdByteAccess {
+                        offset_bytes: unit.map_or(0, |unit| unit.offset_bytes),
+                        effective_address: logical,
+                        backing_address: logical,
+                    },
                 },
-            }));
+            ));
         };
         policy.admit(
-            adjusted.as_ref().unwrap_or(address),
-            request,
-            kind,
-            unit.filter(|_| split),
+            super::aarch64_asimd_access::AsimdAdmitRequest {
+                address: adjusted.as_ref().unwrap_or(address),
+                request,
+                kind,
+                split_byte: unit.filter(|_| split),
+            },
             || {
-                if self.arm64_bindings.as_ref().is_some_and(|bindings| {
-                    !bindings.scalable.sme_implemented
-                }) {
+                if self
+                    .arm64_bindings
+                    .as_ref()
+                    .is_some_and(|bindings| !bindings.scalable.sme_implemented)
+                {
                     return Ok(false);
                 }
                 self.register(crate::arm64::regmap::REG_STREAMING)
                     .map(|value| value.low_u64() != 0)
                     .ok_or_else(|| {
-                        EnvironmentError::unsupported("AArch64 ASIMD access", "PSTATE.SM is unavailable")
+                        EnvironmentError::unsupported(
+                            "AArch64 ASIMD access",
+                            "PSTATE.SM is unavailable",
+                        )
                     })
             },
             |backing_granule| {
@@ -1262,15 +1297,17 @@ impl ConcreteEnvironment {
         use super::aarch64_asimd_access::AsimdMemoryAdmission;
         let address = BitVector::from_u64(unit.logical_address, 64).unwrap();
         self.admit_arm64_asimd_access(&address, request, kind, Some(unit), true, observations)
-            .map(|admission| admission.unwrap_or(AsimdMemoryAdmission {
-                backing: address,
-                asynchronous_fault: None,
-                unit: super::Aarch64AsimdByteAccess {
-                    offset_bytes: unit.offset_bytes,
-                    effective_address: unit.logical_address,
-                    backing_address: unit.logical_address,
-                },
-            }))
+            .map(|admission| {
+                admission.unwrap_or(AsimdMemoryAdmission {
+                    backing: address,
+                    asynchronous_fault: None,
+                    unit: super::Aarch64AsimdByteAccess {
+                        offset_bytes: unit.offset_bytes,
+                        effective_address: unit.logical_address,
+                        backing_address: unit.logical_address,
+                    },
+                })
+            })
             .map_err(|error| error.at_aarch64_asimd_byte(unit.offset_bytes, unit.logical_address))
     }
 
@@ -1286,12 +1323,18 @@ impl ConcreteEnvironment {
         let mut asynchronous = Vec::new();
         for unit in plan.units() {
             let admission = match self.admit_arm64_asimd_byte(
-                request, MemoryAccessKind::Load, unit, observations,
+                request,
+                MemoryAccessKind::Load,
+                unit,
+                observations,
             ) {
                 Ok(admission) => admission,
-                Err(error @ EnvironmentError::ArchitecturalMemoryFault {
-                    access: MemoryAccessKind::Load, ..
-                }) => {
+                Err(
+                    error @ EnvironmentError::ArchitecturalMemoryFault {
+                        access: MemoryAccessKind::Load,
+                        ..
+                    },
+                ) => {
                     for fault in asynchronous {
                         self.arm64_asimd_tag_faults.accumulate(fault);
                     }
@@ -1299,9 +1342,13 @@ impl ConcreteEnvironment {
                 }
                 Err(error) => return Err(error),
             };
-            let byte = self.memory.get(&(space, admission.backing)).copied().ok_or_else(|| {
-                EnvironmentError::unsupported("memory read", "exact byte cell is uninitialized")
-            })?;
+            let byte = self
+                .memory
+                .get(&(space, admission.backing))
+                .copied()
+                .ok_or_else(|| {
+                    EnvironmentError::unsupported("memory read", "exact byte cell is uninitialized")
+                })?;
             observations.record(super::Aarch64AsimdObservation::Data {
                 unit: admission.unit,
                 width_bits: 8,
@@ -1329,22 +1376,33 @@ impl ConcreteEnvironment {
         let mut pending = Vec::<PreparedAsimdStoreByte>::with_capacity(count);
         for unit in plan.units() {
             let admission = match self.admit_arm64_asimd_byte(
-                request, MemoryAccessKind::Store, unit, observations,
+                request,
+                MemoryAccessKind::Store,
+                unit,
+                observations,
             ) {
                 Ok(admission) => admission,
-                Err(error @ EnvironmentError::ArchitecturalMemoryFault {
-                    access: MemoryAccessKind::Store, ..
-                }) => return Ok((pending, Some(error))),
+                Err(
+                    error @ EnvironmentError::ArchitecturalMemoryFault {
+                        access: MemoryAccessKind::Store,
+                        ..
+                    },
+                ) => return Ok((pending, Some(error))),
                 Err(error) => return Err(error),
             };
             let index = byte_value_index(request.endian, count, usize::from(unit.offset_bytes))?;
-            let byte = value.extract_range((index * 8) as u32, 8)
+            let byte = value
+                .extract_range((index * 8) as u32, 8)
                 .map_err(|error| EnvironmentError::failure("memory write", error.to_string()))?
                 .low_u64() as u8;
             let backing_address = admission.backing.low_u64();
             let key = (space, admission.backing);
-            let previous = pending.iter().rev().find(|earlier| earlier.key == key)
-                .map(|earlier| earlier.byte).or_else(|| self.memory.get(&key).copied());
+            let previous = pending
+                .iter()
+                .rev()
+                .find(|earlier| earlier.key == key)
+                .map(|earlier| earlier.byte)
+                .or_else(|| self.memory.get(&key).copied());
             pending.push(PreparedAsimdStoreByte {
                 key,
                 byte,
@@ -1371,22 +1429,26 @@ impl ConcreteEnvironment {
         space: AddrSpace,
         observations: &mut MemoryObservations,
     ) -> Vec<super::MemoryWriteFragment> {
-        pending.into_iter().map(|prepared| {
-            if self.arm64_exclusive_policy.invalidate_on_local_store && space == AddrSpace::Data {
-                self.notify_arm64_external_exclusive_write(prepared.key.1.low_u64(), 1);
-            }
-            self.memory.insert(prepared.key, prepared.byte);
-            if let Some(unit) = prepared.fragment.aarch64_asimd_access {
-                observations.record(super::Aarch64AsimdObservation::Data {
-                    unit,
-                    width_bits: prepared.fragment.width_bits,
-                });
-            }
-            if let Some(fault) = prepared.asynchronous_fault {
-                self.arm64_asimd_tag_faults.accumulate(fault);
-            }
-            prepared.fragment
-        }).collect()
+        pending
+            .into_iter()
+            .map(|prepared| {
+                if self.arm64_exclusive_policy.invalidate_on_local_store && space == AddrSpace::Data
+                {
+                    self.notify_arm64_external_exclusive_write(prepared.key.1.low_u64(), 1);
+                }
+                self.memory.insert(prepared.key, prepared.byte);
+                if let Some(unit) = prepared.fragment.aarch64_asimd_access {
+                    observations.record(super::Aarch64AsimdObservation::Data {
+                        unit,
+                        width_bits: prepared.fragment.width_bits,
+                    });
+                }
+                if let Some(fault) = prepared.asynchronous_fault {
+                    self.arm64_asimd_tag_faults.accumulate(fault);
+                }
+                prepared.fragment
+            })
+            .collect()
     }
     /// Install explicit transition-table and atomic-oracle policies alongside
     /// memory policy. This method does not enable any architectural features.
@@ -1417,7 +1479,10 @@ impl ConcreteEnvironment {
 
     #[cfg(feature = "arm64-guest")]
     pub fn arm64_limited_order_regions(&self) -> Option<&crate::arm64::limited_order::RegionBank> {
-        self.arm64_services.limited_order.as_ref().map(|policy| &policy.regions)
+        self.arm64_services
+            .limited_order
+            .as_ref()
+            .map(|policy| &policy.regions)
     }
 
     /// Update the effective controls across guest exceptions or EL changes
@@ -1567,11 +1632,17 @@ impl MemoryEnvironment for ConcreteEnvironment {
     }
 
     #[cfg(feature = "arm64-guest")]
-    fn preflight_reservation_clear(&self, reservation: ReservationId) -> Result<(), EnvironmentError> {
+    fn preflight_reservation_clear(
+        &self,
+        reservation: ReservationId,
+    ) -> Result<(), EnvironmentError> {
         if reservation == ReservationId(0) && self.supports_unprivileged_exclusives() {
             Ok(())
         } else {
-            Err(EnvironmentError::unsupported("reservation clear", "the A64 local monitor is unavailable"))
+            Err(EnvironmentError::unsupported(
+                "reservation clear",
+                "the A64 local monitor is unavailable",
+            ))
         }
     }
 
@@ -1612,7 +1683,10 @@ impl MemoryEnvironment for ConcreteEnvironment {
         let kind = MemoryAccessKind::Store;
         let permission = self.exclusive_context(address, request, kind)?;
         if value.bits() != request.data_width_bits {
-            return Err(EnvironmentError::failure("AArch64 unprivileged store-exclusive", "invalid value width"));
+            return Err(EnvironmentError::failure(
+                "AArch64 unprivileged store-exclusive",
+                "invalid value width",
+            ));
         }
         let logical = address.low_u64();
         let policy = self.arm64_exclusive_policy;
@@ -1626,9 +1700,14 @@ impl MemoryEnvironment for ConcreteEnvironment {
             return Ok(ExclusiveStoreEffect::Failed);
         }
         let backing = self.exclusive_backing(permission, logical, request, kind)?;
-        let attempted = ExclusiveMark { logical, backing: backing.low_u64(), bytes: request.data_width_bits / 8 };
+        let attempted = ExclusiveMark {
+            logical,
+            backing: backing.low_u64(),
+            bytes: request.data_width_bits / 8,
+        };
         let effect = if mark.is_some_and(|mark| mark.matches(attempted, policy)) {
-            let previous = self.store_memory(&backing, value, &Self::flat_exclusive_backing(request))?;
+            let previous =
+                self.store_memory(&backing, value, &Self::flat_exclusive_backing(request))?;
             ExclusiveStoreEffect::Stored { previous }
         } else {
             ExclusiveStoreEffect::Failed
@@ -1687,7 +1766,11 @@ impl MemoryEnvironment for ConcreteEnvironment {
         validate_concrete_address(address, request)?;
         let address = address.low_u64();
         super::aarch64_memory::check_unprivileged_atomic_alignment(
-            self.arm64_pair_memory, policy, address, bits, MemoryAccessKind::Store,
+            self.arm64_pair_memory,
+            policy,
+            address,
+            bits,
+            MemoryAccessKind::Store,
         )?;
         let backing = super::aarch64_memory::translate_unprivileged_access(
             policy,
@@ -1763,7 +1846,8 @@ impl MemoryEnvironment for ConcreteEnvironment {
         request: &MemoryAccessRequest,
     ) -> Result<Option<u16>, EnvironmentError> {
         #[cfg(feature = "arm64-guest")]
-        if let Some(plan) = self.arm64_asimd_plan(address, request, MemoryAccessKind::Store)?
+        if let Some(plan) = self
+            .arm64_asimd_plan(address, request, MemoryAccessKind::Store)?
             .filter(|plan| plan.is_split())
         {
             return Ok(Some(plan.unit_count()));
@@ -1780,7 +1864,12 @@ impl MemoryEnvironment for ConcreteEnvironment {
         value: &BitVector,
         request: &MemoryAccessRequest,
     ) -> Result<crate::reference::MemoryStoreProgress, EnvironmentError> {
-        self.store_memory_progress_observed(address, value, request, &mut MemoryObservations::default())
+        self.store_memory_progress_observed(
+            address,
+            value,
+            request,
+            &mut MemoryObservations::default(),
+        )
     }
 
     #[cfg(feature = "arm64-semantics")]
@@ -1792,16 +1881,22 @@ impl MemoryEnvironment for ConcreteEnvironment {
         _observations: &mut MemoryObservations,
     ) -> Result<crate::reference::MemoryStoreProgress, EnvironmentError> {
         #[cfg(feature = "arm64-guest")]
-        if let Some(plan) = self.arm64_asimd_plan(address, request, MemoryAccessKind::Store)?
+        if let Some(plan) = self
+            .arm64_asimd_plan(address, request, MemoryAccessKind::Store)?
             .filter(|plan| plan.is_split())
         {
             validate_concrete_memory_request(request, self.sequential_atomic_accesses)?;
             validate_concrete_address(address, request)?;
             if value.bits() != request.data_width_bits {
-                return Err(EnvironmentError::failure("memory write", "value width differs from the request"));
+                return Err(EnvironmentError::failure(
+                    "memory write",
+                    "value width differs from the request",
+                ));
             }
-            let (pending, fault) = self.prepare_arm64_asimd_store(value, request, plan, _observations)?;
-            let writes = self.commit_arm64_asimd_store(pending, request.address_space, _observations);
+            let (pending, fault) =
+                self.prepare_arm64_asimd_store(value, request, plan, _observations)?;
+            let writes =
+                self.commit_arm64_asimd_store(pending, request.address_space, _observations);
             return Ok(crate::reference::MemoryStoreProgress { writes, fault });
         }
         let plan = self
@@ -1866,7 +1961,10 @@ impl MemoryEnvironment for ConcreteEnvironment {
         }
         #[cfg(feature = "arm64-guest")]
         if let Some((address, request)) = super::aarch64_memory::unprivileged_backing(
-            address, request, MemoryAccessKind::Load, self.arm64_services.ordered_simd_memory(),
+            address,
+            request,
+            MemoryAccessKind::Load,
+            self.arm64_services.ordered_simd_memory(),
         )? {
             return self.read_translated_flat_memory(&address, &request);
         }
@@ -1887,12 +1985,18 @@ impl MemoryEnvironment for ConcreteEnvironment {
                 return self.load_arm64_asimd_split(request, plan, _observations);
             }
             self.admit_arm64_asimd_access(
-                address, request, MemoryAccessKind::Load,
-                plan.and_then(|plan| plan.units().next()), false, _observations,
+                address,
+                request,
+                MemoryAccessKind::Load,
+                plan.and_then(|plan| plan.units().next()),
+                false,
+                _observations,
             )?
         };
         #[cfg(feature = "arm64-guest")]
-        let address = backing.as_ref().map_or(address, |admission| &admission.backing);
+        let address = backing
+            .as_ref()
+            .map_or(address, |admission| &admission.backing);
         let result = self.read_flat_memory(address, request)?;
         #[cfg(feature = "arm64-guest")]
         if let Some(admission) = backing {
@@ -1925,7 +2029,10 @@ impl MemoryEnvironment for ConcreteEnvironment {
     ) -> Result<Option<BitVector>, EnvironmentError> {
         #[cfg(feature = "arm64-guest")]
         if let Some((address, request)) = super::aarch64_memory::unprivileged_backing(
-            address, request, MemoryAccessKind::Store, self.arm64_services.ordered_simd_memory(),
+            address,
+            request,
+            MemoryAccessKind::Store,
+            self.arm64_services.ordered_simd_memory(),
         )? {
             return self.store_memory_observed(&address, value, &request, _observations);
         }
@@ -1934,7 +2041,12 @@ impl MemoryEnvironment for ConcreteEnvironment {
             .arm64_pair_plan(address, request, MemoryAccessKind::Store)?
             .is_some()
         {
-            return self.store_memory_observed(address, value, &Self::flat_pair_backing(request), _observations);
+            return self.store_memory_observed(
+                address,
+                value,
+                &Self::flat_pair_backing(request),
+                _observations,
+            );
         }
         validate_concrete_memory_request(request, self.sequential_atomic_accesses)?;
         validate_concrete_address(address, request)?;
@@ -1948,26 +2060,39 @@ impl MemoryEnvironment for ConcreteEnvironment {
         let backing = {
             let plan = self.arm64_asimd_plan(address, request, MemoryAccessKind::Store)?;
             if let Some(plan) = plan.filter(|plan| plan.is_split()) {
-                let (pending, fault) = self.prepare_arm64_asimd_store(value, request, plan, _observations)?;
+                let (pending, fault) =
+                    self.prepare_arm64_asimd_store(value, request, plan, _observations)?;
                 if let Some(fault) = fault {
                     return Err(fault);
                 }
-                let previous: Option<Vec<_>> = pending.iter()
-                    .map(|byte| byte.fragment.previous.as_ref().map(|value| value.low_u64() as u8))
+                let previous: Option<Vec<_>> = pending
+                    .iter()
+                    .map(|byte| {
+                        byte.fragment
+                            .previous
+                            .as_ref()
+                            .map(|value| value.low_u64() as u8)
+                    })
                     .collect();
-                let previous = previous.map(|bytes| bytes_to_value(
-                    &bytes, request.endian, request.data_width_bits,
-                )).transpose()?;
+                let previous = previous
+                    .map(|bytes| bytes_to_value(&bytes, request.endian, request.data_width_bits))
+                    .transpose()?;
                 self.commit_arm64_asimd_store(pending, request.address_space, _observations);
                 return Ok(previous);
             }
             self.admit_arm64_asimd_access(
-                address, request, MemoryAccessKind::Store,
-                plan.and_then(|plan| plan.units().next()), false, _observations,
+                address,
+                request,
+                MemoryAccessKind::Store,
+                plan.and_then(|plan| plan.units().next()),
+                false,
+                _observations,
             )?
         };
         #[cfg(feature = "arm64-guest")]
-        let address = backing.as_ref().map_or(address, |admission| &admission.backing);
+        let address = backing
+            .as_ref()
+            .map_or(address, |admission| &admission.backing);
         let space = AddressSpaceKey::from_space(request.address_space)?;
         let byte_count = usize::from(request.data_width_bits / 8);
         let keys = memory_keys(space, address, byte_count)?;
@@ -1995,7 +2120,10 @@ impl MemoryEnvironment for ConcreteEnvironment {
             && request.address_space == AddrSpace::Data
             && address.bits() == 64
         {
-            self.notify_arm64_external_exclusive_write(address.low_u64(), request.data_width_bits / 8);
+            self.notify_arm64_external_exclusive_write(
+                address.low_u64(),
+                request.data_width_bits / 8,
+            );
         }
         #[cfg(feature = "arm64-guest")]
         if let Some(admission) = backing {
@@ -2019,7 +2147,10 @@ impl MemoryEnvironment for ConcreteEnvironment {
     ) -> Result<(), EnvironmentError> {
         #[cfg(feature = "arm64-guest")]
         if let Some((address, request)) = super::aarch64_memory::unprivileged_backing(
-            address, request, MemoryAccessKind::Store, self.arm64_services.ordered_simd_memory(),
+            address,
+            request,
+            MemoryAccessKind::Store,
+            self.arm64_services.ordered_simd_memory(),
         )? {
             return self.probe_store_memory(&address, &request);
         }
@@ -2038,18 +2169,27 @@ impl MemoryEnvironment for ConcreteEnvironment {
             if let Some(plan) = plan.filter(|plan| plan.is_split()) {
                 for unit in plan.units() {
                     self.admit_arm64_asimd_byte(
-                        request, MemoryAccessKind::Store, unit, &mut MemoryObservations::default(),
+                        request,
+                        MemoryAccessKind::Store,
+                        unit,
+                        &mut MemoryObservations::default(),
                     )?;
                 }
                 return Ok(());
             }
             self.admit_arm64_asimd_access(
-                address, request, MemoryAccessKind::Store,
-                plan.and_then(|plan| plan.units().next()), false, &mut MemoryObservations::default(),
+                address,
+                request,
+                MemoryAccessKind::Store,
+                plan.and_then(|plan| plan.units().next()),
+                false,
+                &mut MemoryObservations::default(),
             )?
         };
         #[cfg(feature = "arm64-guest")]
-        let address = backing.as_ref().map_or(address, |admission| &admission.backing);
+        let address = backing
+            .as_ref()
+            .map_or(address, |admission| &admission.backing);
         let space = AddressSpaceKey::from_space(request.address_space)?;
         memory_keys(space, address, usize::from(request.data_width_bits / 8)).map(|_| ())
     }
@@ -2075,7 +2215,9 @@ impl ConcreteEnvironment {
         let space = AddressSpaceKey::from_space(request.address_space)?;
         let byte_count = usize::from(request.data_width_bits / 8);
         let keys = memory_keys(space, address, byte_count)?;
-        let bytes = keys.iter().map(|key| self.memory.get(key).copied())
+        let bytes = keys
+            .iter()
+            .map(|key| self.memory.get(key).copied())
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| {
                 EnvironmentError::unsupported("memory read", "exact byte cell is uninitialized")
@@ -2105,8 +2247,8 @@ impl ConcreteEnvironment {
         level: super::aarch64_walk::Stage1AccessLevel,
         observations: &mut MemoryObservations,
     ) -> Result<BitVector, EnvironmentError> {
-        use architectura_core::{FaultClass, FaultKind, FaultTrigger};
         use super::aarch64_walk::{Stage1Access, Stage1Fault, Stage1WalkError};
+        use architectura_core::{FaultClass, FaultKind, FaultTrigger};
 
         validate_concrete_memory_request(request, self.sequential_atomic_accesses)?;
         validate_concrete_address(address, request)?;
@@ -2165,7 +2307,9 @@ impl ConcreteEnvironment {
         request: &MemoryAccessRequest,
         access: MemoryAccessKind,
     ) -> Result<Option<crate::arm64::pair_memory::PairMemoryPlan>, EnvironmentError> {
-        use crate::arm64::pair_memory::{PairMemoryError, PairMemoryPolicy, GPR_ORDERED, LSCP_PAIR, SIMD_ORDERED};
+        use crate::arm64::pair_memory::{
+            PairMemoryError, PairMemoryPolicy, GPR_ORDERED, LSCP_PAIR, SIMD_ORDERED,
+        };
         use architectura_core::MemoryOrdering;
         let Atomicity::GuestDefined {
             policy,
@@ -2185,20 +2329,30 @@ impl ConcreteEnvironment {
         #[cfg(not(feature = "arm64-guest"))]
         let pair_endian = request.endian == MemoryEndian::Little;
         let compatible = match policy {
-            GPR_ORDERED => matches!(request.endian, MemoryEndian::Little | MemoryEndian::Big)
-                && matches!(
-                    (access, request.ordering),
-                    (MemoryAccessKind::Load, MemoryOrdering::Acquire | MemoryOrdering::AcquirePerLocation | MemoryOrdering::AcquireLimitedRegion)
-                    | (MemoryAccessKind::Store, MemoryOrdering::Release | MemoryOrdering::ReleaseLimitedRegion)
-                ),
+            GPR_ORDERED => {
+                matches!(request.endian, MemoryEndian::Little | MemoryEndian::Big)
+                    && matches!(
+                        (access, request.ordering),
+                        (
+                            MemoryAccessKind::Load,
+                            MemoryOrdering::Acquire
+                                | MemoryOrdering::AcquirePerLocation
+                                | MemoryOrdering::AcquireLimitedRegion
+                        ) | (
+                            MemoryAccessKind::Store,
+                            MemoryOrdering::Release | MemoryOrdering::ReleaseLimitedRegion
+                        )
+                    )
+            }
             LSCP_PAIR | SIMD_ORDERED => {
                 matches!(request.endian, MemoryEndian::Little | MemoryEndian::Big)
                     && match (access, request.ordering) {
                         (MemoryAccessKind::Load, MemoryOrdering::AcquirePerLocation)
                         | (MemoryAccessKind::Store, MemoryOrdering::Release) => true,
-                        (MemoryAccessKind::Load, MemoryOrdering::Acquire | MemoryOrdering::Relaxed) => {
-                            policy == LSCP_PAIR
-                        }
+                        (
+                            MemoryAccessKind::Load,
+                            MemoryOrdering::Acquire | MemoryOrdering::Relaxed,
+                        ) => policy == LSCP_PAIR,
                         _ => false,
                     }
             }
@@ -2246,10 +2400,19 @@ impl ConcreteEnvironment {
         request: &MemoryAccessRequest,
         kind: MemoryAccessKind,
     ) -> Result<super::aarch64_memory::UnprivilegedMemoryPolicy, EnvironmentError> {
-        use architectura_core::{AtomicAccess, AtomicDomain, AtomicScope, AtomicUnit, MemoryAccessClass, MemoryOrdering, MemoryPrivilegePolicy};
+        use architectura_core::{
+            AtomicAccess, AtomicDomain, AtomicScope, AtomicUnit, MemoryAccessClass, MemoryOrdering,
+            MemoryPrivilegePolicy,
+        };
         let (reservation, ordered) = match kind {
-            MemoryAccessKind::Load => (ReservationAction::Establish(ReservationId(0)), MemoryOrdering::Acquire),
-            MemoryAccessKind::Store => (ReservationAction::TestAndClear(ReservationId(0)), MemoryOrdering::Release),
+            MemoryAccessKind::Load => (
+                ReservationAction::Establish(ReservationId(0)),
+                MemoryOrdering::Acquire,
+            ),
+            MemoryAccessKind::Store => (
+                ReservationAction::TestAndClear(ReservationId(0)),
+                MemoryOrdering::Release,
+            ),
         };
         if !matches!(request.data_width_bits, 32 | 64)
             || request.address_space != AddrSpace::Data
@@ -2258,17 +2421,28 @@ impl ConcreteEnvironment {
             || request.address_width_bits != 64
             || request.reservation != reservation
             || !(request.ordering == MemoryOrdering::Relaxed || request.ordering == ordered)
-            || request.atomicity != Atomicity::Atomic(AtomicAccess::single(AtomicUnit::Access, AtomicScope::System, AtomicDomain::FullSystem))
+            || request.atomicity
+                != Atomicity::Atomic(AtomicAccess::single(
+                    AtomicUnit::Access,
+                    AtomicScope::System,
+                    AtomicDomain::FullSystem,
+                ))
             || !matches!(request.transfer_mask, TransferMask::All)
             || !matches!(request.addressable_unit, AddressableUnitWidth::Bits(8))
             || !matches!(request.endian, MemoryEndian::Little | MemoryEndian::Big)
         {
-            return Err(EnvironmentError::failure("AArch64 unprivileged exclusive transfer", "incorrect request"));
+            return Err(EnvironmentError::failure(
+                "AArch64 unprivileged exclusive transfer",
+                "incorrect request",
+            ));
         }
         validate_concrete_address(address, request)?;
-        self.arm64_services.unprivileged.ok_or_else(|| EnvironmentError::unsupported(
-            "AArch64 unprivileged exclusive transfer", "missing Normal memory permission adapter",
-        ))
+        self.arm64_services.unprivileged.ok_or_else(|| {
+            EnvironmentError::unsupported(
+                "AArch64 unprivileged exclusive transfer",
+                "missing Normal memory permission adapter",
+            )
+        })
     }
 
     fn flat_exclusive_backing(request: &MemoryAccessRequest) -> MemoryAccessRequest {
@@ -2287,9 +2461,18 @@ impl ConcreteEnvironment {
         kind: MemoryAccessKind,
     ) -> Result<BitVector, EnvironmentError> {
         super::aarch64_memory::check_unprivileged_atomic_alignment(
-            self.arm64_pair_memory, permission, address, request.data_width_bits, kind,
+            self.arm64_pair_memory,
+            permission,
+            address,
+            request.data_width_bits,
+            kind,
         )?;
-        super::aarch64_memory::translate_unprivileged(permission, address, request.data_width_bits, kind)
+        super::aarch64_memory::translate_unprivileged(
+            permission,
+            address,
+            request.data_width_bits,
+            kind,
+        )
     }
 
     fn unprivileged_pair_policy(
@@ -2561,7 +2744,12 @@ impl OpaqueEnvironment for ConcreteEnvironment {
             if effect.commit_status && effect.mask != 0 {
                 let register = crate::arm64::regmap::REG_FPSR;
                 let previous = Some(self.registers.get(&(register.id, 32)).cloned().ok_or_else(
-                    || EnvironmentError::unsupported("AArch64 FPSR", "uninitialized status register"),
+                    || {
+                        EnvironmentError::unsupported(
+                            "AArch64 FPSR",
+                            "uninitialized status register",
+                        )
+                    },
                 )?);
                 let value = BitVector::from_u64(
                     previous.as_ref().unwrap().low_u64() | u64::from(effect.mask),
@@ -2583,7 +2771,9 @@ impl OpaqueEnvironment for ConcreteEnvironment {
             }
             let outputs = match invocation.descriptor.outputs.as_slice() {
                 [] => Vec::new(),
-                [out] if out.bits == 32 => vec![BitVector::from_u64(effect.mask.into(), 32).unwrap()],
+                [out] if out.bits == 32 => {
+                    vec![BitVector::from_u64(effect.mask.into(), 32).unwrap()]
+                }
                 _ => {
                     return Err(EnvironmentError::unsupported(
                         "AArch64 FP effects",

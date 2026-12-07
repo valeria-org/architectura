@@ -117,9 +117,7 @@ fn state() -> (ConcreteEnvironment, Vec<(RegisterDesc, BitVector)>) {
 fn ignored_udf_immediates_preserve_all_modeled_state_through_live_authored_and_rtl_paths() {
     // The source arena is kept for this test's lifetime so its borrowed program
     // can use the static VM entry point; no product allocation is leaked.
-    let unit = Box::leak(Box::new(
-        system_barriers::compile(),
-    ));
+    let unit = Box::leak(Box::new(system_barriers::compile()));
     let authored = unit
         .programs
         .iter()

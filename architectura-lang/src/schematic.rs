@@ -2183,13 +2183,22 @@ impl Printer<'_> {
                     &note,
                 );
             }
-            M::StoreExclCond { dst, addr, src, cond, w, event } => {
+            M::StoreExclCond {
+                dst,
+                addr,
+                src,
+                cond,
+                w,
+                event,
+            } => {
                 let ty = imm(w, 0);
                 let address = self.use_slot(*addr, 0);
                 let value = self.use_slot(*src, 0);
                 let predicate = self.use_slot(*cond, 0);
                 self.effect_value(
-                    *dst, depth, &ty,
+                    *dst,
+                    depth,
+                    &ty,
                     format!("store.excl mem[{address}] <- {value} when {predicate}"),
                     &atomic_note(event),
                 );
@@ -2791,7 +2800,13 @@ fn extra_shape(op: &MicroOpRef<'_>) -> Option<(Vec<Slot>, Vec<Slot>)> {
         M::AtomicRmw { dst, addr, val, .. } => (vec![*addr, *val], vec![*dst]),
         M::LoadExcl { dst, addr, .. } => (vec![*addr], vec![*dst]),
         M::StoreExcl { dst, addr, src, .. } => (vec![*addr, *src], vec![*dst]),
-        M::StoreExclCond { dst, addr, src, cond, .. } => (vec![*addr, *src, *cond], vec![*dst]),
+        M::StoreExclCond {
+            dst,
+            addr,
+            src,
+            cond,
+            ..
+        } => (vec![*addr, *src, *cond], vec![*dst]),
         M::AtomicCmpxchg {
             old,
             ok,

@@ -7,10 +7,19 @@ pub(crate) fn structured_writeback_operands(
 ) -> Option<[OperandView; 2]> {
     if !matches!(
         entry,
-        "LD1" | "LD2" | "LD3" | "LD4" | "LD1R" | "LD2R" | "LD3R" | "LD4R"
-            | "ST1" | "ST2" | "ST3" | "ST4"
-    )
-        || !matches!(insn.operand_count(), 2 | 3)
+        "LD1"
+            | "LD2"
+            | "LD3"
+            | "LD4"
+            | "LD1R"
+            | "LD2R"
+            | "LD3R"
+            | "LD4R"
+            | "ST1"
+            | "ST2"
+            | "ST3"
+            | "ST4"
+    ) || !matches!(insn.operand_count(), 2 | 3)
     {
         return None;
     }

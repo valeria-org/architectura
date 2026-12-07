@@ -4716,9 +4716,11 @@ mod vm_tests {
             })
             .collect();
         // A VEX gather publishes its initial restart mask before any lane can fault.
-        let mut commits = rec.actions.iter().enumerate().filter_map(|(i, action)| {
-            matches!(action, SemanticAction::Commit).then_some(i)
-        });
+        let mut commits = rec
+            .actions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, action)| matches!(action, SemanticAction::Commit).then_some(i));
         let initial_commit = commits.next().expect("initial restart-mask checkpoint");
         assert!(initial_commit < loads[0]);
         assert!(rec.actions[..initial_commit].iter().any(|action| {

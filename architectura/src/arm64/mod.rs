@@ -44,10 +44,10 @@ mod lse_pair;
 pub mod manifest;
 mod memory_pair_extra;
 pub mod mops;
-pub mod native_fp;
 mod mte_memory;
-pub(crate) mod ordinary_memory;
+pub mod native_fp;
 pub mod ordering;
+pub(crate) mod ordinary_memory;
 pub mod pair_memory;
 mod pauth;
 mod pointer;
@@ -97,24 +97,23 @@ mod system_extra;
 pub mod table;
 pub mod tindex;
 pub mod tlbi;
-pub mod unprivileged;
 #[cfg(all(test, feature = "arm64"))]
 mod undefined_tests;
+pub mod unprivileged;
 #[cfg(all(test, feature = "arm64"))]
 mod valid_rtl_tests;
 pub mod vector_lookup;
 pub mod vector_state;
 
 pub use manifest::{
-    profile_of, A64, ARM64_ARCHITECTURE_PROFILES, ARM64_FEATURE_CFLT, ARM64_FEATURE_CPA, ARM64_FEATURE_FLAGM,
-    ARM64_FEATURE_FLAGM2, ARM64_FEATURE_HINTE, ARM64_FEATURE_LRCPC, ARM64_FEATURE_LRCPC2,
-    ARM64_FEATURE_LRCPC3, ARM64_FEATURE_LSC64B, ARM64_FEATURE_LSCP, ARM64_FEATURE_PAUTH_LR,
-    ARM64_FEATURE_PCDPHINT, ARM64_FEATURE_SVE_LRCPC, ARM64_FEATURE_XS, ARM64_MANIFEST,
-    ARM64_PROFILE_BASE, ARM64_PROFILE_BF16,
-    ARM64_PROFILE_COMPLEX, ARM64_PROFILE_CRYPTO, ARM64_PROFILE_DOT_PRODUCT,
-    ARM64_PROFILE_FIXED_WIDTH_SIMD, ARM64_PROFILE_FP16, ARM64_PROFILE_FP8, ARM64_PROFILE_LSE,
-    ARM64_PROFILE_OTHER_EXTENSION, ARM64_PROFILE_SME, ARM64_PROFILE_SVE,
-    ARM64_PROFILE_UNKNOWN_EXTENSION,
+    profile_of, A64, ARM64_ARCHITECTURE_PROFILES, ARM64_FEATURE_CFLT, ARM64_FEATURE_CPA,
+    ARM64_FEATURE_FLAGM, ARM64_FEATURE_FLAGM2, ARM64_FEATURE_HINTE, ARM64_FEATURE_LRCPC,
+    ARM64_FEATURE_LRCPC2, ARM64_FEATURE_LRCPC3, ARM64_FEATURE_LSC64B, ARM64_FEATURE_LSCP,
+    ARM64_FEATURE_PAUTH_LR, ARM64_FEATURE_PCDPHINT, ARM64_FEATURE_SVE_LRCPC, ARM64_FEATURE_XS,
+    ARM64_MANIFEST, ARM64_PROFILE_BASE, ARM64_PROFILE_BF16, ARM64_PROFILE_COMPLEX,
+    ARM64_PROFILE_CRYPTO, ARM64_PROFILE_DOT_PRODUCT, ARM64_PROFILE_FIXED_WIDTH_SIMD,
+    ARM64_PROFILE_FP16, ARM64_PROFILE_FP8, ARM64_PROFILE_LSE, ARM64_PROFILE_OTHER_EXTENSION,
+    ARM64_PROFILE_SME, ARM64_PROFILE_SVE, ARM64_PROFILE_UNKNOWN_EXTENSION,
 };
 pub use pointer::{CpaLevel, CpaPolicy};
 pub use table::ARM64_SEMANTICS;
@@ -161,7 +160,11 @@ pub fn lift_with_limits<E: IrEmitter>(
     }
     if let Some((access, word)) = limited_order::instruction_for(entry.mnemonic, &insn) {
         insn.append_program_operands(ctx.arch, &ctx.profile, &[word], limits)?;
-        let program = if access.read { &programs::MRS_lor } else { &programs::MSR_lor };
+        let program = if access.read {
+            &programs::MRS_lor
+        } else {
+            &programs::MSR_lor
+        };
         return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
     }
     if let Some(address) = ordinary_memory::address_operands(entry.mnemonic, &insn) {
@@ -177,7 +180,10 @@ pub fn lift_with_limits<E: IrEmitter>(
     // A caller can supply a register file for a guest with only AdvSIMD
     // storage. The overlap hook uses a Z register and is only applicable
     // when the declared file carries that backing state.
-    let vector_overlap = ctx.arch.register_file.bank_of(regmap::scalable_vector(0).id)
+    let vector_overlap = ctx
+        .arch
+        .register_file
+        .bank_of(regmap::scalable_vector(0).id)
         .is_some_and(|bank| bank.widths.contains(&sve::MAX_VL_BITS));
     #[cfg(feature = "arm64")]
     if let Some(program) = scalable::program_for_view(&insn, vector_overlap) {
@@ -191,8 +197,7 @@ pub fn lift_with_limits<E: IrEmitter>(
             limits,
         );
     }
-    if vector_overlap && let Some(program) = vector_state::program_for_view(&insn, entry)
-    {
+    if vector_overlap && let Some(program) = vector_state::program_for_view(&insn, entry) {
         let mut vector_entry = *entry;
         vector_entry.fidelity = sve_integer::program_fidelity(program);
         return architectura_core::run_program_with_limits(
@@ -1635,7 +1640,10 @@ mod farm64_tests {
                         );
                         assert_eq!(
                             request.atomicity,
-                            Atomicity::GuestDefined { policy: super::pair_memory::GPR_ORDERED, group: None }
+                            Atomicity::GuestDefined {
+                                policy: super::pair_memory::GPR_ORDERED,
+                                group: None
+                            }
                         );
                         assert_eq!(request.reservation, ReservationAction::None);
                         assert_eq!(
@@ -1685,7 +1693,10 @@ mod farm64_tests {
             .iter()
             .filter_map(|action| match action {
                 SemanticAction::WriteReg { reg, value, .. }
-                    if reg.id.cid == base && reg.bits == 64 => Some(value),
+                    if reg.id.cid == base && reg.bits == 64 =>
+                {
+                    Some(value)
+                }
                 _ => None,
             })
             .collect();
@@ -2349,10 +2360,13 @@ mod farm64_tests {
                             MemoryOrdering::AcquireLimitedRegion
                         }
                     );
-                    assert_eq!(requests[0].atomicity, Atomicity::GuestDefined {
-                        policy: super::pair_memory::GPR_ORDERED,
-                        group: None,
-                    });
+                    assert_eq!(
+                        requests[0].atomicity,
+                        Atomicity::GuestDefined {
+                            policy: super::pair_memory::GPR_ORDERED,
+                            group: None,
+                        }
+                    );
                     let (_, fragment) = lift_word_ir(word);
                     fragment.validate().unwrap();
                 }

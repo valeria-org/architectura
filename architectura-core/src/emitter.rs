@@ -1085,7 +1085,9 @@ pub trait IrEmitter {
     }
 
     /// Admit unprivileged exclusive transfers and their reservation effects.
-    fn preflight_unprivileged_exclusive_contract(&self) -> Result<(), crate::BackendCapabilityError> {
+    fn preflight_unprivileged_exclusive_contract(
+        &self,
+    ) -> Result<(), crate::BackendCapabilityError> {
         self.preflight_atomic_contract()
     }
 

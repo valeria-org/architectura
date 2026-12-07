@@ -131,7 +131,7 @@ fn lane(
     if stage == 7 {
         guest_features &= !features(&["AdvSIMD"]);
     }
-    let permitted = 4 * u8::from(stage != 1) | 8 * u8::from(stage == 4);
+    let permitted = (4 * u8::from(stage != 1)) | (8 * u8::from(stage == 4));
     let access_trap = FaultKind::new(
         "probe.simd.access",
         FaultTrigger::Privileged,

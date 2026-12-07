@@ -239,7 +239,8 @@ fn observe(
             Bindings::configured(
                 128,
                 128,
-                u64::from(mode != 4) * feature("LSUI") | u64::from(mode != 8) * feature("AdvSIMD"),
+                (u64::from(mode != 4) * feature("LSUI"))
+                    | (u64::from(mode != 8) * feature("AdvSIMD")),
                 if mode == 5 { 0 } else { 4 },
                 Some(FP_TRAP),
             )

@@ -93,8 +93,8 @@ use architectura_core::{
     SegmentationModel,
 };
 use iced_x86::{
-    Code, CpuidFeature, Decoder, Encoder, EncodingKind, FlowControl, Instruction,
-    MemoryOperand, Mnemonic, OpCodeOperandKind, OpKind, Register, RflagsBits,
+    Code, CpuidFeature, Decoder, Encoder, EncodingKind, FlowControl, Instruction, MemoryOperand,
+    Mnemonic, OpCodeOperandKind, OpKind, Register, RflagsBits,
 };
 
 const MXCSR_MASKED: u32 = 0x1F80;
@@ -1846,7 +1846,7 @@ impl HostEnv {
                 // x86 addressable units are bytes.
                 _ => u64::from(boundary),
             };
-            if bytes > 1 && start % bytes != 0 {
+            if bytes > 1 && !start.is_multiple_of(bytes) {
                 return Err(EnvironmentError::architectural_memory_fault(
                     MISALIGNED_FAULT,
                     access,

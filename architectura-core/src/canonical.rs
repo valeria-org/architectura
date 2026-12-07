@@ -3111,8 +3111,24 @@ impl CanonicalEncode for crate::MicroOpRef<'_> {
                 w,
                 event,
             } => canonical_fields!(encoder, "store-exclusive", dst, addr, src, w, event),
-            M::StoreExclCond { dst, addr, src, cond, w, event } => {
-                canonical_fields!(encoder, "guarded-store-exclusive", dst, addr, src, cond, w, event)
+            M::StoreExclCond {
+                dst,
+                addr,
+                src,
+                cond,
+                w,
+                event,
+            } => {
+                canonical_fields!(
+                    encoder,
+                    "guarded-store-exclusive",
+                    dst,
+                    addr,
+                    src,
+                    cond,
+                    w,
+                    event
+                )
             }
             M::AtomicCmpxchg {
                 old,

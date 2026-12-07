@@ -152,7 +152,10 @@ fn yield_preserves_the_architectural_effects_of_the_preserved_row() {
 
         let (lifted, lifted_environment) = execute(word, true);
         let (legacy, legacy_environment) = execute(word, false);
-        assert_eq!(lifted.outcome.state_delta, legacy.outcome.state_delta, "{mnemonic}");
+        assert_eq!(
+            lifted.outcome.state_delta, legacy.outcome.state_delta,
+            "{mnemonic}"
+        );
         assert_eq!(
             format!("{:?}", lifted.completion),
             format!("{:?}", legacy.completion),
