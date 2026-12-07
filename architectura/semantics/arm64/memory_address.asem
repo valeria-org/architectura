@@ -45,7 +45,17 @@ fragment prepare_single(enabled: value) -> (address, updated) {
     }
 }
 
-fragment commit_single(enabled: value, updated: value) -> () {
+// An ordinary writeback happens after a successful transfer. Only a
+// constrained overlap can suppress the commit after reaching this point.
+fragment commit_single(updated: value) -> () {
+    static if operand_count >= 5 {
+        write decoded operand 4 <- updated : bits<64> parent bits<64> preserve;
+    } else {
+        writeback operand 1;
+    }
+}
+
+fragment commit_single_cond(enabled: value, updated: value) -> () {
     static if operand_count >= 5 {
         when enabled { write decoded operand 4 <- updated : bits<64> parent bits<64> preserve; }
     } else {

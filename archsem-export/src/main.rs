@@ -4942,7 +4942,9 @@ mod tests {
                 // form ordinals. All earlier representative keys remain present.
                 "378b8055cd4d5912",
                 "326de242fc3cb16d",
-                "7402eb12580eb6d2",
+                // Ordinary writeback no longer requires guarded-register support.
+                // Only the definitions of 35 ordered and RCpc transfer records change.
+                "b07eecd4f13f84c2",
             ),
         ];
         for (
