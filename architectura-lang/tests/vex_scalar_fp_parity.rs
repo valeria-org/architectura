@@ -6,8 +6,7 @@
 
 use std::path::PathBuf;
 
-use architectura_core::display_sem_program;
-use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
+use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef};
 use architectura_core::{BinOp, CmpOp, FpCmp, FpOp, FpUnOp, RoundSrc};
 
 mod common;
@@ -201,7 +200,7 @@ fn rounding_split(
     }
 }
 
-fn expected_binary(op: FpOp, elem_bits: i64) -> String {
+fn expected_binary(op: FpOp, elem_bits: i64) -> architectura_core::SemProgram {
     let (mut ops, scalar) = head(elem_bits, true);
     ops.push(rounding_split(|status, round| MicroOpRef::FpBinOpEx {
         dst: 11,
@@ -213,13 +212,13 @@ fn expected_binary(op: FpOp, elem_bits: i64) -> String {
         round,
     }));
     ops.extend(tail(11, 12, elem_bits));
-    format!("{}", display_sem_program(&SemProgramRef::new(27, &ops)))
+    crate::x86_parity::handwritten(27, &ops)
 }
 
 /// x86 MIN/MAX select an operand: the MXCSR.DAZ flush of both lanes (prelude
 /// at 11..16, scratch 17..20, each lane flushed in place), the quiet compare,
 /// the `uno` compare that supplies IE for a QNaN operand, and the select.
-fn expected_minmax(pred: FpCmp, elem_bits: i64) -> String {
+fn expected_minmax(pred: FpCmp, elem_bits: i64) -> architectura_core::SemProgram {
     let (mut ops, scalar) = head(elem_bits, true);
     ops.extend(daz_prelude(11, elem_bits));
     ops.extend(daz_flush_at(7, 11, 17, elem_bits));
@@ -261,10 +260,10 @@ fn expected_minmax(pred: FpCmp, elem_bits: i64) -> String {
         },
     ]);
     ops.extend(tail(26, 27, elem_bits));
-    format!("{}", display_sem_program(&SemProgramRef::new(42, &ops)))
+    crate::x86_parity::handwritten(42, &ops)
 }
 
-fn expected_sqrt(elem_bits: i64) -> String {
+fn expected_sqrt(elem_bits: i64) -> architectura_core::SemProgram {
     let (mut ops, scalar) = head(elem_bits, false);
     ops.push(rounding_split(|status, round| MicroOpRef::FpUnaryEx {
         dst: 10,
@@ -275,7 +274,7 @@ fn expected_sqrt(elem_bits: i64) -> String {
         round,
     }));
     ops.extend(tail(10, 11, elem_bits));
-    format!("{}", display_sem_program(&SemProgramRef::new(26, &ops)))
+    crate::x86_parity::handwritten(26, &ops)
 }
 
 #[test]
@@ -300,7 +299,7 @@ fn generated_module_is_reproducible() {
 }
 
 #[test]
-fn all_routes_match_the_handwritten_stream() {
+fn decoded_results_match_the_handwritten_programs() {
     let root = repo_root();
     let source =
         std::fs::read_to_string(root.join("architectura/semantics/x86/vex_scalar_fp.asem"))
@@ -338,19 +337,7 @@ fn all_routes_match_the_handwritten_stream() {
             .unwrap_or_else(|| panic!("{route} present"));
         // MIN/MAX add the MXCSR.DAZ flush of both sources; SQRT has no first
         // source lane to extract.
-        let slots = if route.starts_with("VMIN") || route.starts_with("VMAX") {
-            42
-        } else if route.starts_with("VSQRT") {
-            26
-        } else {
-            27
-        };
-        assert_eq!(program.program.slot_count(), slots, "{route} slot count");
-        assert_eq!(
-            format!("{}", display_sem_program(&program.program.as_program())),
-            expected,
-            "{route}"
-        );
+        crate::x86_parity::compare(route, program.program.clone().leak_static(), &expected);
     }
     assert_eq!(unit.programs.len(), 14);
 }

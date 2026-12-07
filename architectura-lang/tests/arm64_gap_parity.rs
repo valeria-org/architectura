@@ -12,8 +12,8 @@ use architectura::reference::{
     ReferenceProgramInput, RegisterEnvironment,
 };
 use architectura_core::{
-    AddrSpace, BinaryMode, ChoiceContext, ChoiceSpec, FpOp, FpUnOp, InsnView, MemoryAccessRequest,
-    NoState, RegisterDesc, RegisterWritePolicy, SemEntry, SemProgram,
+    AddrSpace, BinaryMode, ChoiceContext, ChoiceSpec, InsnView, MemoryAccessRequest, NoState,
+    RegisterDesc, RegisterWritePolicy, SemEntry, SemProgram,
 };
 
 struct GapEnvironment(ConcreteEnvironment);
@@ -32,6 +32,12 @@ impl RegisterEnvironment for GapEnvironment {
     }
 }
 impl MemoryEnvironment for GapEnvironment {
+    fn preflight_guest_atomicity(
+        &self,
+        policy: architectura_core::GuestAtomicityPolicy,
+    ) -> Result<(), EnvironmentError> {
+        self.0.preflight_guest_atomicity(policy)
+    }
     fn load_memory(
         &mut self,
         address: &BitVector,
@@ -94,23 +100,47 @@ impl ChoiceEnvironment for GapEnvironment {
     }
 }
 impl OpaqueEnvironment for GapEnvironment {
+    fn opaque_effect_bound(
+        &self,
+        invocation: OpaqueInvocation<'_>,
+    ) -> Result<Option<usize>, EnvironmentError> {
+        self.0.opaque_effect_bound(invocation)
+    }
+    fn opaque_memory_trace_bound(&self, invocation: OpaqueInvocation<'_>) -> Option<usize> {
+        self.0.opaque_memory_trace_bound(invocation)
+    }
+    fn invoke_opaque_observed(
+        &mut self,
+        invocation: OpaqueInvocation<'_>,
+    ) -> Result<architectura::reference::ObservedOpaqueResult, EnvironmentError> {
+        // Fixed-point conversions take an implementation-supplied primitive.
+        // Its deterministic test result also detects swapped inputs or widths.
+        if invocation.descriptor.identity.name.ends_with(".fixed") {
+            return Ok(architectura::reference::OpaqueResult {
+                outputs: self.invoke_opaque(invocation)?,
+                effects: None,
+                fault: None,
+            }
+            .into());
+        }
+        self.0.invoke_opaque_observed(invocation)
+    }
     fn invoke_opaque(
         &mut self,
         invocation: OpaqueInvocation<'_>,
     ) -> Result<Vec<BitVector>, EnvironmentError> {
-        // The only opaque operations these sources perform carry the FP
-        // status boundary: an FPCR read, an FPSR clobber, unknown faults. The
-        // `*.effects` descriptors (`aarch64.fnmul.effects`, the
-        // `fp_convert.asem` family's `aarch64.fcvt*.effects`, …) produce no
-        // value. The `fp_convert.asem` fixed-point (`#fbits`) primitives
-        // (`aarch64.{scvtf,ucvtf,fcvtzs,fcvtzu}.fixed`) also produce the one
-        // converted value; this gate compares the authored source with the
-        // live route on the same inputs, so it answers them with a fixed
-        // function of the arguments, identical for both runs. Any other
-        // descriptor shape fails here rather than being silently answered.
         let name = invocation.descriptor.identity.name.as_str();
-        assert!(name.starts_with("aarch64."), "{name}");
-        let outputs = if name.ends_with(".fixed") {
+        assert!(
+            matches!(
+                name,
+                "aarch64.fcvtzs.fixed"
+                    | "aarch64.fcvtzu.fixed"
+                    | "aarch64.scvtf.fixed"
+                    | "aarch64.ucvtf.fixed"
+            ),
+            "{name}"
+        );
+        let outputs = {
             let [output] = invocation.descriptor.outputs.as_slice() else {
                 panic!("{name}: {:?}", invocation.descriptor.outputs);
             };
@@ -123,13 +153,6 @@ impl OpaqueEnvironment for GapEnvironment {
                 .unwrap()
                 .truncate(output.bits)
                 .unwrap()]
-        } else {
-            assert!(
-                name.ends_with(".effects") && invocation.descriptor.outputs.is_empty(),
-                "{name}: {:?}",
-                invocation.descriptor.outputs
-            );
-            vec![]
         };
         assert_eq!(invocation.descriptor.registers.len(), 2, "{name}");
         for (register, effect) in [
@@ -158,133 +181,21 @@ impl OpaqueEnvironment for GapEnvironment {
         Ok(outputs)
     }
 }
-impl GapEnvironment {
-    fn fpcr(&self) -> u32 {
-        self.0.register(regmap::REG_FPCR).unwrap().low_u64() as u32
-    }
-}
 impl FloatingPointEnvironment for GapEnvironment {
+    fn begin_fp_instruction(&mut self) {
+        self.0.begin_fp_instruction();
+    }
+    fn evaluate_fp_with_status(
+        &mut self,
+        request: &FloatingPointRequest,
+    ) -> Result<(BitVector, u32), EnvironmentError> {
+        self.0.evaluate_fp_with_status(request)
+    }
     fn evaluate_fp(
         &mut self,
         request: &FloatingPointRequest,
     ) -> Result<BitVector, EnvironmentError> {
-        let bits = request.output_bits();
-        let result = match request {
-            FloatingPointRequest::Convert {
-                value,
-                from_bits: 64,
-                to_bits: 32,
-                round: architectura_core::RoundMode::Odd,
-                ..
-            } => {
-                let input = f64::from_bits(value.low_u64());
-                let nearest = input as f32;
-                let result = if input.is_finite() && f64::from(nearest) != input {
-                    let magnitude = nearest.to_bits() & 0x7fff_ffff;
-                    let truncated = magnitude - u32::from(f64::from(nearest).abs() > input.abs());
-                    (nearest.to_bits() & 0x8000_0000) | truncated | 1
-                } else {
-                    nearest.to_bits()
-                };
-                u64::from(result)
-            }
-            // fp_convert.asem's FCVTL/FCVTN and the integer conversions: the
-            // shared IEEE model, so the live and authored programs see one
-            // deterministic oracle.
-            FloatingPointRequest::Convert {
-                value,
-                from_bits,
-                to_bits,
-                round,
-            } => {
-                architectura::arm64::fp_values::ieee_convert(
-                    *from_bits,
-                    *to_bits,
-                    self.fpcr(),
-                    *round,
-                    value.low_u64(),
-                )
-                .unwrap()
-                .0
-            }
-            FloatingPointRequest::ToInteger {
-                value,
-                to_bits,
-                signed,
-                round,
-            } => {
-                architectura::arm64::fp_values::ieee_to_integer(
-                    value.bits(),
-                    *to_bits,
-                    *signed,
-                    self.fpcr(),
-                    *round,
-                    value.low_u64(),
-                )
-                .unwrap()
-                .0
-            }
-            FloatingPointRequest::FromInteger {
-                value,
-                to_bits,
-                signed,
-                round,
-                ..
-            } => {
-                architectura::arm64::fp_values::ieee_from_integer(
-                    value.bits(),
-                    *to_bits,
-                    *signed,
-                    self.fpcr(),
-                    *round,
-                    value.low_u64(),
-                )
-                .unwrap()
-                .0
-            }
-            FloatingPointRequest::Binary {
-                op: FpOp::Mul,
-                left,
-                right,
-                bits: 16,
-                round,
-            } => {
-                architectura::arm64::fp_values::ieee_binary(
-                    FpOp::Mul,
-                    16,
-                    self.fpcr(),
-                    *round,
-                    left.low_u64(),
-                    right.low_u64(),
-                )
-                .unwrap()
-                .0
-            }
-            FloatingPointRequest::Binary {
-                op: FpOp::Mul,
-                left,
-                right,
-                bits: 32,
-                ..
-            } => u64::from(
-                (f32::from_bits(left.low_u64() as u32) * f32::from_bits(right.low_u64() as u32))
-                    .to_bits(),
-            ),
-            FloatingPointRequest::Binary {
-                op: FpOp::Mul,
-                left,
-                right,
-                bits: 64,
-                ..
-            } => (f64::from_bits(left.low_u64()) * f64::from_bits(right.low_u64())).to_bits(),
-            FloatingPointRequest::Unary {
-                op: FpUnOp::Neg,
-                value,
-                ..
-            } => value.low_u64() ^ (1 << (bits - 1)),
-            _ => panic!("unexpected FP request in gap parity: {request:?}"),
-        };
-        Ok(BitVector::from_u64(result, bits).unwrap())
+        self.0.evaluate_fp(request)
     }
 }
 
@@ -294,7 +205,22 @@ fn execute(
     entry: &SemEntry,
     fpcr: u64,
 ) -> ReferenceExecution {
-    let mut environment = ConcreteEnvironment::new().with_sequential_atomic_accesses();
+    use architectura::arm64::{
+        guest::{Bindings, FEATURE_NAMES},
+        pair_memory::{PairMemoryPolicy, ScaGranule},
+    };
+    let lrcpc3 = FEATURE_NAMES
+        .iter()
+        .position(|&name| name == "LRCPC3")
+        .unwrap();
+    let mut environment = ConcreteEnvironment::new()
+        .with_sequential_atomic_accesses()
+        .with_arm64_bindings(Bindings::configured(128, 128, 1 << lrcpc3, 4, None).unwrap())
+        .with_arm64_pair_memory(PairMemoryPolicy {
+            granule: ScaGranule::Unbounded,
+            non_aligned_access: true,
+            ..PairMemoryPolicy::FLAT_BASELINE
+        });
     for number in 0..32 {
         let gpr = RegisterDesc::physical(number, regmap::ARCH, 64);
         environment
@@ -419,6 +345,140 @@ fn execute(
         execution.completion
     );
     execution
+}
+
+// MRS and MSR select these two programs by the encoded system register.
+// The mnemonic catalog's representative need not name a limited-order register.
+fn check_lor_program(program: &SemProgram, read: bool) {
+    use architectura::arm64::{
+        self,
+        limited_order::{AccessControls, DescriptorPriority, RegionBank, Register, RegisterAccess},
+    };
+    use architectura::reference::{
+        aarch64_guest::{LimitedOrderPolicy, State},
+        ReferenceEmitter,
+    };
+    use architectura_core::{
+        DecodeContext, DecodeFeature, DecodedImmediate, Decoder, EnabledFeatures, LiftCtx,
+        NoDecodeState, OperandView, ResourceLimits, ValidatedInsn,
+    };
+
+    let limits = ResourceLimits::STANDARD;
+    let features = EnabledFeatures::try_from_iter(
+        (0..ARM64_MANIFEST.extensions.len()).map(|n| DecodeFeature(n as u16)),
+        &limits,
+    )
+    .unwrap();
+    let context =
+        DecodeContext::for_manifest(&ARM64_MANIFEST, A64, features, NoDecodeState, &limits)
+            .unwrap();
+    let register = if read {
+        Register::Lorid
+    } else {
+        Register::Lorc
+    };
+    let word = RegisterAccess {
+        register,
+        read,
+        rt: 7,
+    }
+    .word();
+    let insn = decode::Farm64Decoder
+        .decode(&word.to_le_bytes(), 0x1000, &context)
+        .unwrap()
+        .instruction;
+    let entry = &ARM64_SEMANTICS[usize::from(decode::sem_index(insn.instruction()).unwrap().get())];
+    let profile = profile_of(A64).unwrap();
+    let mut operands = ValidatedInsn::new(&ARM64_MANIFEST, A64, &profile, &insn, &limits).unwrap();
+    operands
+        .append_program_operands(
+            &ARM64_MANIFEST,
+            &profile,
+            &[OperandView::Immediate(
+                DecodedImmediate::try_from_u64(u64::from(word), 32).unwrap(),
+            )],
+            &limits,
+        )
+        .unwrap();
+    let guest = || {
+        let mut state = State::default();
+        state.limited_order = Some(LimitedOrderPolicy {
+            regions: RegionBank::from_lorid(0x30003, 48, DescriptorPriority::LowestIndex).unwrap(),
+            access: AccessControls {
+                implemented: true,
+                current_el: 1,
+                ..AccessControls::default()
+            },
+        });
+        let mut env = ConcreteEnvironment::new().with_arm64_services(state);
+        env.set_register(regmap::gpr(7, 64), BitVector::from_u64(1, 64).unwrap())
+            .unwrap();
+        env
+    };
+    let mut live_env = guest();
+    let mut emitter = ReferenceEmitter::new(&mut live_env, ReferenceEmitterConfig::default());
+    let control = arm64::lift_checked(
+        &mut LiftCtx {
+            emitter: &mut emitter,
+            arch: &ARM64_MANIFEST,
+            mode: A64,
+            profile,
+            insn_va: insn.address(),
+            next_va: insn.next_address(),
+            image: None,
+            binary_mode: BinaryMode::Image,
+            arch_state: &mut NoState,
+        },
+        &insn,
+        entry,
+    );
+    let live = emitter.finish_vm(control);
+    let mut env = guest();
+    let compiled = execute_sem_program(
+        &mut env,
+        ReferenceEmitterConfig::default(),
+        ReferenceProgramInput {
+            program,
+            arch: &ARM64_MANIFEST,
+            mode: A64,
+            profile,
+            insn_va: insn.address(),
+            next_va: insn.next_address(),
+            image: None,
+            binary_mode: BinaryMode::Image,
+            arch_state: &mut NoState,
+            insn: &operands,
+            entry,
+        },
+    );
+    assert!(
+        matches!(live.completion, Ok(ReferenceCompletion::Control(_))),
+        "{:?}",
+        live.completion
+    );
+    assert!(
+        matches!(compiled.completion, Ok(ReferenceCompletion::Control(_))),
+        "{:?}",
+        compiled.completion
+    );
+    assert_eq!(compiled.outcome, live.outcome);
+    assert_eq!(
+        env.arm64_limited_order_regions().unwrap().read(register),
+        live_env
+            .arm64_limited_order_regions()
+            .unwrap()
+            .read(register)
+    );
+    if read {
+        assert_eq!(env.register(regmap::gpr(7, 64)).unwrap().low_u64(), 0x30003);
+    } else {
+        assert_eq!(
+            env.arm64_limited_order_regions()
+                .unwrap()
+                .read(Register::Lorc),
+            1
+        );
+    }
 }
 
 #[test]
@@ -621,6 +681,10 @@ fn authored_gap_sources_match_live_semantics_on_real_decoder_forms() {
             );
         }
         *tested.entry(form.mnemonic.clone()).or_default() += 1;
+    }
+    for (route, read) in [("MRS.lor", true), ("MSR.lor", false)] {
+        check_lor_program(authored.get(route).unwrap(), read);
+        tested.insert(route.to_owned(), 1);
     }
     let untested: Vec<&str> = authored
         .keys()

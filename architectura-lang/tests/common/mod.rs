@@ -600,7 +600,7 @@ fn same_width_tail(
     fold: &[u16; 9],
     slots: u16,
     elem_in: i64,
-) -> String {
+) -> architectura_core::SemProgram {
     let mut ops = vec![evex_broadcast_read(elem_in, lanes)];
     ops.extend(same_width_prelude());
     ops.extend([
@@ -617,12 +617,7 @@ fn same_width_tail(
         sae_guarded_fold_at(3, fold),
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ]);
-    format!(
-        "{}",
-        architectura_core::display_sem_program(&architectura_core::vm::SemProgramRef::new(
-            slots, &ops
-        ))
-    )
+    crate::x86_parity::handwritten(slots, &ops)
 }
 
 /// A same-width rounding route: per lane, the element (slot 6) converts into
@@ -636,7 +631,7 @@ pub fn same_width_round(
     elem_in: i64,
     elem_out: i64,
     lanes: ImmExprRef<'static>,
-) -> String {
+) -> architectura_core::SemProgram {
     let body = vec![
         MicroOpRef::VExtract {
             dst: 6,
@@ -683,7 +678,7 @@ pub fn same_width_trunc(
     elem_in: i64,
     elem_out: i64,
     lanes: ImmExprRef<'static>,
-) -> String {
+) -> architectura_core::SemProgram {
     let mut body = vec![MicroOpRef::VExtract {
         dst: 6,
         vec: 0,
@@ -792,7 +787,7 @@ pub fn narrow_round(
     convert: Convert,
     embedded: architectura_core::RoundSrc,
     lanes: ImmExprRef<'static>,
-) -> String {
+) -> architectura_core::SemProgram {
     let mut body = vec![
         MicroOpRef::VExtract {
             dst: 7,
@@ -858,19 +853,14 @@ pub fn narrow_round(
         sae_guarded_fold(5, 16),
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
-    format!(
-        "{}",
-        architectura_core::display_sem_program(&architectura_core::vm::SemProgramRef::new(
-            25, &ops
-        ))
-    )
+    crate::x86_parity::handwritten(25, &ops)
 }
 
 /// A narrowing truncating route: one exact conversion per lane (slot 8) of the
 /// `daz(MXCSR)`-flushed element (flag 9..12, flushed element 19), its status
 /// (20) gated by the lane's mask bit (21..24), then the hand-applied mask
 /// tail, which reuses the gate's lane predicate (23).
-pub fn narrow_trunc(convert: Convert, lanes: ImmExprRef<'static>) -> String {
+pub fn narrow_trunc(convert: Convert, lanes: ImmExprRef<'static>) -> architectura_core::SemProgram {
     let mut body = vec![MicroOpRef::VExtract {
         dst: 7,
         vec: 0,
@@ -910,10 +900,5 @@ pub fn narrow_trunc(convert: Convert, lanes: ImmExprRef<'static>) -> String {
         sae_guarded_fold(3, 27),
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
-    format!(
-        "{}",
-        architectura_core::display_sem_program(&architectura_core::vm::SemProgramRef::new(
-            36, &ops
-        ))
-    )
+    crate::x86_parity::handwritten(36, &ops)
 }

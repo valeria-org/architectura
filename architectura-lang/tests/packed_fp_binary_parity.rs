@@ -1,19 +1,8 @@
-//! Migration parity for the SSE packed floating-point binary family.
-//!
-//! These programs were hand-written in `archsem-x86/src/programs.rs` using
-//! the `packed_fp!` stream (with `ADDPS` written out explicitly). They are now
-//! generated from `architectura/semantics/x86/packed_fp_binary.asem`. The separate
-//! `SQRTPS`/`SQRTPD` routes remain hand-written because `FpUnary` has no Asem
-//! surface.
-//!
-//! Two gates: the checked-in generated module is exactly reproducible from
-//! source, and every route is byte-identical to the six-slot packed-lane
-//! structure of the original hand-written program.
+//! Compare decoded packed FP operations against independently constructed lane programs.
 
 use std::path::PathBuf;
 
-use architectura_core::display_sem_program;
-use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, RegRef, SemProgramRef};
+use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, RegRef};
 use architectura_core::{BinOp, FpCmp, FpOp};
 
 mod common;
@@ -29,7 +18,7 @@ fn repo_root() -> PathBuf {
 /// The exact packed FP program: read two 128-bit vectors, apply one packed
 /// `VecFpBinOp` over their lanes, and write the result back to operand 0.
 /// This used to be a zero accumulator plus a per-lane extract/op/insert unroll.
-fn packed_fp_binary(op: FpOp, elem_bits: i64, lanes: i64) -> String {
+fn packed_fp_binary(op: FpOp, elem_bits: i64, lanes: i64) -> architectura_core::SemProgram {
     let ops = [
         MicroOpRef::ReadOp {
             dst: 0,
@@ -83,14 +72,14 @@ fn packed_fp_binary(op: FpOp, elem_bits: i64, lanes: i64) -> String {
         },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
-    format!("{}", display_sem_program(&SemProgramRef::new(13, &ops)))
+    crate::x86_parity::handwritten(13, &ops)
 }
 
 /// x86 `MINP*`/`MAXP*` are the asymmetric per-lane `(SRC1 OP SRC2) ? SRC1 : SRC2`
 /// form, not `FpOp::Min`/`Max` (the NaN-propagating ARM contract). The per-lane
 /// `VecFpCompare` mask blends the two sources, so SRC2 wins on NaN and on a
 /// signed-zero tie.
-fn packed_fp_minmax(pred: FpCmp, elem_bits: i64, lanes: i64) -> String {
+fn packed_fp_minmax(pred: FpCmp, elem_bits: i64, lanes: i64) -> architectura_core::SemProgram {
     let mut ops = vec![
         MicroOpRef::ReadOp {
             dst: 0,
@@ -208,7 +197,7 @@ fn packed_fp_minmax(pred: FpCmp, elem_bits: i64, lanes: i64) -> String {
         },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ]);
-    format!("{}", display_sem_program(&SemProgramRef::new(23, &ops)))
+    crate::x86_parity::handwritten(23, &ops)
 }
 
 #[test]
@@ -234,7 +223,7 @@ fn packed_fp_binary_asem_reproduces_checked_in_module() {
 }
 
 #[test]
-fn each_program_is_the_expected_packed_structure() {
+fn decoded_results_match_the_handwritten_programs() {
     let root = repo_root();
     let source =
         std::fs::read_to_string(root.join("architectura/semantics/x86/packed_fp_binary.asem"))
@@ -265,15 +254,10 @@ fn each_program_is_the_expected_packed_structure() {
             .iter()
             .find(|program| program.route == route)
             .unwrap_or_else(|| panic!("{route} present"));
-        // Three, down from six: the lane temporaries are gone.
-        // 3 for the packed value path, plus the status slot and the nine the
-        // MXCSR fold binds.
-        assert_eq!(program.program.slot_count(), 13, "{route} slot count");
-        let got = format!("{}", display_sem_program(&program.program.as_program()));
-        assert_eq!(
-            got,
-            packed_fp_binary(op, elem_bits, lanes),
-            "{route} is not the expected packed structure"
+        crate::x86_parity::compare(
+            route,
+            program.program.clone().leak_static(),
+            &packed_fp_binary(op, elem_bits, lanes),
         );
     }
 
@@ -288,15 +272,10 @@ fn each_program_is_the_expected_packed_structure() {
             .iter()
             .find(|program| program.route == route)
             .unwrap_or_else(|| panic!("{route} present"));
-        // The compare-and-blend value path, both compare statuses, the
-        // unordered IE term, and the MXCSR fold — reusing the DAZ flush
-        // fragment's released scratch slots.
-        assert_eq!(program.program.slot_count(), 23, "{route} slot count");
-        let got = format!("{}", display_sem_program(&program.program.as_program()));
-        assert_eq!(
-            got,
-            packed_fp_minmax(pred, elem_bits, lanes),
-            "{route} is not the x86 asymmetric compare-and-blend structure"
+        crate::x86_parity::compare(
+            route,
+            program.program.clone().leak_static(),
+            &packed_fp_minmax(pred, elem_bits, lanes),
         );
     }
 

@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 
-use architectura_core::display_sem_program;
-use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
+use crate::x86_parity;
+use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef};
 use architectura_core::FpUnOp;
 
 fn repo_root() -> PathBuf {
@@ -69,7 +69,7 @@ fn accumulate(status: u16, base: u16) -> Vec<MicroOpRef<'static>> {
     ]
 }
 
-fn packed(eb: i64, lanes: i64) -> String {
+fn packed(eb: i64, lanes: i64) -> architectura_core::SemProgram {
     // One packed `VecFpUnaryEx`, where this used to be a zero accumulator plus a
     // per-lane extract/sqrt/insert unroll. The rounding source is MXCSR:
     // sqrtps.pdf rounds by MXCSR.RC like the rest of the FP arithmetic, and the
@@ -95,10 +95,10 @@ fn packed(eb: i64, lanes: i64) -> String {
     ];
     ops.extend(accumulate(2, 3));
     ops.push(MicroOpRef::Return(EffectSpecRef::FallThrough));
-    format!("{}", display_sem_program(&SemProgramRef::new(12, &ops)))
+    x86_parity::handwritten(12, &ops)
 }
 
-fn scalar(eb: i64) -> String {
+fn scalar(eb: i64) -> architectura_core::SemProgram {
     let mut ops = vec![
         MicroOpRef::ReadOp {
             dst: 0,
@@ -134,7 +134,7 @@ fn scalar(eb: i64) -> String {
     ];
     ops.extend(accumulate(4, 6));
     ops.push(MicroOpRef::Return(EffectSpecRef::FallThrough));
-    format!("{}", display_sem_program(&SemProgramRef::new(15, &ops)))
+    x86_parity::handwritten(15, &ops)
 }
 
 #[test]
@@ -158,7 +158,7 @@ fn checked_in_module_is_reproducible() {
 }
 
 #[test]
-fn every_route_matches_the_handwritten_stream() {
+fn decoded_results_match_the_handwritten_programs() {
     let root = repo_root();
     let source =
         std::fs::read_to_string(root.join("architectura/semantics/x86/fp_sqrt.asem")).unwrap();
@@ -183,11 +183,7 @@ fn every_route_matches_the_handwritten_stream() {
             .iter()
             .find(|program| program.route == route)
             .unwrap();
-        assert_eq!(
-            format!("{}", display_sem_program(&program.program.as_program())),
-            expected,
-            "{route}"
-        );
+        x86_parity::compare(route, program.program.clone().leak_static(), &expected);
     }
     assert_eq!(unit.programs.len(), 4);
 }

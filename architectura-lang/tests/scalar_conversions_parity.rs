@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use architectura_core::display_sem_program;
-use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
+use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef};
 use architectura_core::{BinOp, CmpOp, RegisterId, RoundMode, RoundSrc};
 
 mod common;
@@ -53,7 +53,7 @@ fn int_to_fp_round(to: i64, signed: bool) -> MicroOpRef<'static> {
     )
 }
 
-fn expected_int_to_fp(route: &str) -> String {
+fn expected_int_to_fp(route: &str) -> architectura_core::SemProgram {
     let is_vex = route.starts_with('V');
     let signed = !route.contains("USI2");
     let to = if route.ends_with("SS") { 32 } else { 64 };
@@ -119,7 +119,7 @@ fn expected_int_to_fp(route: &str) -> String {
     // The double-precision routes fold inside their `>= 64` arm, whose fold
     // reuses the slots the single-precision insert and fold take after it.
     let slots = if to == 32 { 15 } else { 14 };
-    format!("{}", display_sem_program(&SemProgramRef::new(slots, &ops)))
+    crate::x86_parity::handwritten(slots, &ops)
 }
 
 fn fp_to_int(
@@ -139,7 +139,7 @@ fn fp_to_int(
     }
 }
 
-fn expected_fp_to_int(route: &str) -> String {
+fn expected_fp_to_int(route: &str) -> architectura_core::SemProgram {
     let from = if route.contains("SH") {
         16
     } else if route.contains("SS") {
@@ -189,7 +189,7 @@ fn expected_fp_to_int(route: &str) -> String {
             MicroOpRef::Return(EffectSpecRef::FallThrough),
         ]);
         let slots = status + 10;
-        return format!("{}", display_sem_program(&SemProgramRef::new(slots, &ops)));
+        return crate::x86_parity::handwritten(slots, &ops);
     }
     // The MXCSR.RC forms leave DAZ to the environment that resolves their
     // dynamic rounding, and their `{er}` arm keeps naming MXCSR for it
@@ -214,7 +214,7 @@ fn expected_fp_to_int(route: &str) -> String {
         sae_guarded_fold(2, 5),
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ]);
-    format!("{}", display_sem_program(&SemProgramRef::new(14, &ops)))
+    crate::x86_parity::handwritten(14, &ops)
 }
 
 /// The narrowing double-to-single conversion of the scalar in `a` into `dst`:
@@ -249,7 +249,7 @@ fn fp_widen(dst: u16, status: u16, a: u16) -> MicroOpRef<'static> {
     }
 }
 
-fn expected_sse_fp_to_fp(rounded_conversion: bool) -> String {
+fn expected_sse_fp_to_fp(rounded_conversion: bool) -> architectura_core::SemProgram {
     let from = if rounded_conversion { 64 } else { 32 };
     let mut ops = vec![
         MicroOpRef::ReadOp {
@@ -303,7 +303,7 @@ fn expected_sse_fp_to_fp(rounded_conversion: bool) -> String {
     }
     ops.push(MicroOpRef::Return(EffectSpecRef::FallThrough));
     let slots = if rounded_conversion { 16 } else { 26 };
-    format!("{}", display_sem_program(&SemProgramRef::new(slots, &ops)))
+    crate::x86_parity::handwritten(slots, &ops)
 }
 
 /// The `{k}` tail of a VEX/EVEX scalar FP-width conversion: under a write mask,
@@ -364,7 +364,7 @@ fn vex_mask_tail(value: u16, fallback: u16, to: i64) -> [MicroOpRef<'static>; 3]
     ]
 }
 
-fn expected_vex_fp_to_fp(rounded_conversion: bool) -> String {
+fn expected_vex_fp_to_fp(rounded_conversion: bool) -> architectura_core::SemProgram {
     let (from, to) = if rounded_conversion {
         (64, 32)
     } else {
@@ -473,7 +473,7 @@ fn expected_vex_fp_to_fp(rounded_conversion: bool) -> String {
     }
     ops.push(MicroOpRef::Return(EffectSpecRef::FallThrough));
     let slots = if rounded_conversion { 26 } else { 33 };
-    format!("{}", display_sem_program(&SemProgramRef::new(slots, &ops)))
+    crate::x86_parity::handwritten(slots, &ops)
 }
 
 fn repo_root() -> PathBuf {
@@ -522,7 +522,7 @@ fn scalar_conversions_asem_reproduces_checked_in_module() {
 }
 
 #[test]
-fn each_route_matches_the_canonical_scalar_micro_op_stream() {
+fn decoded_results_match_the_handwritten_programs() {
     let (_, _, unit) = source_and_unit();
     for program in &unit.programs {
         let expected = if program.route.ends_with("SS2SD") {
@@ -542,11 +542,10 @@ fn each_route_matches_the_canonical_scalar_micro_op_stream() {
         } else {
             expected_int_to_fp(&program.route)
         };
-        assert_eq!(
-            display_sem_program(&program.program.as_program()).to_string(),
-            expected,
-            "{} differs from its canonical scalar stream",
-            program.route
+        crate::x86_parity::compare(
+            &program.route,
+            program.program.clone().leak_static(),
+            &expected,
         );
     }
 }
@@ -597,13 +596,6 @@ fn every_supported_scalar_route_has_the_expected_shape() {
             // Both fold now: CVTSD2SS narrows and rounds, CVTSS2SD widens
             // exactly and rounds nothing but still signals on an sNaN or
             // subnormal operand, and flushes its source under MXCSR.DAZ.
-            let slots = if program.route == "CVTSD2SS" { 16 } else { 26 };
-            assert_eq!(
-                program.program.slot_count(),
-                slots,
-                "{} slots",
-                program.route
-            );
             assert!(matches!(ops[0], MicroOpRef::ReadOp { op: 0, .. }));
             assert!(matches!(ops[1], MicroOpRef::ReadOp { op: 1, .. }));
             assert!(matches!(
@@ -632,13 +624,6 @@ fn every_supported_scalar_route_has_the_expected_shape() {
             // only the widening one carries its own DAZ flush. Lane 0's
             // write-mask bit gates the load, so the upper source and the mask
             // come first and the old destination is read only for a merge.
-            let slots = if program.route == "VCVTSD2SS" { 26 } else { 33 };
-            assert_eq!(
-                program.program.slot_count(),
-                slots,
-                "{} slots",
-                program.route
-            );
             assert!(matches!(ops[0], MicroOpRef::ReadOp { op: 1, .. }));
             assert!(matches!(ops[1], MicroOpRef::ReadWriteMask { .. }));
             assert!(matches!(
@@ -687,20 +672,6 @@ fn every_supported_scalar_route_has_the_expected_shape() {
             // encoding (EVEX.b is `{sae}`) and always truncate, the binary32/64
             // ones after their explicit MXCSR.DAZ flush.
             let truncating = program.route.contains("TT");
-            let flushes = truncating && !program.route.contains("SH");
-            let slots = if flushes {
-                24
-            } else if truncating {
-                13
-            } else {
-                14
-            };
-            assert_eq!(
-                program.program.slot_count(),
-                slots,
-                "{} slots",
-                program.route
-            );
             assert!(matches!(ops[0], MicroOpRef::ReadOp { op: 1, .. }));
             assert!(matches!(
                 ops[1],
@@ -732,17 +703,6 @@ fn every_supported_scalar_route_has_the_expected_shape() {
             // single-precision ones always round, and the double-precision ones
             // round on their 64-bit-source arm, whose fold reuses the slots
             // the insert takes after it.
-            let slots = if program.route.ends_with("SS") {
-                15
-            } else {
-                14
-            };
-            assert_eq!(
-                program.program.slot_count(),
-                slots,
-                "{} slots",
-                program.route
-            );
             if program.route.starts_with('V') {
                 assert!(matches!(ops[0], MicroOpRef::ReadOp { op: 1, .. }));
                 assert!(matches!(ops[1], MicroOpRef::ReadOp { op: 2, .. }));

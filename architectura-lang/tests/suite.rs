@@ -18,6 +18,9 @@
 // was a separate crate.
 #![allow(clippy::duplicate_mod)]
 
+#[path = "support/x86_parity.rs"]
+mod x86_parity;
+
 #[path = "amx_tile_parity.rs"]
 mod amx_tile_parity;
 #[path = "andn_parity.rs"]

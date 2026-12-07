@@ -1,12 +1,11 @@
-//! Exact-stream parity for the wide AVX-512 integer/FP and F16C converts.
+//! Execution parity for the wide AVX-512 integer/FP and F16C converts.
 //!
 //! The lane-by-lane EVEX conversion shapes are shared with the unsigned-dword
 //! unit and spelled out once in `common`.
 
 use std::path::PathBuf;
 
-use architectura_core::display_sem_program;
-use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
+use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef};
 use architectura_core::{BinOp, RoundSrc};
 
 mod common;
@@ -92,7 +91,7 @@ fn u64_to_fp32(dst: u16, a: u16, status: Option<u16>, round: RoundSrc) -> MicroO
 /// its SUBNORMAL_INPUT bit (the hoisted constant 32 in slot 8) cleared. Each
 /// lane's status is gated on its write-mask bit (9..12): a masked-off element
 /// is not converted, so it raises nothing.
-fn ph2ps() -> String {
+fn ph2ps() -> architectura_core::SemProgram {
     let mut body = vec![
         MicroOpRef::VExtract {
             dst: 5,
@@ -139,7 +138,7 @@ fn ph2ps() -> String {
         u32_const(8, 32),
         MicroOpRef::Unroll {
             count: lanes0_5(),
-            body: &body,
+            body: crate::x86_parity::body(body),
         },
         MicroOpRef::WriteMasked {
             op: 0,
@@ -150,7 +149,7 @@ fn ph2ps() -> String {
         sae_guarded_fold_at(2, &[9, 10, 11, 13, 14, 15, 16, 17, 18]),
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
-    format!("{}", display_sem_program(&SemProgramRef::new(19, &ops)))
+    crate::x86_parity::handwritten(19, &ops)
 }
 
 /// Mask bit `j` of the write mask (slot 3) for the converted half in lane `j`
@@ -189,7 +188,7 @@ fn half_lane_and_mask_bit() -> [MicroOpRef<'static>; 4] {
 /// binary32 element under MXCSR.DAZ first (`daz(MXCSR)`: 7..17 and 19..29),
 /// and both bind the same status slot (18), so one write-mask gate (30..33)
 /// after the split serves either.
-fn ps2ph() -> String {
+fn ps2ph() -> architectura_core::SemProgram {
     let mut by_mxcsr = daz_qualified(5, 7, 32);
     by_mxcsr.push(MicroOpRef::FpConvertEx {
         dst: 6,
@@ -306,7 +305,7 @@ fn ps2ph() -> String {
     let merge_arm = [
         MicroOpRef::StaticIf {
             pred: BuildPred::HasWriteMask,
-            then: &masked_merge,
+            then: crate::x86_parity::body(masked_merge),
             els: &[],
         },
         MicroOpRef::WriteOp { op: 0, src: 1 },
@@ -334,18 +333,18 @@ fn ps2ph() -> String {
         u32_const(4, 0),
         MicroOpRef::Unroll {
             count: lanes1_5(),
-            body: &convert_body,
+            body: crate::x86_parity::body(convert_body),
         },
         MicroOpRef::StaticIf {
             pred: BuildPred::OperandIsMemory(0),
             // Both arms end in their own terminal, so each carries its own
             // fold: the memory form stores and folds, the register form writes
             // and folds.
-            then: &store_arm,
-            els: &merge_arm,
+            then: crate::x86_parity::body(store_arm),
+            els: crate::x86_parity::body(merge_arm),
         },
     ];
-    format!("{}", display_sem_program(&SemProgramRef::new(50, &ops)))
+    crate::x86_parity::handwritten(50, &ops)
 }
 
 fn lanes0_6() -> ImmExprRef<'static> {
@@ -389,7 +388,7 @@ fn wide_fp_conversions_asem_reproduces_checked_in_module() {
 }
 
 #[test]
-fn each_program_is_the_exact_handwritten_wide_conversion_stream() {
+fn decoded_results_match_the_handwritten_programs() {
     let root = repo_root();
     let source =
         std::fs::read_to_string(root.join("architectura/semantics/x86/wide_fp_conversions.asem"))
@@ -468,8 +467,7 @@ fn each_program_is_the_exact_handwritten_wide_conversion_stream() {
             .iter()
             .find(|program| program.route == route)
             .unwrap_or_else(|| panic!("{route} present"));
-        let got = format!("{}", display_sem_program(&program.program.as_program()));
-        assert_eq!(got, expected, "{route} is not the exact handwritten stream");
+        crate::x86_parity::compare(route, program.program.clone().leak_static(), &expected);
     }
     assert_eq!(unit.programs.len(), 14);
 }

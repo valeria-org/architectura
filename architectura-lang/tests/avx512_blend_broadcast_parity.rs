@@ -133,38 +133,22 @@ fn expected_blend(elem_bits: i64, log2_lanes: i64) -> String {
     format!("{}", display_sem_program(&SemProgramRef::new(11, &ops)))
 }
 
-fn expected_broadcast(block_bits: i64, block_log2: i64, elem_bits: i64, elem_log2: i64) -> String {
-    let ops = [
-        MicroOpRef::ReadOp {
-            dst: 0,
-            op: 1,
-            w: ImmExprRef::Lit(block_bits),
-        },
-        MicroOpRef::VBroadcast {
-            dst: 1,
-            scalar: 0,
-            elem_bits: ImmExprRef::Lit(block_bits),
-            lanes: lanes(block_log2),
-        },
-        MicroOpRef::WriteMasked {
-            op: 0,
-            src: 1,
-            elem_bits: ImmExprRef::Lit(elem_bits),
-            lanes: lanes(elem_log2),
-        },
-        MicroOpRef::Return(EffectSpecRef::FallThrough),
-    ];
-    format!("{}", display_sem_program(&SemProgramRef::new(2, &ops)))
-}
-
 fn load_unit() -> architectura_lang::CompiledUnit {
     let root = repo_root();
     let source = std::fs::read_to_string(
         root.join("architectura/semantics/x86/avx512_blend_broadcast.asem"),
     )
     .expect("read avx512_blend_broadcast.asem");
-    architectura_lang::compile("avx512_blend_broadcast.asem", &source)
-        .unwrap_or_else(|d| panic!("Asem source must compile and verify:\n{}", d.render()))
+    architectura_lang::compile_with_loader(
+        "avx512_blend_broadcast.asem",
+        &source,
+        &architectura_lang::RegisterEnv::new(),
+        &architectura_lang::FileLoader::new(
+            "avx512_blend_broadcast.asem",
+            &root.join("architectura/semantics/x86/avx512_blend_broadcast.asem"),
+        ),
+    )
+    .unwrap_or_else(|d| panic!("Asem source must compile and verify:\n{}", d.render()))
 }
 
 #[test]
@@ -175,8 +159,15 @@ fn checked_in_module_is_reproducible_from_asem() {
     )
     .expect("read avx512_blend_broadcast.asem");
 
-    let generated = architectura_lang::compile_to_rust("avx512_blend_broadcast.asem", &source)
-        .unwrap_or_else(|d| panic!("avx512_blend_broadcast.asem must compile:\n{}", d.render()));
+    let generated = architectura_lang::compile_to_rust_with_loader(
+        "avx512_blend_broadcast.asem",
+        &source,
+        &architectura_lang::FileLoader::new(
+            "avx512_blend_broadcast.asem",
+            &root.join("architectura/semantics/x86/avx512_blend_broadcast.asem"),
+        ),
+    )
+    .unwrap_or_else(|d| panic!("avx512_blend_broadcast.asem must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -211,30 +202,27 @@ fn masked_blends_match_handwritten_streams() {
 }
 
 #[test]
-fn block_broadcasts_match_handwritten_streams() {
+fn block_broadcasts_preserve_values_and_policy_dependent_accesses() {
     let unit = load_unit();
-    let expected = [
-        ("VBROADCASTF32X4", 128, 7, 32, 5),
-        ("VBROADCASTI32X4", 128, 7, 32, 5),
-        ("VBROADCASTF64X2", 128, 7, 64, 6),
-        ("VBROADCASTI64X2", 128, 7, 64, 6),
-        ("VBROADCASTF32X8", 256, 8, 32, 5),
-        ("VBROADCASTI32X8", 256, 8, 32, 5),
-        ("VBROADCASTF64X4", 256, 8, 64, 6),
-        ("VBROADCASTI64X4", 256, 8, 64, 6),
-    ];
-    for (route, block_bits, block_log2, elem_bits, elem_log2) in expected {
-        let program = unit
-            .programs
-            .iter()
-            .find(|program| program.route == route)
-            .unwrap_or_else(|| panic!("{route} present"));
-        assert_eq!(program.program.slot_count(), 2, "{route} slots");
-        assert_eq!(program.program.ops().len(), 4, "{route} ops");
-        assert_eq!(
-            format!("{}", display_sem_program(&program.program.as_program())),
-            expected_broadcast(block_bits, block_log2, elem_bits, elem_log2),
-            "{route} stream"
+    for (route, block_bytes, elem_bytes, amd_full) in [
+        ("VBROADCASTF32X2", 8, 4, true),
+        ("VBROADCASTI32X2", 8, 4, true),
+        ("VBROADCASTF32X4", 16, 4, true),
+        ("VBROADCASTI32X4", 16, 4, true),
+        ("VBROADCASTF64X2", 16, 8, true),
+        ("VBROADCASTI64X2", 16, 8, false),
+        ("VBROADCASTF32X8", 32, 4, false),
+        ("VBROADCASTI32X8", 32, 4, false),
+        ("VBROADCASTF64X4", 32, 8, false),
+        ("VBROADCASTI64X4", 32, 8, false),
+    ] {
+        let p = unit.programs.iter().find(|p| p.route == route).unwrap();
+        crate::x86_parity::check_broadcast(
+            route,
+            p.program.clone().leak_static(),
+            block_bytes,
+            elem_bytes,
+            amd_full,
         );
     }
 }

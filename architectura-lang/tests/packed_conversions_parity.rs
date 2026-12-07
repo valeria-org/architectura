@@ -7,8 +7,7 @@
 
 use std::path::PathBuf;
 
-use architectura_core::display_sem_program;
-use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
+use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef};
 use architectura_core::{BinOp, RoundMode, RoundSrc};
 
 mod common;
@@ -67,7 +66,12 @@ const FP_ER: RoundSrc = RoundSrc::EmbeddedWithControlReg(MXCSR);
 /// into slot 4 by the encoded RC or by MXCSR.RC, and only the latter raises
 /// into the accumulator (slot 2) seeded before the loop — each lane raises its
 /// own exceptions and one status for the vector would drop all but the last.
-fn sse_round(convert: common::Convert, embedded: RoundSrc, lanes: i64, from_bits: i64) -> String {
+fn sse_round(
+    convert: common::Convert,
+    embedded: RoundSrc,
+    lanes: i64,
+    from_bits: i64,
+) -> architectura_core::SemProgram {
     let body = [
         MicroOpRef::VExtract {
             dst: 3,
@@ -102,13 +106,13 @@ fn sse_round(convert: common::Convert, embedded: RoundSrc, lanes: i64, from_bits
         u32_const(2, 0),
         MicroOpRef::Unroll {
             count: ImmExprRef::Lit(lanes),
-            body: &body,
+            body: crate::x86_parity::body(body),
         },
         MicroOpRef::WriteOp { op: 0, src: 1 },
         sae_guarded_fold(2, 6),
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
-    format!("{}", display_sem_program(&SemProgramRef::new(15, &ops)))
+    crate::x86_parity::handwritten(15, &ops)
 }
 
 /// The `daz(MXCSR)` flush of the element in `value` (see
@@ -143,7 +147,7 @@ fn fp32_to_fp64(dst: u16, status: u16, a: u16) -> MicroOpRef<'static> {
 /// it flushes each source element (slot 3) under MXCSR.DAZ first (`daz(MXCSR)`
 /// from slot 5, the flushed element in 15). Legacy SSE has no `{sae}`, so the
 /// fold is unguarded.
-fn sse_fp_convert_exact() -> String {
+fn sse_fp_convert_exact() -> architectura_core::SemProgram {
     let (hoisted, flush) = hoisted_daz(3, 5, 32);
     let mut body = vec![MicroOpRef::VExtract {
         dst: 3,
@@ -179,19 +183,19 @@ fn sse_fp_convert_exact() -> String {
     ops.extend([
         MicroOpRef::Unroll {
             count: ImmExprRef::Lit(2),
-            body: &body,
+            body: crate::x86_parity::body(body),
         },
         MicroOpRef::WriteOp { op: 0, src: 1 },
     ]);
     ops.extend(mxcsr_fold(2, 17));
     ops.push(MicroOpRef::Return(EffectSpecRef::FallThrough));
-    format!("{}", display_sem_program(&SemProgramRef::new(26, &ops)))
+    crate::x86_parity::handwritten(26, &ops)
 }
 
 /// CVTTPS2DQ/CVTTPD2DQ: one exact toward-zero conversion per lane (slot 4) of
 /// the `daz(MXCSR)`-flushed element (5..15). A loop holding an `FpToIntEx`,
 /// which the invariant cleanup does not model, keeps its flush in place.
-fn sse_fp_to_int_trunc(lanes: i64, from_bits: i64) -> String {
+fn sse_fp_to_int_trunc(lanes: i64, from_bits: i64) -> architectura_core::SemProgram {
     let mut body = vec![MicroOpRef::VExtract {
         dst: 3,
         vec: 0,
@@ -231,7 +235,7 @@ fn sse_fp_to_int_trunc(lanes: i64, from_bits: i64) -> String {
     ];
     ops.extend(mxcsr_fold(2, 17));
     ops.push(MicroOpRef::Return(EffectSpecRef::FallThrough));
-    format!("{}", display_sem_program(&SemProgramRef::new(26, &ops)))
+    crate::x86_parity::handwritten(26, &ops)
 }
 
 fn leak<T>(value: T) -> &'static T {
@@ -243,7 +247,7 @@ fn leak<T>(value: T) -> &'static T {
 /// flushed element in 18). It rounds nothing but still signals, so its status
 /// (19) is gated by the lane's mask bit (20..23) and accumulated; `{sae}`
 /// skips the fold, which reuses the gate's released slots.
-fn avx_fp_convert_widen() -> String {
+fn avx_fp_convert_widen() -> architectura_core::SemProgram {
     let lanes = lanes0_6();
     let (hoisted, flush) = hoisted_daz(6, 8, 32);
     let mut body = vec![MicroOpRef::VExtract {
@@ -291,10 +295,10 @@ fn avx_fp_convert_widen() -> String {
         sae_guarded_fold_at(3, &[20, 21, 22, 24, 25, 26, 27, 28, 29]),
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ]);
-    format!("{}", display_sem_program(&SemProgramRef::new(30, &ops)))
+    crate::x86_parity::handwritten(30, &ops)
 }
 
-fn sse_int_to_fp(lanes: i64, from_bits: i64, to_bits: i64) -> String {
+fn sse_int_to_fp(lanes: i64, from_bits: i64, to_bits: i64) -> architectura_core::SemProgram {
     let body = [
         MicroOpRef::VExtract {
             dst: 2,
@@ -328,17 +332,17 @@ fn sse_int_to_fp(lanes: i64, from_bits: i64, to_bits: i64) -> String {
         },
         MicroOpRef::Unroll {
             count: ImmExprRef::Lit(lanes),
-            body: &body,
+            body: crate::x86_parity::body(body),
         },
         MicroOpRef::WriteOp { op: 0, src: 1 },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
-    format!("{}", display_sem_program(&SemProgramRef::new(4, &ops)))
+    crate::x86_parity::handwritten(4, &ops)
 }
 
 /// VCVTDQ2PD: a dword widens to a double exactly, so it rounds nothing and
 /// folds nothing.
-fn avx_int_to_fp() -> String {
+fn avx_int_to_fp() -> architectura_core::SemProgram {
     let body = [
         MicroOpRef::VExtract {
             dst: 3,
@@ -369,7 +373,7 @@ fn avx_int_to_fp() -> String {
         },
         MicroOpRef::Unroll {
             count: lanes,
-            body: &body,
+            body: crate::x86_parity::body(body),
         },
         MicroOpRef::WriteMasked {
             op: 0,
@@ -379,7 +383,7 @@ fn avx_int_to_fp() -> String {
         },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
-    format!("{}", display_sem_program(&SemProgramRef::new(5, &ops)))
+    crate::x86_parity::handwritten(5, &ops)
 }
 
 fn lanes0_5() -> ImmExprRef<'static> {
@@ -420,7 +424,7 @@ fn packed_conversions_asem_reproduces_checked_in_module() {
 }
 
 #[test]
-fn each_program_is_the_exact_packed_conversion_structure() {
+fn decoded_results_match_the_handwritten_programs() {
     let root = repo_root();
     let source =
         std::fs::read_to_string(root.join("architectura/semantics/x86/packed_conversions.asem"))
@@ -471,8 +475,7 @@ fn each_program_is_the_exact_packed_conversion_structure() {
             .iter()
             .find(|program| program.route == route)
             .unwrap_or_else(|| panic!("{route} present"));
-        let got = format!("{}", display_sem_program(&program.program.as_program()));
-        assert_eq!(got, expected, "{route} is not the exact handwritten stream");
+        crate::x86_parity::compare(route, program.program.clone().leak_static(), &expected);
     }
 
     assert_eq!(unit.programs.len(), 16);
