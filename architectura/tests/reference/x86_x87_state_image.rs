@@ -10,8 +10,9 @@
 //! segment bases, limits and attributes, so limit and type faults), with
 //! address-size and operand-size overrides. The states cover pending unmasked
 //! x87 exceptions, misaligned FXSAVE images, reserved MXCSR bits, every
-//! implementation choice (8902, 8908, 8909, 8910), the captured pointer
+//! historical implementation choice (8902, 8908, 8909, 8910), the captured pointer
 //! precision, the implemented pointer width and the CR4.OSFXSR policy input.
+//! Separate field assertions cover both idle-pointer policies in each FX format.
 //!
 //! The golden digests (`tests/data/x87_state_image_golden.txt`) were recorded
 //! from the hand-written Rust routes these programs replaced (`x87_env.rs`,
@@ -109,6 +110,7 @@ struct Case {
     env: ConcreteEnvironment,
     seed: u64,
     fresh: u64,
+    zero_idle_pointers: bool,
 }
 
 impl RegisterEnvironment for Case {
@@ -160,6 +162,9 @@ impl ChoiceEnvironment for Case {
         let value = match spec.request.correlation.map(|key| key.0) {
             // The historical digest baseline uses the ordinary FXSAVE/FXRSTOR path.
             Some(8912) => 0,
+            Some(architectura::x86::x87_policy::FXSAVE_ZERO_IDLE_POINTERS_KEY) => {
+                u64::from(self.zero_idle_pointers)
+            }
             Some(key) => Rng(self.seed ^ key.wrapping_mul(0x51_7cc1_b727_220a)).next(),
             None => {
                 self.fresh += 1;
@@ -495,15 +500,12 @@ fn run(setting: Setting, bytes: &[u8], seed: u64) -> String {
     } else {
         instruction
     };
-    let Some(entry) = sem_index(instruction.instruction()).and_then(|i| lookup(X86_SEMANTICS, i))
-    else {
-        return "no entry".into();
-    };
     let mut rng = Rng(seed);
     let mut case = Case {
         env: machine(&mut rng, setting),
         seed,
         fresh: 0,
+        zero_idle_pointers: false,
     };
     let fpsw = physical(regmap::FPSW, 16);
     let stored_environment = matches!(
@@ -511,7 +513,26 @@ fn run(setting: Setting, bytes: &[u8], seed: u64) -> String {
         iced_x86::Mnemonic::Fnstenv | iced_x86::Mnemonic::Fstenv
     );
     let previous_fpsw = stored_environment.then(|| case.env.register(fpsw).unwrap().clone());
-    let emitter = ReferenceEmitter::new(&mut case, ReferenceEmitterConfig::default());
+    let completion = execute(&mut case, setting, &instruction);
+    if let Some(previous) = previous_fpsw.filter(|_| completion == "fallthrough") {
+        let current = case.env.register(fpsw).unwrap();
+        assert_eq!(current.low_u64(), previous.low_u64() & !0x8080);
+        // The pre-change digest recorded the status word before this correction.
+        case.env.set_register(fpsw, previous).unwrap();
+    }
+    format!("{completion}\n{:?}", case.env.state())
+}
+
+fn execute(
+    case: &mut Case,
+    setting: Setting,
+    instruction: &architectura::x86::decode::IcedInsn,
+) -> String {
+    let Some(entry) = sem_index(instruction.instruction()).and_then(|i| lookup(X86_SEMANTICS, i))
+    else {
+        return "no entry".into();
+    };
+    let emitter = ReferenceEmitter::new(case, ReferenceEmitterConfig::default());
     let mut emitter = if setting.segmented {
         emitter.with_segmentation_model(SegmentationModel::Architectural)
     } else {
@@ -530,11 +551,11 @@ fn run(setting: Setting, bytes: &[u8], seed: u64) -> String {
             binary_mode: BinaryMode::Image,
             arch_state: &mut state,
         };
-        architectura::x86::lift(&mut ctx, &instruction, entry)
+        architectura::x86::lift(&mut ctx, instruction, entry)
     };
     let refused = control.as_ref().err().map(|error| format!("{error:?}"));
     let execution = emitter.finish_vm(control);
-    let completion = match (&refused, &execution.completion) {
+    match (&refused, &execution.completion) {
         (Some(error), _) => {
             if refusal_class(error) == "other" {
                 eprintln!("REFUSAL {error}");
@@ -546,14 +567,7 @@ fn run(setting: Setting, bytes: &[u8], seed: u64) -> String {
             format!("exit {} {:?}", exit.kind.name, exit.error_code)
         }
         (None, other) => format!("other {other:?}"),
-    };
-    if let Some(previous) = previous_fpsw.filter(|_| completion == "fallthrough") {
-        let current = case.env.register(fpsw).unwrap();
-        assert_eq!(current.low_u64(), previous.low_u64() & !0x8080);
-        // The pre-change digest recorded the status word before this correction.
-        case.env.set_register(fpsw, previous).unwrap();
     }
-    format!("{completion}\n{:?}", case.env.state())
 }
 
 /// A refusal's class without its message text.
@@ -640,4 +654,69 @@ fn default_routes_reproduce_the_golden_digests(mut shard: shard::Shard) {
         failures.len(),
         failures.first()
     );
+}
+
+#[test]
+fn fxsave_idle_pointer_policy_only_changes_the_saved_fields() {
+    let setting = SETTINGS[0];
+    assert_eq!(setting.mode, LONG64);
+    let opcode = 0x123;
+    let ip = 0x1234_5678_89ab_cdef;
+    let dp = 0x4321_7654_fedc_ba98;
+    for wide in [false, true] {
+        let bytes: &[u8] = if wide {
+            &[0x48, 0x0f, 0xae, 0x06]
+        } else {
+            &[0x0f, 0xae, 0x06]
+        };
+        let instruction = IcedX86Decoder
+            .decode(bytes, CODE, &decode_context(LONG64))
+            .unwrap()
+            .instruction;
+        for pending in [false, true] {
+            for zero_idle_pointers in [false, true] {
+                let mut case = Case {
+                    env: machine(&mut Rng(0), setting),
+                    seed: 0,
+                    fresh: 0,
+                    zero_idle_pointers,
+                };
+                let base = 0x1100;
+                let registers = [
+                    (regmap::gpr(regmap::RSI, 64), base),
+                    (
+                        physical(regmap::FPCW, 16),
+                        if pending { 0x37e } else { 0x37f },
+                    ),
+                    (physical(regmap::FPSW, 16), if pending { 0x8081 } else { 0 }),
+                    (regmap::system(regmap::FPU_POINTER_KNOWN_BITS, 8), 64),
+                    (regmap::system(regmap::FPU_OP, 16), opcode),
+                    (regmap::system(regmap::FPU_IP, 64), ip),
+                    (regmap::system(regmap::FPU_DP, 64), dp),
+                ];
+                for (reg, value) in registers {
+                    case.env
+                        .set_register(reg, bv(u128::from(value), reg.bits))
+                        .unwrap();
+                }
+                assert_eq!(execute(&mut case, setting, &instruction), "fallthrough");
+                let field = |at: u64, len: u64| {
+                    (0..len).fold(0u64, |word, i| {
+                        let addr = bv(u128::from(base + at + i), 64);
+                        let byte = case.env.memory_byte(AddrSpace::Data, &addr).unwrap();
+                        word | (u64::from(byte) << (8 * i))
+                    })
+                };
+                let visible = pending || !zero_idle_pointers;
+                let len = if wide { 8 } else { 4 };
+                let mask = if wide { u64::MAX } else { u64::from(u32::MAX) };
+                assert_eq!(field(6, 2) & 0x7ff, if visible { opcode } else { 0 });
+                assert_eq!(field(8, len), if visible { ip & mask } else { 0 });
+                assert_eq!(field(16, len), if visible { dp & mask } else { 0 });
+                for (reg, value) in &registers[4..] {
+                    assert_eq!(case.env.register(*reg).unwrap().low_u64(), *value);
+                }
+            }
+        }
+    }
 }

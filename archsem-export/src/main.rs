@@ -4883,7 +4883,9 @@ mod tests {
                 // which now always truncate instead of rounding by EVEX.b).
                 // The register moves and revised SIMD, x87 and system programs
                 // change executable definitions while preserving all 5,542 keys.
-                "8cd822e37ab6a0b2",
+                // CPU-profile choices change only the bodies of the 14 CMPS/SCAS
+                // profile records and the two FXSAVE records.
+                "807e118d49bb2c1b",
             ),
             (
                 "arm64",

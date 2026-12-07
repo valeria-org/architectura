@@ -20,22 +20,11 @@ subprogram REP_COUNT_LATCH {
     finish loop_latch nonzero;
 }
 
-// REPE/REPNE CMPS/SCAS. SDM Vol. 2B, REP/REPE/REPNE: "When a fault occurs
-// during the execution of a CMPS or SCAS instruction that is prefixed with
-// REPE or REPNE, the EFLAGS value is restored to the state prior to the
-// execution of the instruction." Each iteration's termination test consumes
-// its own compare result, but those status flags become architecturally
-// visible only on the iteration that ends the instruction: an iteration that
-// continues leaves them at their pre-instruction values, which is exactly
-// what a fault in a later iteration exposes next to the committed count and
-// pointer progress of the completed iterations.
-//
-// The repeat protocol runs the body, then the latch, and only the latch sees
-// a value for its predicate. So the compare iteration lives entirely in the
-// latch (loads, compare, pointer/count update, the flags guarded by "this is
-// the last iteration", and the continuation predicate), and the body is
-// empty. Interleaving is unchanged: one iteration is one body+latch pass, and
-// the drivers commit completed iterations exactly as before.
+// REPE/REPNE CMPS/SCAS uses each comparison to decide whether to continue.
+// After a later fault, Intel exposes the entry flags (SDM, REP/REPE/REPNE).
+// AMD EPYC exposes the flags of the last completed comparison. Both commit
+// pointer and count progress, and publish the final flags upon completion.
+// The latch performs the iteration so its predicate can use the comparison.
 subprogram REP_COMPARE_ENTRY {
     finish fallthrough;
 }
@@ -44,7 +33,7 @@ subprogram REP_COMPARE_ENTRY {
 // whether to continue. REP/REPE continues while the compared elements are
 // equal (ZF=1), REPNE while they differ (ZF=0); `result` is the iteration's
 // difference.
-fragment rep_compare_continue(result: value) -> (continue_rep, last_iteration) {
+fragment rep_compare_continue(result: value) -> (continue_rep, write_flags) {
     let count = read reg RCX : bits<addr_width>;
     let one = const 1 : bits<addr_width>;
     let next_count = binop sub(count, one) : bits<addr_width>;
@@ -59,6 +48,8 @@ fragment rep_compare_continue(result: value) -> (continue_rep, last_iteration) {
     }
     let continue_rep = binop and(count_nonzero, zf_match) : bits<1>;
     let last_iteration = unop not(continue_rep) : bits<1>;
+    let progress = choose REP_COMPARE_PROGRESS_FLAGS;
+    let write_flags = binop or(last_iteration, progress) : bits<1>;
 }
 
 // The source DS:[rSI] of MOVS, LODS and CMPS honors a segment override: it is
@@ -73,10 +64,9 @@ fragment rep_compare_continue(result: value) -> (continue_rep, last_iteration) {
 // implementation-defined machine-profile choice (key 8851, Branch range):
 // 1 = ES:[rDI] is checked and read first (observed on Intel Arrow Lake),
 // 0 = DS:[rSI] first. The compared values do not depend on the order.
-fragment cmps_operands() -> (rsi, rdi, lhs, rhs, result) {
+fragment cmps_operands(es_first: value) -> (rsi, rdi, lhs, rhs, result) {
     let rsi = read reg RSI : bits<addr_width>;
     let rdi = read reg RDI : bits<addr_width>;
-    let es_first = choose CMPS_ES_BEFORE_DS;
     let ds_first = unop not(es_first) : bits<1>;
     let rhs_early = load_cond(rdi, es_first) : bits<dst_width>;
     let src = effective_address operand 0;
@@ -116,8 +106,8 @@ fragment scas_advance(rdi: value) {
 subprogram SCAS_REP_LATCH {
     let (accumulator, rdi, value, result) = scas_operands();
     expand scas_advance(rdi);
-    let (continue_rep, last_iteration) = rep_compare_continue(result);
-    flags over(result: result, a: accumulator, b: value) : bits<dst_width> when last_iteration {
+    let (continue_rep, write_flags) = rep_compare_continue(result);
+    flags over(result: result, a: accumulator, b: value) : bits<dst_width> when write_flags {
         zero      <- zf;
         sign      <- sf;
         parity    <- pf;
@@ -129,10 +119,13 @@ subprogram SCAS_REP_LATCH {
 }
 
 subprogram CMPS_REP_LATCH {
-    expand cmps_operands() -> (rsi, rdi, lhs, rhs, result);
+    let plain_es_first = choose CMPS_ES_BEFORE_DS;
+    let reverse = choose REP_CMPS_REVERSE_ORDER;
+    let es_first = binop xor(plain_es_first, reverse) : bits<1>;
+    expand cmps_operands(es_first) -> (rsi, rdi, lhs, rhs, result);
     expand cmps_advance(rsi, rdi);
-    let (continue_rep, last_iteration) = rep_compare_continue(result);
-    flags over(result: result, a: lhs, b: rhs) : bits<dst_width> when last_iteration {
+    let (continue_rep, write_flags) = rep_compare_continue(result);
+    flags over(result: result, a: lhs, b: rhs) : bits<dst_width> when write_flags {
         zero      <- zf;
         sign      <- sf;
         parity    <- pf;
@@ -293,7 +286,8 @@ template cmps_root() {
         let nonzero = cmp ne(count, zero);
         finish rep nonzero body REP_COMPARE_ENTRY latch CMPS_REP_LATCH;
     } else {
-        expand cmps_operands() -> (rsi, rdi, lhs, rhs, result);
+        let es_first = choose CMPS_ES_BEFORE_DS;
+        expand cmps_operands(es_first) -> (rsi, rdi, lhs, rhs, result);
         emit_flags sub(result: result, a: lhs, b: rhs) : bits<dst_width>;
         expand cmps_advance(rsi, rdi);
         finish fallthrough;

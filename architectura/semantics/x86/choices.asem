@@ -42,6 +42,10 @@ choice ENTER_PROBES_STACK_TOP = implementation_defined scope machine_profile key
 
 // CMPS memory read order: 1 reads ES:[rDI] before DS:[rSI]; 0 reads DS:[rSI] before ES:[rDI].
 choice CMPS_ES_BEFORE_DS = implementation_defined scope machine_profile key 8851 : bits<1>;
+// Commit comparison flags after each successful REPE/REPNE iteration.
+choice REP_COMPARE_PROGRESS_FLAGS = implementation_defined scope machine_profile key 8852 : bits<1>;
+// Repeated CMPS may reverse the operand access order used by plain CMPS.
+choice REP_CMPS_REVERSE_ORDER = implementation_defined scope machine_profile key 8853 : bits<1>;
 
 // ─────────────────────────── x87 FPU & MMX (8900–9099) ───────────────────────────
 
@@ -84,6 +88,8 @@ choice EMMS_RESETS_TOP = implementation_defined scope machine_profile key 8911 :
 // Effective AMD fast-FXSR path for this execution (CPL 0 and EFER.FFXSR set).
 // The state-image programs use this input only in 64-bit submode.
 choice FXSR_FAST_XMM_SUPPRESS = environment scope instruction_execution key 8912 : bits<1>;
+// FXSAVE reports zero FOP, FIP and FDP when FSW.ES is clear on some CPUs.
+choice FXSAVE_ZERO_IDLE_POINTERS = implementation_defined scope machine_profile key 8913 : bits<1>;
 
 // Cyrix EMMI PAVEB byte signedness: 1 signed average (pre-v1.3 M2); 0 unsigned average.
 choice EMMI_PAVEB_SIGNED = implementation_defined scope machine_profile key 9000 : bits<1>;

@@ -9,8 +9,7 @@
 //! string ops, MMX
 //! register forms, near branches, `PUSH`/`POP`/`PUSHFQ`, and bounded
 //! `REP`/`REPE`/`REPNE` string ops (`RCX=2`) are included. Stack and branch
-//! encodings use an INT3 trap trampoline on `sigaltstack`. This host has no
-//! AVX-512, so EVEX runs as `#UD`.
+//! encodings use an INT3 trap trampoline on `sigaltstack`.
 //!
 //! This is an integration test so the signal handlers live in their own
 //! process. Host execution is mutex-serialized.
@@ -31,7 +30,7 @@ use architectura::reference::{
     ReferenceCompletion, ReferenceCompletionError, ReferenceEmitter, ReferenceEmitterConfig,
     ReferenceValue, RegisterDelta, RegisterEnvironment,
 };
-use architectura::x86::decode::{sem_index, IcedX86Decoder};
+use architectura::x86::decode::sem_index;
 use architectura::x86::{coverage, profile_of, regmap, LONG64, X86_MANIFEST, X86_SEMANTICS};
 use architectura_core::{
     lookup, run_repeat_program_with_limits, AddrSpace, BinaryMode, ChoiceContext, ChoiceSpec,
@@ -41,7 +40,7 @@ use architectura_core::{
     RegisterRole, RegisterWritePolicy, RepeatProgramPart, ResourceLimits, SemanticCoverage,
 };
 use iced_x86::{
-    Code, CpuidFeature, Decoder, DecoderOptions, Encoder, EncodingKind, FlowControl, Instruction,
+    Code, CpuidFeature, Decoder, Encoder, EncodingKind, FlowControl, Instruction,
     MemoryOperand, Mnemonic, OpCodeOperandKind, OpKind, Register, RflagsBits,
 };
 
@@ -99,6 +98,11 @@ impl Fx {
     }
     fn set(&mut self, at: usize, bytes: &[u8]) {
         self.0[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+    fn project_error_pointers(&mut self, zero_idle: bool) {
+        if zero_idle && self.u16_at(2) & 0x80 == 0 {
+            self.0[6..24].fill(0);
+        }
     }
     fn top(&self) -> usize {
         usize::from((self.u16_at(2) >> 11) & 7)
@@ -806,7 +810,7 @@ fn seed_states(instr: &Instruction) -> Vec<HostState> {
             Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc
         );
         for state in &mut out {
-            bind_data_pointers(state);
+            bind_data_pointers(instr, state);
             if instr.has_rep_prefix() || instr.has_repe_prefix() || instr.has_repne_prefix() {
                 state.gpr[1] = 2;
             }
@@ -962,38 +966,6 @@ fn host_mxcsr_mask() -> u32 {
     *MASK
 }
 
-/// Number of low FIP bits this host sign-extends when restoring a 64-bit image.
-fn host_fxrstor_fip_bits() -> u64 {
-    static BITS: LazyLock<u64> = LazyLock::new(|| {
-        // Alternating bits distinguish every possible sign-extension width.
-        let pattern = 0xAAAA_AAAA_AAAA_AAAAu64;
-        let mut saved = Fx([0; 512]);
-        let mut trial = Fx([0; 512]);
-        unsafe {
-            core::arch::asm!(
-                "fxsave64 [{saved}]",
-                "fxsave64 [{trial}]",
-                "mov [{trial} + 8], {pattern}",
-                "fxrstor64 [{trial}]",
-                "fxsave64 [{trial}]",
-                "fxrstor64 [{saved}]",
-                saved = in(reg) saved.0.as_mut_ptr(),
-                trial = in(reg) trial.0.as_mut_ptr(),
-                pattern = in(reg) pattern,
-                options(nostack, preserves_flags),
-            );
-        }
-        let restored = trial.u64_at(8);
-        (1..=64)
-            .find(|width| {
-                let shift = 64 - width;
-                (((pattern << shift) as i64 >> shift) as u64) == restored
-            })
-            .unwrap_or_else(|| panic!("unexpected FXRSTOR64 FIP {restored:#018x}"))
-    });
-    *BITS
-}
-
 fn snapshot_string_window() -> [u8; STRING_WINDOW_LEN] {
     let mut out = [0u8; STRING_WINDOW_LEN];
     unsafe {
@@ -1057,13 +1029,6 @@ const PAGE_FAULT: architectura_core::FaultKind = architectura_core::FaultKind::n
     architectura_core::FaultTrigger::Page,
     architectura_core::FaultClass::Fault,
 );
-
-/// Implementation-defined choice: CMPS checks and reads ES:[rDI] before
-/// DS:[rSI] (Intel; `string_ops.asem`).
-const CMPS_ES_FIRST_KEY: u64 = 8851;
-/// Implementation-defined choice: ENTER write-probes its final stack top
-/// (Intel; `control_misc.asem`).
-const ENTER_PROBES_TOP_KEY: u64 = 8850;
 
 impl HostFpEnv {
     fn new() -> Self {
@@ -1241,18 +1206,8 @@ impl ChoiceEnvironment for HostFpEnv {
         spec: ChoiceSpec,
         context: ChoiceContext,
     ) -> Result<BitVector, EnvironmentError> {
-        // x87 implementation choices are this Intel host's, and so is the
-        // CMPS operand order (ES:[rDI] first).
         let correlation = spec.request.correlation;
-        if correlation == Some(architectura_core::ChoiceKey::new(CMPS_ES_FIRST_KEY))
-            || correlation == Some(architectura_core::ChoiceKey::new(ENTER_PROBES_TOP_KEY))
-        {
-            return BitVector::from_u64(1, spec.request.bits)
-                .map_err(|error| env_fail("choice", error));
-        }
-        if let Some(value) =
-            correlation.and_then(|key| architectura::x86::x87_policy::intel_core_policy(key.0))
-        {
+        if let Some(value) = correlation.and_then(|key| host_profile::choice(key.0)) {
             return BitVector::from_u64(value, spec.request.bits)
                 .map_err(|error| env_fail("choice", error));
         }
@@ -1650,7 +1605,7 @@ fn seed_x87(environment: &mut HostFpEnv, fx: &Fx) {
     environment.set_register(regmap::system(regmap::FPU_DS, 16), bv(0, 16));
     environment.set_register(
         regmap::system(regmap::FPU_POINTER_BITS, 8),
-        bv(host_fxrstor_fip_bits(), 8),
+        bv(host_profile::FX.fip_bits, 8),
     );
     environment.set_register(regmap::system(regmap::FPU_POINTER_KNOWN_BITS, 8), bv(64, 8));
     // CR4.OSFXSR is set (FXSAVE/FXRSTOR transfer MXCSR and XMM) and the
@@ -1808,7 +1763,7 @@ fn compare_x87(instr: &Instruction, host: &HostState, asem: &HostState) -> Vec<S
 }
 
 fn execute_archsem(bytes: &[u8], start: &HostState) -> Result<ArchsemOutcome, String> {
-    let decoded = IcedX86Decoder
+    let decoded = host_profile::decoder()
         .decode(bytes, VA, &decode_context())
         .map_err(|error| format!("decode: {error}"))?;
     let instruction = decoded.instruction;
@@ -1939,6 +1894,12 @@ fn execute_archsem(bytes: &[u8], start: &HostState) -> Result<ArchsemOutcome, St
 
     let mut out = *start;
     read_x87(&mut environment, &mut out.fx);
+    out.fx
+        .project_error_pointers(if needs_trap(instruction.instruction()) {
+            host_profile::FX.xsave_zero_idle_pointers
+        } else {
+            host_profile::FX.zero_idle_pointers
+        });
     for delta in &execution.outcome.state_delta.registers {
         apply_register_delta(&mut out, delta, instruction.instruction().encoding());
     }
@@ -2275,6 +2236,7 @@ mod host {
     const TRAP_OK: i32 = 0x10000;
     static mut TRAP_STATE: *mut HostState = ptr::null_mut();
     static mut TRAP_STUB: *const u8 = ptr::null();
+    static mut TRAP_FETCH_TARGET: Option<u64> = None;
     const ALTSTACK_LEN: usize = 1 << 16;
     static mut ALTSTACK: [u8; ALTSTACK_LEN] = [0; ALTSTACK_LEN];
     static mut ALTSTACK_READY: bool = false;
@@ -2304,12 +2266,21 @@ mod host {
             (*state).gpr[14] = g[libc::REG_R14 as usize] as u64;
             (*state).gpr[15] = g[libc::REG_R15 as usize] as u64;
             (*state).rflags = g[libc::REG_EFL as usize] as u64;
+            let fp = (*uc).uc_mcontext.fpregs.cast::<u8>();
+            ptr::copy_nonoverlapping(fp, (*state).fx.0.as_mut_ptr(), 512);
         }
     }
 
-    extern "C" fn trap_handler(sig: i32, _info: *mut libc::siginfo_t, uctx: *mut libc::c_void) {
+    extern "C" fn trap_handler(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c_void) {
         unsafe {
-            if sig == libc::SIGTRAP {
+            let g = &(*uctx.cast::<libc::ucontext_t>()).uc_mcontext.gregs;
+            let rip = g[libc::REG_RIP as usize] as u64;
+            // A taken AMD 16-bit near branch can leave the mapped code page.
+            let reached_target = sig == libc::SIGSEGV
+                && g[libc::REG_ERR as usize] & 16 != 0
+                && TRAP_FETCH_TARGET == Some(rip)
+                && (*info).si_addr() as u64 == rip;
+            if sig == libc::SIGTRAP || reached_target {
                 save_trap_state(uctx);
                 siglongjmp(ptr::addr_of_mut!(JMP_BUF).cast(), TRAP_OK);
             }
@@ -2332,12 +2303,14 @@ mod host {
 
     fn trampoline_trap(state: *mut HostState, _stub: *const u8) -> ! {
         const GPR: usize = offset_of!(HostState, gpr);
+        const FX: usize = offset_of!(HostState, fx);
         const RFLAGS: usize = offset_of!(HostState, rflags);
         const MXCSR: usize = offset_of!(HostState, mxcsr);
         const YMM: usize = offset_of!(HostState, ymm);
         unsafe {
             core::arch::asm!(
                 "mov r10, {state}",
+                "fxrstor64 [r10 + {fx}]",
                 "ldmxcsr [r10 + {mxcsr}]",
                 "vmovdqu ymm0,  [r10 + {ymm} + 0x00]",
                 "vmovdqu ymm1,  [r10 + {ymm} + 0x20]",
@@ -2379,6 +2352,7 @@ mod host {
                 stub = sym TRAP_STUB,
                 gpr = const GPR,
                 rflags = const RFLAGS,
+                fx = const FX,
                 mxcsr = const MXCSR,
                 ymm = const YMM,
                 options(noreturn),
@@ -2412,7 +2386,14 @@ mod host {
             }
         }
         save_host_simd();
+        let mut caller = Fx([0; 512]);
         let old = if trap {
+            let insn = Decoder::with_ip(64, bytes, stub as u64, host_profile::decoder().0).decode();
+            unsafe {
+                core::arch::asm!("fxsave64 [{0}]", in(reg) caller.0.as_mut_ptr(), options(nostack));
+                TRAP_FETCH_TARGET =
+                    (insn.op0_kind() == OpKind::NearBranch16).then(|| insn.near_branch_target());
+            }
             unsafe {
                 TRAP_STATE = &mut state;
                 TRAP_STUB = stub;
@@ -2435,6 +2416,11 @@ mod host {
         restore_handlers(&old);
         // A faulting instruction leaves the guest's x87 state behind.
         unsafe { core::arch::asm!("fninit") };
+        if trap {
+            unsafe {
+                core::arch::asm!("fxrstor64 [{0}]", in(reg) caller.0.as_ptr(), options(nostack));
+            }
+        }
         restore_host_simd();
         unsafe {
             TRAP_STATE = ptr::null_mut();
@@ -2764,7 +2750,7 @@ fn catalog_string_and_df_cases() -> Vec<(Instruction, Vec<u8>)> {
     ];
     let mut cases = Vec::new();
     for seed in SEEDS {
-        let mut decoder = Decoder::with_ip(64, seed, VA, DecoderOptions::NONE);
+        let mut decoder = Decoder::with_ip(64, seed, VA, host_profile::decoder().0);
         if !decoder.can_decode() {
             continue;
         }
@@ -2805,7 +2791,7 @@ fn catalog_rep_cases() -> Vec<(Instruction, Vec<u8>)> {
     ];
     let mut cases = Vec::new();
     for seed in SEEDS {
-        let mut decoder = Decoder::with_ip(64, seed, VA, DecoderOptions::NONE);
+        let mut decoder = Decoder::with_ip(64, seed, VA, host_profile::decoder().0);
         if !decoder.can_decode() {
             continue;
         }
@@ -2842,7 +2828,8 @@ fn uses_explicit_memory(instr: &Instruction) -> bool {
 }
 
 fn uses_data_arena(instr: &Instruction) -> bool {
-    uses_string_memory(instr)
+    instr.mnemonic() == Mnemonic::Clzero
+        || uses_string_memory(instr)
         || uses_explicit_memory(instr)
         || instr.is_stack_instruction()
         || instr.has_rep_prefix()
@@ -2880,8 +2867,11 @@ thread_local! {
     static SEQUENTIAL_ATOMICS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn bind_data_pointers(state: &mut HostState) {
+fn bind_data_pointers(instr: &Instruction, state: &mut HostState) {
     let addr = string_arena_addr();
+    if instr.mnemonic() == Mnemonic::Clzero {
+        state.gpr[0] = addr + STRING_RSI_OFF + 7;
+    }
     state.gpr[6] = addr + STRING_RSI_OFF + RSI_MISALIGN.with(std::cell::Cell::get);
     state.gpr[7] = addr + STRING_RDI_OFF;
     state.gpr[4] = addr + STACK_TOP_OFF;
@@ -3091,7 +3081,7 @@ fn catalog_cases() -> Vec<(Instruction, Vec<u8>)> {
 }
 
 fn fuzz_bytes_case(bytes: &[u8]) -> Option<(Instruction, Vec<u8>)> {
-    let mut decoder = Decoder::with_ip(64, bytes, VA, DecoderOptions::NONE);
+    let mut decoder = Decoder::with_ip(64, bytes, VA, host_profile::decoder().0);
     if !decoder.can_decode() {
         return None;
     }
@@ -3371,6 +3361,8 @@ fn remaining_crypto_oracle(instr: &Instruction, start: &HostState) -> Option<Hos
         }
         _ => return None,
     }
+    out.fx
+        .project_error_pointers(host_profile::FX.zero_idle_pointers);
     Some(out)
 }
 
@@ -3378,7 +3370,7 @@ fn probe_state(instr: &Instruction) -> HostState {
     if uses_data_arena(instr) || needs_trap(instr) {
         prepare_string_arena();
         let mut state = HostState::blank();
-        bind_data_pointers(&mut state);
+        bind_data_pointers(instr, &mut state);
         if instr.has_rep_prefix() || instr.has_repe_prefix() || instr.has_repne_prefix() {
             state.gpr[1] = 2;
         }
@@ -4174,7 +4166,7 @@ fn stack_and_branch_semantics_match_the_host_cpu() {
                 && format!("{:?}", instr.mnemonic()).starts_with('J'))
             // iced also encodes the AMD-only 64-bit rel16 forms; the Intel
             // decode (archsem's and the host's) reads those bytes differently.
-            && Decoder::with_ip(64, bytes, VA, DecoderOptions::NONE).decode().code() == instr.code();
+            && Decoder::with_ip(64, bytes, VA, host_profile::decoder().0).decode().code() == instr.code();
         if near_jump_or_jcc {
             if let Err(error) = execute_archsem(bytes, &probe_state(instr)) {
                 refused_branches.push(format!("{:?} {bytes:02x?}: {error}", instr.code()));
@@ -4693,7 +4685,7 @@ fn gs_fx_archsem(
     arena: &[u8],
 ) -> Result<(Option<&'static str>, HostFpEnv), String> {
     let bv = |value: u64, bits: u16| BitVector::from_u64(value, bits).unwrap();
-    let decoded = IcedX86Decoder
+    let decoded = host_profile::decoder()
         .decode(bytes, VA, &decode_context())
         .map_err(|error| format!("decode: {error}"))?;
     let instruction = decoded.instruction;
@@ -4806,6 +4798,7 @@ fn gs_based_fx_images_match_the_host_cpu() {
             } else {
                 let mut asem = seed;
                 read_x87(&mut environment, &mut asem);
+                asem.project_error_pointers(host_profile::FX.zero_idle_pointers);
                 let mxcsr = environment
                     .read_register(RegisterDesc::new(
                         RegisterId::system(regmap::MXCSR, regmap::ARCH),
@@ -5043,7 +5036,7 @@ fn rep_pf_archsem(
     pages: &[(u64, Vec<u8>)],
 ) -> Result<(Option<(u64, u64)>, RepPfRegs), String> {
     let bv = |value: u64, bits: u16| BitVector::from_u64(value, bits).unwrap();
-    let decoded = IcedX86Decoder
+    let decoded = host_profile::decoder()
         .decode(bytes, VA, &decode_context())
         .map_err(|error| format!("decode: {error}"))?;
     let instruction = decoded.instruction;
@@ -5145,17 +5138,8 @@ fn rep_pf_archsem(
     ))
 }
 
-/// REPE/REPNE CMPS/SCAS whose iteration 3 page-faults (flat model, 64-bit),
-/// against the CPU. SDM Vol. 2B REP/REPE/REPNE: "When a fault occurs during
-/// the execution of a CMPS or SCAS instruction that is prefixed with REPE or
-/// REPNE, the EFLAGS value is restored to the state prior to the execution of
-/// the instruction"; the two completed iterations' RCX/RSI/RDI progress stays.
-/// The host must show exactly that (asserted, so every case really faults
-/// after completed iterations with distinguishable flags), and archsem's
-/// visible state at its `#PF` must equal the host's, with the host's fault
-/// address inside the access archsem faulted on. Two cases fault on both
-/// operands of one iteration: the host reports ES:[RDI], archsem's
-/// implementation-defined CMPS order (key 8851) bound to this Intel host.
+/// Compare the flags, count, pointers and fault address when iteration
+/// three faults. Simultaneous operand faults also check the host's CMPS order.
 #[test]
 fn rep_compare_page_faults_after_completed_iterations_match_the_host_cpu() {
     let _guard = DIFF_LOCK.lock().expect("host differential lock");
@@ -5244,7 +5228,14 @@ fn rep_compare_page_faults_after_completed_iterations_match_the_host_cpu() {
             mismatches.push(format!("{name}: host did not page-fault ({host_fault:?})"));
             continue;
         };
-        if host.rcx != start.rcx - 2 || host.rflags & STATUS_MASK != start.rflags & STATUS_MASK {
+        let expected_flags = if host_profile::CMPS.progress_flags {
+            let (fault, prefix) = rep_pf_host(bytes, rax, RepPfRegs { rcx: 2, ..start });
+            assert!(fault.is_none());
+            prefix.rflags
+        } else {
+            start.rflags
+        };
+        if host.rcx != start.rcx - 2 || host.rflags & STATUS_MASK != expected_flags & STATUS_MASK {
             mismatches.push(format!(
                 "{name}: host scenario differs: {host:x?} from {start:x?}"
             ));
@@ -5459,7 +5450,7 @@ fn write_probe_archsem(
 ) -> Result<(ProbeFault, HostFpEnv), String> {
     let bv = |value: u64, bits: u16| BitVector::from_u64(value, bits).unwrap();
     let page = write_probe_pages();
-    let decoded = IcedX86Decoder
+    let decoded = host_profile::decoder()
         .decode(bytes, VA, &decode_context())
         .map_err(|error| format!("decode: {error}"))?;
     let instruction = decoded.instruction;
