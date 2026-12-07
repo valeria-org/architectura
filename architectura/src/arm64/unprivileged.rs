@@ -16,7 +16,7 @@ pub struct AccessControls {
     pub current_el: ExceptionLevel,
     /// FEAT_UAO and PSTATE.UAO are both active.
     pub uao: bool,
-    /// EffectiveHCR_EL2_NVx()[1:0] is 0b11.
+    /// `EffectiveHCR_EL2_NVx()[1:0]` is `0b11`.
     pub virtual_el2_permissions: bool,
     /// The EL0 translation regime is the EL2 host regime.
     pub el0_is_host: bool,

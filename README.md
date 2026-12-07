@@ -35,60 +35,24 @@ Add `architectura` to your `Cargo.toml` (its default features include `ir`, `sim
 architectura = { version = "0.1", features = ["x86"] }
 ```
 
-Decode `[0x48, 0x01, 0xd8]` (`add rax, rbx`), lift it into typed neutral RTL, validate, and simplify:
+Decode `[0x48, 0x01, 0xd8]` (`add rax, rbx`), lift it into typed neutral RTL, validate, and simplify with [`architectura::lifter::Lifter`](architectura/src/lifter.rs):
 
 ```rust
-use architectura::core::{
-    lookup_checked, BinaryMode, DecodeContext, DecodeFeature, Decoder, EnabledFeatures,
-    InsnView, LiftCtx, NoDecodeState, NoState, ResourceLimits,
-};
-use architectura::ir::RtlEmitter;
-use architectura::simplify::simplify_fragment;
-use architectura::x86::{
-    decode::{sem_index, IcedX86Decoder},
-    profile_of, LONG64, X86_MANIFEST, X86_SEMANTICS,
-};
+use architectura::lifter::{Lifter, TargetArch};
+use architectura::simplify::OutputDemand;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let bytes = [0x48, 0x01, 0xd8]; // add rax, rbx
-    let va = 0x401000;
-
-    let features = EnabledFeatures::try_from_iter(
-        (0..X86_MANIFEST.extensions.len()).map(|i| DecodeFeature(i as u16)),
-        &ResourceLimits::STANDARD,
-    )?;
-    let decode_ctx = DecodeContext::for_manifest(
-        &X86_MANIFEST,
-        LONG64,
-        features,
-        NoDecodeState,
-        &ResourceLimits::STANDARD,
-    )?;
-
-    let insn = IcedX86Decoder.decode(&bytes, va, &decode_ctx)?.instruction;
-    let entry = lookup_checked(X86_SEMANTICS, sem_index(insn.instruction()).ok_or("unrouted")?)?;
-
-    let mut emitter = RtlEmitter::new();
-    let mut state = NoState;
-    let mut ctx = LiftCtx {
-        emitter: &mut emitter,
-        arch: &X86_MANIFEST,
-        mode: LONG64,
-        profile: profile_of(LONG64).ok_or("unknown mode")?,
-        insn_va: insn.address(),
-        next_va: insn.next_address(),
-        image: None,
-        binary_mode: BinaryMode::Image,
-        arch_state: &mut state,
-    };
-
-    let control = architectura::x86::lift(&mut ctx, &insn, entry)?;
-    let mut fragment = emitter.finish(control);
-    fragment.validate()?;
-    simplify_fragment(&mut fragment)?;
+    let lifter = Lifter::builder(TargetArch::X86_64)
+        .simplify(true)
+        .build()?;
+    let add = lifter.lift_instruction(&[0x48, 0x01, 0xd8], 0x401000)?;
+    let facts = add.bit_effects(&OutputDemand::all())?;
+    println!("{} ({} nodes, {} reads)", add.metadata.disassembly, add.fragment.nodes.len(), facts.reads.len());
     Ok(())
 }
 ```
+
+For custom `IrEmitter` backends or explicit decode/lift control, the lower-level `DecodeContext` / `LiftCtx` / `architectura::x86::lift` entry points remain available directly.
 
 Bytecode frontends expose single-call CFG lifters out of the box (enable `features = ["evm"]`):
 

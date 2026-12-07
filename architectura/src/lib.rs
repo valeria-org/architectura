@@ -5,6 +5,7 @@
 //!
 //! - [`core`] — IR-agnostic [`IrEmitter`](core::IrEmitter) trait, `SemProgram` micro-op VM, manifests, and guest contracts (re-exported from `architectura-core`).
 //! - `ir` *(feature `ir`, default)* — Typed backend-neutral RTL/SSA (`Fragment`, `Function`), CFG driver, and provenance graphs.
+//! - `lifter` *(feature `ir`, default)* — High-level ergonomic x86/AArch64 instruction, repeat, and CFG lifting facade (`Lifter`).
 //! - `simplify` *(feature `simplify`, default)* — Effect-aware integer simplification, known-bits, and demanded-bits passes.
 //! - `record` *(feature `record`, default)* — Deterministic action-stream recorder (`ActionRecorder`).
 //! - `reference` *(feature `reference`, default)* — Concrete reference interpreter (`ConcreteEnvironment`).
@@ -16,6 +17,9 @@ pub use architectura_core as core;
 
 #[cfg(feature = "ir")]
 pub mod ir;
+
+#[cfg(feature = "ir")]
+pub mod lifter;
 
 #[cfg(feature = "simplify")]
 pub mod simplify;
