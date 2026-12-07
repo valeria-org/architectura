@@ -43,8 +43,9 @@ extern "C" {
 #define ARCHSEM_ABI_VERSION 4u
 /* Bumped by every compatible revision of the ABI: new functions, constants,
  * and fields appended to options records. Revision 1 added optimization
- * options (archsem_optimize_options). */
-#define ARCHSEM_ABI_MINOR_VERSION 11u
+ * options (archsem_optimize_options). Revision 12 added register and repeat
+ * bit-fact analyses (archsem_bit_analysis, archsem_bit_effects). */
+#define ARCHSEM_ABI_MINOR_VERSION 12u
 #define ARCHSEM_NO_SOURCE_LINE UINT32_MAX
 
 /* The ABI revision the loaded library implements. Compare it against
@@ -2455,6 +2456,95 @@ const archsem_sym_path *archsem_symbolic_report_paths(const archsem_symbolic_rep
                                                       size_t *count);
 /* An expression rendered as text (cut off after 4 KiB). Cached. */
 const char *archsem_symbolic_expr_text(const archsem_symbolic_report *report, uint32_t index);
+
+/* ─── register & repeat bit facts (minor version 12) ────────────────────── */
+
+/* Flags for archsem_bit_demand.flags. */
+/* Drop every flag register written by the fragment or repeat group before
+ * applying explicit register overrides. */
+#define ARCHSEM_BIT_DEMAND_DROP_FLAGS (1u << 0)
+#define ARCHSEM_BIT_DEMAND_KNOWN_FLAGS (ARCHSEM_BIT_DEMAND_DROP_FLAGS)
+
+/* One per-parent register output-demand override. `reg` may be a structural
+ * register identity or (with `reg.bits == 0` and `reg.name != NULL`) a register
+ * name resolved against the fragment's architecture. `limbs` is a little-endian
+ * bit mask in parent-register coordinates (NULL / 0 drops the register). */
+typedef struct archsem_register_demand {
+    archsem_register reg;
+    const uint64_t *limbs;
+    uint32_t limb_count;
+    uint32_t reserved;
+} archsem_register_demand;
+
+typedef struct archsem_bit_demand {
+    uint32_t struct_size;
+    uint32_t flags; /* ARCHSEM_BIT_DEMAND_* */
+    const archsem_register_demand *registers;
+    size_t register_count;
+} archsem_bit_demand;
+
+/* Demanded bits of one read register slice. */
+typedef struct archsem_register_read_demand {
+    archsem_register reg;
+    const uint64_t *demanded; /* little-endian limbs covering reg.bits */
+    uint32_t limb_count;
+    uint32_t demanded_bit_count;
+} archsem_register_read_demand;
+
+/* Known-bit and unsigned-range facts of one register write, in program order. */
+typedef struct archsem_register_write_facts {
+    archsem_register reg;
+    uint32_t write_policy;      /* ARCHSEM_WRITE_POLICY_* */
+    uint8_t conditional;        /* non-zero when guarded by a runtime predicate */
+    uint8_t may_be_invalid;     /* non-zero when a partial operation may fail */
+    uint8_t choice_dependent;   /* non-zero when influenced by an arch choice */
+    uint8_t has_unsigned_range; /* non-zero when range_min/range_max are present */
+    const uint64_t *known_zero; /* little-endian limbs covering reg.bits */
+    const uint64_t *known_one;  /* little-endian limbs covering reg.bits */
+    const uint64_t *range_min;  /* NULL when !has_unsigned_range */
+    const uint64_t *range_max;  /* NULL when !has_unsigned_range */
+    uint32_t limb_count;
+    uint32_t reserved;
+} archsem_register_write_facts;
+
+typedef struct archsem_bit_analysis archsem_bit_analysis;
+typedef struct archsem_bit_effects archsem_bit_effects;
+
+/* Reusable forward analysis for one standalone fragment or repeat group. */
+archsem_status archsem_fragment_bit_analysis(const archsem_fragment *fragment,
+                                             archsem_bit_analysis **out, archsem_error **error);
+archsem_status archsem_repeat_bit_analysis(const archsem_fragment *root,
+                                           const archsem_fragment *body,
+                                           const archsem_fragment *latch,
+                                           archsem_bit_analysis **out, archsem_error **error);
+archsem_status archsem_lifter_repeat_bit_analysis(const archsem_lifter *lifter,
+                                                  const uint8_t *bytes, size_t len,
+                                                  uint64_t address, archsem_bit_analysis **out,
+                                                  archsem_error **error);
+/* `demand` may be NULL (every bit of every register is demanded). */
+archsem_status archsem_bit_analysis_effects(const archsem_bit_analysis *analysis,
+                                            const archsem_bit_demand *demand,
+                                            archsem_bit_effects **out, archsem_error **error);
+void archsem_bit_analysis_free(archsem_bit_analysis *analysis);
+
+/* One-shot convenience wrappers. `demand` may be NULL. */
+archsem_status archsem_fragment_bit_effects(const archsem_fragment *fragment,
+                                            const archsem_bit_demand *demand,
+                                            archsem_bit_effects **out, archsem_error **error);
+archsem_status archsem_repeat_bit_effects(const archsem_fragment *root,
+                                          const archsem_fragment *body,
+                                          const archsem_fragment *latch,
+                                          const archsem_bit_demand *demand,
+                                          archsem_bit_effects **out, archsem_error **error);
+
+const archsem_register_read_demand *archsem_bit_effects_reads(const archsem_bit_effects *effects,
+                                                              size_t *count);
+const archsem_register_write_facts *archsem_bit_effects_writes(const archsem_bit_effects *effects,
+                                                               size_t *count);
+const archsem_intrinsic_register_effect *
+archsem_bit_effects_opaque_registers(const archsem_bit_effects *effects, size_t *count);
+uint8_t archsem_bit_effects_indexed_access(const archsem_bit_effects *effects);
+void archsem_bit_effects_free(archsem_bit_effects *effects);
 
 #ifdef __cplusplus
 } /* extern "C" */

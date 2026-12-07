@@ -291,6 +291,7 @@ optional mutations rather than pretending to one exact version.
 | Typed floating point (`FpOp`, `FpUnOp`, `FpCmp`, `RoundMode`) | ✅ | per node: kind, op/predicate, rounding, formats, signedness, IEEE status value |
 | Opaque descriptors, memory contracts, choices, fences, faults | ✅ | typed per-node records (register effects, events, ordering, guards, domains); `detail` text too |
 | Instruction simplification/optimization | ✅ | `ARCHSEM_LIFTER_OPTIMIZE` |
+| Register & repeat bit facts (`RegisterBitAnalysis`, `RepeatBitAnalysis`) | ✅ | known bits, unsigned ranges, demanded input bits, opaque register effects (`archsem_bit_analysis`, `archsem_bit_effects`) |
 | Decoder extension selection | ✅ | by manifest name |
 | Register files (`RegisterFile`, banks, flag model) | ✅ | every view with its storage parent; SP/LR/XZR and status flags marked |
 | Semantic catalog introspection | ✅ | row, provider, fidelity, profiles, program listing |

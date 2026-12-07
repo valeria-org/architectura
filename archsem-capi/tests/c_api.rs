@@ -1808,3 +1808,124 @@ fn arm64_reciprocal_status_boundaries_expose_trace_and_guarded_sticky_write() {
         assert_eq!(fragment.nodes()[write].bits, 32);
     }
 }
+
+#[test]
+fn bit_facts_expose_zeroing_idioms_narrowed_demand_and_repeats() {
+    let lifter = Lifter::new(abi::ARCH_X86_64, 0);
+
+    // xor eax, eax: no demanded reads, RAX = 0, ZF/PF = 1, CF/SF/OF = 0, AF choice-dependent.
+    let xor = lifter.lift(&[0x31, 0xc0], 0x1000).unwrap();
+    let mut effects = ptr::null_mut();
+    let mut err = ptr::null_mut();
+    let status =
+        unsafe { archsem_fragment_bit_effects(xor.0, ptr::null(), &mut effects, &mut err) };
+    assert_eq!(status, abi::STATUS_OK);
+    assert!(err.is_null());
+    let mut read_count = 0usize;
+    let reads = unsafe { archsem_bit_effects_reads(effects, &mut read_count) };
+    let reads = if read_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(reads, read_count) }
+    };
+    assert!(reads.iter().all(|r| r.demanded_bit_count == 0));
+
+    let mut write_count = 0usize;
+    let writes = unsafe { archsem_bit_effects_writes(effects, &mut write_count) };
+    let writes = unsafe { std::slice::from_raw_parts(writes, write_count) };
+    let rax_write = writes
+        .iter()
+        .find(|w| unsafe { text(w.reg.name) } == "rax")
+        .unwrap();
+    assert_eq!(rax_write.may_be_invalid, 0);
+    assert_eq!(rax_write.limb_count, 1);
+    assert_eq!(unsafe { *rax_write.known_zero }, u64::MAX);
+    assert_eq!(unsafe { *rax_write.known_one }, 0);
+    assert_eq!(rax_write.has_unsigned_range, 1);
+    assert_eq!(unsafe { *rax_write.range_min }, 0);
+    assert_eq!(unsafe { *rax_write.range_max }, 0);
+    let af_write = writes
+        .iter()
+        .find(|w| unsafe { text(w.reg.name) } == "af")
+        .unwrap();
+    assert_eq!(af_write.choice_dependent, 1);
+    unsafe { archsem_bit_effects_free(effects) };
+
+    // Reusable analysis on `add rax, rbx`: drop flags and narrow RAX to low 8 bits.
+    let add = lifter.lift(&[0x48, 0x01, 0xd8], 0x1000).unwrap();
+    let mut analysis = ptr::null_mut();
+    let status = unsafe { archsem_fragment_bit_analysis(add.0, &mut analysis, &mut err) };
+    assert_eq!(status, abi::STATUS_OK);
+    let rax_name = std::ffi::CString::new("rax").unwrap();
+    let mask = [0xffu64];
+    let mut reg_entry = abi::RegisterDemand {
+        reg: abi::Register::NONE,
+        limbs: mask.as_ptr(),
+        limb_count: 1,
+        reserved: 0,
+    };
+    reg_entry.reg.name = rax_name.as_ptr();
+    let demand = abi::BitDemand {
+        struct_size: std::mem::size_of::<abi::BitDemand>() as u32,
+        flags: abi::BIT_DEMAND_DROP_FLAGS,
+        registers: &reg_entry,
+        register_count: 1,
+    };
+    let mut narrowed = ptr::null_mut();
+    let status =
+        unsafe { archsem_bit_analysis_effects(analysis, &demand, &mut narrowed, &mut err) };
+    assert_eq!(status, abi::STATUS_OK);
+    let mut rcount = 0usize;
+    let rptr = unsafe { archsem_bit_effects_reads(narrowed, &mut rcount) };
+    let rslice = unsafe { std::slice::from_raw_parts(rptr, rcount) };
+    for name in ["rax", "rbx"] {
+        let entry = rslice
+            .iter()
+            .find(|r| unsafe { text(r.reg.name) } == name)
+            .unwrap();
+        assert_eq!(entry.demanded_bit_count, 8);
+        assert_eq!(unsafe { *entry.demanded }, 0xff);
+    }
+    unsafe {
+        archsem_bit_effects_free(narrowed);
+        archsem_bit_analysis_free(analysis);
+    }
+
+    // REP instruction via single-call lifter repeat analysis and via standalone fragment refusal.
+    let rep_bytes = [0xf3u8, 0xa4]; // rep movsb
+    let rep_frag = lifter.lift(&rep_bytes, 0x2000).unwrap();
+    let mut rejected = ptr::null_mut();
+    let status = unsafe { archsem_fragment_bit_analysis(rep_frag.0, &mut rejected, &mut err) };
+    assert_eq!(status, abi::STATUS_UNSUPPORTED);
+    assert!(rejected.is_null());
+    unsafe { archsem_error_free(err) };
+
+    let mut rep_analysis = ptr::null_mut();
+    let status = unsafe {
+        archsem_lifter_repeat_bit_analysis(
+            lifter.0,
+            rep_bytes.as_ptr(),
+            rep_bytes.len(),
+            0x2000,
+            &mut rep_analysis,
+            &mut err,
+        )
+    };
+    assert_eq!(status, abi::STATUS_OK);
+    let mut rep_effects = ptr::null_mut();
+    let status = unsafe {
+        archsem_bit_analysis_effects(rep_analysis, ptr::null(), &mut rep_effects, &mut err)
+    };
+    assert_eq!(status, abi::STATUS_OK);
+    let mut rep_rcount = 0usize;
+    let rep_rptr = unsafe { archsem_bit_effects_reads(rep_effects, &mut rep_rcount) };
+    assert!(rep_rcount > 0 && !rep_rptr.is_null());
+    let mut rep_wcount = 0usize;
+    let rep_wptr = unsafe { archsem_bit_effects_writes(rep_effects, &mut rep_wcount) };
+    let rep_writes = unsafe { std::slice::from_raw_parts(rep_wptr, rep_wcount) };
+    assert!(rep_writes.iter().any(|w| w.conditional != 0));
+    unsafe {
+        archsem_bit_effects_free(rep_effects);
+        archsem_bit_analysis_free(rep_analysis);
+    }
+}
