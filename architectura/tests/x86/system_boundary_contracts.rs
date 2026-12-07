@@ -125,6 +125,52 @@ fn virtualization_boundaries_name_the_sdm_faults_and_external_control() {
     assert_eq!(vmmcall.control, OpaqueControlBehavior::Unknown);
 }
 
+/// VMREAD/VMWRITE no longer clobber every flag: the program writes the six
+/// status flags itself from the opaque VMX status output
+/// (`reference_suite`'s `x86_privileged_exceptions` executes the values).
+#[test]
+fn vmx_field_accesses_report_status_through_explicit_flags() {
+    use architectura_core::Flag;
+    for (mnemonic, input_bits, output_bits) in [
+        ("VMREAD", &[64][..], &[64, 64][..]),
+        ("VMWRITE", &[64, 64][..], &[64][..]),
+    ] {
+        let program = generated_virtualization::program_for(mnemonic).expect("VMX route");
+        let descriptor = program
+            .ops
+            .iter()
+            .find_map(|operation| match operation {
+                MicroOpRef::OpaqueIntrinsic { descriptor, .. } => Some(*descriptor),
+                _ => None,
+            })
+            .expect("VMX status boundary")
+            .materialize_with_limits(input_bits, output_bits, &ResourceLimits::STANDARD)
+            .expect("VMX descriptor materializes");
+        assert!(!descriptor.clobbers_all_flags(), "{mnemonic}");
+        assert!(descriptor.registers.is_empty(), "{mnemonic}");
+        let written: Vec<Flag> = program
+            .ops
+            .iter()
+            .filter_map(|operation| match operation {
+                MicroOpRef::WriteFlag { flag, .. } => Some(*flag),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            written,
+            [
+                Flag::Carry,
+                Flag::Zero,
+                Flag::Parity,
+                Flag::AuxCarry,
+                Flag::Sign,
+                Flag::Overflow,
+            ],
+            "{mnemonic}"
+        );
+    }
+}
+
 #[test]
 fn xrstor_clobbers_mode_visible_xstate_without_destroying_general_purpose_state() {
     let program = generated_system_memory::program_for("XRSTOR").expect("XRSTOR route");

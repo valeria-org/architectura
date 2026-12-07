@@ -5631,21 +5631,36 @@ mod vm_tests {
         assert_eq!(rdtsc_writes, vec![(regmap::RAX, 32), (regmap::RDX, 32)]);
 
         let rdtscp = run("RDTSCP");
-        assert!(
-            matches!(
-                rdtscp.actions.first(),
-                Some(SemanticAction::Fence {
-                    request: FenceRequest {
-                        kind: FenceKind::Memory,
-                        ordering: MemoryOrdering::Acquire,
-                        scope: FenceScope::System,
-                        domain: FenceDomain::FullSystem,
-                        access: FenceAccess::Reads,
-                        completion: FenceCompletion::CompleteAccesses,
+        let fence = rdtscp
+            .actions
+            .iter()
+            .position(|action| {
+                matches!(
+                    action,
+                    SemanticAction::Fence {
+                        request: FenceRequest {
+                            kind: FenceKind::Memory,
+                            ordering: MemoryOrdering::Acquire,
+                            scope: FenceScope::System,
+                            domain: FenceDomain::FullSystem,
+                            access: FenceAccess::Reads,
+                            completion: FenceCompletion::CompleteAccesses,
+                        }
                     }
-                })
-            ),
-            "RDTSCP must complete the guaranteed prior-read edge before sampling TSC"
+                )
+            })
+            .expect("RDTSCP must complete the guaranteed prior-read edge before sampling TSC");
+        let tsd_check = rdtscp
+            .actions
+            .iter()
+            .position(|action| matches!(action, SemanticAction::TrapIf { kind, .. } if kind.name == "#GP"))
+            .expect("RDTSCP checks CR4.TSD at CPL > 0");
+        assert!(tsd_check < fence, "a faulting RDTSCP orders nothing");
+        assert!(
+            !rdtscp.actions[..fence]
+                .iter()
+                .any(|action| matches!(action, SemanticAction::Choice { .. })),
+            "RDTSCP samples TSC only after the prior-read edge"
         );
         assert_eq!(
             rdtscp

@@ -13,7 +13,7 @@ use architectura_core::vm::{
 };
 use architectura_core::{
     ArithKind, AtomicAccess, AtomicDomain, AtomicInterleaving, AtomicOp, AtomicScope, AtomicUnit,
-    Flag, MemoryOrdering, MemoryOrderingSource, ReservationAction,
+    BinOp, MemoryOrdering, MemoryOrderingSource, ReservationAction,
 };
 use architectura_lang::RouteKind;
 
@@ -125,53 +125,41 @@ fn expected_neg() -> String {
     format!("{}", display_sem_program(&SemProgramRef::new(4, &ops)))
 }
 
-fn expected_inc_dec(op: AtomicOp) -> String {
-    // The zero constant that only fed the old `or(carry, 0)` copy is gone with
-    // it, so every slot below shifts down one and the program needs six slots
-    // (the stale `@slots(7)` over-allocation is gone from the source).
+fn expected_inc_dec(op: AtomicOp, binop: BinOp, flags: ArithKind) -> String {
+    // INC/DEC leave CF alone: the carry-keeping flag rule needs neither a CF
+    // read nor a CF write, exactly as in the non-atomic programs.
     let ops = [
-        MicroOpRef::ReadFlag {
-            dst: 0,
-            flag: Flag::Carry,
-        },
-        MicroOpRef::Snapshot {
-            dst: 1,
-            a: 0,
-            w: ImmExprRef::Lit(1),
-        },
-        MicroOpRef::EffAddr { dst: 2, op: 0 },
+        MicroOpRef::EffAddr { dst: 0, op: 0 },
         MicroOpRef::Const {
-            dst: 3,
+            dst: 1,
             val: ImmExprRef::Lit(1),
             w: ImmExprRef::DstWidth,
         },
         MicroOpRef::AtomicRmw {
-            dst: 4,
+            dst: 2,
             op,
-            addr: 2,
-            val: 3,
+            addr: 0,
+            val: 1,
             w: ImmExprRef::DstWidth,
             event: X86_ATOMIC_EVENT,
         },
-        MicroOpRef::BinOpEntry {
-            dst: 5,
-            a: 4,
-            b: 3,
+        MicroOpRef::BinOp {
+            dst: 3,
+            op: binop,
+            a: 2,
+            b: 1,
             w: ImmExprRef::DstWidth,
         },
-        MicroOpRef::EmitFlagsEntry {
-            result: 5,
-            a: 4,
-            b: 3,
+        MicroOpRef::EmitFlags {
+            kind: flags,
+            result: 3,
+            a: 2,
+            b: 1,
             w: ImmExprRef::DstWidth,
-        },
-        MicroOpRef::WriteFlag {
-            flag: Flag::Carry,
-            src: 1,
         },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
-    format!("{}", display_sem_program(&SemProgramRef::new(6, &ops)))
+    format!("{}", display_sem_program(&SemProgramRef::new(4, &ops)))
 }
 
 fn assert_event(event: &AtomicEventSpec, route: &str) {
@@ -262,8 +250,20 @@ fn atomic_alu_routes_match_handwritten_streams_and_event_contract() {
         ("XOR", AtomicOp::Xor, 4, 2, expected_binary(AtomicOp::Xor)),
         ("NOT", AtomicOp::Not, 3, 2, expected_not()),
         ("NEG", AtomicOp::Neg, 4, 2, expected_neg()),
-        ("INC", AtomicOp::Add, 6, 4, expected_inc_dec(AtomicOp::Add)),
-        ("DEC", AtomicOp::Sub, 6, 4, expected_inc_dec(AtomicOp::Sub)),
+        (
+            "INC",
+            AtomicOp::Add,
+            4,
+            2,
+            expected_inc_dec(AtomicOp::Add, BinOp::Add, ArithKind::AddKeepCarry),
+        ),
+        (
+            "DEC",
+            AtomicOp::Sub,
+            4,
+            2,
+            expected_inc_dec(AtomicOp::Sub, BinOp::Sub, ArithKind::SubKeepCarry),
+        ),
     ];
 
     assert_eq!(unit.programs.len(), expected.len());

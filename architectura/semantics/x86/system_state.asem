@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.system_state;
+import "privilege.asem";
 import "registers.asem";
 
 fault CLI_PRIVILEGE = "#GP" trigger privileged class fault;
@@ -298,6 +299,60 @@ opaque intrinsic clts_state {
     };
 }
 
+// MOV to a control register, after its CPL check. The boundary holds what the
+// register model does not: the reserved-bit and invalid-combination #GP(0)
+// checks of the loaded value (CR0.PG without CR0.PE, CR4.PCIDE, a reserved
+// CR3/CR4/CR8 bit, ...) and the side effects of the load (TLB invalidation,
+// paging-mode and task-priority changes). The input is the loaded value; the
+// decoded destination operand names the register.
+opaque intrinsic mov_to_cr_state {
+    identity: "x86.mov_to_cr";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// MOV to a debug register, after its CPL and DR7.GD checks: the #GP(0) for a
+// set bit in DR6/DR7[63:32] and the breakpoint re-arming the load causes.
+opaque intrinsic mov_to_dr_state {
+    identity: "x86.mov_to_dr";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
 // The successful CLI has no extra side effect beyond clearing IF (or VIF
 // under PVI/VME) and is kept as an ordering boundary matching `sti_state`.
 // Inputs are the old and updated RFLAGS control images.
@@ -429,19 +484,25 @@ template load_lidt() {
     finish fallthrough;
 }
 
+// SGDT/SIDT are #GP(0) at CPL > 0 under CR4.UMIP.
 template store_sgdt() {
+    expand require_ring0_when_cr4(2048);
     opaque (descriptor) = sgdt_state() : bits<operand_width(0)>;
     write operand 0 <- descriptor;
     finish fallthrough;
 }
 
 template store_sidt() {
+    expand require_ring0_when_cr4(2048);
     opaque (descriptor) = sidt_state() : bits<operand_width(0)>;
     write operand 0 <- descriptor;
     finish fallthrough;
 }
 
+// RDMSR/WRMSR are #GP(0) unless CPL = 0; the MSR index check and the MSR
+// contents stay behind the opaque boundary.
 template read_msr() {
+    expand require_ring0();
     let index = read reg RCX : bits<32>;
     opaque (value) = rdmsr_state(index) : bits<64>;
     let low = trunc(value) : bits<32>;
@@ -454,6 +515,7 @@ template read_msr() {
 }
 
 template write_msr() {
+    expand require_ring0();
     let index = read reg RCX : bits<32>;
     let low = read reg RAX : bits<32>;
     let high = read reg RDX : bits<32>;
@@ -461,7 +523,10 @@ template write_msr() {
     finish fallthrough;
 }
 
+// XGETBV is #UD while CR4.OSXSAVE is clear, at any privilege level; the XCR
+// index check and the XCR contents stay behind the opaque boundary.
 template read_xgetbv() {
+    expand require_osxsave();
     let index = read reg RCX : bits<32>;
     opaque (value) = xgetbv_state(index) : bits<64>;
     let low = trunc(value) : bits<32>;
@@ -473,7 +538,11 @@ template read_xgetbv() {
     finish fallthrough;
 }
 
+// XSETBV is #UD while CR4.OSXSAVE is clear (the higher-priority, decode-class
+// check), and otherwise #GP(0) unless CPL = 0.
 template write_xsetbv() {
+    expand require_osxsave();
+    expand require_ring0();
     let index = read reg RCX : bits<32>;
     let low = read reg RAX : bits<32>;
     let high = read reg RDX : bits<32>;
@@ -490,11 +559,55 @@ template swapgs() {
     finish fallthrough;
 }
 
+// CLTS is #GP(0) unless CPL = 0.
 template clts() {
+    expand require_ring0();
     let control = read reg CR0 : bits<64>;
     opaque () = clts_state(control) : bits<1>;
     let updated = with control[CR0.TS] = (const 0 : bits<1>);
     write reg CR0 <- updated : bits<64>;
+    finish fallthrough;
+}
+
+// MOV to or from a control register. Every access is #GP(0) unless CPL = 0
+// (virtual-8086 mode counts as CPL 3). A read is the exact copy; a load
+// crosses `mov_to_cr_state` before the register write. The reserved registers
+// (CR1, CR5-CR7, CR9-CR15) never reach this route: the decoder decodes them as
+// the #UD instruction, whose priority is above the privilege check.
+template mov_from_control_register() {
+    expand require_ring0();
+    let value = read operand 1 : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template mov_to_control_register() {
+    expand require_ring0();
+    let value = read operand 1 : bits<operand_width(0)>;
+    opaque () = mov_to_cr_state(value) : bits<1>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+// MOV to or from a debug register: #GP(0) unless CPL = 0, then a #DB fault
+// while DR7.GD is set. A read is the exact copy; a load crosses
+// `mov_to_dr_state` before the register write. DR8-DR15 decode as the #UD
+// instruction. The DR4/DR5 aliasing of DR6/DR7 (and its #UD under CR4.DE) is
+// not modelled: those indices read and write their own register cells.
+template mov_from_debug_register() {
+    expand require_ring0();
+    expand require_no_general_detect();
+    let value = read operand 1 : bits<operand_width(0)>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template mov_to_debug_register() {
+    expand require_ring0();
+    expand require_no_general_detect();
+    let value = read operand 1 : bits<operand_width(0)>;
+    opaque () = mov_to_dr_state(value) : bits<1>;
+    write operand 0 <- value;
     finish fallthrough;
 }
 
@@ -610,6 +723,10 @@ program CLI route "CLI" = cli();
 program STI route "STI" = sti();
 program CLAC route "CLAC" = clac();
 program STAC route "STAC" = stac();
+program MOV_FROM_CR route "MOV_FROM_CR" = mov_from_control_register();
+program MOV_TO_CR route "MOV_TO_CR" = mov_to_control_register();
+program MOV_FROM_DR route "MOV_FROM_DR" = mov_from_debug_register();
+program MOV_TO_DR route "MOV_TO_DR" = mov_to_debug_register();
 
 form RDMSR for RDMSR {
     decoder "Rdmsr";
@@ -619,6 +736,9 @@ form RDMSR for RDMSR {
     implicit "RAX" reg write gpr : bits<32>;
     implicit "RCX" reg read gpr : bits<32>;
     implicit "RDX" reg write gpr : bits<32>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form WRMSR for WRMSR {
     decoder "Wrmsr";
@@ -628,6 +748,9 @@ form WRMSR for WRMSR {
     implicit "RAX" reg read gpr : bits<32>;
     implicit "RCX" reg read gpr : bits<32>;
     implicit "RDX" reg read gpr : bits<32>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form XGETBV for XGETBV {
     decoder "Xgetbv";
@@ -638,6 +761,7 @@ form XGETBV for XGETBV {
     implicit "RAX" reg write gpr : bits<32>;
     implicit "RCX" reg read gpr : bits<32>;
     implicit "RDX" reg write gpr : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form XSETBV for XSETBV {
     decoder "Xsetbv";
@@ -648,6 +772,10 @@ form XSETBV for XSETBV {
     implicit "RAX" reg read gpr : bits<32>;
     implicit "RCX" reg read gpr : bits<32>;
     implicit "RDX" reg read gpr : bits<32>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form SWAPGS for SWAPGS {
     decoder "Swapgs";
@@ -665,6 +793,96 @@ form CLTS for CLTS {
     prefix lock forbidden;
     lowering privileged_system;
     implicit "CR_BASE" reg read_write system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+}
+// MOV to/from control and debug registers: a register copy (the ModRM mod
+// field is ignored, so both operands are registers) behind the CPL check.
+// Outside 64-bit mode the CPL derivation reads CR0 and RFLAGS for real-address
+// and virtual-8086 mode.
+form MOV_R32_CR for MOV_FROM_CR {
+    decoder "Mov_r32_cr";
+    family legacy;
+    modes(16, 32);
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg system : bits<32>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+}
+form MOV_R64_CR for MOV_FROM_CR {
+    decoder "Mov_r64_cr";
+    family legacy;
+    modes(64);
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read reg system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+}
+form MOV_CR_R32 for MOV_TO_CR {
+    decoder "Mov_cr_r32";
+    family legacy;
+    modes(16, 32);
+    lowering privileged_system;
+    operand 0 write reg system : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+}
+form MOV_CR_R64 for MOV_TO_CR {
+    decoder "Mov_cr_r64";
+    family legacy;
+    modes(64);
+    lowering privileged_system;
+    operand 0 write reg system : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+}
+form MOV_R32_DR for MOV_FROM_DR {
+    decoder "Mov_r32_dr";
+    family legacy;
+    modes(16, 32);
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg system : bits<32>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "DR7" reg read system : bits<64>;
+}
+form MOV_R64_DR for MOV_FROM_DR {
+    decoder "Mov_r64_dr";
+    family legacy;
+    modes(64);
+    lowering privileged_system;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read reg system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "DR7" reg read system : bits<64>;
+}
+form MOV_DR_R32 for MOV_TO_DR {
+    decoder "Mov_dr_r32";
+    family legacy;
+    modes(16, 32);
+    lowering privileged_system;
+    operand 0 write reg system : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "DR7" reg read system : bits<64>;
+}
+form MOV_DR_R64 for MOV_TO_DR {
+    decoder "Mov_dr_r64";
+    family legacy;
+    modes(64);
+    lowering privileged_system;
+    operand 0 write reg system : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "DR7" reg read system : bits<64>;
 }
 form CLI for CLI {
     decoder "Cli";
@@ -718,6 +936,10 @@ form SGDT_M1632_16 for SGDT {
     modes(16, 32);
     lowering system_state;
     operand 0 write mem any : bits<48>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     memory operand 0 write may_fault may_alias nonatomic;
 }
 form SGDT_M1632 for SGDT {
@@ -726,6 +948,10 @@ form SGDT_M1632 for SGDT {
     modes(16, 32);
     lowering system_state;
     operand 0 write mem any : bits<48>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     memory operand 0 write may_fault may_alias nonatomic;
 }
 form SGDT_M1664 for SGDT {
@@ -734,6 +960,8 @@ form SGDT_M1664 for SGDT {
     modes(64);
     lowering system_state;
     operand 0 write mem any : bits<80>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR4" reg read system : bits<64>;
     memory operand 0 write may_fault may_alias nonatomic;
 }
 form SIDT_M1632_16 for SIDT {
@@ -742,6 +970,10 @@ form SIDT_M1632_16 for SIDT {
     modes(16, 32);
     lowering system_state;
     operand 0 write mem any : bits<48>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     memory operand 0 write may_fault may_alias nonatomic;
 }
 form SIDT_M1632 for SIDT {
@@ -750,6 +982,10 @@ form SIDT_M1632 for SIDT {
     modes(16, 32);
     lowering system_state;
     operand 0 write mem any : bits<48>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     memory operand 0 write may_fault may_alias nonatomic;
 }
 form SIDT_M1664 for SIDT {
@@ -758,6 +994,8 @@ form SIDT_M1664 for SIDT {
     modes(64);
     lowering system_state;
     operand 0 write mem any : bits<80>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR4" reg read system : bits<64>;
     memory operand 0 write may_fault may_alias nonatomic;
 }
 form LGDT_M1632_16 for LGDT {

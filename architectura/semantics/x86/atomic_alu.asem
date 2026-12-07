@@ -77,29 +77,30 @@ template locked_neg() {
     finish fallthrough;
 }
 
-// INC and DEC preserve the incoming carry flag.  Materialize it before the
-// entry-driven flag engine, which otherwise computes a new carry internally.
+// INC and DEC leave CF unchanged without reading it, exactly like `inc()` and
+// `dec()` in `scalar_alu.asem`: the ADD/SUB status recipe supplies the other
+// flags and the `carry <- preserve` arm overrides its carry.
 template locked_inc() {
-    let cf = read flag carry;
-    let cf_snapshot = snapshot(cf) : bits<1>;
     let addr = effective_address operand 0;
     let one = const 1 : bits<dst_width>;
     let old = atomic_rmw add(addr, one) using x86_atomic_event : bits<dst_width>;
-    let result = binop entry(old, one) : bits<dst_width>;
-    emit_flags entry(result: result, a: old, b: one) : bits<dst_width>;
-    write flag carry <- cf_snapshot;
+    let result = binop add(old, one) : bits<dst_width>;
+    flags over(result: result, a: old, b: one) : bits<dst_width> {
+        status <- add;
+        carry  <- preserve;
+    }
     finish fallthrough;
 }
 
 template locked_dec() {
-    let cf = read flag carry;
-    let cf_snapshot = snapshot(cf) : bits<1>;
     let addr = effective_address operand 0;
     let one = const 1 : bits<dst_width>;
     let old = atomic_rmw sub(addr, one) using x86_atomic_event : bits<dst_width>;
-    let result = binop entry(old, one) : bits<dst_width>;
-    emit_flags entry(result: result, a: old, b: one) : bits<dst_width>;
-    write flag carry <- cf_snapshot;
+    let result = binop sub(old, one) : bits<dst_width>;
+    flags over(result: result, a: old, b: one) : bits<dst_width> {
+        status <- sub;
+        carry  <- preserve;
+    }
     finish fallthrough;
 }
 

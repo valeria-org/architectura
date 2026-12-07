@@ -1229,6 +1229,23 @@ fn segment_stack_move_index(code: Code) -> Option<SemIndex> {
     }
 }
 
+/// The row of a MOV to or from a control or debug register. They do not share
+/// the general-purpose `MOV` row: every access is #GP(0) unless CPL = 0, a
+/// debug-register access is #DB under DR7.GD, and a load crosses the opaque
+/// system-state boundary, which would otherwise become the fidelity of every
+/// GPR `MOV` too. `semantics/x86/system_state.asem` routes all four. The
+/// 386/486 test-register moves stay on the `MOV` row.
+fn system_register_move_index(code: Code) -> Option<SemIndex> {
+    let name = match code {
+        Code::Mov_r32_cr | Code::Mov_r64_cr => "MOV_FROM_CR",
+        Code::Mov_cr_r32 | Code::Mov_cr_r64 => "MOV_TO_CR",
+        Code::Mov_r32_dr | Code::Mov_r64_dr => "MOV_FROM_DR",
+        Code::Mov_dr_r32 | Code::Mov_dr_r64 => "MOV_TO_DR",
+        _ => return None,
+    };
+    index_of(name)
+}
+
 fn code_has_simd_operand(code: Code) -> bool {
     code.op_code().op_kinds().iter().any(|kind| {
         matches!(
@@ -1515,6 +1532,9 @@ pub fn sem_index_for_code(code: Code) -> Option<SemIndex> {
     }
     if code_is_segment_stack_move(code) {
         return segment_stack_move_index(code);
+    }
+    if let Some(index) = system_register_move_index(code) {
+        return Some(index);
     }
     if let Some(index) = fp16_vector_length_index(code) {
         return Some(index);
@@ -2212,6 +2232,9 @@ pub fn sem_index(insn: &Instruction) -> Option<SemIndex> {
     }
     if code_is_segment_stack_move(insn.code()) {
         return segment_stack_move_index(insn.code());
+    }
+    if let Some(index) = system_register_move_index(insn.code()) {
+        return Some(index);
     }
     if let Some(index) = fp16_vector_length_index(insn.code()) {
         return Some(index);

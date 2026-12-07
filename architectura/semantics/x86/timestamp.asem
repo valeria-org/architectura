@@ -1,9 +1,14 @@
 language asem 1.0;
 module x86.timestamp;
+import "privilege.asem";
 import "registers.asem";
+
+// RDTSC/RDTSCP are #GP(0) at CPL > 0 while CR4.TSD is set (virtual-8086 mode
+// counts as CPL 3); the check precedes every other effect.
 
 // RDTSC observes one architectural 64-bit timestamp and splits it into EDX:EAX.
 template rdtsc() {
+    expand require_ring0_when_cr4(4);
     let tsc     = choose environment : bits<64>;
     let low     = trunc(tsc) : bits<32>;
     let shift   = const 32 : bits<64>;
@@ -14,10 +19,10 @@ template rdtsc() {
     finish fallthrough;
 }
 
-// RDTSCP orders earlier reads before sampling TSC and TSC_AUX. The explicit
-// slot preserves the handwritten gap so the later timestamp values retain
-// destinations 1 through 4.
+// RDTSCP orders earlier reads before sampling TSC and TSC_AUX. The fence
+// follows the TSD check: a faulting RDTSCP orders nothing.
 template rdtscp() {
+    expand require_ring0_when_cr4(4);
     fence memory acquire reads;
     let tsc     = choose environment : bits<64>;
     let aux = choose environment : bits<32>;
@@ -50,6 +55,10 @@ form RDTSC_LEGACY for RDTSC {
     lowering timestamp_read;
     implicit "RAX" reg write gpr : bits<32>;
     implicit "RDX" reg write gpr : bits<32>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form RDTSCP_LEGACY for RDTSCP {
@@ -61,6 +70,10 @@ form RDTSCP_LEGACY for RDTSCP {
     implicit "RAX" reg write gpr : bits<32>;
     implicit "RCX" reg write gpr : bits<32>;
     implicit "RDX" reg write gpr : bits<32>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form RDPID_R32 for RDPID {

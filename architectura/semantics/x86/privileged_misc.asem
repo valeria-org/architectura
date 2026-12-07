@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.privileged_misc;
+import "privilege.asem";
 import "registers.asem";
 
 // STTILECFG is intentionally owned by x86.amx_tile.asem and is not repeated
@@ -475,11 +476,12 @@ template load_ltr() {
 // it zero-extended to the encoded register width (32 for `Sldt_r32m16`, 64 for
 // `Sldt_r64m16`), which is what `operand_width(0)` resolves to per form.
 //
-// Only the privilege policy stays outside the model: CR4.UMIP raises #GP(0) at
-// CPL > 0 and real-address mode raises #UD, neither of which is neutral machine
-// state here. The value relation itself is exact, so the route is no longer an
-// opaque environment query — see `coverage.rs::EXACT_VALUE_UNMODELED_PRIVILEGE`.
+// SLDT, STR and SMSW are #GP(0) at CPL > 0 while CR4.UMIP is set. SLDT and STR
+// are also #UD in real-address and virtual-8086 mode; the decoder already
+// decodes them as the #UD instruction in the 16-bit mode, the only one hosting
+// that code, so in the modes their forms admit CR0.PE = 1 and EFLAGS.VM = 0.
 template store_sldt() {
+    expand require_ring0_when_cr4(2048);
     let selector = read reg LDTR : bits<16>;
     let value = zext(selector) : bits<operand_width(0)>;
     write operand 0 <- value;
@@ -488,13 +490,16 @@ template store_sldt() {
 
 // STR stores the task-register selector under the identical width rule.
 template store_str() {
+    expand require_ring0_when_cr4(2048);
     let selector = read reg TR : bits<16>;
     let value = zext(selector) : bits<operand_width(0)>;
     write operand 0 <- value;
     finish fallthrough;
 }
 
+// LMSW is #GP(0) unless CPL = 0.
 template load_lmsw() {
+    expand require_ring0();
     let value = read operand 0 : bits<operand_width(0)>;
     opaque () = lmsw_state(value) : bits<1>;
     finish fallthrough;
@@ -503,8 +508,11 @@ template load_lmsw() {
 // SMSW stores the low `operand_width(0)` bits of CR0: the 16-bit machine status
 // word for a memory or 16-bit destination, CR0[31:0] for `Smsw_r32m16`, and
 // CR0[63:0] for `Smsw_r64m16`. Reading the register identity at the destination
-// width is that slice, so no separate truncation step is needed.
+// width is that slice, so no separate truncation step is needed. Real-address
+// mode runs at CPL 0, so only virtual-8086 and protected-mode CPL > 0 code
+// sees the UMIP fault.
 template store_smsw() {
+    expand require_ring0_when_cr4(2048);
     let value = read reg CR0 : bits<operand_width(0)>;
     write operand 0 <- value;
     finish fallthrough;
@@ -778,6 +786,8 @@ form SLDT_RM16 for SLDT {
     lowering privileged_system;
     operand 0 write rm gpr : bits<16>;
     implicit "LDTR" reg read system : bits<16>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form STR_RM16 for STR {
     decoder "Str_rm16";
@@ -788,6 +798,8 @@ form STR_RM16 for STR {
     lowering privileged_system;
     operand 0 write rm gpr : bits<16>;
     implicit "TR" reg read system : bits<16>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form LMSW_RM16 for LMSW {
     decoder "Lmsw_rm16";
@@ -797,6 +809,9 @@ form LMSW_RM16 for LMSW {
     modes(16, 32, 64);
     lowering privileged_system;
     operand 0 read rm gpr : bits<16>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form SMSW_RM16 for SMSW {
     decoder "Smsw_rm16";
@@ -807,6 +822,9 @@ form SMSW_RM16 for SMSW {
     lowering privileged_system;
     operand 0 write rm gpr : bits<16>;
     implicit "CR0" reg read system : bits<16>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form LLDT_R32M16 for LLDT {
     decoder "Lldt_r32m16";
@@ -858,6 +876,8 @@ form SLDT_R32M16 for SLDT {
     operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
     alternative operand 0 mem any : bits<16>;
     implicit "LDTR" reg read system : bits<16>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR4" reg read system : bits<64>;
     memory operand 0 write may_fault may_alias nonatomic;
 }
 form SLDT_R64M16 for SLDT {
@@ -868,6 +888,8 @@ form SLDT_R64M16 for SLDT {
     operand 0 write rm gpr : bits<64>;
     alternative operand 0 mem any : bits<16>;
     implicit "LDTR" reg read system : bits<16>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR4" reg read system : bits<64>;
     memory operand 0 write may_fault may_alias nonatomic;
 }
 form STR_R32M16 for STR {
@@ -879,6 +901,8 @@ form STR_R32M16 for STR {
     operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
     alternative operand 0 mem any : bits<16>;
     implicit "TR" reg read system : bits<16>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR4" reg read system : bits<64>;
     memory operand 0 write may_fault may_alias nonatomic;
 }
 form STR_R64M16 for STR {
@@ -889,6 +913,8 @@ form STR_R64M16 for STR {
     operand 0 write rm gpr : bits<64>;
     alternative operand 0 mem any : bits<16>;
     implicit "TR" reg read system : bits<16>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR4" reg read system : bits<64>;
     memory operand 0 write may_fault may_alias nonatomic;
 }
 form LMSW_R32M16 for LMSW {
@@ -898,6 +924,9 @@ form LMSW_R32M16 for LMSW {
     lowering privileged_system;
     operand 0 read rm gpr : bits<32>;
     alternative operand 0 mem any : bits<16>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     memory operand 0 read may_fault may_alias nonatomic;
 }
 form LMSW_R64M16 for LMSW {
@@ -907,6 +936,7 @@ form LMSW_R64M16 for LMSW {
     lowering privileged_system;
     operand 0 read rm gpr : bits<64>;
     alternative operand 0 mem any : bits<16>;
+    implicit "CS" reg read segment : bits<16>;
     memory operand 0 read may_fault may_alias nonatomic;
 }
 form SMSW_R32M16 for SMSW {
@@ -917,6 +947,9 @@ form SMSW_R32M16 for SMSW {
     operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
     alternative operand 0 mem any : bits<16>;
     implicit "CR0" reg read system : bits<32>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     memory operand 0 write may_fault may_alias nonatomic;
 }
 form SMSW_R64M16 for SMSW {
@@ -927,6 +960,8 @@ form SMSW_R64M16 for SMSW {
     operand 0 write rm gpr : bits<64>;
     alternative operand 0 mem any : bits<16>;
     implicit "CR0" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR4" reg read system : bits<64>;
     memory operand 0 write may_fault may_alias nonatomic;
 }
 form LKGS_RM16 for LKGS {

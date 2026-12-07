@@ -10,19 +10,19 @@ use architectura_core::{
     ControlSuccessor, ControlTarget, ControlTransfer, ControlTransferInner, ControlTransferKind,
     CpuMode, DecodeContextTransition, DecodeTransitionIntent, DecodedInsn, Decoder,
     DelaySlotCommitPolicy, DelaySlotDisposition, ImageReader, InsnView,
-    InstructionExecutionGroupId, InstructionExecutionRole, IrEmitter, LiftCtx, LiftError,
-    LinkTiming, MaterializedDecodeEdge, NoState, RegisterDesc, ResourceKind, ResourceLimits,
-    SegmentationModel, SemanticControl, SuccessorDecodeContext, UnresolvedControlReason,
+    InstructionExecutionGroupId, IrEmitter, LiftCtx, LiftError, LinkTiming, MaterializedDecodeEdge,
+    NoState, RegisterDesc, ResourceKind, ResourceLimits, SegmentationModel, SemanticControl,
+    SuccessorDecodeContext, UnresolvedControlReason,
 };
 
 use crate::ir::{
-    ArchitectureIdentity, BasicBlock, BlockId, BlockValue, BundleLinkStateTiming, BundleMemberSite,
-    CfgTarget, DecodeContextIdentity, ExternalOriginIdentity, FrontierKind, FrontierTarget,
-    Function, FunctionError, IncompleteFrontier, IncompletenessLimits, IncompletenessReason,
-    IncompletenessRecord, InstructionOrigin, LiftingContextIdentity, ObservationCompleteness,
-    ObservationStatus, OrderedBundleId, OriginGraphError, OriginLimits, OriginOptional,
-    OriginSupplementApplyError, OriginSupplementProvider, OriginSupplementSite, RtlEmitter,
-    Terminator, ValueId,
+    lift_repeat_part, ArchitectureIdentity, BasicBlock, BlockId, BlockValue, BundleLinkStateTiming,
+    BundleMemberSite, CfgTarget, DecodeContextIdentity, ExternalOriginIdentity, FrontierKind,
+    FrontierTarget, Function, FunctionError, IncompleteFrontier, IncompletenessLimits,
+    IncompletenessReason, IncompletenessRecord, InstructionOrigin, LiftingContextIdentity,
+    ObservationCompleteness, ObservationStatus, OrderedBundleId, OriginGraphError, OriginLimits,
+    OriginOptional, OriginSupplementApplyError, OriginSupplementProvider, OriginSupplementSite,
+    RepeatPartError, RtlEmitter, Terminator, ValueId,
 };
 
 /// Lift-time state that can participate in reachable-CFG block identity.
@@ -1375,10 +1375,9 @@ where
         stats.bytes += length + delay_bytes;
 
         if let ControlTransferInner::Repeat(repeat) = control.inner() {
-            let repeat_program = repeat.body();
-            let Some(parent_site) = repeat_program.parent_site.as_ref() else {
+            if repeat.body().parent_site.is_none() {
                 fail!(CfgLiftError::UnsupportedControl { address });
-            };
+            }
             if usize::try_from(next_block_id).map_or(true, |count| count >= config.max_blocks) {
                 fail!(CfgLiftError::BlockLimit {
                     target: address,
@@ -1411,97 +1410,48 @@ where
                 Err(error) => fail!(error),
             };
 
-            let mut body_emitter =
-                RtlEmitter::new().with_segmentation_model(config.segmentation_model);
-            if body_emitter
-                .continue_repeat_instruction_execution(
+            let lift_part = |part: architectura_core::RepeatProgramPart| {
+                let mut emitter =
+                    RtlEmitter::new().with_segmentation_model(config.segmentation_model);
+                emitter
+                    .set_origin_limits(config.origin_limits)
+                    .expect("origin limits were validated during preflight");
+                emitter.set_instruction_origin(decoded_origin.clone());
+                emitter.set_source_address(address);
+                let mut part_state = executed_state.clone();
+                let mut part_ctx = LiftCtx {
+                    emitter: &mut emitter,
+                    arch,
+                    mode,
+                    profile: mode_desc.profile,
+                    insn_va: address,
+                    next_va: next_address,
+                    image: Some(image),
+                    binary_mode: config.binary_mode,
+                    arch_state: &mut part_state,
+                };
+                lift_repeat_part(
                     &block.fragments[0],
-                    InstructionExecutionRole::RepeatBody,
+                    part,
+                    &mut part_ctx,
+                    &insn,
+                    &config.decode_limits,
                 )
-                .is_err()
-            {
-                fail!(CfgLiftError::UnsupportedControl { address });
-            }
-            body_emitter
-                .set_origin_limits(config.origin_limits)
-                .expect("origin limits were validated during preflight");
-            body_emitter.set_instruction_origin(decoded_origin.clone());
-            body_emitter.set_source_address(address);
-            let mut body_state = executed_state.clone();
-            let mut body_ctx = LiftCtx {
-                emitter: &mut body_emitter,
-                arch,
-                mode,
-                profile: mode_desc.profile,
-                insn_va: address,
-                next_va: next_address,
-                image: Some(image),
-                binary_mode: config.binary_mode,
-                arch_state: &mut body_state,
             };
-            let body_control = match architectura_core::run_repeat_program_with_limits(
-                repeat_program.body,
-                architectura_core::RepeatProgramPart::Body,
-                parent_site,
-                &mut body_ctx,
-                &insn,
-                &repeat_program.entry,
-                &config.decode_limits,
-            ) {
-                Ok(control) => control,
-                Err(source) => fail!(CfgLiftError::Semantics { address, source }),
+            let parts = lift_part(architectura_core::RepeatProgramPart::Body).and_then(|body| {
+                lift_part(architectura_core::RepeatProgramPart::Latch).map(|latch| (body, latch))
+            });
+            let (mut body_fragment, mut latch_fragment) = match parts {
+                Ok(parts) => parts,
+                Err(RepeatPartError::Lift(source)) => {
+                    fail!(CfgLiftError::Semantics { address, source })
+                }
+                Err(_) => fail!(CfgLiftError::UnsupportedControl { address }),
             };
-            if body_control.kind() != ControlTransferKind::Fallthrough {
-                fail!(CfgLiftError::UnsupportedControl { address });
-            }
-            body_emitter.commit_effects();
-            let mut body_fragment = body_emitter.finish(body_control);
-
-            let mut latch_emitter =
-                RtlEmitter::new().with_segmentation_model(config.segmentation_model);
-            if latch_emitter
-                .continue_repeat_instruction_execution(
-                    &block.fragments[0],
-                    InstructionExecutionRole::RepeatLatch,
-                )
-                .is_err()
-            {
-                fail!(CfgLiftError::UnsupportedControl { address });
-            }
-            latch_emitter
-                .set_origin_limits(config.origin_limits)
-                .expect("origin limits were validated during preflight");
-            latch_emitter.set_instruction_origin(decoded_origin.clone());
-            latch_emitter.set_source_address(address);
-            let mut latch_state = executed_state.clone();
-            let mut latch_ctx = LiftCtx {
-                emitter: &mut latch_emitter,
-                arch,
-                mode,
-                profile: mode_desc.profile,
-                insn_va: address,
-                next_va: next_address,
-                image: Some(image),
-                binary_mode: config.binary_mode,
-                arch_state: &mut latch_state,
-            };
-            let latch_control = match architectura_core::run_repeat_program_with_limits(
-                repeat_program.latch,
-                architectura_core::RepeatProgramPart::Latch,
-                parent_site,
-                &mut latch_ctx,
-                &insn,
-                &repeat_program.entry,
-                &config.decode_limits,
-            ) {
-                Ok(control) => control,
-                Err(source) => fail!(CfgLiftError::Semantics { address, source }),
-            };
-            let ControlTransferInner::LoopLatch(latch) = latch_control.inner() else {
-                fail!(CfgLiftError::UnsupportedControl { address });
+            let ControlTransferInner::LoopLatch(latch) = latch_fragment.control.inner() else {
+                unreachable!("lift_repeat_part ends a latch in loop-latch control");
             };
             let latch_cond = *latch.condition();
-            let mut latch_fragment = latch_emitter.finish(latch_control);
             let region = crate::ir::TransactionRegionId(body_block_id.0);
             body_fragment.transaction_region = Some(region);
             latch_fragment.transaction_region = Some(region);

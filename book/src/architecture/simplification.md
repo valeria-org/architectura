@@ -27,6 +27,23 @@ All scratch state, known-bits facts, and telemetry live in a caller-owned `Simpl
 > [!IMPORTANT]
 > **Soundness Contract for Narrowed Demand:** Just like `architectura::core::FlagDemand`, narrowing `OutputDemand` is a **consumer assertion** about the surrounding program. A consumer may drop a bit only when that bit is overwritten before any read on **every** path leaving the instruction—including fault, trap, exception, and unwind edges and any unknown exit. Exceptional checkpoints and side effects inside the fragment always retain full demand on their own operands.
 
+### Register Bit Effects (`register_bit_effects`, `RegisterBitAnalysis`)
+
+`register_bit_effects` summarizes one fragment at register level under an `OutputDemand`: `reads` (one `RegisterReadDemand` per read slice), `writes` (one `RegisterWriteFacts` per `WriteReg`/`WriteRegCond`, in program order, with the forward facts of the written value), `indexed_access`, and `opaque_register_effects`. `RegisterBitAnalysis` validates the fragment and runs the forward analysis once, then answers any number of demands.
+
+- **`opaque_register_effects`** lists the `OpaqueRegisterEffect`s that opaque events in the fragment declare (far returns, VMX accesses, `cpuid`, `rdmsr`, ...), in program order. They are not part of `reads`/`writes`: a consumer must treat every `Read` target as fully read, and every `Write`, `Undefined` or `ConservativeClobber` target as holding an unknown value afterwards. The analysis itself already treats an event that may read a target (`Read`, `Undefined`, `ConservativeClobber`) as observing every bit of it, so every earlier write in the fragment to an overlapping register is demanded there; an aggregate target (`AllRegisters`, `AllFlags`, `AllArchitecturalState`) demands every bit of every earlier write, as an indexed register read does.
+- A fragment that needs context it does not carry is refused with `AnalysisError::UnsupportedDemand`: incomplete semantics, observation bindings, transaction regions, and each fragment of a repeat instruction on its own. A grouped root whose control is not a repeat is an ordinary instruction.
+
+### Repeat Instructions (`repeat_register_bit_effects`, `RepeatBitAnalysis`)
+
+A repeat instruction (`rep movs`, `rep stos`, `repe cmps`, `repne scas`, `rep lods`/`ins`/`outs`) lifts into a root whose control is `ControlTransferInner::Repeat`, carrying a static body and latch. `architectura::ir::lift_repeat_part` lifts the body or the latch of such a root into a fragment, exactly as the CFG driver does; the root must be lifted with `RtlEmitter::set_instruction_execution_root`.
+
+`repeat_register_bit_effects(root, body, latch, &demand)` (or `RepeatBitAnalysis::new(root, body, latch)` for several demands) checks that the three fragments are one execution's root, body and latch, and summarizes them for any number of iterations, including none, and for a fault in any of them:
+
+- `reads` is the union of the three fragments' reads. Each fragment is analysed with every register bit read anywhere in the group (register reads and opaque reads) fully demanded at its exit, since a later iteration may read it, and with the consumer's `demand` on every other bit. When the body or the latch may fault, or a fragment reads a register it does not name (an indexed bank access or an aggregate opaque read), every bit is demanded at every exit instead.
+- `writes` lists the root's writes, then the body's, then the latch's, each with the forward facts of its own fragment, which hold in every iteration. Body and latch writes are reported `conditional`: they do not happen when the repetition ends before its first iteration.
+- `indexed_access` and `opaque_register_effects` combine the three fragments in the same order.
+
 ### Static Flag-Demand Inference (`infer_flag_effects_for_insn`)
 
 For consumers lifting one instruction at a time into their own IR, `architectura::core::FlagDemand` (read via `IrEmitter::flag_demand`) lets the micro-op VM suppress entire per-flag computations and dead pure intermediates feeding only undemanded flags—while preserving the exact relative op sequence of every demanded flag. `architectura::core::infer_flag_effects_for_insn` computes a static `FlagEffects` summary (flags read, written, undefined, defined on all paths, or unbounded) for a decoded instruction form without executing it.

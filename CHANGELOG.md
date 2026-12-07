@@ -5,6 +5,24 @@ All notable changes to Architectura will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Bit facts for opaque register effects:** `register_bit_effects`, `RegisterBitAnalysis` and `analyze_demanded_bits` now accept instructions whose opaque boundary declares register effects (for example `retf`), instead of refusing them. `RegisterBitEffects::opaque_register_effects` lists those effects in program order.
+- **Bit facts for REP string instructions:** `ir::lift_repeat_part` lifts the body and latch of a repeat instruction. `simplify::repeat_register_bit_effects` and `RepeatBitAnalysis` summarize the root, body and latch together, for any iteration count.
+
+### Fixed
+
+- **x86 privileged instructions raise their documented exceptions:**
+  - `MOV` to or from a control or debug register is #GP(0) outside CPL 0, and a debug-register access is #DB while DR7.GD is set. Loads into CR/DR cross an opaque boundary that keeps their reserved-bit checks and side effects explicit.
+  - `RDTSC`/`RDTSCP` are #GP(0) at CPL > 0 under CR4.TSD.
+  - `SLDT`/`STR`/`SMSW`/`SGDT`/`SIDT` are #GP(0) at CPL > 0 under CR4.UMIP.
+  - `RDMSR`/`WRMSR`/`CLTS`/`LMSW` are #GP(0) outside CPL 0.
+  - `XGETBV`/`XSETBV` are #UD without CR4.OSXSAVE, and `XSETBV` is #GP(0) outside CPL 0.
+- **x86 VMREAD/VMWRITE flags:** they set CF/ZF from the VMX status and clear PF/AF/SF/OF, instead of clobbering every flag. VMREAD writes its destination only on success.
+- **x86 `LOCK INC`/`LOCK DEC`:** they no longer read and rewrite CF, matching the unlocked forms.
+
 ## [0.1.1] - 2026-12-03
 
 ### Changed

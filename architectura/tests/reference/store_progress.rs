@@ -476,6 +476,9 @@ fn store_progress_fault_trace_precedes_exit_and_suppresses_later_write() {
                 } if root.data_width_bits == 128 && delta.request.data_width_bits == 64)
                 );
             }
+            TransactionModel::Aarch64StructuredStore => {
+                unreachable!("the loop iterates the three generic models only")
+            }
         }
     }
 }

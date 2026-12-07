@@ -79,7 +79,7 @@ pub use driver::{
     CfgLiftSnapshotMetadata, CfgLiftStats, ContextualDiscoveryState, DiscoveryContext,
     DiscoveryState, StatefulCfgLiftOutcome,
 };
-pub use emitter::{RepeatCaptureError, RtlEmitter};
+pub use emitter::{lift_repeat_part, RepeatCaptureError, RepeatPartError, RtlEmitter};
 pub use event::{
     DependencyEdge, DependencyKind, DependencySource, EdgeOrigin, Event, EventClass, EventGraph,
     EventGraphError, EventId, EventIdentity, EventOperation, EventOrdinal, EventSite,

@@ -824,6 +824,7 @@ mod tests {
             outcome: ExecutionOutcome {
                 events: vec![event.clone()],
                 arm64_asimd_memory_attempts: Vec::new(),
+                arm64_translation_attempts: Vec::new(),
                 state_delta: StateDelta::default(),
                 stats: ExecutionStats::default(),
                 unreported_memory_effects: false,

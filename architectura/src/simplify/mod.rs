@@ -15,8 +15,9 @@ pub use analysis::{
     KnownBitsAnalysis, ValueFacts,
 };
 pub use demand::{
-    analyze_demanded_bits, register_bit_effects, DemandMask, DemandedBitsAnalysis, OutputDemand,
-    RegisterBitAnalysis, RegisterBitEffects, RegisterReadDemand, RegisterWriteFacts,
+    analyze_demanded_bits, register_bit_effects, repeat_register_bit_effects, DemandMask,
+    DemandedBitsAnalysis, OutputDemand, RegisterBitAnalysis, RegisterBitEffects,
+    RegisterReadDemand, RegisterWriteFacts, RepeatBitAnalysis,
 };
 // The lattices live in `archsem-core` so per-form analyses over semantic
 // programs can use them; they stay importable from here for existing users.

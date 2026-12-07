@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.flags_stack;
+import "privilege.asem";
 import "registers.asem";
 
 // The non-condition-code RFLAGS state is kept in a system register.  The
@@ -9,45 +10,6 @@ import "registers.asem";
 // PUSHF/POPF are IOPL-sensitive in virtual-8086 mode: with IOPL < 3 they are
 // #GP(0) unless CR4.VME applies (16-bit operand size only).
 fault VIRTUAL_8086_IOPL = "#GP" trigger privileged class fault;
-
-// The current privilege level as the processor derives it (the rule
-// `segmentation.rs` uses): 0 in real-address mode (CR0.PE = 0), 3 in
-// virtual-8086 mode (EFLAGS.VM = 1), and CS.RPL in protected and IA-32e mode.
-// Real-address and virtual-8086 code only ever runs with 16-bit defaults, so
-// only the 16-bit lift mode (`mode16`) reads CR0/EFLAGS.VM: a 32-bit default
-// code segment implies CR0.PE = 1 and VM = 0, and 64-bit mode has neither, so
-// there CPL is CS.RPL. `priv_v86_low_iopl` is virtual-8086 mode with IOPL < 3,
-// where PUSHF/POPF trap to the monitor.
-fragment flags_privilege() -> (cpl, priv_v86_low_iopl) {
-    let priv_cs = read reg CS : bits<16>;
-    let priv_rpl_mask = const 3 : bits<16>;
-    static if mode16 {
-        let priv_rpl = binop and(priv_cs, priv_rpl_mask) : bits<16>;
-        let priv_cr0 = read reg CR0 : bits<64>;
-        let priv_pe_mask = const 1 : bits<64>;
-        let priv_pe = binop and(priv_cr0, priv_pe_mask) : bits<64>;
-        let priv_pe_zero = const 0 : bits<64>;
-        let priv_protected = cmp ne(priv_pe, priv_pe_zero);
-        let priv_control = read reg RFLAGS_CONTROL : bits<64>;
-        let priv_vm_mask = const 131072 : bits<64>;
-        let priv_vm = binop and(priv_control, priv_vm_mask) : bits<64>;
-        let priv_zero64 = const 0 : bits<64>;
-        let priv_vm_set = cmp ne(priv_vm, priv_zero64);
-        let priv_v86 = binop and(priv_protected, priv_vm_set) : bits<1>;
-        let priv_ring0 = const 0 : bits<16>;
-        let priv_ring3 = const 3 : bits<16>;
-        let priv_protected_cpl = select(priv_vm_set, priv_ring3, priv_rpl);
-        let cpl = select(priv_protected, priv_protected_cpl, priv_ring0);
-        let priv_iopl_mask = const 12288 : bits<64>;
-        let priv_iopl = binop and(priv_control, priv_iopl_mask) : bits<64>;
-        let priv_iopl3 = cmp eq(priv_iopl, priv_iopl_mask);
-        let priv_iopl_low = unop not(priv_iopl3) : bits<1>;
-        let priv_v86_low_iopl = binop and(priv_v86, priv_iopl_low) : bits<1>;
-    } else {
-        let cpl = binop and(priv_cs, priv_rpl_mask) : bits<16>;
-        let priv_v86_low_iopl = const 0 : bits<1>;
-    }
-}
 
 // CR4.VME (virtual-mode extensions), consulted only by the 16-bit forms and
 // only in the 16-bit lift mode (the only one hosting virtual-8086 code).
