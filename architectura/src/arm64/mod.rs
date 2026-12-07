@@ -1673,9 +1673,23 @@ mod farm64_tests {
             assert_eq!(memory.writeback, Writeback::Pre);
             assert_eq!(memory.displacement, -i64::from(memory.size_bits / 8));
             let (_, recording) = lift_word(word);
-            assert_eq!(recording.actions.iter().filter(|action| matches!(action, SemanticAction::WriteRegCond { reg, cond: ValueRef::Imm { value: 1, bits: 1 }, .. } if reg.id.cid == 5)).count(), 1);
+            assert_prepared_base_write(&recording, 5);
             lift_word_ir(word);
         }
+    }
+
+    fn assert_prepared_base_write(recording: &ActionRecorder, base: u32) {
+        let (outputs, _) = crate::arm64::recorded_memory_address(recording);
+        let writes: Vec<_> = recording
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                SemanticAction::WriteReg { reg, value, .. }
+                    if reg.id.cid == base && reg.bits == 64 => Some(value),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(writes, [&ValueRef::Temp(outputs[1])]);
     }
 
     #[test]
@@ -1883,9 +1897,7 @@ mod farm64_tests {
                             }
                         )));
                     } else {
-                        assert!(recording.actions.iter().any(|action| matches!(action,
-                            SemanticAction::WriteRegCond { reg, cond: ValueRef::Imm { value: 1, bits: 1 }, .. } if reg.id.cid == base
-                        )));
+                        assert_prepared_base_write(&recording, base);
                     }
                 }
             }
