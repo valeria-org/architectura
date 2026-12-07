@@ -42,8 +42,8 @@ use architectura_core::{
     RegisterRole, RegisterWritePolicy, RepeatProgramPart, ResourceLimits, SemanticCoverage,
 };
 use iced_x86::{
-    Code, CpuidFeature, Decoder, Encoder, EncodingKind, FlowControl, Instruction,
-    MemoryOperand, Mnemonic, OpCodeOperandKind, OpKind, Register, RflagsBits,
+    Code, CpuidFeature, Decoder, Encoder, EncodingKind, FlowControl, Instruction, MemoryOperand,
+    Mnemonic, OpCodeOperandKind, OpKind, Register, RflagsBits,
 };
 
 const VA: u64 = 0x1000;
@@ -4169,10 +4169,8 @@ fn stack_and_branch_semantics_match_the_host_cpu() {
             // iced also encodes the AMD-only 64-bit rel16 forms; the Intel
             // decode (archsem's and the host's) reads those bytes differently.
             && Decoder::with_ip(64, bytes, VA, host_profile::decoder().0).decode().code() == instr.code();
-        if near_jump_or_jcc {
-            if let Err(error) = execute_archsem(bytes, &probe_state(instr)) {
-                refused_branches.push(format!("{:?} {bytes:02x?}: {error}", instr.code()));
-            }
+        if near_jump_or_jcc && let Err(error) = execute_archsem(bytes, &probe_state(instr)) {
+            refused_branches.push(format!("{:?} {bytes:02x?}: {error}", instr.code()));
         }
     }
     assert!(
@@ -4282,8 +4280,12 @@ fn remaining_crypto_ir_matches_software_oracle() {
     for (instr, bytes) in catalog_cases() {
         if !matches!(
             instr.mnemonic(),
-            Mnemonic::Vsha512msg1 | Mnemonic::Vsha512msg2 | Mnemonic::Vsha512rnds2
-                | Mnemonic::Vsm3msg1 | Mnemonic::Vsm3msg2 | Mnemonic::Vcvtneps2bf16
+            Mnemonic::Vsha512msg1
+                | Mnemonic::Vsha512msg2
+                | Mnemonic::Vsha512rnds2
+                | Mnemonic::Vsm3msg1
+                | Mnemonic::Vsm3msg2
+                | Mnemonic::Vcvtneps2bf16
         ) {
             continue;
         }
@@ -4770,7 +4772,7 @@ fn gs_based_fx_images_match_the_host_cpu() {
                     continue;
                 }
             };
-            let linear_aligned = (gs_base + offset) % 16 == 0;
+            let linear_aligned = (gs_base + offset).is_multiple_of(16);
             match (trap, fault) {
                 (Some(13), Some("#GP")) => {
                     faults += 1;

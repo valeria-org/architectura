@@ -4027,7 +4027,15 @@ impl<'a> Verifier<'a> {
                     src,
                     w,
                     event,
-                } | MicroOpRef::StoreExclCond { dst, addr, src, w, event, .. }) => {
+                }
+                | MicroOpRef::StoreExclCond {
+                    dst,
+                    addr,
+                    src,
+                    w,
+                    event,
+                    ..
+                }) => {
                     self.report.requires_atomic_contracts = true;
                     if event.privilege == crate::MemoryPrivilegePolicy::Unprivileged {
                         self.report.requires_unprivileged_exclusives = true;

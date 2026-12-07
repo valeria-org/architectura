@@ -685,13 +685,17 @@ impl ValidatedInsn {
         extra: &[OperandView],
         limits: &ResourceLimits,
     ) -> Result<(), LiftError> {
-        let cost = self.operands.iter().chain(extra).fold(0u64, |cost, operand| {
-            let members = match operand {
-                OperandView::MultiReg(registers) => registers.len() as u64,
-                _ => 0,
-            };
-            cost.saturating_add(1).saturating_add(members)
-        });
+        let cost = self
+            .operands
+            .iter()
+            .chain(extra)
+            .fold(0u64, |cost, operand| {
+                let members = match operand {
+                    OperandView::MultiReg(registers) => registers.len() as u64,
+                    _ => 0,
+                };
+                cost.saturating_add(1).saturating_add(members)
+            });
         limits.check(ResourceKind::InstructionOperands, cost)?;
         for (index, operand) in extra.iter().enumerate() {
             validate_operand(arch, profile, self.operands.len() + index, operand)?;
@@ -704,7 +708,8 @@ impl ValidatedInsn {
             self.operand_register_extensions.push(None);
             self.operand_vector_bits.push(None);
             self.memory_fault_suppression.push(None);
-            self.register_write_policies.push(RegisterWritePolicy::Default);
+            self.register_write_policies
+                .push(RegisterWritePolicy::Default);
         }
         Ok(())
     }

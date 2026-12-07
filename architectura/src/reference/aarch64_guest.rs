@@ -4,8 +4,8 @@
 use crate::arm64::tindex::{PrepareError, TIndexState, Transition, TransitionKind};
 use crate::reference::{
     BitVector, EnvironmentError, MemoryAccessKind, MemoryDelta, MemoryEnvironment,
-    ObservedOpaqueResult, OpaqueInvocation, OpaqueMemoryAccess, OpaqueMemoryOrder, OpaqueMemoryTrace,
-    OpaqueResult, StateDelta,
+    ObservedOpaqueResult, OpaqueInvocation, OpaqueMemoryAccess, OpaqueMemoryOrder,
+    OpaqueMemoryTrace, OpaqueResult, StateDelta,
 };
 use crate::reference::{RegisterDelta, RegisterEnvironment};
 use architectura_core::{
@@ -473,7 +473,14 @@ fn mops_access<E: MemoryEnvironment>(
     let (kind, outcome) = if let Some(value) = store_value {
         (
             MemoryAccessKind::Store,
-            store(env, delta, address.virtual_address, value.clone(), request.clone()).map(|()| value),
+            store(
+                env,
+                delta,
+                address.virtual_address,
+                value.clone(),
+                request.clone(),
+            )
+            .map(|()| value),
         )
     } else {
         (
@@ -582,8 +589,12 @@ impl State {
 
     /// External mutation bound for a configured LOR system register access.
     pub fn limited_order_effect_bound(&self, i: OpaqueInvocation<'_>) -> Option<usize> {
-        (self.limited_order.is_some() && i.descriptor.identity.revision == 0
-            && matches!(i.descriptor.identity.name.as_str(), "aarch64.lor.read" | "aarch64.lor.write"))
+        (self.limited_order.is_some()
+            && i.descriptor.identity.revision == 0
+            && matches!(
+                i.descriptor.identity.name.as_str(),
+                "aarch64.lor.read" | "aarch64.lor.write"
+            ))
         .then_some(0)
     }
 
@@ -610,7 +621,11 @@ impl State {
         let fault = access.check(policy.access).err().map(|error| match error {
             RegisterFault::Undefined => fault("aarch64.lor.undefined", FaultTrigger::Undefined),
             RegisterFault::Trap { target_el, esr } => {
-                let name = if target_el == 2 { "aarch64.lor.trap_el2" } else { "aarch64.lor.trap_el3" };
+                let name = if target_el == 2 {
+                    "aarch64.lor.trap_el2"
+                } else {
+                    "aarch64.lor.trap_el3"
+                };
                 EnvironmentError::architectural_fault_with_value(
                     FaultKind::new(name, FaultTrigger::Privileged, FaultClass::Fault),
                     bv(u64::from(esr), 32),
@@ -622,10 +637,16 @@ impl State {
             if read {
                 outputs.push(bv(policy.regions.read(access.register), 64));
             } else {
-                policy.regions.write(access.register, i.arguments[1].low_u64());
+                policy
+                    .regions
+                    .write(access.register, i.arguments[1].low_u64());
             }
         }
-        Ok(Some(OpaqueResult { outputs, effects: Some(StateDelta::default()), fault }))
+        Ok(Some(OpaqueResult {
+            outputs,
+            effects: Some(StateDelta::default()),
+            fault,
+        }))
     }
 
     pub fn ordered_simd_memory(&self) -> super::aarch64_ordered_simd::MemoryControls {
@@ -771,7 +792,10 @@ impl State {
     ) -> Result<Option<ObservedOpaqueResult>, EnvironmentError> {
         let mut memory_trace = None;
         let result = self.invoke_inner(env, bindings, invocation, Some(&mut memory_trace))?;
-        Ok(result.map(|result| ObservedOpaqueResult { result, memory_trace }))
+        Ok(result.map(|result| ObservedOpaqueResult {
+            result,
+            memory_trace,
+        }))
     }
 
     fn invoke_inner<E: GuestEnvironment>(
@@ -828,8 +852,11 @@ impl State {
         }
         let revision = u32::from(matches!(
             i.descriptor.identity.name.as_str(),
-            "aarch64.lscp.setup" | "aarch64.lscp.load" | "aarch64.lscp.store"
-                | "aarch64.decoder_extension.memory.load" | "aarch64.decoder_extension.memory.store"
+            "aarch64.lscp.setup"
+                | "aarch64.lscp.load"
+                | "aarch64.lscp.store"
+                | "aarch64.decoder_extension.memory.load"
+                | "aarch64.decoder_extension.memory.store"
         ));
         let legacy = i.descriptor.identity.revision == 0;
         if !legacy && i.descriptor.identity.revision != revision {
@@ -978,7 +1005,11 @@ impl State {
                         Ok(vec![env.load_memory(&bv(args[1], 64), &r)?])
                     } else {
                         super::aarch64_ordered_simd::store_ordered_transfer(
-                            env, &mut delta, &bv(args[1], 64), &i.arguments[3], r,
+                            env,
+                            &mut delta,
+                            &bv(args[1], 64),
+                            &i.arguments[3],
+                            r,
                         )?;
                         Ok(vec![])
                     }
@@ -1014,7 +1045,8 @@ impl State {
                                 return Err(undef());
                             }
                             b.check_simd_access().map_err(|e| binding(e, b))?;
-                            b.check_streaming_simd(args[2] != 0).map_err(|e| binding(e, b))?;
+                            b.check_streaming_simd(args[2] != 0)
+                                .map_err(|e| binding(e, b))?;
                         }
                         _ => return Err(undef()),
                     }
@@ -1100,7 +1132,11 @@ impl State {
                             store(env, &mut delta, address, i.arguments[3].clone(), r)?;
                         } else {
                             super::aarch64_ordered_simd::store_ordered_transfer(
-                                env, &mut delta, &bv(address, 64), &i.arguments[3], r,
+                                env,
+                                &mut delta,
+                                &bv(address, 64),
+                                &i.arguments[3],
+                                r,
                             )?;
                         }
                         Ok(vec![])
@@ -1192,12 +1228,22 @@ impl State {
                     let address = |pointer, offset, granule| {
                         let alignment_mask = if granule { !15 } else { u64::MAX };
                         let logical = logical(pointer, offset) & alignment_mask;
-                        MopsAddress { logical, virtual_address: logical & p.address_mask, offset }
+                        MopsAddress {
+                            logical,
+                            virtual_address: logical & p.address_mask,
+                            offset,
+                        }
                     };
-                    let mut trace = observed.map(|output| output.insert(OpaqueMemoryTrace {
-                        order: if kind < 2 { OpaqueMemoryOrder::Aarch64MopsCopy } else { OpaqueMemoryOrder::None },
-                        accesses: Vec::new(),
-                    }));
+                    let mut trace = observed.map(|output| {
+                        output.insert(OpaqueMemoryTrace {
+                            order: if kind < 2 {
+                                OpaqueMemoryOrder::Aarch64MopsCopy
+                            } else {
+                                OpaqueMemoryOrder::None
+                            },
+                            accesses: Vec::new(),
+                        })
+                    });
                     let mut credit = 0;
                     while credit < quota {
                         let block = policy.block_bytes.min(quota - credit);

@@ -91,19 +91,18 @@ pub use emitter::{
 pub use environment::{
     AtomicMemoryEffect, AtomicMemoryOperation, ChoiceEnvironment, ConcreteEnvironment,
     ExclusiveStoreEffect, FaultInjectingEnvironment, FloatingPointEnvironment,
-    FloatingPointRequest, MemoryAccessFilter, MemoryEnvironment, NthMemoryFault, ObservedOpaqueResult,
-    OpaqueEnvironment, OpaqueInvocation, OpaqueMemoryAccess, OpaqueMemoryOrder, OpaqueMemoryTrace,
-    OpaqueResult, ReferenceEnvironment, RegisterEnvironment,
+    FloatingPointRequest, MemoryAccessFilter, MemoryEnvironment, NthMemoryFault,
+    ObservedOpaqueResult, OpaqueEnvironment, OpaqueInvocation, OpaqueMemoryAccess,
+    OpaqueMemoryOrder, OpaqueMemoryTrace, OpaqueResult, ReferenceEnvironment, RegisterEnvironment,
     UnsupportedEnvironment,
 };
 pub use execution::{
     Aarch64AsimdByteAccess, Aarch64AsimdFaultAccess, Aarch64AsimdMemoryAttempt,
-    Aarch64AsimdObservation, Aarch64TagLookup, ChoiceBoundary, EnvironmentError, MemoryObservations,
-    Aarch64TranslationAttempt,
-    ExecutionConfig, ExecutionEvent, ExecutionLimit,
-    ExecutionOutcome, ExecutionSession, ExecutionSessionState, ExecutionStats, MemoryAccessKind,
-    MemoryDelta, MemoryStoreProgress, MemoryWriteFragment, ReferenceError, RegisterDelta, ReservationEstablish,
-    StateDelta,
+    Aarch64AsimdObservation, Aarch64TagLookup, Aarch64TranslationAttempt, ChoiceBoundary,
+    EnvironmentError, ExecutionConfig, ExecutionEvent, ExecutionLimit, ExecutionOutcome,
+    ExecutionSession, ExecutionSessionState, ExecutionStats, MemoryAccessKind, MemoryDelta,
+    MemoryObservations, MemoryStoreProgress, MemoryWriteFragment, ReferenceError, RegisterDelta,
+    ReservationEstablish, StateDelta,
 };
 pub use vector::{
     broadcast, extract_element, insert_element, lut, mask_blend, shuffle_bytes, vector_binop,

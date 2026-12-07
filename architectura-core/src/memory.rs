@@ -1036,7 +1036,6 @@ impl MemoryEventDescriptor {
         self.compare_exchange_failure_ordering = ordering;
         self
     }
-
 }
 
 /// Runtime values attached to a concrete memory event.  Descriptor metadata
@@ -1594,11 +1593,20 @@ pub struct MemoryAccessRequest {
     /// instruction, independently of the observer's ordering rules.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
     pub aarch64_non_temporal_pair_read: bool,
-    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub structured_store_member: Option<StructuredStoreMember>,
-    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub aarch64_structured_load_destinations: Option<Aarch64StructuredLoadDestinations>,
-    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub aarch64_asimd_access: Option<Aarch64AsimdAccess>,
 }
 

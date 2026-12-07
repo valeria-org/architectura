@@ -259,7 +259,7 @@ fn verify_ordering(walk: &Stage1WalkTrace, read: Option<(u64, [u8; 8])>) {
     for (descriptor, emitted) in walk
         .reads
         .iter()
-        .zip(effects[target_count..].chunks_exact(8))
+        .zip(effects[target_count..].as_chunks::<8>().0)
     {
         for (index, effect) in emitted.iter().enumerate() {
             assert_eq!(effect.value, descriptor.bytes[index]);

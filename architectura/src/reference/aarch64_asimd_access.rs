@@ -339,17 +339,27 @@ pub struct AsimdMemoryPolicy {
     pub translate: fn(AsimdMemoryAccess) -> Result<AsimdMemoryMapping, EnvironmentError>,
 }
 
+pub(super) struct AsimdAdmitRequest<'a> {
+    pub(super) address: &'a BitVector,
+    pub(super) request: &'a MemoryAccessRequest,
+    pub(super) kind: MemoryAccessKind,
+    pub(super) split_byte: Option<AsimdStructuredAccessUnit>,
+}
+
 impl AsimdMemoryPolicy {
     pub(super) fn admit(
         &self,
-        address: &BitVector,
-        request: &MemoryAccessRequest,
-        kind: MemoryAccessKind,
-        split_byte: Option<AsimdStructuredAccessUnit>,
+        admit: AsimdAdmitRequest<'_>,
         streaming: impl FnOnce() -> Result<bool, EnvironmentError>,
         allocation_tag: impl Fn(u64) -> Result<u8, EnvironmentError>,
         observations: &mut MemoryObservations,
     ) -> Result<Option<AsimdMemoryAdmission>, EnvironmentError> {
+        let AsimdAdmitRequest {
+            address,
+            request,
+            kind,
+            split_byte,
+        } = admit;
         let Some(descriptor) = request.aarch64_asimd_access else {
             return Ok(None);
         };

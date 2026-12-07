@@ -3205,7 +3205,9 @@ impl Parser<'_> {
             "restartable" => architectura_core::TransactionModel::Restartable,
             "progressive" => architectura_core::TransactionModel::Progressive,
             "permitted_memory_subset" => architectura_core::TransactionModel::PermittedMemorySubset,
-            "aarch64_structured_store" => architectura_core::TransactionModel::Aarch64StructuredStore,
+            "aarch64_structured_store" => {
+                architectura_core::TransactionModel::Aarch64StructuredStore
+            }
             other => {
                 return Err(self.error(value.span, format!("unknown transaction model `{other}`")));
             }

@@ -24,8 +24,8 @@ pub use ordered_memory::{LDAR, LDARB, LDARH, STLR, STLRB, STLRH};
 mod limited_order_memory {
     include!(concat!(env!("OUT_DIR"), "/arm64/limited_order_memory.rs"));
 }
-pub use limited_order_memory::{LDLAR, LDLARB, LDLARH, STLLR, STLLRB, STLLRH};
 pub(crate) use limited_order_memory::{MRS_lor, MSR_lor};
+pub use limited_order_memory::{LDLAR, LDLARB, LDLARH, STLLR, STLLRB, STLLRH};
 #[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
 mod unprivileged_memory {
     include!(concat!(env!("OUT_DIR"), "/arm64/unprivileged_memory.rs"));

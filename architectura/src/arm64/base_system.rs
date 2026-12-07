@@ -59,7 +59,11 @@ pub fn operands(insn: &farm64::Instruction) -> Option<Vec<architectura_core::Ope
         // FEAT_TLBID even if the decoder omits the register from its syntax.
         use super::tlbi::Operation;
         (tlbi.operation() != Operation::GptAll).then(|| {
-            let rt = if tlbi.rt() == 31 { super::regmap::XZR } else { u32::from(tlbi.rt()) };
+            let rt = if tlbi.rt() == 31 {
+                super::regmap::XZR
+            } else {
+                u32::from(tlbi.rt())
+            };
             architectura_core::OperandView::Register(super::regmap::gpr(rt, 64))
         })
     } else if matches!(op, Op::State) && insn.code() == farm64::Code::Sys {

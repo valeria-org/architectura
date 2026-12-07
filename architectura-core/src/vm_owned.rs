@@ -1404,9 +1404,21 @@ impl OwnedMicroOp {
                 w: w.project(arena),
                 event,
             },
-            OwnedMicroOp::StoreExclCond { dst, addr, src, cond, w, event } => {
-                MicroOpRef::StoreExclCond { dst, addr, src, cond, w: w.project(arena), event }
-            }
+            OwnedMicroOp::StoreExclCond {
+                dst,
+                addr,
+                src,
+                cond,
+                w,
+                event,
+            } => MicroOpRef::StoreExclCond {
+                dst,
+                addr,
+                src,
+                cond,
+                w: w.project(arena),
+                event,
+            },
             OwnedMicroOp::AtomicCmpxchg {
                 old,
                 ok,
@@ -2506,14 +2518,14 @@ impl ExecutableProgram {
                         program: Self::from_verified_arc(body, self.limits),
                         part: crate::RepeatProgramPart::Body,
                         entry,
-                        parent_site: parent_site.clone(),
+                        parent_site: (*parent_site).clone(),
                         execution,
                     }),
                     latch: Box::new(ExecutableRepeatProgram {
                         program: Self::from_verified_arc(latch, self.limits),
                         part: crate::RepeatProgramPart::Latch,
                         entry,
-                        parent_site,
+                        parent_site: *parent_site,
                         execution,
                     }),
                 }

@@ -124,10 +124,7 @@ fn program_for_register_file(
     }))
 }
 #[cfg(feature = "arm64")]
-pub fn program_for_view(
-    insn: &dyn InsnView,
-    vector_overlap: bool,
-) -> Option<&'static SemProgram> {
+pub fn program_for_view(insn: &dyn InsnView, vector_overlap: bool) -> Option<&'static SemProgram> {
     let bytes = insn.encoding()?;
     if bytes.as_bytes().len() != 4 {
         return None;

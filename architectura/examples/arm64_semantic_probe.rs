@@ -237,12 +237,16 @@ fn encoding_audit(
                     arch_state: &mut state,
                 };
                 match arm64::lift_checked(&mut ctx, &decoded, entry) {
-                    Ok(_) if load_barriers => {
-                        (5, "lifted", load_barrier_details(&decoded, recorder.actions()))
-                    }
-                    Ok(_) if address_dependencies => {
-                        (5, "lifted", address_dependency_details(&decoded, recorder.actions()))
-                    }
+                    Ok(_) if load_barriers => (
+                        5,
+                        "lifted",
+                        load_barrier_details(&decoded, recorder.actions()),
+                    ),
+                    Ok(_) if address_dependencies => (
+                        5,
+                        "lifted",
+                        address_dependency_details(&decoded, recorder.actions()),
+                    ),
                     Ok(_) => (5, "lifted", entry.mnemonic.to_string()),
                     Err(error) => (4, "lift_rejected", error.to_string()),
                 }
@@ -285,7 +289,10 @@ fn address_dependency_details(
     use architectura::arm64::address_dependency::AddressDependencyRules;
     use architectura::record::SemanticAction;
 
-    let mut details = vec![format!("decoded:{}", decoded.aarch64_non_temporal_pair_read())];
+    let mut details = vec![format!(
+        "decoded:{}",
+        decoded.aarch64_non_temporal_pair_read()
+    )];
     for action in actions {
         let request = match action {
             SemanticAction::Load { request, .. } | SemanticAction::LoadCond { request, .. } => {
@@ -309,12 +316,20 @@ fn load_barrier_details(
 ) -> String {
     use architectura::record::SemanticAction;
 
-    let mut details = vec![format!("decoded:{}", decoded.aarch64_load_barrier_read_excluded())];
+    let mut details = vec![format!(
+        "decoded:{}",
+        decoded.aarch64_load_barrier_read_excluded()
+    )];
     for action in actions {
         let (kind, request, failure) = match action {
-            SemanticAction::AtomicRmw { event, .. } | SemanticAction::AtomicCmpxchg { event, .. } => {
+            SemanticAction::AtomicRmw { event, .. }
+            | SemanticAction::AtomicCmpxchg { event, .. } => {
                 let descriptor = event.descriptor();
-                (descriptor.kind, event.request(), descriptor.compare_exchange_failure_ordering)
+                (
+                    descriptor.kind,
+                    event.request(),
+                    descriptor.compare_exchange_failure_ordering,
+                )
             }
             SemanticAction::LoadExcl { event, .. } => (
                 event.descriptor().kind,
@@ -336,7 +351,8 @@ fn load_barrier_details(
                 descriptor,
                 ..
             } if descriptor.identity.name.as_str() == "aarch64.rcw.prepare" => {
-                let request = rcw_read_request(decoded.instruction().word(), *execution, descriptor);
+                let request =
+                    rcw_read_request(decoded.instruction().word(), *execution, descriptor);
                 details.push(format!(
                     "rcw-read:{:?}:{}",
                     request.ordering, request.aarch64_load_barrier_read_excluded,
@@ -404,7 +420,11 @@ fn rcw_read_request(
         }
     }
     impl ChoiceEnvironment for ReadProbe {
-        fn choose(&mut self, _: ChoiceSpec, _: ChoiceContext) -> Result<BitVector, EnvironmentError> {
+        fn choose(
+            &mut self,
+            _: ChoiceSpec,
+            _: ChoiceContext,
+        ) -> Result<BitVector, EnvironmentError> {
             unreachable!("RCW prepare uses the selected policy")
         }
     }

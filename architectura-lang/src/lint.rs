@@ -383,7 +383,8 @@ fn has_non_atomic_transaction(ops: &[architectura_core::MicroOpRef<'_>]) -> bool
     for op in ops {
         match op {
             architectura_core::MicroOpRef::Transaction {
-                model: TransactionModel::Progressive
+                model:
+                    TransactionModel::Progressive
                     | TransactionModel::PermittedMemorySubset
                     | TransactionModel::Aarch64StructuredStore,
             } => return true,

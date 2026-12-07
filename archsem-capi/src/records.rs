@@ -740,8 +740,8 @@ fn memory_access(request: &MemoryAccessRequest, condition: ValueIndex) -> abi::M
         aarch64_non_temporal_pair_read: u32::from(request.aarch64_non_temporal_pair_read),
         aarch64_asimd_access: request.aarch64_asimd_access.map_or(0, |access| {
             abi::AARCH64_ASIMD_ACCESS_PRESENT
-                | u32::from(access.tagchecked) * abi::AARCH64_ASIMD_ACCESS_TAGCHECKED
-                | u32::from(access.pan_applies) * abi::AARCH64_ASIMD_ACCESS_PAN_APPLIES
+                | (u32::from(access.tagchecked) * abi::AARCH64_ASIMD_ACCESS_TAGCHECKED)
+                | (u32::from(access.pan_applies) * abi::AARCH64_ASIMD_ACCESS_PAN_APPLIES)
                 | access.structured_offset_bytes.map_or(0, |offset| {
                     abi::AARCH64_ASIMD_ACCESS_STRUCTURED_OFFSET_PRESENT | (u32::from(offset) << 8)
                 })

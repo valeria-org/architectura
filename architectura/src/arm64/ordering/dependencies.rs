@@ -175,10 +175,10 @@ impl<'a> DependencyProjection<'a> {
                     if precedes(read.instruction, access.instruction) =>
                 {
                     if access == after {
-                        if let Access::Read(request) = target {
-                            if !self.address_rules.retains_direct_read_dependency(request) {
-                                continue;
-                            }
+                        if let Access::Read(request) = target
+                            && !self.address_rules.retains_direct_read_dependency(request)
+                        {
+                            continue;
                         }
                         causes.push(DirectOrderingCause::AddressDependency);
                         continue;

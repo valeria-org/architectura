@@ -247,7 +247,10 @@ fn ordered_transfers_extend_truncate_and_retain_atomic_access_contracts() {
     use architectura::arm64::pair_memory::GPR_ORDERED;
     use architectura::reference::ExecutionEvent;
     use architectura_core::{Atomicity, MemoryOrdering, MemoryVolatility};
-    let atomicity = Atomicity::GuestDefined { policy: GPR_ORDERED, group: None };
+    let atomicity = Atomicity::GuestDefined {
+        policy: GPR_ORDERED,
+        group: None,
+    };
     for (load_name, store_name, transfer) in [
         ("LDARB", "STLRB", 8),
         ("LDARH", "STLRH", 16),
@@ -806,7 +809,7 @@ fn rcpc_fp_transfers_clear_parents_and_keep_two_atomic_q_halves() {
                             .iter()
                             .map(|delta| delta.request.data_width_bits)
                             .collect();
-                        if transfer == 128 && address % 8 == 0 {
+                        if transfer == 128 && address.is_multiple_of(8) {
                             assert_eq!(widths, [64, 64]);
                         } else {
                             assert_eq!(widths, [transfer]);

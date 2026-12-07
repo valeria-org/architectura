@@ -136,11 +136,14 @@ impl Function {
                 ) {
                     required.insert(ReplayCapability::PermittedMemorySubsetExceptionalState);
                 }
-                if let Some(node) = fragment.node_index(edge.site.event)
+                if let Some(node) = fragment
+                    .node_index(edge.site.event)
                     .and_then(|index| fragment.nodes.get(index))
                 {
-                    if matches!(fragment.transaction, TransactionModel::Aarch64StructuredStore)
-                        && matches!(node, crate::ir::Node::Store { request, .. }
+                    if matches!(
+                        fragment.transaction,
+                        TransactionModel::Aarch64StructuredStore
+                    ) && matches!(node, crate::ir::Node::Store { request, .. }
                             if request.structured_store_member.is_some())
                     {
                         required.insert(ReplayCapability::UnknownNonFaultingMemoryExceptionalState);

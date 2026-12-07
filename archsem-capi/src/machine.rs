@@ -25,8 +25,8 @@ use architectura::reference::{
     Aarch64AsimdByteAccess, ArchitecturallyVisibleState, BitVector, ChoiceEnvironment,
     ConcreteEnvironment, EnvironmentError, FloatingPointEnvironment, FloatingPointRequest,
     MemoryAccessKind, MemoryEnvironment, MemoryStoreProgress, MemoryWriteFragment,
-    ObservedOpaqueResult, OpaqueEnvironment, OpaqueInvocation, ReferenceCompletion, ReferenceEmitter,
-    ReferenceEmitterConfig, RegisterEnvironment, StateDelta,
+    ObservedOpaqueResult, OpaqueEnvironment, OpaqueInvocation, ReferenceCompletion,
+    ReferenceEmitter, ReferenceEmitterConfig, RegisterEnvironment, StateDelta,
 };
 use architectura_core::ops::{FpCmp, FpUnOp, RoundMode};
 use architectura_core::{
@@ -489,13 +489,21 @@ impl Machine {
         address: &BitVector,
         resolved_backing: Option<u64>,
     ) -> Result<(u8, u16, u64, usize, u64), EnvironmentError> {
-        use architectura::arm64::pair_memory::{PairMemoryError, PairMemoryPolicy, GPR_ORDERED, LSCP_PAIR, SIMD_ORDERED};
+        use architectura::arm64::pair_memory::{
+            PairMemoryError, PairMemoryPolicy, GPR_ORDERED, LSCP_PAIR, SIMD_ORDERED,
+        };
         use architectura_core::MemoryOrdering;
         if let architectura_core::Atomicity::GuestDefined { policy, group } = request.atomicity {
             let compatible = if policy == GPR_ORDERED {
                 matches!(request.endian, MemoryEndian::Little | MemoryEndian::Big)
-                    && matches!(request.ordering, MemoryOrdering::Acquire | MemoryOrdering::AcquirePerLocation
-                        | MemoryOrdering::AcquireLimitedRegion | MemoryOrdering::Release | MemoryOrdering::ReleaseLimitedRegion)
+                    && matches!(
+                        request.ordering,
+                        MemoryOrdering::Acquire
+                            | MemoryOrdering::AcquirePerLocation
+                            | MemoryOrdering::AcquireLimitedRegion
+                            | MemoryOrdering::Release
+                            | MemoryOrdering::ReleaseLimitedRegion
+                    )
             } else if matches!(policy, LSCP_PAIR | SIMD_ORDERED) {
                 matches!(request.endian, MemoryEndian::Little | MemoryEndian::Big)
                     && match request.ordering {
@@ -526,7 +534,10 @@ impl Machine {
                 Err(PairMemoryError::AlignmentFault) => {
                     use architectura::reference::MemoryAccessKind;
                     use architectura_core::{FaultClass, FaultKind, FaultTrigger};
-                    let access = if matches!(request.ordering, MemoryOrdering::Release | MemoryOrdering::ReleaseLimitedRegion) {
+                    let access = if matches!(
+                        request.ordering,
+                        MemoryOrdering::Release | MemoryOrdering::ReleaseLimitedRegion
+                    ) {
                         MemoryAccessKind::Store
                     } else {
                         MemoryAccessKind::Load
@@ -875,10 +886,12 @@ impl Machine {
                 ArchitecturallyVisibleState::Exact(delta)
                 | ArchitecturallyVisibleState::CanonicalPrefix(delta) => Some(delta.clone()),
                 ArchitecturallyVisibleState::PermittedMemorySubset { known_visible, .. }
-                | ArchitecturallyVisibleState::Aarch64StructuredStoreFault { known_visible, .. }
-                | ArchitecturallyVisibleState::Aarch64StructuredLoadFault { known_visible, .. } => {
-                    Some(known_visible.clone())
+                | ArchitecturallyVisibleState::Aarch64StructuredStoreFault {
+                    known_visible, ..
                 }
+                | ArchitecturallyVisibleState::Aarch64StructuredLoadFault {
+                    known_visible, ..
+                } => Some(known_visible.clone()),
                 ArchitecturallyVisibleState::Unsupported {
                     known_visible_prefix,
                     ..
@@ -1423,7 +1436,8 @@ impl MemoryEnvironment for Machine {
                 8,
                 "AdvSIMD byte store",
             )?;
-            let previous = self.store_memory_at(address, &value, &byte_request, Some(backing_address))?;
+            let previous =
+                self.store_memory_at(address, &value, &byte_request, Some(backing_address))?;
             writes.push(MemoryWriteFragment {
                 offset_bytes: byte.offset_bytes,
                 width_bits: 8,
@@ -2000,8 +2014,7 @@ impl OpaqueEnvironment for Machine {
             return Ok(Some(bound));
         }
         if self.opaque.is_none()
-            && let Some(bound) =
-                architectura::reference::aarch64_memory::effect_bound(invocation)
+            && let Some(bound) = architectura::reference::aarch64_memory::effect_bound(invocation)
         {
             return Ok(Some(bound));
         }
@@ -2037,9 +2050,7 @@ impl OpaqueEnvironment for Machine {
             || architectura::reference::aarch64_memory::is_address(invocation)
             || invocation.descriptor.identity.name
                 == architectura::reference::aarch64_memory::STRUCTURED_SIMD_ACCESS;
-        if built_in
-            && let Some(bindings) = self.arm64_bindings.clone()
-        {
+        if built_in && let Some(bindings) = self.arm64_bindings.clone() {
             let mut services = std::mem::take(&mut self.arm64_services);
             let result = services.invoke(self, &bindings, invocation);
             self.arm64_services = services;

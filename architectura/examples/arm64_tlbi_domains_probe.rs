@@ -55,6 +55,7 @@ fn operand_low(scenario: u8) -> u64 {
     }
 }
 
+#[allow(clippy::ptr_arg)]
 fn exercise_binding(
     state: &mut Vec<u8>,
     _env: &mut dyn GuestEnvironment,

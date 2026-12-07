@@ -899,11 +899,10 @@ pub unsafe extern "C" fn archsem_machine_bind_arm64_bit_permute(
         if handle.machine.platform() != Platform::Aarch64 || sve > 1 || streaming > 1 {
             return Err(invalid("invalid AArch64 bit-permute capabilities"));
         }
-        let bindings = handle
-            .machine
-            .arm64_bindings
-            .as_mut()
-            .ok_or_else(|| invalid("configure the AArch64 guest before selecting bit permutes"))?;
+        let bindings =
+            handle.machine.arm64_bindings.as_mut().ok_or_else(|| {
+                invalid("configure the AArch64 guest before selecting bit permutes")
+            })?;
         bindings.bit_permute = architectura::arm64::sve::BitPermuteFeatures {
             sve: sve == 1,
             streaming: streaming == 1,
@@ -1112,7 +1111,11 @@ pub unsafe extern "C" fn archsem_machine_set_arm64_lor_access(
         if flags & !0x7f != 0 || current_el > 3 || current_el == 3 && flags & 2 == 0 {
             return Err(invalid("invalid LORegion access controls"));
         }
-        let policy = handle.machine.arm64_services.limited_order.as_mut()
+        let policy = handle
+            .machine
+            .arm64_services
+            .limited_order
+            .as_mut()
             .ok_or_else(|| invalid("machine has no LORegion binding"))?;
         policy.access = AccessControls {
             implemented: flags & 1 != 0,
@@ -1145,7 +1148,11 @@ pub unsafe extern "C" fn archsem_machine_arm64_loregion(
     use architectura::arm64::limited_order::{PhysicalAddressSpace, PhysicalLocation};
     guarded(error, || {
         let handle = unsafe { handle.as_ref() }.ok_or_else(|| invalid("null machine"))?;
-        let policy = handle.machine.arm64_services.limited_order.as_ref()
+        let policy = handle
+            .machine
+            .arm64_services
+            .limited_order
+            .as_ref()
             .ok_or_else(|| invalid("machine has no LORegion binding"))?;
         let space = match physical_space {
             0 => PhysicalAddressSpace::NonSecure,
@@ -1163,7 +1170,9 @@ pub unsafe extern "C" fn archsem_machine_arm64_loregion(
         if region.is_null() {
             return Err(invalid("null region output"));
         }
-        let result = policy.regions.region(PhysicalLocation { address, space }, cached_enable)
+        let result = policy
+            .regions
+            .region(PhysicalLocation { address, space }, cached_enable)
             .filter(|_| policy.access.implemented)
             .map_or(u16::MAX, u16::from);
         unsafe { region.write(result) };

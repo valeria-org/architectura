@@ -1209,8 +1209,8 @@ fn observe_cpa(
     };
     use architectura::reference::{
         aarch64_asimd_access::{
-            AsimdMemoryAccess, AsimdMemoryAttributes, AsimdMemoryMapping, AsimdMemoryPolicy, AsimdTagCheckMode,
-            StreamingTagChecks,
+            AsimdMemoryAccess, AsimdMemoryAttributes, AsimdMemoryMapping, AsimdMemoryPolicy,
+            AsimdTagCheckMode, StreamingTagChecks,
         },
         aarch64_guest::State,
     };
@@ -1232,7 +1232,9 @@ fn observe_cpa(
                 ..Default::default()
             }
             .data(),
-            attributes: AsimdMemoryAttributes::Normal { tag_check: AsimdTagCheckMode::Ignore },
+            attributes: AsimdMemoryAttributes::Normal {
+                tag_check: AsimdTagCheckMode::Ignore,
+            },
         })
     }
 
@@ -1294,8 +1296,12 @@ fn observe_cpa(
                 address, request, ..
             } => (address, request),
             ExecutionEvent::MemoryStore(delta) => (&delta.address, &delta.request),
-            ExecutionEvent::MemoryStoreProgress { address, request, completed: true, .. } =>
-                (address, request),
+            ExecutionEvent::MemoryStoreProgress {
+                address,
+                request,
+                completed: true,
+                ..
+            } => (address, request),
             ExecutionEvent::Opaque { descriptor, .. }
                 if descriptor.identity.name == "aarch64.simd.structure.postindex_address" =>
             {

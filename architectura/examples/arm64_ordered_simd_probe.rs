@@ -82,7 +82,7 @@ fn execute(
     if flags & 4 != 0 {
         features |= feature("SME");
     }
-    let permissions = 4 * u8::from(flags & 2 != 0) | 8 * u8::from(flags & 16 != 0);
+    let permissions = (4 * u8::from(flags & 2 != 0)) | (8 * u8::from(flags & 16 != 0));
     let fault_kind = FaultKind::new(
         "probe.simd.access",
         FaultTrigger::Privileged,

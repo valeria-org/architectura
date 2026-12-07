@@ -1,5 +1,7 @@
 //! A64 translation-cache selection and mutation after guest access checks.
-use super::{Completion, Delivery, MixedSecureEl2, OperandRangeConfig, Operation, Recipient, Scope, Tlbi};
+use super::{
+    Completion, Delivery, MixedSecureEl2, OperandRangeConfig, Operation, Recipient, Scope, Tlbi,
+};
 
 mod gpt;
 mod secure;
@@ -371,8 +373,11 @@ impl EntrySelection {
         !matches!(self.address, Address::None)
             && !matches!(
                 self.operation,
-                Operation::Ipa | Operation::RangeIpa | Operation::VmDirtyStage2
-                    | Operation::GptAll | Operation::GptRange
+                Operation::Ipa
+                    | Operation::RangeIpa
+                    | Operation::VmDirtyStage2
+                    | Operation::GptAll
+                    | Operation::GptRange
             )
             && self.matches_translation(entry)
     }

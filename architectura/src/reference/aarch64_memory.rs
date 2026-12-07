@@ -50,9 +50,10 @@ impl MemoryControls {
     ) -> Result<u64, EnvironmentError> {
         let logical = self.structured_member_address(address, request)?;
         let bytes = u64::from(request.data_width_bits / 8);
-        if request.aarch64_asimd_access.is_some() && (1..bytes).any(|byte| {
-            self.cpa.address_increment(logical, byte) != logical.wrapping_add(byte)
-        }) {
+        if request.aarch64_asimd_access.is_some()
+            && (1..bytes)
+                .any(|byte| self.cpa.address_increment(logical, byte) != logical.wrapping_add(byte))
+        {
             return Err(EnvironmentError::unsupported(
                 "AArch64 structured transfer",
                 "checked AddressIncrement within one element requires guest byte access planning",
@@ -79,7 +80,9 @@ impl MemoryControls {
                 "checked AddressIncrement requires the lifted member offset",
             )
         })?);
-        Ok(self.cpa.address_increment(address.wrapping_sub(offset), offset))
+        Ok(self
+            .cpa
+            .address_increment(address.wrapping_sub(offset), offset))
     }
 }
 
@@ -198,7 +201,8 @@ impl ExclusiveMark {
 
 pub fn guest_data_endian(request: &MemoryAccessRequest, controls: MemoryControls) -> MemoryEndian {
     if request.aarch64_asimd_access.is_some()
-        || request.privilege == MemoryPrivilegePolicy::Unprivileged && controls.unprivileged.is_some()
+        || request.privilege == MemoryPrivilegePolicy::Unprivileged
+            && controls.unprivileged.is_some()
     {
         controls.endian
     } else {
@@ -375,7 +379,8 @@ pub fn effect_bound(i: OpaqueInvocation<'_>) -> Option<usize> {
     if is_address(i)
         || matches!(
             i.descriptor.identity.name.as_str(),
-            STRUCTURED_SIMD_ACCESS | "arm.prefetch"
+            STRUCTURED_SIMD_ACCESS
+                | "arm.prefetch"
                 | "aarch64.unprivileged_pair.setup"
                 | "aarch64.unprivileged_atomic.access"
                 | "aarch64.unprivileged_exclusive.store_setup"
@@ -390,7 +395,9 @@ pub fn effect_bound(i: OpaqueInvocation<'_>) -> Option<usize> {
 pub fn is_address(i: OpaqueInvocation<'_>) -> bool {
     matches!(
         i.descriptor.identity.name.as_str(),
-        "aarch64.memory.address" | "aarch64.memory.unprivileged.address" | STRUCTURED_SIMD_POSTINDEX
+        "aarch64.memory.address"
+            | "aarch64.memory.unprivileged.address"
+            | STRUCTURED_SIMD_POSTINDEX
     )
 }
 
@@ -417,7 +424,10 @@ pub fn invoke<E: MemoryEnvironment + RegisterEnvironment>(
                 || !i.arguments.iter().map(BitVector::bits).eq([5, 64])
                 || !i.descriptor.outputs.is_empty()
             {
-                return Err(EnvironmentError::failure("AArch64 prefetch", "invalid hint contract"));
+                return Err(EnvironmentError::failure(
+                    "AArch64 prefetch",
+                    "invalid hint contract",
+                ));
             }
             return Ok(Some(OpaqueResult {
                 outputs: Vec::new(),
@@ -432,7 +442,12 @@ pub fn invoke<E: MemoryEnvironment + RegisterEnvironment>(
             if i.descriptor.identity.revision != 0
                 || !matches!(i.descriptor.memory, OpaqueMemoryBehavior::None)
                 || !i.arguments.iter().map(BitVector::bits).eq([64, 64])
-                || !i.descriptor.outputs.iter().map(|output| output.bits).eq([64])
+                || !i
+                    .descriptor
+                    .outputs
+                    .iter()
+                    .map(|output| output.bits)
+                    .eq([64])
             {
                 return Err(EnvironmentError::failure(
                     "AArch64 structured transfer writeback",
@@ -843,14 +858,20 @@ fn structured_simd_access<E: RegisterEnvironment>(
     bindings: Option<&Bindings>,
 ) -> Result<OpaqueResult, EnvironmentError> {
     let [uses_sp] = invocation.arguments else {
-        return Err(EnvironmentError::failure("AArch64 structured transfer", "invalid inputs"));
+        return Err(EnvironmentError::failure(
+            "AArch64 structured transfer",
+            "invalid inputs",
+        ));
     };
     if invocation.descriptor.identity.revision != 0
         || !matches!(invocation.descriptor.memory, OpaqueMemoryBehavior::None)
         || !invocation.descriptor.outputs.is_empty()
         || uses_sp.bits() != 1
     {
-        return Err(EnvironmentError::failure("AArch64 structured transfer", "invalid contract"));
+        return Err(EnvironmentError::failure(
+            "AArch64 structured transfer",
+            "invalid contract",
+        ));
     }
     let mut check = || -> Result<(), EnvironmentError> {
         if let Some(bindings) = bindings {
@@ -858,9 +879,9 @@ fn structured_simd_access<E: RegisterEnvironment>(
                 let syndrome = match error {
                     BindingError::AccessTrap => bindings.simd_access_syndrome,
                     // EC=0x1d, IL=1, ISS[2:0]=0b001 for illegal streaming use.
-                    BindingError::Scalable(crate::arm64::sve::ScalableStateError::StreamingTrap) => {
-                        Some(0x7600_0001)
-                    }
+                    BindingError::Scalable(
+                        crate::arm64::sve::ScalableStateError::StreamingTrap,
+                    ) => Some(0x7600_0001),
                     _ => None,
                 };
                 if let (Some(syndrome), Some(kind)) = (syndrome, bindings.fault(&error)) {
@@ -889,8 +910,10 @@ fn structured_simd_access<E: RegisterEnvironment>(
     };
     let fault = match check() {
         Ok(()) => None,
-        Err(fault @ (EnvironmentError::ArchitecturalFault { .. }
-            | EnvironmentError::ArchitecturalValueFault { .. })) => Some(fault),
+        Err(
+            fault @ (EnvironmentError::ArchitecturalFault { .. }
+            | EnvironmentError::ArchitecturalValueFault { .. }),
+        ) => Some(fault),
         Err(error) => return Err(error),
     };
     Ok(OpaqueResult {

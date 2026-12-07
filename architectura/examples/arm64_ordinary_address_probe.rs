@@ -215,46 +215,67 @@ fn prefetch_address(
     base: u64,
     enabled: bool,
 ) -> String {
-    let insn = Farm64Decoder.decode(&word.to_le_bytes(), PC, decode).unwrap().instruction;
+    let insn = Farm64Decoder
+        .decode(&word.to_le_bytes(), PC, decode)
+        .unwrap()
+        .instruction;
     let entry = &ARM64_SEMANTICS[usize::from(sem_index(insn.instruction()).unwrap().get())];
     if entry.mnemonic == "RPRFM" {
         return "RPRFM".to_owned();
     }
     let mut guest = State::default();
-    guest.cpa = Some(CpaPolicy::from_sctlr2(CpaLevel::Cpa2, u64::from(enabled) << 9, false, false));
-    let mut env = ConcreteEnvironment::new().with_arm64_services(guest)
+    guest.cpa = Some(CpaPolicy::from_sctlr2(
+        CpaLevel::Cpa2,
+        u64::from(enabled) << 9,
+        false,
+        false,
+    ));
+    let mut env = ConcreteEnvironment::new()
+        .with_arm64_services(guest)
         .with_arm64_memory(MemoryPolicy {
             endian: MemoryEndian::Little,
             enforce_sp_alignment: true,
             enforce_zt_alignment: false,
             address_mask: 0x00ff_ffff_ffff_ffff,
             mops: None,
-        }).unwrap();
+        })
+        .unwrap();
     for register in [regmap::REG_SP, regmap::gpr(1, 64)] {
         env.set_register(register, bv(base, 64)).unwrap();
     }
     env.set_register(regmap::gpr(2, 64), bv(2, 64)).unwrap();
     env.set_register(regmap::gpr(2, 32), bv(2, 32)).unwrap();
     let mut emitter = ReferenceEmitter::new(&mut env, ReferenceEmitterConfig::default());
-    let result = arm64::lift_checked(&mut LiftCtx {
-        emitter: &mut emitter,
-        arch: &ARM64_MANIFEST,
-        mode: A64,
-        profile: arm64::profile_of(A64).unwrap(),
-        insn_va: PC,
-        next_va: insn.next_address(),
-        image: None,
-        binary_mode: BinaryMode::Image,
-        arch_state: &mut NoState,
-    }, &insn, entry);
+    let result = arm64::lift_checked(
+        &mut LiftCtx {
+            emitter: &mut emitter,
+            arch: &ARM64_MANIFEST,
+            mode: A64,
+            profile: arm64::profile_of(A64).unwrap(),
+            insn_va: PC,
+            next_va: insn.next_address(),
+            image: None,
+            binary_mode: BinaryMode::Image,
+            arch_state: &mut NoState,
+        },
+        &insn,
+        entry,
+    );
     let report = emitter.finish_vm(result);
-    assert!(matches!(report.completion, Ok(ReferenceCompletion::Control(_))),
-        "{word:08x}: {:?}", report.completion);
+    assert!(
+        matches!(report.completion, Ok(ReferenceCompletion::Control(_))),
+        "{word:08x}: {:?}",
+        report.completion
+    );
     assert!(report.outcome.state_delta.registers.is_empty());
     assert!(report.outcome.state_delta.memory.is_empty());
     let mut address = None;
     for event in report.outcome.events {
-        if let ExecutionEvent::Opaque { descriptor, arguments, .. } = event
+        if let ExecutionEvent::Opaque {
+            descriptor,
+            arguments,
+            ..
+        } = event
             && descriptor.identity.name == "arm.prefetch"
         {
             assert!(address.is_none());
@@ -262,7 +283,10 @@ fn prefetch_address(
             let architectura_core::OpaqueMemoryBehavior::Events(events) = descriptor.memory else {
                 panic!("expected a declared prefetch event");
             };
-            assert_eq!(events[0].may_fault, architectura_core::MayFaultPolicy::Never);
+            assert_eq!(
+                events[0].may_fault,
+                architectura_core::MayFaultPolicy::Never
+            );
             address = Some(arguments[1].low_u64());
         }
     }
@@ -276,19 +300,28 @@ fn observe_prefetch(decode: &DecodeContext<NoDecodeState>) -> io::Result<()> {
             .map(|index| DecodeFeature(index as u16))
             .filter(|feature| *feature != arm64::ARM64_FEATURE_PCDPHINT),
         limits,
-    ).unwrap();
-    let without_ir = DecodeContext::for_manifest(
-        &ARM64_MANIFEST, A64, without_ir, NoDecodeState, limits,
-    ).unwrap();
+    )
+    .unwrap();
+    let without_ir =
+        DecodeContext::for_manifest(&ARM64_MANIFEST, A64, without_ir, NoDecodeState, limits)
+            .unwrap();
     let mut output = io::BufWriter::new(io::stdout().lock());
     let forms = [0xf98007e0_u32, 0xf8a25820, 0xf89f8020, 0xd8000040];
     for (form, opcode) in forms.into_iter().enumerate() {
-        for base in [0x20ff_ffff_ffff_fff9, 0x2000_0000_0000_0003, 0x2040_0000_0000_0001] {
+        for base in [
+            0x20ff_ffff_ffff_fff9,
+            0x2000_0000_0000_0003,
+            0x2040_0000_0000_0001,
+        ] {
             for enabled in [false, true] {
                 for (ir, context) in [(0, &without_ir), (1, decode)] {
                     for hint in 0..32 {
                         let address = prefetch_address(context, opcode | hint, base, enabled);
-                        writeln!(output, "{form},{base:016x},{},{ir},{hint},{address}", u8::from(enabled))?;
+                        writeln!(
+                            output,
+                            "{form},{base:016x},{},{ir},{hint},{address}",
+                            u8::from(enabled)
+                        )?;
                     }
                 }
             }

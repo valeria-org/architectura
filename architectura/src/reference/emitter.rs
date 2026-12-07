@@ -2,9 +2,9 @@ use core::fmt;
 
 use architectura_core::{
     run_program_with_limits, Aarch64StructuredLoadDestinations, ArchManifest, ArchState, AtomicOp,
-    BinOp, BinaryMode, ChoiceBindingError, ChoiceContext, ChoiceId, ChoiceRequest, CmpOp, ControlMapError,
-    ControlTarget, DecodeTransitionIntent, FaultClass, FaultKind, FenceRequest, FpCmp, FpOp,
-    FpUnOp, ImageReader, InsnView, IrEmitter, LiftCtx, LiftError, MemoryAccessRequest,
+    BinOp, BinaryMode, ChoiceBindingError, ChoiceContext, ChoiceId, ChoiceRequest, CmpOp,
+    ControlMapError, ControlTarget, DecodeTransitionIntent, FaultClass, FaultKind, FenceRequest,
+    FpCmp, FpOp, FpUnOp, ImageReader, InsnView, IrEmitter, LiftCtx, LiftError, MemoryAccessRequest,
     MemoryEventContract, ModeProfile, OpaqueExecutionId, OpaqueIntrinsic, ProgressModel,
     ReduceKind, RegisterDesc, RegisterWritePolicy, ResourceLimits, RoundMode, SemEntry, SemProgram,
     SemanticControl, SemanticFidelity, SemanticSite, SemanticSiteRef, SemanticSiteRefinement,
@@ -15,9 +15,10 @@ use smallvec::SmallVec;
 use crate::reference::{
     broadcast, evaluate_binop, evaluate_compare, evaluate_select, evaluate_unop, extract_element,
     insert_element, lut, mask_blend, shuffle_bytes, vector_binop, vector_compare, vector_reduce,
-    vector_shift_var, vector_unop, AtomicMemoryOperation, BitVector, EnvironmentError, EvaluationError, ExecutionConfig,
-    ExecutionEvent, ExecutionLimit, ExecutionOutcome, ExecutionSession, FloatingPointRequest,
-    MemoryAccessKind, ReferenceEnvironment, ReferenceError, StateDelta, VectorShape,
+    vector_shift_var, vector_unop, AtomicMemoryOperation, BitVector, EnvironmentError,
+    EvaluationError, ExecutionConfig, ExecutionEvent, ExecutionLimit, ExecutionOutcome,
+    ExecutionSession, FloatingPointRequest, MemoryAccessKind, ReferenceEnvironment, ReferenceError,
+    StateDelta, VectorShape,
 };
 
 /// A concrete value produced by the reference emitter.
@@ -1307,9 +1308,16 @@ fn memory_mutations_after_event(
                 event_index,
                 delta: delta.clone(),
             }],
-            ExecutionEvent::MemoryAtomic { write: Some(delta), .. }
-            | ExecutionEvent::MemoryStoreExclusive { write: Some(delta), .. } => {
-                vec![ReferenceMemoryMutation::Store { event_index, delta: delta.clone() }]
+            ExecutionEvent::MemoryAtomic {
+                write: Some(delta), ..
+            }
+            | ExecutionEvent::MemoryStoreExclusive {
+                write: Some(delta), ..
+            } => {
+                vec![ReferenceMemoryMutation::Store {
+                    event_index,
+                    delta: delta.clone(),
+                }]
             }
             ExecutionEvent::MemoryStoreProgress {
                 address,
@@ -1362,11 +1370,15 @@ fn state_delta_through_event(outcome: &ExecutionOutcome, event_count: usize) -> 
         match event {
             ExecutionEvent::RegisterWrite(delta) => visible.registers.push(delta.clone()),
             ExecutionEvent::MemoryStore(delta) => visible.memory.push(delta.clone()),
-            ExecutionEvent::MemoryAtomic { write: Some(delta), .. } => visible.memory.push(delta.clone()),
+            ExecutionEvent::MemoryAtomic {
+                write: Some(delta), ..
+            } => visible.memory.push(delta.clone()),
             ExecutionEvent::MemoryLoadExclusive { mark, .. } => {
                 visible.reservation_establishes.push(mark.clone());
             }
-            ExecutionEvent::MemoryStoreExclusive { reservation, write, .. } => {
+            ExecutionEvent::MemoryStoreExclusive {
+                reservation, write, ..
+            } => {
                 visible.reservation_clears.push(*reservation);
                 visible.memory.extend(write.iter().cloned());
             }
@@ -1385,7 +1397,9 @@ fn state_delta_through_event(outcome: &ExecutionOutcome, event_count: usize) -> 
                 visible
                     .reservation_clears
                     .extend(delta.reservation_clears.iter().copied());
-                visible.reservation_establishes.extend(delta.reservation_establishes.iter().cloned());
+                visible
+                    .reservation_establishes
+                    .extend(delta.reservation_establishes.iter().cloned());
             }
             _ => {}
         }
@@ -2265,12 +2279,16 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
         }
     }
 
-    fn preflight_unprivileged_exclusive_contract(&self) -> Result<(), architectura_core::BackendCapabilityError> {
+    fn preflight_unprivileged_exclusive_contract(
+        &self,
+    ) -> Result<(), architectura_core::BackendCapabilityError> {
         if self.session.supports_unprivileged_exclusives() {
             Ok(())
         } else {
-            Err(architectura_core::BackendCapabilityError::new("unprivileged exclusive transfer")
-                .with_detail("reservation effects require a guest monitor adapter"))
+            Err(
+                architectura_core::BackendCapabilityError::new("unprivileged exclusive transfer")
+                    .with_detail("reservation effects require a guest monitor adapter"),
+            )
         }
     }
 
@@ -2864,12 +2882,20 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
         if request.privilege == architectura_core::MemoryPrivilegePolicy::Unprivileged
             && self.session.supports_unprivileged_atomics()
         {
-            let Some(operand) = self.exact_value(&value, op.value_bits(bits), "atomic operand") else {
+            let Some(operand) = self.exact_value(&value, op.value_bits(bits), "atomic operand")
+            else {
                 return ReferenceValue::unavailable(bits);
             };
-            let operation = AtomicMemoryOperation::ReadModifyWrite { op, value: &operand };
-            return self.execute_unprivileged_atomic(address, &event, operation)
-                .map_or_else(|| ReferenceValue::unavailable(bits), ReferenceValue::concrete);
+            let operation = AtomicMemoryOperation::ReadModifyWrite {
+                op,
+                value: &operand,
+            };
+            return self
+                .execute_unprivileged_atomic(address, &event, operation)
+                .map_or_else(
+                    || ReferenceValue::unavailable(bits),
+                    ReferenceValue::concrete,
+                );
         }
         if !self.config.sequential_atomics {
             return self.boundary_value(
@@ -2993,15 +3019,26 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
         if request.privilege != architectura_core::MemoryPrivilegePolicy::Unprivileged
             || !self.session.supports_unprivileged_exclusives()
         {
-            return self.boundary_value(bits, ReferenceBoundary::LoadExclusive, "reservation monitors require an explicit memory-model adapter");
+            return self.boundary_value(
+                bits,
+                ReferenceBoundary::LoadExclusive,
+                "reservation monitors require an explicit memory-model adapter",
+            );
         }
-        let Some(address) = self.exact_value(&address, request.address_width_bits, "load-exclusive address") else {
+        let Some(address) = self.exact_value(
+            &address,
+            request.address_width_bits,
+            "load-exclusive address",
+        ) else {
             return ReferenceValue::unavailable(bits);
         };
         if !self.reserve_trace(1) {
             return ReferenceValue::unavailable(bits);
         }
-        match self.session.load_unprivileged_exclusive(&address, &request, event.descriptor()) {
+        match self
+            .session
+            .load_unprivileged_exclusive(&address, &request, event.descriptor())
+        {
             Ok(value) => {
                 self.push_external();
                 ReferenceValue::concrete(value)
@@ -3024,41 +3061,76 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
         if request.privilege != architectura_core::MemoryPrivilegePolicy::Unprivileged
             || !self.session.supports_unprivileged_exclusives()
         {
-            return self.boundary_value(1, ReferenceBoundary::StoreExclusive, "reservation monitors require an explicit memory-model adapter");
+            return self.boundary_value(
+                1,
+                ReferenceBoundary::StoreExclusive,
+                "reservation monitors require an explicit memory-model adapter",
+            );
         }
         let condition = if let Some(predicate) = &event.inputs().predicate {
-            let Some(condition) = self.exact_value(predicate, 1, "store-exclusive predicate") else {
+            let Some(condition) = self.exact_value(predicate, 1, "store-exclusive predicate")
+            else {
                 return unavailable();
             };
             if condition.is_zero() {
-                if !matches!(request.guard, architectura_core::GuardPolicy::Conditional {
-                    false_effect: architectura_core::FalseGuardEffect::SuppressAccessAndFaults, ..
-                }) || event.descriptor().false_status != architectura_core::FalseStatusValue::Failure {
-                    return self.boundary_value(1, ReferenceBoundary::ConditionalMemory, "unsupported false store-exclusive contract");
+                if !matches!(
+                    request.guard,
+                    architectura_core::GuardPolicy::Conditional {
+                        false_effect: architectura_core::FalseGuardEffect::SuppressAccessAndFaults,
+                        ..
+                    }
+                ) || event.descriptor().false_status
+                    != architectura_core::FalseStatusValue::Failure
+                {
+                    return self.boundary_value(
+                        1,
+                        ReferenceBoundary::ConditionalMemory,
+                        "unsupported false store-exclusive contract",
+                    );
                 }
                 if !self.reserve_trace(1) || !self.charge_pure() {
                     return unavailable();
                 }
-                self.trace.push(ReferenceTraceEvent::GuardedMemory { load: false, condition, request, taken: false });
+                self.trace.push(ReferenceTraceEvent::GuardedMemory {
+                    load: false,
+                    condition,
+                    request,
+                    taken: false,
+                });
                 return ReferenceValue::concrete(BitVector::from_u64(0, 1).unwrap());
             }
             Some(condition)
         } else {
             None
         };
-        let Some(address) = self.exact_value(&address, request.address_width_bits, "store-exclusive address") else {
+        let Some(address) = self.exact_value(
+            &address,
+            request.address_width_bits,
+            "store-exclusive address",
+        ) else {
             return unavailable();
         };
-        let Some(value) = self.exact_value(&value, request.data_width_bits, "store-exclusive data") else {
+        let Some(value) = self.exact_value(&value, request.data_width_bits, "store-exclusive data")
+        else {
             return unavailable();
         };
         if !self.reserve_trace(1 + usize::from(condition.is_some())) {
             return unavailable();
         }
-        match self.session.store_unprivileged_exclusive(&address, &value, &request, event.descriptor()) {
+        match self.session.store_unprivileged_exclusive(
+            &address,
+            &value,
+            &request,
+            event.descriptor(),
+        ) {
             Ok(stored) => {
                 if let Some(condition) = condition {
-                    self.trace.push(ReferenceTraceEvent::GuardedMemory { load: false, condition, request, taken: true });
+                    self.trace.push(ReferenceTraceEvent::GuardedMemory {
+                        load: false,
+                        condition,
+                        request,
+                        taken: true,
+                    });
                 }
                 self.push_external();
                 ReferenceValue::concrete(BitVector::from_u64(u64::from(stored), 1).unwrap())

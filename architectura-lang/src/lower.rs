@@ -2212,8 +2212,21 @@ impl BodyLowering<'_> {
                 };
                 self.record_slot_width(dst, Some(ImmExpr::Lit(1)), store.success.span);
                 sink.push(match self.active_guard {
-                    Some(cond) => MicroOpRef::StoreExclCond { dst, addr, src, cond, w, event },
-                    None => MicroOpRef::StoreExcl { dst, addr, src, w, event },
+                    Some(cond) => MicroOpRef::StoreExclCond {
+                        dst,
+                        addr,
+                        src,
+                        cond,
+                        w,
+                        event,
+                    },
+                    None => MicroOpRef::StoreExcl {
+                        dst,
+                        addr,
+                        src,
+                        w,
+                        event,
+                    },
                 });
             }
             Stmt::Transaction(transaction) => {
