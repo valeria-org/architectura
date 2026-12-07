@@ -892,25 +892,41 @@ fn apply_register_delta(state: &mut HostState, delta: &RegisterDelta, encoding: 
 }
 
 fn string_arena_ptr() -> *mut u8 {
-    static ARENA: LazyLock<usize> = LazyLock::new(|| {
-        let mapped = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                STRING_ARENA_LEN,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_32BIT,
-                -1,
-                0,
-            )
+    // Corpus preflights also initialize these bytes while other tests are executing.
+    struct Arena(*mut u8);
+    impl Drop for Arena {
+        fn drop(&mut self) {
+            unsafe { libc::munmap(self.0.cast(), STRING_ARENA_LEN) };
+        }
+    }
+    thread_local! {
+        static ARENA: Arena = {
+            let mapped = unsafe {
+                libc::mmap(
+                    ptr::null_mut(),
+                    STRING_ARENA_LEN,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_32BIT,
+                    -1,
+                    0,
+                )
+            };
+            assert!(mapped != libc::MAP_FAILED);
+            Arena(mapped.cast())
         };
-        assert!(mapped != libc::MAP_FAILED);
-        mapped as usize
-    });
-    *ARENA as *mut u8
+    }
+    ARENA.with(|arena| arena.0)
 }
 
 fn string_arena_addr() -> u64 {
     string_arena_ptr() as u64
+}
+
+#[test]
+fn concurrent_cpu_tests_have_independent_data_arenas() {
+    let active = string_arena_addr();
+    let other = std::thread::spawn(string_arena_addr).join().unwrap();
+    assert_ne!(active, other);
 }
 
 static DIFF_LOCK: Mutex<()> = Mutex::new(());
