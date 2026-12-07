@@ -44,8 +44,8 @@ choice ENTER_PROBES_STACK_TOP = implementation_defined scope machine_profile key
 choice CMPS_ES_BEFORE_DS = implementation_defined scope machine_profile key 8851 : bits<1>;
 // Commit comparison flags after each successful REPE/REPNE iteration.
 choice REP_COMPARE_PROGRESS_FLAGS = implementation_defined scope machine_profile key 8852 : bits<1>;
-// Repeated CMPS may reverse the operand access order used by plain CMPS.
-choice REP_CMPS_REVERSE_ORDER = implementation_defined scope machine_profile key 8853 : bits<1>;
+// Repeated byte compares can use a different load order from ordinary CMPS.
+choice REP_CMPSB_REVERSE_ORDER = implementation_defined scope machine_profile key 8853 : bits<1>;
 
 // ─────────────────────────── x87 FPU & MMX (8900–9099) ───────────────────────────
 

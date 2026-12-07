@@ -191,7 +191,7 @@ pub static CMPS: LazyLock<CompareProfile> = LazyLock::new(|| unsafe {
 const ENTER_PROBES_STACK_TOP: u64 = 8850;
 const CMPS_ES_BEFORE_DS: u64 = 8851;
 const REP_COMPARE_PROGRESS_FLAGS: u64 = 8852;
-const REP_CMPS_REVERSE_ORDER: u64 = 8853;
+const REP_CMPSB_REVERSE_ORDER: u64 = 8853;
 const CLZERO_LINE_CODE: u64 = 9250;
 
 pub fn choice(key: u64) -> Option<u64> {
@@ -199,7 +199,7 @@ pub fn choice(key: u64) -> Option<u64> {
         ENTER_PROBES_STACK_TOP => Some(1),
         CMPS_ES_BEFORE_DS => Some(u64::from(CMPS.es_first)),
         REP_COMPARE_PROGRESS_FLAGS => Some(u64::from(CMPS.progress_flags)),
-        REP_CMPS_REVERSE_ORDER => Some(u64::from(CMPS.es_first != CMPS.rep_es_first)),
+        REP_CMPSB_REVERSE_ORDER => Some(u64::from(CMPS.es_first != CMPS.rep_es_first)),
         CLZERO_LINE_CODE => {
             let units = (core::arch::x86_64::__cpuid(1).ebx >> 8) & 0xff;
             assert!(units.is_power_of_two());

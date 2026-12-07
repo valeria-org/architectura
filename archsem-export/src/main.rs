@@ -4885,7 +4885,7 @@ mod tests {
                 // change executable definitions while preserving all 5,542 keys.
                 // CPU-profile choices change only the bodies of the 14 CMPS/SCAS
                 // profile records and the two FXSAVE records.
-                "807e118d49bb2c1b",
+                "2ede6c6f857641f1",
             ),
             (
                 "arm64",

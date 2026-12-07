@@ -120,7 +120,11 @@ subprogram SCAS_REP_LATCH {
 
 subprogram CMPS_REP_LATCH {
     let plain_es_first = choose CMPS_ES_BEFORE_DS;
-    let reverse = choose REP_CMPS_REVERSE_ORDER;
+    static if dst_width_eq(8) {
+        let reverse = choose REP_CMPSB_REVERSE_ORDER;
+    } else {
+        let reverse = const 0 : bits<1>;
+    }
     let es_first = binop xor(plain_es_first, reverse) : bits<1>;
     expand cmps_operands(es_first) -> (rsi, rdi, lhs, rhs, result);
     expand cmps_advance(rsi, rdi);

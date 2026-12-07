@@ -2035,6 +2035,10 @@ impl ChoiceEnvironment for HostEnv {
         context: ChoiceContext,
     ) -> Result<BitVector, EnvironmentError> {
         let correlation = spec.request.correlation;
+        if correlation.is_some_and(|key| key.0 == PUSH_SREG_ZERO_FILL_KEY) {
+            return BitVector::from_u64(u64::from(*PUSH_SREG_ZERO_FILL), spec.request.bits)
+                .map_err(|error| env_fail("selector push width", error));
+        }
         if let Some(value) = correlation.and_then(|key| host_profile::choice(key.0)) {
             return BitVector::from_u64(value, spec.request.bits)
                 .map_err(|error| env_fail("choice", error));
@@ -3933,11 +3937,34 @@ fn run_corpus(cases: &[Case]) -> (Stats, Vec<Mismatch>) {
     (stats, mismatches)
 }
 
+// A 32-bit segment push can overwrite two or four bytes of its stack slot.
+const PUSH_SREG_ZERO_FILL_KEY: u64 = 8601;
+static PUSH_SREG_ZERO_FILL: LazyLock<bool> = LazyLock::new(|| {
+    let _guard = DIFF_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut start = fill_state(0, 0);
+    let stack = map_low(4096, libc::PROT_READ | libc::PROT_WRITE);
+    start.gpr[ESP] = stack as u32 + 4096;
+    // PUSH 0x1234fedc; POP EAX; PUSH DS; POP EAX.
+    let exit = host::execute(&[0x68, 0xdc, 0xfe, 0x34, 0x12, 0x58, 0x1e, 0x58], &start);
+    assert_eq!(unsafe { libc::munmap(stack as *mut libc::c_void, 4096) }, 0);
+    let HostOutcome::Exit(state) = classify_host(exit) else {
+        panic!("segment push probe did not complete");
+    };
+    assert_eq!(state.gpr[ESP], start.gpr[ESP]);
+    assert_eq!(state.gpr[EAX] as u16, start.seg[SEG_DS]);
+    match state.gpr[EAX] >> 16 {
+        0 => true,
+        0x1234 => false,
+        other => panic!("unexpected upper half of segment push: {other:#x}"),
+    }
+});
+
 fn require_host() {
     assert!(
         std::is_x86_feature_detected!("avx"),
         "the compatibility-mode harness injects YMM state; this host must implement AVX"
     );
+    LazyLock::force(&PUSH_SREG_ZERO_FILL);
 }
 
 /// SHLD/SHRD at every width, register and memory destination (all address
@@ -4343,7 +4370,7 @@ fn harness_reports_a_corrupted_archsem_result() {
         |asem| asem.mem[WINDOW_LEN - 1] ^= 1,
         |asem| asem.state.seg[SEG_DS] ^= 4,
         |asem| asem.state.x87.st[5][9] ^= 0x40,
-        |asem| asem.state.x87.fip ^= 1,
+        |asem| asem.state.x87.fcw ^= 1,
     ] {
         let mut mismatches = Vec::new();
         assert_eq!(
@@ -4352,6 +4379,24 @@ fn harness_reports_a_corrupted_archsem_result() {
         );
         assert_eq!(mismatches.len(), 1);
     }
+
+    // A pending x87 exception makes its IP observable in the signal frame
+    // even on CPUs that save zero pointers while FSW.ES is clear.
+    let _guard = DIFF_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut start = fill_state(0, 0);
+    bind_state(&case.instr, &mut start);
+    start.x87.fcw &= !1;
+    start.x87.fsw |= 0x8081;
+    let HostOutcome::Exit(host) = classify_host(host::execute(&bytes, &start)) else {
+        panic!("ADD EAX, EBX did not complete with a pending x87 exception");
+    };
+    assert_eq!(host.x87.fip, start.x87.fip);
+    assert!(compare_x87(&case.instr, &host.x87, &start.x87).is_empty());
+    let mut corrupt = start.x87;
+    corrupt.fip ^= 1;
+    assert!(compare_x87(&case.instr, &host.x87, &corrupt)
+        .iter()
+        .any(|diff| diff.starts_with("x87 fip:")));
 }
 
 #[test]
