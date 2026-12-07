@@ -955,6 +955,38 @@ fn host_mxcsr_mask() -> u32 {
     *MASK
 }
 
+/// Number of low FIP bits this host sign-extends when restoring a 64-bit image.
+fn host_fxrstor_fip_bits() -> u64 {
+    static BITS: LazyLock<u64> = LazyLock::new(|| {
+        // Alternating bits distinguish every possible sign-extension width.
+        let pattern = 0xAAAA_AAAA_AAAA_AAAAu64;
+        let mut saved = Fx([0; 512]);
+        let mut trial = Fx([0; 512]);
+        unsafe {
+            core::arch::asm!(
+                "fxsave64 [{saved}]",
+                "fxsave64 [{trial}]",
+                "mov [{trial} + 8], {pattern}",
+                "fxrstor64 [{trial}]",
+                "fxsave64 [{trial}]",
+                "fxrstor64 [{saved}]",
+                saved = in(reg) saved.0.as_mut_ptr(),
+                trial = in(reg) trial.0.as_mut_ptr(),
+                pattern = in(reg) pattern,
+                options(nostack, preserves_flags),
+            );
+        }
+        let restored = trial.u64_at(8);
+        (1..=64)
+            .find(|width| {
+                let shift = 64 - width;
+                (((pattern << shift) as i64 >> shift) as u64) == restored
+            })
+            .unwrap_or_else(|| panic!("unexpected FXRSTOR64 FIP {restored:#018x}"))
+    });
+    *BITS
+}
+
 fn snapshot_string_window() -> [u8; STRING_WINDOW_LEN] {
     let mut out = [0u8; STRING_WINDOW_LEN];
     unsafe {
@@ -1659,11 +1691,10 @@ fn seed_x87(environment: &mut HostFpEnv, fx: &Fx) {
     environment.set_register(regmap::system(regmap::FPU_DP, 64), bv(fx.u64_at(16), 64));
     environment.set_register(regmap::system(regmap::FPU_CS, 16), bv(0, 16));
     environment.set_register(regmap::system(regmap::FPU_DS, 16), bv(0, 16));
-    // FXRSTOR64 sign-extends the restored FIP from bit 47 on this host
-    // (observed: image FIP AAABA8A9AEAFACADh restores as FFFFA8A9AEAFACADh),
-    // so its implemented pointer width is 48; FDP keeps all 64 bits (choice
-    // 8910, bound by `INTEL_CORE_POLICY`).
-    environment.set_register(regmap::system(regmap::FPU_POINTER_BITS, 8), bv(48, 8));
+    environment.set_register(
+        regmap::system(regmap::FPU_POINTER_BITS, 8),
+        bv(host_fxrstor_fip_bits(), 8),
+    );
     environment.set_register(regmap::system(regmap::FPU_POINTER_KNOWN_BITS, 8), bv(64, 8));
     // CR4.OSFXSR is set (FXSAVE/FXRSTOR transfer MXCSR and XMM) and the
     // CPU's MXCSR_MASK is this host's.
@@ -3182,14 +3213,27 @@ fn xmm_qwords(state: &HostState, reg: Register) -> [u64; 2] {
     [q[0], q[1]]
 }
 
-fn xmm_dwords(state: &HostState, reg: Register) -> [u32; 4] {
-    let bytes = &state.ymm[vec_num(reg)];
-    let mut out = [0u32; 4];
-    for (index, dword) in out.iter_mut().enumerate() {
-        let offset = index * 4;
-        *dword = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
-    }
-    out
+fn sm3_dwords(instr: &Instruction, operand: u32, state: &HostState) -> [u32; 4] {
+    let window;
+    let bytes = match instr.op_kind(operand) {
+        OpKind::Register => &state.ymm[vec_num(instr.op_register(operand))][..16],
+        OpKind::Memory => {
+            let address = instr
+                .virtual_address(operand, 0, |reg, _, _| match reg {
+                    Register::DS | Register::SS => Some(0),
+                    _ if reg.is_gpr() => Some(state.gpr[reg.number()]),
+                    _ => None,
+                })
+                .expect("SM3 data address");
+            let offset = address
+                .checked_sub(string_arena_addr() + STRING_WINDOW_OFF)
+                .expect("SM3 source below data window") as usize;
+            window = snapshot_string_window();
+            &window[offset..offset + 16]
+        }
+        kind => panic!("unexpected SM3 source {kind:?}"),
+    };
+    std::array::from_fn(|i| u32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap()))
 }
 
 fn store_qwords(bytes: &mut [u8], qwords: &[u64]) {
@@ -3319,9 +3363,9 @@ fn remaining_crypto_oracle(instr: &Instruction, start: &HostState) -> Option<Hos
             store_qwords(&mut out.ymm[vec_num(dest)], &[f, e, b, a]);
         }
         Mnemonic::Vsm3msg1 => {
-            let a = xmm_dwords(start, dest);
-            let b = xmm_dwords(start, instr.op_register(1));
-            let c = xmm_dwords(start, instr.op_register(2));
+            let a = sm3_dwords(instr, 0, start);
+            let b = sm3_dwords(instr, 1, start);
+            let c = sm3_dwords(instr, 2, start);
             let tmp0 = a[0] ^ c[0] ^ rol32(b[0], 15);
             let tmp1 = a[1] ^ c[1] ^ rol32(b[1], 15);
             let tmp2 = a[2] ^ c[2] ^ rol32(b[2], 15);
@@ -3334,9 +3378,9 @@ fn remaining_crypto_oracle(instr: &Instruction, start: &HostState) -> Option<Hos
             write_vec_dest(&mut out, dest, &bytes);
         }
         Mnemonic::Vsm3msg2 => {
-            let wt = xmm_dwords(start, dest);
-            let b = xmm_dwords(start, instr.op_register(1));
-            let c = xmm_dwords(start, instr.op_register(2));
+            let wt = sm3_dwords(instr, 0, start);
+            let b = sm3_dwords(instr, 1, start);
+            let c = sm3_dwords(instr, 2, start);
             let w16 = rol32(b[0], 7) ^ c[0] ^ wt[0];
             let w17 = rol32(b[1], 7) ^ c[1] ^ wt[1];
             let w18 = rol32(b[2], 7) ^ c[2] ^ wt[2];
@@ -4285,7 +4329,11 @@ fn remaining_crypto_ir_matches_software_oracle() {
     let mut stats = Stats::default();
     let mut mismatches = Vec::new();
     for (instr, bytes) in catalog_cases() {
-        if remaining_crypto_oracle(&instr, &HostState::blank()).is_none() {
+        if !matches!(
+            instr.mnemonic(),
+            Mnemonic::Vsha512msg1 | Mnemonic::Vsha512msg2 | Mnemonic::Vsha512rnds2
+                | Mnemonic::Vsm3msg1 | Mnemonic::Vsm3msg2 | Mnemonic::Vcvtneps2bf16
+        ) {
             continue;
         }
         run_case(&instr, &bytes, &mut mismatches, &mut stats);
