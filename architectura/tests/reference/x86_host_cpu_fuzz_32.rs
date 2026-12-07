@@ -63,6 +63,8 @@
 
 #![cfg(all(target_arch = "x86_64", target_os = "linux"))]
 
+#[path = "support/host_profile.rs"]
+mod host_profile;
 #[path = "support/host_vector.rs"]
 mod host_vector;
 
