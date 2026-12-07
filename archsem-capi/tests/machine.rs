@@ -4073,6 +4073,66 @@ unsafe extern "C" fn truncating_f32_handler(
     abi::FP_VALUE_AND_STATUS
 }
 
+/// MIN/MAX select the second operand on unordered comparisons. A quiet NaN
+/// raises IE even though the underlying quiet comparison reports no invalid
+/// status. A denormal in the same lane cannot also raise DE.
+#[test]
+fn x86_min_max_select_the_rhs_and_accumulate_invalid_for_either_nan() {
+    for (prefix, double, packed) in [
+        (None, false, true),
+        (Some(0x66), true, true),
+        (Some(0xf3), false, false),
+        (Some(0xf2), true, false),
+    ] {
+        let (one, qnan, snan) = if double {
+            (1f64.to_bits(), 0x7ff8_0000_0000_0042, 0x7ff0_0000_0000_0042)
+        } else {
+            (u64::from(1f32.to_bits()), 0x7fc0_0042, 0x7f80_0042)
+        };
+        // Exercise the last lane of packed forms and lane zero of scalar forms.
+        let vector = |lane| match (packed, double) {
+            (true, false) => [0, lane << 32],
+            (true, true) => [0, lane],
+            (false, _) => [lane, 0],
+        };
+        for opcode in [0x5d, 0x5f] {
+            let code: Vec<_> = prefix.into_iter().chain([0x0f, opcode, 0xc1]).collect();
+            for (lhs, rhs, raised) in [
+                (qnan, 1, 1),
+                (1, qnan, 1),
+                (one, snan, 1),
+                (snan, one, 1),
+                (one, one, 0),
+            ] {
+                let machine = Machine::new(abi::ARCH_X86_64, 0);
+                unsafe {
+                    archsem_machine_set_fp_handler(
+                        machine.raw,
+                        Some(quiet_compare_handler),
+                        ptr::null_mut(),
+                    )
+                };
+                set_vector(&machine, "xmm0", &vector(lhs));
+                set_vector(&machine, "xmm1", &vector(rhs));
+                machine.set("mxcsr", 0x1f84); // All exceptions masked, ZE already sticky.
+                machine.set("cr4:64", 1 << 10);
+                machine.load(0x1000, &code);
+                assert_eq!(machine.step().exit, abi::EXIT_NEXT, "{code:02x?}");
+                assert_eq!(
+                    machine.get_wide("xmm0").unwrap(),
+                    vector(rhs),
+                    "{code:02x?}"
+                );
+                assert_eq!(
+                    machine.get("mxcsr"),
+                    0x1f84 | raised,
+                    "{code:02x?} {lhs:x} {rhs:x}"
+                );
+            }
+        }
+    }
+}
+
 /// MXCSR.DAZ applies lane-wise to MINPS: a denormal SRC1 lane is read as a zero
 /// of its sign, so that zero (not the denormal) is what MIN selects, and DE is
 /// not raised. Without DAZ the denormal itself is selected and DE is set.

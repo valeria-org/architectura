@@ -174,6 +174,17 @@ fn decode_context() -> DecodeContext<NoDecodeState> {
 fn seeded(element: &[u8]) -> Machine {
     let mut machine = Machine::new();
     machine.set_mxcsr(MXCSR);
+    let cr4 = architectura_core::RegisterId::system(
+        architectura::x86::regmap::CR_BASE + 4,
+        architectura::x86::regmap::ARCH,
+    );
+    machine
+        .env
+        .set_register(
+            RegisterDesc::new(cr4, 64),
+            BitVector::from_u64(1 << 10, 64).unwrap(),
+        )
+        .unwrap();
     let bytes: Vec<u8> = element.iter().copied().cycle().take(0x1000).collect();
     machine.write_memory(PAGE - 0x1000, &bytes);
     machine
@@ -496,25 +507,50 @@ fn broadcast_elements_are_read_only_for_active_lanes() {
         expected_u32(0x8001, false, 3.0f32.to_bits())
     );
 
-    let bytes = masked(
-        Instruction::with2(
-            Code::EVEX_Vbroadcastf32x4_zmm_k1z_m128,
-            Register::ZMM1,
-            MemoryOperand::with_base(Register::RAX),
-        )
-        .unwrap(),
-        false,
-    );
-    let fresh = || {
-        let mut machine = seeded(&9u32.to_le_bytes());
-        machine.set_zmm_u32(1, [OLD; 16]);
-        machine
-    };
-    // Tuple elements 0..2 mapped, element 3 on the unmapped page.
-    let (outcome, machine) = run(fresh(), &bytes, PAGE - 12, 0x7777);
-    assert_eq!(outcome, Outcome::Completed);
-    assert_eq!(machine.zmm_u32(1), expected_u32(0x7777, false, 9));
-    assert_eq!(run(fresh(), &bytes, PAGE - 12, 0x0080).0, Outcome::Faulted);
+    // Element 3 of the first tuple is unmapped. Intel suppresses individual
+    // elements, Bochs loads the tuple if any lane is active, and AMD requires
+    // an unconditional tuple read for F32x4. F32x8 uses element suppression
+    // on AMD too.
+    for (code, amd_unconditional) in [
+        (Code::EVEX_Vbroadcastf32x4_zmm_k1z_m128, true),
+        (Code::EVEX_Vbroadcastf32x8_zmm_k1z_m256, false),
+    ] {
+        let bytes = masked(
+            Instruction::with2(
+                code,
+                Register::ZMM1,
+                MemoryOperand::with_base(Register::RAX),
+            )
+            .unwrap(),
+            false,
+        );
+        for policy in [0, 1, 2] {
+            for mask in [0, 1, 1 << 3] {
+                let mut machine = seeded(&9u32.to_le_bytes());
+                machine.set_zmm_u32(1, [OLD; 16]);
+                machine.set_choice(9202, policy);
+                let (outcome, machine) = run(machine, &bytes, PAGE - 12, mask);
+                let faults = match policy {
+                    1 => mask != 0,
+                    2 if amd_unconditional => true,
+                    _ => mask == 1 << 3,
+                };
+                assert_eq!(
+                    outcome,
+                    if faults {
+                        Outcome::Faulted
+                    } else {
+                        Outcome::Completed
+                    },
+                    "{code:?} policy {policy} mask {mask:#x}"
+                );
+                assert_eq!(
+                    machine.zmm_u32(1),
+                    expected_u32(if faults { 0 } else { mask }, false, 9)
+                );
+            }
+        }
+    }
 }
 
 /// Classes without memory fault suppression fault whatever the mask: E4NF

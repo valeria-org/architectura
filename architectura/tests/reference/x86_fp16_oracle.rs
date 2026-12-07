@@ -447,6 +447,13 @@ fn run(
             BitVector::from_u64(MXCSR_DEFAULT, 32).unwrap(),
         )
         .unwrap();
+    environment
+        .concrete
+        .set_register(
+            RegisterDesc::new(RegisterId::system(regmap::CR_BASE + 4, regmap::ARCH), 64),
+            BitVector::from_u64(1 << 10, 64).unwrap(),
+        )
+        .unwrap();
     for (register, value) in registers {
         environment
             .concrete

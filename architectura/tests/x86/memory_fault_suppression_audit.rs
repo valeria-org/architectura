@@ -1,4 +1,4 @@
-//! A masked-off memory element is never accessed.
+//! Intel mask-dependent memory access rules for EVEX and MVEX instructions.
 //!
 //! SDM Vol. 1 §15.6.1: "For some instructions with a memory operand, memory
 //! faults are suppressed for elements with a mask bit of 0", and "the
@@ -459,6 +459,11 @@ impl IrEmitter for MemoryEmitter {
     }
 
     fn choice(&mut self, request: ChoiceRequest) -> usize {
+        // This audit checks Intel exception classes. The reference page-fault
+        // tests exercise the Bochs and AMD explicit-broadcast policies too.
+        if request.correlation == Some(architectura_core::ChoiceKey(9202)) {
+            return self.imm(0, request.bits);
+        }
         self.fresh(request.bits)
     }
 
