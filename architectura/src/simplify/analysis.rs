@@ -104,6 +104,10 @@ impl KnownBitsAnalysis {
         self.representative(a) == self.representative(b)
     }
 
+    fn is_valid(&self, value: ValueId) -> bool {
+        self.get(value).is_some_and(|facts| !facts.may_be_invalid)
+    }
+
     fn is_valid_zero(&self, value: ValueId) -> bool {
         self.get(value)
             .is_some_and(|facts| !facts.may_be_invalid && facts.known.is_zero())
@@ -297,6 +301,18 @@ pub(crate) fn analyze_known_bits_validated(
                 b,
                 ..
             } if analysis.is_valid_zero(a) => (dst, analysis.representative(b)),
+            Node::Select {
+                dst,
+                cond,
+                if_true,
+                if_false,
+            } if analysis.same_value(if_true, if_false)
+                && analysis.is_valid(cond)
+                && analysis.is_valid(if_true)
+                && analysis.is_valid(if_false) =>
+            {
+                (dst, analysis.representative(if_true))
+            }
             _ => {
                 if let Some((dst, key)) =
                     crate::ir::expression_key(node, &fragment.value_bits, |v| {
@@ -2240,6 +2256,37 @@ mod tests {
                 "{op:?}"
             );
         }
+    }
+
+    #[test]
+    fn select_with_same_value_arms_propagates_identity_when_valid() {
+        let mut e = RtlEmitter::new();
+        let reg = RegisterDesc::physical(1, 0, 64);
+        let cond = e.reg(RegisterDesc::flag(2, 0));
+        let first = e.reg(reg);
+        let second = e.reg(reg);
+        let left = e.extract_element(first, 0, 16);
+        let right = e.extract_element(second, 0, 16);
+        let valid_select = e.select(cond, left, right);
+        let valid_diff = e.binop(BinOp::Xor, valid_select, left, 16);
+
+        let dividend = e.reg(RegisterDesc::physical(3, 0, 8));
+        let divisor = e.reg(RegisterDesc::physical(4, 0, 8));
+        let quotient = e.binop(BinOp::UDiv, dividend, divisor, 8);
+        let zero = e.imm(0, 8);
+        let partial_cond = e.compare(CmpOp::Eq, quotient, zero);
+        let invalid_select = e.select(partial_cond, left, right);
+        let invalid_diff = e.binop(BinOp::Xor, invalid_select, left, 16);
+
+        let analysis = analyze_known_bits(&e.finish_legacy(ControlEffect::FallThrough)).unwrap();
+        assert!(analysis.same_value(valid_select, left));
+        assert_eq!(
+            analysis.get(valid_diff).unwrap().known.constant_u16(),
+            Some(0)
+        );
+        assert!(!analysis.same_value(invalid_select, left));
+        let invalid_facts = analysis.get(invalid_diff).unwrap();
+        assert!(invalid_facts.may_be_invalid && !invalid_facts.known.is_constant());
     }
 
     #[test]
