@@ -30,7 +30,7 @@ abi_constants! {
     /// silently drop a store's faults).
     pub const ABI_VERSION: u32 = 4;
     /// Bumped by every compatible (additive) revision of ABI [`ABI_VERSION`].
-    pub const ABI_MINOR_VERSION: u32 = 11;
+    pub const ABI_MINOR_VERSION: u32 = 12;
     pub const NO_SOURCE_LINE: u32 = u32::MAX;
     pub const GUEST_FAULT_LUA_ERROR: u32 = 7;
     pub const GUEST_FAULT_LUA_GC_ERROR: u32 = 8;
@@ -116,6 +116,12 @@ abi_constants! {
     pub const OPTIMIZE_CANONICALIZE_CFG: u32 = 1 << 4;
     pub const OPTIMIZE_KNOWN_FLAGS: u32 =
         OPTIMIZE_ASSUME_FAULT_STATE_UNOBSERVED | OPTIMIZE_CANONICALIZE_CFG;
+
+    /// `archsem_bit_demand.flags`: drop every flag register written by the
+    /// analyzed fragment or repeat group before applying explicit overrides.
+    /// Minor version 12.
+    pub const BIT_DEMAND_DROP_FLAGS: u32 = 1 << 0;
+    pub const BIT_DEMAND_KNOWN_FLAGS: u32 = BIT_DEMAND_DROP_FLAGS;
 
     pub const EXIT_LIVENESS_ALL_WRITTEN: u32 = 0;
     pub const EXIT_LIVENESS_EXPLICIT: u32 = 1;
@@ -1845,6 +1851,50 @@ pub struct Block {
     pub reserved: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RegisterDemand {
+    pub reg: Register,
+    pub limbs: *const u64,
+    pub limb_count: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BitDemand {
+    pub struct_size: u32,
+    pub flags: u32,
+    pub registers: *const RegisterDemand,
+    pub register_count: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RegisterReadDemand {
+    pub reg: Register,
+    pub demanded: *const u64,
+    pub limb_count: u32,
+    pub demanded_bit_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RegisterWriteFacts {
+    pub reg: Register,
+    pub write_policy: u32,
+    pub conditional: u8,
+    pub may_be_invalid: u8,
+    pub choice_dependent: u8,
+    pub has_unsigned_range: u8,
+    pub known_zero: *const u64,
+    pub known_one: *const u64,
+    pub range_min: *const u64,
+    pub range_max: *const u64,
+    pub limb_count: u32,
+    pub reserved: u32,
+}
+
 /// Declare the C name and fields of each record for [`layout`].
 macro_rules! record_layouts {
     ($($record:ty => $c_name:literal { $($field:ident),* $(,)? })*) => {
@@ -1999,5 +2049,14 @@ record_layouts! {
     Block => "archsem_block" {
         id, fragment_count, start_address, fragments, terminator, exceptional_edges,
         exceptional_edge_count, reserved,
+    }
+    RegisterDemand => "archsem_register_demand" { reg, limbs, limb_count, reserved }
+    BitDemand => "archsem_bit_demand" { struct_size, flags, registers, register_count }
+    RegisterReadDemand => "archsem_register_read_demand" {
+        reg, demanded, limb_count, demanded_bit_count,
+    }
+    RegisterWriteFacts => "archsem_register_write_facts" {
+        reg, write_policy, conditional, may_be_invalid, choice_dependent, has_unsigned_range,
+        known_zero, known_one, range_min, range_max, limb_count, reserved,
     }
 }

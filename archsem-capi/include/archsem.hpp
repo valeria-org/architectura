@@ -1602,6 +1602,11 @@ public:
     Fragment optimize(const OptimizeOptions &options = {}) const;
     Result<Fragment> try_optimize(const OptimizeOptions &options = {}) const;
 
+    // Reusable register bit-fact analysis and one-shot bit effects.
+    class BitAnalysis bit_analysis() const;
+    class BitEffects bit_effects(const struct BitDemand &demand) const;
+    class BitEffects bit_effects() const;
+
     const archsem_fragment *get() const { return raw_; }
 
 private:
@@ -1638,6 +1643,193 @@ inline Fragment FragmentRef::optimize(const OptimizeOptions &options) const {
     Result<Fragment> result = try_optimize(options);
     if (!result) throw Error(result.status, result.message);
     return std::move(*result.value);
+}
+
+// ─── register & repeat bit facts ──────────────────────────────────────────
+
+struct BitDemand {
+    struct Entry {
+        std::string name;
+        archsem_register raw = {};
+        bool by_name = true;
+        std::vector<std::uint64_t> limbs;
+    };
+
+    bool drop_written_flags = false;
+    std::vector<Entry> registers;
+
+    static BitDemand all() { return {}; }
+    static BitDemand drop_flags() {
+        BitDemand demand;
+        demand.drop_written_flags = true;
+        return demand;
+    }
+
+    BitDemand &set_register(std::string name, std::vector<std::uint64_t> mask) {
+        Entry entry;
+        entry.name = std::move(name);
+        entry.by_name = true;
+        entry.limbs = std::move(mask);
+        registers.push_back(std::move(entry));
+        return *this;
+    }
+    BitDemand &set_register(archsem_register reg, std::vector<std::uint64_t> mask) {
+        Entry entry;
+        entry.raw = reg;
+        entry.by_name = false;
+        entry.limbs = std::move(mask);
+        registers.push_back(std::move(entry));
+        return *this;
+    }
+    BitDemand &drop_register(std::string name) { return set_register(std::move(name), {}); }
+    BitDemand &drop_register(archsem_register reg) { return set_register(reg, {}); }
+};
+
+namespace detail {
+
+class BitDemandRecord {
+public:
+    explicit BitDemandRecord(const BitDemand &demand) {
+        entries_.reserve(demand.registers.size());
+        for (const BitDemand::Entry &entry : demand.registers) {
+            archsem_register_demand raw{};
+            if (entry.by_name) {
+                raw.reg.name = entry.name.c_str();
+                raw.reg.bits = 0;
+            } else {
+                raw.reg = entry.raw;
+            }
+            raw.limbs = entry.limbs.empty() ? nullptr : entry.limbs.data();
+            raw.limb_count = static_cast<std::uint32_t>(entry.limbs.size());
+            entries_.push_back(raw);
+        }
+        record_.struct_size = sizeof(record_);
+        record_.flags = demand.drop_written_flags ? ARCHSEM_BIT_DEMAND_DROP_FLAGS : 0u;
+        record_.registers = entries_.empty() ? nullptr : entries_.data();
+        record_.register_count = entries_.size();
+    }
+    const archsem_bit_demand *get() const { return &record_; }
+
+private:
+    std::vector<archsem_register_demand> entries_;
+    archsem_bit_demand record_{};
+};
+
+}  // namespace detail
+
+class BitEffects {
+public:
+    explicit BitEffects(archsem_bit_effects *owned) : owned_(owned) {}
+
+    Span<archsem_register_read_demand> reads() const {
+        std::size_t count = 0;
+        const archsem_register_read_demand *data = archsem_bit_effects_reads(owned_.get(), &count);
+        return {data, count};
+    }
+    Span<archsem_register_write_facts> writes() const {
+        std::size_t count = 0;
+        const archsem_register_write_facts *data = archsem_bit_effects_writes(owned_.get(), &count);
+        return {data, count};
+    }
+    Span<archsem_intrinsic_register_effect> opaque_registers() const {
+        std::size_t count = 0;
+        const archsem_intrinsic_register_effect *data =
+            archsem_bit_effects_opaque_registers(owned_.get(), &count);
+        return {data, count};
+    }
+    bool indexed_access() const { return archsem_bit_effects_indexed_access(owned_.get()) != 0; }
+    const archsem_bit_effects *get() const { return owned_.get(); }
+
+private:
+    struct Deleter {
+        void operator()(archsem_bit_effects *effects) const noexcept {
+            archsem_bit_effects_free(effects);
+        }
+    };
+    std::unique_ptr<archsem_bit_effects, Deleter> owned_;
+};
+
+class BitAnalysis {
+public:
+    explicit BitAnalysis(archsem_bit_analysis *owned) : owned_(owned) {}
+
+    BitEffects effects() const {
+        archsem_bit_effects *raw = nullptr;
+        archsem_error *error = nullptr;
+        archsem_status status = archsem_bit_analysis_effects(owned_.get(), nullptr, &raw, &error);
+        if (status != ARCHSEM_STATUS_OK)
+            throw Error(static_cast<Status>(status), detail::take_message(error));
+        return BitEffects(raw);
+    }
+    BitEffects effects(const BitDemand &demand) const {
+        detail::BitDemandRecord record(demand);
+        archsem_bit_effects *raw = nullptr;
+        archsem_error *error = nullptr;
+        archsem_status status =
+            archsem_bit_analysis_effects(owned_.get(), record.get(), &raw, &error);
+        if (status != ARCHSEM_STATUS_OK)
+            throw Error(static_cast<Status>(status), detail::take_message(error));
+        return BitEffects(raw);
+    }
+    const archsem_bit_analysis *get() const { return owned_.get(); }
+
+private:
+    struct Deleter {
+        void operator()(archsem_bit_analysis *analysis) const noexcept {
+            archsem_bit_analysis_free(analysis);
+        }
+    };
+    std::unique_ptr<archsem_bit_analysis, Deleter> owned_;
+};
+
+inline BitAnalysis FragmentRef::bit_analysis() const {
+    archsem_bit_analysis *raw = nullptr;
+    archsem_error *error = nullptr;
+    archsem_status status = archsem_fragment_bit_analysis(raw_, &raw, &error);
+    if (status != ARCHSEM_STATUS_OK)
+        throw Error(static_cast<Status>(status), detail::take_message(error));
+    return BitAnalysis(raw);
+}
+
+inline BitEffects FragmentRef::bit_effects() const {
+    archsem_bit_effects *raw = nullptr;
+    archsem_error *error = nullptr;
+    archsem_status status = archsem_fragment_bit_effects(raw_, nullptr, &raw, &error);
+    if (status != ARCHSEM_STATUS_OK)
+        throw Error(static_cast<Status>(status), detail::take_message(error));
+    return BitEffects(raw);
+}
+
+inline BitEffects FragmentRef::bit_effects(const BitDemand &demand) const {
+    detail::BitDemandRecord record(demand);
+    archsem_bit_effects *raw = nullptr;
+    archsem_error *error = nullptr;
+    archsem_status status = archsem_fragment_bit_effects(raw_, record.get(), &raw, &error);
+    if (status != ARCHSEM_STATUS_OK)
+        throw Error(static_cast<Status>(status), detail::take_message(error));
+    return BitEffects(raw);
+}
+
+inline BitAnalysis repeat_bit_analysis(FragmentRef root, FragmentRef body, FragmentRef latch) {
+    archsem_bit_analysis *raw = nullptr;
+    archsem_error *error = nullptr;
+    archsem_status status =
+        archsem_repeat_bit_analysis(root.get(), body.get(), latch.get(), &raw, &error);
+    if (status != ARCHSEM_STATUS_OK)
+        throw Error(static_cast<Status>(status), detail::take_message(error));
+    return BitAnalysis(raw);
+}
+
+inline BitEffects repeat_bit_effects(FragmentRef root, FragmentRef body, FragmentRef latch,
+                                     const BitDemand &demand = {}) {
+    detail::BitDemandRecord record(demand);
+    archsem_bit_effects *raw = nullptr;
+    archsem_error *error = nullptr;
+    archsem_status status = archsem_repeat_bit_effects(root.get(), body.get(), latch.get(),
+                                                       record.get(), &raw, &error);
+    if (status != ARCHSEM_STATUS_OK)
+        throw Error(static_cast<Status>(status), detail::take_message(error));
+    return BitEffects(raw);
 }
 
 // ─── functions ────────────────────────────────────────────────────────────
@@ -2107,6 +2299,27 @@ public:
     Result<Fragment> try_lift(const Bytes &bytes, std::uint64_t address) const {
         return try_lift(reinterpret_cast<const std::uint8_t *>(std::data(bytes)),
                         std::size(bytes) * sizeof(*std::data(bytes)), address);
+    }
+
+    // Lift a REP-prefixed instruction into its reusable RepeatBitAnalysis.
+    BitAnalysis repeat_bit_analysis(const std::uint8_t *bytes, std::size_t len,
+                                    std::uint64_t address) const {
+        archsem_bit_analysis *raw = nullptr;
+        archsem_error *error = nullptr;
+        archsem_status status = archsem_lifter_repeat_bit_analysis(owned_.get(), bytes, len,
+                                                                   address, &raw, &error);
+        if (status != ARCHSEM_STATUS_OK)
+            throw Error(static_cast<Status>(status), detail::take_message(error));
+        return BitAnalysis(raw);
+    }
+    BitAnalysis repeat_bit_analysis(std::initializer_list<std::uint8_t> bytes,
+                                    std::uint64_t address) const {
+        return repeat_bit_analysis(bytes.begin(), bytes.size(), address);
+    }
+    template <class Bytes>
+    BitAnalysis repeat_bit_analysis(const Bytes &bytes, std::uint64_t address) const {
+        return repeat_bit_analysis(reinterpret_cast<const std::uint8_t *>(std::data(bytes)),
+                                   std::size(bytes) * sizeof(*std::data(bytes)), address);
     }
 
     // Discover and lift everything reachable from `entry` within the image

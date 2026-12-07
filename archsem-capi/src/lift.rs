@@ -11,16 +11,16 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use architectura::ir::{
-    lift_reachable_stateless, ArchitectureIdentity, CfgLiftConfig, CfgLiftError, Fragment,
-    Function, InstructionOrigin, OriginOptional, RtlEmitter,
+    lift_reachable_stateless, lift_repeat_part, ArchitectureIdentity, CfgLiftConfig, CfgLiftError,
+    Fragment, Function, InstructionOrigin, OriginOptional, RtlEmitter,
 };
 use architectura::x86::decode::IcedX86DecoderWithOptions;
 use architectura_core::{
     AnnulRule, ArchManifest, BinOp, BinaryMode, CmpOp, ControlEffect, CpuMode, DecodeContext,
     DecodeFeature, DecodedInsn, Decoder, DecoderFailure, DecoderFailureKind, EnabledFeatures,
-    FlowClass, ImageReader, InsnView, IrEmitter, LiftCtx, LiftError, NoDecodeState, NoState,
-    ResourceLimits, SegmentationModel, SemanticControl, SemanticFidelity, Target,
-    UnsupportedSemanticsReason, ValidatedInsn,
+    FlowClass, ImageReader, InsnView, InstructionExecutionGroupId, IrEmitter, LiftCtx, LiftError,
+    NoDecodeState, NoState, RepeatProgramPart, ResourceLimits, SegmentationModel, SemanticControl,
+    SemanticFidelity, Target, UnsupportedSemanticsReason, ValidatedInsn,
 };
 
 use crate::abi;
@@ -318,6 +318,10 @@ impl Lifter {
         Platform::of_isa(self.isa)
     }
 
+    pub fn namer(&self) -> crate::names::Namer {
+        self.isa.namer()
+    }
+
     /// The segmentation model every lift follows. An executing emitter handed
     /// to [`Self::execute_direct`] must select the same model.
     pub fn segmentation_model(&self) -> SegmentationModel {
@@ -357,6 +361,131 @@ impl Lifter {
             meta,
             fragment,
         })
+    }
+
+    /// Decode and lift a `REP` instruction into its grouped `(root, body, latch)`
+    /// fragments, ready for [`architectura::simplify::RepeatBitAnalysis`].
+    pub fn lift_repeat_group(
+        &self,
+        bytes: &[u8],
+        address: u64,
+    ) -> Result<(Fragment, Fragment, Fragment), Failure> {
+        match self.isa {
+            Isa::X86 => self.lift_repeat_one(&self.x86_decoder, bytes, address, lift_x86),
+            Isa::Aarch64 => self.lift_repeat_one(
+                &architectura::arm64::decode::Farm64Decoder,
+                bytes,
+                address,
+                lift_aarch64,
+            ),
+        }
+    }
+
+    fn lift_repeat_one<D>(
+        &self,
+        decoder: &D,
+        bytes: &[u8],
+        address: u64,
+        lift: LiftFn<D::Insn>,
+    ) -> Result<(Fragment, Fragment, Fragment), Failure>
+    where
+        D: Decoder<State = NoDecodeState>,
+    {
+        if bytes.is_empty() {
+            return Err(Failure::new(
+                abi::STATUS_INVALID_ARGUMENT,
+                "no instruction bytes",
+            ));
+        }
+        let insn = decoder
+            .decode(bytes, address, &self.context)
+            .map_err(|error| Failure::decode(&error))?
+            .instruction;
+        let len = insn.byte_len();
+        let exact_bytes = bytes
+            .get(..len)
+            .ok_or_else(|| Failure::new(abi::STATUS_INTERNAL, "decoded past the input"))?;
+        let profile = self.profile()?;
+        let limits = ResourceLimits::STANDARD;
+        let mut root_emitter = RtlEmitter::new().with_segmentation_model(self.segmentation);
+        root_emitter.set_instruction_execution_root(InstructionExecutionGroupId::new(1));
+        root_emitter.set_instruction_origin(InstructionOrigin {
+            architecture: OriginOptional::Known(ArchitectureIdentity::NumericNamed {
+                id: self.manifest.id.0,
+                name: self.manifest.name.to_owned(),
+            }),
+            decode_context: OriginOptional::Known(
+                self.context
+                    .fingerprint(self.manifest, &limits)
+                    .map_err(|error| Failure::new(abi::STATUS_INTERNAL, error.to_string()))?,
+            ),
+            address: OriginOptional::Known(address),
+            exact_bytes: OriginOptional::Known(exact_bytes.to_vec()),
+            mnemonic: OriginOptional::Known(format!("{:?}", DecodedInsn::mnemonic(&insn))),
+            ..InstructionOrigin::default()
+        });
+        let mut state = NoState;
+        let control = {
+            let mut ctx = LiftCtx {
+                emitter: &mut root_emitter,
+                arch: self.manifest,
+                mode: self.mode,
+                profile,
+                insn_va: insn.address(),
+                next_va: insn.next_address(),
+                image: None,
+                binary_mode: BinaryMode::Image,
+                arch_state: &mut state,
+            };
+            lift(&insn, &mut ctx).map_err(|error| lift_failure(&error))?
+        };
+        let mut root = root_emitter.finish(control);
+        root.validate().map_err(|error| {
+            Failure::new(
+                abi::STATUS_INTERNAL,
+                format!("checked lift produced invalid RTL: {error:?}"),
+            )
+        })?;
+        if root.control.repeat().is_none() {
+            return Err(Failure::new(
+                abi::STATUS_INVALID_ARGUMENT,
+                "instruction is not a repeat instruction",
+            ));
+        }
+        let lift_part = |part: RepeatProgramPart| -> Result<Fragment, Failure> {
+            let mut emitter = RtlEmitter::new().with_segmentation_model(self.segmentation);
+            let mut part_state = NoState;
+            let mut ctx = LiftCtx {
+                emitter: &mut emitter,
+                arch: self.manifest,
+                mode: self.mode,
+                profile,
+                insn_va: insn.address(),
+                next_va: insn.next_address(),
+                image: None,
+                binary_mode: BinaryMode::Image,
+                arch_state: &mut part_state,
+            };
+            let fragment =
+                lift_repeat_part(&root, part, &mut ctx, &insn, &limits).map_err(|error| {
+                    Failure::new(abi::STATUS_LIFT_FAILED, format!("repeat part: {error:?}"))
+                })?;
+            fragment.validate().map_err(|error| {
+                Failure::new(
+                    abi::STATUS_INTERNAL,
+                    format!("checked repeat part produced invalid RTL: {error:?}"),
+                )
+            })?;
+            Ok(fragment)
+        };
+        let mut body = lift_part(RepeatProgramPart::Body)?;
+        let mut latch = lift_part(RepeatProgramPart::Latch)?;
+        if let Some(settings) = &self.optimize {
+            settings.optimize_fragment(&mut root)?;
+            settings.optimize_fragment(&mut body)?;
+            settings.optimize_fragment(&mut latch)?;
+        }
+        Ok((root, body, latch))
     }
 
     fn lift_one<D>(

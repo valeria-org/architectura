@@ -796,6 +796,46 @@ void canonical_cfg() {
     for (archsem::Block block : merged.blocks()) CHECK(raw.block(block.id()).has_value());
 }
 
+void bit_facts() {
+    archsem::Lifter lifter(archsem::Arch::X86_64);
+
+    // xor eax, eax -> no demanded bits on eax, constant 0 written to rax.
+    archsem::Fragment x = lifter.lift({0x31, 0xc0}, 0x1000);
+    archsem::BitEffects xe = x.bit_effects();
+    for (const archsem_register_read_demand &r : xe.reads()) CHECK(r.demanded_bit_count == 0u);
+    bool saw_rax = false;
+    for (const archsem_register_write_facts &w : xe.writes()) {
+        if (std::string_view(w.reg.name) == "rax") {
+            saw_rax = true;
+            CHECK(w.limb_count == 1u);
+            CHECK(w.known_zero[0] == ~std::uint64_t(0));
+            CHECK(w.known_one[0] == 0u);
+            CHECK(w.has_unsigned_range != 0u);
+            CHECK(w.range_min[0] == 0u && w.range_max[0] == 0u);
+        }
+    }
+    CHECK(saw_rax);
+
+    // add rax, rbx with flags dropped and rax narrowed to low 8 bits.
+    archsem::Fragment add = lifter.lift({0x48, 0x01, 0xd8}, 0x1000);
+    archsem::BitAnalysis analysis = add.bit_analysis();
+    archsem::BitDemand demand = archsem::BitDemand::drop_flags();
+    demand.set_register("rax", {0xffu});
+    archsem::BitEffects ae = analysis.effects(demand);
+    for (const archsem_register_read_demand &r : ae.reads()) {
+        if (std::string_view(r.reg.name) == "rax" || std::string_view(r.reg.name) == "rbx") {
+            CHECK(r.demanded_bit_count == 8u);
+            CHECK(r.demanded[0] == 0xffu);
+        }
+    }
+
+    // rep movsb via Lifter::repeat_bit_analysis.
+    archsem::BitAnalysis rep = lifter.repeat_bit_analysis({0xf3, 0xa4}, 0x2000);
+    archsem::BitEffects re = rep.effects();
+    CHECK(!re.reads().empty());
+    CHECK(!re.writes().empty());
+}
+
 }  // namespace
 
 int main() {
@@ -821,6 +861,7 @@ int main() {
     floating_point();
     typed_details();
     canonical_cfg();
+    bit_facts();
     std::cout << "archsem C++ smoke test passed\n";
     return 0;
 }

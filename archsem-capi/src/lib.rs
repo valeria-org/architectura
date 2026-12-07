@@ -27,6 +27,7 @@ use std::ptr;
 
 pub mod abi;
 mod analysis;
+mod bit_facts;
 mod details;
 mod frontends;
 mod lift;
@@ -41,6 +42,7 @@ mod symex;
 mod view;
 
 pub use analysis::*;
+pub use bit_facts::*;
 pub use frontends::*;
 use lift::{Failure, Lifter};
 pub use machine_ffi::*;
