@@ -4,20 +4,22 @@
 
 #![allow(dead_code)]
 
-use architectura::ir::{Fragment, Node, RtlEmitter, ValueId};
+use architectura::ir::{lift_repeat_part, Fragment, Node, RtlEmitter, ValueId};
 use architectura::reference::{
     BitVector, ChoiceEnvironment, ConcreteEnvironment, EnvironmentError, FloatingPointEnvironment,
     FloatingPointRequest, MemoryEnvironment, MemoryStoreProgress, OpaqueEnvironment,
     OpaqueInvocation, OpaqueResult, ReferenceEmitter, ReferenceEmitterConfig, ReferenceExecution,
-    RegisterEnvironment,
+    ReferenceValue, RegisterEnvironment, StateDelta,
 };
 use architectura::simplify::{RegisterBitEffects, ValueFacts};
-use architectura::x86::decode::{sem_index, IcedX86Decoder};
+use architectura::x86::decode::{sem_index, IcedInsn, IcedX86Decoder};
 use architectura::x86::{profile_of, LONG64, X86_MANIFEST, X86_SEMANTICS};
 use architectura_core::{
-    lookup, BinaryMode, ChoiceContext, ChoiceDomainRef, ChoiceSpec, DecodeContext, DecodeFeature,
-    Decoder, EnabledFeatures, InsnView, LiftCtx, MemoryAccessRequest, NoDecodeState, NoState,
-    RegisterDesc, RegisterWritePolicy, ResourceLimits,
+    lookup, run_repeat_program_with_limits, BinaryMode, ChoiceContext, ChoiceDomainRef, ChoiceSpec,
+    ControlTransferInner, ControlTransferKind, DecodeContext, DecodeFeature, Decoder,
+    EnabledFeatures, InsnView, InstructionExecutionGroupId, IrEmitter, LiftCtx,
+    MemoryAccessRequest, NoDecodeState, NoState, RegisterDesc, RegisterWritePolicy,
+    RepeatProgramPart, ResourceLimits, SemEntry,
 };
 use archsem_conformance::CORE_LIMITS;
 
@@ -173,7 +175,8 @@ impl Rng {
     }
 }
 
-pub fn lift(bytes: &[u8]) -> Fragment {
+/// Decodes one 64-bit-mode instruction and finds its semantics.
+pub fn decode(bytes: &[u8]) -> (IcedInsn, &'static SemEntry) {
     let context = DecodeContext::for_manifest(
         &X86_MANIFEST,
         LONG64,
@@ -192,23 +195,65 @@ pub fn lift(bytes: &[u8]) -> Fragment {
         .instruction;
     let index = sem_index(insn.instruction()).expect("mnemonic in table");
     let entry = lookup(X86_SEMANTICS, index).expect("valid index");
+    (insn, entry)
+}
+
+fn context<'a, E: IrEmitter>(
+    emitter: &'a mut E,
+    insn: &IcedInsn,
+    state: &'a mut NoState,
+) -> LiftCtx<'a, E> {
+    LiftCtx {
+        emitter,
+        arch: &X86_MANIFEST,
+        mode: LONG64,
+        profile: profile_of(LONG64).unwrap(),
+        insn_va: insn.address(),
+        next_va: insn.next_address(),
+        image: None,
+        binary_mode: BinaryMode::Image,
+        arch_state: state,
+    }
+}
+
+pub fn lift(bytes: &[u8]) -> Fragment {
+    let (insn, entry) = decode(bytes);
     let mut emitter = RtlEmitter::new();
-    let mut state = NoState;
-    let control = {
-        let mut ctx = LiftCtx {
-            emitter: &mut emitter,
-            arch: &X86_MANIFEST,
-            mode: LONG64,
-            profile: profile_of(LONG64).unwrap(),
-            insn_va: insn.address(),
-            next_va: insn.next_address(),
-            image: None,
-            binary_mode: BinaryMode::Image,
-            arch_state: &mut state,
-        };
-        architectura::x86::lift(&mut ctx, &insn, entry).expect("lifts")
-    };
+    let control = architectura::x86::lift(
+        &mut context(&mut emitter, &insn, &mut NoState),
+        &insn,
+        entry,
+    )
+    .expect("lifts");
     emitter.finish(control)
+}
+
+/// Lifts a repeat instruction into its root, body and latch fragments, the
+/// way the CFG driver does.
+pub fn lift_repeat(bytes: &[u8]) -> (Fragment, Fragment, Fragment) {
+    let (insn, entry) = decode(bytes);
+    let mut emitter = RtlEmitter::new();
+    emitter.set_instruction_execution_root(InstructionExecutionGroupId::new(1));
+    let control = architectura::x86::lift(
+        &mut context(&mut emitter, &insn, &mut NoState),
+        &insn,
+        entry,
+    )
+    .expect("lifts");
+    let root = emitter.finish(control);
+    let part = |part| {
+        lift_repeat_part(
+            &root,
+            part,
+            &mut context(&mut RtlEmitter::new(), &insn, &mut NoState),
+            &insn,
+            &ResourceLimits::STANDARD,
+        )
+        .expect("repeat part lifts")
+    };
+    let body = part(RepeatProgramPart::Body);
+    let latch = part(RepeatProgramPart::Latch);
+    (root, body, latch)
 }
 
 /// Whether the fragment touches memory (the memory corpus must; the
@@ -261,6 +306,10 @@ pub fn reference_config(choice: u64) -> ReferenceEmitterConfig {
 ///   the domain minimum `ConcreteEnvironment` always picks, so a fact that
 ///   holds only for one binding fails. Two executions with the same seed and
 ///   the same sequence of choices bind them alike.
+/// - **Opaque events** complete without effects or faults, with outputs
+///   derived from the invocation and `seed` ([`AddressMemory::opaque_outputs`]),
+///   so execution continues past them and two executions agree on an opaque
+///   result exactly when they invoke it alike.
 pub struct AddressMemory {
     pub inner: ConcreteEnvironment,
     pub seed: u64,
@@ -268,6 +317,59 @@ pub struct AddressMemory {
 }
 
 impl AddressMemory {
+    pub fn new(memory: u64, choice: u64) -> Self {
+        Self {
+            inner: ConcreteEnvironment::new(),
+            seed: memory,
+            // Never zero (the xorshift fixed point).
+            choice: choice | 1 << 63,
+        }
+    }
+
+    /// One output per declared output of `invocation`, every bit a hash of
+    /// the descriptor's identity name, the execution id, every argument and
+    /// the memory seed.
+    pub fn opaque_outputs(&self, invocation: OpaqueInvocation<'_>) -> Vec<BitVector> {
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        let mut absorb = |bytes: &[u8]| {
+            for byte in bytes {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        absorb(invocation.descriptor.identity.name.as_bytes());
+        absorb(&invocation.execution.0.to_le_bytes());
+        for argument in invocation.arguments {
+            absorb(&argument.bits().to_le_bytes());
+            for limb in argument.limbs() {
+                absorb(&limb.to_le_bytes());
+            }
+        }
+        absorb(&self.seed.to_le_bytes());
+        invocation
+            .descriptor
+            .outputs
+            .iter()
+            .enumerate()
+            .map(|(index, output)| {
+                let mut state = hash ^ (index as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let mut limbs: Vec<u64> = (0..usize::from(output.bits).div_ceil(64))
+                    .map(|_| {
+                        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                        let mut x = state;
+                        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                        x ^ (x >> 31)
+                    })
+                    .collect();
+                if !output.bits.is_multiple_of(64) {
+                    *limbs.last_mut().unwrap() &= (1 << (output.bits % 64)) - 1;
+                }
+                BitVector::from_limbs(output.bits, &limbs).unwrap()
+            })
+            .collect()
+    }
+
     fn draw(&mut self) -> u64 {
         self.choice ^= self.choice << 13;
         self.choice ^= self.choice >> 7;
@@ -453,23 +555,27 @@ impl ChoiceEnvironment for AddressMemory {
 impl OpaqueEnvironment for AddressMemory {
     fn opaque_effect_bound(
         &self,
-        invocation: OpaqueInvocation<'_>,
+        _invocation: OpaqueInvocation<'_>,
     ) -> Result<Option<usize>, EnvironmentError> {
-        self.inner.opaque_effect_bound(invocation)
+        Ok(Some(0))
     }
 
     fn invoke_opaque_with_effects(
         &mut self,
         invocation: OpaqueInvocation<'_>,
     ) -> Result<OpaqueResult, EnvironmentError> {
-        self.inner.invoke_opaque_with_effects(invocation)
+        Ok(OpaqueResult {
+            outputs: self.opaque_outputs(invocation),
+            effects: Some(StateDelta::default()),
+            fault: None,
+        })
     }
 
     fn invoke_opaque(
         &mut self,
         invocation: OpaqueInvocation<'_>,
     ) -> Result<Vec<BitVector>, EnvironmentError> {
-        self.inner.invoke_opaque(invocation)
+        Ok(self.opaque_outputs(invocation))
     }
 }
 
@@ -500,20 +606,8 @@ pub struct Run {
     pub values: Vec<Option<BitVector>>,
 }
 
-/// Executes `fragment` from the register state `inputs`, memory seeded by
-/// `memory`, and choices bound by `choice`.
-pub fn execute(
-    fragment: &Fragment,
-    inputs: &[(RegisterDesc, Vec<u64>)],
-    memory: u64,
-    choice: u64,
-) -> Run {
-    let mut environment = AddressMemory {
-        inner: ConcreteEnvironment::new(),
-        seed: memory,
-        // Never zero (the xorshift fixed point).
-        choice: choice | 1 << 63,
-    };
+fn environment(inputs: &[(RegisterDesc, Vec<u64>)], memory: u64, choice: u64) -> AddressMemory {
+    let mut environment = AddressMemory::new(memory, choice);
     for (register, limbs) in inputs {
         environment
             .inner
@@ -523,6 +617,18 @@ pub fn execute(
             )
             .unwrap();
     }
+    environment
+}
+
+/// Executes `fragment` from the register state `inputs`, memory seeded by
+/// `memory`, and choices bound by `choice`.
+pub fn execute(
+    fragment: &Fragment,
+    inputs: &[(RegisterDesc, Vec<u64>)],
+    memory: u64,
+    choice: u64,
+) -> Run {
+    let mut environment = environment(inputs, memory, choice);
     let mut emitter = ReferenceEmitter::new(&mut environment, reference_config(choice));
     let replay = fragment
         .replay_with_values(&mut emitter)
@@ -540,6 +646,81 @@ pub fn execute(
         execution: emitter.finish_vm(Ok(replay.into_control())),
         values,
     }
+}
+
+/// The most iterations [`execute_instruction`] runs.
+pub const MAX_REPEATS: usize = 16;
+
+fn is_set(value: &ReferenceValue) -> bool {
+    value
+        .as_bitvector()
+        .expect("concrete repeat condition")
+        .limbs()
+        .iter()
+        .any(|limb| *limb != 0)
+}
+
+/// Executes the instruction `bytes` directly in the reference, independently
+/// of any neutral fragment, from the same environment as [`execute`]: the
+/// root and, for a repeat, every iteration of its body and latch, with each
+/// completed iteration committed. Returns the execution and the number of
+/// iterations, or `None` when the repetition did not end within
+/// [`MAX_REPEATS`].
+pub fn execute_instruction(
+    bytes: &[u8],
+    inputs: &[(RegisterDesc, Vec<u64>)],
+    memory: u64,
+    choice: u64,
+) -> (ReferenceExecution, Option<usize>) {
+    let (insn, entry) = decode(bytes);
+    let mut environment = environment(inputs, memory, choice);
+    let mut emitter = ReferenceEmitter::new(&mut environment, reference_config(choice));
+    let mut control = architectura::x86::lift(
+        &mut context(&mut emitter, &insn, &mut NoState),
+        &insn,
+        entry,
+    );
+    let repeat = match &control {
+        Ok(root) => root
+            .repeat()
+            .filter(|repeat| is_set(repeat.condition()))
+            .map(|repeat| repeat.body().clone()),
+        Err(_) => None,
+    };
+    let Some(repeat) = repeat else {
+        return (emitter.finish_vm(control), Some(0));
+    };
+    let parent = repeat.parent_site.clone().expect("repeat parent site");
+    let run = |emitter: &mut ReferenceEmitter<'_, AddressMemory>, program, part| {
+        run_repeat_program_with_limits(
+            program,
+            part,
+            &parent,
+            &mut context(emitter, &insn, &mut NoState),
+            &insn,
+            &repeat.entry,
+            &ResourceLimits::STANDARD,
+        )
+    };
+    for iteration in 1..=MAX_REPEATS {
+        let body = run(&mut emitter, repeat.body, RepeatProgramPart::Body);
+        if !body
+            .as_ref()
+            .is_ok_and(|body| body.kind() == ControlTransferKind::Fallthrough)
+        {
+            return (emitter.finish_vm(body), Some(iteration));
+        }
+        control = run(&mut emitter, repeat.latch, RepeatProgramPart::Latch);
+        let again = match control.as_ref().map(|latch| latch.inner()) {
+            Ok(ControlTransferInner::LoopLatch(latch)) => is_set(latch.condition()),
+            _ => false,
+        };
+        if !again {
+            return (emitter.finish_vm(control), Some(iteration));
+        }
+        emitter.commit_effects();
+    }
+    (emitter.finish_vm(control), None)
 }
 
 /// The value written by each `WriteReg`/`WriteRegCond` node, in program

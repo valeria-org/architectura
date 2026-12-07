@@ -38,6 +38,7 @@ mod sse_avx_misc;
 mod ssse3_sse2;
 mod sys_misc;
 mod system;
+mod system_register_moves;
 mod undocumented_legacy;
 mod vector_completion;
 mod vendor;
@@ -73,6 +74,7 @@ const TABLE_PARTS: &[&[SemEntry]] = &[
     vendor::ENTRIES,
     x87_exact::ENTRIES,
     undocumented_legacy::ENTRIES,
+    system_register_moves::ENTRIES,
 ];
 
 const fn table_len(parts: &[&[SemEntry]]) -> usize {
@@ -173,10 +175,15 @@ mod tests {
     /// `undocumented_legacy` (CL1INVMB, RDUDBG/WRUDBG, 8086 POP CS). The
     /// fingerprint over the first 1,396 rows is still `0xda82_68a9_0d4b_14df`,
     /// so every previously published index is untouched.
+    ///
+    /// Then the four `system_register_moves` rows (MOV_FROM_CR, MOV_TO_CR,
+    /// MOV_FROM_DR, MOV_TO_DR), appended: MOV to and from control and debug
+    /// registers leaves the `MOV` row for privilege-checked routes. The
+    /// fingerprint over the first 1,937 rows is still `0x3f68_29a6_44f3_d525`.
     #[test]
     fn table_order_and_published_indices_are_stable() {
-        assert_eq!(X86_SEMANTICS.len(), 1_937);
-        assert_eq!(mnemonic_order_fingerprint(), 0x3f68_29a6_44f3_d525);
+        assert_eq!(X86_SEMANTICS.len(), 1_941);
+        assert_eq!(mnemonic_order_fingerprint(), 0xe93c_3ee2_4f19_2b07);
         assert_eq!(X86_SEMANTICS[IDX_ADD].mnemonic, "ADD");
         assert_eq!(X86_SEMANTICS[IDX_MOV].mnemonic, "MOV");
     }

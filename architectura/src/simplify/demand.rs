@@ -21,14 +21,20 @@
 //! observation profile.
 //! Exceptional checkpoints and effects inside the fragment do not use this
 //! caller-supplied exit mask.
+//!
+//! A repeat instruction (`rep movs` and the like) lifts into a root, a body
+//! and a latch. [`repeat_register_bit_effects`] and [`RepeatBitAnalysis`]
+//! analyse them as one group; each fragment alone is refused.
 
 use std::collections::BTreeMap;
 
 use crate::ir::{ConvertKind, Fragment, Node, ValueId};
 use architectura_core::known_bits::{KnownBits, MAX_BITS};
 use architectura_core::{
-    BinOp, ControlDestination, ControlTransferKind, ProgressModel, RegisterDesc, RegisterId,
-    RegisterRole, RegisterWritePolicy, TransactionModel, UnOp,
+    BinOp, ControlDestination, ControlTransferKind, InstructionExecutionGroup,
+    InstructionExecutionRole, OpaqueRegisterEffect, OpaqueRegisterEffectKind, OpaqueRegisterTarget,
+    ProgressModel, RegisterDesc, RegisterId, RegisterRole, RegisterWritePolicy, TransactionModel,
+    UnOp,
 };
 
 use crate::simplify::analysis::{
@@ -227,6 +233,14 @@ pub struct RegisterBitEffects {
     /// consumer must treat every member of the bank as read and none as
     /// written.
     pub indexed_access: bool,
+    /// The register effects opaque events declare, in program order. They
+    /// are not in `reads`/`writes`: a consumer must treat every `Read` target
+    /// as fully read, and every `Write`, `Undefined` or `ConservativeClobber`
+    /// target as holding an unknown value afterwards. The analysis already
+    /// demands every bit an earlier write leaves for a target the event may
+    /// read (`Read`, `Undefined` or `ConservativeClobber`), and every bit of
+    /// every earlier write for an aggregate target.
+    pub opaque_register_effects: Vec<OpaqueRegisterEffect>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,14 +310,268 @@ impl RegisterBitAnalysis {
     }
 }
 
+/// Summarize the register-level bit effects of one repeat instruction: its
+/// root fragment, whose control is a repeat, and the body and latch lifted
+/// from it (see [`crate::ir::lift_repeat_part`]).
+///
+/// The summary holds for any number of iterations, including none, and for
+/// a fault in any of them:
+/// - `reads` is the union of the three fragments' reads. Each fragment's
+///   demand is computed with every register bit any fragment of the group
+///   reads (register reads and opaque reads) fully demanded at its exit,
+///   because a later iteration may read it, and with `demand` on every other
+///   bit. When the body or the latch may fault, or a fragment reads a
+///   register it does not name (an indexed bank access or an aggregate
+///   opaque read), every bit is demanded at every exit instead: the writes
+///   of every completed fragment are visible there.
+/// - `writes` lists the root's writes, then the body's, then the latch's,
+///   each with the forward facts of its own fragment, which hold in every
+///   iteration. Body and latch writes are `conditional`: they do not take
+///   place when the repetition ends before its first iteration.
+/// - `indexed_access` and `opaque_register_effects` combine the three
+///   fragments in the same order.
+///
+/// Returns [`AnalysisError::UnsupportedDemand`] unless `root` is a grouped
+/// repeat root and `body` and `latch` are the body and latch of the same
+/// instruction execution. Build a [`RepeatBitAnalysis`] to ask under several
+/// demands.
+pub fn repeat_register_bit_effects(
+    root: &Fragment,
+    body: &Fragment,
+    latch: &Fragment,
+    demand: &OutputDemand,
+) -> Result<RegisterBitEffects, AnalysisError> {
+    let fragments = [root, body, latch];
+    check_repeat_group(fragments)?;
+    let facts = group_facts(fragments)?;
+    let carried = CarriedReads::of(fragments);
+    Ok(repeat_effects(
+        fragments,
+        facts.each_ref(),
+        &carried,
+        demand,
+    ))
+}
+
+/// A repeat instruction's root, body and latch, validated as one group with
+/// their forward facts computed, ready to report the
+/// [`repeat_register_bit_effects`] under any number of output demands.
+#[derive(Clone, Debug)]
+pub struct RepeatBitAnalysis {
+    fragments: [Fragment; 3],
+    facts: [KnownBitsAnalysis; 3],
+    carried: CarriedReads,
+}
+
+impl RepeatBitAnalysis {
+    /// Validate the group and run the forward known-bits analysis over each
+    /// fragment. Returns [`AnalysisError::UnsupportedDemand`] when the three
+    /// fragments are not one repeat execution's root, body and latch.
+    pub fn new(root: Fragment, body: Fragment, latch: Fragment) -> Result<Self, AnalysisError> {
+        let fragments = [root, body, latch];
+        check_repeat_group(fragments.each_ref())?;
+        let facts = group_facts(fragments.each_ref())?;
+        let carried = CarriedReads::of(fragments.each_ref());
+        Ok(Self {
+            fragments,
+            facts,
+            carried,
+        })
+    }
+
+    pub fn root(&self) -> &Fragment {
+        &self.fragments[0]
+    }
+
+    pub fn body(&self) -> &Fragment {
+        &self.fragments[1]
+    }
+
+    pub fn latch(&self) -> &Fragment {
+        &self.fragments[2]
+    }
+
+    /// [`repeat_register_bit_effects`] under `demand`.
+    pub fn effects(&self, demand: &OutputDemand) -> RegisterBitEffects {
+        repeat_effects(
+            self.fragments.each_ref(),
+            self.facts.each_ref(),
+            &self.carried,
+            demand,
+        )
+    }
+}
+
+fn check_repeat_group([root, body, latch]: [&Fragment; 3]) -> Result<(), AnalysisError> {
+    for fragment in [root, body, latch] {
+        fragment.validate()?;
+        check_fragment_context(fragment)?;
+    }
+    let member = |fragment: &Fragment, id, role, kind| {
+        fragment.instruction_execution_group() == Some(InstructionExecutionGroup::new(id, role))
+            && fragment.control.kind() == kind
+    };
+    let grouped = root.transaction_region.is_none()
+        && body.transaction_region == latch.transaction_region
+        && root.instruction_execution_group().is_some_and(|group| {
+            member(
+                root,
+                group.id(),
+                InstructionExecutionRole::Root,
+                ControlTransferKind::Repeat,
+            ) && member(
+                body,
+                group.id(),
+                InstructionExecutionRole::RepeatBody,
+                ControlTransferKind::Fallthrough,
+            ) && member(
+                latch,
+                group.id(),
+                InstructionExecutionRole::RepeatLatch,
+                ControlTransferKind::LoopLatch,
+            )
+        });
+    if grouped {
+        Ok(())
+    } else {
+        Err(AnalysisError::UnsupportedDemand {
+            reason: "the fragments are not the root, body and latch of one repeat execution",
+        })
+    }
+}
+
+fn group_facts(fragments: [&Fragment; 3]) -> Result<[KnownBitsAnalysis; 3], AnalysisError> {
+    let [root, body, latch] = fragments.map(analyze_known_bits_validated);
+    Ok([root?, body?, latch?])
+}
+
+/// The register bits a repeat group may read again after any fragment exit.
+#[derive(Clone, Debug)]
+enum CarriedReads {
+    /// Every bit: a later fault observes every completed write, or a read
+    /// does not name its register.
+    All,
+    /// The bits named reads observe, in parent coordinates.
+    Bits(BTreeMap<ParentKey, Limbs>),
+}
+
+impl CarriedReads {
+    fn of(fragments: [&Fragment; 3]) -> Self {
+        let [_, body, latch] = fragments;
+        if [body, latch].into_iter().any(may_observe_fault) {
+            return Self::All;
+        }
+        let mut carried = BTreeMap::new();
+        let mut add = |(parent, bits): (ParentKey, Limbs)| {
+            let entry = carried.entry(parent).or_insert([0; LIMBS]);
+            *entry = or(entry, &bits);
+        };
+        for node in fragments.iter().flat_map(|fragment| &fragment.nodes) {
+            match node {
+                Node::ReadReg { reg, .. } => add((
+                    parent_key(reg.id),
+                    shl(&full(reg.bits), u32::from(reg.id.offset)),
+                )),
+                Node::IndexedRegisterRead { .. } => return Self::All,
+                _ => {
+                    for effect in node
+                        .intrinsic_descriptor()
+                        .into_iter()
+                        .flat_map(|descriptor| &descriptor.registers)
+                        .filter(|effect| opaque_effect_reads(effect.effect))
+                    {
+                        match opaque_read_bits(effect.target) {
+                            Some(read) => add(read),
+                            None => return Self::All,
+                        }
+                    }
+                }
+            }
+        }
+        Self::Bits(carried)
+    }
+
+    /// The demand at every exit of a group fragment, given the consumer's.
+    fn exit_demand(&self, demand: &OutputDemand) -> OutputDemand {
+        let Self::Bits(carried) = self else {
+            return OutputDemand::all();
+        };
+        let mut exit = demand.clone();
+        for (parent, bits) in carried {
+            if let Some(mask) = exit.registers.get_mut(parent) {
+                *mask = or(mask, bits);
+            }
+        }
+        exit
+    }
+}
+
+fn repeat_effects(
+    fragments: [&Fragment; 3],
+    facts: [&KnownBitsAnalysis; 3],
+    carried: &CarriedReads,
+    demand: &OutputDemand,
+) -> RegisterBitEffects {
+    let exit = carried.exit_demand(demand);
+    let mut effects = RegisterBitEffects::default();
+    for (index, (fragment, facts)) in fragments.into_iter().zip(facts).enumerate() {
+        let part = register_effects_with_facts(fragment, facts, &exit);
+        for read in part.reads {
+            merge_read(&mut effects.reads, read.register, read.demanded);
+        }
+        effects
+            .writes
+            .extend(part.writes.into_iter().map(|mut write| {
+                write.conditional |= index > 0;
+                write
+            }));
+        effects.indexed_access |= part.indexed_access;
+        effects
+            .opaque_register_effects
+            .extend(part.opaque_register_effects);
+    }
+    effects
+}
+
+/// Whether a fault can leave the fragment with some of its effects visible
+/// or rolled back: a faulting node, a requirement, or a trap edge.
+fn may_observe_fault(fragment: &Fragment) -> bool {
+    terminal_fault(fragment) || fragment.nodes.iter().any(node_may_observe_fault)
+}
+
+fn node_may_observe_fault(node: &Node) -> bool {
+    node.may_fault() || matches!(node, Node::Require { .. })
+}
+
+fn terminal_fault(fragment: &Fragment) -> bool {
+    fragment.control.edges().is_some_and(|edges| {
+        edges
+            .successors()
+            .iter()
+            .any(|edge| matches!(edge.destination(), ControlDestination::Trap(_)))
+    })
+}
+
 fn check_demand_coverage(fragment: &Fragment) -> Result<(), AnalysisError> {
     let reason = if matches!(
         fragment.control.kind(),
         ControlTransferKind::Repeat | ControlTransferKind::LoopLatch
-    ) || fragment.instruction_execution_group().is_some()
+    ) || fragment
+        .instruction_execution_group()
+        .is_some_and(|group| group.role() != InstructionExecutionRole::Root)
     {
         "repeat execution requires its root, body and latch"
-    } else if fragment
+    } else if fragment.transaction_region.is_some() {
+        "transaction checkpoints span multiple fragments"
+    } else {
+        return check_fragment_context(fragment);
+    };
+    Err(AnalysisError::UnsupportedDemand { reason })
+}
+
+/// What every analysed fragment, alone or in a repeat group, must satisfy.
+fn check_fragment_context(fragment: &Fragment) -> Result<(), AnalysisError> {
+    let reason = if fragment
         .incompleteness()
         .state()
         .blocks_destructive_transforms()
@@ -312,18 +580,10 @@ fn check_demand_coverage(fragment: &Fragment) -> Result<(), AnalysisError> {
                 .successors()
                 .iter()
                 .any(|edge| matches!(edge.destination(), ControlDestination::Incomplete(_)))
-        })
-    {
+        }) {
         "the fragment has incomplete semantics"
-    } else if fragment.transaction_region.is_some() {
-        "transaction checkpoints span multiple fragments"
     } else if fragment.observation_set().has_bindings() {
         "the fragment has external observation bindings"
-    } else if fragment.nodes.iter().any(|node| {
-        node.intrinsic_descriptor()
-            .is_some_and(|descriptor| !descriptor.registers.is_empty())
-    }) {
-        "an opaque event observes or changes register state"
     } else if fragment.nodes.iter().any(|node| match node {
         Node::ReadReg { reg, .. } | Node::WriteReg { reg, .. } | Node::WriteRegCond { reg, .. } => {
             reg.id.offset.saturating_add(reg.bits) > MAX_BITS
@@ -335,6 +595,39 @@ fn check_demand_coverage(fragment: &Fragment) -> Result<(), AnalysisError> {
         return Ok(());
     };
     Err(AnalysisError::UnsupportedDemand { reason })
+}
+
+/// Whether an opaque register effect may observe the target's prior value.
+/// Only a preserved target and an explicit write of an opaque output cannot:
+/// an undefined or conservatively clobbered value may be derived from it.
+fn opaque_effect_reads(effect: OpaqueRegisterEffectKind) -> bool {
+    !matches!(
+        effect,
+        OpaqueRegisterEffectKind::Preserved | OpaqueRegisterEffectKind::Write { .. }
+    )
+}
+
+/// The register bits an opaque read observes, in parent coordinates, or
+/// `None` for an aggregate target (every register or flag).
+fn opaque_read_bits(target: OpaqueRegisterTarget) -> Option<(ParentKey, Limbs)> {
+    match target {
+        OpaqueRegisterTarget::Slice(register) | OpaqueRegisterTarget::Flag(register) => Some((
+            parent_key(register.id),
+            shl(&full(register.bits), u32::from(register.id.offset)),
+        )),
+        OpaqueRegisterTarget::Storage(register) => Some((parent_key(register), full(MAX_BITS))),
+        _ => None,
+    }
+}
+
+fn merge_read(reads: &mut Vec<RegisterReadDemand>, register: RegisterDesc, mask: DemandMask) {
+    match reads.iter_mut().find(|read| read.register == register) {
+        Some(read) => read.demanded.limbs = or(&read.demanded.limbs, &mask.limbs),
+        None => reads.push(RegisterReadDemand {
+            register,
+            demanded: mask,
+        }),
+    }
 }
 
 fn register_effects_with_facts(
@@ -350,13 +643,7 @@ fn register_effects_with_facts(
                 let mask = demanded
                     .get(*dst)
                     .expect("validated fragments define every read");
-                match effects.reads.iter_mut().find(|read| read.register == *reg) {
-                    Some(read) => read.demanded.limbs = or(&read.demanded.limbs, &mask.limbs),
-                    None => effects.reads.push(RegisterReadDemand {
-                        register: *reg,
-                        demanded: mask,
-                    }),
-                }
+                merge_read(&mut effects.reads, *reg, mask);
             }
             Node::WriteReg { reg, value, policy }
             | Node::WriteRegCond {
@@ -375,7 +662,13 @@ fn register_effects_with_facts(
             Node::IndexedRegisterRead { .. } | Node::IndexedRegisterWrite { .. } => {
                 effects.indexed_access = true;
             }
-            _ => {}
+            _ => {
+                if let Some(descriptor) = node.intrinsic_descriptor() {
+                    effects
+                        .opaque_register_effects
+                        .extend_from_slice(&descriptor.registers);
+                }
+            }
         }
     }
     effects
@@ -407,28 +700,22 @@ fn demanded_bits_with_facts(
         state.demand_all(value);
     }
 
-    let terminal_fault = fragment.control.edges().is_some_and(|edges| {
-        edges
-            .successors()
-            .iter()
-            .any(|edge| matches!(edge.destination(), ControlDestination::Trap(_)))
-    });
-    let may_observe_fault = |node: &Node| node.may_fault() || matches!(node, Node::Require { .. });
+    let terminal_fault = terminal_fault(fragment);
     let progressive = fragment.transaction == TransactionModel::Progressive;
     // A canonical prefix can understate progress. Effects past even the
     // first fault site may be observed.
     let mut fault_visible = progressive
         && (terminal_fault
             || (fragment.progress == ProgressModel::CanonicalPrefix
-                && fragment.nodes.iter().any(may_observe_fault)));
+                && fragment.nodes.iter().any(node_may_observe_fault)));
     let mut checkpoint = !progressive && terminal_fault;
-    let mut indexed_read = false;
+    let mut unknown_read = false;
     let first_write = fragment
         .nodes
         .iter()
         .position(|node| matches!(node, Node::WriteReg { .. } | Node::WriteRegCond { .. }));
     for (index, node) in fragment.nodes.iter().enumerate().rev() {
-        if may_observe_fault(node) {
+        if node_may_observe_fault(node) {
             if progressive {
                 fault_visible = true;
             } else {
@@ -441,11 +728,25 @@ fn demanded_bits_with_facts(
         }
         // Without a manifest the selector can alias any prior explicit
         // write. The register summary also reports indexed access separately.
-        indexed_read |= matches!(node, Node::IndexedRegisterRead { .. });
+        unknown_read |= matches!(node, Node::IndexedRegisterRead { .. });
+        if let Some(descriptor) = node.intrinsic_descriptor() {
+            for effect in &descriptor.registers {
+                if !opaque_effect_reads(effect.effect) {
+                    continue;
+                }
+                match opaque_read_bits(effect.target) {
+                    Some((parent, bits)) => {
+                        let later = state.later_reads.entry(parent).or_default();
+                        *later = or(later, &bits);
+                    }
+                    None => unknown_read = true,
+                }
+            }
+        }
         state.transfer(
             node,
             demand,
-            fault_visible || indexed_read,
+            fault_visible || unknown_read,
             first_write.is_some_and(|first| index > first),
         );
     }
@@ -1108,6 +1409,82 @@ mod tests {
             read_demand(&f, &demand),
             [(0, vec![1 << 3]), (1, vec![1]), (2, vec![1 << 11])]
         );
+    }
+
+    #[test]
+    fn opaque_register_reads_demand_earlier_writes_and_are_reported() {
+        use architectura_core::{
+            OpaqueIntrinsic, OpaqueRegisterEffect, OpaqueRegisterEffectKind, OpaqueRegisterTarget,
+        };
+
+        let rcx = gpr(1, 64);
+        let with_effect = |target, effect| {
+            let mut descriptor =
+                OpaqueIntrinsic::legacy_effect("probe", 0, &[rcx.id, flag(1).id], false);
+            descriptor.registers = vec![OpaqueRegisterEffect { target, effect }];
+            fragment(|e| {
+                let rdx = e.reg(gpr(2, 64));
+                e.write_reg(rcx, rdx);
+                e.opaque_intrinsic(descriptor, &[]);
+            })
+        };
+        let mut no_rcx = OutputDemand::all();
+        no_rcx.drop_register(rcx.id);
+        let demanded = vec![(2, vec![u64::MAX])];
+        let dead = vec![(2, vec![0])];
+        for (target, effect, expected) in [
+            (
+                OpaqueRegisterTarget::Storage(rcx.id),
+                OpaqueRegisterEffectKind::ConservativeClobber,
+                &demanded,
+            ),
+            (
+                OpaqueRegisterTarget::Slice(rcx),
+                OpaqueRegisterEffectKind::Read,
+                &demanded,
+            ),
+            (
+                OpaqueRegisterTarget::Slice(gpr(1, 8)),
+                OpaqueRegisterEffectKind::Undefined,
+                &vec![(2, vec![0xff])],
+            ),
+            (
+                OpaqueRegisterTarget::AllFlags,
+                OpaqueRegisterEffectKind::Read,
+                &demanded,
+            ),
+            (
+                OpaqueRegisterTarget::Slice(rcx),
+                OpaqueRegisterEffectKind::Preserved,
+                &dead,
+            ),
+            (
+                OpaqueRegisterTarget::Slice(gpr(2, 64)),
+                OpaqueRegisterEffectKind::Read,
+                &dead,
+            ),
+        ] {
+            let f = with_effect(target, effect);
+            assert_eq!(&read_demand(&f, &no_rcx), expected, "{target:?} {effect:?}");
+            assert_eq!(
+                register_bit_effects(&f, &no_rcx)
+                    .unwrap()
+                    .opaque_register_effects,
+                [OpaqueRegisterEffect { target, effect }]
+            );
+        }
+    }
+
+    #[test]
+    fn a_grouped_root_without_repeat_control_is_a_standalone_instruction() {
+        let mut emitter = RtlEmitter::new();
+        emitter
+            .set_instruction_execution_root(architectura_core::InstructionExecutionGroupId::new(3));
+        let rdx = emitter.reg(gpr(2, 64));
+        emitter.write_reg(gpr(1, 64), rdx);
+        let f = emitter.finish_legacy(ControlEffect::FallThrough);
+        assert!(f.instruction_execution_group().is_some());
+        assert_eq!(read_demand(&f, &OutputDemand::all()), [(2, vec![u64::MAX])]);
     }
 
     #[test]

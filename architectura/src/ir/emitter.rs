@@ -2,12 +2,13 @@ use std::fmt;
 
 use architectura_core::{
     AtomicOp, BinOp, ChoiceBindingError, ChoiceId, ChoiceRequest, CmpOp, CompoundInstructionSpec,
-    CompoundInstructionSpecRef, ControlEffect, FaultKind, FenceRequest, FpOp, IndexedRegisterBank,
-    InstructionExecutionGroup, InstructionExecutionGroupId, InstructionExecutionRole, IrEmitter,
-    MemoryAccessRequest, MemoryEventContract, OpaqueExecutionId, OpaqueIntrinsic, ProgressModel,
-    RecompilationDisposition, RegisterDesc, RegisterWritePolicy, SegmentationModel,
-    SemanticControl, SemanticFidelity, SemanticSite, SemanticSiteRef, SemanticSiteRefinement,
-    TransactionModel, UnOp,
+    CompoundInstructionSpecRef, ControlEffect, ControlTransferKind, FaultKind, FenceRequest, FpOp,
+    IndexedRegisterBank, InsnView, InstructionExecutionGroup, InstructionExecutionGroupId,
+    InstructionExecutionRole, IrEmitter, LiftCtx, LiftError, MemoryAccessRequest,
+    MemoryEventContract, OpaqueExecutionId, OpaqueIntrinsic, ProgressModel,
+    RecompilationDisposition, RegisterDesc, RegisterWritePolicy, RepeatProgramPart, ResourceLimits,
+    SegmentationModel, SemanticControl, SemanticFidelity, SemanticSite, SemanticSiteRef,
+    SemanticSiteRefinement, TransactionModel, UnOp,
 };
 use smallvec::SmallVec;
 
@@ -37,6 +38,99 @@ impl fmt::Display for RepeatCaptureError {
 }
 
 impl std::error::Error for RepeatCaptureError {}
+
+/// Failure to lift the body or latch of a repeat instruction from its root
+/// fragment with [`lift_repeat_part`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RepeatPartError {
+    /// The root is not a grouped repeat root this emitter can continue.
+    Capture(RepeatCaptureError),
+    /// The static subprogram failed to lift.
+    Lift(LiftError),
+    /// The subprogram ended in control its part cannot have: a body falls
+    /// through and a latch ends in a loop latch.
+    UnexpectedControl(ControlTransferKind),
+}
+
+impl fmt::Display for RepeatPartError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Capture(error) => write!(formatter, "repeat capture: {error}"),
+            Self::Lift(error) => write!(formatter, "repeat subprogram: {error}"),
+            Self::UnexpectedControl(kind) => {
+                write!(formatter, "repeat subprogram ended in {kind:?} control")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RepeatPartError {}
+
+/// Lift the static body or latch of the repeat instruction whose root
+/// fragment is `root`, the fragment one decoded instruction lifted into when
+/// its control is a repeat.
+///
+/// `root` must carry an instruction-execution group in the root role (see
+/// [`RtlEmitter::set_instruction_execution_root`]). `ctx` and `insn` describe
+/// the same decoded instruction the root was lifted from; `ctx.emitter` is a
+/// fresh emitter configured like the root's (segmentation model, origin
+/// limits, instruction origin, source address) and `ctx.arch_state` is the
+/// state the root left. The captured fragment is moved out of `ctx.emitter`,
+/// which is left empty. A body commits its effects and falls through; a
+/// latch ends in a loop latch whose condition continues the repetition. The
+/// CFG driver lifts every repeat instruction's members this way.
+pub fn lift_repeat_part(
+    root: &Fragment,
+    part: RepeatProgramPart,
+    ctx: &mut LiftCtx<'_, RtlEmitter>,
+    insn: &dyn InsnView,
+    limits: &ResourceLimits,
+) -> Result<Fragment, RepeatPartError> {
+    let (role, expected) = match part {
+        RepeatProgramPart::Body => (
+            InstructionExecutionRole::RepeatBody,
+            ControlTransferKind::Fallthrough,
+        ),
+        RepeatProgramPart::Latch => (
+            InstructionExecutionRole::RepeatLatch,
+            ControlTransferKind::LoopLatch,
+        ),
+    };
+    ctx.emitter
+        .continue_repeat_instruction_execution(root, role)
+        .map_err(RepeatPartError::Capture)?;
+    let repeat = root
+        .control
+        .repeat()
+        .expect("a continued repeat root has repeat control")
+        .body();
+    let parent = repeat
+        .parent_site
+        .as_ref()
+        .expect("a continued repeat root has a parent site");
+    let program = match part {
+        RepeatProgramPart::Body => repeat.body,
+        RepeatProgramPart::Latch => repeat.latch,
+    };
+    let control = architectura_core::run_repeat_program_with_limits(
+        program,
+        part,
+        parent,
+        ctx,
+        insn,
+        &repeat.entry,
+        limits,
+    )
+    .map_err(RepeatPartError::Lift)?;
+    if control.kind() != expected {
+        return Err(RepeatPartError::UnexpectedControl(control.kind()));
+    }
+    if part == RepeatProgramPart::Body {
+        ctx.emitter.commit_effects();
+    }
+    Ok(std::mem::take(ctx.emitter).finish(control))
+}
 
 /// Captures neutral semantics as typed SSA values plus one ordered node stream.
 /// Register reads are explicit nodes, so replay preserves read-before-write

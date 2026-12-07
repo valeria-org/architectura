@@ -1,0 +1,119 @@
+language asem 1.0;
+module x86.privilege;
+import "registers.asem";
+
+// The current-privilege-level rules shared by every privilege-checked x86
+// route. This unit defines no programs; units import it for the fragments and
+// fault identities below.
+
+// #GP(0) from a privilege check: an instruction only CPL 0 may execute, or a
+// read that CR4.TSD / CR4.UMIP reserves for CPL 0.
+fault PRIVILEGE_VIOLATION = "#GP" trigger privileged class fault;
+
+// #DB from a debug-register access while DR7.GD (general detect) is set. It is
+// a fault: the access does not happen and the saved RIP names the MOV.
+fault DEBUG_REGISTER_ACCESS = "#DB" trigger breakpoint class fault;
+
+// The current privilege level as the processor derives it (the rule
+// `segmentation.rs` uses): 0 in real-address mode (CR0.PE = 0), 3 in
+// virtual-8086 mode (EFLAGS.VM = 1), and CS.RPL in protected and IA-32e mode.
+// Real-address and virtual-8086 code only ever runs with 16-bit defaults, so
+// only the 16-bit lift mode (`mode16`) reads CR0/EFLAGS.VM: a 32-bit default
+// code segment implies CR0.PE = 1 and VM = 0, and 64-bit mode has neither, so
+// there CPL is CS.RPL.
+fragment current_privilege() -> (cpl) {
+    let priv_cs = read reg CS : bits<16>;
+    let priv_rpl_mask = const 3 : bits<16>;
+    static if mode16 {
+        let priv_rpl = binop and(priv_cs, priv_rpl_mask) : bits<16>;
+        let priv_cr0 = read reg CR0 : bits<64>;
+        let priv_pe_mask = const 1 : bits<64>;
+        let priv_pe = binop and(priv_cr0, priv_pe_mask) : bits<64>;
+        let priv_pe_zero = const 0 : bits<64>;
+        let priv_protected = cmp ne(priv_pe, priv_pe_zero);
+        let priv_control = read reg RFLAGS_CONTROL : bits<64>;
+        let priv_vm_mask = const 131072 : bits<64>;
+        let priv_vm = binop and(priv_control, priv_vm_mask) : bits<64>;
+        let priv_zero64 = const 0 : bits<64>;
+        let priv_vm_set = cmp ne(priv_vm, priv_zero64);
+        let priv_ring0 = const 0 : bits<16>;
+        let priv_ring3 = const 3 : bits<16>;
+        let priv_protected_cpl = select(priv_vm_set, priv_ring3, priv_rpl);
+        let cpl = select(priv_protected, priv_protected_cpl, priv_ring0);
+    } else {
+        let cpl = binop and(priv_cs, priv_rpl_mask) : bits<16>;
+    }
+}
+
+// `current_privilege` plus `priv_v86_low_iopl`: virtual-8086 mode with
+// IOPL < 3, where PUSHF/POPF trap to the monitor. Only the 16-bit lift mode
+// hosts virtual-8086 code.
+fragment flags_privilege() -> (cpl, priv_v86_low_iopl) {
+    let (cpl) = current_privilege();
+    static if mode16 {
+        let priv_cr0 = read reg CR0 : bits<64>;
+        let priv_pe_mask = const 1 : bits<64>;
+        let priv_pe = binop and(priv_cr0, priv_pe_mask) : bits<64>;
+        let priv_pe_zero = const 0 : bits<64>;
+        let priv_protected = cmp ne(priv_pe, priv_pe_zero);
+        let priv_control = read reg RFLAGS_CONTROL : bits<64>;
+        let priv_vm_mask = const 131072 : bits<64>;
+        let priv_vm = binop and(priv_control, priv_vm_mask) : bits<64>;
+        let priv_zero64 = const 0 : bits<64>;
+        let priv_vm_set = cmp ne(priv_vm, priv_zero64);
+        let priv_v86 = binop and(priv_protected, priv_vm_set) : bits<1>;
+        let priv_iopl_mask = const 12288 : bits<64>;
+        let priv_iopl = binop and(priv_control, priv_iopl_mask) : bits<64>;
+        let priv_iopl3 = cmp eq(priv_iopl, priv_iopl_mask);
+        let priv_iopl_low = unop not(priv_iopl3) : bits<1>;
+        let priv_v86_low_iopl = binop and(priv_v86, priv_iopl_low) : bits<1>;
+    } else {
+        let priv_v86_low_iopl = const 0 : bits<1>;
+    }
+}
+
+// Whether CPL is not 0.
+fragment outside_ring0() -> (not_ring0) {
+    let (priv_level) = current_privilege();
+    let priv_zero = const 0 : bits<16>;
+    let not_ring0 = cmp ne(priv_level, priv_zero);
+}
+
+// #GP(0) unless CPL = 0 (virtual-8086 mode counts as CPL 3).
+fragment require_ring0() {
+    let (priv_outside) = outside_ring0();
+    fault PRIVILEGE_VIOLATION when priv_outside;
+}
+
+// #GP(0) when CPL > 0 while the given CR4 bit is set: RDTSC/RDTSCP under
+// CR4.TSD (bit 2), SLDT/STR/SMSW/SGDT/SIDT under CR4.UMIP (bit 11).
+fragment require_ring0_when_cr4(cr4_mask: const) {
+    let (priv_outside) = outside_ring0();
+    let priv_cr4 = read reg CR4 : bits<64>;
+    let priv_cr4_mask = const cr4_mask : bits<64>;
+    let priv_cr4_bit = binop and(priv_cr4, priv_cr4_mask) : bits<64>;
+    let priv_cr4_zero = const 0 : bits<64>;
+    let priv_cr4_set = cmp ne(priv_cr4_bit, priv_cr4_zero);
+    let priv_restricted = binop and(priv_outside, priv_cr4_set) : bits<1>;
+    fault PRIVILEGE_VIOLATION when priv_restricted;
+}
+
+// #UD when CR4.OSXSAVE (bit 18) is clear: XGETBV and XSETBV.
+fragment require_osxsave() {
+    let priv_cr4 = read reg CR4 : bits<64>;
+    let priv_osxsave_mask = const 262144 : bits<64>;
+    let priv_osxsave = binop and(priv_cr4, priv_osxsave_mask) : bits<64>;
+    let priv_osxsave_zero = const 0 : bits<64>;
+    let priv_osxsave_clear = cmp eq(priv_osxsave, priv_osxsave_zero);
+    fault UD when priv_osxsave_clear;
+}
+
+// #DB when DR7.GD (bit 13) is set: any MOV to or from a debug register.
+fragment require_no_general_detect() {
+    let priv_dr7 = read reg DR7 : bits<64>;
+    let priv_gd_mask = const 8192 : bits<64>;
+    let priv_gd = binop and(priv_dr7, priv_gd_mask) : bits<64>;
+    let priv_gd_zero = const 0 : bits<64>;
+    let priv_gd_set = cmp ne(priv_gd, priv_gd_zero);
+    fault DEBUG_REGISTER_ACCESS when priv_gd_set;
+}

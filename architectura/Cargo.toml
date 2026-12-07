@@ -182,6 +182,11 @@ path = "tests/simplify/write_facts_reference.rs"
 required-features = ["simplify", "reference", "x86"]
 
 [[test]]
+name = "simplify_x86_corpus_forms"
+path = "tests/simplify/x86_corpus_forms.rs"
+required-features = ["simplify", "reference", "x86"]
+
+[[test]]
 name = "reference_suite"
 path = "tests/reference/suite.rs"
 required-features = ["ir", "simplify", "record", "reference", "arm64-guest", "symex", "x86", "arm64", "serde"]

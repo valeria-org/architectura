@@ -9,18 +9,28 @@
 //! demand and under consumer demands that drop flags or narrow written
 //! registers. Every execution also checks the forward facts of the written
 //! values (`write_facts_reference` adds edge inputs and choice bindings).
+//!
+//! Forms whose opaque events declare register effects are checked the same
+//! way. Repeat instructions are analysed as a group of root, body and latch
+//! and checked against the whole instruction, every iteration included,
+//! executed directly by the reference from small counts.
 
 #[path = "support/x86_reference.rs"]
 mod reference;
 
+use std::collections::BTreeSet;
+
 use architectura::ir::{Fragment, Node};
-use architectura::reference::{BitVector, ReferenceExecution};
+use architectura::reference::{BitVector, ExecutionEvent, ReferenceExecution};
 use architectura::simplify::{
-    register_bit_effects, AnalysisError, OutputDemand, RegisterBitAnalysis,
+    register_bit_effects, repeat_register_bit_effects, AnalysisError, OutputDemand,
+    RegisterBitAnalysis, RegisterBitEffects, RepeatBitAnalysis,
 };
+use architectura::x86::regmap;
 use architectura_core::{RegisterDesc, RegisterRole};
 use reference::{
-    cases, check_write_facts, execute, lift, touches_memory, FactCoverage, Rng, MEMORY_CASES,
+    cases, check_write_facts, execute, execute_instruction, lift, lift_repeat, touches_memory,
+    FactCoverage, Rng, MEMORY_CASES,
 };
 
 const TRIALS: usize = 24;
@@ -52,12 +62,12 @@ fn masked(value: &BitVector, mask: &[u64]) -> Vec<u64> {
         .collect()
 }
 
-/// Demands to check for one fragment: full, all flags dropped, and random
-/// narrowings of every written register.
-fn demands(fragment: &Fragment, rng: &mut Rng) -> Vec<OutputDemand> {
-    let writes: Vec<RegisterDesc> = fragment
-        .nodes
+/// Demands to check for a group of fragments: full, all flags dropped, and
+/// random narrowings of every written register.
+fn demands(fragments: &[&Fragment], rng: &mut Rng) -> Vec<OutputDemand> {
+    let writes: Vec<RegisterDesc> = fragments
         .iter()
+        .flat_map(|fragment| &fragment.nodes)
         .filter_map(|node| match node {
             Node::WriteReg { reg, .. } | Node::WriteRegCond { reg, .. } => Some(*reg),
             _ => None,
@@ -93,6 +103,74 @@ fn demands(fragment: &Fragment, rng: &mut Rng) -> Vec<OutputDemand> {
     out
 }
 
+/// `base` with every bit `effects` reports undemanded randomized. Adds the
+/// number of changed bits to `flipped`.
+fn flip_undemanded(
+    base: &[(RegisterDesc, Vec<u64>)],
+    effects: &RegisterBitEffects,
+    rng: &mut Rng,
+    flipped: &mut u64,
+) -> Vec<(RegisterDesc, Vec<u64>)> {
+    base.iter()
+        .zip(&effects.reads)
+        .map(|((register, limbs), read)| {
+            assert_eq!(*register, read.register);
+            let noise = rng.limbs(register.bits);
+            let limbs = limbs
+                .iter()
+                .zip(noise)
+                .zip(read.demanded.limbs())
+                .map(|((value, noise), demanded)| {
+                    let change = noise & !demanded;
+                    *flipped += u64::from(change.count_ones());
+                    value ^ change
+                })
+                .collect();
+            (*register, limbs)
+        })
+        .collect()
+}
+
+/// The two executions agree on completion, memory writes, and every register
+/// result bit `demand` observes.
+fn assert_same_outcome(
+    name: &str,
+    demand: &OutputDemand,
+    effects: &RegisterBitEffects,
+    left: &ReferenceExecution,
+    right: &ReferenceExecution,
+) {
+    assert_eq!(
+        format!("{:?}", left.completion),
+        format!("{:?}", right.completion),
+        "{name}: completion changed with undemanded bits ({demand:?})"
+    );
+    assert_eq!(
+        left.outcome.state_delta.memory, right.outcome.state_delta.memory,
+        "{name}: memory writes changed with undemanded bits ({demand:?})"
+    );
+    let observed = |execution: &ReferenceExecution| {
+        execution
+            .outcome
+            .state_delta
+            .registers
+            .iter()
+            .filter_map(|delta| {
+                let mask = written_mask(demand, delta.register);
+                mask.iter()
+                    .any(|limb| *limb != 0)
+                    .then(|| (delta.register, delta.policy, masked(&delta.value, &mask)))
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        observed(left),
+        observed(right),
+        "{name}: demanded register results changed ({demand:?})\nreads: {:?}",
+        effects.reads
+    );
+}
+
 #[test]
 fn undemanded_input_bits_never_change_demanded_results() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
@@ -109,7 +187,7 @@ fn undemanded_input_bits_never_change_demanded_results() {
         );
         let full = register_bit_effects(&fragment, &OutputDemand::all())
             .unwrap_or_else(|error| panic!("{name}: analysis failed: {error:?}"));
-        for demand in demands(&fragment, &mut rng) {
+        for demand in demands(&[&fragment], &mut rng) {
             let effects = register_bit_effects(&fragment, &demand)
                 .unwrap_or_else(|error| panic!("{name}: analysis failed: {error:?}"));
             assert!(!effects.indexed_access, "{name}");
@@ -120,61 +198,17 @@ fn undemanded_input_bits_never_change_demanded_results() {
                     .iter()
                     .map(|read| (read.register, rng.limbs(read.register.bits)))
                     .collect();
-                let flipped: Vec<(RegisterDesc, Vec<u64>)> = base
-                    .iter()
-                    .zip(&effects.reads)
-                    .map(|((register, limbs), read)| {
-                        let noise = rng.limbs(register.bits);
-                        let limbs = limbs
-                            .iter()
-                            .zip(noise)
-                            .zip(read.demanded.limbs())
-                            .map(|((value, noise), demanded)| {
-                                let change = noise & !demanded;
-                                flipped_somewhere += u64::from(change.count_ones());
-                                value ^ change
-                            })
-                            .collect();
-                        (*register, limbs)
-                    })
-                    .collect();
-
+                let flipped = flip_undemanded(&base, &effects, &mut rng, &mut flipped_somewhere);
                 let left = execute(&fragment, &base, memory, choice);
                 let right = execute(&fragment, &flipped, memory, choice);
                 check_write_facts(name, &fragment, &full, &left, &mut facts);
                 check_write_facts(name, &fragment, &full, &right, &mut facts);
-                let (left, right) = (&left.execution, &right.execution);
-                assert_eq!(
-                    format!("{:?}", left.completion),
-                    format!("{:?}", right.completion),
-                    "{name}: completion changed with undemanded bits ({demand:?})"
+                assert!(
+                    left.execution.completion.is_ok(),
+                    "{name}: {:?}",
+                    left.execution.completion
                 );
-                assert!(left.completion.is_ok(), "{name}: {:?}", left.completion);
-                assert_eq!(
-                    left.outcome.state_delta.memory, right.outcome.state_delta.memory,
-                    "{name}: memory writes changed with undemanded bits ({demand:?})"
-                );
-
-                let observed = |execution: &ReferenceExecution| {
-                    execution
-                        .outcome
-                        .state_delta
-                        .registers
-                        .iter()
-                        .filter_map(|delta| {
-                            let mask = written_mask(&demand, delta.register);
-                            mask.iter().any(|limb| *limb != 0).then(|| {
-                                (delta.register, delta.policy, masked(&delta.value, &mask))
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                };
-                assert_eq!(
-                    observed(left),
-                    observed(right),
-                    "{name}: demanded register results changed ({demand:?})\nreads: {:?}",
-                    effects.reads
-                );
+                assert_same_outcome(name, &demand, &effects, &left.execution, &right.execution);
             }
         }
     }
@@ -188,19 +222,246 @@ fn undemanded_input_bits_never_change_demanded_results() {
     );
 }
 
+/// Forms with opaque events that declare register effects: far returns read
+/// every register and clobber segment state; VMX accesses clobber the flags.
+const OPAQUE_REGISTER_CASES: &[(&str, &[u8])] = &[
+    ("retf", &[0xcb]),
+    ("retf 8", &[0xca, 0x08, 0x00]),
+    ("retfq", &[0x48, 0xcb]),
+    ("vmread rcx, rax", &[0x0f, 0x78, 0xc1]),
+    ("vmread [rbx], rax", &[0x0f, 0x78, 0x03]),
+    ("vmwrite rax, rcx", &[0x0f, 0x79, 0xc1]),
+    ("vmwrite rax, [rbx]", &[0x0f, 0x79, 0x03]),
+];
+
 #[test]
-fn rep_movsb_requires_group_analysis_not_an_empty_register_summary() {
-    let fragment = lift(&[0xf3, 0xa4]);
-    assert!(fragment.control.repeat().is_some());
-    let demand = OutputDemand::all();
-    assert!(matches!(
-        register_bit_effects(&fragment, &demand),
-        Err(AnalysisError::UnsupportedDemand { .. })
-    ));
-    assert!(matches!(
-        RegisterBitAnalysis::new(fragment),
-        Err(AnalysisError::UnsupportedDemand { .. })
-    ));
+fn opaque_register_effects_are_reported_and_keep_undemanded_bits_irrelevant() {
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let mut declaring = 0_u64;
+    let mut past_opaque = 0_u64;
+    let mut facts = FactCoverage::default();
+    for (name, bytes) in OPAQUE_REGISTER_CASES {
+        let fragment = lift(bytes);
+        let declared: Vec<_> = fragment
+            .nodes
+            .iter()
+            .filter_map(Node::intrinsic_descriptor)
+            .flat_map(|descriptor| descriptor.registers.iter().copied())
+            .collect();
+        declaring += u64::from(!declared.is_empty());
+        let full = register_bit_effects(&fragment, &OutputDemand::all())
+            .unwrap_or_else(|error| panic!("{name}: analysis failed: {error:?}"));
+        assert_eq!(full.opaque_register_effects, declared, "{name}");
+        for demand in demands(&[&fragment], &mut rng) {
+            let effects = register_bit_effects(&fragment, &demand)
+                .unwrap_or_else(|error| panic!("{name}: analysis failed: {error:?}"));
+            assert_eq!(effects.opaque_register_effects, declared, "{name}");
+            for _ in 0..TRIALS {
+                let (memory, choice) = (rng.next(), rng.next());
+                let base: Vec<(RegisterDesc, Vec<u64>)> = effects
+                    .reads
+                    .iter()
+                    .map(|read| (read.register, rng.limbs(read.register.bits)))
+                    .collect();
+                let flipped = flip_undemanded(&base, &effects, &mut rng, &mut 0);
+                let left = execute(&fragment, &base, memory, choice);
+                let right = execute(&fragment, &flipped, memory, choice);
+                check_write_facts(name, &fragment, &full, &left, &mut facts);
+                check_write_facts(name, &fragment, &full, &right, &mut facts);
+                assert!(
+                    left.execution.completion.is_ok(),
+                    "{name}: {:?}",
+                    left.execution.completion
+                );
+                past_opaque += u64::from(
+                    left.execution
+                        .outcome
+                        .events
+                        .iter()
+                        .any(|event| matches!(event, ExecutionEvent::Opaque { .. })),
+                );
+                assert_same_outcome(name, &demand, &effects, &left.execution, &right.execution);
+            }
+        }
+    }
+    assert!(
+        declaring > 0,
+        "the check must cover opaque events that declare register effects"
+    );
+    assert!(
+        past_opaque > 0,
+        "the check must execute past an opaque event"
+    );
+}
+
+/// Repeat string forms, analysed as root, body and latch.
+const REPEAT_CASES: &[(&str, &[u8])] = &[
+    ("rep movsb", &[0xf3, 0xa4]),
+    ("rep movsd", &[0xf3, 0xa5]),
+    ("rep movsq", &[0xf3, 0x48, 0xa5]),
+    ("rep stosb", &[0xf3, 0xaa]),
+    ("rep stosq", &[0xf3, 0x48, 0xab]),
+    ("rep lodsb", &[0xf3, 0xac]),
+    ("repe cmpsb", &[0xf3, 0xa6]),
+    ("repne scasb", &[0xf2, 0xae]),
+    ("rep movsb (a32)", &[0x67, 0xf3, 0xa4]),
+    ("rep stosd (a32)", &[0x67, 0xf3, 0xab]),
+];
+
+fn rcx_slice(register: RegisterDesc) -> bool {
+    register.id.role == RegisterRole::Physical && register.id.cid == regmap::RCX
+}
+
+/// The string forms demand every bit they read: counts, addresses, the
+/// direction flag, stored and compared data. Reading an uninitialized register
+/// fails the execution, so the check also shows that the group's reads cover
+/// everything the whole instruction reads.
+#[test]
+fn repeat_groups_keep_undemanded_bits_irrelevant_for_every_iteration_count() {
+    let mut rng = Rng(0x6a09_e667_f3bc_c909);
+    let mut iteration_counts = BTreeSet::new();
+    for (name, bytes) in REPEAT_CASES {
+        let (root, body, latch) = lift_repeat(bytes);
+        let analysis = RepeatBitAnalysis::new(root.clone(), body.clone(), latch.clone())
+            .unwrap_or_else(|error| panic!("{name}: analysis failed: {error:?}"));
+        for demand in demands(&[&root, &body, &latch], &mut rng) {
+            let effects = analysis.effects(&demand);
+            assert!(!effects.indexed_access, "{name}");
+            assert_eq!(
+                effects.writes.len(),
+                repeat_register_bit_effects(&root, &body, &latch, &demand)
+                    .unwrap()
+                    .writes
+                    .len(),
+                "{name}"
+            );
+            for _ in 0..TRIALS {
+                let (memory, choice) = (rng.next(), rng.next());
+                // Counts 0..=4. The count register is fully demanded, so the
+                // flipped run repeats as often.
+                let count = rng.next() % 5;
+                let base: Vec<(RegisterDesc, Vec<u64>)> = effects
+                    .reads
+                    .iter()
+                    .map(|read| {
+                        let mut limbs = rng.limbs(read.register.bits);
+                        if rcx_slice(read.register) {
+                            assert_eq!(read.register.id.offset, 0, "{name}");
+                            limbs.fill(0);
+                            limbs[0] = count;
+                        }
+                        (read.register, limbs)
+                    })
+                    .collect();
+                let flipped = flip_undemanded(&base, &effects, &mut rng, &mut 0);
+                let (left, left_iterations) = execute_instruction(bytes, &base, memory, choice);
+                let (right, right_iterations) =
+                    execute_instruction(bytes, &flipped, memory, choice);
+                assert!(left.completion.is_ok(), "{name}: {:?}", left.completion);
+                assert!(
+                    left_iterations.is_some_and(|iterations| iterations as u64 <= count),
+                    "{name}: {left_iterations:?} iterations from count {count}"
+                );
+                assert_eq!(
+                    left_iterations, right_iterations,
+                    "{name}: iterations changed with undemanded bits ({demand:?})"
+                );
+                iteration_counts.insert(left_iterations);
+                assert_same_outcome(name, &demand, &effects, &left, &right);
+            }
+        }
+    }
+    assert!(
+        iteration_counts.contains(&Some(0)) && iteration_counts.contains(&Some(4)),
+        "the check must run no iteration and several: {iteration_counts:?}"
+    );
+}
+
+#[test]
+fn repeat_groups_report_loop_carried_reads_and_their_writes() {
+    let all = OutputDemand::all();
+    for (bytes, source) in [(&[0xf3, 0xa4][..], true), (&[0xf3, 0xaa][..], false)] {
+        let (root, body, latch) = lift_repeat(bytes);
+        assert!(root.control.repeat().is_some());
+        for fragment in [&root, &body, &latch] {
+            assert!(matches!(
+                register_bit_effects(fragment, &all),
+                Err(AnalysisError::UnsupportedDemand { .. })
+            ));
+            assert!(matches!(
+                RegisterBitAnalysis::new(fragment.clone()),
+                Err(AnalysisError::UnsupportedDemand { .. })
+            ));
+        }
+        for [a, b, c] in [
+            [&body, &root, &latch],
+            [&root, &latch, &body],
+            [&root, &body, &body],
+        ] {
+            assert!(matches!(
+                repeat_register_bit_effects(a, b, c, &all),
+                Err(AnalysisError::UnsupportedDemand { .. })
+            ));
+        }
+
+        // Dropping every written register and flag leaves the reads: each
+        // is read again by a later iteration.
+        let mut nothing_written = OutputDemand::all();
+        for node in [&root, &body, &latch].iter().flat_map(|f| &f.nodes) {
+            if let Node::WriteReg { reg, .. } | Node::WriteRegCond { reg, .. } = node {
+                nothing_written.drop_register(reg.id);
+            }
+        }
+        for demand in [&all, &nothing_written] {
+            let effects = repeat_register_bit_effects(&root, &body, &latch, demand).unwrap();
+            let reads = |role, cid| {
+                effects
+                    .reads
+                    .iter()
+                    .filter(|read| read.register.id.role == role && read.register.id.cid == cid)
+                    .map(|read| {
+                        (
+                            read.register.id.offset,
+                            read.register.bits,
+                            read.demanded.limbs().to_vec(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let physical = RegisterRole::Physical;
+            assert_eq!(reads(physical, regmap::RCX), [(0, 64, vec![u64::MAX])]);
+            assert_eq!(reads(physical, regmap::RDI), [(0, 64, vec![u64::MAX])]);
+            assert_eq!(reads(RegisterRole::Flag, regmap::DF), [(0, 1, vec![1])]);
+            if source {
+                assert_eq!(reads(physical, regmap::RSI), [(0, 64, vec![u64::MAX])]);
+                assert!(reads(physical, regmap::RAX).is_empty());
+            } else {
+                assert!(reads(physical, regmap::RSI).is_empty());
+                assert_eq!(reads(physical, regmap::RAX), [(0, 8, vec![0xff])]);
+            }
+
+            let written: BTreeSet<u32> = effects
+                .writes
+                .iter()
+                .filter(|write| write.register.id.role == physical)
+                .map(|write| write.register.id.cid)
+                .collect();
+            let expected: BTreeSet<u32> = if source {
+                [regmap::RCX, regmap::RSI, regmap::RDI].into()
+            } else {
+                [regmap::RCX, regmap::RDI].into()
+            };
+            assert_eq!(written, expected);
+            let root_writes = root
+                .nodes
+                .iter()
+                .filter(|node| matches!(node, Node::WriteReg { .. } | Node::WriteRegCond { .. }))
+                .count();
+            assert!(effects.writes[root_writes..]
+                .iter()
+                .all(|write| write.conditional));
+        }
+    }
 }
 
 #[test]

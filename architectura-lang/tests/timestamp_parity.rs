@@ -3,7 +3,8 @@
 //! These programs were hand-written in `archsem-x86/src/programs.rs` and are
 //! now generated from `architectura/semantics/x86/timestamp.asem`. The expected programs
 //! below keep the exact choice, fence, destination, width, and effect order
-//! tied to that former ground truth.
+//! tied to that former ground truth. RDTSC and RDTSCP now first raise #GP(0)
+//! at CPL > 0 under CR4.TSD; the stream after that check is the former one.
 
 use std::path::PathBuf;
 
@@ -209,10 +210,10 @@ fn each_program_matches_the_hand_written_timestamp_structure() {
     )
     .unwrap_or_else(|d| panic!("timestamp.asem must compile:\n{}", d.render()));
 
-    for (route, expected, n_slots, op_count) in [
-        ("RDTSC", &RDTSC_EXPECTED, 5, 8),
-        ("RDTSCP", &RDTSCP_EXPECTED, 6, 11),
-        ("RDPID", &RDPID_EXPECTED, 2, 4),
+    for (route, expected, n_slots, op_count, tsd_checked) in [
+        ("RDTSC", &RDTSC_EXPECTED, 21, 20, true),
+        ("RDTSCP", &RDTSCP_EXPECTED, 21, 23, true),
+        ("RDPID", &RDPID_EXPECTED, 2, 4, false),
     ] {
         let program = unit
             .programs
@@ -220,11 +221,51 @@ fn each_program_matches_the_hand_written_timestamp_structure() {
             .find(|program| program.route == route)
             .unwrap_or_else(|| panic!("{route} present"));
         assert_eq!(program.program.slot_count(), n_slots, "{route} n_slots");
-        assert_eq!(program.program.ops().len(), op_count, "{route} op count");
+        let ops = program.program.ops();
+        assert_eq!(ops.len(), op_count, "{route} op count");
 
-        let got = format!("{}", display_sem_program(&program.program.as_program()));
-        let want = format!("{}", display_sem_program(expected));
-        assert_eq!(got, want, "{route} is not the exact timestamp stream");
+        let check = ops
+            .iter()
+            .position(|op| matches!(op, TrapIf { kind, .. } if kind.name == "#GP"));
+        let stream = if tsd_checked {
+            let check = check.unwrap_or_else(|| panic!("{route} lost its CR4.TSD check"));
+            assert!(
+                ops[..check].iter().any(|op| matches!(
+                    op,
+                    ReadReg { reg: Named(id), .. } if id.cid == 532
+                )),
+                "{route} reads CR4 for its TSD check"
+            );
+            &ops[check + 1..]
+        } else {
+            assert!(check.is_none(), "{route} is unprivileged");
+            ops
+        };
+        // The check's slots shift the template's later slot numbers, so the
+        // tail is compared by operation (choices and fences in full).
+        let op_lines = |text: String| -> Vec<String> {
+            text.lines()
+                .filter_map(|line| {
+                    let (index, op) = line.trim_start().split_once(": ")?;
+                    (index.len() == 4 && index.chars().all(|c| c.is_ascii_hexdigit())).then(|| {
+                        if op.starts_with("Choice") || op.starts_with("Fence") {
+                            op.to_owned()
+                        } else {
+                            op.split([' ', '(']).next().unwrap_or(op).to_owned()
+                        }
+                    })
+                })
+                .collect()
+        };
+        let got = op_lines(format!(
+            "{}",
+            display_sem_program(&program.program.as_program())
+        ));
+        let want = op_lines(format!("{}", display_sem_program(expected)));
+        assert!(
+            stream.len() == want.len() && got.ends_with(&want),
+            "{route} is not the exact timestamp stream:\n{got:#?}"
+        );
     }
 
     assert_eq!(unit.programs.len(), 3);

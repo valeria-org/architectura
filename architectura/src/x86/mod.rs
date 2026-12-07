@@ -5719,7 +5719,7 @@ mod iced_tests {
     }
 
     #[test]
-    fn lock_dec_is_one_atomic_event_preserves_cf_and_flags_returned_old_value() {
+    fn lock_dec_is_one_atomic_event_leaves_cf_alone_and_flags_returned_old_value() {
         let (name, recording) = lift_bytes(&[0xf0, 0xff, 0x4b, 0x08]);
         assert_eq!(name, "DEC");
         let old = assert_one_atomic_rmw(&recording, AtomicOp::Sub);
@@ -5750,38 +5750,22 @@ mod iced_tests {
             } if *value == result
         )));
 
+        // Like plain DEC, LOCK DEC neither reads nor writes CF.
         let carry = X86_MANIFEST
             .flag_model
             .reg_of(Flag::Carry)
             .expect("x86 has CF");
-        let saved_cf = recording.actions.iter().find_map(|action| match action {
-            SemanticAction::BinOp {
-                dst,
-                op: BinOp::Or,
-                a: ValueRef::Reg(register),
-                b: ValueRef::Imm { value: 0, bits: 1 },
-                bits: 1,
-            } if *register == carry => Some(*dst),
-            _ => None,
-        });
-        let saved_cf = saved_cf.expect("incoming CF must be materialized before DEC");
-        let last_cf_write = recording
-            .actions
-            .iter()
-            .rev()
-            .find_map(|action| match action {
-                SemanticAction::WriteReg {
-                    reg,
-                    value: ValueRef::Temp(value),
-                    ..
-                } if *reg == carry => Some(*value),
-                _ => None,
-            });
-        assert_eq!(
-            last_cf_write,
-            Some(saved_cf),
-            "DEC must restore incoming CF"
-        );
+        let carry_operand = format!("{:?}", ValueRef::Reg(carry));
+        for action in &recording.actions {
+            assert!(
+                !format!("{action:?}").contains(&carry_operand),
+                "LOCK DEC must not read CF: {action:?}"
+            );
+            assert!(
+                !matches!(action, SemanticAction::WriteReg { reg, .. } if *reg == carry),
+                "LOCK DEC must not write CF: {action:?}"
+            );
+        }
     }
 
     #[test]
@@ -6679,12 +6663,27 @@ mod iced_tests {
 
         let (name, rdtscp) = lift_bytes(&[0x0F, 0x01, 0xF9]);
         assert_eq!(name, "RDTSCP");
-        assert!(matches!(
-            rdtscp.actions.first(),
-            Some(SemanticAction::Fence { request })
-                if request.access == architectura_core::FenceAccess::Reads
-                    && request.ordering == architectura_core::MemoryOrdering::Acquire
-        ));
+        let tsd_check = rdtscp
+            .actions
+            .iter()
+            .position(|action| matches!(action, SemanticAction::TrapIf { kind, .. } if kind.name == "#GP"))
+            .expect("RDTSCP checks CR4.TSD at CPL > 0");
+        let fence = rdtscp
+            .actions
+            .iter()
+            .position(|action| {
+                matches!(
+                    action,
+                    SemanticAction::Fence { request }
+                        if request.access == architectura_core::FenceAccess::Reads
+                            && request.ordering == architectura_core::MemoryOrdering::Acquire
+                )
+            })
+            .expect("RDTSCP orders earlier reads");
+        assert!(tsd_check < fence, "a faulting RDTSCP orders nothing");
+        assert!(!rdtscp.actions[..fence]
+            .iter()
+            .any(|action| matches!(action, SemanticAction::Choice { .. })));
         assert_eq!(
             rdtscp
                 .actions
@@ -6841,7 +6840,7 @@ mod iced_tests {
         )));
 
         let (name, mov_to_cr3) = lift_bytes(&[0x0F, 0x22, 0xD8]);
-        assert_eq!(name, "MOV");
+        assert_eq!(name, "MOV_TO_CR");
         assert!(mov_to_cr3.actions.iter().any(|action| matches!(
             action,
             SemanticAction::WriteReg { reg, value: ValueRef::Reg(source), .. }
@@ -6851,7 +6850,7 @@ mod iced_tests {
         )));
 
         let (name, mov_from_cr3) = lift_bytes(&[0x0F, 0x20, 0xD8]);
-        assert_eq!(name, "MOV");
+        assert_eq!(name, "MOV_FROM_CR");
         assert!(mov_from_cr3.actions.iter().any(|action| matches!(
             action,
             SemanticAction::WriteReg { reg, value: ValueRef::Reg(source), .. }
@@ -6861,7 +6860,7 @@ mod iced_tests {
         )));
 
         let (name, mov_to_dr0) = lift_bytes(&[0x0F, 0x23, 0xC0]);
-        assert_eq!(name, "MOV");
+        assert_eq!(name, "MOV_TO_DR");
         assert!(mov_to_dr0.actions.iter().any(|action| matches!(
             action,
             SemanticAction::WriteReg { reg, .. }

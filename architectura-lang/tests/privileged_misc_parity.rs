@@ -68,6 +68,16 @@ fn assert_fallthrough(ops: &[MicroOpRef<'_>]) {
     ));
 }
 
+/// The operations after the route's last privilege trap (LMSW's CPL check,
+/// the CR4.UMIP check of SLDT/STR/SMSW); the whole stream when it has none.
+fn after_checks<'o, 'a>(ops: &'o [MicroOpRef<'a>]) -> &'o [MicroOpRef<'a>] {
+    let start = ops
+        .iter()
+        .rposition(|op| matches!(op, MicroOpRef::TrapIf { kind, .. } if kind.name == "#GP"))
+        .map_or(0, |trap| trap + 1);
+    &ops[start..]
+}
+
 /// The shape checks that hold for every system opaque here, minus the register
 /// effects — RDFSBASE/RDGSBASE declare one, everything else declares none.
 fn assert_descriptor_shape_ignoring_registers(
@@ -308,6 +318,12 @@ fn privileged_misc_preserves_native_edges_and_opaque_contracts() {
         ("LKGS", "x86.lkgs"),
     ] {
         let ops = route(&unit, route_name).program.ops();
+        assert_eq!(
+            ops.len() != after_checks(ops).len(),
+            route_name == "LMSW",
+            "{route_name}: only LMSW checks CPL here"
+        );
+        let ops = after_checks(ops);
         assert!(matches!(
             ops[0],
             MicroOpRef::ReadOp {
@@ -322,13 +338,12 @@ fn privileged_misc_preserves_native_edges_and_opaque_contracts() {
 
     // The *store* forms are not environment queries at all: SLDT/STR copy the
     // LDTR/TR selector zero-extended to the encoded destination width, and SMSW
-    // copies the low `operand_width(0)` bits of CR0. Only the CR4.UMIP / real-mode
-    // privilege policy stays unmodeled, and that is a fidelity claim on the route
-    // rather than an opaque value.
+    // copies the low `operand_width(0)` bits of CR0, each after the CR4.UMIP
+    // #GP(0) check at CPL > 0.
     for (route_name, cid) in [("SLDT", 581u32), ("STR", 582)] {
         let program = &route(&unit, route_name).program;
-        assert_eq!(program.slot_count(), 2, "{route_name} slots");
-        let ops = program.ops();
+        assert_eq!(program.slot_count(), 21, "{route_name} slots");
+        let ops = after_checks(program.ops());
         assert_eq!(ops.len(), 4, "{route_name} ops");
         assert!(
             matches!(
@@ -353,8 +368,8 @@ fn privileged_misc_preserves_native_edges_and_opaque_contracts() {
     }
 
     let smsw = &route(&unit, "SMSW").program;
-    assert_eq!(smsw.slot_count(), 1);
-    let ops = smsw.ops();
+    assert_eq!(smsw.slot_count(), 21);
+    let ops = after_checks(smsw.ops());
     assert_eq!(ops.len(), 3);
     assert!(
         matches!(

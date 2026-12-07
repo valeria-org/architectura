@@ -134,8 +134,20 @@ fn sti_models_privilege_and_if_vif_before_the_interrupt_shadow() {
 #[test]
 fn system_state_programs_are_statically_valid() {
     for mnemonic in [
-        "SWAPGS", "CLTS", "CLI", "STI", "CLAC", "STAC", "RDFSBASE", "RDGSBASE", "WRFSBASE",
+        "SWAPGS",
+        "CLTS",
+        "CLI",
+        "STI",
+        "CLAC",
+        "STAC",
+        "RDFSBASE",
+        "RDGSBASE",
+        "WRFSBASE",
         "WRGSBASE",
+        "MOV_FROM_CR",
+        "MOV_TO_CR",
+        "MOV_FROM_DR",
+        "MOV_TO_DR",
     ] {
         architectura::x86::programs::program_for(mnemonic)
             .expect(mnemonic)
@@ -223,10 +235,18 @@ fn related_system_state_routes_remain_explicitly_opaque() {
     }
 }
 
+/// Whether a `#GP` trap comes before `ops[index]`.
+fn privilege_trap_before(program: &SemProgram, index: usize) -> bool {
+    program.ops[..index]
+        .iter()
+        .any(|operation| matches!(operation, MicroOpRef::TrapIf { kind, .. } if kind.name == "#GP"))
+}
+
 /// The descriptor/status *store* forms read a named architectural register and
 /// write the operand — no opaque environment query, and the widths follow the
 /// encoded destination (`operand_width(0)`): a 16-bit selector zero-extended for
-/// SLDT/STR, and the low CR0 slice for SMSW.
+/// SLDT/STR, and the low CR0 slice for SMSW. The CR4.UMIP `#GP` check comes
+/// first.
 #[test]
 fn descriptor_store_reads_are_exact_dataflow() {
     for (mnemonic, cid) in [
@@ -236,46 +256,148 @@ fn descriptor_store_reads_are_exact_dataflow() {
         let program = architectura::x86::programs::program_for(mnemonic)
             .unwrap_or_else(|| panic!("missing {mnemonic} route"));
         assert!(opaque_contracts(program).is_empty(), "{mnemonic}");
+        let tail = program.ops.len() - 4;
         assert!(
             matches!(
-                program.ops,
+                &program.ops[tail..],
                 [
                     MicroOpRef::ReadReg {
-                        dst: 0,
+                        dst: selector,
                         reg: architectura_core::vm::RegRef::Named(id),
                         w: architectura_core::vm::ImmExprRef::Lit(16),
                     },
                     MicroOpRef::Zext {
-                        dst: 1,
-                        a: 0,
+                        dst: value,
+                        a,
                         w: architectura_core::vm::ImmExprRef::OperandWidth(0),
                     },
-                    MicroOpRef::WriteOp { op: 0, src: 1 },
+                    MicroOpRef::WriteOp { op: 0, src },
                     MicroOpRef::Return(_),
-                ] if id.cid == cid && id.role == architectura_core::RegisterRole::System
+                ] if id.cid == cid
+                    && id.role == architectura_core::RegisterRole::System
+                    && a == selector
+                    && src == value
             ),
             "{mnemonic} is not a zero-extended selector read: {:?}",
             program.ops
+        );
+        assert!(
+            privilege_trap_before(program, tail),
+            "{mnemonic} UMIP check"
         );
     }
 
     let smsw = architectura::x86::programs::program_for("SMSW").expect("missing SMSW route");
     assert!(opaque_contracts(smsw).is_empty());
+    let tail = smsw.ops.len() - 3;
     assert!(
         matches!(
-            smsw.ops,
+            &smsw.ops[tail..],
             [
                 MicroOpRef::ReadReg {
-                    dst: 0,
+                    dst: value,
                     reg: architectura_core::vm::RegRef::Named(id),
                     w: architectura_core::vm::ImmExprRef::OperandWidth(0),
                 },
-                MicroOpRef::WriteOp { op: 0, src: 0 },
+                MicroOpRef::WriteOp { op: 0, src },
                 MicroOpRef::Return(_),
             ] if id.cid == architectura::x86::regmap::CR_BASE
                 && id.role == architectura_core::RegisterRole::System
+                && src == value
         ),
         "SMSW is not a destination-width CR0 read: {:?}",
         smsw.ops
     );
+    assert!(privilege_trap_before(smsw, tail), "SMSW UMIP check");
+}
+
+/// Every privilege-checked route raises its `#GP` before its first
+/// architectural write or opaque boundary.
+#[test]
+fn privilege_checks_precede_every_effect() {
+    for mnemonic in [
+        "MOV_FROM_CR",
+        "MOV_TO_CR",
+        "MOV_FROM_DR",
+        "MOV_TO_DR",
+        "CLTS",
+        "LMSW",
+        "RDMSR",
+        "WRMSR",
+        "XSETBV",
+        "SGDT",
+        "SIDT",
+        "SLDT",
+        "STR",
+        "SMSW",
+        "RDTSC",
+        "RDTSCP",
+    ] {
+        let program = architectura::x86::programs::program_for(mnemonic)
+            .unwrap_or_else(|| panic!("missing {mnemonic} route"));
+        let first_effect = program
+            .ops
+            .iter()
+            .position(|operation| {
+                matches!(
+                    operation,
+                    MicroOpRef::WriteReg { .. }
+                        | MicroOpRef::WriteOp { .. }
+                        | MicroOpRef::OpaqueIntrinsic { .. }
+                        | MicroOpRef::Fence { .. }
+                        | MicroOpRef::Choice { .. }
+                )
+            })
+            .unwrap_or_else(|| panic!("{mnemonic} has no effect"));
+        assert!(
+            privilege_trap_before(program, first_effect),
+            "{mnemonic}: {:?}",
+            program.ops
+        );
+    }
+}
+
+/// MOV to a control or debug register writes the register only after the
+/// volatile unknown-fault boundary for its unmodelled reserved-bit checks and
+/// side effects; MOV from one is a plain copy with no boundary.
+#[test]
+fn system_register_loads_cross_an_opaque_boundary() {
+    for (mnemonic, identity) in [
+        ("MOV_TO_CR", "x86.mov_to_cr"),
+        ("MOV_TO_DR", "x86.mov_to_dr"),
+    ] {
+        let program = architectura::x86::programs::program_for(mnemonic)
+            .unwrap_or_else(|| panic!("missing {mnemonic} route"));
+        assert_eq!(
+            opaque_contracts(program),
+            vec![(identity.to_owned(), true, true)],
+            "{mnemonic}"
+        );
+        let boundary = program
+            .ops
+            .iter()
+            .position(|operation| matches!(operation, MicroOpRef::OpaqueIntrinsic { .. }))
+            .expect("boundary");
+        let write = program
+            .ops
+            .iter()
+            .position(|operation| matches!(operation, MicroOpRef::WriteOp { op: 0, .. }))
+            .expect("register write");
+        assert!(boundary < write, "{mnemonic}");
+    }
+    for mnemonic in ["MOV_FROM_CR", "MOV_FROM_DR"] {
+        let program = architectura::x86::programs::program_for(mnemonic)
+            .unwrap_or_else(|| panic!("missing {mnemonic} route"));
+        assert!(opaque_contracts(program).is_empty(), "{mnemonic}");
+    }
+    for mnemonic in ["MOV_FROM_DR", "MOV_TO_DR"] {
+        let program = architectura::x86::programs::program_for(mnemonic)
+            .unwrap_or_else(|| panic!("missing {mnemonic} route"));
+        assert!(
+            program.ops.iter().any(
+                |operation| matches!(operation, MicroOpRef::TrapIf { kind, .. } if kind.name == "#DB")
+            ),
+            "{mnemonic} DR7.GD check"
+        );
+    }
 }

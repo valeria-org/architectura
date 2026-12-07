@@ -82,7 +82,7 @@ fn assert_fallthrough(op: &MicroOpRef<'_>) {
 /// Identities whose contract changed after their first release, at revision 1:
 /// VMCALL and VMMCALL replaced `faults: unknown` with the architectural
 /// `#UD`/`#GP` (Intel SDM VMCALL) and `#UD` (AMD APM VMMCALL) fault sets.
-const REVISED_IDENTITIES: &[&str] = &["x86.vmcall", "x86.vmmcall"];
+const REVISED_IDENTITIES: &[&str] = &["x86.vmcall", "x86.vmmcall", "x86.vmread", "x86.vmwrite"];
 
 fn assert_opaque(
     op: &MicroOpRef<'_>,
@@ -256,24 +256,27 @@ fn virtualization_asem_reproduces_checked_in_module_and_all_routes() {
             true,
             &[][..],
         ),
+        // VMREAD/VMWRITE return their VMX status as an output and write the
+        // six status flags themselves instead of clobbering them. VMREAD
+        // writes its destination only on VMsucceed.
         (
             "VMREAD",
             "x86.vmread",
-            2,
+            17,
             &[0][..],
-            &[1][..],
+            &[1, 2][..],
             OpaqueControlBehavior::FallThrough,
-            true,
+            false,
             &[][..],
         ),
         (
             "VMWRITE",
             "x86.vmwrite",
-            2,
+            11,
             &[0, 1][..],
-            &[][..],
+            &[2][..],
             OpaqueControlBehavior::FallThrough,
-            true,
+            false,
             &[][..],
         ),
         (
@@ -427,7 +430,21 @@ fn virtualization_asem_reproduces_checked_in_module_and_all_routes() {
     assert_write_operand(&vmptrst[1], 0, 0);
     let vmread = route(&unit, "VMREAD").program.ops();
     assert_read_operand(&vmread[0], 0, 1);
-    assert_write_operand(&vmread[2], 0, 1);
+    // A VMfail leaves the destination alone: its write sits in the
+    // memory/register `static if`, selected or stored under the status.
+    assert!(
+        !vmread
+            .iter()
+            .any(|op| matches!(op, MicroOpRef::WriteOp { .. })),
+        "VMREAD has no unconditional destination write"
+    );
+    for program in [vmread, route(&unit, "VMWRITE").program.ops()] {
+        let flags = program
+            .iter()
+            .filter(|op| matches!(op, MicroOpRef::WriteFlag { .. }))
+            .count();
+        assert_eq!(flags, 6, "CF, ZF and the four cleared status flags");
+    }
     let vmwrite = route(&unit, "VMWRITE").program.ops();
     assert_read_operand(&vmwrite[0], 0, 0);
     assert_read_operand(&vmwrite[1], 1, 1);

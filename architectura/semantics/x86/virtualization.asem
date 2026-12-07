@@ -178,13 +178,17 @@ opaque intrinsic vmptrst_state {
     };
 }
 
+// VMREAD/VMWRITE report their VMX status as an opaque output instead of
+// clobbering every flag: `vmx_status_flags` turns it into the SDM's
+// VMsucceed/VMfail flag conventions. VMREAD's outputs are the field value and
+// the status, in that order; VMWRITE's is the status alone.
 opaque intrinsic vmread_state {
     identity: "x86.vmread";
-    revision: 0;
+    revision: 1;
     reason: external_environment;
     inputs: (state_selector);
-    outputs: ();
-    registers: (all_flags conservative_clobber);
+    outputs: (value unknown, value unknown);
+    registers: ();
     memory: none;
     faults: unknown;
     control: fall_through;
@@ -194,20 +198,20 @@ opaque intrinsic vmread_state {
         coverage: opaque_dataflow;
         determinism: unknown;
         choice_kinds: (none);
-        facets: (external, ordering, flags, faults);
+        facets: (external, ordering, faults);
         approximation: unknown;
         evidence: (none);
-        reasons: (opaque_primitive, missing_architectural_state, missing_flag_detail, missing_fault_detail);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
     };
 }
 
 opaque intrinsic vmwrite_state {
     identity: "x86.vmwrite";
-    revision: 0;
+    revision: 1;
     reason: external_environment;
     inputs: (value, value);
-    outputs: ();
-    registers: (all_flags conservative_clobber);
+    outputs: (value unknown);
+    registers: ();
     memory: none;
     faults: unknown;
     control: fall_through;
@@ -217,10 +221,10 @@ opaque intrinsic vmwrite_state {
         coverage: opaque_dataflow;
         determinism: unknown;
         choice_kinds: (none);
-        facets: (external, ordering, flags, faults);
+        facets: (external, ordering, faults);
         approximation: unknown;
         evidence: (none);
-        reasons: (opaque_primitive, missing_architectural_state, missing_flag_detail, missing_fault_detail);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
     };
 }
 
@@ -605,10 +609,33 @@ template stgi() {
     finish fallthrough;
 }
 
+// The SDM VMX status conventions (Vol. 3C, "Conventions"): VMsucceed clears
+// CF, PF, AF, ZF, SF and OF; VMfailInvalid sets CF and VMfailValid sets ZF,
+// clearing the other five. PF, AF, SF and OF are therefore zero in every
+// outcome. `status` bit 0 reports VMfailInvalid and bit 1 VMfailValid; the two
+// failures are exclusive, so a status naming both is VMfailInvalid.
+fragment vmx_status_flags(status: value) {
+    let vmx_status = trunc(status) : bits<2>;
+    let vmx_fail_invalid = trunc(vmx_status) : bits<1>;
+    let vmx_one = const 1 : bits<2>;
+    let vmx_valid_bits = binop lshr(vmx_status, vmx_one) : bits<2>;
+    let vmx_valid_bit = trunc(vmx_valid_bits) : bits<1>;
+    let vmx_not_invalid = unop not(vmx_fail_invalid) : bits<1>;
+    let vmx_fail_valid = binop and(vmx_valid_bit, vmx_not_invalid) : bits<1>;
+    let vmx_clear = const 0 : bits<1>;
+    write flag carry <- vmx_fail_invalid;
+    write flag zero <- vmx_fail_valid;
+    write flag parity <- vmx_clear;
+    write flag aux_carry <- vmx_clear;
+    write flag sign <- vmx_clear;
+    write flag overflow <- vmx_clear;
+}
+
 template vmxwrite() {
     let first = read operand 0 : bits<operand_width(0)>;
     let second = read operand 1 : bits<operand_width(1)>;
-    opaque () = vmwrite_state(first, second) : bits<1>;
+    opaque (status) = vmwrite_state(first, second) : bits<operand_width(0)>;
+    expand vmx_status_flags(status);
     finish fallthrough;
 }
 
@@ -626,10 +653,23 @@ template invvpid() {
     finish fallthrough;
 }
 
+// VMfailInvalid and VMfailValid leave the destination unchanged; only a
+// VMsucceed (status 0) writes the field value.
 template vmread() {
     let field = read operand 1 : bits<operand_width(1)>;
-    opaque (value) = vmread_state(field) : bits<operand_width(0)>;
-    write operand 0 <- value;
+    opaque (value, status) = vmread_state(field) : bits<operand_width(0)>;
+    let read_status = trunc(status) : bits<2>;
+    let read_no_failure = const 0 : bits<2>;
+    let read_succeeded = cmp eq(read_status, read_no_failure);
+    static if operand_is_memory(0) {
+        let read_target = effective_address operand 0;
+        store_cond(read_target, value, read_succeeded);
+    } else {
+        let read_previous = read operand 0 : bits<operand_width(0)>;
+        let read_result = select(read_succeeded, value, read_previous);
+        write operand 0 <- read_result;
+    }
+    expand vmx_status_flags(status);
     finish fallthrough;
 }
 
@@ -756,8 +796,14 @@ form VMREAD_RM32_R32 for VMREAD {
     modes(32);
     features(vmx);
     lowering system;
-    operand 0 write rm gpr : bits<32>;
+    operand 0 read_write rm gpr : bits<32>;
     operand 1 read reg gpr : bits<32>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
 }
 form VMREAD_RM64_R64 for VMREAD {
     decoder "Vmread_rm64_r64";
@@ -765,8 +811,14 @@ form VMREAD_RM64_R64 for VMREAD {
     modes(64);
     features(vmx);
     lowering system;
-    operand 0 write rm gpr : bits<64>;
+    operand 0 read_write rm gpr : bits<64>;
     operand 1 read reg gpr : bits<64>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
 }
 form VMWRITE_R32_RM32 for VMWRITE {
     decoder "Vmwrite_r32_rm32";
@@ -779,6 +831,12 @@ form VMWRITE_R32_RM32 for VMWRITE {
     lowering system;
     operand 0 read reg gpr : bits<32>;
     operand 1 read rm gpr : bits<32>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
 }
 form VMWRITE_R64_RM64 for VMWRITE {
     decoder "Vmwrite_r64_rm64";
@@ -788,6 +846,12 @@ form VMWRITE_R64_RM64 for VMWRITE {
     lowering system;
     operand 0 read reg gpr : bits<64>;
     operand 1 read rm gpr : bits<64>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
 }
 form INVEPT_R32_M128 for INVEPT {
     decoder "Invept_r32_m128";

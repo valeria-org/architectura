@@ -189,6 +189,8 @@ mod x86_packed_conversions;
 mod x86_pause;
 #[path = "x86_pmovmskb.rs"]
 mod x86_pmovmskb;
+#[path = "x86_privileged_exceptions.rs"]
+mod x86_privileged_exceptions;
 #[path = "x86_rao_sse4a.rs"]
 mod x86_rao_sse4a;
 #[path = "x86_scalar_alu.rs"]
