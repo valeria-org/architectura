@@ -17,7 +17,9 @@ use architectura_core::{
     NoState, RegisterDesc, ResourceLimits, SemanticControl, TrapPayload,
 };
 
-const SOURCE: &str = include_str!("../../architectura/semantics/arm64/system_barriers.asem");
+#[path = "support/system_barriers.rs"]
+mod system_barriers;
+
 const IMMEDIATES: [u32; 8] = [0, 1, 0xff, 0x100, 0x1234, 0x8000, 0xfffe, 0xffff];
 
 fn decoded(immediate: u32) -> FarmInsn {
@@ -116,8 +118,7 @@ fn ignored_udf_immediates_preserve_all_modeled_state_through_live_authored_and_r
     // The source arena is kept for this test's lifetime so its borrowed program
     // can use the static VM entry point; no product allocation is leaked.
     let unit = Box::leak(Box::new(
-        architectura_lang::compile("system_barriers.asem", SOURCE)
-            .unwrap_or_else(|d| panic!("{}", d.render())),
+        system_barriers::compile(),
     ));
     let authored = unit
         .programs
@@ -187,8 +188,7 @@ fn ignored_udf_immediates_preserve_all_modeled_state_through_live_authored_and_r
 
 #[test]
 fn udf_portable_package_keeps_the_payload_free_undefined_terminal() {
-    let unit = architectura_lang::compile("system_barriers.asem", SOURCE)
-        .unwrap_or_else(|d| panic!("{}", d.render()));
+    let unit = system_barriers::compile();
     let package = architectura_lang::package::build_package(&unit);
     let wire = architectura_lang::package::encode(&package);
     let loaded =
@@ -212,7 +212,7 @@ fn udf_portable_package_keeps_the_payload_free_undefined_terminal() {
             .unwrap();
         udf.verify_for_insn(&insn, entry).unwrap();
     }
-    let rust = architectura_lang::compile_to_rust("system_barriers.asem", SOURCE).unwrap();
+    let rust = architectura_lang::emit::render_module("system_barriers.asem", &unit).unwrap();
     assert!(rust.contains("aarch64.undefined_instruction"));
     assert!(rust.contains("FaultTrigger::Undefined"));
 }

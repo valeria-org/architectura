@@ -127,9 +127,17 @@ impl FloatingPointEnvironment for OverlapEnvironment {
 impl OpaqueEnvironment for OverlapEnvironment {
     fn invoke_opaque(
         &mut self,
-        _: OpaqueInvocation<'_>,
+        invocation: OpaqueInvocation<'_>,
     ) -> Result<Vec<BitVector>, EnvironmentError> {
-        panic!("integer transfer has no opaque operation")
+        assert_eq!(
+            invocation.descriptor.identity.name,
+            "aarch64.memory.address"
+        );
+        let result = self.state.invoke_opaque_with_effects(invocation)?;
+        match result.fault {
+            Some(fault) => Err(fault),
+            None => Ok(result.outputs),
+        }
     }
 }
 
