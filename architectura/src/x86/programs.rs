@@ -4707,15 +4707,6 @@ mod vm_tests {
             rec.actions.iter().any(|a| matches!(a, SemanticAction::WriteReg { reg, .. } if reg.id.cid == regmap::VEC_BASE + 1)),
             "gather zeroes the mask register"
         );
-        assert_eq!(
-            rec.actions
-                .iter()
-                .filter(|action| matches!(action, SemanticAction::Commit))
-                .count(),
-            8,
-            "each completed lane is an architectural checkpoint"
-        );
-
         let loads: Vec<_> = rec
             .actions
             .iter()
@@ -4724,6 +4715,16 @@ mod vm_tests {
                 matches!(action, SemanticAction::LoadCond { .. }).then_some(index)
             })
             .collect();
+        // A VEX gather publishes its initial restart mask before any lane can fault.
+        let mut commits = rec.actions.iter().enumerate().filter_map(|(i, action)| {
+            matches!(action, SemanticAction::Commit).then_some(i)
+        });
+        let initial_commit = commits.next().expect("initial restart-mask checkpoint");
+        assert!(initial_commit < loads[0]);
+        assert!(rec.actions[..initial_commit].iter().any(|action| {
+            matches!(action, SemanticAction::WriteRegCond { reg, .. } if reg.id.cid == regmap::VEC_BASE + 1)
+        }));
+        assert_eq!(commits.count(), loads.len(), "one checkpoint per lane");
         for (lane, &load) in loads.iter().enumerate() {
             let next_load = loads.get(lane + 1).copied().unwrap_or(rec.actions.len());
             let destination_write = rec.actions[load + 1..next_load]

@@ -235,14 +235,14 @@ fn header_constants_and_record_layouts_match_the_rust_abi() {
         mismatches.join("\n")
     );
 
-    // And nothing in the header that Rust does not define.
+    // Every object-like constant in the C header has a Rust definition.
     let header = std::fs::read_to_string(manifest_path("include/archsem.h")).unwrap();
     let known: Vec<_> = abi::CONSTANTS.iter().map(|(name, _)| *name).collect();
     let stale: Vec<_> = header
         .lines()
         .filter_map(|line| line.strip_prefix("#define ARCHSEM_"))
         .map(|rest| rest.split_whitespace().next().unwrap())
-        .filter(|name| *name != "H" && !known.contains(name))
+        .filter(|name| !name.contains('(') && *name != "H" && !known.contains(name))
         .collect();
     assert!(
         stale.is_empty(),

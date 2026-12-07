@@ -8758,8 +8758,7 @@ mod tests {
         assert_eq!(run(false), [false, false]);
     }
 
-    /// With a saturation allowance, a finished path's registers are also searched by equality
-    /// saturation, which finds what simplification does not: `a * (b + 1) - a * b` is `a`.
+    /// The output-boundary saturation pass can reduce `a * (b + 1) - a * b` to `a`.
     #[test]
     fn reported_registers_are_searched_when_the_search_has_an_allowance() {
         let eax = architectura_core::RegisterDesc::physical(
@@ -8786,6 +8785,8 @@ mod tests {
                 build_symbolic_program(&complete([block]), &crate::x86::X86_MANIFEST).unwrap();
             let config = ExecutionConfig {
                 simplification: crate::symex::SimplificationBudgets {
+                    // The ordinary simplifier can also perform this cancellation.
+                    max_work_per_expression: 0,
                     max_saturation_work_per_expression,
                     ..crate::symex::SimplificationBudgets::default()
                 },

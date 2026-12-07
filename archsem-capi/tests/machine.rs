@@ -1930,12 +1930,11 @@ fn aarch64_limited_order_memory_preserves_contract_and_stops_without_region_mode
                     .to_str()
                     .unwrap();
                 assert!(
-                    detail.contains(if !load {
-                        "ReleaseLimitedRegion"
-                    } else if rd == 31 {
-                        "RelaxedLimitedRegion"
-                    } else {
+                    // LDLAR sets the access descriptor's acquire bit for every Rt.
+                    detail.contains(if load {
                         "AcquireLimitedRegion"
+                    } else {
+                        "ReleaseLimitedRegion"
                     }),
                     "{detail}"
                 );
@@ -2654,6 +2653,27 @@ fn aarch64_rcpc_memory_executes_integer_fp_and_post_index_forms() {
             }
         }
     }
+    let simd_machine = || {
+        let machine = Machine::new(abi::ARCH_AARCH64, 0);
+        // The guest handles ordered-SIMD preparation and fixed-width vector writes.
+        let features = (1 << 42) | (1 << 52); // FEAT_LRCPC3 and AdvSIMD
+        let permissions = 1 << 2; // SIMD access
+        unsafe {
+            archsem_machine_set_opaque_handler(machine.raw, None, ptr::null_mut());
+            assert_eq!(
+                archsem_machine_bind_arm64(
+                    machine.raw,
+                    128,
+                    128,
+                    features,
+                    permissions,
+                    ptr::null_mut()
+                ),
+                abi::STATUS_OK
+            );
+        }
+        machine
+    };
     for (size, width, opc_load, opc_store) in [
         (0, 8, 1, 0),
         (1, 16, 1, 0),
@@ -2663,7 +2683,7 @@ fn aarch64_rcpc_memory_executes_integer_fp_and_post_index_forms() {
     ] {
         for load in [false, true] {
             for data in [0, 31] {
-                let machine = Machine::new(abi::ARCH_AARCH64, 0);
+                let machine = simd_machine();
                 machine.set("sp", 0x4000);
                 let name = CString::new(format!("q{data}")).unwrap();
                 let initial = [u64::MAX; 2];
@@ -2681,9 +2701,30 @@ fn aarch64_rcpc_memory_executes_integer_fp_and_post_index_forms() {
                 );
                 let count = width / 8;
                 let data_bytes = (0..16).map(|i| (i * 29 + 0x81) as u8).collect::<Vec<_>>();
-                machine.write(0x3fff, &data_bytes[..count]);
                 let opc = if load { opc_load } else { opc_store };
-                let word = 0x1d00_0800_u32 | size << 30 | opc << 22 | 511 << 12 | 31 << 5 | data;
+                let instruction = |offset: i32| {
+                    0x1d00_0800_u32
+                        | size << 30
+                        | opc << 22
+                        | ((offset as u32 & 511) << 12)
+                        | 31 << 5
+                        | data
+                };
+                if count > 1 {
+                    // In the flat baseline profile an access spanning this boundary faults.
+                    machine.write(0x3fff, &data_bytes[..count]);
+                    machine.load(0x1000, &instruction(-1).to_le_bytes());
+                    let fault = machine.step();
+                    assert_eq!(fault.exit, abi::EXIT_FAULT, "{fault:?}");
+                    assert!(
+                        fault.detail.contains("aarch64.ordered_simd.alignment"),
+                        "{fault:?}"
+                    );
+                    assert_eq!(machine.get_wide(&format!("q{data}")).unwrap(), initial);
+                    assert_eq!(machine.read(0x3fff, count), data_bytes[..count]);
+                }
+                machine.write(0x3ff0, &data_bytes[..count]);
+                let word = instruction(-16);
                 machine.load(0x1000, &word.to_le_bytes());
                 let outcome = machine.step();
                 assert_eq!(outcome.exit, abi::EXIT_NEXT, "{word:08x}: {outcome:?}");
@@ -2697,7 +2738,7 @@ fn aarch64_rcpc_memory_executes_integer_fp_and_post_index_forms() {
                         vec![value as u64, (value >> 64) as u64]
                     );
                 } else {
-                    assert_eq!(machine.read(0x3fff, count), vec![0xff; count]);
+                    assert_eq!(machine.read(0x3ff0, count), vec![0xff; count]);
                 }
             }
         }
@@ -2724,7 +2765,7 @@ fn aarch64_rcpc_memory_executes_integer_fp_and_post_index_forms() {
             assert_eq!(machine.get("x0"), if data == 0 { value } else { u64::MAX });
         }
     }
-    let machine = Machine::new(abi::ARCH_AARCH64, 0);
+    let machine = simd_machine();
     machine.set("x5", 0x4000);
     machine.load(0x1000, &0x38bf_c0bf_u32.to_le_bytes()); // LDAPRB WZR, [X5]
     assert_eq!(machine.step().exit, abi::EXIT_UNMAPPED);
@@ -3720,13 +3761,29 @@ fn x86_undefined_bit_test_shift_and_rotate_flags_are_choices() {
     // shr ax, 16: likewise for the 16-bit form (bit 15 set).
     let shr = run(&[0x66, 0xc1, 0xe8, 0x10], &|m| m.set("rax", 0x8000), "cf");
     assert_eq!(shr, [0, 1]);
-    // rcl al, 9: a masked count of 9 rotates by 0 modulo 9, but OF is still
-    // undefined rather than left unchanged.
-    let rcl = run(&[0xc0, 0xd0, 0x09], &|m| m.set("rax", 0x81), "of");
+    // A nonzero multi-bit rotate has an unspecified OF.
+    let rcl = run(&[0xc0, 0xd0, 2], &|m| m.set("rax", 0x81), "of");
     assert_eq!(rcl, [0, 1]);
-    // rcr ax, 17
-    let rcr = run(&[0x66, 0xc1, 0xd8, 0x11], &|m| m.set("rax", 0x8001), "of");
-    assert_eq!(rcr, [0, 1]);
+}
+
+#[test]
+fn x86_effective_zero_carry_rotates_preserve_the_operand_and_flags() {
+    // RCL AL,9 and RCR AX,17 rotate the carry and operand by one full turn.
+    for code in [&[0xc0, 0xd0, 9][..], &[0x66, 0xc1, 0xd8, 17]] {
+        for cf in [0, 1] {
+            for of in [0, 1] {
+                let mut log = Vec::new();
+                let machine = known_machine(abi::ARCH_X86_64, false, &mut log);
+                machine.set("rax", 0x5a5a_8001);
+                machine.set("cf", cf);
+                machine.set("of", of);
+                machine.load(0x1000, code);
+                assert_eq!(machine.step().exit, abi::EXIT_NEXT);
+                assert_eq!(machine.get("rax"), 0x5a5a_8001);
+                assert_eq!((machine.get("cf"), machine.get("of")), (cf, of));
+            }
+        }
+    }
 }
 
 /// BSF/BSR with a zero source leave the destination's operand-size bits
@@ -3864,6 +3921,7 @@ fn x86_comiss_reads_a_denormal_as_zero_under_daz() {
                     ptr::null_mut(),
                 )
             };
+            machine.set("cr4:64", 1 << 10); // CR4.OSXMMEXCPT
             set_vector(&machine, "xmm0", &[0x0000_0001, 0]);
             set_vector(&machine, "xmm1", &[0, 0]);
             machine.set("mxcsr", mxcsr);
@@ -4069,13 +4127,12 @@ fn x86_minps_selects_flushed_denormal_lanes_under_daz() {
     }
 }
 
-/// MXCSR.DAZ applies to CVTTPS2DQ's source although the conversion names no
-/// rounding control: denormal lanes read as zero (no DE); without DAZ they
-/// truncate to zero inexactly and raise DE.
+/// CVTTPS2DQ can report invalid and precision. The fractional normal lanes
+/// raise precision with either DAZ setting. Subnormal inputs never raise DE.
 #[test]
 fn x86_cvttps2dq_flushes_denormal_lanes_under_daz() {
     // cvttps2dq xmm0, xmm1; xmm1 = [+denormal, -denormal, 1.5, 2.5]
-    for (mxcsr, mxcsr_after) in [(0x1fc0, 0x1fe0), (0x1f80, 0x1fa2)] {
+    for (mxcsr, mxcsr_after) in [(0x1fc0, 0x1fe0), (0x1f80, 0x1fa0)] {
         let machine = Machine::new(abi::ARCH_X86_64, 0);
         unsafe {
             archsem_machine_set_fp_handler(
@@ -4090,6 +4147,7 @@ fn x86_cvttps2dq_flushes_denormal_lanes_under_daz() {
             &[0x8000_0001_0000_0001, 0x4020_0000_3fc0_0000],
         );
         machine.set("mxcsr", mxcsr);
+        machine.set("cr4:64", 1 << 10); // CR4.OSXMMEXCPT
         machine.load(0x1000, &[0xf3, 0x0f, 0x5b, 0xc1]);
         let outcome = machine.step();
         assert_eq!(

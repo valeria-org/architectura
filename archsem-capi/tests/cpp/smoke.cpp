@@ -688,7 +688,7 @@ void register_file() {
 
     archsem::RegisterFile arm(archsem::Arch::AArch64);
     CHECK(arm.parent(*arm.find(std::string("w0"))).name() == "x0");
-    CHECK(arm.parent(*arm.find(std::string("s1"))).name() == "q1");
+    CHECK(arm.parent(*arm.find(std::string("s1"))).name() == "z1");
     CHECK(arm.stack_pointer()->name() == "sp");
     CHECK(arm.find(std::string("x30"))->is_link_register());
     CHECK(arm.find(std::string("n"))->flag() == archsem::CpuFlag::Sign);
@@ -768,8 +768,14 @@ void typed_details() {
     CHECK(found);
     // rdtsc
     archsem::Fragment rdtsc = x86.lift({0x0f, 0x31}, 0x1000);
-    CHECK(rdtsc.choice(0) && rdtsc.choice(0)->kind() == archsem::ChoiceKind::Environment);
-    CHECK(rdtsc.choice(0)->domain() == archsem::ChoiceDomain::Any && !rdtsc.choice(0)->correlation());
+    std::size_t choices = 0;
+    for (std::size_t i = 0; i < rdtsc.nodes().size(); ++i)
+        if (auto choice = rdtsc.choice(i)) {
+            ++choices;
+            CHECK(choice->kind() == archsem::ChoiceKind::Environment);
+            CHECK(choice->domain() == archsem::ChoiceDomain::Any && !choice->correlation());
+        }
+    CHECK(choices == 1);
 }
 
 void canonical_cfg() {

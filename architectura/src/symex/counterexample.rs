@@ -1835,7 +1835,7 @@ fn reverse_events(
     Ok(current.into_iter().collect())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "x86-semantics"))]
 mod tests {
     use super::*;
 
