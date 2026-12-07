@@ -4476,7 +4476,11 @@ mod tests {
                 // MCOMMIT, RDPRU, LWPINS and LWPVAL drop the flags clobber
                 // their PDFs deny. Totals: 1,396 faithful, 541 opaque over
                 // 1,937 rows.
-                "2e8827a512568622",
+                // The SIMD audit implements 42 previously opaque FP routes. Four
+                // distinct control/debug-register move rows replace generic MOV:
+                // the reads are faithful and the writes have guest side effects.
+                // SLDT, SMSW, STR, VMREAD and VMWRITE also refine their fidelity.
+                "1ef9a768fe8980e7",
                 // The same three rows through the decoder mapping: their nine
                 // `Sldt_*` / `Str_*` / `Smsw_*` encodings relabel opaque ->
                 // faithful. No decoder identity moved. (Prior accepted diffs:
@@ -4608,7 +4612,10 @@ mod tests {
                 // Then the Asem cutover, which removes the always-`None`
                 // native admission fields from every form contract. No
                 // encoding changes route, label or disposition.
-                "e34518ff2ecd0fa7",
+                // The same 4,936 decoder keys remain. Eight MOV encodings
+                // select the new system-register rows and 80 AVX-512 encodings
+                // acquire the implemented FP contracts.
+                "dcc9713ea6aa13fd",
                 // The semantics-audit fix waves, on top of the earlier IR-form
                 // audit. Wave one corrected semantic bodies (HADD/HSUB lane
                 // pairing, x86 MIN/MAX select form, 64-bit packed-shift
@@ -4874,13 +4881,15 @@ mod tests {
                 // a trunc/zext instead of an upper-lane loop the verifier could
                 // not bound on vm64y/vm64z forms, and the CVTT*2SI/USI routes,
                 // which now always truncate instead of rounding by EVEX.b).
-                "b19d2b4ed0c958fb",
+                // The register moves and revised SIMD, x87 and system programs
+                // change executable definitions while preserving all 5,542 keys.
+                "8cd822e37ab6a0b2",
             ),
             (
                 "arm64",
                 1_730,
                 3_010,
-                11_359,
+                11_361,
                 // #47: exact Code/shape routes for scalable and optional public
                 // extensions. The original 388 row indices remain stable.
                 // 1,482 rows: 396 faithful, 1,071 partial, 12 opaque, 3 absent.
@@ -4926,9 +4935,14 @@ mod tests {
                 // Add encoding witnesses for the corrected PACM and SME forms,
                 // declare the execution hints, and resolve LSCP pair accesses.
                 // Two DC ZVA witnesses retain its completed byte-store prefix.
-                "5363b42442f972ac",
-                "789f5c9a82d4a4e4",
-                "c0011455a8e14018",
+                // Re-exporting the published census (2d160918) gives all 1,506
+                // current row labels and the same 3,010 encoding identities.
+                // The new SVE COMPACT witnesses add two semantic records. Only
+                // COMPACT and PRFM change representative operand contracts or
+                // form ordinals. All earlier representative keys remain present.
+                "378b8055cd4d5912",
+                "326de242fc3cb16d",
+                "7402eb12580eb6d2",
             ),
         ];
         for (
