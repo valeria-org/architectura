@@ -498,6 +498,21 @@ pub unsafe extern "C" fn archsem_fragment_get_info(
     unsafe { fragment.as_ref() }.map_or(ptr::null(), |fragment| fragment.info())
 }
 
+/// The fixed-width native FP operation of the source instruction, if present.
+///
+/// # Safety
+///
+/// `fragment` must be null or live. The returned pointer is borrowed from it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn archsem_fragment_aarch64_native_fp(
+    fragment: *const FragmentView,
+) -> *const abi::Aarch64NativeFp {
+    // SAFETY: guaranteed by the caller.
+    unsafe { fragment.as_ref() }
+        .and_then(|f| f.native_fp.as_ref())
+        .map_or(ptr::null(), ptr::from_ref)
+}
+
 /// The fragment's nodes in program order.
 ///
 /// # Safety

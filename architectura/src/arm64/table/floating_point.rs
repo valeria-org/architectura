@@ -1,4 +1,5 @@
 use super::*;
+use crate::arm64::native_fp::Operation as Fp;
 
 pub(super) const RECIPROCAL_ENTRIES: &[SemEntry] = &[
     SemEntry::native("FRECPX"),
@@ -17,8 +18,8 @@ pub(super) const BASE_ENTRIES: &[SemEntry] = &[
     SemEntry::native("FSUB"),
     SemEntry::native("FMUL"),
     SemEntry::native("FDIV"),
-    SemEntry::native("FMIN"),
-    SemEntry::native("FMAX"),
+    Fp::Fmin.entry(),
+    Fp::Fmax.entry(),
     SemEntry::native("FNEG"),
     SemEntry::native("FABS"),
     SemEntry::native("FSQRT"),
@@ -27,22 +28,22 @@ pub(super) const BASE_ENTRIES: &[SemEntry] = &[
     SemEntry::native("FNMADD"),
     SemEntry::native("FNMSUB"),
     SemEntry::native("FCVT"),
-    SemEntry::native("FRINTN"),
+    Fp::Frintn.entry(),
     SemEntry::native("SCVTF"),
     SemEntry::native("UCVTF"),
     SemEntry::native("FCVTZS"),
     SemEntry::native("FCVTZU"),
-    SemEntry::native("FCMP"),
-    SemEntry::native("FCMPE"),
+    Fp::Fcmp.entry(),
+    Fp::Fcmpe.entry(),
     SemEntry::sem("FCSEL", Pattern::CondSelect, OpKind::None, F::None),
 ];
 
 pub(super) const SCALAR_EXTENSION_ENTRIES: &[SemEntry] = &[
     // Appended to retain the numeric identity of every existing table row.
     SemEntry::native("FMOV"),
-    SemEntry::native("FRINTA"),
-    SemEntry::native("FRINTI"),
-    SemEntry::native("FRINTX"),
+    Fp::Frinta.entry(),
+    Fp::Frinti.entry(),
+    Fp::Frintx.entry(),
     SemEntry::native("FRINT32X"),
     SemEntry::native("FRINT32Z"),
     SemEntry::native("FRINT64X"),
@@ -55,9 +56,9 @@ pub(super) const SCALAR_EXTENSION_ENTRIES: &[SemEntry] = &[
     SemEntry::native("FCVTMU"),
     SemEntry::native("FCVTPS"),
     SemEntry::native("FCVTPU"),
-    SemEntry::native("FCCMP"),
-    SemEntry::native("FCCMPE"),
-    SemEntry::native("FJCVTZS"),
+    Fp::Fccmp.entry(),
+    Fp::Fccmpe.entry(),
+    Fp::Fjcvtzs.entry(),
 ];
 
 pub(super) const SIMD_EXTENSION_ENTRIES: &[SemEntry] = &[

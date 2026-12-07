@@ -75,6 +75,17 @@ impl Drop for Lifter {
 struct Fragment(*mut FragmentView);
 
 impl Fragment {
+    fn assert_native_fp(&self, word: u32, name: &str, bits: u16, lanes: u16) -> u32 {
+        let fp = unsafe { archsem_fragment_aarch64_native_fp(self.0).as_ref() }
+            .unwrap_or_else(|| panic!("missing native identity for {name} ({word:#010x})"));
+        assert_eq!(unsafe { text(fp.operation) }, name.to_ascii_uppercase());
+        assert_eq!(
+            (fp.encoding, fp.element_bits, fp.lanes),
+            (word, bits, lanes)
+        );
+        fp.fpcr_mask
+    }
+
     fn nodes(&self) -> &[abi::Node] {
         let mut count = 0;
         let nodes = unsafe { archsem_fragment_nodes(self.0, &mut count) };
@@ -1148,6 +1159,17 @@ fn arm64_reciprocal_fma_has_typed_inputs_and_rounding_metadata() {
 }
 
 #[test]
+fn native_fp_identity_is_scoped_to_the_fixed_width_reference_forms() {
+    assert!(unsafe { archsem_fragment_aarch64_native_fp(ptr::null()) }.is_null());
+    let lifter = Lifter::new(abi::ARCH_AARCH64, 0);
+    // SVE FRINTN with a shared mnemonic, scalar FRINT32X, and scalar FADD.
+    for word in [0x6580_a020u32, 0x1e28_c020, 0x1e22_2820] {
+        let fragment = lifter.lift(&word.to_le_bytes(), 0x1000).unwrap();
+        assert!(unsafe { archsem_fragment_aarch64_native_fp(fragment.0) }.is_null());
+    }
+}
+
+#[test]
 fn arm64_scalar_comparisons_have_integer_flags_and_ordered_four_argument_effects() {
     let lifter = Lifter::new(abi::ARCH_AARCH64, 0);
     for bits in [16, 32, 64] {
@@ -1166,6 +1188,9 @@ fn arm64_scalar_comparisons_have_integer_flags_and_ordered_four_argument_effects
         ] {
             let fragment = lifter.lift(&(base | width).to_le_bytes(), 0x1000).unwrap();
             let nodes = fragment.nodes();
+            let name = marker.split('.').nth(1).unwrap();
+            let mask = fragment.assert_native_fp(base | width, name, bits, 1);
+            assert_eq!(mask, if bits == 16 { 0x0008_0100 } else { 0x0100_8103 });
             let intrinsics: Vec<_> = nodes
                 .iter()
                 .filter(|n| n.kind == abi::NODE_INTRINSIC)
@@ -1212,6 +1237,8 @@ fn arm64_fjcvtzs_exposes_modular_value_flags_and_an_ordered_guest_boundary() {
             let word = 0x1e7e0000 | (n << 5) | d;
             let fragment = lifter.lift(&word.to_le_bytes(), 0x1000).unwrap();
             let nodes = fragment.nodes();
+            let mask = fragment.assert_native_fp(word, "FJCVTZS", 64, 1);
+            assert_eq!(mask, 0x0100_9103);
             let intrinsics: Vec<_> = nodes
                 .iter()
                 .filter(|n| n.kind == abi::NODE_INTRINSIC)
@@ -1336,18 +1363,27 @@ fn arm64_frint_forms_expose_integer_values_ordered_traces_and_sticky_writes() {
         (0x1e27c000, 0x2ea19800, "aarch64.frinti.effects"),
         (0x1e274000, 0x2e219800, "aarch64.frintx.exact.effects"),
     ] {
-        for word in [
-            scalar,
-            scalar | (3 << 22),
-            scalar | (1 << 22),
-            vector,
-            vector | (1 << 30),
-            vector | (1 << 30) | (1 << 22),
-            vector | 0x580000,
-            vector | 0x580000 | (1 << 30),
+        for (word, bits, lanes) in [
+            (scalar, 32, 1),
+            (scalar | (3 << 22), 16, 1),
+            (scalar | (1 << 22), 64, 1),
+            (vector, 32, 2),
+            (vector | (1 << 30), 32, 4),
+            (vector | (1 << 30) | (1 << 22), 64, 2),
+            (vector | 0x580000, 16, 4),
+            (vector | 0x580000 | (1 << 30), 16, 8),
         ] {
             let fragment = lifter.lift(&(word | 0x20).to_le_bytes(), 0x1000).unwrap();
             let nodes = fragment.nodes();
+            let name = marker.split('.').nth(1).unwrap();
+            let mask = fragment.assert_native_fp(word | 0x20, name, bits, lanes);
+            let mode = match name {
+                "frinti" => 0x00c0_0000,
+                "frintx" => 0x00c0_1000,
+                _ => 0,
+            };
+            let format = if bits == 16 { 0x0208_0102 } else { 0x0300_8103 };
+            assert_eq!(mask, format | mode | if lanes == 1 { 4 } else { 0 });
             let intrinsics: Vec<_> = nodes
                 .iter()
                 .filter(|n| {
@@ -1400,9 +1436,12 @@ fn arm64_fp_mask_comparisons_expose_all_shapes_ordered_traces_and_parent_writes(
     let names = [
         "fcmeq", "fcmgt", "fcmge", "fcmlt", "fcmle", "facge", "facgt",
     ];
-    for &(kind, _, _, _, word) in forms::all() {
+    for &(kind, bits, lanes, zero, word) in forms::all() {
         let fragment = lifter.lift(&word.to_le_bytes(), 0x1000).unwrap();
         let nodes = fragment.nodes();
+        let mask = fragment.assert_native_fp(word, names[kind], bits, lanes.unwrap_or(1));
+        let format = if bits == 16 { 0x0008_0100 } else { 0x0100_8103 };
+        assert_eq!(mask, format | if lanes.is_none() && !zero { 4 } else { 0 });
         let intrinsics: Vec<_> = nodes
             .iter()
             .filter(|n| {
@@ -1509,6 +1548,10 @@ fn arm64_fp_minmax_exposes_integer_results_sme_underflow_queries_and_ordered_tra
     for &(kind, bits, lanes, _, word) in forms::all() {
         let fragment = lifter.lift(&word.to_le_bytes(), 0x1000).unwrap();
         let nodes = fragment.nodes();
+        let mask = fragment.assert_native_fp(word, names[kind], bits, lanes.unwrap_or(1));
+        let format = if bits == 16 { 0x0208_0902 } else { 0x0300_8903 };
+        let inexact = if bits != 16 && kind >= 2 { 1 << 12 } else { 0 };
+        assert_eq!(mask, format | inexact | if lanes.is_none() { 4 } else { 0 });
         let queries: Vec<_> = nodes
             .iter()
             .filter(|n| {
@@ -1579,6 +1622,14 @@ fn arm64_fp_minmax_reduce_exposes_integer_results_sme_underflow_queries_and_orde
     for &(kind, bits, lanes, scalar, word) in forms::all() {
         let fragment = lifter.lift(&word.to_le_bytes(), 0x1000).unwrap();
         let nodes = fragment.nodes();
+        let mask = fragment.assert_native_fp(word, names[kind], bits, lanes);
+        let format = if bits == 16 { 0x0208_0902 } else { 0x0300_8903 };
+        let inexact = if bits != 16 && names[kind].contains("nm") {
+            1 << 12
+        } else {
+            0
+        };
+        assert_eq!(mask, format | inexact);
         let queries: Vec<_> = nodes
             .iter()
             .filter(|n| {

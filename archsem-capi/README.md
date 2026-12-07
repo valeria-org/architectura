@@ -111,6 +111,12 @@ With `ARCHSEM_BUILD_EXAMPLES`, CMake builds them and registers them with `ctest`
 
 - **Values** are fragment-local SSA ids; `archsem_fragment_value_bits` gives their
   widths. [`archsem.h`](include/archsem.h) documents each node kind's input order.
+- **Native AArch64 FP lowering** can use `archsem_fragment_aarch64_native_fp`
+  (C++ `fragment.aarch64_native_fp()`) for fixed-width FRINT, FJCVTZS, min/max
+  and compare forms. It returns the mnemonic, encoding, input shape and FPCR
+  dependency mask. A backend with equivalent guest FP controls can emit the
+  complete instruction once, including its cumulative FPSR update and ordered
+  traps. The fragment provides the executable reference for other backends.
 - **Guarded register writes** use `ARCHSEM_NODE_WRITE_REG_COND` (31), with inputs
   `[value, one-bit predicate]` and the usual register/write-policy fields. A false
   predicate performs no write, including parent clearing. Existing node numbers

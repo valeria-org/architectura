@@ -1475,6 +1475,10 @@ public:
     std::string_view profiles() const {
         return detail::view(archsem_fragment_get_info(raw_)->profiles);
     }
+    // Borrowed native FP identity of the source instruction, when available.
+    const archsem_aarch64_native_fp *aarch64_native_fp() const {
+        return archsem_fragment_aarch64_native_fp(raw_);
+    }
     // The semantic program (micro-op listing) the row runs, or empty.
     std::string_view semantics() const { return detail::view(archsem_fragment_semantics(raw_)); }
 

@@ -82,6 +82,7 @@ pub struct FragmentView {
     program: Option<&'static architectura_core::SemProgram>,
     semantics: OnceLock<CString>,
     info: abi::FragmentInfo,
+    pub(crate) native_fp: Option<abi::Aarch64NativeFp>,
     nodes: Box<[abi::Node]>,
     control: abi::Control,
     // Backing storage for the pointers above.
@@ -146,6 +147,15 @@ impl FragmentView {
             fidelity: strings.intern(meta.map_or("", |meta| meta.fidelity.as_str())),
             profiles: strings.intern(meta.map_or("", |meta| meta.profiles.as_str())),
         };
+        let native_fp = meta
+            .and_then(|m| m.native_fp)
+            .map(|fp| abi::Aarch64NativeFp {
+                operation: strings.intern(fp.operation.mnemonic()),
+                encoding: fp.encoding,
+                fpcr_mask: fp.fpcr_mask,
+                element_bits: fp.element_bits,
+                lanes: fp.lanes,
+            });
         let program = meta.and_then(|meta| meta.program);
 
         let nodes = fragment
@@ -169,6 +179,7 @@ impl FragmentView {
             program,
             semantics: OnceLock::new(),
             info,
+            native_fp,
             nodes,
             control,
             _ids: ids,

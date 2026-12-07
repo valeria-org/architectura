@@ -44,6 +44,7 @@ mod lse_pair;
 pub mod manifest;
 mod memory_pair_extra;
 pub mod mops;
+pub mod native_fp;
 mod mte_memory;
 pub(crate) mod ordinary_memory;
 pub mod ordering;

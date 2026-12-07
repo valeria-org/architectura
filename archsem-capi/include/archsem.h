@@ -44,7 +44,7 @@ extern "C" {
 /* Bumped by every compatible revision of the ABI: new functions, constants,
  * and fields appended to options records. Revision 1 added optimization
  * options (archsem_optimize_options). */
-#define ARCHSEM_ABI_MINOR_VERSION 10u
+#define ARCHSEM_ABI_MINOR_VERSION 11u
 #define ARCHSEM_NO_SOURCE_LINE UINT32_MAX
 
 /* The ABI revision the loaded library implements. Compare it against
@@ -743,6 +743,18 @@ typedef struct archsem_fragment archsem_fragment;
 #define ARCHSEM_COVERAGE_UNSUPPORTED 5u
 #define ARCHSEM_COVERAGE_UNKNOWN 6u
 
+/* A whole fixed-width AArch64 FP instruction with cumulative FPSR and ordered
+ * exceptions. Use native lowering when the target supplies the guest's FPCR,
+ * FEAT_AFP and streaming-mode semantics, register writes and trap behavior.
+ * The semantic program supplies the reference implementation. */
+typedef struct archsem_aarch64_native_fp {
+    const char *operation; /* Canonical AArch64 mnemonic. */
+    uint32_t encoding;     /* Original instruction word, including its operands. */
+    uint32_t fpcr_mask;    /* Possible value, FPSR and trap dependencies. */
+    uint16_t element_bits; /* Floating-point input element width. */
+    uint16_t lanes;        /* Elements per input register. */
+} archsem_aarch64_native_fp;
+
 typedef struct archsem_fragment_info {
     uint64_t address;
     uint32_t length; /* decoded length in bytes; 0 when unknown */
@@ -775,6 +787,8 @@ archsem_status archsem_lift_instruction(const archsem_lifter *lifter, const uint
 void archsem_fragment_free(archsem_fragment *fragment);
 
 const archsem_fragment_info *archsem_fragment_get_info(const archsem_fragment *fragment);
+/* Borrowed source-instruction identity, or NULL for forms without this contract. */
+const archsem_aarch64_native_fp *archsem_fragment_aarch64_native_fp(const archsem_fragment *fragment);
 /* Nodes in program order. */
 const archsem_node *archsem_fragment_nodes(const archsem_fragment *fragment, size_t *count);
 /* Width in bits of each value, indexed by archsem_value_id. */
