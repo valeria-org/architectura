@@ -491,6 +491,7 @@ fn expected_pure_rules() -> BTreeSet<RuleId> {
         RuleId::ExtractDisjointLane,
         RuleId::InsertExtractedLane,
         RuleId::OverwriteInsertedLane,
+        RuleId::FlagConditionFusion,
     ]
     .into_iter()
     .collect()
@@ -1270,6 +1271,20 @@ fn every_pure_rule_preserves_independent_concrete_evaluation() {
                 emitter.unop(UnOp::Not, compared, 1)
             },
         );
+        prove(
+            &mut coverage,
+            format!("compare-inversion-xor-{op:?}"),
+            RuleId::CompareInversion,
+            GENERAL_WIDTHS,
+            SimplifyConfig::default(),
+            move |emitter, bits| {
+                let left = reg(emitter, 1, bits);
+                let right = reg(emitter, 2, bits);
+                let compared = emitter.compare(op, left, right);
+                let one = emitter.imm(1, 1);
+                emitter.binop(BinOp::Xor, compared, one, 1)
+            },
+        );
     }
     for op in [CmpOp::UGt, CmpOp::UGe, CmpOp::SGt, CmpOp::SGe] {
         prove(
@@ -1659,6 +1674,94 @@ fn every_pure_rule_preserves_independent_concrete_evaluation() {
             emitter.insert_element(inserted, replacement, lane, total_bits)
         },
     );
+    for op in [CmpOp::Eq, CmpOp::Ne] {
+        prove(
+            &mut coverage,
+            format!("flag-fusion-sub-zero-{op:?}"),
+            RuleId::FlagConditionFusion,
+            &[2, 3, 4],
+            SimplifyConfig::default(),
+            move |emitter, bits| {
+                let left = reg(emitter, 1, bits);
+                let right = reg(emitter, 2, bits);
+                let diff = emitter.binop(BinOp::Sub, left, right, bits);
+                let zero = emitter.imm(0, bits);
+                emitter.compare(op, diff, zero)
+            },
+        );
+    }
+    prove(
+        &mut coverage,
+        "flag-fusion-sub-sf-xor-of",
+        RuleId::FlagConditionFusion,
+        GENERAL_WIDTHS,
+        SimplifyConfig::default(),
+        |emitter, bits| {
+            let left = reg(emitter, 1, bits);
+            let right = reg(emitter, 2, bits);
+            let diff = emitter.binop(BinOp::Sub, left, right, bits);
+            let zero = emitter.imm(0, bits);
+            let sf = emitter.compare(CmpOp::SLt, diff, zero);
+            let ab = emitter.binop(BinOp::Xor, left, right, bits);
+            let ar = emitter.binop(BinOp::Xor, left, diff, bits);
+            let ovf_bits = emitter.binop(BinOp::And, ab, ar, bits);
+            let of = emitter.compare(CmpOp::SLt, ovf_bits, zero);
+            emitter.binop(BinOp::Xor, sf, of, 1)
+        },
+    );
+    for op in [CmpOp::Eq, CmpOp::Ne] {
+        prove(
+            &mut coverage,
+            format!("flag-fusion-sub-sf-{op:?}-of"),
+            RuleId::FlagConditionFusion,
+            GENERAL_WIDTHS,
+            SimplifyConfig::default(),
+            move |emitter, bits| {
+                let left = reg(emitter, 1, bits);
+                let right = reg(emitter, 2, bits);
+                let diff = emitter.binop(BinOp::Sub, left, right, bits);
+                let zero = emitter.imm(0, bits);
+                let sf = emitter.compare(CmpOp::SLt, diff, zero);
+                let ab = emitter.binop(BinOp::Xor, left, right, bits);
+                let ar = emitter.binop(BinOp::Xor, left, diff, bits);
+                let ovf_bits = emitter.binop(BinOp::And, ab, ar, bits);
+                let of = emitter.compare(CmpOp::SLt, ovf_bits, zero);
+                emitter.compare(op, sf, of)
+            },
+        );
+    }
+    for ord in [CmpOp::ULt, CmpOp::SLt, CmpOp::UGt, CmpOp::SGt] {
+        prove(
+            &mut coverage,
+            format!("flag-fusion-combined-or-{ord:?}"),
+            RuleId::FlagConditionFusion,
+            GENERAL_WIDTHS,
+            SimplifyConfig::default(),
+            move |emitter, bits| {
+                let left = reg(emitter, 1, bits);
+                let right = reg(emitter, 2, bits);
+                let c1 = emitter.compare(ord, left, right);
+                let c2 = emitter.compare(CmpOp::Eq, left, right);
+                emitter.binop(BinOp::Or, c1, c2, 1)
+            },
+        );
+    }
+    for ord in [CmpOp::ULe, CmpOp::SLe, CmpOp::UGe, CmpOp::SGe] {
+        prove(
+            &mut coverage,
+            format!("flag-fusion-combined-and-{ord:?}"),
+            RuleId::FlagConditionFusion,
+            GENERAL_WIDTHS,
+            SimplifyConfig::default(),
+            move |emitter, bits| {
+                let left = reg(emitter, 1, bits);
+                let right = reg(emitter, 2, bits);
+                let c1 = emitter.compare(ord, left, right);
+                let c2 = emitter.compare(CmpOp::Ne, left, right);
+                emitter.binop(BinOp::And, c1, c2, 1)
+            },
+        );
+    }
 
     assert_eq!(
         coverage,

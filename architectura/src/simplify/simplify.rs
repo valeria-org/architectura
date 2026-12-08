@@ -50,6 +50,7 @@ pub enum RuleId {
     InsertExtractedLane,
     OverwriteInsertedLane,
     RepeatedRegisterRead,
+    FlagConditionFusion,
 }
 
 /// Per-rule decision telemetry for one simplification request.
@@ -443,6 +444,28 @@ impl SimplifyContext {
         })
     }
 
+    /// Coalesce straight-line blocks, forward producer flag expressions into
+    /// flag-consuming instructions (`jcc`/`cmov`/`setcc`/`b.cond`/`csel`),
+    /// simplify fused flag formulas into direct integer comparisons, and drop
+    /// dead flag writes permitted by `config`.
+    ///
+    /// The transform is transactional: if any stage fails, `function` is left
+    /// untouched.
+    pub fn fuse_flag_conditions(
+        &mut self,
+        function: &mut Function,
+        arch: &architectura_core::ArchManifest,
+        config: &crate::ir::FunctionOptimizeConfig,
+    ) -> Result<FunctionRewriteReport, SimplifyError> {
+        let mut candidate = function.clone();
+        candidate.canonicalize_cfg()?;
+        candidate.optimize_function(arch, config)?;
+        let report = self.simplify_function_unsummarized(&mut candidate)?;
+        candidate.optimize_function(arch, config)?;
+        *function = candidate;
+        Ok(report)
+    }
+
     /// Simplify a complete function exactly as [`Self::simplify_function`]
     /// does, without the before/after CFG effect summaries. Unlike it, this
     /// accepts functions a summary cannot describe, such as those with an
@@ -828,6 +851,16 @@ pub fn simplify_function_unsummarized(
     SimplifyContext::default().simplify_function_unsummarized(function)
 }
 
+/// [`SimplifyContext::fuse_flag_conditions`] with the default simplifier
+/// configuration.
+pub fn fuse_flag_conditions(
+    function: &mut Function,
+    arch: &architectura_core::ArchManifest,
+    config: &crate::ir::FunctionOptimizeConfig,
+) -> Result<FunctionRewriteReport, SimplifyError> {
+    SimplifyContext::default().fuse_flag_conditions(function, arch, config)
+}
+
 /// Validate a function for simplification and compute the known-bits seed of
 /// each fragment.
 fn prepare_function(
@@ -1206,6 +1239,20 @@ fn rewrite_preserves_pc_provenance(
                 .into_iter()
                 .any(|value| value_contains_pc_derived_constant(fragment, value))
         }
+        ActionKind::Replace(replacement)
+            if matches!(
+                action.rule,
+                RuleId::FlagConditionFusion | RuleId::CompareInversion
+            ) =>
+        {
+            let kept = replacement.inputs();
+            !fragment.nodes[node_index]
+                .inputs()
+                .into_iter()
+                .any(|value| {
+                    !kept.contains(&value) && value_contains_pc_derived_constant(fragment, value)
+                })
+        }
         ActionKind::Replace(_) => true,
     }
 }
@@ -1323,6 +1370,7 @@ fn enabled_rules(config: &SimplifyConfig) -> Vec<RuleId> {
             RuleId::ExtractDisjointLane,
             RuleId::InsertExtractedLane,
             RuleId::OverwriteInsertedLane,
+            RuleId::FlagConditionFusion,
         ] {
             push_rule(&mut rules, rule);
         }
@@ -1417,6 +1465,12 @@ fn candidate_rules(node: &Node, config: &SimplifyConfig) -> Vec<RuleId> {
                 BinOp::Mul => push_rule(&mut rules, RuleId::NegatedArithmetic),
                 BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Xnor => {
                     push_rule(&mut rules, RuleId::ComplementaryBitwise);
+                    if matches!(op, BinOp::Xor) {
+                        push_rule(&mut rules, RuleId::CompareInversion);
+                        push_rule(&mut rules, RuleId::FlagConditionFusion);
+                    } else if matches!(op, BinOp::Or | BinOp::And) {
+                        push_rule(&mut rules, RuleId::FlagConditionFusion);
+                    }
                 }
                 BinOp::Rol | BinOp::Ror => push_rule(&mut rules, RuleId::RotateInverse),
                 _ => {}
@@ -1431,7 +1485,10 @@ fn candidate_rules(node: &Node, config: &SimplifyConfig) -> Vec<RuleId> {
                 push_rule(&mut rules, RuleId::ConvertNoop);
                 push_rule(&mut rules, RuleId::ConversionChain);
             }
-            Node::Compare { .. } => push_rule(&mut rules, RuleId::CompareCanonicalOrder),
+            Node::Compare { .. } => {
+                push_rule(&mut rules, RuleId::CompareCanonicalOrder);
+                push_rule(&mut rules, RuleId::FlagConditionFusion);
+            }
             Node::Select { .. } => push_rule(&mut rules, RuleId::SelectToMask),
             Node::ExtractElement { .. } => {
                 push_rule(&mut rules, RuleId::ExtractInsertedLane);
@@ -2137,6 +2194,73 @@ fn choose_rewrite(
                 _ => {}
             }
 
+            if matches!(op, BinOp::Xor) && *bits == 1 {
+                let invert_xor_compare =
+                    |cmp_side: ValueId, mask_side: ValueId| -> Option<Action> {
+                        if !(is_all(mask_side) && stable(mask_side)) {
+                            return None;
+                        }
+                        let Node::Compare {
+                            op: inner_op,
+                            a: inner_a,
+                            b: inner_b,
+                            ..
+                        } = definition(cmp_side)?
+                        else {
+                            return None;
+                        };
+                        let inverted = invert_comparison(*inner_op)?;
+                        replace(
+                            RuleId::CompareInversion,
+                            Node::Compare {
+                                dst: *dst,
+                                op: inverted,
+                                a: *inner_a,
+                                b: *inner_b,
+                            },
+                        )
+                    };
+                if let Some(action) =
+                    invert_xor_compare(*a, *b).or_else(|| invert_xor_compare(*b, *a))
+                {
+                    return Some(action);
+                }
+
+                if stable(*a)
+                    && stable(*b)
+                    && let Some((lhs, rhs)) =
+                        match_sub_sign_xor_overflow(*a, *b, definition, analysis, is_zero, stable)
+                {
+                    return replace(
+                        RuleId::FlagConditionFusion,
+                        Node::Compare {
+                            dst: *dst,
+                            op: CmpOp::SLt,
+                            a: lhs,
+                            b: rhs,
+                        },
+                    );
+                }
+            }
+
+            if matches!(op, BinOp::Or | BinOp::And)
+                && *bits == 1
+                && stable(*a)
+                && stable(*b)
+                && let Some((fused_op, lhs, rhs)) =
+                    match_combined_comparison(*op, *a, *b, definition, analysis)
+            {
+                return replace(
+                    RuleId::FlagConditionFusion,
+                    Node::Compare {
+                        dst: *dst,
+                        op: fused_op,
+                        a: lhs,
+                        b: rhs,
+                    },
+                );
+            }
+
             if matches!(op, BinOp::Rol | BinOp::Ror)
                 && stable(*a)
                 && stable(*b)
@@ -2257,18 +2381,69 @@ fn choose_rewrite(
             }
         }
 
-        if let Node::Compare { dst, op, a, b } = node
-            && let Some(canonical) = canonical_comparison(*op)
-        {
-            return replace(
-                RuleId::CompareCanonicalOrder,
-                Node::Compare {
-                    dst: *dst,
-                    op: canonical,
-                    a: *b,
-                    b: *a,
-                },
-            );
+        if let Node::Compare { dst, op, a, b } = node {
+            if matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                let sub_zero = |sub_side: ValueId, zero_side: ValueId| -> Option<Action> {
+                    if !(is_zero(zero_side) && stable(zero_side)) {
+                        return None;
+                    }
+                    let Node::BinOp {
+                        op: BinOp::Sub,
+                        a: lhs,
+                        b: rhs,
+                        ..
+                    } = definition(sub_side)?
+                    else {
+                        return None;
+                    };
+                    replace(
+                        RuleId::FlagConditionFusion,
+                        Node::Compare {
+                            dst: *dst,
+                            op: *op,
+                            a: *lhs,
+                            b: *rhs,
+                        },
+                    )
+                };
+                if let Some(action) = sub_zero(*a, *b).or_else(|| sub_zero(*b, *a)) {
+                    return Some(action);
+                }
+
+                if fragment.bits(*a) == Some(1)
+                    && stable(*a)
+                    && stable(*b)
+                    && let Some((lhs, rhs)) =
+                        match_sub_sign_xor_overflow(*a, *b, definition, analysis, is_zero, stable)
+                {
+                    let fused = if *op == CmpOp::Ne {
+                        CmpOp::SLt
+                    } else {
+                        CmpOp::SGe
+                    };
+                    return replace(
+                        RuleId::FlagConditionFusion,
+                        Node::Compare {
+                            dst: *dst,
+                            op: fused,
+                            a: lhs,
+                            b: rhs,
+                        },
+                    );
+                }
+            }
+
+            if let Some(canonical) = canonical_comparison(*op) {
+                return replace(
+                    RuleId::CompareCanonicalOrder,
+                    Node::Compare {
+                        dst: *dst,
+                        op: canonical,
+                        a: *b,
+                        b: *a,
+                    },
+                );
+            }
         }
 
         if let Node::Select {
@@ -2531,6 +2706,144 @@ fn invert_comparison(op: CmpOp) -> Option<CmpOp> {
         CmpOp::SGe => CmpOp::SLt,
         _ => return None,
     })
+}
+
+fn match_sub_sign_xor_overflow<'a>(
+    a: ValueId,
+    b: ValueId,
+    definition: impl Fn(ValueId) -> Option<&'a Node>,
+    analysis: &KnownBitsAnalysis,
+    is_zero: impl Fn(ValueId) -> bool,
+    stable: impl Fn(ValueId) -> bool,
+) -> Option<(ValueId, ValueId)> {
+    let sign_operand = |value: ValueId| -> Option<ValueId> {
+        let Node::Compare {
+            op,
+            a: left,
+            b: right,
+            ..
+        } = definition(value)?
+        else {
+            return None;
+        };
+        match op {
+            CmpOp::SLt if is_zero(*right) && stable(*right) => Some(*left),
+            CmpOp::SGt if is_zero(*left) && stable(*left) => Some(*right),
+            _ => None,
+        }
+    };
+
+    let xor_pair = |value: ValueId| -> Option<(ValueId, ValueId)> {
+        let Node::BinOp {
+            op: BinOp::Xor,
+            a: left,
+            b: right,
+            ..
+        } = definition(value)?
+        else {
+            return None;
+        };
+        Some((*left, *right))
+    };
+
+    let same_unordered_pair = |x: (ValueId, ValueId), y: (ValueId, ValueId)| -> bool {
+        (analysis.same_value(x.0, y.0) && analysis.same_value(x.1, y.1))
+            || (analysis.same_value(x.0, y.1) && analysis.same_value(x.1, y.0))
+    };
+
+    let match_directed = |sf: ValueId, of: ValueId| -> Option<(ValueId, ValueId)> {
+        let diff = sign_operand(sf)?;
+        let Node::BinOp {
+            op: BinOp::Sub,
+            a: lhs,
+            b: rhs,
+            ..
+        } = definition(diff)?
+        else {
+            return None;
+        };
+        let overflow_expr = sign_operand(of)?;
+        let Node::BinOp {
+            op: BinOp::And,
+            a: left_term,
+            b: right_term,
+            ..
+        } = definition(overflow_expr)?
+        else {
+            return None;
+        };
+        let p = xor_pair(*left_term)?;
+        let q = xor_pair(*right_term)?;
+        let ab = (*lhs, *rhs);
+        let ar = (*lhs, diff);
+        if (same_unordered_pair(p, ab) && same_unordered_pair(q, ar))
+            || (same_unordered_pair(q, ab) && same_unordered_pair(p, ar))
+        {
+            Some((*lhs, *rhs))
+        } else {
+            None
+        }
+    };
+
+    match_directed(a, b).or_else(|| match_directed(b, a))
+}
+
+fn match_combined_comparison<'a>(
+    op: BinOp,
+    a: ValueId,
+    b: ValueId,
+    definition: impl Fn(ValueId) -> Option<&'a Node>,
+    analysis: &KnownBitsAnalysis,
+) -> Option<(CmpOp, ValueId, ValueId)> {
+    let Node::Compare {
+        op: op_a,
+        a: xa,
+        b: ya,
+        ..
+    } = definition(a)?
+    else {
+        return None;
+    };
+    let Node::Compare {
+        op: op_b,
+        a: xb,
+        b: yb,
+        ..
+    } = definition(b)?
+    else {
+        return None;
+    };
+
+    let same_pair_symmetric = |x1: ValueId, y1: ValueId, x2: ValueId, y2: ValueId| -> bool {
+        (analysis.same_value(x1, x2) && analysis.same_value(y1, y2))
+            || (analysis.same_value(x1, y2) && analysis.same_value(y1, x2))
+    };
+
+    let combine = |ord_op: CmpOp,
+                   ord_a: ValueId,
+                   ord_b: ValueId,
+                   eq_op: CmpOp,
+                   eq_a: ValueId,
+                   eq_b: ValueId|
+     -> Option<(CmpOp, ValueId, ValueId)> {
+        if !same_pair_symmetric(ord_a, ord_b, eq_a, eq_b) {
+            return None;
+        }
+        let fused = match (op, ord_op, eq_op) {
+            (BinOp::Or, CmpOp::ULt, CmpOp::Eq) => CmpOp::ULe,
+            (BinOp::Or, CmpOp::SLt, CmpOp::Eq) => CmpOp::SLe,
+            (BinOp::Or, CmpOp::UGt, CmpOp::Eq) => CmpOp::UGe,
+            (BinOp::Or, CmpOp::SGt, CmpOp::Eq) => CmpOp::SGe,
+            (BinOp::And, CmpOp::ULe, CmpOp::Ne) => CmpOp::ULt,
+            (BinOp::And, CmpOp::SLe, CmpOp::Ne) => CmpOp::SLt,
+            (BinOp::And, CmpOp::UGe, CmpOp::Ne) => CmpOp::UGt,
+            (BinOp::And, CmpOp::SGe, CmpOp::Ne) => CmpOp::SGt,
+            _ => return None,
+        };
+        Some((fused, ord_a, ord_b))
+    };
+
+    combine(*op_a, *xa, *ya, *op_b, *xb, *yb).or_else(|| combine(*op_b, *xb, *yb, *op_a, *xa, *ya))
 }
 
 fn canonical_comparison(op: CmpOp) -> Option<CmpOp> {
