@@ -2,10 +2,10 @@ use std::fmt;
 
 use architectura_core::{
     AtomicOp, BinOp, ChoiceBindingError, ChoiceId, ChoiceRequest, CmpOp, CompoundInstructionSpec,
-    CompoundInstructionSpecRef, ControlEffect, ControlTransferKind, FaultKind, FenceRequest, FpOp,
-    IndexedRegisterBank, InsnView, InstructionExecutionGroup, InstructionExecutionGroupId,
-    InstructionExecutionRole, IrEmitter, LiftCtx, LiftError, MemoryAccessRequest,
-    MemoryEventContract, OpaqueExecutionId, OpaqueIntrinsic, ProgressModel,
+    CompoundInstructionSpecRef, ControlEffect, ControlTransferKind, FaultKind, FenceRequest,
+    FlagDemand, FpOp, IndexedRegisterBank, InsnView, InstructionExecutionGroup,
+    InstructionExecutionGroupId, InstructionExecutionRole, IrEmitter, LiftCtx, LiftError,
+    MemoryAccessRequest, MemoryEventContract, OpaqueExecutionId, OpaqueIntrinsic, ProgressModel,
     RecompilationDisposition, RegisterDesc, RegisterWritePolicy, RepeatProgramPart, ResourceLimits,
     SegmentationModel, SemanticControl, SemanticFidelity, SemanticSite, SemanticSiteRef,
     SemanticSiteRefinement, TransactionModel, UnOp,
@@ -158,6 +158,7 @@ pub struct RtlEmitter {
     instruction_execution_group: Option<InstructionExecutionGroup>,
     repeat_instruction_execution_parent: Option<SemanticSite>,
     segmentation_model: SegmentationModel,
+    flag_demand: FlagDemand,
 }
 
 impl RtlEmitter {
@@ -181,6 +182,25 @@ impl RtlEmitter {
 
     pub fn segmentation_model(&self) -> SegmentationModel {
         self.segmentation_model
+    }
+
+    /// Narrow the set of status flags semantic programs compute and write
+    /// (default [`FlagDemand::ALL`]).
+    ///
+    /// Under the consumer flag-demand contract, only drop a flag when every
+    /// path leaving the instruction overwrites it before any read.
+    pub fn with_flag_demand(mut self, demand: FlagDemand) -> Self {
+        self.flag_demand = demand;
+        self
+    }
+
+    /// In-place form of [`Self::with_flag_demand`].
+    pub fn set_flag_demand(&mut self, demand: FlagDemand) {
+        self.flag_demand = demand;
+    }
+
+    pub fn flag_demand(&self) -> FlagDemand {
+        self.flag_demand
     }
 
     pub fn set_instruction_origin(&mut self, origin: InstructionOrigin) {
@@ -1462,6 +1482,10 @@ impl IrEmitter for RtlEmitter {
 
     fn annotate(&mut self, key: &str, value: &str) {
         self.annotations.push((key.into(), value.into()));
+    }
+
+    fn flag_demand(&self) -> FlagDemand {
+        self.flag_demand
     }
 }
 

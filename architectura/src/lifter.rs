@@ -27,8 +27,8 @@ use std::ops::Range;
 
 use architectura_core::{
     ArchManifest, CpuMode, DecodeContext, DecodeFeature, DecoderFailure, EnabledFeatures,
-    FlowClass, ImageReader, LiftError, NoDecodeState, ResourceLimits, SegmentationModel,
-    SemanticFidelity,
+    FlagDemand, FlowClass, ImageReader, LiftError, NoDecodeState, ResourceLimits,
+    SegmentationModel, SemanticFidelity,
 };
 
 use crate::ir::{
@@ -38,8 +38,8 @@ use crate::ir::{
 
 #[cfg(feature = "simplify")]
 use crate::simplify::{
-    AnalysisError, OutputDemand, RegisterBitAnalysis, RegisterBitEffects, RepeatBitAnalysis,
-    SimplifyConfig, SimplifyContext, SimplifyError, SimplifyReport,
+    AnalysisError, FunctionRewriteReport, OutputDemand, RegisterBitAnalysis, RegisterBitEffects,
+    RepeatBitAnalysis, SimplifyConfig, SimplifyContext, SimplifyError, SimplifyReport,
 };
 
 #[cfg(any(feature = "x86", feature = "arm64"))]
@@ -48,9 +48,12 @@ use crate::ir::{
     OriginOptional, RtlEmitter,
 };
 #[cfg(any(feature = "x86", feature = "arm64"))]
+use architectura_core::program_effects::ProgramControlEffect;
+#[cfg(any(feature = "x86", feature = "arm64"))]
 use architectura_core::{
-    BinaryMode, DecodedInsn, Decoder, InsnView, InstructionExecutionGroupId, IrEmitter, LiftCtx,
-    NoState, RepeatProgramPart, SemanticControl, UnsupportedSemanticsReason,
+    infer_program_effects_for_insn_with_limits, BinaryMode, DecodedInsn, Decoder, EffectDimensions,
+    FlagEffects, InsnView, InstructionExecutionGroupId, IrEmitter, LiftCtx, NoState,
+    ProgramEffectSummary, RepeatProgramPart, SemanticControl, UnsupportedSemanticsReason,
 };
 
 /// Native ISA and execution mode supported by [`Lifter`].
@@ -305,6 +308,50 @@ impl LiftedFunction {
     pub fn canonicalize_cfg(&mut self) -> Result<CfgCanonicalizeStats, FunctionError> {
         self.function.canonicalize_cfg()
     }
+
+    /// Coalesce straight-line blocks, forward producer flags into flag
+    /// consumers, fuse flag predicates into direct integer comparisons, and
+    /// drop dead flag writes permitted by `config`.
+    #[cfg(feature = "simplify")]
+    pub fn fuse_flag_conditions(
+        &mut self,
+        config: &FunctionOptimizeConfig,
+    ) -> Result<FunctionRewriteReport, SimplifyError> {
+        crate::simplify::fuse_flag_conditions(&mut self.function, self.manifest, config)
+    }
+}
+
+/// Policy controlling backwards flag-liveness narrowing in
+/// [`Lifter::analyze_block_flag_demand`] and
+/// [`Lifter::lift_block_with_flag_demand`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockFlagDemandOptions {
+    /// Flags assumed live after the last instruction and on any side exit
+    /// leaving the linear byte slice. Defaults to [`FlagDemand::ALL`].
+    pub exit_demand: FlagDemand,
+    /// Allow dropping flags live before a potentially faulting instruction
+    /// under the assumption that fault-handler register state is unobserved.
+    /// Defaults to `false` (strict architectural observation).
+    pub assume_fault_state_unobserved: bool,
+}
+
+impl Default for BlockFlagDemandOptions {
+    fn default() -> Self {
+        Self {
+            exit_demand: FlagDemand::ALL,
+            assume_fault_state_unobserved: false,
+        }
+    }
+}
+
+impl BlockFlagDemandOptions {
+    /// Construct strict options with the given `exit_demand`.
+    pub const fn with_exit_demand(exit_demand: FlagDemand) -> Self {
+        Self {
+            exit_demand,
+            assume_fault_state_unobserved: false,
+        }
+    }
 }
 
 /// Builder for [`Lifter`].
@@ -314,8 +361,11 @@ pub struct LifterBuilder {
     extensions: Option<Vec<String>>,
     segmentation: SegmentationModel,
     x86_amd_decode: bool,
+    flag_demand: FlagDemand,
     #[cfg(feature = "simplify")]
     simplify: Option<SimplifyConfig>,
+    #[cfg(feature = "simplify")]
+    fuse_flag_conditions: bool,
     optimize_function: Option<FunctionOptimizeConfig>,
     canonicalize_cfg: bool,
     limits: ResourceLimits,
@@ -323,16 +373,19 @@ pub struct LifterBuilder {
 
 impl LifterBuilder {
     /// Create a builder for `arch` with all manifest extensions enabled, flat
-    /// segmentation, standard resource limits, and no automatic post-lift
-    /// rewrites.
+    /// segmentation, full flag demand, standard resource limits, and no
+    /// automatic post-lift rewrites.
     pub fn new(arch: TargetArch) -> Self {
         Self {
             arch,
             extensions: None,
             segmentation: SegmentationModel::Flat,
             x86_amd_decode: false,
+            flag_demand: FlagDemand::ALL,
             #[cfg(feature = "simplify")]
             simplify: None,
+            #[cfg(feature = "simplify")]
+            fuse_flag_conditions: false,
             optimize_function: None,
             canonicalize_cfg: false,
             limits: ResourceLimits::STANDARD,
@@ -365,6 +418,19 @@ impl LifterBuilder {
         self
     }
 
+    /// Set the default [`FlagDemand`] used by [`Lifter::lift_instruction`] and
+    /// [`Lifter::lift_sequence`]. Defaults to [`FlagDemand::ALL`].
+    ///
+    /// [`Lifter::discover_function`] and [`Lifter::lift_repeat`] always lift
+    /// with [`FlagDemand::ALL`] so intra-function and repeat-loop flag
+    /// consumers never lose required flag writes; use
+    /// [`Lifter::lift_block_with_flag_demand`] or
+    /// [`Self::fuse_flag_conditions`] for liveness-justified flag stripping.
+    pub fn flag_demand(mut self, demand: FlagDemand) -> Self {
+        self.flag_demand = demand;
+        self
+    }
+
     /// Automatically run [`simplify_fragment`](crate::simplify::simplify_fragment)
     /// (with default [`SimplifyConfig`]) on every lifted fragment.
     #[cfg(feature = "simplify")]
@@ -377,6 +443,14 @@ impl LifterBuilder {
     #[cfg(feature = "simplify")]
     pub fn simplify_config(mut self, config: SimplifyConfig) -> Self {
         self.simplify = Some(config);
+        self
+    }
+
+    /// Automatically run [`crate::simplify::fuse_flag_conditions`] on functions
+    /// returned by [`Lifter::discover_function`] and [`Lifter::discover_slice`].
+    #[cfg(feature = "simplify")]
+    pub fn fuse_flag_conditions(mut self, enabled: bool) -> Self {
+        self.fuse_flag_conditions = enabled;
         self
     }
 
@@ -451,8 +525,11 @@ impl LifterBuilder {
             mode,
             context,
             segmentation: self.segmentation,
+            flag_demand: self.flag_demand,
             #[cfg(feature = "simplify")]
             simplify: self.simplify,
+            #[cfg(feature = "simplify")]
+            fuse_flag_conditions: self.fuse_flag_conditions,
             optimize_function: self.optimize_function,
             canonicalize_cfg: self.canonicalize_cfg,
             limits: self.limits,
@@ -533,8 +610,11 @@ pub struct Lifter {
     mode: CpuMode,
     context: DecodeContext<NoDecodeState>,
     segmentation: SegmentationModel,
+    flag_demand: FlagDemand,
     #[cfg(feature = "simplify")]
     simplify: Option<SimplifyConfig>,
+    #[cfg(feature = "simplify")]
+    fuse_flag_conditions: bool,
     optimize_function: Option<FunctionOptimizeConfig>,
     canonicalize_cfg: bool,
     limits: ResourceLimits,
@@ -596,23 +676,40 @@ impl Lifter {
         self.segmentation
     }
 
+    /// Default flag demand used by [`Self::lift_instruction`] and
+    /// [`Self::lift_sequence`].
+    pub fn flag_demand(&self) -> FlagDemand {
+        self.flag_demand
+    }
+
     /// Maximum instruction byte length accepted by this target's decoder.
     pub fn max_instruction_bytes(&self) -> usize {
         self.arch.max_instruction_bytes()
     }
 
     /// Decode, lift, validate, and optionally simplify a single instruction at
-    /// `address`.
+    /// `address` using this lifter's configured [`FlagDemand`].
     pub fn lift_instruction(
         &self,
         bytes: &[u8],
         address: u64,
     ) -> Result<LiftedInstruction, LifterError> {
+        self.lift_instruction_with_flag_demand(bytes, address, self.flag_demand)
+    }
+
+    /// Decode, lift, validate, and optionally simplify a single instruction at
+    /// `address` with an explicit [`FlagDemand`] override.
+    pub fn lift_instruction_with_flag_demand(
+        &self,
+        bytes: &[u8],
+        address: u64,
+        demand: FlagDemand,
+    ) -> Result<LiftedInstruction, LifterError> {
         if bytes.is_empty() {
             return Err(LifterError::EmptyInput);
         }
         #[allow(unused_mut)]
-        let mut lifted = self.lift_raw_instruction(bytes, address)?;
+        let mut lifted = self.lift_raw_instruction(bytes, address, demand)?;
         #[cfg(feature = "simplify")]
         if let Some(config) = &self.simplify {
             SimplifyContext::new(config.clone())
@@ -626,24 +723,107 @@ impl Lifter {
         &self,
         bytes: &[u8],
         address: u64,
+        demand: FlagDemand,
     ) -> Result<LiftedInstruction, LifterError> {
         match self.backend {
             #[cfg(feature = "x86")]
             Backend::X86 { amd_decode } => {
                 let decoder = x86_decoder(amd_decode);
-                self.lift_one(&decoder, bytes, address, lift_x86, describe_x86)
+                self.lift_one(&decoder, bytes, address, demand, lift_x86, describe_x86)
             }
             #[cfg(feature = "arm64")]
             Backend::AArch64 => self.lift_one(
                 &crate::arm64::decode::Farm64Decoder,
                 bytes,
                 address,
+                demand,
                 lift_aarch64,
                 describe_aarch64,
             ),
             #[cfg(not(any(feature = "x86", feature = "arm64")))]
             Backend::Uninhabited(never) => {
-                let _ = (bytes, address);
+                let _ = (bytes, address, demand);
+                match never {}
+            }
+        }
+    }
+
+    /// Compute the backwards-liveness [`FlagDemand`] for every instruction in a
+    /// linear byte slice without emitting RTL.
+    pub fn analyze_block_flag_demand(
+        &self,
+        bytes: &[u8],
+        start_address: u64,
+        options: BlockFlagDemandOptions,
+    ) -> Result<Vec<(InstructionMetadata, FlagDemand)>, LifterError> {
+        self.plan_block_flag_demand(bytes, start_address, options)
+    }
+
+    /// Decode a linear block, compute exact conservative backwards flag
+    /// liveness according to `options`, and lift each instruction with only its
+    /// demanded flags.
+    pub fn lift_block_with_flag_demand(
+        &self,
+        bytes: &[u8],
+        start_address: u64,
+        options: BlockFlagDemandOptions,
+    ) -> Result<Vec<LiftedInstruction>, LifterError> {
+        let planned = self.plan_block_flag_demand(bytes, start_address, options)?;
+        let mut out = Vec::with_capacity(planned.len());
+        let mut offset = 0usize;
+        for (metadata, demand) in planned {
+            let va = metadata.address;
+            let len = metadata.length;
+            let lifted =
+                self.lift_instruction_with_flag_demand(&bytes[offset..offset + len], va, demand)?;
+            offset += len;
+            out.push(lifted);
+        }
+        Ok(out)
+    }
+
+    fn plan_block_flag_demand(
+        &self,
+        bytes: &[u8],
+        start_address: u64,
+        options: BlockFlagDemandOptions,
+    ) -> Result<Vec<(InstructionMetadata, FlagDemand)>, LifterError> {
+        match self.backend {
+            #[cfg(feature = "x86")]
+            Backend::X86 { amd_decode } => {
+                let decoder = x86_decoder(amd_decode);
+                self.plan_block_with(
+                    &decoder,
+                    bytes,
+                    start_address,
+                    options,
+                    describe_x86,
+                    |insn| infer_x86_block_flag_info(insn, self.segmentation, &self.limits),
+                )
+            }
+            #[cfg(feature = "arm64")]
+            Backend::AArch64 => {
+                let profile = self.profile()?;
+                self.plan_block_with(
+                    &crate::arm64::decode::Farm64Decoder,
+                    bytes,
+                    start_address,
+                    options,
+                    describe_aarch64,
+                    |insn| {
+                        infer_aarch64_block_flag_info(
+                            insn,
+                            self.manifest,
+                            self.mode,
+                            profile,
+                            &self.limits,
+                        )
+                    },
+                )
+            }
+            #[cfg(not(any(feature = "x86", feature = "arm64")))]
+            Backend::Uninhabited(never) => {
+                let _ = (bytes, start_address, options);
                 match never {}
             }
         }
@@ -718,6 +898,16 @@ impl Lifter {
         let mut config = config.clone();
         config.segmentation_model = self.segmentation;
         let mut lifted = self.discover_raw_function(image, entry, &config)?;
+
+        #[cfg(feature = "simplify")]
+        if self.fuse_flag_conditions {
+            let opt_config = self.optimize_function.clone().unwrap_or_default();
+            let simplify_config = self.simplify.clone().unwrap_or_default();
+            SimplifyContext::new(simplify_config)
+                .fuse_flag_conditions(&mut lifted.function, self.manifest, &opt_config)
+                .map_err(LifterError::Simplify)?;
+            return Ok(lifted);
+        }
 
         #[cfg(feature = "simplify")]
         if let Some(simplify_config) = &self.simplify {
@@ -805,6 +995,7 @@ impl Lifter {
         decoder: &D,
         bytes: &[u8],
         address: u64,
+        demand: FlagDemand,
         lift: LiftFn<D::Insn>,
         describe: fn(&D::Insn) -> InstructionMetadata,
     ) -> Result<LiftedInstruction, LifterError>
@@ -819,7 +1010,9 @@ impl Lifter {
         let exact_bytes = bytes.get(..metadata.length).ok_or_else(|| {
             LifterError::InvalidOption("decoder consumed past the input buffer".to_owned())
         })?;
-        let mut emitter = RtlEmitter::new().with_segmentation_model(self.segmentation);
+        let mut emitter = RtlEmitter::new()
+            .with_segmentation_model(self.segmentation)
+            .with_flag_demand(demand);
         emitter.set_instruction_origin(InstructionOrigin {
             architecture: OriginOptional::Known(ArchitectureIdentity::NumericNamed {
                 id: self.manifest.id.0,
@@ -957,6 +1150,72 @@ impl Lifter {
     }
 
     #[cfg(any(feature = "x86", feature = "arm64"))]
+    fn plan_block_with<D>(
+        &self,
+        decoder: &D,
+        bytes: &[u8],
+        start_address: u64,
+        options: BlockFlagDemandOptions,
+        describe: fn(&D::Insn) -> InstructionMetadata,
+        infer: impl Fn(&D::Insn) -> BlockFlagInfo,
+    ) -> Result<Vec<(InstructionMetadata, FlagDemand)>, LifterError>
+    where
+        D: Decoder<State = NoDecodeState>,
+    {
+        let mut decoded = Vec::new();
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            let va = start_address
+                .checked_add(offset as u64)
+                .ok_or_else(|| LifterError::InvalidOption("block address overflow".to_owned()))?;
+            let insn = decoder
+                .decode(&bytes[offset..], va, &self.context)
+                .map_err(LifterError::Decode)?
+                .instruction;
+            let metadata = describe(&insn);
+            if metadata.length == 0 {
+                return Err(LifterError::InvalidOption(
+                    "decoded zero-length instruction".to_owned(),
+                ));
+            }
+            if offset + metadata.length > bytes.len() {
+                return Err(LifterError::InvalidOption(
+                    "decoder consumed past the input buffer".to_owned(),
+                ));
+            }
+            let info = infer(&insn);
+            offset += metadata.length;
+            decoded.push((metadata, info));
+        }
+
+        let mut demands = vec![FlagDemand::ALL; decoded.len()];
+        let mut live = options.exit_demand;
+        let last = decoded.len().saturating_sub(1);
+        for (index, (metadata, info)) in decoded.iter().enumerate().rev() {
+            if index < last && metadata.flow != FlowClass::Sequential {
+                live = live.union(options.exit_demand);
+            }
+            demands[index] = if info.effects.unbounded {
+                FlagDemand::ALL
+            } else {
+                live
+            };
+            live = if info.may_fault && !options.assume_fault_state_unobserved {
+                FlagDemand::ALL
+            } else {
+                live.difference(info.effects.kills())
+                    .union(info.effects.uses())
+            };
+        }
+
+        Ok(decoded
+            .into_iter()
+            .zip(demands)
+            .map(|((metadata, _), demand)| (metadata, demand))
+            .collect())
+    }
+
+    #[cfg(any(feature = "x86", feature = "arm64"))]
     fn discover_with<D>(
         &self,
         decoder: &D,
@@ -991,6 +1250,241 @@ impl Lifter {
             instructions,
         })
     }
+}
+
+#[cfg(any(feature = "x86", feature = "arm64"))]
+#[derive(Clone, Copy, Debug)]
+struct BlockFlagInfo {
+    effects: FlagEffects,
+    may_fault: bool,
+}
+
+#[cfg(any(feature = "x86", feature = "arm64"))]
+impl BlockFlagInfo {
+    const CONSERVATIVE: Self = Self {
+        effects: FlagEffects {
+            reads: FlagDemand::ALL,
+            writes: FlagDemand::NONE,
+            undefined: FlagDemand::NONE,
+            always_defined: FlagDemand::NONE,
+            unbounded: true,
+        },
+        may_fault: true,
+    };
+}
+
+#[cfg(any(feature = "x86", feature = "arm64"))]
+fn summary_to_block_flag_info(
+    summary: &ProgramEffectSummary,
+    manifest: &ArchManifest,
+) -> BlockFlagInfo {
+    let mut effects = summary.flag_effects_mask(&manifest.flag_model);
+    let opaque_or_call_control = summary.control_effects.iter().any(|(effect, _)| {
+        matches!(
+            effect,
+            ProgramControlEffect::Call
+                | ProgramControlEffect::OpaqueDirectCall
+                | ProgramControlEffect::OpaqueIndirectCall
+                | ProgramControlEffect::OpaqueUnknown
+        )
+    });
+    if opaque_or_call_control {
+        effects.unbounded = true;
+    }
+    let may_fault = !summary.fault_effects.is_empty()
+        || !summary.memory_effects.is_empty()
+        || summary
+            .unknown_dimensions
+            .contains(EffectDimensions::FAULTS)
+        || summary
+            .unknown_dimensions
+            .contains(EffectDimensions::MEMORY)
+        || summary.control_effects.iter().any(|(effect, _)| {
+            matches!(
+                effect,
+                ProgramControlEffect::Trap
+                    | ProgramControlEffect::Fault
+                    | ProgramControlEffect::Stop
+                    | ProgramControlEffect::OpaqueUnknown
+            )
+        });
+    BlockFlagInfo { effects, may_fault }
+}
+
+#[cfg(feature = "x86")]
+fn infer_x86_block_flag_info(
+    insn: &crate::x86::decode::IcedInsn,
+    segmentation: SegmentationModel,
+    limits: &ResourceLimits,
+) -> BlockFlagInfo {
+    use architectura_core::OperandView;
+
+    if segmentation != SegmentationModel::Flat {
+        return BlockFlagInfo::CONSERVATIVE;
+    }
+    let native = insn.instruction();
+    let Some(index) = crate::x86::decode::sem_index(native) else {
+        return BlockFlagInfo::CONSERVATIVE;
+    };
+    let Some(entry) = crate::x86::X86_SEMANTICS.get(usize::from(index.get())) else {
+        return BlockFlagInfo::CONSERVATIVE;
+    };
+    if crate::x86::x87_projection::owns(entry.mnemonic) {
+        return BlockFlagInfo::CONSERVATIVE;
+    }
+    let has_mmx = (0..insn.operand_count()).any(|i| {
+        matches!(insn.operand(i), OperandView::Register(reg) if crate::x86::regmap::is_mmx(reg))
+    });
+    let memory_destination = matches!(insn.operand(0), OperandView::Memory(_));
+    let needs_atomic = (entry.mnemonic == "XCHG" && memory_destination) || insn.has_lock_prefix();
+    let program = if has_mmx {
+        crate::x86::programs::mmx_program_for(entry.mnemonic)
+    } else if needs_atomic {
+        crate::x86::programs::atomic_program_for(entry.mnemonic)
+    } else {
+        crate::x86::programs::program_for(entry.mnemonic).or(entry.program)
+    };
+    let Some(program) = program else {
+        return BlockFlagInfo::CONSERVATIVE;
+    };
+    let Ok(summary) = infer_program_effects_for_insn_with_limits(program, insn, entry, limits)
+    else {
+        return BlockFlagInfo::CONSERVATIVE;
+    };
+    summary_to_block_flag_info(&summary, &crate::x86::X86_MANIFEST)
+}
+
+#[cfg(feature = "arm64")]
+const fn cond_flag_reads(cond: architectura_core::Cond) -> FlagDemand {
+    use architectura_core::{Cond, Flag};
+
+    match cond {
+        Cond::Always => FlagDemand::NONE,
+        Cond::Eq | Cond::Ne => FlagDemand::only(Flag::Zero),
+        Cond::Neg | Cond::Pos => FlagDemand::only(Flag::Sign),
+        Cond::Ovf | Cond::NoOvf => FlagDemand::only(Flag::Overflow),
+        Cond::ParityEven | Cond::ParityOdd => FlagDemand::only(Flag::Parity),
+        Cond::ULt | Cond::UGe => FlagDemand::only(Flag::Carry),
+        Cond::ULe | Cond::UGt => FlagDemand::only(Flag::Carry).with(Flag::Zero),
+        Cond::SLt | Cond::SGe => FlagDemand::only(Flag::Sign).with(Flag::Overflow),
+        Cond::SLe | Cond::SGt => FlagDemand::only(Flag::Sign)
+            .with(Flag::Overflow)
+            .with(Flag::Zero),
+    }
+}
+
+#[cfg(feature = "arm64")]
+fn infer_aarch64_block_flag_info(
+    insn: &crate::arm64::decode::FarmInsn,
+    manifest: &'static ArchManifest,
+    mode: CpuMode,
+    profile: architectura_core::ModeProfile,
+    limits: &ResourceLimits,
+) -> BlockFlagInfo {
+    use crate::arm64::decode::{conditional_branch_metadata, ConditionalBranchPredicate};
+    use architectura_core::ValidatedInsn;
+
+    let native = insn.instruction();
+    let Some(index) = crate::arm64::decode::sem_index(native) else {
+        if let Some(branch) = conditional_branch_metadata(native) {
+            let reads = match branch.predicate {
+                ConditionalBranchPredicate::Flags(cond) => cond_flag_reads(cond),
+                ConditionalBranchPredicate::Zero { .. }
+                | ConditionalBranchPredicate::Bit { .. } => FlagDemand::NONE,
+            };
+            return BlockFlagInfo {
+                effects: FlagEffects {
+                    reads,
+                    ..FlagEffects::default()
+                },
+                may_fault: false,
+            };
+        }
+        if insn.flow_control() == FlowClass::UnconditionalBranch
+            && native.mnemonic() == farm64::Mnemonic::B
+        {
+            return BlockFlagInfo {
+                effects: FlagEffects::default(),
+                may_fault: false,
+            };
+        }
+        return BlockFlagInfo::CONSERVATIVE;
+    };
+    let Some(entry) = crate::arm64::ARM64_SEMANTICS.get(usize::from(index.get())) else {
+        return BlockFlagInfo::CONSERVATIVE;
+    };
+    let Ok(mut validated) = ValidatedInsn::new(manifest, mode, &profile, insn, limits) else {
+        return BlockFlagInfo::CONSERVATIVE;
+    };
+    if crate::arm64::ordinary_memory::unallocated_prefetch(entry.mnemonic, &validated) {
+        return BlockFlagInfo {
+            effects: FlagEffects::default(),
+            may_fault: false,
+        };
+    }
+    if crate::arm64::limited_order::instruction_for(entry.mnemonic, &validated).is_some() {
+        return BlockFlagInfo::CONSERVATIVE;
+    }
+    if let Some(address) =
+        crate::arm64::ordinary_memory::address_operands(entry.mnemonic, &validated)
+        && validated
+            .append_program_operands(manifest, &profile, &address, limits)
+            .is_err()
+    {
+        return BlockFlagInfo::CONSERVATIVE;
+    }
+    if let Some(writeback) =
+        crate::arm64::ordinary_memory::structured_writeback_operands(entry.mnemonic, &validated)
+    {
+        if validated
+            .append_program_operands(manifest, &profile, &writeback, limits)
+            .is_err()
+        {
+            return BlockFlagInfo::CONSERVATIVE;
+        }
+        validated.use_structured_writeback_in_program();
+    }
+    if let Some(sp) = crate::arm64::unprivileged::address_operand(entry.mnemonic, &validated)
+        && validated
+            .append_program_operands(manifest, &profile, &[sp], limits)
+            .is_err()
+    {
+        return BlockFlagInfo::CONSERVATIVE;
+    }
+    let vector_overlap = manifest
+        .register_file
+        .bank_of(crate::arm64::regmap::scalable_vector(0).id)
+        .is_some_and(|bank| bank.widths.contains(&crate::arm64::sve::MAX_VL_BITS));
+    let program = if let Some(prog) =
+        crate::arm64::scalable::program_for_view(&validated, vector_overlap)
+    {
+        Some(prog)
+    } else if vector_overlap
+        && let Some(prog) = crate::arm64::vector_state::program_for_view(&validated, entry)
+    {
+        Some(prog)
+    } else if validated.vector_shape().is_none()
+        && validated.operand_register_extension(2).is_some()
+        && let Some(prog) = crate::arm64::programs::extended_register_program_for(entry.mnemonic)
+    {
+        Some(prog)
+    } else if validated.vector_shape().is_none()
+        && validated.operand_register_shift(2).is_some()
+        && let Some(prog) = crate::arm64::programs::shifted_register_program_for(entry.mnemonic)
+    {
+        Some(prog)
+    } else {
+        crate::arm64::programs::program_for(entry.mnemonic).or(entry.program)
+    };
+    let Some(program) = program else {
+        return BlockFlagInfo::CONSERVATIVE;
+    };
+    let Ok(summary) =
+        infer_program_effects_for_insn_with_limits(program, &validated, entry, limits)
+    else {
+        return BlockFlagInfo::CONSERVATIVE;
+    };
+    summary_to_block_flag_info(&summary, manifest)
 }
 
 #[cfg(any(feature = "x86", feature = "arm64"))]
@@ -1275,5 +1769,426 @@ mod tests {
         code.extend_from_slice(&0xd65f_03c0_u32.to_le_bytes()); // ret
         let func = lifter.discover_slice(&code, 0x2000, 0x2000).unwrap();
         assert_eq!(func.instructions.len(), 2);
+    }
+
+    #[cfg(feature = "x86")]
+    #[test]
+    fn x86_flag_demand_and_block_liveness() {
+        use architectura_core::{Flag, RegisterRole};
+
+        let lifter = Lifter::x86_64().unwrap();
+        let add_no_flags = lifter
+            .lift_instruction_with_flag_demand(&[0x48, 0x01, 0xd8], 0x1000, FlagDemand::NONE)
+            .unwrap();
+        assert!(
+            !add_no_flags.fragment.nodes.iter().any(|node| matches!(
+                node,
+                crate::ir::Node::WriteReg { reg, .. }
+                    | crate::ir::Node::WriteRegCond { reg, .. }
+                    if reg.id.role == RegisterRole::Flag
+            )),
+            "FlagDemand::NONE must omit all flag writes"
+        );
+
+        // add rax, rbx; add rcx, rdx; cmp rax, rcx; jle +2
+        let block = [
+            0x48, 0x01, 0xd8, // add rax, rbx
+            0x48, 0x01, 0xd1, // add rcx, rdx
+            0x48, 0x39, 0xc8, // cmp rax, rcx
+            0x7e, 0x02, // jle +2
+        ];
+        let options = BlockFlagDemandOptions::with_exit_demand(FlagDemand::NONE);
+        let plan = lifter
+            .analyze_block_flag_demand(&block, 0x1000, options)
+            .unwrap();
+        let expected_cmp = FlagDemand::only(Flag::Zero)
+            .with(Flag::Sign)
+            .with(Flag::Overflow);
+        assert_eq!(plan.len(), 4);
+        assert_eq!(plan[0].1, FlagDemand::NONE);
+        assert_eq!(plan[1].1, FlagDemand::NONE);
+        assert_eq!(plan[2].1, expected_cmp);
+        assert_eq!(plan[3].1, FlagDemand::NONE);
+
+        let lifted = lifter
+            .lift_block_with_flag_demand(&block, 0x1000, options)
+            .unwrap();
+        let written_flags = |fragment: &Fragment| -> Vec<u32> {
+            fragment
+                .nodes
+                .iter()
+                .filter_map(|node| match node {
+                    crate::ir::Node::WriteReg { reg, .. }
+                    | crate::ir::Node::WriteRegCond { reg, .. }
+                        if reg.id.role == RegisterRole::Flag =>
+                    {
+                        Some(reg.id.cid)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(written_flags(&lifted[0].fragment).is_empty());
+        assert!(written_flags(&lifted[1].fragment).is_empty());
+        let cmp_flags = written_flags(&lifted[2].fragment);
+        assert_eq!(cmp_flags.len(), 3);
+        assert!(cmp_flags.contains(&crate::x86::regmap::ZF));
+        assert!(cmp_flags.contains(&crate::x86::regmap::SF));
+        assert!(cmp_flags.contains(&crate::x86::regmap::OF));
+        assert!(!cmp_flags.contains(&crate::x86::regmap::CF));
+        assert!(!cmp_flags.contains(&crate::x86::regmap::PF));
+        assert!(!cmp_flags.contains(&crate::x86::regmap::AF));
+
+        // Fault boundary: add rax, rbx; mov rcx, [rdx]; cmp rax, rcx; jle +2
+        let faulting = [
+            0x48, 0x01, 0xd8, // add rax, rbx
+            0x48, 0x8b, 0x0a, // mov rcx, [rdx]
+            0x48, 0x39, 0xc8, // cmp rax, rcx
+            0x7e, 0x02, // jle +2
+        ];
+        let strict_plan = lifter
+            .analyze_block_flag_demand(&faulting, 0x2000, options)
+            .unwrap();
+        assert_eq!(
+            strict_plan[0].1,
+            FlagDemand::ALL,
+            "strict mode must preserve flags before a potentially faulting load"
+        );
+        let relaxed_plan = lifter
+            .analyze_block_flag_demand(
+                &faulting,
+                0x2000,
+                BlockFlagDemandOptions {
+                    exit_demand: FlagDemand::NONE,
+                    assume_fault_state_unobserved: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(relaxed_plan[0].1, FlagDemand::NONE);
+    }
+
+    #[cfg(all(feature = "x86", feature = "simplify"))]
+    #[test]
+    fn x86_fuse_flag_conditions_collapses_cmp_and_test_consumers() {
+        use architectura_core::{CmpOp, RegisterRole};
+
+        let lifter = Lifter::builder(TargetArch::X86_64)
+            .fuse_flag_conditions(true)
+            .build()
+            .unwrap();
+
+        let branch_cases: &[(u8, CmpOp, u32, u32)] = &[
+            (
+                0x74,
+                CmpOp::Eq,
+                crate::x86::regmap::RAX,
+                crate::x86::regmap::RBX,
+            ),
+            (
+                0x75,
+                CmpOp::Ne,
+                crate::x86::regmap::RAX,
+                crate::x86::regmap::RBX,
+            ),
+            (
+                0x72,
+                CmpOp::ULt,
+                crate::x86::regmap::RAX,
+                crate::x86::regmap::RBX,
+            ),
+            (
+                0x73,
+                CmpOp::ULe,
+                crate::x86::regmap::RBX,
+                crate::x86::regmap::RAX,
+            ),
+            (
+                0x76,
+                CmpOp::ULe,
+                crate::x86::regmap::RAX,
+                crate::x86::regmap::RBX,
+            ),
+            (
+                0x77,
+                CmpOp::ULt,
+                crate::x86::regmap::RBX,
+                crate::x86::regmap::RAX,
+            ),
+            (
+                0x7c,
+                CmpOp::SLt,
+                crate::x86::regmap::RAX,
+                crate::x86::regmap::RBX,
+            ),
+            (
+                0x7d,
+                CmpOp::SLe,
+                crate::x86::regmap::RBX,
+                crate::x86::regmap::RAX,
+            ),
+            (
+                0x7e,
+                CmpOp::SLe,
+                crate::x86::regmap::RAX,
+                crate::x86::regmap::RBX,
+            ),
+            (
+                0x7f,
+                CmpOp::SLt,
+                crate::x86::regmap::RBX,
+                crate::x86::regmap::RAX,
+            ),
+        ];
+
+        for &(jcc, expected_op, expected_lhs, expected_rhs) in branch_cases {
+            // cmp rax, rbx; jcc +6; mov eax, 1; ret; mov eax, 2; ret
+            let code = [
+                0x48, 0x39, 0xd8, // cmp rax, rbx
+                jcc, 0x06, // jcc +6
+                0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+                0xc3, // ret
+                0xb8, 0x02, 0x00, 0x00, 0x00, // mov eax, 2
+                0xc3, // ret
+            ];
+            let func = lifter.discover_slice(&code, 0x1000, 0x1000).unwrap();
+            let entry = func.function.block(func.function.entry()).unwrap();
+            let crate::ir::Terminator::Branch {
+                condition: Some(cond),
+                ..
+            } = &entry.terminator
+            else {
+                panic!("expected branch terminator for jcc {jcc:#x}");
+            };
+            let frag = &entry.fragments[cond.fragment];
+            assert!(
+                !frag.nodes.iter().any(|node| matches!(
+                    node,
+                    crate::ir::Node::ReadReg { reg, .. } if reg.id.role == RegisterRole::Flag
+                )),
+                "fused jcc {jcc:#x} must not read any flag register"
+            );
+            let Some(crate::ir::Node::Compare { op, a, b, .. }) = frag
+                .nodes
+                .iter()
+                .find(|n| n.outputs().contains(&cond.value))
+            else {
+                panic!(
+                    "expected direct Compare for fused jcc {jcc:#x}, got {:?}",
+                    frag.nodes
+                );
+            };
+            assert_eq!(*op, expected_op, "jcc {jcc:#x}");
+            let read_cid = |v: crate::ir::ValueId| {
+                frag.nodes.iter().find_map(|n| match n {
+                    crate::ir::Node::ReadReg { dst, reg } if *dst == v => Some(reg.id.cid),
+                    _ => None,
+                })
+            };
+            assert_eq!(read_cid(*a), Some(expected_lhs), "jcc {jcc:#x} lhs");
+            assert_eq!(read_cid(*b), Some(expected_rhs), "jcc {jcc:#x} rhs");
+        }
+
+        // test rax, rax; jle +6; mov eax, 1; ret; mov eax, 2; ret
+        for &(jcc, expected_op) in &[(0x7e_u8, CmpOp::SLe), (0x7f_u8, CmpOp::SLt)] {
+            let code = [
+                0x48, 0x85, 0xc0, // test rax, rax
+                jcc, 0x06, // jcc +6
+                0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3, 0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3,
+            ];
+            let func = lifter.discover_slice(&code, 0x2000, 0x2000).unwrap();
+            let entry = func.function.block(func.function.entry()).unwrap();
+            let crate::ir::Terminator::Branch {
+                condition: Some(cond),
+                ..
+            } = &entry.terminator
+            else {
+                panic!("expected branch terminator");
+            };
+            let frag = &entry.fragments[cond.fragment];
+            assert!(!frag.nodes.iter().any(|node| matches!(
+                node,
+                crate::ir::Node::ReadReg { reg, .. } if reg.id.role == RegisterRole::Flag
+            )));
+            let Some(crate::ir::Node::Compare { op, .. }) = frag
+                .nodes
+                .iter()
+                .find(|n| n.outputs().contains(&cond.value))
+            else {
+                panic!("expected direct Compare for fused test+jcc {jcc:#x}");
+            };
+            assert_eq!(*op, expected_op);
+        }
+
+        // cmp rax, rbx; cmovl rax, rcx; xor edx, edx; ret
+        // (xor edx, edx kills cmp's flags before ret, so cmp's flag writes become dead)
+        let cmov_code = [
+            0x48, 0x39, 0xd8, // cmp rax, rbx
+            0x48, 0x0f, 0x4c, 0xc1, // cmovl rax, rcx
+            0x31, 0xd2, // xor edx, edx
+            0xc3, // ret
+        ];
+        let cmov_func = lifter.discover_slice(&cmov_code, 0x3000, 0x3000).unwrap();
+        let entry = cmov_func
+            .function
+            .block(cmov_func.function.entry())
+            .unwrap();
+        assert!(
+            !entry.fragments[0].nodes.iter().any(|node| matches!(
+                node,
+                crate::ir::Node::WriteReg { reg, .. } if reg.id.role == RegisterRole::Flag
+            )),
+            "dead cmp flag writes should be eliminated once cmovl is fused"
+        );
+        assert!(entry.fragments[1]
+            .nodes
+            .iter()
+            .any(|node| matches!(node, crate::ir::Node::Compare { op: CmpOp::SLt, .. })));
+        assert!(!entry.fragments[1].nodes.iter().any(|node| matches!(
+            node,
+            crate::ir::Node::ReadReg { reg, .. } if reg.id.role == RegisterRole::Flag
+        )));
+
+        // cmp rax, rbx; setge al; ret
+        let setcc_code = [
+            0x48, 0x39, 0xd8, // cmp rax, rbx
+            0x0f, 0x9d, 0xc0, // setge al
+            0xc3, // ret
+        ];
+        let setcc_func = lifter.discover_slice(&setcc_code, 0x4000, 0x4000).unwrap();
+        let entry = setcc_func
+            .function
+            .block(setcc_func.function.entry())
+            .unwrap();
+        assert!(entry.fragments[1]
+            .nodes
+            .iter()
+            .any(|node| matches!(node, crate::ir::Node::Compare { op: CmpOp::SLe, .. })));
+        assert!(!entry.fragments[1].nodes.iter().any(|node| matches!(
+            node,
+            crate::ir::Node::ReadReg { reg, .. } if reg.id.role == RegisterRole::Flag
+        )));
+    }
+
+    #[cfg(feature = "arm64")]
+    #[test]
+    fn aarch64_flag_demand_and_fuse_flag_conditions() {
+        use architectura_core::{Flag, RegisterRole};
+
+        let lifter = Lifter::aarch64().unwrap();
+        // adds x0, x1, x2 (0xab02_0020)
+        let adds_no_flags = lifter
+            .lift_instruction_with_flag_demand(
+                &0xab02_0020_u32.to_le_bytes(),
+                0x1000,
+                FlagDemand::NONE,
+            )
+            .unwrap();
+        assert!(!adds_no_flags.fragment.nodes.iter().any(|node| matches!(
+            node,
+            crate::ir::Node::WriteReg { reg, .. }
+                | crate::ir::Node::WriteRegCond { reg, .. }
+                if reg.id.role == RegisterRole::Flag
+        )));
+
+        // adds x0, x1, x2; cmp x0, x3; b.le +8
+        let mut block = Vec::new();
+        block.extend_from_slice(&0xab02_0020_u32.to_le_bytes()); // adds x0, x1, x2
+        block.extend_from_slice(&0xeb03_001f_u32.to_le_bytes()); // cmp x0, x3
+        block.extend_from_slice(&0x5400_004d_u32.to_le_bytes()); // b.le +8
+        let options = BlockFlagDemandOptions::with_exit_demand(FlagDemand::NONE);
+        let plan = lifter
+            .analyze_block_flag_demand(&block, 0x1000, options)
+            .unwrap();
+        let expected_cmp = FlagDemand::only(Flag::Zero)
+            .with(Flag::Sign)
+            .with(Flag::Overflow);
+        assert_eq!(plan.len(), 3);
+        assert_eq!(plan[0].1, FlagDemand::NONE);
+        assert_eq!(plan[1].1, expected_cmp);
+        assert_eq!(plan[2].1, FlagDemand::NONE);
+
+        let lifted = lifter
+            .lift_block_with_flag_demand(&block, 0x1000, options)
+            .unwrap();
+        assert!(!lifted[0].fragment.nodes.iter().any(|node| matches!(
+            node,
+            crate::ir::Node::WriteReg { reg, .. } if reg.id.role == RegisterRole::Flag
+        )));
+        let cmp_flag_cids: Vec<u32> = lifted[1]
+            .fragment
+            .nodes
+            .iter()
+            .filter_map(|node| match node {
+                crate::ir::Node::WriteReg { reg, .. } if reg.id.role == RegisterRole::Flag => {
+                    Some(reg.id.cid)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(cmp_flag_cids.contains(&crate::arm64::regmap::N));
+        assert!(cmp_flag_cids.contains(&crate::arm64::regmap::Z));
+        assert!(cmp_flag_cids.contains(&crate::arm64::regmap::V));
+        assert!(!cmp_flag_cids.contains(&crate::arm64::regmap::C));
+
+        #[cfg(feature = "simplify")]
+        {
+            use architectura_core::CmpOp;
+
+            let fused_lifter = Lifter::builder(TargetArch::AArch64)
+                .fuse_flag_conditions(true)
+                .build()
+                .unwrap();
+
+            let arm_cases: &[(u32, CmpOp)] = &[
+                (0x0, CmpOp::Eq),  // b.eq
+                (0x1, CmpOp::Ne),  // b.ne
+                (0x2, CmpOp::ULe), // b.hs -> ULe(x1, x0)
+                (0x3, CmpOp::ULt), // b.lo -> ULt(x0, x1)
+                (0x8, CmpOp::ULt), // b.hi -> ULt(x1, x0)
+                (0x9, CmpOp::ULe), // b.ls -> ULe(x0, x1)
+                (0xa, CmpOp::SLe), // b.ge -> SLe(x1, x0)
+                (0xb, CmpOp::SLt), // b.lt -> SLt(x0, x1)
+                (0xc, CmpOp::SLt), // b.gt -> SLt(x1, x0)
+                (0xd, CmpOp::SLe), // b.le -> SLe(x0, x1)
+            ];
+            for &(cond_bits, expected_op) in arm_cases {
+                let mut code = Vec::new();
+                code.extend_from_slice(&0xeb01_001f_u32.to_le_bytes()); // cmp x0, x1
+                code.extend_from_slice(&(0x5400_0060_u32 | cond_bits).to_le_bytes()); // b.cond +12
+                code.extend_from_slice(&0xd280_0020_u32.to_le_bytes()); // mov x0, #1
+                code.extend_from_slice(&0xd65f_03c0_u32.to_le_bytes()); // ret
+                code.extend_from_slice(&0xd280_0040_u32.to_le_bytes()); // mov x0, #2
+                code.extend_from_slice(&0xd65f_03c0_u32.to_le_bytes()); // ret
+
+                let func = fused_lifter.discover_slice(&code, 0x2000, 0x2000).unwrap();
+                let entry = func.function.block(func.function.entry()).unwrap();
+                let crate::ir::Terminator::Branch {
+                    condition: Some(cond),
+                    ..
+                } = &entry.terminator
+                else {
+                    panic!("expected branch terminator for AArch64 cond {cond_bits:#x}");
+                };
+                let frag = &entry.fragments[cond.fragment];
+                assert!(
+                    !frag.nodes.iter().any(|node| matches!(
+                        node,
+                        crate::ir::Node::ReadReg { reg, .. } if reg.id.role == RegisterRole::Flag
+                    )),
+                    "fused AArch64 b.cond {cond_bits:#x} must not read any flag register"
+                );
+                let Some(crate::ir::Node::Compare { op, .. }) = frag
+                    .nodes
+                    .iter()
+                    .find(|n| n.outputs().contains(&cond.value))
+                else {
+                    panic!(
+                        "expected direct Compare for fused AArch64 b.cond {cond_bits:#x}, got {:?}",
+                        frag.nodes
+                    );
+                };
+                assert_eq!(*op, expected_op, "AArch64 cond {cond_bits:#x}");
+            }
+        }
     }
 }

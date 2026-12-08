@@ -23,7 +23,7 @@ pub use demand::{
 // programs can use them; they stay importable from here for existing users.
 pub use architectura_core::known_bits::{KnownBits, SmallUnsignedRange, UnsignedRange, MAX_BITS};
 pub use simplify::{
-    simplify_fragment, simplify_fragment_with_summary, simplify_function,
+    fuse_flag_conditions, simplify_fragment, simplify_fragment_with_summary, simplify_function,
     simplify_function_unsummarized, simplify_function_with_summary, FunctionRewriteReport,
     FunctionSimplifyReport, RuleDecisionStats, RuleId, RuleStats, SemanticsDelta, SimplifyConfig,
     SimplifyContext, SimplifyError, SimplifyOutcome, SimplifyReport, SimplifyStats, ValueAliases,
