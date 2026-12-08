@@ -113,72 +113,13 @@ impl OpaqueEnvironment for GapEnvironment {
         &mut self,
         invocation: OpaqueInvocation<'_>,
     ) -> Result<architectura::reference::ObservedOpaqueResult, EnvironmentError> {
-        // Fixed-point conversions take an implementation-supplied primitive.
-        // Its deterministic test result also detects swapped inputs or widths.
-        if invocation.descriptor.identity.name.ends_with(".fixed") {
-            return Ok(architectura::reference::OpaqueResult {
-                outputs: self.invoke_opaque(invocation)?,
-                effects: None,
-                fault: None,
-            }
-            .into());
-        }
         self.0.invoke_opaque_observed(invocation)
     }
     fn invoke_opaque(
         &mut self,
         invocation: OpaqueInvocation<'_>,
     ) -> Result<Vec<BitVector>, EnvironmentError> {
-        let name = invocation.descriptor.identity.name.as_str();
-        assert!(
-            matches!(
-                name,
-                "aarch64.fcvtzs.fixed"
-                    | "aarch64.fcvtzu.fixed"
-                    | "aarch64.scvtf.fixed"
-                    | "aarch64.ucvtf.fixed"
-            ),
-            "{name}"
-        );
-        let outputs = {
-            let [output] = invocation.descriptor.outputs.as_slice() else {
-                panic!("{name}: {:?}", invocation.descriptor.outputs);
-            };
-            let [source, fbits] = invocation.arguments else {
-                panic!("{name}: {:?}", invocation.arguments);
-            };
-            let low = source.low_u64() ^ fbits.low_u64().rotate_left(17);
-            let value = u128::from(low) | (u128::from(low.rotate_left(32)) << 64);
-            vec![BitVector::from_u128(value, 128)
-                .unwrap()
-                .truncate(output.bits)
-                .unwrap()]
-        };
-        assert_eq!(invocation.descriptor.registers.len(), 2, "{name}");
-        for (register, effect) in [
-            (
-                regmap::REG_FPCR,
-                architectura_core::OpaqueRegisterEffectKind::Read,
-            ),
-            (
-                regmap::REG_FPSR,
-                architectura_core::OpaqueRegisterEffectKind::ConservativeClobber,
-            ),
-        ] {
-            assert!(invocation
-                .descriptor
-                .registers
-                .iter()
-                .any(|item| item.target
-                    == architectura_core::OpaqueRegisterTarget::Slice(register)
-                    && item.effect == effect));
-        }
-        assert!(matches!(
-            &invocation.descriptor.faults,
-            architectura_core::OpaqueFaultBehavior::Unknown
-        ));
-        assert!(invocation.descriptor.volatile);
-        Ok(outputs)
+        self.0.invoke_opaque(invocation)
     }
 }
 impl FloatingPointEnvironment for GapEnvironment {

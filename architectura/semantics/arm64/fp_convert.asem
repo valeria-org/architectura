@@ -5,10 +5,10 @@ import "registers.asem";
 // Floating-point width conversions and integer <-> floating-point conversions,
 // scalar and AdvSIMD. Each `*_effects` boundary is the FPCR read / FPSR
 // cumulative-flag (and possible trap) update of the conversions before it: the
-// value dataflow is exact, the status/trap edge stays a narrow opaque that
-// precedes the destination write. The `*_fixed` intrinsics are the
-// fixed-point (`#fbits`) spellings, whose power-of-two scaling is part of the
-// value relation and is retained as one deterministic architecture primitive.
+// value dataflow is exact, and the status/trap edge stays a narrow zero-output
+// opaque that precedes the destination write. Fixed-point (`#fbits`) spellings
+// lower concretely through exact FP micro-ops (FP32/FP64 and FP16->int) or
+// exact integer-only IEEE-754 binary16 rounding (int->FP16).
 
 opaque intrinsic fcvt_effects {
     identity: "aarch64.fcvt.effects";
@@ -217,13 +217,12 @@ opaque intrinsic scvtf_effects {
         reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
     };
 }
-opaque intrinsic scvtf_fixed {
-    identity: "aarch64.scvtf.fixed";
-    revision: 0;
+opaque intrinsic scvtf_fixed_effects {
+    identity: "aarch64.scvtf.fixed.effects";
+    revision: 1;
     reason: architecture_intrinsic;
-    inputs: (value, custom(17986));
+    inputs: (value, value);
     outputs: ();
-    default_output: value defined;
     registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
     memory: none;
     faults: unknown;
@@ -263,13 +262,12 @@ opaque intrinsic ucvtf_effects {
         reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
     };
 }
-opaque intrinsic ucvtf_fixed {
-    identity: "aarch64.ucvtf.fixed";
-    revision: 0;
+opaque intrinsic ucvtf_fixed_effects {
+    identity: "aarch64.ucvtf.fixed.effects";
+    revision: 1;
     reason: architecture_intrinsic;
-    inputs: (value, custom(17986));
+    inputs: (value, value);
     outputs: ();
-    default_output: value defined;
     registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
     memory: none;
     faults: unknown;
@@ -516,52 +514,6 @@ opaque intrinsic fcvtzu_effects {
         reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
     };
 }
-opaque intrinsic fcvtzs_fixed {
-    identity: "aarch64.fcvtzs.fixed";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, custom(17986));
-    outputs: ();
-    default_output: value defined;
-    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
-    memory: none;
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: true;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, faults, ordering, external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
-    };
-}
-opaque intrinsic fcvtzu_fixed {
-    identity: "aarch64.fcvtzu.fixed";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, custom(17986));
-    outputs: ();
-    default_output: value defined;
-    registers: (register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber);
-    memory: none;
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: true;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, faults, ordering, external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (missing_architectural_state, missing_fault_detail, opaque_primitive);
-    };
-}
 
 // `FCVT Sd, Dn` (and the other IEEE width pairs): source width from operand 1,
 // destination width from the register. Narrowing can raise OFC/UFC/IXC and S/D
@@ -668,13 +620,270 @@ pattern FCVTXN {
     }
 }
 
-// Fixed-point `#fbits` spelling (`operand_count >= 3`): the scaled conversion
-// is one deterministic architecture primitive taking the scale operand.
-fragment fixed_point(effects: opaque) {
+// Exact integer-only IEEE-754 binary16 FixedToFP (`elem * 2^-fbits`), honoring
+// FPCR.RMode, FPCR.FZ16, FPCR.AH, and FPCR.UFE while ignoring FPCR.AHP. Single
+// rounding avoids double-rounding even for 64-bit integer inputs landing in
+// binary16 subnormals, and emits the exact ARM status word (bit 29 marks an
+// unconditional FZ16 output flush that raises UFC without trapping under UFE).
+fragment fixed_to_fp16_lane(elem: value, in_bits: const, is_signed: const, control: value) -> (converted, lane_status) {
+    let zero_in = const 0 : bits<in_bits>;
+    static if is_signed {
+        let sign_shift = const sub(in_bits, 1) : bits<in_bits>;
+        let sign_shifted = binop lshr(elem, sign_shift) : bits<in_bits>;
+        let neg = trunc(sign_shifted) : bits<1>;
+        let neg_elem = binop sub(zero_in, elem) : bits<in_bits>;
+        let mag_in = select(neg, neg_elem, elem);
+        let mag = zext(mag_in) : bits<64>;
+    } else {
+        let neg = const 0 : bits<1>;
+        let mag = zext(elem) : bits<64>;
+    }
+    let zero64 = const 0 : bits<64>;
+    let is_zero = cmp eq(mag, zero64);
+
+    let one32 = const 1 : bits<32>;
+    let ah_wide = binop lshr(control, one32) : bits<32>;
+    let ah = trunc(ah_wide) : bits<1>;
+    let fz16_shift = const 19 : bits<32>;
+    let fz16_wide = binop lshr(control, fz16_shift) : bits<32>;
+    let fz16 = trunc(fz16_wide) : bits<1>;
+    let ufe_shift = const 11 : bits<32>;
+    let ufe_wide = binop lshr(control, ufe_shift) : bits<32>;
+    let ufe = trunc(ufe_wide) : bits<1>;
+    let rmode_shift = const 22 : bits<32>;
+    let rmode_wide = binop lshr(control, rmode_shift) : bits<32>;
+    let rmode_mask = const 3 : bits<32>;
+    let rmode_masked = binop and(rmode_wide, rmode_mask) : bits<32>;
+    let rmode = trunc(rmode_masked) : bits<2>;
+    let rm_rn = const 0 : bits<2>;
+    let rm_rp = const 1 : bits<2>;
+    let rm_rm = const 2 : bits<2>;
+    let is_rn = cmp eq(rmode, rm_rn);
+    let is_rp = cmp eq(rmode, rm_rp);
+    let is_rm = cmp eq(rmode, rm_rm);
+    let not_neg = unop not(neg) : bits<1>;
+
+    let one64 = const 1 : bits<64>;
+    let mask63 = const 63 : bits<64>;
+    let mag_nz = binop umax(mag, one64) : bits<64>;
+    let lz = unop clz(mag_nz) : bits<64>;
+    let lz_sh = binop and(lz, mask63) : bits<64>;
+    let norm = binop shl(mag_nz, lz_sh) : bits<64>;
+    let c63 = const 63 : bits<16>;
+    let lz16 = trunc(lz) : bits<16>;
+    let high_bit = binop sub(c63, lz16) : bits<16>;
+    let fbits16 = const imm_of_operand(2) : bits<16>;
+    let exp = binop sub(high_bit, fbits16) : bits<16>;
+
+    let neg14 = const -14 : bits<16>;
+    let neg24 = const -24 : bits<16>;
+    let neg25 = const -25 : bits<16>;
+    let pos15 = const 15 : bits<16>;
+    let zero16 = const 0 : bits<16>;
+    let exp_lt_min = cmp slt(exp, neg14);
+    let exp_ge_neg24 = cmp sge(exp, neg24);
+    let exp_eq_neg25 = cmp eq(exp, neg25);
+    let exp_gt_max = cmp sgt(exp, pos15);
+
+    // Unconstrained rounding (AFP after-rounding tininess when FPCR.AH == 1).
+    let c53 = const 53 : bits<64>;
+    let c52 = const 52 : bits<64>;
+    let free_m = binop lshr(norm, c53) : bits<64>;
+    let free_rem_mask = const 0x001f_ffff_ffff_ffff : bits<64>;
+    let free_rem = binop and(norm, free_rem_mask) : bits<64>;
+    let free_inexact = cmp ne(free_rem, zero64);
+    let free_half_wide = binop lshr(norm, c52) : bits<64>;
+    let free_half = trunc(free_half_wide) : bits<1>;
+    let free_below_mask = const 0x000f_ffff_ffff_ffff : bits<64>;
+    let free_below_bits = binop and(norm, free_below_mask) : bits<64>;
+    let free_below = cmp ne(free_below_bits, zero64);
+    let free_odd = trunc(free_m) : bits<1>;
+    let free_tie_or_below = binop or(free_below, free_odd) : bits<1>;
+    let free_rn_up = binop and(free_half, free_tie_or_below) : bits<1>;
+    let free_rn_up = binop and(is_rn, free_rn_up) : bits<1>;
+    let free_rp_up = binop and(is_rp, free_inexact) : bits<1>;
+    let free_rp_up = binop and(free_rp_up, not_neg) : bits<1>;
+    let free_rm_up = binop and(is_rm, free_inexact) : bits<1>;
+    let free_rm_up = binop and(free_rm_up, neg) : bits<1>;
+    let free_up = binop or(free_rn_up, free_rp_up) : bits<1>;
+    let free_up = binop or(free_up, free_rm_up) : bits<1>;
+    let free_up64 = zext(free_up) : bits<64>;
+    let free_rounded = binop add(free_m, free_up64) : bits<64>;
+    let c2048 = const 2048 : bits<64>;
+    let free_carry = cmp uge(free_rounded, c2048);
+    let free_carry16 = zext(free_carry) : bits<16>;
+    let free_exp = binop add(exp, free_carry16) : bits<16>;
+    let tiny_alt_exp = cmp slt(free_exp, neg14);
+    let tiny_alternative = binop and(exp_lt_min, tiny_alt_exp) : bits<1>;
+
+    // Constrained rounding (effective_exp = max(exp, -14)). For exp >= -24,
+    // shift is in 53..=63; for exp == -25, round bit is MSB(norm) = 1; for
+    // exp <= -26, kept = 0, round bit = 0, sticky = 1.
+    let raw_extra = binop sub(neg14, exp) : bits<16>;
+    let extra16 = select(exp_lt_min, raw_extra, zero16);
+    let extra64 = zext(extra16) : bits<64>;
+    let raw_shift = binop add(c53, extra64) : bits<64>;
+    let shift_safe = select(exp_ge_neg24, raw_shift, c53);
+    let shift_safe = binop and(shift_safe, mask63) : bits<64>;
+    let shift_m1 = binop sub(shift_safe, one64) : bits<64>;
+    let shift_m1 = binop and(shift_m1, mask63) : bits<64>;
+
+    let kept_in_range = binop lshr(norm, shift_safe) : bits<64>;
+    let kept = select(exp_ge_neg24, kept_in_range, zero64);
+
+    let rbit_wide = binop lshr(norm, shift_m1) : bits<64>;
+    let rbit_in_range = trunc(rbit_wide) : bits<1>;
+    let one1 = const 1 : bits<1>;
+    let zero1 = const 0 : bits<1>;
+    let rbit_tiny = select(exp_eq_neg25, one1, zero1);
+    let round_bit = select(exp_ge_neg24, rbit_in_range, rbit_tiny);
+
+    let below_unit = binop shl(one64, shift_m1) : bits<64>;
+    let below_mask = binop sub(below_unit, one64) : bits<64>;
+    let below_bits = binop and(norm, below_mask) : bits<64>;
+    let below_in_range = cmp ne(below_bits, zero64);
+    let low63_mask = const 0x7fff_ffff_ffff_ffff : bits<64>;
+    let low63_bits = binop and(norm, low63_mask) : bits<64>;
+    let below_neg25 = cmp ne(low63_bits, zero64);
+    let below_tiny = select(exp_eq_neg25, below_neg25, one1);
+    let below = select(exp_ge_neg24, below_in_range, below_tiny);
+    let inexact = binop or(round_bit, below) : bits<1>;
+
+    let kept_odd = trunc(kept) : bits<1>;
+    let tie_or_below = binop or(below, kept_odd) : bits<1>;
+    let rn_up = binop and(round_bit, tie_or_below) : bits<1>;
+    let rn_up = binop and(is_rn, rn_up) : bits<1>;
+    let rp_up = binop and(is_rp, inexact) : bits<1>;
+    let rp_up = binop and(rp_up, not_neg) : bits<1>;
+    let rm_up = binop and(is_rm, inexact) : bits<1>;
+    let rm_up = binop and(rm_up, neg) : bits<1>;
+    let up = binop or(rn_up, rp_up) : bits<1>;
+    let up = binop or(up, rm_up) : bits<1>;
+    let up64 = zext(up) : bits<64>;
+    let mant = binop add(kept, up64) : bits<64>;
+
+    let effective = select(exp_lt_min, neg14, exp);
+    let c14 = const 14 : bits<16>;
+    let exp_minus1 = binop add(effective, c14) : bits<16>;
+    let exp_minus1_64 = zext(exp_minus1) : bits<64>;
+    let c10 = const 10 : bits<64>;
+    let exp_shifted = binop shl(exp_minus1_64, c10) : bits<64>;
+    let raw = binop add(mant, exp_shifted) : bits<64>;
+
+    let sign_mask16 = const 0x8000 : bits<16>;
+    let sign16 = select(neg, sign_mask16, zero16);
+    let c7c00_64 = const 0x7c00 : bits<64>;
+    let raw_overflow = cmp uge(raw, c7c00_64);
+    let overflow = binop or(exp_gt_max, raw_overflow) : bits<1>;
+
+    let rp_inf = binop and(is_rp, not_neg) : bits<1>;
+    let rm_inf = binop and(is_rm, neg) : bits<1>;
+    let use_inf = binop or(is_rn, rp_inf) : bits<1>;
+    let use_inf = binop or(use_inf, rm_inf) : bits<1>;
+    let inf16 = const 0x7c00 : bits<16>;
+    let max_fin16 = const 0x7bff : bits<16>;
+    let ovf_mag16 = select(use_inf, inf16, max_fin16);
+    let raw16 = trunc(raw) : bits<16>;
+    let norm_mag16 = select(overflow, ovf_mag16, raw16);
+    let norm_res16 = binop or(sign16, norm_mag16) : bits<16>;
+
+    let no_ah = unop not(ah) : bits<1>;
+    let flush_std = binop and(exp_lt_min, fz16) : bits<1>;
+    let flush_std = binop and(flush_std, no_ah) : bits<1>;
+    let flush_alt = binop and(exp_lt_min, fz16) : bits<1>;
+    let flush_alt = binop and(flush_alt, ah) : bits<1>;
+    let flush_alt = binop and(flush_alt, tiny_alternative) : bits<1>;
+    let flushed = binop or(flush_std, flush_alt) : bits<1>;
+
+    let nonzero_res16 = select(flushed, sign16, norm_res16);
+    let converted = select(is_zero, zero16, nonzero_res16);
+
+    let zero32 = const 0 : bits<32>;
+    let st_ofc_ixc = const 20 : bits<32>;
+    let st_ufc_flush = const 0x2000_0008 : bits<32>;
+    let st_ufc_ixc_flush = const 0x2000_0018 : bits<32>;
+    let st_ixc = const 16 : bits<32>;
+    let st_ufc = const 8 : bits<32>;
+    let tiny_for_ufc = select(ah, tiny_alternative, exp_lt_min);
+    let ufc_cond = binop or(inexact, ufe) : bits<1>;
+    let raise_ufc = binop and(tiny_for_ufc, ufc_cond) : bits<1>;
+    let norm_st = select(inexact, st_ixc, zero32);
+    let ufc_bits = select(raise_ufc, st_ufc, zero32);
+    let norm_st = binop or(norm_st, ufc_bits) : bits<32>;
+    let norm_or_ovf_st = select(overflow, st_ofc_ixc, norm_st);
+    let flush_st = select(flush_alt, st_ufc_ixc_flush, st_ufc_flush);
+    let nonzero_st = select(flushed, flush_st, norm_or_ovf_st);
+    let lane_status = select(is_zero, zero32, nonzero_st);
+}
+
+// Fixed-point `#fbits` integer -> FP conversion (`operand_count >= 3`):
+// - FP32 / FP64: `int_to_fp_ex` followed by exact multiplication by `2^-fbits`
+//   (always normal for `fbits in 1..=64`; zero double rounding, zero extra flags).
+// - FP16: exact single-rounded `fixed_to_fp16_lane` with per-lane status trace.
+fragment int_to_fp_fixed_packed(sign: signedness, is_signed: const, effects: opaque, fixed_effects: opaque) {
+    let source = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let result = const 0 : bits<mul(elem_bits, lane_count)>;
+    static if elem_bits_eq(16) {
+        let control = read reg FPCR : bits<32>;
+        let trace = const 0 : bits<mul(32, lane_count)>;
+        static for lane in 0 .. lane_count {
+            let elem = vec_extract(source, lane) : bits<16>;
+            expand fixed_to_fp16_lane(elem, 16, is_signed, control) -> (converted, lane_status);
+            let result = vec_insert(result, converted, lane);
+            let trace = vec_insert(trace, lane_status, lane);
+        }
+        opaque () = fixed_effects(source, trace) : bits<mul(elem_bits, lane_count)>;
+    } else {
+        static if elem_bits_eq(32) {
+            let scale = const shl(sub(127, imm_of_operand(2)), 23) : bits<32>;
+        } else {
+            let scale = const shl(sub(1023, imm_of_operand(2)), 52) : bits<64>;
+        }
+        static for lane in 0 .. lane_count {
+            let elem = vec_extract(source, lane) : bits<elem_bits>;
+            let unscaled = int_to_fp_ex sign(elem) : bits<elem_bits> round(control_reg FPCR);
+            let scaled = fp_binop mul(unscaled, scale) : bits<elem_bits>;
+            let result = vec_insert(result, scaled, lane);
+        }
+        opaque () = effects(source) : bits<mul(elem_bits, lane_count)>;
+    }
+    let full = zext(result) : bits<operand_width(0)>;
+    write operand 0 <- full;
+}
+
+fragment int_to_fp_fixed_scalar(sign: signedness, is_signed: const, effects: opaque, fixed_effects: opaque) {
     let source = read operand 1 : bits<operand_width(1)>;
-    let fbits = read operand 2 : bits<operand_width(2)>;
-    opaque (scaled) = effects(source, fbits) : bits<dst_width>;
-    write operand 0 <- scaled;
+    static if dst_width_eq(16) {
+        let control = read reg FPCR : bits<32>;
+        static if operand_width(1) >= 64 {
+            expand fixed_to_fp16_lane(source, 64, is_signed, control) -> (converted, lane_status);
+            opaque () = fixed_effects(source, lane_status) : bits<64>;
+            write operand 0 <- converted;
+        } else {
+            static if operand_width(1) >= 32 {
+                expand fixed_to_fp16_lane(source, 32, is_signed, control) -> (converted, lane_status);
+                opaque () = fixed_effects(source, lane_status) : bits<32>;
+                write operand 0 <- converted;
+            } else {
+                expand fixed_to_fp16_lane(source, 16, is_signed, control) -> (converted, lane_status);
+                opaque () = fixed_effects(source, lane_status) : bits<16>;
+                write operand 0 <- converted;
+            }
+        }
+    } else {
+        let unscaled = int_to_fp_ex sign(source) : bits<dst_width> round(control_reg FPCR);
+        static if dst_width_eq(32) {
+            let scale = const shl(sub(127, imm_of_operand(2)), 23) : bits<32>;
+            let scaled = fp_binop mul(unscaled, scale) : bits<32>;
+            opaque () = effects(source) : bits<operand_width(1)>;
+            write operand 0 <- scaled;
+        } else {
+            let scale = const shl(sub(1023, imm_of_operand(2)), 52) : bits<64>;
+            let scaled = fp_binop mul(unscaled, scale) : bits<64>;
+            opaque () = effects(source) : bits<operand_width(1)>;
+            write operand 0 <- scaled;
+        }
+    }
 }
 
 // Integer -> floating-point with FPCR rounding (IXC, and OFC for half
@@ -695,10 +904,15 @@ fragment int_to_fp_scalar(sign: signedness, effects: opaque) {
     write operand 0 <- converted;
 }
 
-template int_to_fp<SIGN: signedness, EFFECTS: opaque, FIXED: opaque>() {
+template int_to_fp<SIGN: signedness, EFFECTS: opaque, FIXED_EFFECTS: opaque>(is_signed: width) {
     static if operand_count >= 3 {
-        expand fixed_point(FIXED);
-        finish fallthrough;
+        static if is_vector {
+            expand int_to_fp_fixed_packed(SIGN, is_signed, EFFECTS, FIXED_EFFECTS);
+            finish fallthrough;
+        } else {
+            expand int_to_fp_fixed_scalar(SIGN, is_signed, EFFECTS, FIXED_EFFECTS);
+            finish fallthrough;
+        }
     } else {
         static if is_vector {
             expand int_to_fp_packed(SIGN, EFFECTS);
@@ -709,8 +923,181 @@ template int_to_fp<SIGN: signedness, EFFECTS: opaque, FIXED: opaque>() {
         }
     }
 }
-program SCVTF @slots(4) route "SCVTF" = int_to_fp<signed, scvtf_effects, scvtf_fixed>();
-program UCVTF @slots(4) route "UCVTF" = int_to_fp<unsigned, ucvtf_effects, ucvtf_fixed>();
+program SCVTF route "SCVTF" = int_to_fp<signed, scvtf_effects, scvtf_fixed_effects>(1);
+program UCVTF route "UCVTF" = int_to_fp<unsigned, ucvtf_effects, ucvtf_fixed_effects>(0);
+
+// Exact FP16 * 2^fbits promoted to normal FP64 for fixed-point FCVTZS/FCVTZU.
+// Honors FPCR.FZ16 and ignores FPCR.AHP; finite scaled exponents lie in
+// [-23, +79] so the subsequent `fp_to_int_ex` never observes FP64 subnormals
+// or overflow and raises exact IOC/IXC flags only.
+fragment fp16_scale_to_fp64(elem: value, control: value) -> (scaled64) {
+    let fz16_shift = const 19 : bits<32>;
+    let fz16_wide = binop lshr(control, fz16_shift) : bits<32>;
+    let fz16 = trunc(fz16_wide) : bits<1>;
+
+    let sign_mask16 = const 0x8000 : bits<16>;
+    let sign16 = binop and(elem, sign_mask16) : bits<16>;
+    let sign64_lo = zext(sign16) : bits<64>;
+    let c48 = const 48 : bits<64>;
+    let sign64 = binop shl(sign64_lo, c48) : bits<64>;
+
+    let c10_16 = const 10 : bits<16>;
+    let exp_mask16 = const 0x1f : bits<16>;
+    let exp16_raw = binop lshr(elem, c10_16) : bits<16>;
+    let exp16 = binop and(exp16_raw, exp_mask16) : bits<16>;
+    let frac_mask16 = const 0x03ff : bits<16>;
+    let frac16 = binop and(elem, frac_mask16) : bits<16>;
+
+    let zero16 = const 0 : bits<16>;
+    let c31_16 = const 31 : bits<16>;
+    let exp_zero = cmp eq(exp16, zero16);
+    let exp_max = cmp eq(exp16, c31_16);
+    let frac_zero = cmp eq(frac16, zero16);
+    let frac_nz = cmp ne(frac16, zero16);
+    let is_zero = binop and(exp_zero, frac_zero) : bits<1>;
+    let is_sub = binop and(exp_zero, frac_nz) : bits<1>;
+    let is_flushed = binop and(is_sub, fz16) : bits<1>;
+    let is_zero_or_flushed = binop or(is_zero, is_flushed) : bits<1>;
+    let is_inf = binop and(exp_max, frac_zero) : bits<1>;
+    let is_nan = binop and(exp_max, frac_nz) : bits<1>;
+
+    let exp16_64 = zext(exp16) : bits<64>;
+    let norm_bias = const add(1008, imm_of_operand(2)) : bits<64>;
+    let norm_exp64 = binop add(exp16_64, norm_bias) : bits<64>;
+    let c52 = const 52 : bits<64>;
+    let c42 = const 42 : bits<64>;
+    let norm_exp_sh = binop shl(norm_exp64, c52) : bits<64>;
+    let frac16_64 = zext(frac16) : bits<64>;
+    let norm_frac64 = binop shl(frac16_64, c42) : bits<64>;
+    let norm64 = binop or(sign64, norm_exp_sh) : bits<64>;
+    let norm64 = binop or(norm64, norm_frac64) : bits<64>;
+
+    let one16 = const 1 : bits<16>;
+    let frac_nz16 = binop umax(frac16, one16) : bits<16>;
+    let lz16 = unop clz(frac_nz16) : bits<16>;
+    let c5_16 = const 5 : bits<16>;
+    let mask15_16 = const 15 : bits<16>;
+    let sh16 = binop sub(lz16, c5_16) : bits<16>;
+    let sh16 = binop and(sh16, mask15_16) : bits<16>;
+    let sub_norm16 = binop shl(frac_nz16, sh16) : bits<16>;
+    let sub_frac16 = binop and(sub_norm16, frac_mask16) : bits<16>;
+    let sub_frac64 = zext(sub_frac16) : bits<64>;
+    let sub_frac64 = binop shl(sub_frac64, c42) : bits<64>;
+    let lz64 = zext(lz16) : bits<64>;
+    let sub_bias = const add(1014, imm_of_operand(2)) : bits<64>;
+    let sub_exp64 = binop sub(sub_bias, lz64) : bits<64>;
+    let sub_exp_sh = binop shl(sub_exp64, c52) : bits<64>;
+    let sub64 = binop or(sign64, sub_exp_sh) : bits<64>;
+    let sub64 = binop or(sub64, sub_frac64) : bits<64>;
+
+    let inf64_mag = const 0x7ff0_0000_0000_0000 : bits<64>;
+    let inf64 = binop or(sign64, inf64_mag) : bits<64>;
+    let qnan64 = const 0x7ff8_0000_0000_0000 : bits<64>;
+
+    let scaled64 = select(is_sub, sub64, norm64);
+    let scaled64 = select(is_zero_or_flushed, sign64, scaled64);
+    let scaled64 = select(is_inf, inf64, scaled64);
+    let scaled64 = select(is_nan, qnan64, scaled64);
+}
+
+// Guarded FP32/FP64 * 2^fbits for fixed-point FCVTZS/FCVTZU:
+// - Normal inputs with `|elem| < 2^64` scale via exact `fp_binop_ex mul`
+//   (result exponent <= +127 in FP32 and <= +127 in FP64; zero overflow, zero
+//   subnormal output, zero flags from the multiply).
+// - Huge finite inputs (`|elem| >= 2^64`) map directly to `+-Inf` so the
+//   multiply never raises spurious OFC/IXC and `fp_to_int_ex` saturates + IOC.
+// - Zero, subnormal, Inf, and NaN bypass the multiply (feeding `+0.0` into
+//   `mul` for zero flags) so `fp_to_int_ex` preserves exact IDC/IOC/IXC without
+//   spurious UFC under FPCR.UFE=1.
+fragment fp32_64_scale_for_to_int(elem: value, fp_bits: const) -> (to_int_in) {
+    static if eq(fp_bits, 32) {
+        let sign_mask = const 0x8000_0000 : bits<32>;
+        let inf_mag = const 0x7f80_0000 : bits<32>;
+        let frac_shift = const 23 : bits<32>;
+        let exp_mask = const 0xff : bits<32>;
+        let huge_exp = const 191 : bits<32>;
+        let scale = const shl(add(127, imm_of_operand(2)), 23) : bits<32>;
+    } else {
+        let sign_mask = const 0x8000_0000_0000_0000 : bits<64>;
+        let inf_mag = const 0x7ff0_0000_0000_0000 : bits<64>;
+        let frac_shift = const 52 : bits<64>;
+        let exp_mask = const 0x7ff : bits<64>;
+        let huge_exp = const 1087 : bits<64>;
+        let scale = const shl(add(1023, imm_of_operand(2)), 52) : bits<64>;
+    }
+    let zero_fp = const 0 : bits<fp_bits>;
+    let exp_raw = binop lshr(elem, frac_shift) : bits<fp_bits>;
+    let exp = binop and(exp_raw, exp_mask) : bits<fp_bits>;
+    let is_zero_or_sub = cmp eq(exp, zero_fp);
+    let is_nan_or_inf = cmp eq(exp, exp_mask);
+    let exp_ge_huge = cmp uge(exp, huge_exp);
+    let exp_lt_max = cmp ult(exp, exp_mask);
+    let is_huge_finite = binop and(exp_ge_huge, exp_lt_max) : bits<1>;
+    let bypass_mul = binop or(is_zero_or_sub, is_nan_or_inf) : bits<1>;
+    let bypass_mul = binop or(bypass_mul, is_huge_finite) : bits<1>;
+    let mul_a = select(bypass_mul, zero_fp, elem);
+    let scaled = fp_binop mul(mul_a, scale) : bits<fp_bits>;
+    let sign = binop and(elem, sign_mask) : bits<fp_bits>;
+    let signed_inf = binop or(sign, inf_mag) : bits<fp_bits>;
+    let bypassed = select(bypass_mul, elem, scaled);
+    let to_int_in = select(is_huge_finite, signed_inf, bypassed);
+}
+
+fragment fp_to_int_fixed_packed(sign: signedness, effects: opaque) {
+    let source = read operand 1 : bits<mul(elem_bits, lane_count)>;
+    let result = const 0 : bits<mul(elem_bits, lane_count)>;
+    static if elem_bits_eq(16) {
+        let control = read reg FPCR : bits<32>;
+        static for lane in 0 .. lane_count {
+            let elem = vec_extract(source, lane) : bits<16>;
+            expand fp16_scale_to_fp64(elem, control) -> (scaled64);
+            let converted = fp_to_int_ex sign(scaled64) : bits<16> round(static zero);
+            let result = vec_insert(result, converted, lane);
+        }
+    } else {
+        static if elem_bits_eq(32) {
+            static for lane in 0 .. lane_count {
+                let elem = vec_extract(source, lane) : bits<32>;
+                expand fp32_64_scale_for_to_int(elem, 32) -> (to_int_in);
+                let converted = fp_to_int_ex sign(to_int_in) : bits<32> round(static zero);
+                let result = vec_insert(result, converted, lane);
+            }
+        } else {
+            static for lane in 0 .. lane_count {
+                let elem = vec_extract(source, lane) : bits<64>;
+                expand fp32_64_scale_for_to_int(elem, 64) -> (to_int_in);
+                let converted = fp_to_int_ex sign(to_int_in) : bits<64> round(static zero);
+                let result = vec_insert(result, converted, lane);
+            }
+        }
+    }
+    opaque () = effects(source) : bits<mul(elem_bits, lane_count)>;
+    let full = zext(result) : bits<operand_width(0)>;
+    write operand 0 <- full;
+}
+
+fragment fp_to_int_fixed_scalar(sign: signedness, effects: opaque) {
+    let source = read operand 1 : bits<operand_width(1)>;
+    static if operand_width(1) >= 64 {
+        expand fp32_64_scale_for_to_int(source, 64) -> (to_int_in);
+        let converted = fp_to_int_ex sign(to_int_in) : bits<dst_width> round(static zero);
+        opaque () = effects(source) : bits<64>;
+        write operand 0 <- converted;
+    } else {
+        static if operand_width(1) >= 32 {
+            expand fp32_64_scale_for_to_int(source, 32) -> (to_int_in);
+            let converted = fp_to_int_ex sign(to_int_in) : bits<dst_width> round(static zero);
+            opaque () = effects(source) : bits<32>;
+            write operand 0 <- converted;
+        } else {
+            let control = read reg FPCR : bits<32>;
+            expand fp16_scale_to_fp64(source, control) -> (scaled64);
+            let converted = fp_to_int_ex sign(scaled64) : bits<dst_width> round(static zero);
+            opaque () = effects(source) : bits<16>;
+            write operand 0 <- converted;
+        }
+    }
+}
 
 // Floating-point -> integer with an instruction-selected static rounding mode.
 // NaN and out-of-range inputs raise IOC, inexact results IXC, and flushed S/D
@@ -749,10 +1136,15 @@ program FCVTPS @slots(4) route "FCVTPS" = fp_to_int<signed, up, fcvtps_effects>(
 program FCVTPU @slots(4) route "FCVTPU" = fp_to_int<unsigned, up, fcvtpu_effects>();
 
 // `FCVTZ{S,U}` also have the fixed-point spelling; unscaled forms round to zero.
-template fp_to_int_fixed<SIGN: signedness, EFFECTS: opaque, FIXED: opaque>() {
+template fp_to_int_fixed<SIGN: signedness, EFFECTS: opaque>() {
     static if operand_count >= 3 {
-        expand fixed_point(FIXED);
-        finish fallthrough;
+        static if is_vector {
+            expand fp_to_int_fixed_packed(SIGN, EFFECTS);
+            finish fallthrough;
+        } else {
+            expand fp_to_int_fixed_scalar(SIGN, EFFECTS);
+            finish fallthrough;
+        }
     } else {
         static if is_vector {
             expand fp_to_int_packed(SIGN, zero, EFFECTS);
@@ -763,5 +1155,5 @@ template fp_to_int_fixed<SIGN: signedness, EFFECTS: opaque, FIXED: opaque>() {
         }
     }
 }
-program FCVTZS @slots(4) route "FCVTZS" = fp_to_int_fixed<signed, fcvtzs_effects, fcvtzs_fixed>();
-program FCVTZU @slots(4) route "FCVTZU" = fp_to_int_fixed<unsigned, fcvtzu_effects, fcvtzu_fixed>();
+program FCVTZS route "FCVTZS" = fp_to_int_fixed<signed, fcvtzs_effects>();
+program FCVTZU route "FCVTZU" = fp_to_int_fixed<unsigned, fcvtzu_effects>();

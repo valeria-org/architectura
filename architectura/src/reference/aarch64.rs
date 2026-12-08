@@ -109,6 +109,22 @@ pub fn fp_effects(
             let trace = crate::arm64::fp_round::RoundTrace::from_packed(packed(trace), 8)
                 .map_err(|_| invalid())?;
             events.extend(trace.events().map(|e| (u32::from(e.flag), false)));
+        } else if matches!(
+            name,
+            "aarch64.scvtf.fixed.effects" | "aarch64.ucvtf.fixed.effects"
+        ) {
+            if !matches!(trace.bits(), 32 | 128 | 256) {
+                return Err(invalid());
+            }
+            commit = true;
+            let lanes = usize::from(trace.bits()) / 32;
+            for lane in 0..lanes {
+                let word = (trace.limbs()[lane / 2] >> (32 * (lane % 2))) as u32;
+                if word & !0x2000_009f != 0 {
+                    return Err(invalid());
+                }
+                events.push((word & 0x9f, word & (1 << 29) != 0));
+            }
         } else if [
             "fmin", "fmax", "fminnm", "fmaxnm", "fminp", "fmaxp", "fminnmp", "fmaxnmp", "fminv",
             "fmaxv", "fminnmv", "fmaxnmv",

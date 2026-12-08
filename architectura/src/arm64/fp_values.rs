@@ -1373,18 +1373,30 @@ pub fn ieee_to_integer(
     round: architectura_core::RoundMode,
     raw: u64,
 ) -> Option<(u64, u32)> {
+    ieee_to_fixed(from, to, 0, signed, fpcr, round, raw)
+}
+pub fn ieee_to_fixed(
+    from: u16,
+    to: u16,
+    fbits: u16,
+    signed: bool,
+    fpcr: u32,
+    round: architectura_core::RoundMode,
+    raw: u64,
+) -> Option<(u64, u32)> {
     let fpcr = fpcr & !(1 << 26);
-    if to == 0 || to > 64 {
+    if to == 0 || to > 64 || fbits > 64 {
         return None;
     }
     let f = ieee_format(from)?;
     let mut status = 0;
-    let n = unpack(raw, f, fpcr, false, &mut status);
+    let mut n = unpack(raw, f, fpcr, false, &mut status);
     let high = 1u128 << (to - u16::from(signed));
     let low = if signed { high } else { 0 };
     if n.nan {
         return Some((0, status | 1));
     }
+    n.quantum += i32::from(fbits);
     let (value, inexact) = integer_round(n, effective_round(round, fpcr));
     let invalid = n.infinity
         || if n.negative {
@@ -1425,8 +1437,19 @@ pub fn ieee_from_integer(
     round: architectura_core::RoundMode,
     raw: u64,
 ) -> Option<(u64, u32)> {
+    ieee_from_fixed(from, to, 0, signed, fpcr, round, raw)
+}
+pub fn ieee_from_fixed(
+    from: u16,
+    to: u16,
+    fbits: u16,
+    signed: bool,
+    fpcr: u32,
+    round: architectura_core::RoundMode,
+    raw: u64,
+) -> Option<(u64, u32)> {
     let fpcr = fpcr & !(1 << 26);
-    if from == 0 || from > 64 {
+    if from == 0 || from > 64 || fbits > 64 {
         return None;
     }
     let f = ieee_format(to)?;
@@ -1446,7 +1469,7 @@ pub fn ieee_from_integer(
     Some(rounded_with(
         Sum {
             negative,
-            magnitude: Magnitude::scaled(magnitude.into(), 0),
+            magnitude: Magnitude::scaled(magnitude.into(), -i32::from(fbits)),
         },
         f,
         fpcr,

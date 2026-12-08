@@ -3252,10 +3252,14 @@ mod farm64_tests {
             (0x9E22_02B4, "SCVTF", "sint.to_fp"),              // SCVTF S20,X21
             (0x1E63_02F6, "UCVTF", "uint.to_fp"),              // UCVTF D22,W23
             (0x1E62_4338, "FCVT", "fp.convert"),               // FCVT S24,D25
-            (0x1E02_E020, "SCVTF", "aarch64.scvtf.fixed"),     // SCVTF S0,W1,#8
-            (0x9E43_C062, "UCVTF", "aarch64.ucvtf.fixed"),     // UCVTF D2,X3,#16
-            (0x1E18_E4A4, "FCVTZS", "aarch64.fcvtzs.fixed"),   // FCVTZS W4,S5,#7
-            (0x9E59_80E6, "FCVTZU", "aarch64.fcvtzu.fixed"),   // FCVTZU X6,D7,#32
+            (0x1E02_E020, "SCVTF", "sint.to_fp"),              // SCVTF S0,W1,#8
+            (0x9E43_C062, "UCVTF", "uint.to_fp"),              // UCVTF D2,X3,#16
+            (0x1E18_E4A4, "FCVTZS", "fp.to_sint.rtz"),         // FCVTZS W4,S5,#7
+            (0x9E59_80E6, "FCVTZU", "fp.to_uint.rtz"),         // FCVTZU X6,D7,#32
+            (0x1E02_E020, "SCVTF", "aarch64.scvtf.effects"),   // SCVTF S0,W1,#8
+            (0x9E43_C062, "UCVTF", "aarch64.ucvtf.effects"),   // UCVTF D2,X3,#16
+            (0x1E18_E4A4, "FCVTZS", "aarch64.fcvtzs.effects"), // FCVTZS W4,S5,#7
+            (0x9E59_80E6, "FCVTZU", "aarch64.fcvtzu.effects"), // FCVTZU X6,D7,#32
         ] {
             let (name, recording) = lift_word(word);
             assert_eq!(name, expected_name);
