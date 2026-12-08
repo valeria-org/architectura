@@ -306,7 +306,7 @@ fn range_is_full(bits: u16, min: &[u64], max: &[u64]) -> bool {
     let count = usize::from(bits).div_ceil(64);
     (0..count).all(|i| min.get(i).copied().unwrap_or(0) == 0)
         && (0..count).all(|i| {
-            let expected = if i + 1 == count && bits % 64 != 0 {
+            let expected = if i + 1 == count && !bits.is_multiple_of(64) {
                 (1_u64 << (bits % 64)) - 1
             } else {
                 u64::MAX

@@ -110,13 +110,13 @@ pub(crate) fn classify_memory_request(
             actual: actual_address_bits,
         });
     }
-    if let Some(actual) = actual_data_bits {
-        if request.data_width_bits != actual {
-            return Err(MemoryLoweringError::DataWidthMismatch {
-                expected: request.data_width_bits,
-                actual,
-            });
-        }
+    if let Some(actual) = actual_data_bits
+        && request.data_width_bits != actual
+    {
+        return Err(MemoryLoweringError::DataWidthMismatch {
+            expected: request.data_width_bits,
+            actual,
+        });
     }
     if request.address_space != AddrSpace::Data {
         return Err(MemoryLoweringError::UnsupportedAddressSpace(

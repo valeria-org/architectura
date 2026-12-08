@@ -166,6 +166,7 @@ pub use ssa::{
 };
 pub use ssa_replay::{
     CallMemoryEffect, CallSite, CallSummary, CallSummaryProvider, ConservativeCallSummaries,
+    DynamicFpBinOpRequest, DynamicFpFmaRequest, DynamicFpOptionalStatus, DynamicFpUnaryRequest,
     EdgeArguments, EdgeAssignment, RegisterAccessSite, RegisterSsaReplayError,
     RegisterSsaReplaySink, RegisterState, RegisterValue, SsaTarget, SsaTerminator, UnknownReason,
 };

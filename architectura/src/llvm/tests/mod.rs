@@ -11,6 +11,9 @@ use crate::ir::{
     BasicBlock, BlockId, CfgTarget, EventId, ExceptionalEdge, ExceptionalSite, Function,
     ReplayCapability, RtlEmitter, Terminator, TransactionRegionId,
 };
+use crate::llvm::choice::choice_binding_symbol;
+use crate::llvm::memory::classify::{classify_memory_request, llvm_atomic_ordering, ExpectedGuard};
+use crate::llvm::*;
 use crate::x86::{profile_of, regmap, LONG64, X86_MANIFEST, X86_SEMANTICS};
 use architectura_core::{
     AddrSpace, AddressSpaceResolution, AtomicDomain, AtomicOp, AtomicScope, AtomicUnit, Atomicity,
@@ -23,12 +26,6 @@ use architectura_core::{
     MemoryOrdering, MemoryVolatility, NoState, OpaqueBitWidth, OpaqueIntrinsic, OperandView,
     RegisterDesc, ReservationAction, SemEntry, SemProgram, SemanticSite, UnOp,
 };
-use llvm_sys::core::*;
-use llvm_sys::prelude::*;
-
-use crate::llvm::choice::choice_binding_symbol;
-use crate::llvm::memory::classify::{classify_memory_request, llvm_atomic_ordering, ExpectedGuard};
-use crate::llvm::*;
 
 fn cfg_block(block: BlockId) -> CfgTarget {
     CfgTarget::Block {

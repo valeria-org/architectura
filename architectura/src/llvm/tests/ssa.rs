@@ -408,3 +408,166 @@ fn exceptional_transaction_capabilities_fail_before_llvm_mutation() {
     ));
     assert_eq!(emitter.to_string(), before);
 }
+
+#[test]
+fn register_ssa_lowers_trap_conditional_trap_and_stop_terminators() {
+    use architectura_core::{
+        CmpOp, ControlStopReason, ControlTrap, FaultKind, TrapImmediate, TrapImmediateRole,
+        TrapImmediateSource, TrapPayload,
+    };
+
+    // 1. Real lifted x86 `ud2` (0f 0b) -> @archsem.trap.* + unreachable.
+    let ud2_fn = lift_x86_function(0x1000, &[0x0f, 0x0b]);
+    let mut ud2_em = LlvmEmitter::new("archsem_trap", "ud2").unwrap();
+    ud2_fn
+        .replay_register_ssa(&X86_MANIFEST, &mut ud2_em)
+        .unwrap();
+    let ud2_ir = ud2_em.to_string();
+    assert!(ud2_ir.contains("call void @archsem.trap."), "{ud2_ir}");
+    assert!(ud2_ir.contains("unreachable"), "{ud2_ir}");
+
+    // 2. Real lifted x86 `int 0x80` (cd 80) -> trap with immediate payload.
+    let int_fn = lift_x86_function(0x1100, &[0xcd, 0x80]);
+    let mut int_em = LlvmEmitter::new("archsem_trap", "int80").unwrap();
+    int_fn
+        .replay_register_ssa(&X86_MANIFEST, &mut int_em)
+        .unwrap();
+    let int_ir = int_em.to_string();
+    assert!(int_ir.contains("call void @archsem.trap."), "{int_ir}");
+    assert!(int_ir.contains(".imm8(i8 -128"), "{int_ir}");
+
+    // 3. ConditionalTrap -> branches to ssa.trap block vs fallthrough block.
+    let rax = RegisterDesc::physical(regmap::RAX, regmap::ARCH, 64);
+    let mut rtl = RtlEmitter::new();
+    let old = rtl.reg(rax);
+    let zero = rtl.imm(0, 64);
+    let cond = rtl.compare(CmpOp::Eq, old, zero);
+    let mut entry = BasicBlock::new(BlockId(0), 0x2000);
+    entry
+        .fragments
+        .push(rtl.finish_legacy(ControlEffect::FallThrough));
+    entry.terminator = Terminator::ConditionalTrap {
+        condition: crate::ir::BlockValue {
+            fragment: 0,
+            value: cond,
+        },
+        trap: ControlTrap::new(
+            FaultKind::software("BRK"),
+            TrapPayload::Immediate(
+                TrapImmediate::try_new(
+                    TrapImmediateRole::ExceptionImmediate,
+                    0x42,
+                    16,
+                    TrapImmediateSource::EncodedOperand(0),
+                )
+                .unwrap(),
+            ),
+        ),
+        fallthrough: cfg_block(BlockId(1)),
+    };
+    let mut cont = BasicBlock::new(BlockId(1), 0x2004);
+    cont.terminator = Terminator::Stop {
+        reason: ControlStopReason::Halt,
+    };
+    let mut cond_fn = Function::new(BlockId(0));
+    cond_fn.insert_block(entry);
+    cond_fn.insert_block(cont);
+    cond_fn.mark_complete().unwrap();
+
+    let mut cond_em = LlvmEmitter::new("archsem_ctrap", "cond_trap").unwrap();
+    cond_fn
+        .replay_register_ssa(&X86_MANIFEST, &mut cond_em)
+        .unwrap();
+    let cond_ir = cond_em.to_string();
+    assert!(cond_ir.contains("ssa.trap"), "{cond_ir}");
+    assert!(
+        cond_ir.contains("call void @archsem.trap.brk.imm16(i16 66"),
+        "{cond_ir}"
+    );
+    assert!(
+        cond_ir.contains("call void @archsem.stop.halt("),
+        "{cond_ir}"
+    );
+
+    // 4. Stop(ArchitecturallyUnreachable) -> bare unreachable, no external call.
+    let mut unreach_block = BasicBlock::new(BlockId(0), 0x3000);
+    unreach_block.terminator = Terminator::Stop {
+        reason: ControlStopReason::ArchitecturallyUnreachable,
+    };
+    let mut unreach_fn = Function::new(BlockId(0));
+    unreach_fn.insert_block(unreach_block);
+    unreach_fn.mark_complete().unwrap();
+    let mut unreach_em = LlvmEmitter::new("archsem_stop", "unreach").unwrap();
+    unreach_fn
+        .replay_register_ssa(&X86_MANIFEST, &mut unreach_em)
+        .unwrap();
+    let unreach_ir = unreach_em.to_string();
+    assert!(unreach_ir.contains("unreachable"), "{unreach_ir}");
+    assert!(!unreach_ir.contains("@archsem.stop."), "{unreach_ir}");
+}
+
+#[test]
+fn register_ssa_lowers_dynamic_fp_and_vector_paddd_and_rep_movsb() {
+    // 1. Real lifted x86 `addss xmm0, xmm1; ret` (f3 0f 58 c1 c3)
+    let fp_fn = lift_x86_function(0x4000, &[0xf3, 0x0f, 0x58, 0xc1, 0xc3]);
+
+    // Default emitter rejects dynamic FP rounding before mutation.
+    let mut strict_em = LlvmEmitter::new("archsem_fp_strict", "addss").unwrap();
+    let err = fp_fn
+        .replay_register_ssa(&X86_MANIFEST, &mut strict_em)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        crate::ir::RegisterSsaReplayError::UnsupportedFpRounding { .. }
+    ));
+
+    // Opt-in dynamic FP control lowers cleanly with SSA MXCSR threaded in.
+    let mut dyn_em = LlvmEmitter::new("archsem_fp_dyn", "addss")
+        .unwrap()
+        .with_dynamic_fp_control(true);
+    fp_fn
+        .replay_register_ssa(&X86_MANIFEST, &mut dyn_em)
+        .unwrap();
+    let fp_ir = dyn_em.to_string();
+    assert!(
+        fp_ir.contains("@archsem.fp.binop.add.i32.c32("),
+        "expected dynamic FP binop with 32-bit MXCSR control:\n{fp_ir}"
+    );
+    assert!(fp_ir.contains("@archsem.return("), "{fp_ir}");
+
+    // 1b. Real lifted x86 `vfmadd132ps xmm0, xmm1, xmm2; ret` (c4 e2 71 98 c2 c3)
+    let fma_fn = lift_x86_function(0x4100, &[0xc4, 0xe2, 0x71, 0x98, 0xc2, 0xc3]);
+    let mut fma_em = LlvmEmitter::new("archsem_fma_dyn", "vfmadd132ps")
+        .unwrap()
+        .with_dynamic_fp_control(true);
+    fma_fn
+        .replay_register_ssa(&X86_MANIFEST, &mut fma_em)
+        .unwrap();
+    let fma_ir = fma_em.to_string();
+    assert!(
+        fma_ir.contains("@archsem.fp.fma.i32.c32"),
+        "expected dynamic FMA call carrying 32-bit MXCSR:\n{fma_ir}"
+    );
+
+    // 2. Real lifted x86 `paddd xmm0, xmm1; ret` (66 0f fe c1 c3) with vector_lanes(true)
+    let vec_fn = lift_x86_function(0x5000, &[0x66, 0x0f, 0xfe, 0xc1, 0xc3]);
+    let mut vec_em = LlvmEmitter::new("archsem_vec_ssa", "paddd")
+        .unwrap()
+        .with_vector_lanes(true);
+    vec_fn
+        .replay_register_ssa(&X86_MANIFEST, &mut vec_em)
+        .unwrap();
+    let vec_ir = vec_em.to_string();
+    assert!(vec_ir.contains("extractelement <4 x i32>"), "{vec_ir}");
+    assert!(vec_ir.contains("insertelement <4 x i32>"), "{vec_ir}");
+
+    // 3. Real lifted x86 `rep movsb; ret` (f3 a4 c3) expands to SSA loop in LLVM!
+    let rep_fn = lift_x86_function(0x6000, &[0xf3, 0xa4, 0xc3]);
+    let mut rep_em = LlvmEmitter::new("archsem_rep_ssa", "rep_movsb").unwrap();
+    rep_fn
+        .replay_register_ssa(&X86_MANIFEST, &mut rep_em)
+        .unwrap();
+    let rep_ir = rep_em.to_string();
+    assert!(rep_ir.contains("phi i64"), "REP loop needs PHIs:\n{rep_ir}");
+    assert!(rep_ir.contains("@archsem.return("), "{rep_ir}");
+}

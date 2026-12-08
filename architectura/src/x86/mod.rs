@@ -19,6 +19,8 @@ pub mod form;
 #[cfg(test)]
 mod fp16_tests;
 pub mod manifest;
+#[cfg(feature = "x86")]
+pub mod native_op;
 #[cfg(any(feature = "x86", test))]
 pub mod performance;
 pub mod programs;

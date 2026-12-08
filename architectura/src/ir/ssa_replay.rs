@@ -165,6 +165,55 @@ pub enum SsaTerminator<B, V> {
     Unreachable,
 }
 
+/// Value paired with an optional IEEE sticky-status word returned by
+/// [`RegisterSsaReplaySink::emit_dynamic_fp_unary`] and
+/// [`RegisterSsaReplaySink::emit_dynamic_fp_fma`].
+pub type DynamicFpOptionalStatus<V> = (V, Option<V>);
+
+/// Request delivered to [`RegisterSsaReplaySink::emit_dynamic_fp_binop_status`]
+/// for a dynamically-rounded binary floating-point operation with status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DynamicFpBinOpRequest<V> {
+    pub op: architectura_core::FpOp,
+    pub a: V,
+    pub b: V,
+    pub bits: u16,
+    pub round_source: Option<architectura_core::vm::RoundSrc>,
+    /// Live SSA value of the architectural FP control register (e.g. `MXCSR` or
+    /// `FPCR`) and its bit width, when captured by the lifted node.
+    pub control: Option<(V, u16)>,
+}
+
+/// Request delivered to [`RegisterSsaReplaySink::emit_dynamic_fp_unary`] for a
+/// dynamically-rounded unary or conversion floating-point operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DynamicFpUnaryRequest<V> {
+    pub kind: crate::ir::FpUnaryKind,
+    pub value: V,
+    pub from_bits: u16,
+    pub to_bits: u16,
+    pub round_source: Option<architectura_core::vm::RoundSrc>,
+    /// Live SSA value of the architectural FP control register (e.g. `MXCSR` or
+    /// `FPCR`) and its bit width, when captured by the lifted node.
+    pub control: Option<(V, u16)>,
+    pub with_status: bool,
+}
+
+/// Request delivered to [`RegisterSsaReplaySink::emit_dynamic_fp_fma`] for a
+/// dynamically-rounded fused multiply-add operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DynamicFpFmaRequest<V> {
+    pub a: V,
+    pub b: V,
+    pub c: V,
+    pub bits: u16,
+    pub round_source: Option<architectura_core::vm::RoundSrc>,
+    /// Live SSA value of the architectural FP control register (e.g. `MXCSR` or
+    /// `FPCR`) and its bit width, when captured by the lifted node.
+    pub control: Option<(V, u16)>,
+    pub with_status: bool,
+}
+
 /// A CFG sink capable of receiving executable register SSA.
 ///
 /// `create_prologue` supplies a synthetic function entry. The lowerer reads the
@@ -196,6 +245,54 @@ pub trait RegisterSsaReplaySink: IrEmitter {
     /// sole predecessor. The default `false` keeps every block parameterized.
     fn single_edge_state_inheritance(&self) -> bool {
         false
+    }
+
+    /// Opt into receiving dynamically-rounded FP operations (`FpBinOpStatus`,
+    /// `FpUnary`, `FpFma`, `FpFmaStatus` with `RoundMode::Dynamic`) together
+    /// with their live SSA FP control-register snapshot (`MXCSR`/`FPCR`) via
+    /// [`Self::emit_dynamic_fp_binop_status`], [`Self::emit_dynamic_fp_unary`],
+    /// and [`Self::emit_dynamic_fp_fma`].
+    ///
+    /// Defaults to `false`, preserving preflight rejection with
+    /// [`RegisterSsaReplayError::UnsupportedFpRounding`] /
+    /// [`RegisterSsaReplayError::UnsupportedFmaRounding`].
+    fn supports_dynamic_fp_control(&self) -> bool {
+        false
+    }
+
+    /// Lower a dynamically-rounded binary FP operation with status using the
+    /// explicit live SSA control-register snapshot in `request.control`.
+    fn emit_dynamic_fp_binop_status(
+        &mut self,
+        _request: DynamicFpBinOpRequest<Self::Value>,
+    ) -> Result<(Self::Value, Self::Value), Self::Error> {
+        panic!(
+            "RegisterSsaReplaySink opted into dynamic FP control without implementing emit_dynamic_fp_binop_status"
+        );
+    }
+
+    /// Lower a dynamically-rounded unary/conversion FP operation using the
+    /// explicit live SSA control-register snapshot in `request.control`.
+    /// Must return `Some(status)` whenever `request.with_status` is `true`.
+    fn emit_dynamic_fp_unary(
+        &mut self,
+        _request: DynamicFpUnaryRequest<Self::Value>,
+    ) -> Result<DynamicFpOptionalStatus<Self::Value>, Self::Error> {
+        panic!(
+            "RegisterSsaReplaySink opted into dynamic FP control without implementing emit_dynamic_fp_unary"
+        );
+    }
+
+    /// Lower a dynamically-rounded fused multiply-add using the explicit live
+    /// SSA control-register snapshot in `request.control`.
+    /// Must return `Some(status)` whenever `request.with_status` is `true`.
+    fn emit_dynamic_fp_fma(
+        &mut self,
+        _request: DynamicFpFmaRequest<Self::Value>,
+    ) -> Result<DynamicFpOptionalStatus<Self::Value>, Self::Error> {
+        panic!(
+            "RegisterSsaReplaySink opted into dynamic FP control without implementing emit_dynamic_fp_fma"
+        );
     }
 
     fn declare_function_incompleteness(
@@ -397,50 +494,53 @@ impl Function {
         for (&block, contents) in &self.blocks {
             for (fragment, body) in contents.fragments.iter().enumerate() {
                 for (index, node) in body.nodes.iter().enumerate() {
-                    // Dynamic FMA resolves control through the emitter's
-                    // architectural state. Register-SSA state is virtual and
-                    // cannot be supplied by this API, even with a captured
-                    // control dependency. Reject before sink mutation.
-                    if matches!(
-                        node,
-                        Node::FpFma {
-                            round: architectura_core::RoundMode::Dynamic,
-                            ..
-                        } | Node::FpFmaStatus {
-                            round: architectura_core::RoundMode::Dynamic,
-                            ..
+                    // Dynamic FP/FMA resolves rounding control through the
+                    // architectural FP control register (`MXCSR`/`FPCR`). Sinks
+                    // that opt into `supports_dynamic_fp_control` receive that
+                    // live SSA control snapshot explicitly; others reject
+                    // before sink mutation.
+                    if !sink.supports_dynamic_fp_control() {
+                        if matches!(
+                            node,
+                            Node::FpFma {
+                                round: architectura_core::RoundMode::Dynamic,
+                                ..
+                            } | Node::FpFmaStatus {
+                                round: architectura_core::RoundMode::Dynamic,
+                                ..
+                            }
+                        ) {
+                            return Err(RegisterSsaReplayError::UnsupportedFmaRounding {
+                                block,
+                                fragment,
+                                node: index,
+                            });
                         }
-                    ) {
-                        return Err(RegisterSsaReplayError::UnsupportedFmaRounding {
-                            block,
-                            fragment,
-                            node: index,
-                        });
-                    }
-                    if matches!(node, Node::FpUnary { kind, round, .. }
-                        if round.unwrap_or(match kind {
-                            crate::ir::FpUnaryKind::Unary(architectura_core::FpUnOp::Round(mode)) => *mode,
-                            _ => architectura_core::RoundMode::Dynamic,
-                        }) == architectura_core::RoundMode::Dynamic)
-                    {
-                        return Err(RegisterSsaReplayError::UnsupportedFpRounding {
-                            block,
-                            fragment,
-                            node: index,
-                        });
-                    }
-                    if matches!(
-                        node,
-                        Node::FpBinOpStatus {
-                            round: architectura_core::RoundMode::Dynamic,
-                            ..
+                        if matches!(node, Node::FpUnary { kind, round, .. }
+                            if round.unwrap_or(match kind {
+                                crate::ir::FpUnaryKind::Unary(architectura_core::FpUnOp::Round(mode)) => *mode,
+                                _ => architectura_core::RoundMode::Dynamic,
+                            }) == architectura_core::RoundMode::Dynamic)
+                        {
+                            return Err(RegisterSsaReplayError::UnsupportedFpRounding {
+                                block,
+                                fragment,
+                                node: index,
+                            });
                         }
-                    ) {
-                        return Err(RegisterSsaReplayError::UnsupportedFpRounding {
-                            block,
-                            fragment,
-                            node: index,
-                        });
+                        if matches!(
+                            node,
+                            Node::FpBinOpStatus {
+                                round: architectura_core::RoundMode::Dynamic,
+                                ..
+                            }
+                        ) {
+                            return Err(RegisterSsaReplayError::UnsupportedFpRounding {
+                                block,
+                                fragment,
+                                node: index,
+                            });
+                        }
                     }
                     if let Some(policy) = node.guest_atomicity_policy() {
                         sink.preflight_guest_atomicity(policy).map_err(|error| {
@@ -496,7 +596,8 @@ impl Function {
             }
         }
 
-        let mut registers = collect_registers(self, &arch.register_file);
+        let dynamic_fp_control = sink.supports_dynamic_fp_control();
+        let mut registers = collect_registers(self, &arch.register_file, dynamic_fp_control);
         let mut call_summaries = BTreeMap::new();
         for (&id, block) in &self.blocks {
             if let Terminator::Call {
@@ -532,6 +633,7 @@ impl Function {
             &arch.register_file,
             &register_set,
             &resolved_call_summaries,
+            dynamic_fp_control,
         );
         sink.predeclare_persistent_choices(&persistent_choices)
             .map_err(RegisterSsaReplayError::PersistentChoiceBinding)?;
@@ -949,9 +1051,69 @@ impl<S: RegisterSsaReplaySink> RegisterReplayHooks<S> for StateHooks<'_, S> {
         }
         Ok(())
     }
+
+    fn supports_dynamic_fp_control(&self, emitter: &S) -> bool {
+        emitter.supports_dynamic_fp_control()
+    }
+
+    fn dynamic_fp_binop_status(
+        &mut self,
+        emitter: &mut S,
+        mut request: DynamicFpBinOpRequest<S::Value>,
+    ) -> Result<(S::Value, S::Value), Self::Error> {
+        if request.control.is_none() {
+            request.control = self.resolve_dynamic_fp_control(request.round_source);
+        }
+        emitter
+            .emit_dynamic_fp_binop_status(request)
+            .map_err(RegisterSsaReplayError::Sink)
+    }
+
+    fn dynamic_fp_unary(
+        &mut self,
+        emitter: &mut S,
+        mut request: DynamicFpUnaryRequest<S::Value>,
+    ) -> Result<DynamicFpOptionalStatus<S::Value>, Self::Error> {
+        if request.control.is_none() {
+            request.control = self.resolve_dynamic_fp_control(request.round_source);
+        }
+        emitter
+            .emit_dynamic_fp_unary(request)
+            .map_err(RegisterSsaReplayError::Sink)
+    }
+
+    fn dynamic_fp_fma(
+        &mut self,
+        emitter: &mut S,
+        mut request: DynamicFpFmaRequest<S::Value>,
+    ) -> Result<DynamicFpOptionalStatus<S::Value>, Self::Error> {
+        if request.control.is_none() {
+            request.control = self.resolve_dynamic_fp_control(request.round_source);
+        }
+        emitter
+            .emit_dynamic_fp_fma(request)
+            .map_err(RegisterSsaReplayError::Sink)
+    }
 }
 
 impl<S: RegisterSsaReplaySink> StateHooks<'_, S> {
+    fn resolve_dynamic_fp_control(
+        &self,
+        round_source: Option<architectura_core::vm::RoundSrc>,
+    ) -> Option<(S::Value, u16)> {
+        let id = match round_source {
+            Some(
+                architectura_core::vm::RoundSrc::ControlReg(id)
+                | architectura_core::vm::RoundSrc::EmbeddedWithControlReg(id),
+            ) => id,
+            _ => return None,
+        };
+        let parent = clobber_parent(id, self.file);
+        self.state
+            .get(&parent)
+            .cloned()
+            .map(|value| (value, parent.bits))
+    }
     fn node_site(&self, node: usize) -> NodeSite {
         NodeSite {
             block: self.block,
@@ -1045,7 +1207,51 @@ fn fit_unsigned<S: IrEmitter>(
     }
 }
 
-fn collect_registers(function: &Function, file: &RegisterFile) -> Vec<ParentReg> {
+fn dynamic_fp_control_reg(node: &Node) -> Option<architectura_core::RegisterId> {
+    let round_source = match node {
+        Node::FpBinOpStatus {
+            round: architectura_core::RoundMode::Dynamic,
+            round_source,
+            ..
+        }
+        | Node::FpFma {
+            round: architectura_core::RoundMode::Dynamic,
+            round_source,
+            ..
+        }
+        | Node::FpFmaStatus {
+            round: architectura_core::RoundMode::Dynamic,
+            round_source,
+            ..
+        } => *round_source,
+        Node::FpUnary {
+            kind,
+            round,
+            round_source,
+            ..
+        } if round.unwrap_or(match kind {
+            crate::ir::FpUnaryKind::Unary(architectura_core::FpUnOp::Round(mode)) => *mode,
+            _ => architectura_core::RoundMode::Dynamic,
+        }) == architectura_core::RoundMode::Dynamic =>
+        {
+            *round_source
+        }
+        _ => None,
+    };
+    match round_source {
+        Some(
+            architectura_core::vm::RoundSrc::ControlReg(id)
+            | architectura_core::vm::RoundSrc::EmbeddedWithControlReg(id),
+        ) => Some(id),
+        _ => None,
+    }
+}
+
+fn collect_registers(
+    function: &Function,
+    file: &RegisterFile,
+    include_dynamic_fp_control: bool,
+) -> Vec<ParentReg> {
     let mut registers = BTreeSet::new();
     let mut named = BTreeSet::new();
     let mut aggregate = false;
@@ -1068,6 +1274,9 @@ fn collect_registers(function: &Function, file: &RegisterFile) -> Vec<ParentReg>
                     }
                     _ => {}
                 }
+                if include_dynamic_fp_control && let Some(id) = dynamic_fp_control_reg(node) {
+                    named.insert(id);
+                }
             }
         }
     }
@@ -1083,6 +1292,7 @@ fn register_live_ins(
     file: &RegisterFile,
     universe: &BTreeSet<ParentReg>,
     call_summaries: &BTreeMap<BlockId, CallSummary>,
+    include_dynamic_fp_control: bool,
 ) -> BTreeMap<BlockId, BTreeSet<ParentReg>> {
     let mut live_in: BTreeMap<_, _> = function
         .blocks
@@ -1179,6 +1389,9 @@ fn register_live_ins(
                             }
                         }
                         _ => {}
+                    }
+                    if include_dynamic_fp_control && let Some(id) = dynamic_fp_control_reg(node) {
+                        live.insert(clobber_parent(id, file));
                     }
                     let stable_node = fragment.node_id(node_index).expect("validated fragment");
                     for edge in block.exceptional_edges.iter().filter(|edge| {
@@ -1704,6 +1917,10 @@ mod tests {
         unwind_memory: Vec<crate::ir::ExceptionalMemoryState>,
         bundles: Vec<crate::ir::OrderedBundle>,
         origin_declarations: Vec<(TestBlock, usize, BTreeMap<EventId, crate::ir::OriginId>)>,
+        dynamic_fp_control: bool,
+        dynamic_fp_binops: Vec<DynamicFpBinOpRequest<TestValue>>,
+        dynamic_fp_unaries: Vec<DynamicFpUnaryRequest<TestValue>>,
+        dynamic_fp_fmas: Vec<DynamicFpFmaRequest<TestValue>>,
         origin_kinds: Vec<Vec<crate::ir::OriginNodeKind>>,
         active_site_changes: Vec<Option<SemanticSite>>,
         current_terminal_site: Option<SemanticSite>,
@@ -1862,6 +2079,36 @@ mod tests {
 
         fn single_edge_state_inheritance(&self) -> bool {
             self.inherit_single_edge_state
+        }
+
+        fn supports_dynamic_fp_control(&self) -> bool {
+            self.dynamic_fp_control
+        }
+
+        fn emit_dynamic_fp_binop_status(
+            &mut self,
+            request: DynamicFpBinOpRequest<Self::Value>,
+        ) -> Result<(Self::Value, Self::Value), Self::Error> {
+            self.dynamic_fp_binops.push(request);
+            Ok((self.op(), self.op()))
+        }
+
+        fn emit_dynamic_fp_unary(
+            &mut self,
+            request: DynamicFpUnaryRequest<Self::Value>,
+        ) -> Result<DynamicFpOptionalStatus<Self::Value>, Self::Error> {
+            let status = request.with_status.then(|| self.op());
+            self.dynamic_fp_unaries.push(request);
+            Ok((self.op(), status))
+        }
+
+        fn emit_dynamic_fp_fma(
+            &mut self,
+            request: DynamicFpFmaRequest<Self::Value>,
+        ) -> Result<DynamicFpOptionalStatus<Self::Value>, Self::Error> {
+            let status = request.with_status.then(|| self.op());
+            self.dynamic_fp_fmas.push(request);
+            Ok((self.op(), status))
         }
 
         fn replay_capabilities(&self) -> crate::ir::ReplayCapabilities {
@@ -3123,5 +3370,102 @@ mod tests {
             "its sole predecessor replays later, so it has no state to inherit"
         );
         assert!(inheriting.contains(&later));
+    }
+
+    #[test]
+    fn dynamic_fp_control_opt_in_threads_live_ssa_control_register_into_sink() {
+        let mxcsr = crate::x86::regmap::system(crate::x86::regmap::MXCSR, 32);
+        let rax = x86_reg(crate::x86::regmap::RAX, 64);
+
+        let mut e = RtlEmitter::new();
+        let _ctrl_read = e.reg(mxcsr);
+        let a = e.imm(0x3f80_0000, 32);
+        let b = e.imm(0x4000_0000, 32);
+        let c = e.imm(0x4040_0000, 32);
+        let round_src = architectura_core::vm::RoundSrc::ControlReg(mxcsr.id);
+
+        e.note_rounding_source(round_src);
+        let (sum, _st1) = e.fp_binop_ex(
+            architectura_core::FpOp::Add,
+            a,
+            b,
+            32,
+            architectura_core::RoundMode::Dynamic,
+        );
+        e.note_rounding_source(round_src);
+        let (conv, _st2) =
+            e.fp_to_int_ex_status(sum, 64, true, architectura_core::RoundMode::Dynamic);
+        e.note_rounding_source(round_src);
+        let (fma, _st3) = e.fp_fma_ex_status(a, b, c, 32, architectura_core::RoundMode::Dynamic);
+        let fma64 = e.zext(fma, 64);
+        let combined = e.binop(BinOp::Xor, conv, fma64, 64);
+        e.write_reg(rax, combined);
+
+        let mut block = BasicBlock::new(BlockId(0), 0x8000);
+        block
+            .fragments
+            .push(e.finish_legacy(ControlEffect::FallThrough));
+        block.terminator = Terminator::Return { target: None };
+        let mut function = Function::new(BlockId(0));
+        function.insert_block(block);
+        function.mark_complete().unwrap();
+
+        let mut sink = SsaRecorder {
+            dynamic_fp_control: true,
+            ..SsaRecorder::default()
+        };
+        function
+            .replay_register_ssa(&crate::x86::X86_MANIFEST, &mut sink)
+            .unwrap();
+
+        let expected_mxcsr = Some((
+            TestValue::Param(
+                BlockId(0),
+                ParentReg {
+                    id: mxcsr.id,
+                    bits: 32,
+                },
+            ),
+            32,
+        ));
+        assert_eq!(sink.dynamic_fp_binops.len(), 1);
+        assert_eq!(sink.dynamic_fp_binops[0].control, expected_mxcsr);
+        assert_eq!(sink.dynamic_fp_unaries.len(), 1);
+        assert_eq!(sink.dynamic_fp_unaries[0].control, expected_mxcsr);
+        assert!(sink.dynamic_fp_unaries[0].with_status);
+        assert_eq!(sink.dynamic_fp_fmas.len(), 1);
+        assert_eq!(sink.dynamic_fp_fmas[0].control, expected_mxcsr);
+        assert!(sink.dynamic_fp_fmas[0].with_status);
+
+        // Even when no node in the function explicitly reads or writes MXCSR,
+        // `supports_dynamic_fp_control` adds MXCSR to the SSA register universe
+        // and supplies the live SSA value from `round_source`.
+        let mut implicit_e = RtlEmitter::new();
+        let x = implicit_e.imm(0x3f80_0000, 32);
+        let y = implicit_e.imm(0x4000_0000, 32);
+        let z = implicit_e.imm(0x4040_0000, 32);
+        implicit_e.note_rounding_source(round_src);
+        let out = implicit_e.fp_fma_ex(x, y, z, 32, architectura_core::RoundMode::Dynamic);
+        let out64 = implicit_e.zext(out, 64);
+        implicit_e.write_reg(rax, out64);
+        let mut implicit_block = BasicBlock::new(BlockId(0), 0x8100);
+        implicit_block
+            .fragments
+            .push(implicit_e.finish_legacy(ControlEffect::FallThrough));
+        implicit_block.terminator = Terminator::Return { target: None };
+        let mut implicit_fn = Function::new(BlockId(0));
+        implicit_fn.insert_block(implicit_block);
+        implicit_fn.mark_complete().unwrap();
+
+        let mut implicit_sink = SsaRecorder {
+            dynamic_fp_control: true,
+            ..SsaRecorder::default()
+        };
+        implicit_fn
+            .replay_register_ssa(&crate::x86::X86_MANIFEST, &mut implicit_sink)
+            .unwrap();
+        assert_eq!(implicit_sink.dynamic_fp_fmas.len(), 1);
+        assert_eq!(implicit_sink.dynamic_fp_fmas[0].control, expected_mxcsr);
+        assert!(!implicit_sink.dynamic_fp_fmas[0].with_status);
     }
 }

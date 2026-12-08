@@ -35,6 +35,7 @@ use crate::ir::{
     CfgCanonicalizeStats, CfgLiftConfig, CfgLiftFailure, Fragment, Function, FunctionError,
     FunctionOptimizeConfig, FunctionOptimizeStats, RepeatPartError, ValidationError,
 };
+pub use crate::native_op::{NativeControlDependency, NativeOpFamily, NativeOpIdentity};
 
 #[cfg(feature = "simplify")]
 use crate::simplify::{
@@ -229,6 +230,10 @@ pub struct InstructionMetadata {
     pub semantic_row: Option<&'static str>,
     /// Audited semantic fidelity of the lifted form.
     pub fidelity: SemanticFidelity,
+    /// Architecture-neutral native operation identity when the decoded
+    /// instruction maps cleanly to a single native FP, bit-manipulation, or
+    /// saturating integer primitive.
+    pub native_op: Option<NativeOpIdentity>,
 }
 
 /// One decoded, lifted, and validated instruction fragment.
@@ -1527,6 +1532,7 @@ fn describe_x86(insn: &crate::x86::decode::IcedInsn) -> InstructionMetadata {
             SemanticFidelity::UNKNOWN,
             crate::x86::coverage::audited_fidelity,
         ),
+        native_op: crate::x86::native_op::for_instruction(insn),
     }
 }
 
@@ -1572,6 +1578,7 @@ fn describe_aarch64(insn: &crate::arm64::decode::FarmInsn) -> InstructionMetadat
             SemanticFidelity::UNKNOWN,
             crate::arm64::coverage::audited_fidelity,
         ),
+        native_op: crate::arm64::native_fp::native_op_for_instruction(insn),
     }
 }
 
@@ -2190,5 +2197,79 @@ mod tests {
                 assert_eq!(*op, expected_op, "AArch64 cond {cond_bits:#x}");
             }
         }
+    }
+
+    #[cfg(feature = "x86")]
+    #[test]
+    fn x86_lifter_exposes_native_op_metadata() {
+        let lifter = Lifter::x86_64().unwrap();
+        // vfmadd132ps ymm0, ymm1, ymm2 (c4 e2 75 98 c2)
+        let fma = lifter
+            .lift_instruction(&[0xc4, 0xe2, 0x75, 0x98, 0xc2], 0x1000)
+            .unwrap();
+        let fma_op = fma.metadata.native_op.expect("VFMADD132PS native op");
+        assert_eq!(fma_op.family, NativeOpFamily::FloatingPoint);
+        assert_eq!(fma_op.operation, "VFMADD132PS");
+        assert_eq!(fma_op.element_bits, 32);
+        assert_eq!(fma_op.lanes, 8);
+        assert!(fma_op.control.is_some());
+        assert!(fma_op.updates_fp_status);
+
+        // lzcnt rax, rbx (f3 48 0f bd c3)
+        let lzcnt = lifter
+            .lift_instruction(&[0xf3, 0x48, 0x0f, 0xbd, 0xc3], 0x1000)
+            .unwrap();
+        let lzcnt_op = lzcnt.metadata.native_op.expect("LZCNT native op");
+        assert_eq!(lzcnt_op.family, NativeOpFamily::BitManip);
+        assert_eq!(lzcnt_op.operation, "LZCNT");
+        assert!(lzcnt_op.control.is_none());
+
+        // paddsw xmm0, xmm1 (66 0f ed c1)
+        let paddsw = lifter
+            .lift_instruction(&[0x66, 0x0f, 0xed, 0xc1], 0x1000)
+            .unwrap();
+        let sat_op = paddsw.metadata.native_op.expect("PADDSW native op");
+        assert_eq!(sat_op.family, NativeOpFamily::SaturatingArith);
+        assert_eq!(sat_op.element_bits, 16);
+        assert_eq!(sat_op.lanes, 8);
+    }
+
+    #[cfg(feature = "arm64")]
+    #[test]
+    fn aarch64_lifter_exposes_native_op_metadata() {
+        let lifter = Lifter::aarch64().unwrap();
+        // fmaxnm d0, d1, d2 (0x1e62_6820)
+        let fmaxnm = lifter
+            .lift_instruction(&0x1e62_6820_u32.to_le_bytes(), 0x1000)
+            .unwrap();
+        let fp_op = fmaxnm.metadata.native_op.expect("FMAXNM native op");
+        assert_eq!(fp_op.family, NativeOpFamily::FloatingPoint);
+        assert_eq!(fp_op.operation, "FMAXNM");
+        assert_eq!(fp_op.element_bits, 64);
+        assert_eq!(fp_op.lanes, 1);
+        assert!(fp_op.control.is_some());
+        assert!(fp_op.updates_fp_status);
+
+        // clz x0, x1 (0xdac0_1020)
+        let clz = lifter
+            .lift_instruction(&0xdac0_1020_u32.to_le_bytes(), 0x1000)
+            .unwrap();
+        let clz_op = clz.metadata.native_op.expect("CLZ native op");
+        assert_eq!(clz_op.family, NativeOpFamily::BitManip);
+        assert_eq!(clz_op.operation, "CLZ");
+        assert_eq!(clz_op.element_bits, 64);
+        assert_eq!(clz_op.lanes, 1);
+        assert!(clz_op.control.is_none());
+
+        // uqadd v0.8h, v1.8h, v2.8h (0x6e62_0c20)
+        let uqadd = lifter
+            .lift_instruction(&0x6e62_0c20_u32.to_le_bytes(), 0x1000)
+            .unwrap();
+        let sat_op = uqadd.metadata.native_op.expect("UQADD native op");
+        assert_eq!(sat_op.family, NativeOpFamily::SaturatingArith);
+        assert_eq!(sat_op.operation, "UQADD");
+        assert_eq!(sat_op.element_bits, 16);
+        assert_eq!(sat_op.lanes, 8);
+        assert!(sat_op.control.is_none());
     }
 }

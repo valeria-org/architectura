@@ -11,8 +11,9 @@ mod edges;
 use std::ffi::CString;
 
 use crate::ir::{
-    BlockId, CfgTarget, EdgeArguments, Function, ParentReg, RegisterSsaReplaySink, SsaTerminator,
-    Terminator as IrTerminator, UnknownReason,
+    BlockId, CfgTarget, DynamicFpBinOpRequest, DynamicFpFmaRequest, DynamicFpOptionalStatus,
+    DynamicFpUnaryRequest, EdgeArguments, Function, ParentReg, RegisterSsaReplaySink,
+    SsaTerminator, Terminator as IrTerminator, UnknownReason,
 };
 use llvm_sys::core::*;
 use llvm_sys::prelude::*;
@@ -34,6 +35,31 @@ impl RegisterSsaReplaySink for LlvmEmitter {
 
     fn single_edge_state_inheritance(&self) -> bool {
         true
+    }
+
+    fn supports_dynamic_fp_control(&self) -> bool {
+        self.dynamic_fp_control
+    }
+
+    fn emit_dynamic_fp_binop_status(
+        &mut self,
+        request: DynamicFpBinOpRequest<Self::Value>,
+    ) -> Result<(Self::Value, Self::Value), Self::Error> {
+        unsafe { self.lower_dynamic_fp_binop_status(request) }
+    }
+
+    fn emit_dynamic_fp_unary(
+        &mut self,
+        request: DynamicFpUnaryRequest<Self::Value>,
+    ) -> Result<DynamicFpOptionalStatus<Self::Value>, Self::Error> {
+        unsafe { self.lower_dynamic_fp_unary(request) }
+    }
+
+    fn emit_dynamic_fp_fma(
+        &mut self,
+        request: DynamicFpFmaRequest<Self::Value>,
+    ) -> Result<DynamicFpOptionalStatus<Self::Value>, Self::Error> {
+        unsafe { self.lower_dynamic_fp_fma(request) }
     }
 
     fn preflight(
@@ -156,9 +182,14 @@ impl RegisterSsaReplaySink for LlvmEmitter {
                     summary,
                 } => self.lower_call(target, continuation, summary)?,
                 SsaTerminator::Return { target, state } => self.lower_return(target, state)?,
-                SsaTerminator::Trap { .. } => return Err(LlvmSsaError::UnsupportedTrap),
-                SsaTerminator::ConditionalTrap { .. } => return Err(LlvmSsaError::UnsupportedTrap),
-                SsaTerminator::Stop { .. } => return Err(LlvmSsaError::UnsupportedStop),
+                SsaTerminator::Trap { trap, state } => self.lower_trap(trap, state)?,
+                SsaTerminator::ConditionalTrap {
+                    condition,
+                    trap,
+                    fallthrough,
+                    trap_state,
+                } => self.lower_conditional_trap(condition, trap, fallthrough, trap_state)?,
+                SsaTerminator::Stop { reason, state } => self.lower_stop(reason, state)?,
                 SsaTerminator::Unreachable => {
                     LLVMBuildUnreachable(self.builder);
                 }
@@ -175,8 +206,9 @@ impl RegisterSsaReplaySink for LlvmEmitter {
 }
 
 /// Reject, before any IR is built, control this adapter never fabricates
-/// behaviour for: unwind edges, traps, stops, repeats, calls into internal
-/// blocks, and branch, switch, jump or call targets that are still unresolved.
+/// behaviour for: unwind edges, unexpanded repeats, calls into internal blocks,
+/// and branch, switch, jump, conditional-trap, or call targets that are still
+/// unresolved.
 fn check_lowerable_control(function: &Function) -> Result<(), LlvmSsaError> {
     let unresolved = |target: &CfgTarget| matches!(target, CfgTarget::Indirect { value: None, .. });
     for block in function.blocks().values() {
@@ -219,11 +251,13 @@ fn check_lowerable_control(function: &Function) -> Result<(), LlvmSsaError> {
                     return Err(LlvmSsaError::UnsupportedUnresolvedControl);
                 }
             }
-            IrTerminator::Return { .. } => {}
-            IrTerminator::Trap { .. } | IrTerminator::ConditionalTrap { .. } => {
-                return Err(LlvmSsaError::UnsupportedTrap)
+            IrTerminator::Return { .. } | IrTerminator::Trap { .. } | IrTerminator::Stop { .. } => {
             }
-            IrTerminator::Stop { .. } => return Err(LlvmSsaError::UnsupportedStop),
+            IrTerminator::ConditionalTrap { fallthrough, .. } => {
+                if unresolved(fallthrough) {
+                    return Err(LlvmSsaError::UnsupportedUnresolvedControl);
+                }
+            }
             IrTerminator::Repeat { .. } => return Err(LlvmSsaError::UnsupportedRepeat),
             _ => {}
         }
