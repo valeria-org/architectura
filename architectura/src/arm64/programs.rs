@@ -2603,39 +2603,152 @@ mod vm_tests {
     }
 
     #[test]
-    fn scalar_fixed_point_converts_retain_the_fbits_operand() {
-        for (mnemonic, program, intrinsic, dst_bits, src_bits, fbits) in [
-            ("SCVTF", &SCVTF, "aarch64.scvtf.fixed", 32, 32, 8),
-            ("UCVTF", &UCVTF, "aarch64.ucvtf.fixed", 64, 64, 16),
-            ("FCVTZS", &FCVTZS, "aarch64.fcvtzs.fixed", 32, 32, 7),
-            ("FCVTZU", &FCVTZU, "aarch64.fcvtzu.fixed", 64, 64, 32),
-        ] {
-            let instruction = MockInsn {
-                ops: vec![vreg(0, dst_bits), vreg(1, src_bits), imm(fbits, 6)],
-                pred: None,
+    fn scalar_fixed_point_converts_lower_to_concrete_fp_ops_and_effects() {
+        struct SizedMock {
+            ops: Vec<OperandView>,
+            width: u16,
+        }
+        impl InsnView for SizedMock {
+            fn operand_count(&self) -> usize {
+                self.ops.len()
+            }
+            fn operand(&self, i: usize) -> OperandView {
+                self.ops[i].clone()
+            }
+            fn operand_width(&self) -> u16 {
+                self.width
+            }
+            fn flow_control(&self) -> FlowClass {
+                FlowClass::Sequential
+            }
+            fn byte_len(&self) -> usize {
+                4
+            }
+            fn address(&self) -> u64 {
+                0
+            }
+            fn next_address(&self) -> u64 {
+                4
+            }
+        }
+        let record_sized = |insn: &SizedMock, mnemonic: &'static str, program: &SemProgram| {
+            let entry = SemEntry::sem(mnemonic, Pattern::Nop, OpKind::None, Default::default());
+            let mut rec = ActionRecorder::new();
+            let mut state = NoState;
+            let mut ctx = LiftCtx {
+                emitter: &mut rec,
+                arch: &ARM64_MANIFEST,
+                mode: A64,
+                profile: profile_of(A64).unwrap(),
+                insn_va: 0,
+                next_va: 4,
+                image: None,
+                binary_mode: BinaryMode::Image,
+                arch_state: &mut state,
             };
-            let recording = record_prog(&instruction, mnemonic, program);
-            let (descriptor, args) = recording
+            architectura_core::run_program(program, &mut ctx, insn, &entry)
+                .expect("fixed-point program runs");
+            rec
+        };
+
+        for (mnemonic, program, fp_op, effects_name, dst_bits, src_bits, fbits) in [
+            (
+                "SCVTF",
+                &SCVTF,
+                "sint.to_fp",
+                "aarch64.scvtf.effects",
+                32,
+                32,
+                8,
+            ),
+            (
+                "UCVTF",
+                &UCVTF,
+                "uint.to_fp",
+                "aarch64.ucvtf.effects",
+                64,
+                64,
+                16,
+            ),
+            (
+                "FCVTZS",
+                &FCVTZS,
+                "fp.to_sint.rtz",
+                "aarch64.fcvtzs.effects",
+                32,
+                32,
+                7,
+            ),
+            (
+                "FCVTZU",
+                &FCVTZU,
+                "fp.to_uint.rtz",
+                "aarch64.fcvtzu.effects",
+                64,
+                64,
+                32,
+            ),
+        ] {
+            let instruction = SizedMock {
+                ops: vec![vreg(0, dst_bits), vreg(1, src_bits), imm(fbits, 6)],
+                width: dst_bits,
+            };
+            let recording = record_sized(&instruction, mnemonic, program);
+            assert!(
+                has_intrinsic(&recording, fp_op),
+                "{mnemonic} must emit concrete {fp_op}"
+            );
+            let descriptor = recording
                 .actions
                 .iter()
                 .find_map(|action| match action {
-                    SemanticAction::Intrinsic {
-                        descriptor, args, ..
-                    } if descriptor.identity.name == intrinsic => Some((descriptor, args)),
+                    SemanticAction::Intrinsic { descriptor, .. }
+                        if descriptor.identity.name == effects_name =>
+                    {
+                        Some(descriptor)
+                    }
                     _ => None,
                 })
-                .expect("fixed-point conversion boundary");
-            assert_eq!(descriptor.inputs.len(), 2);
-            assert_eq!(descriptor.inputs[0].role, OpaqueInputRole::Value);
-            assert_eq!(descriptor.inputs[1].role, OpaqueInputRole::Custom(0x4642));
-            assert_eq!(
-                args[1],
-                ValueRef::WideImm {
-                    limbs: vec![fbits],
-                    bits: 6,
-                },
-                "{mnemonic} must retain the decoded scale"
+                .expect("zero-output FP effects boundary");
+            assert!(
+                descriptor.outputs.is_empty(),
+                "{mnemonic} fixed-point boundary must not hide value dataflow"
             );
+            assert!(
+                !recording.actions.iter().any(|action| {
+                    action
+                        .intrinsic_name()
+                        .is_some_and(|name| name.ends_with(".fixed"))
+                }),
+                "{mnemonic} must not emit an opaque value-producing .fixed boundary"
+            );
+            assert_eq!(writes_reg(&recording, 0), 1);
+        }
+
+        // Half-precision int->FP fixed-point emits a zero-output revision-1 trace boundary.
+        for (mnemonic, program, effects_name) in [
+            ("SCVTF", &SCVTF, "aarch64.scvtf.fixed.effects"),
+            ("UCVTF", &UCVTF, "aarch64.ucvtf.fixed.effects"),
+        ] {
+            let instruction = SizedMock {
+                ops: vec![vreg(0, 16), vreg(1, 32), imm(8, 6)],
+                width: 16,
+            };
+            let recording = record_sized(&instruction, mnemonic, program);
+            let descriptor = recording
+                .actions
+                .iter()
+                .find_map(|action| match action {
+                    SemanticAction::Intrinsic { descriptor, .. }
+                        if descriptor.identity.name == effects_name =>
+                    {
+                        Some(descriptor)
+                    }
+                    _ => None,
+                })
+                .expect("FP16 fixed-point effects boundary");
+            assert_eq!(descriptor.identity.revision, 1);
+            assert!(descriptor.outputs.is_empty());
             assert_eq!(writes_reg(&recording, 0), 1);
         }
     }

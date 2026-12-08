@@ -4355,3 +4355,118 @@ fn real_mode_stack_offsets_still_wrap_at_sixteen_bits() {
     assert_eq!(machine.get("ax"), 0x1234);
     assert_eq!(machine.get("sp"), 0);
 }
+
+#[test]
+fn aarch64_fixed_point_converts_execute_natively_without_custom_opaque_handler() {
+    let bind = |machine: &Machine| {
+        // Enable FP16 (bit 26) and AdvSIMD (bit 52), plus SIMD access permission (bit 2).
+        let features = (1u64 << 26) | (1u64 << 52);
+        let permissions = 1u8 << 2;
+        unsafe {
+            archsem_machine_set_opaque_handler(machine.raw, None, ptr::null_mut());
+            assert_eq!(
+                archsem_machine_bind_arm64(
+                    machine.raw,
+                    128,
+                    128,
+                    features,
+                    permissions,
+                    ptr::null_mut(),
+                ),
+                abi::STATUS_OK
+            );
+        }
+    };
+
+    // 1. Issue #16 reproducer: `ucvtf d0, w8, #3` (`0x1e43_f500`), `(double)1000 * 0.125 = 125.0`.
+    let m = Machine::new(abi::ARCH_AARCH64, 0);
+    bind(&m);
+    m.set("fpcr", 0);
+    m.set("fpsr", 0);
+    m.set("x8", 1000);
+    m.load(0x1000, &0x1e43_f500_u32.to_le_bytes());
+    let outcome = m.step();
+    assert_eq!(outcome.exit, abi::EXIT_NEXT, "{outcome:?}");
+    assert_eq!(
+        m.get_wide("q0").unwrap(),
+        [125.0_f64.to_bits(), 0],
+        "ucvtf d0, w8, #3 must compute 1000 * 2^-3 = 125.0"
+    );
+
+    // 2. `scvtf s0, w1, #8` (`0x1e02_e020`): `-384 * 2^-8 = -1.5f`.
+    let m = Machine::new(abi::ARCH_AARCH64, 0);
+    bind(&m);
+    m.set("fpcr", 0);
+    m.set("fpsr", 0);
+    m.set("x1", (-384i32 as u32) as u64);
+    m.load(0x1000, &0x1e02_e020_u32.to_le_bytes());
+    let outcome = m.step();
+    assert_eq!(outcome.exit, abi::EXIT_NEXT, "{outcome:?}");
+    assert_eq!(m.get_wide("q0").unwrap(), [(-1.5_f32).to_bits() as u64, 0]);
+
+    // 3. `fcvtzs w4, s5, #7` (`0x1e18_e4a4`): `trunc(-1.5f * 128) = -192`.
+    let m = Machine::new(abi::ARCH_AARCH64, 0);
+    bind(&m);
+    m.set("fpcr", 0);
+    m.set("fpsr", 0);
+    m.set("q5", (-1.5_f32).to_bits() as u64);
+    m.load(0x1000, &0x1e18_e4a4_u32.to_le_bytes());
+    let outcome = m.step();
+    assert_eq!(outcome.exit, abi::EXIT_NEXT, "{outcome:?}");
+    assert_eq!(m.get("x4"), (-192i32 as u32) as u64);
+
+    // 4. `fcvtzu x6, d7, #32` (`0x9e59_80e6`): `trunc(1.5 * 2^32) = 0x1_8000_0000`.
+    let m = Machine::new(abi::ARCH_AARCH64, 0);
+    bind(&m);
+    m.set("fpcr", 0);
+    m.set("fpsr", 0);
+    m.set("q7", 1.5_f64.to_bits());
+    m.load(0x1000, &0x9e59_80e6_u32.to_le_bytes());
+    let outcome = m.step();
+    assert_eq!(outcome.exit, abi::EXIT_NEXT, "{outcome:?}");
+    assert_eq!(m.get("x6"), 0x1_8000_0000);
+
+    // 5. FP16 `scvtf h0, w1, #3` (`0x1ec2_f420`): `-12 * 2^-3 = -1.5h` (`0xbe00`).
+    let m = Machine::new(abi::ARCH_AARCH64, 0);
+    bind(&m);
+    m.set("fpcr", 0);
+    m.set("fpsr", 0);
+    m.set("x1", (-12i32 as u32) as u64);
+    m.load(0x1000, &0x1ec2_f420_u32.to_le_bytes());
+    let outcome = m.step();
+    assert_eq!(outcome.exit, abi::EXIT_NEXT, "{outcome:?}");
+    assert_eq!(m.get_wide("q0").unwrap(), [0xbe00, 0]);
+
+    // 6. Vector `ucvtf v0.4s, v1.4s, #2`: `[4, 6, 8, 10] * 0.25 = [1.0, 1.5, 2.0, 2.5]`.
+    // 0:Q=1:U=1:011110:immh=0111:immb=110:11100:1:Rn=1:Rd=0 -> 2*32-2=62 -> 0b111110 -> immh=0111, immb=110
+    let ucvtf_4s = (1u32 << 30)
+        | (1 << 29)
+        | (0b011110 << 23)
+        | (0b0111 << 19)
+        | (0b110 << 16)
+        | (0b11100 << 11)
+        | (1 << 10)
+        | (1 << 5);
+    let m = Machine::new(abi::ARCH_AARCH64, 0);
+    bind(&m);
+    m.set("fpcr", 0);
+    m.set("fpsr", 0);
+    let q1 = CString::new("q1").unwrap();
+    let lanes_in = [(6u64 << 32) | 4u64, (10u64 << 32) | 8u64];
+    assert_eq!(
+        unsafe {
+            archsem_machine_set_register(m.raw, q1.as_ptr(), lanes_in.as_ptr(), 2, ptr::null_mut())
+        },
+        abi::STATUS_OK
+    );
+    m.load(0x1000, &ucvtf_4s.to_le_bytes());
+    let outcome = m.step();
+    assert_eq!(outcome.exit, abi::EXIT_NEXT, "{outcome:?}");
+    assert_eq!(
+        m.get_wide("q0").unwrap(),
+        [
+            ((1.5_f32.to_bits() as u64) << 32) | (1.0_f32.to_bits() as u64),
+            ((2.5_f32.to_bits() as u64) << 32) | (2.0_f32.to_bits() as u64),
+        ]
+    );
+}
