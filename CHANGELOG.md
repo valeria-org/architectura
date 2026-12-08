@@ -7,13 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-08
+
 ### Added
 
-- **Bit facts for opaque register effects:** `register_bit_effects`, `RegisterBitAnalysis` and `analyze_demanded_bits` now accept instructions whose opaque boundary declares register effects (for example `retf`), instead of refusing them. `RegisterBitEffects::opaque_register_effects` lists those effects in program order.
-- **Bit facts for REP string instructions:** `ir::lift_repeat_part` lifts the body and latch of a repeat instruction. `simplify::repeat_register_bit_effects` and `RepeatBitAnalysis` summarize the root, body and latch together, for any iteration count.
+- **High-level Rust `Lifter` facade (`architectura::lifter`):** Ergonomic single-instruction, sequence, REP-group, and reachable-CFG lifting for x86/x86-64 and AArch64 with built-in decode context setup, validation, optional simplification, canonicalization, and audited fidelity/native-op metadata.
+- **Flag-demand narrowing & condition fusion (`architectura::ir`, `architectura::simplify`, `architectura::lifter`):**
+  - `RtlEmitter::with_flag_demand` / `set_flag_demand`, `LifterBuilder::flag_demand`, and backwards block-level flag-liveness (`analyze_block_flag_demand`, `lift_block_with_flag_demand`, `BlockFlagDemandOptions`) suppress dead architectural flag computation while respecting fault boundaries.
+  - `RuleId::FlagConditionFusion`, 1-bit `Xor(Compare, 1)` `RuleId::CompareInversion`, `simplify::fuse_flag_conditions`, and `LifterBuilder::fuse_flag_conditions` collapse x86 `cmp`/`test` + `jcc`/`cmov`/`setcc` and AArch64 `cmp` + `b.cond` chains into direct comparisons.
+- **Same-value identity in bit-fact analysis & simplification:** Repeated reads of an unmodified register slice unify to one value identity across pure nodes and `Select`, so zeroing and idempotent idioms (`xor r, r`, `sub r, r`, `cmp r, r`, `pxor`, `psub*`, `pcmpgt*`, `pcmpeq*`, `pandn`, `ptest`, `pmin*`, `and r, r`) produce exact known bits and empty read demand directly on raw and simplified fragments.
+- **Bit facts for opaque register effects and REP string instructions:** `register_bit_effects`, `RegisterBitAnalysis`, and `analyze_demanded_bits` accept instructions whose opaque boundary declares register effects (`RegisterBitEffects::opaque_register_effects`). `ir::lift_repeat_part`, `simplify::repeat_register_bit_effects`, and `RepeatBitAnalysis` summarize repeat roots, bodies, and latches for arbitrary iteration counts.
+- **C/C++ bit-fact API (`archsem-capi`, `ARCHSEM_ABI_MINOR_VERSION = 12`):** Exposed `RegisterBitAnalysis` and `RepeatBitAnalysis` (`archsem_fragment_bit_analysis`, `archsem_repeat_bit_analysis`, `archsem_lifter_repeat_bit_analysis`, `archsem_bit_analysis_effects`, one-shot wrappers, and C++17 wrappers in `archsem.hpp`).
+- **SMT-LIB2 (`QF_BV`) export & equivalence checking (`architectura::symex::smtlib`, `archsem-export`):** Export bounded symbolic obligations as solver-neutral `QF_BV` SMT-LIB2 (verified with `z3` and `bitwuzla`), check fragment/obligation equivalence in-process via `check_obligation_equivalence`, and run `archsem-export smtlib` / `archsem-export equiv`.
+- **Extended SSA replay & LLVM 21 handoffs (`architectura::ir`, `architectura::llvm`):**
+  - Opt-in dynamic FP control threading on `RegisterSsaReplaySink` (`supports_dynamic_fp_control`, `emit_dynamic_fp_binop_status`, `emit_dynamic_fp_unary`, `emit_dynamic_fp_fma`) and `LlvmEmitter::with_dynamic_fp_control(bool)` lowers dynamically-rounded FP ops with live SSA `MXCSR`/`FPCR` control registers.
+  - Opt-in `LlvmEmitter::with_vector_lanes(bool)` lowers uniform packed `ExtractElement`/`InsertElement` via `<N x iE>` `bitcast` + `extractelement`/`insertelement`.
+  - Register-SSA replay in `LlvmEmitter` now lowers `SsaTerminator::Trap`, `ConditionalTrap`, and `Stop` via `@archsem.trap.<kind>[.imm<bits>]`, `@archsem.stop.halt`/`wait`, and bare `unreachable` for `ArchitecturallyUnreachable`.
+- **Architecture-neutral native-op identities (`architectura::native_op`, `x86::native_op`, `arm64::native_fp`):** `NativeOpIdentity`, `NativeOpFamily` (`FloatingPoint`, `BitManip`, `SaturatingArith`), and `NativeControlDependency` expose exact `MXCSR`/`FPCR` control masks and FP status behavior on `InstructionMetadata::native_op`.
+- **Expanded x86 & AArch64 semantics coverage:** Full user-mode x86 corpus forms, audited x86 integer/x87/SIMD/AVX-512 semantics, and expanded AArch64 semantics with verified translation ordering and `arm64::native_fp` tables.
+
+### Changed
+
+- **SemVer bump to `0.2.0` (upgrade notes from `0.1.x`):**
+  - `architectura-core`: Added fields to `MemoryAccessRequest` and `ProgramMemoryEffect`; added `OwnedMicroOp::StoreExclCond` and `TransactionModel::Aarch64StructuredStore`.
+  - `architectura-lang`: Added `PredExpr::MemoryBaseIs`.
+  - `architectura`: Added fields to `ReplayCapabilities`, `RegisterBitEffects`, `Bindings`, `ExceptionalMemoryState`, `StateDelta`, `MemoryDelta`, `MemoryWriteFragment`, and trace/error variants; added variants to `MemoryTokenSite`, `SsaDefSite`, `arm64::decoder_extensions::Form`, `arm64::sve::AccessKind`, and `RuleId::FlagConditionFusion`; updated `arm64::scalable::program_for_view` to take `(insn, vector_overlap)`.
+  - `architectura::llvm`: `LlvmEmitter` register-SSA replay now lowers `Trap`, `ConditionalTrap`, and `Stop` terminators directly through `@archsem.trap.*` / `@archsem.stop.*` / `unreachable` instead of returning `Err(LlvmSsaError::UnsupportedTrap)` / `Err(LlvmSsaError::UnsupportedStop)`.
+  - `archsem-capi`: Bumped `ARCHSEM_ABI_MINOR_VERSION` from `11` to `12` (additive; existing minor-11 consumers remain binary-compatible).
 
 ### Fixed
 
+- **AArch64 fixed-point `SCVTF`/`UCVTF`/`FCVTZS`/`FCVTZU` (`#fbits`) lowered concretely ([#16](https://github.com/valeria-org/architectura/issues/16)):** Replaced the unmodeled value-producing `aarch64.{scvtf,ucvtf,fcvtzs,fcvtzu}.fixed` opaque intrinsics with exact concrete semantics across scalar GPR<->FP (`H`/`S`/`D` x `W`/`X`), AdvSIMD scalar (`H`/`S`/`D`), and AdvSIMD vector (`4H`/`8H`/`2S`/`4S`/`2D`) forms, honoring `FPCR` rounding/flush/trap modes with zero double-rounding, handling half-precision `aarch64.{scvtf,ucvtf}.fixed.effects` traces natively in `reference::aarch64::fp_effects` and `archsem-capi` `Machine`, and adding `arm64::fp_values::{ieee_to_fixed, ieee_from_fixed}`.
 - **x86 privileged instructions raise their documented exceptions:**
   - `MOV` to or from a control or debug register is #GP(0) outside CPL 0, and a debug-register access is #DB while DR7.GD is set. Loads into CR/DR cross an opaque boundary that keeps their reserved-bit checks and side effects explicit.
   - `RDTSC`/`RDTSCP` are #GP(0) at CPL > 0 under CR4.TSD.
@@ -22,6 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `XGETBV`/`XSETBV` are #UD without CR4.OSXSAVE, and `XSETBV` is #GP(0) outside CPL 0.
 - **x86 VMREAD/VMWRITE flags:** they set CF/ZF from the VMX status and clear PF/AF/SF/OF, instead of clobbering every flag. VMREAD writes its destination only on success.
 - **x86 `LOCK INC`/`LOCK DEC`:** they no longer read and rewrite CF, matching the unlocked forms.
+- **Workspace hygiene:** Fixed workspace formatting and strict Rust 1.100 clippy warnings (including LLVM 21 targets).
 
 ## [0.1.1] - 2026-12-03
 
@@ -41,5 +66,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Native & bytecode frontends (`architectura`):** x86/x86-64 (`x86` / `x86-semantics`), AArch64 including SVE/SME scalable state (`arm64` / `arm64-semantics` / `arm64-guest`), WebAssembly (`wasm`), Ethereum Virtual Machine (`evm`), ECMA-335 CIL (`cil`), Lua 5.1–5.4 / LuaJIT 2.1 (`lua` / `lua-runtime`), and CPython 3.11.9 wordcode (`python`).
 - **Asem toolchain & native C/C++ API:** `.asem` source compiler and parallel `build.rs` generator (`architectura-lang`, `archsemc`), LSP server (`archsem-lsp`), Zed extension (`editors/zed/asem`), JSON table exporter (`archsem-export`), and C/C++17 native library (`archsem-capi`).
 
+[0.2.0]: https://github.com/valeria-org/architectura/releases/tag/v0.2.0
 [0.1.1]: https://github.com/valeria-org/architectura/releases/tag/v0.1.1
 [0.1.0]: https://github.com/valeria-org/architectura/releases/tag/v0.1.0
