@@ -201,6 +201,34 @@ pub(crate) trait RegisterReplayHooks<E: IrEmitter> {
         clobber: usize,
         target: OpaqueRegisterTarget,
     ) -> Result<(), Self::Error>;
+
+    fn supports_dynamic_fp_control(&self, _emitter: &E) -> bool {
+        false
+    }
+
+    fn dynamic_fp_binop_status(
+        &mut self,
+        _emitter: &mut E,
+        _request: crate::ir::DynamicFpBinOpRequest<E::Value>,
+    ) -> Result<(E::Value, E::Value), Self::Error> {
+        panic!("register replay hook does not support dynamic FP control");
+    }
+
+    fn dynamic_fp_unary(
+        &mut self,
+        _emitter: &mut E,
+        _request: crate::ir::DynamicFpUnaryRequest<E::Value>,
+    ) -> Result<crate::ir::DynamicFpOptionalStatus<E::Value>, Self::Error> {
+        panic!("register replay hook does not support dynamic FP control");
+    }
+
+    fn dynamic_fp_fma(
+        &mut self,
+        _emitter: &mut E,
+        _request: crate::ir::DynamicFpFmaRequest<E::Value>,
+    ) -> Result<crate::ir::DynamicFpOptionalStatus<E::Value>, Self::Error> {
+        panic!("register replay hook does not support dynamic FP control");
+    }
 }
 
 #[derive(Debug)]
@@ -734,19 +762,49 @@ impl Fragment {
                         to_bits,
                         round,
                         round_source,
-                        ..
+                        control,
                     } => {
+                        let effective_round = round.unwrap_or(match kind {
+                            crate::ir::FpUnaryKind::Unary(architectura_core::FpUnOp::Round(
+                                mode,
+                            )) => *mode,
+                            _ => architectura_core::RoundMode::Dynamic,
+                        });
+                        let value = get(*value, &values)?;
+                        if effective_round == architectura_core::RoundMode::Dynamic
+                            && hooks.supports_dynamic_fp_control(emitter)
+                        {
+                            let control = match control {
+                                Some((v, w)) => Some((get(*v, &values)?, *w)),
+                                None => None,
+                            };
+                            let (result, flags) = hooks
+                                .dynamic_fp_unary(
+                                    emitter,
+                                    crate::ir::DynamicFpUnaryRequest {
+                                        kind: *kind,
+                                        value,
+                                        from_bits: *from_bits,
+                                        to_bits: *to_bits,
+                                        round_source: *round_source,
+                                        control,
+                                        with_status: status.is_some(),
+                                    },
+                                )
+                                .map_err(RegisterReplayError::Hook)?;
+                            put(&mut values, *dst, result);
+                            if let Some(status) = status {
+                                let flags = flags.expect(
+                                    "dynamic_fp_unary must return status when with_status is true",
+                                );
+                                put(&mut values, *status, flags);
+                            }
+                            continue;
+                        }
                         if let Some(source) = round_source {
                             emitter.note_rounding_source(*source);
                         }
-                        let value = get(*value, &values)?;
                         if let Some(status) = status {
-                            let effective_round = round.unwrap_or(match kind {
-                                crate::ir::FpUnaryKind::Unary(
-                                    architectura_core::FpUnOp::Round(mode),
-                                ) => *mode,
-                                _ => architectura_core::RoundMode::Dynamic,
-                            });
                             let (result, flags) = match kind {
                                 crate::ir::FpUnaryKind::Unary(op) => {
                                     emitter.fp_unop_ex_status(*op, value, *to_bits, effective_round)
@@ -824,12 +882,36 @@ impl Fragment {
                         bits,
                         round,
                         round_source,
-                        ..
+                        control,
                     } => {
+                        let (a, b) = (get(*a, &values)?, get(*b, &values)?);
+                        if *round == architectura_core::RoundMode::Dynamic
+                            && hooks.supports_dynamic_fp_control(emitter)
+                        {
+                            let control = match control {
+                                Some((v, w)) => Some((get(*v, &values)?, *w)),
+                                None => None,
+                            };
+                            let (value, flags) = hooks
+                                .dynamic_fp_binop_status(
+                                    emitter,
+                                    crate::ir::DynamicFpBinOpRequest {
+                                        op: *op,
+                                        a,
+                                        b,
+                                        bits: *bits,
+                                        round_source: *round_source,
+                                        control,
+                                    },
+                                )
+                                .map_err(RegisterReplayError::Hook)?;
+                            put(&mut values, *dst, value);
+                            put(&mut values, *status, flags);
+                            continue;
+                        }
                         if let Some(source) = round_source {
                             emitter.note_rounding_source(*source);
                         }
-                        let (a, b) = (get(*a, &values)?, get(*b, &values)?);
                         let (value, flags) = emitter.fp_binop_ex(*op, a, b, *bits, *round);
                         put(&mut values, *dst, value);
                         put(&mut values, *status, flags);
@@ -852,12 +934,36 @@ impl Fragment {
                         bits,
                         round,
                         round_source,
-                        ..
+                        control,
                     } => {
+                        let (a, b, c) = (get(*a, &values)?, get(*b, &values)?, get(*c, &values)?);
+                        if *round == architectura_core::RoundMode::Dynamic
+                            && hooks.supports_dynamic_fp_control(emitter)
+                        {
+                            let control = match control {
+                                Some((v, w)) => Some((get(*v, &values)?, *w)),
+                                None => None,
+                            };
+                            let (result, _) = hooks
+                                .dynamic_fp_fma(
+                                    emitter,
+                                    crate::ir::DynamicFpFmaRequest {
+                                        a,
+                                        b,
+                                        c,
+                                        bits: *bits,
+                                        round_source: *round_source,
+                                        control,
+                                        with_status: false,
+                                    },
+                                )
+                                .map_err(RegisterReplayError::Hook)?;
+                            put(&mut values, *dst, result);
+                            continue;
+                        }
                         if let Some(source) = round_source {
                             emitter.note_rounding_source(*source);
                         }
-                        let (a, b, c) = (get(*a, &values)?, get(*b, &values)?, get(*c, &values)?);
                         let result = if round_source.is_none()
                             && *round == architectura_core::RoundMode::Dynamic
                         {
@@ -876,12 +982,40 @@ impl Fragment {
                         bits,
                         round,
                         round_source,
-                        ..
+                        control,
                     } => {
+                        let (a, b, c) = (get(*a, &values)?, get(*b, &values)?, get(*c, &values)?);
+                        if *round == architectura_core::RoundMode::Dynamic
+                            && hooks.supports_dynamic_fp_control(emitter)
+                        {
+                            let control = match control {
+                                Some((v, w)) => Some((get(*v, &values)?, *w)),
+                                None => None,
+                            };
+                            let (result, flags) = hooks
+                                .dynamic_fp_fma(
+                                    emitter,
+                                    crate::ir::DynamicFpFmaRequest {
+                                        a,
+                                        b,
+                                        c,
+                                        bits: *bits,
+                                        round_source: *round_source,
+                                        control,
+                                        with_status: true,
+                                    },
+                                )
+                                .map_err(RegisterReplayError::Hook)?;
+                            let flags = flags.expect(
+                                "dynamic_fp_fma must return status when with_status is true",
+                            );
+                            put(&mut values, *status, flags);
+                            put(&mut values, *dst, result);
+                            continue;
+                        }
                         if let Some(source) = round_source {
                             emitter.note_rounding_source(*source);
                         }
-                        let (a, b, c) = (get(*a, &values)?, get(*b, &values)?, get(*c, &values)?);
                         let (result, flags) = if round_source.is_none()
                             && *round == architectura_core::RoundMode::Dynamic
                         {

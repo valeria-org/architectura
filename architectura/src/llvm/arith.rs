@@ -111,7 +111,7 @@ impl LlvmEmitter {
                 UnOp::Not => LLVMBuildNot(self.builder, a, NONAME),
                 UnOp::Neg => LLVMBuildNeg(self.builder, a, NONAME),
                 UnOp::Bswap if bits == 8 => a,
-                UnOp::Bswap if bits % 16 != 0 && bits % 8 == 0 => {
+                UnOp::Bswap if !bits.is_multiple_of(16) && bits.is_multiple_of(8) => {
                     let mut value = LLVMConstNull(self.int_type(bits));
                     for byte in 0..bits / 8 {
                         let shift = LLVMConstInt(self.int_type(bits), u64::from(byte * 8), 0);
@@ -162,6 +162,16 @@ impl LlvmEmitter {
                 element_bits != 0 && end <= u32::from(vector_bits),
                 "vector lane must fit its packed input"
             );
+            if self.vector_lanes
+                && vector_bits > element_bits
+                && vector_bits.is_multiple_of(element_bits)
+            {
+                let lanes = u32::from(vector_bits / element_bits);
+                let vec_ty = LLVMVectorType(self.int_type(element_bits), lanes);
+                let as_vec = LLVMBuildBitCast(self.builder, vector, vec_ty, NONAME);
+                let idx = LLVMConstInt(self.int_type(32), u64::from(lane), 0);
+                return LLVMBuildExtractElement(self.builder, as_vec, idx, NONAME);
+            }
             let shifted = if offset == 0 {
                 vector
             } else {
@@ -200,9 +210,20 @@ impl LlvmEmitter {
                 element_bits != 0 && end <= u32::from(total_bits),
                 "inserted lane must fit its packed result"
             );
+            if self.vector_lanes
+                && total_bits > element_bits
+                && total_bits.is_multiple_of(element_bits)
+            {
+                let lanes = u32::from(total_bits / element_bits);
+                let vec_ty = LLVMVectorType(self.int_type(element_bits), lanes);
+                let as_vec = LLVMBuildBitCast(self.builder, vector, vec_ty, NONAME);
+                let idx = LLVMConstInt(self.int_type(32), u64::from(lane), 0);
+                let updated = LLVMBuildInsertElement(self.builder, as_vec, element, idx, NONAME);
+                return LLVMBuildBitCast(self.builder, updated, self.int_type(total_bits), NONAME);
+            }
 
             let mut clear_mask = vec![u64::MAX; usize::from(total_bits).div_ceil(64)];
-            if total_bits % 64 != 0 {
+            if !total_bits.is_multiple_of(64) {
                 clear_mask[usize::from(total_bits).div_ceil(64) - 1] =
                     (1_u64 << (total_bits % 64)) - 1;
             }

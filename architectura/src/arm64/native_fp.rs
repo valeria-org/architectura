@@ -191,6 +191,66 @@ pub fn for_instruction(insn: &super::decode::FarmInsn) -> Option<NativeFpInstruc
     })
 }
 
+/// Resolve the architecture-neutral [`NativeOpIdentity`](crate::native_op::NativeOpIdentity)
+/// of a decoded fixed-width AArch64 instruction (covering all 31 native FP
+/// operations, plus scalar/AdvSIMD bit-manipulation and saturating arithmetic).
+#[cfg(feature = "arm64")]
+pub fn native_op_for_instruction(
+    insn: &super::decode::FarmInsn,
+) -> Option<crate::native_op::NativeOpIdentity> {
+    use super::decoded_profile::{classify_decoded_form, DecodedFormProfile};
+    use crate::native_op::{NativeControlDependency, NativeOpFamily, NativeOpIdentity};
+    use architectura_core::InsnView;
+
+    if let Some(fp) = for_instruction(insn) {
+        return Some(NativeOpIdentity {
+            family: NativeOpFamily::FloatingPoint,
+            operation: fp.operation.mnemonic(),
+            element_bits: fp.element_bits,
+            lanes: fp.lanes,
+            control: Some(NativeControlDependency {
+                register: super::regmap::REG_FPCR.id,
+                mask: fp.fpcr_mask,
+            }),
+            updates_fp_status: true,
+        });
+    }
+
+    let native = insn.instruction();
+    if !matches!(
+        classify_decoded_form(native),
+        DecodedFormProfile::FixedWidth | DecodedFormProfile::Fp16Arithmetic
+    ) || !super::decode::decoder_profile_supported(native)
+    {
+        return None;
+    }
+    let index = super::decode::sem_index(native)?;
+    let entry = super::ARM64_SEMANTICS.get(usize::from(index.get()))?;
+    let family = match entry.mnemonic {
+        "CLZ" | "CNT" | "RBIT" | "REV" | "REV16" | "REV32" | "REV64" => NativeOpFamily::BitManip,
+        "SQADD" | "UQADD" | "SQSUB" | "UQSUB" => NativeOpFamily::SaturatingArith,
+        _ => return None,
+    };
+    let (element_bits, lanes) = match insn.vector_shape() {
+        Some((element_bits, lanes)) => (element_bits, lanes),
+        None => {
+            let width = insn.operand_width();
+            if width == 0 {
+                return None;
+            }
+            (width, 1)
+        }
+    };
+    Some(NativeOpIdentity {
+        family,
+        operation: entry.mnemonic,
+        element_bits,
+        lanes,
+        control: None,
+        updates_fp_status: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,5 +299,69 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[cfg(feature = "arm64")]
+    #[test]
+    fn native_op_for_instruction_covers_fp_bitmanip_and_saturating_ops() {
+        use crate::arm64::decode::Farm64Decoder;
+        use crate::arm64::{A64, ARM64_MANIFEST};
+        use crate::native_op::NativeOpFamily;
+        use architectura_core::{
+            DecodeContext, DecodeFeature, Decoder, EnabledFeatures, NoDecodeState, ResourceLimits,
+        };
+
+        let features = EnabledFeatures::try_from_iter(
+            (0..ARM64_MANIFEST.extensions.len()).map(|i| DecodeFeature(i as u16)),
+            &ResourceLimits::STANDARD,
+        )
+        .unwrap();
+        let ctx = DecodeContext::for_manifest(
+            &ARM64_MANIFEST,
+            A64,
+            features,
+            NoDecodeState,
+            &ResourceLimits::STANDARD,
+        )
+        .unwrap();
+        let decode = |word: u32| {
+            Farm64Decoder
+                .decode(&word.to_le_bytes(), 0x1000, &ctx)
+                .expect("valid AArch64 encoding")
+                .instruction
+        };
+
+        // fmaxnm s0, s1, s2
+        let fmaxnm = native_op_for_instruction(&decode(0x1e22_6820)).expect("FMAXNM native op");
+        assert_eq!(fmaxnm.family, NativeOpFamily::FloatingPoint);
+        assert_eq!(fmaxnm.operation, "FMAXNM");
+        assert_eq!(fmaxnm.element_bits, 32);
+        assert_eq!(fmaxnm.lanes, 1);
+        assert_eq!(
+            fmaxnm.control.map(|c| c.register),
+            Some(crate::arm64::regmap::REG_FPCR.id)
+        );
+        assert!(fmaxnm.updates_fp_status);
+
+        // clz x0, x1
+        let clz = native_op_for_instruction(&decode(0xdac0_1020)).expect("CLZ native op");
+        assert_eq!(clz.family, NativeOpFamily::BitManip);
+        assert_eq!(clz.operation, "CLZ");
+        assert_eq!(clz.element_bits, 64);
+        assert_eq!(clz.lanes, 1);
+        assert_eq!(clz.control, None);
+        assert!(!clz.updates_fp_status);
+
+        // sqadd v0.4s, v1.4s, v2.4s
+        let sqadd = native_op_for_instruction(&decode(0x4ea2_0c20)).expect("SQADD native op");
+        assert_eq!(sqadd.family, NativeOpFamily::SaturatingArith);
+        assert_eq!(sqadd.operation, "SQADD");
+        assert_eq!(sqadd.element_bits, 32);
+        assert_eq!(sqadd.lanes, 4);
+        assert_eq!(sqadd.control, None);
+        assert!(!sqadd.updates_fp_status);
+
+        // Plain integer add x0, x1, x2 has no native-op identity.
+        assert_eq!(native_op_for_instruction(&decode(0x8b02_0020)), None);
     }
 }

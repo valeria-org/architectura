@@ -59,12 +59,24 @@
 //!   other register keeps its pre-call value. A summary that does not return,
 //!   or a call without a continuation, is followed by `unreachable`.
 //!
+//! - **Trap / ConditionalTrap** calls `void @archsem.trap.<kind>(state...)` (or
+//!   `@archsem.trap.<kind>.imm<bits>(payload, state...)` when the trap carries
+//!   an architectural immediate), followed by `unreachable`. A conditional trap
+//!   branches to a dedicated `ssa.trap*` block on true and lowers the
+//!   fallthrough edge on false.
+//! - **Stop** lowers `ArchitecturallyUnreachable` to `unreachable`, and `Halt`
+//!   / `Wait` to `void @archsem.stop.<reason>(state...)` followed by `ret void`.
+//! - **Dynamic FP (opt-in)** via [`LlvmEmitter::with_dynamic_fp_control`] lowers
+//!   dynamically-rounded FP operations in register-SSA replay to typed
+//!   `@archsem.fp.*` external intrinsics carrying the live SSA FP control
+//!   register (`MXCSR`/`FPCR`).
+//!
 //! Each symbol carries one signature per module; a second signature under the
 //! same symbol is rejected as [`LlvmSsaError::ConflictingAbiSignature`]. The
 //! external calls keep LLVM's default effects (they may read and write any
 //! memory), a sound over-approximation of every
-//! [`crate::ir::CallMemoryEffect`]. Unresolved computed targets, traps,
-//! stops, repeats, and unwind edges are rejected before mutation.
+//! [`crate::ir::CallMemoryEffect`]. Unresolved computed targets, repeats, and
+//! unwind edges are rejected before mutation.
 //!
 //! # Safety
 //!
@@ -163,6 +175,8 @@ pub struct LlvmEmitter {
     opaque_contracts: HashMap<OpaqueSignatureKey, OpaqueIntrinsic>,
     fault_reporting_loads_enabled: bool,
     fault_reporting_loads: Vec<FaultReportingLoadDiagnostic>,
+    vector_lanes: bool,
+    dynamic_fp_control: bool,
 }
 
 impl LlvmEmitter {
@@ -237,8 +251,37 @@ impl LlvmEmitter {
                 opaque_contracts: HashMap::new(),
                 fault_reporting_loads_enabled: false,
                 fault_reporting_loads: Vec::new(),
+                vector_lanes: false,
+                dynamic_fp_control: false,
             })
         }
+    }
+
+    /// Lower uniform packed lane `ExtractElement`/`InsertElement` operations
+    /// via LLVM vector bitcasts (`<N x iE>`) instead of wide-integer
+    /// shift/mask/or sequences. Defaults to `false`.
+    pub fn with_vector_lanes(mut self, enabled: bool) -> Self {
+        self.vector_lanes = enabled;
+        self
+    }
+
+    /// Toggle vector-clean packed lane lowering in place.
+    pub fn set_vector_lanes(&mut self, enabled: bool) {
+        self.vector_lanes = enabled;
+    }
+
+    /// Opt into lowering dynamically-rounded FP operations during
+    /// [`crate::ir::Function::replay_register_ssa`] via typed `@archsem.fp.*`
+    /// external calls carrying the live SSA FP control register (`MXCSR`/`FPCR`).
+    /// Defaults to `false`.
+    pub fn with_dynamic_fp_control(mut self, enabled: bool) -> Self {
+        self.dynamic_fp_control = enabled;
+        self
+    }
+
+    /// Toggle dynamic-FP control SSA lowering in place.
+    pub fn set_dynamic_fp_control(&mut self, enabled: bool) {
+        self.dynamic_fp_control = enabled;
     }
 
     /// The function being built (for the consumer to terminate / inspect).

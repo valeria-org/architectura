@@ -24,10 +24,10 @@ impl fmt::Display for LlvmEmitterCreationError {
 impl std::error::Error for LlvmEmitterCreationError {}
 
 /// Failure to lower executable register SSA into the reference LLVM adapter.
-/// Internal CFG control lowers natively; returns, calls, and transfers to
-/// external or computed targets lower through the state-handoff ABI documented
-/// at the crate root. The adapter never fabricates behavior for unresolved
-/// control, traps, stops, repeats, or unwind edges.
+/// Internal CFG control lowers natively; returns, calls, traps, stops, and
+/// transfers to external or computed targets lower through the state-handoff
+/// ABI documented at the crate root. The adapter never fabricates behavior for
+/// unresolved control, unexpanded repeats, or unwind edges.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LlvmSsaError {
     PrologueAlreadyClaimed,

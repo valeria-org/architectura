@@ -814,7 +814,7 @@ pub enum EffectSpecRef<'a> {
 pub type EffectSpec = EffectSpecRef<'static>;
 
 /// Where a floating-point rounding mode comes from.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum RoundSrc {
     /// A per-instruction static override.

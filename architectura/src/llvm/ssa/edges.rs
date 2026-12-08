@@ -138,7 +138,7 @@ impl LlvmEmitter {
     /// block to branch to. `sole_edge` states that no other edge of the
     /// current terminator reaches the same internal block. An external target
     /// gets its own exit block that hands the state off.
-    unsafe fn lower_edge(
+    pub(crate) unsafe fn lower_edge(
         &mut self,
         target: Target,
         sole_edge: bool,
@@ -243,7 +243,7 @@ impl LlvmEmitter {
 
     /// Append `<prefix><n>`, numbering the bridge and exit blocks of the
     /// function in creation order.
-    unsafe fn append_numbered_block(&mut self, prefix: &str) -> LLVMBasicBlockRef {
+    pub(crate) unsafe fn append_numbered_block(&mut self, prefix: &str) -> LLVMBasicBlockRef {
         unsafe {
             let name = CString::new(format!("{prefix}{}", self.next_edge)).unwrap();
             self.next_edge += 1;

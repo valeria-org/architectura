@@ -15,6 +15,8 @@
 
 pub use architectura_core as core;
 
+pub mod native_op;
+
 #[cfg(feature = "ir")]
 pub mod ir;
 

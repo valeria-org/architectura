@@ -18,8 +18,14 @@ fn decoded_arm64_guest_contracts_pass_direct_and_replay_preflight() {
         &ResourceLimits::STANDARD,
     )
     .unwrap();
-    // RDVL, CLREX, DMB ISH and a guest-governed LDIAPP pair.
-    for word in [0x04bf5000u32, 0xd5033f5f, 0xd5033bbf, 0xd9800800] {
+    // RDVL, CLREX, DMB ISH, DMB ISHLD, and a guest-governed LDIAPP pair.
+    for word in [
+        0x04bf5000u32,
+        0xd5033f5f,
+        0xd5033bbf,
+        0xd50339bf,
+        0xd9800800,
+    ] {
         let insn = Farm64Decoder
             .decode(&word.to_le_bytes(), 0x1000, &context)
             .unwrap()
@@ -86,7 +92,11 @@ fn decoded_arm64_guest_contracts_pass_direct_and_replay_preflight() {
                     );
                     assert!(!ir.contains("fence "), "{ir}");
                 }
-                0xd5033bbf => assert_eq!(emitter.fence_diagnostics().len(), 1),
+                0xd5033bbf => {
+                    assert!(ir.contains("fence acq_rel"), "{ir}");
+                    assert!(emitter.fence_diagnostics().is_empty(), "{ir}");
+                }
+                0xd50339bf => assert_eq!(emitter.fence_diagnostics().len(), 1),
                 _ => assert!(!emitter.memory_diagnostics().is_empty(), "{ir}"),
             }
         }

@@ -114,3 +114,36 @@ fn integer_count_and_saturating_operations_have_exact_llvm_intrinsics() {
         assert!(ir.contains(name), "{name}");
     }
 }
+
+#[test]
+fn vector_lanes_opt_in_lowers_packed_lanes_to_llvm_vectors() {
+    let mut emitter = LlvmEmitter::new("archsem_vec", "vector_lanes")
+        .unwrap()
+        .with_vector_lanes(true);
+    let vector = emitter.temp(128);
+    let element = emitter.temp(32);
+    let inserted = emitter.insert_element(vector, element, 2, 128);
+    let _extracted = emitter.extract_element(inserted, 2, 32);
+    unsafe {
+        LLVMBuildRetVoid(emitter.builder);
+        emitter.verify_module().unwrap();
+    }
+    let ir = emitter.to_string();
+    assert!(
+        ir.contains("bitcast i128") && ir.contains("to <4 x i32>"),
+        "vector_lanes must cast packed integer to LLVM vector:\n{ir}"
+    );
+    assert!(
+        ir.contains("insertelement <4 x i32>"),
+        "vector_lanes must emit insertelement:\n{ir}"
+    );
+    assert!(
+        ir.contains("extractelement <4 x i32>"),
+        "vector_lanes must emit extractelement:\n{ir}"
+    );
+    assert!(
+        ir.contains("bitcast <4 x i32>") && ir.contains("to i128"),
+        "vector_lanes must cast vector back to i128:\n{ir}"
+    );
+    assert!(emitter.opaque_diagnostics().is_empty());
+}
