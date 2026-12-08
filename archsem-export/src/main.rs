@@ -17,8 +17,11 @@
 //! archsem-export coverage x86 --profile x86.avx > x86-avx-coverage.json
 //! archsem-export inspect x86 4801d8 [address]
 //! archsem-export inspect arm64 d2800020 [address]
+//! archsem-export smtlib x86 4801d8 [--simplify] [--address 0x1000]
+//! archsem-export equiv x86 "48 01 c0" "48 d1 e0" --no-flags [--smtlib]
 //! ```
 
+mod equiv;
 mod inspect;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -2646,6 +2649,33 @@ fn main() {
         }
         match inspect::inspect_command(&architecture, &encoded, address.as_deref()) {
             Ok(report) => print!("{report}"),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+    if first == "smtlib" {
+        let rest: Vec<String> = args.collect();
+        match equiv::parse_smtlib_args(&rest).and_then(|parsed| equiv::smtlib_command(&parsed)) {
+            Ok(script) => print!("{script}"),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+    if first == "equiv" {
+        let rest: Vec<String> = args.collect();
+        match equiv::parse_equiv_args(&rest).and_then(|parsed| equiv::equiv_command(&parsed)) {
+            Ok((output, code)) => {
+                print!("{output}");
+                if code != equiv::EquivExitCode::Equivalent {
+                    std::process::exit(code as i32);
+                }
+            }
             Err(error) => {
                 eprintln!("{error}");
                 std::process::exit(2);

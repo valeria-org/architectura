@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 architectura-core = { workspace = true, features = ["serde"] }
-architectura = { path = "../architectura", default-features = false, features = ["x86", "arm64"] }
+architectura = { path = "../architectura", default-features = false, features = ["x86", "arm64", "symex"] }
 farm64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
