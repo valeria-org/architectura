@@ -149,16 +149,20 @@ Key properties of the semantic contract:
 | [`archsem-capi`](archsem-capi) | Native C ABI (`archsem.h`), header-only C++17 wrapper (`archsem.hpp`), and `archsem::archsem` CMake target |
 | [`archsemc`](archsemc) | Standalone CLI for checking, formatting, inspecting, and building `architectura/semantics/<arch>/*.asem` files |
 | [`archsem-lsp`](archsem-lsp) / [`editors/zed/asem`](editors/zed/asem) | Language server and Zed editor extension for `.asem` |
-| [`archsem-export`](archsem-export) | Machine-readable JSON table, coverage, and instruction-inspection CLI |
+| [`archsem-export`](archsem-export) | Machine-readable JSON table, coverage, instruction-inspection, SMT-LIB2 export, and equivalence-checking CLI |
 | [`archsem-uops-info`](archsem-uops-info) | Offline `uops.info` XML snapshot importer |
 | [`archsem-examples`](archsem-examples) / [`archsem-benchmarks`](archsem-benchmarks) / [`archsem-conformance`](archsem-conformance) | Runnable target-neutral examples, deterministic pipeline baselines, and cross-component conformance suite |
 
 Instruction counts and semantic coverage are generated from the live tables, not
 maintained in this document. `cargo run -p archsem-export -- coverage x86` (or
 `arm64`) emits the versioned, deterministic JSON report; add
-`--profile <name>` for one architecture profile, and use
+`--profile <name>` for one architecture profile, use
 `cargo run -p archsem-export -- inspect x86 4801d8` to print the resolved
-semantic program of a single encoding. Coverage schema major 10 exports, for every
+semantic program of a single encoding, `smtlib x86 4801d8` to export a
+self-contained `QF_BV` SMT-LIB2 script, and
+`equiv x86 "48 01 c0" "48 d1 e0" --no-flags` (optionally with `--smtlib`) to
+check instruction-sequence equivalence in-process or emit a solver refutation
+query. Coverage schema major 10 exports, for every
 decoder route, the exact resolved program, its statically verified form contracts,
 an exclusive `implemented`/`implemented_with_opaque_boundary`/`explicit_opaque`/
 `explicit_unsupported` disposition, and the reviewed fidelity label. This is

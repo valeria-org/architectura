@@ -34,6 +34,7 @@ mod semantic;
 mod semantic_ext;
 mod shadow;
 mod simplify;
+mod smtlib;
 #[cfg(feature = "transform-check")]
 mod transform_check;
 mod validation;
@@ -131,6 +132,11 @@ pub use semantic::{
 };
 pub use semantic_ext::check_extension_contract;
 pub use simplify::DEFAULT_SIMPLIFY_WORK;
+pub use smtlib::{
+    check_obligation_equivalence, export_equivalence_smtlib2, ObligationEquivConfig,
+    ObligationEquivMismatchKind, ObligationEquivOutcome, ObligationEquivReport, SmtLibConfig,
+    SmtLibEquivConfig, SmtLibError,
+};
 #[cfg(feature = "transform-check")]
 pub use transform_check::{
     check_fragment_transform, check_function_transform, FunctionCheckReport, FunctionObligation,
