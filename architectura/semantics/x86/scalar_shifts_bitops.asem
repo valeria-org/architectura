@@ -301,6 +301,7 @@ template double_shift(is_left: width, apx: width, ndd: width, update_flags: widt
     let zero = const 0 : bits<dst_width>;
     let count_nonzero = cmp ne(masked_count, zero);
     let width = const dst_width : bits<dst_width>;
+    let bit_index_mask = const sub(dst_width, 1) : bits<dst_width>;
     let count_inclusive = cmp ule(masked_count, width);
     let profile = choose DOUBLE_SHIFT_UNDEFINED;
     let one_code = const 1 : bits<3>;
@@ -341,7 +342,9 @@ template double_shift(is_left: width, apx: width, ndd: width, update_flags: widt
         let high_operand = select(count_inclusive, dst_with_zero, source);
         let wrapped_fill = select(repeats_source, source, dst_with_zero);
         let low_operand = select(count_inclusive, source, wrapped_fill);
-        let leftover_count = binop sub(masked_count, width) : bits<dst_width>;
+        // The over-width 16-bit count is at most 31. Its low four bits
+        // give the remaining steps without subtracting from a smaller count.
+        let leftover_count = binop and(masked_count, bit_index_mask) : bits<dst_width>;
         let result_count = select(count_inclusive, masked_count, leftover_count);
     } else {
         let high_operand = snapshot(dst_with_zero) : bits<dst_width>;
@@ -365,7 +368,14 @@ template double_shift(is_left: width, apx: width, ndd: width, update_flags: widt
 
     static if update_flags {
         let one = const 1 : bits<dst_width>;
-        let flag_count = select(count_nonzero, result_count, one);
+        // Legal encodings reach an in-range result count after wrapping.
+        // Keep the flag candidate total for a synthetic byte operand, too.
+        static if dst_width_eq(8) {
+            let use_result_count = binop and(count_nonzero, count_inclusive) : bits<1>;
+            let flag_count = select(use_result_count, result_count, one);
+        } else {
+            let flag_count = select(count_nonzero, result_count, one);
+        }
         let result_negative = cmp slt(shifted_result, zero);
         let source_negative = cmp slt(dst_with_zero, zero);
         let second_top_index = const sub(dst_width, 2) : bits<dst_width>;
@@ -377,7 +387,10 @@ template double_shift(is_left: width, apx: width, ndd: width, update_flags: widt
             let flag_index = binop sub(flag_count, one) : bits<dst_width>;
             let first_adjacent_bit = trunc(source) : bits<1>;
         }
-        let carry_value = binop lshr(high_operand, flag_index) : bits<dst_width>;
+        // The live carry index is already in range. Bound it explicitly so
+        // the eager shift also has a total count under the verifier's bounds.
+        let safe_flag_index = binop and(flag_index, bit_index_mask) : bits<dst_width>;
+        let carry_value = binop lshr(high_operand, safe_flag_index) : bits<dst_width>;
         let shifted_carry = trunc(carry_value) : bits<1>;
         let over_width = unop not(count_inclusive) : bits<1>;
         let clear_ryzen_carry = binop and(use_ryzen_full, over_width) : bits<1>;
@@ -629,7 +642,7 @@ template rotate_carry(is_left: width, apx: width, ndd: width) {
     }
     let masked_nonzero = cmp ne(masked_count, zero);
     let profile_writes_overflow = binop and(writes_on_full_turn, masked_nonzero) : bits<1>;
-    let writes_overflow = binop or(effective_nonzero, profile_writes_overflow) : bits<1>;
+    let writes_overflow = select(effective_nonzero, (const 1 : bits<1>), profile_writes_overflow);
     flags {
         carry     <- shifted_carry_bit when effective_nonzero;
         overflow  <- select(masked_is_one, first_overflow,

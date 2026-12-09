@@ -390,8 +390,10 @@ fragment xop_frcz_lane(source: value, elem_bits: const, mant_bits: const, daz: v
     let finite = cmp ult(magnitude, infinity);
     let normal = binop andnot(finite, tiny) : bits<1>;
     let numeric = select(normal, source, zero);
-    let integer = fp_unop_ex round(numeric) : bits<elem_bits> round(static zero);
-    let difference = fp_binop_ex sub(numeric, integer) : bits<elem_bits> round(static nearest);
+    // These are decomposition steps. Only the instruction status built below
+    // is reported, so discard the intermediate round and subtract status.
+    let integer = fp_unop_ex round(numeric) : bits<elem_bits> round(static zero) status(round_status);
+    let difference = fp_binop_ex sub(numeric, integer) : bits<elem_bits> round(static nearest) status(subtract_status);
     let fraction_magnitude = binop and(difference, magnitude_mask) : bits<elem_bits>;
     let zero_fraction = cmp eq(fraction_magnitude, zero);
     let rounded_zero = select(round_down, sign_bit, zero);

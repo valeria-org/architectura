@@ -9,7 +9,7 @@ use crate::x86::decode::{
 };
 use architectura_core::{
     lookup, BinaryMode, DecodeContext, Decoder, EnabledFeatures, InsnView, LiftCtx, NoDecodeState,
-    NoState, OpaqueExpansion, ResourceLimits,
+    NoState, OpaqueExpansion, ResourceLimits, SemProgram,
 };
 use iced_x86::{Code, DecoderOptions};
 
@@ -37,6 +37,16 @@ fn lift_vendor(
     cpu_mode: architectura_core::CpuMode,
     expansion: OpaqueExpansion,
 ) -> (String, ActionRecorder) {
+    let (name, recorder, _) = lift_vendor_with_repeat(options, bytes, cpu_mode, expansion);
+    (name, recorder)
+}
+
+fn lift_vendor_with_repeat(
+    options: u32,
+    bytes: &[u8],
+    cpu_mode: architectura_core::CpuMode,
+    expansion: OpaqueExpansion,
+) -> (String, ActionRecorder, Option<&'static SemProgram>) {
     let insn = IcedX86DecoderWithOptions(options)
         .decode(bytes, 0x1000, &decode_context(cpu_mode))
         .unwrap_or_else(|error| panic!("{bytes:02x?} decodes: {error:?}"))
@@ -52,7 +62,7 @@ fn lift_vendor(
     let mut rec = ActionRecorder::new();
     rec.set_opaque_expansion(expansion);
     let mut state = NoState;
-    {
+    let repeat_body = {
         let mut ctx = LiftCtx {
             emitter: &mut rec,
             arch: &X86_MANIFEST,
@@ -64,14 +74,15 @@ fn lift_vendor(
             binary_mode: BinaryMode::Image,
             arch_state: &mut state,
         };
-        crate::x86::lift(&mut ctx, &insn, entry).unwrap_or_else(|error| {
+        let control = crate::x86::lift(&mut ctx, &insn, entry).unwrap_or_else(|error| {
             panic!(
                 "{} ({bytes:02x?}) lifts under {expansion:?}: {error}",
                 entry.mnemonic
             )
         });
-    }
-    (entry.mnemonic.to_string(), rec)
+        control.repeat().map(|repeat| repeat.body().body)
+    };
+    (entry.mnemonic.to_string(), rec, repeat_body)
 }
 
 fn writes_cid(rec: &ActionRecorder, cid: u32) -> bool {
@@ -331,16 +342,37 @@ fn padlock_and_gmi_crypto_are_opaque_by_default_and_expand_under_crypto() {
     ];
     for mode in [REAL16, PROT32, LONG64] {
         for &(bytes, mnemonic, namespace) in cases {
-            let (name, compact) =
-                lift_vendor(DecoderOptions::NONE, bytes, mode, OpaqueExpansion::NONE);
+            let (name, compact, compact_body) =
+                lift_vendor_with_repeat(DecoderOptions::NONE, bytes, mode, OpaqueExpansion::NONE);
             assert_eq!(name, mnemonic);
-            assert!(
-                intrinsic_named(&compact, namespace),
-                "{mnemonic} default route is a structured opaque boundary"
-            );
-            let (name, expanded) =
-                lift_vendor(DecoderOptions::NONE, bytes, mode, OpaqueExpansion::CRYPTO);
+            let (name, expanded, expanded_body) =
+                lift_vendor_with_repeat(DecoderOptions::NONE, bytes, mode, OpaqueExpansion::CRYPTO);
             assert_eq!(name, mnemonic);
+            if matches!(mnemonic, "CCS_HASH" | "CCS_ENCRYPT") {
+                // The guarded compact body is emitted only when the root invokes it.
+                use architectura_core::{MicroOpRef, OpaqueIntrinsicTemplateRef};
+                let expected = if mnemonic == "CCS_HASH" {
+                    "x86.zhaoxin.ccs_hash.sm3"
+                } else {
+                    "x86.zhaoxin.ccs_encrypt.sm4"
+                };
+                let compact_body = compact_body.expect("compact CCS retains a repeat body");
+                assert!(compact_body.ops.iter().any(|op| matches!(
+                    op,
+                    MicroOpRef::OpaqueIntrinsic {
+                        descriptor: OpaqueIntrinsicTemplateRef::Borrowed(spec), ..
+                    } if spec.identity.name == expected
+                )));
+                let expanded_body = expanded_body.expect("expanded CCS retains a repeat body");
+                assert!(
+                    !architectura_core::program_coverage_features(expanded_body).opaque_boundary
+                );
+            } else {
+                assert!(
+                    intrinsic_named(&compact, namespace),
+                    "{mnemonic} default route is a structured opaque boundary"
+                );
+            }
             assert_ne!(
                 format!("{:?}", compact.actions),
                 format!("{:?}", expanded.actions),

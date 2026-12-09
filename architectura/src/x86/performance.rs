@@ -1327,7 +1327,7 @@ mod tests {
         // GDTR/IDTR/LDTR/TR caches and segment-cache layout, and the vendor,
         // user-interrupt and KNC slices add their state banks.
         // The x87-top bank declares TOP's 3- and 8-bit views as one cell.
-        assert_eq!(fingerprint, 0x7351_5e3a_3693_3c9d);
+        assert_eq!(fingerprint, 0x84ed_1180_86dc_53a4);
 
         let cpu = cpu();
         let form = resolve_instruction_scenario(&decode(&[0x48, 0x01, 0xd8]))

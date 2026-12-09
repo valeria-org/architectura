@@ -290,6 +290,8 @@ void machine() {
     fp.set("xmm0", {0x3ff8000000000000ull, 0}); // 1.5
     fp.set("xmm1", {0x4002000000000000ull, 0}); // 2.25
     fp.set("mxcsr", 0x1f80);
+    fp.set("cr0", 0);
+    fp.set("cr4", 1u << 9); // CR4.OSFXSR enables the legacy SSE instruction.
     const std::uint8_t addsd[] = {0xf2, 0x0f, 0x58, 0xc1};
     fp.load(0x1000, addsd);
     CHECK(fp.step(lifter).exit == archsem::Exit::Boundary);

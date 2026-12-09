@@ -987,7 +987,7 @@ fn movdir64b_stores_through_es_and_loads_through_the_operand_segment() {
     probe.registers.insert(regmap::RAX, 0x3f);
     probe.registers.insert(regmap::RBX, 0x80);
     lift(&mut probe, PROT32, &[0x66, 0x0f, 0x38, 0xf8, 0x03]).unwrap();
-    assert_eq!(loads(&probe), vec![(0x5_0080, 512, 32)]);
+    assert_eq!(loads(&probe), vec![(0x5_0080, 32, 512)]);
     assert_eq!(opaque_args(&probe, "x86.movdir64b")[0], Some(0x2_0040));
     assert!(probe.fired.is_empty());
     // The 64-byte destination ends past ES's limit of 7Eh.

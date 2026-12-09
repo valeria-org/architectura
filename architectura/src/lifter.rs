@@ -828,7 +828,7 @@ impl Lifter {
     /// Execute it after target fetch and instruction-breakpoint checks, before
     /// opcode faults such as #UD and #NM (Intel SDM Vol. 1 §18.3.7.2). On
     /// fallthrough, continue with the target instruction. Mode-matching ENDBR,
-    /// INT1, INT3, and successful ENCLU[ERESUME] are exempt. When the legacy
+    /// INT1, INT3, and successful `ENCLU[ERESUME]` are exempt. When the legacy
     /// bitmap is enabled, the guest-linear memory backend applies the address
     /// and paging checks for the current CPL. Outside 64-bit code, EFER_LMA
     /// selects the bitmap address width.

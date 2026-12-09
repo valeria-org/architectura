@@ -2961,9 +2961,13 @@ mod vm_tests {
             .register_effects
             .iter()
             .any(|effect| {
-                effect.target
-                    == architectura_core::ProgramRegisterTarget::Storage(sys_id(regmap::MXCSR))
-                    && effect.kind == architectura_core::ProgramRegisterEffectKind::Read
+                use architectura_core::{ProgramRegisterEffectKind, ProgramRegisterTarget};
+                effect.kind == ProgramRegisterEffectKind::Read
+                    && match effect.target {
+                        ProgramRegisterTarget::Storage(id) => id == sys_id(regmap::MXCSR),
+                        ProgramRegisterTarget::Slice(reg) => reg.id == sys_id(regmap::MXCSR),
+                        _ => false,
+                    }
             })
     }
 
@@ -3060,7 +3064,9 @@ mod vm_tests {
     /// determined by MXCSR.RC". The immediate selects the *source* of the mode,
     /// so the dependency is immediate-dependent and both arms have to be modeled.
     #[test]
-    fn round_family_reads_mxcsr_only_when_imm8_bit2_selects_it() {
+    fn round_family_uses_mxcsr_rounding_only_when_imm8_bit2_selects_it() {
+        use architectura_core::{ProgramRegisterEffectKind, ProgramRegisterTarget};
+
         let ops = |imm: u64| RoundMock {
             sae: false,
             ops: vec![
@@ -3076,13 +3082,30 @@ mod vm_tests {
             er: None,
         };
         let prog = &crate::x86::programs::generated_fp_lane_special_programs::ROUNDPS;
+        let entry =
+            SemEntry::sem("ROUNDPS", Pattern::Nop, OpKind::None, Default::default()).program(prog);
+        let reads_rounding_control = |imm| {
+            let effects =
+                architectura_core::infer_program_effects_for_insn(prog, &ops(imm), &entry)
+                    .expect("ROUNDPS effects are inferable");
+            // RoundSrc records a storage read. Explicit reads for DAZ and
+            // exception handling use slices and are present in both arms.
+            effects.register_effects.iter().any(|effect| {
+                effect.kind == ProgramRegisterEffectKind::Read
+                    && effect.target == ProgramRegisterTarget::Storage(sys_id(regmap::MXCSR))
+            })
+        };
         assert!(
-            declares_mxcsr_read(prog, "ROUNDPS", &ops(0b0000_0100)),
+            reads_rounding_control(0b0000_0100),
             "imm8[2]=1 takes the mode from MXCSR.RC"
         );
         assert!(
-            !declares_mxcsr_read(prog, "ROUNDPS", &ops(0b0000_0011)),
-            "imm8[2]=0 takes the mode from imm8[1:0] and reads no control register"
+            !reads_rounding_control(0b0000_0011),
+            "imm8[2]=0 takes the mode from imm8[1:0]"
+        );
+        assert!(
+            declares_mxcsr_read(prog, "ROUNDPS", &ops(0b0000_0011)),
+            "the immediate arm still reads MXCSR for DAZ and exception handling"
         );
     }
 
@@ -3496,14 +3519,22 @@ mod vm_tests {
         );
         // VPTESTMD/NMD test (a & b).
         assert_eq!(
-            cmps(
-                &run(
-                    vec![k(1), v(2), v(3)],
-                    "VPTESTMD",
-                    &generated_avx_mask_compare_test_programs::VPTESTMD,
-                ),
-                CmpOp::Ne
-            ),
+            run(
+                vec![k(1), v(2), v(3)],
+                "VPTESTMD",
+                &generated_avx_mask_compare_test_programs::VPTESTMD,
+            )
+            .actions
+            .iter()
+            .filter(|action| matches!(
+                action,
+                SemanticAction::Compare {
+                    op: CmpOp::Ne,
+                    b: ValueRef::Imm { value: 0, bits: 32 },
+                    ..
+                }
+            ))
+            .count(),
             8,
             "VPTESTMD: (a&b)!=0"
         );
@@ -3606,16 +3637,15 @@ mod vm_tests {
         );
         // KNOTB NOTs at 8 bits and writes the K destination.
         let recn = run(vec![k(1), k(2)], "KNOTB", &KNOTB);
-        assert_eq!(
-            recn.actions.iter().find_map(|a| match a {
+        assert!(
+            recn.actions.iter().any(|action| matches!(
+                action,
                 SemanticAction::UnOp {
                     op: UnOp::Not,
-                    bits,
+                    bits: 8,
                     ..
-                } => Some(*bits),
-                _ => None,
-            }),
-            Some(8),
+                }
+            )),
             "KNOTB NOTs at 8 bits (bits [63:8] cleared on write)"
         );
         assert!(
@@ -4633,10 +4663,9 @@ mod vm_tests {
 
     impl DivOutcome {
         fn written(&self, cid: u32) -> Option<u128> {
-            self.writes
-                .iter()
-                .rev()
-                .find_map(|(reg, value)| (reg.id.cid == cid).then_some(*value))
+            self.writes.iter().rev().find_map(|(reg, value)| {
+                (reg.id == RegisterId::physical(cid, regmap::ARCH)).then_some(*value)
+            })
         }
     }
 
@@ -4999,7 +5028,7 @@ mod vm_tests {
             let next_load = loads.get(lane + 1).copied().unwrap_or(rec.actions.len());
             let destination_write = rec.actions[load + 1..next_load]
                 .iter()
-                .position(|action| matches!(action, SemanticAction::WriteReg { reg, .. } if reg.id.cid == regmap::VEC_BASE))
+                .position(|action| matches!(action, SemanticAction::WriteRegCond { reg, .. } if reg.id.cid == regmap::VEC_BASE))
                 .map(|offset| load + 1 + offset)
                 .expect("a completed gather lane publishes its destination element");
             let mask_write = rec.actions[destination_write + 1..next_load]
@@ -5093,7 +5122,7 @@ mod vm_tests {
                 let next_load = loads.get(lane + 1).copied().unwrap_or(rec.actions.len());
                 let destination_write = rec.actions[load + 1..next_load]
                     .iter()
-                    .position(|action| matches!(action, SemanticAction::WriteReg { reg, .. } if reg.id.cid == regmap::VEC_BASE))
+                    .position(|action| matches!(action, SemanticAction::WriteRegCond { reg, .. } if reg.id.cid == regmap::VEC_BASE))
                     .map(|offset| load + 1 + offset)
                     .expect("a completed EVEX gather lane publishes its destination");
                 let mask_write = rec.actions[destination_write + 1..next_load]
@@ -7934,10 +7963,38 @@ mod vm_tests {
     /// exact `x87_exact.asem` program, tested in `archsem-ref`).
     #[test]
     fn x87_transcendentals_keep_named_opaque_boundaries() {
+        struct X87Insn(u8);
+        impl InsnView for X87Insn {
+            fn operand_count(&self) -> usize {
+                0
+            }
+            fn operand(&self, _: usize) -> OperandView {
+                unreachable!("x87 transcendental has no decoded operands")
+            }
+            fn operand_width(&self) -> u16 {
+                80
+            }
+            fn flow_control(&self) -> FlowClass {
+                FlowClass::Sequential
+            }
+            fn byte_len(&self) -> usize {
+                2
+            }
+            fn address(&self) -> u64 {
+                0x1000
+            }
+            fn next_address(&self) -> u64 {
+                0x1002
+            }
+            fn encoding(&self) -> Option<architectura_core::InsnEncoding> {
+                architectura_core::InsnEncoding::new(&[0xD9, self.0])
+            }
+        }
         let st_bank = regmap::ST_BASE..regmap::ST_BASE + 8;
-        let run = |insn: &MockInsn, m: &'static str| {
+        let run = |insn: &X87Insn, m: &'static str| {
             let e = SemEntry::sem(m, Pattern::Native, OpKind::None, Default::default());
             record_with(|ctx| {
+                ctx.next_va = insn.next_address();
                 crate::x86::lift(ctx, insn, &e).expect("valid test semantics");
             })
         };
@@ -7950,25 +8007,33 @@ mod vm_tests {
                 matches!(a, SemanticAction::WriteReg { reg, .. } if st_bank.contains(&reg.id.cid))
             })
         };
-        let none = MockInsn {
-            ops: vec![],
-            width: 80,
-        };
-        for (m, nm, family, pops) in [
-            ("FSIN", "x87.fsin", "x87.transcendental.unary", 0),
-            ("FCOS", "x87.fcos", "x87.transcendental.unary", 0),
-            ("F2XM1", "x87.f2xm1", "x87.transcendental.unary", 0),
-            ("FPATAN", "x87.fpatan", "x87.transcendental.binary", 1),
-            ("FYL2X", "x87.fyl2x", "x87.transcendental.binary", 1),
-            ("FYL2XP1", "x87.fyl2xp1", "x87.transcendental.binary", 1),
-            ("FSINCOS", "x87.fsincos", "x87.transcendental.split", 1),
-            ("FPTAN", "x87.fptan", "x87.transcendental.unary", 1),
+        for (m, modrm, nm, family, top_writes) in [
+            ("FSIN", 0xFE, "x87.fsin", "x87.transcendental.unary", 0),
+            ("FCOS", 0xFF, "x87.fcos", "x87.transcendental.unary", 0),
+            ("F2XM1", 0xF0, "x87.f2xm1", "x87.transcendental.unary", 0),
+            ("FPATAN", 0xF3, "x87.fpatan", "x87.transcendental.binary", 1),
+            ("FYL2X", 0xF1, "x87.fyl2x", "x87.transcendental.binary", 1),
+            (
+                "FYL2XP1",
+                0xF9,
+                "x87.fyl2xp1",
+                "x87.transcendental.binary",
+                1,
+            ),
+            (
+                "FSINCOS",
+                0xFB,
+                "x87.fsincos",
+                "x87.transcendental.split",
+                1,
+            ),
+            ("FPTAN", 0xF2, "x87.fptan", "x87.transcendental.unary", 1),
         ] {
-            let r = run(&none, m);
+            let r = run(&X87Insn(modrm), m);
             assert!(
                 (named(&r, nm) || x87_boundary_named_in(&r, family))
                     && wrote_st(&r)
-                    && n_top(&r) == pops,
+                    && n_top(&r) == top_writes,
                 "{m}"
             );
         }
@@ -8044,13 +8109,6 @@ mod vm_tests {
             .filter(|a| intrinsic_named(a, "vec.insert"))
             .count()
     }
-    fn n_binops(r: &ActionRecorder) -> usize {
-        r.actions
-            .iter()
-            .filter(|a| matches!(a, SemanticAction::BinOp { .. }))
-            .count()
-    }
-
     /// Phase-1 opaque→faithful: VEX/EVEX custom integer ops (per-lane mul-hi,
     /// unsigned average, SAD) fold with the right op counts at 256-bit width.
     #[test]
@@ -8086,17 +8144,24 @@ mod vm_tests {
         let m = simd_rec(vec![y(0), y(1), y(2)], 256, "VPMULUDQ", &VPMULUDQ);
         assert_eq!(cnt(&m, BinOp::MulWideU), 4);
         assert_eq!(n_inserts(&m), 4);
+        let average_shifts =
+            |rec: &ActionRecorder, lane_bits| {
+                rec.actions.iter().filter(|action| matches!(
+                action,
+                SemanticAction::BinOp { op: BinOp::LShr, bits, .. } if *bits == lane_bits
+            )).count()
+            };
         assert_eq!(
-            cnt(
+            average_shifts(
                 &simd_rec(vec![y(0), y(1), y(2)], 256, "VPAVGB", &VPAVGB),
-                BinOp::LShr
+                16
             ),
             32
         );
         assert_eq!(
-            cnt(
+            average_shifts(
                 &simd_rec(vec![y(0), y(1), y(2)], 256, "VPAVGW", &VPAVGW),
-                BinOp::LShr
+                32
             ),
             16
         );
@@ -8818,12 +8883,32 @@ mod vm_tests {
             &VPERMQ,
         );
         assert_eq!(n_inserts(&imm_form), 4, "imm form: 4 qword lanes");
-        assert_eq!(n_binops(&imm_form), 0, "imm form is pure extract/insert");
         let var_form = simd_rec(vec![vv(0), vv(1), vv(2)], 256, "VPERMQ", &VPERMQ);
         assert_eq!(n_inserts(&var_form), 4, "var form: 4 qword lanes");
-        assert!(
-            n_binops(&var_form) >= 8,
-            "var form does runtime index arithmetic (And/Shl/LShr per lane)"
+        let vector_shifts = |rec: &ActionRecorder| {
+            rec.actions
+                .iter()
+                .filter(|action| {
+                    matches!(
+                        action,
+                        SemanticAction::BinOp {
+                            op: BinOp::Shl | BinOp::LShr,
+                            bits: 256,
+                            ..
+                        }
+                    )
+                })
+                .count()
+        };
+        assert_eq!(
+            vector_shifts(&imm_form),
+            0,
+            "imm form is pure extract/insert"
+        );
+        assert_eq!(
+            vector_shifts(&var_form),
+            8,
+            "variable form computes the index shift and extracts the lane"
         );
     }
 
@@ -9414,6 +9499,7 @@ mod vm_tests {
                     a,
                     SemanticAction::UnOp {
                         op: architectura_core::UnOp::Not,
+                        bits: 512,
                         ..
                     }
                 ))
@@ -9801,6 +9887,12 @@ mod vm_tests {
     /// a fresh `unspecified` choice each, so their values are not pinned.
     #[test]
     fn mul_imul_one_operand_write_carry_overflow() {
+        let writes_profiled_flag = |rec: &ActionRecorder, cid| {
+            rec.actions.iter().any(|action| matches!(
+                action,
+                SemanticAction::WriteRegCond { reg, .. } if reg.id == RegisterId::flag(cid, regmap::ARCH)
+            ))
+        };
         let insn = MockInsn {
             ops: vec![reg(regmap::RCX, 32)],
             width: 32,
@@ -9815,14 +9907,14 @@ mod vm_tests {
         );
         for cid in [regmap::SF, regmap::ZF, regmap::AF, regmap::PF] {
             assert!(
-                wrote_flag(&mul, cid),
+                writes_profiled_flag(&mul, cid),
                 "MUL materializes profiled flag cid {cid}"
             );
         }
         assert_eq!(
             mul.actions
                 .iter()
-                .filter(|action| matches!(action, SemanticAction::Choice { .. }))
+                .filter(|action| matches!(action, SemanticAction::Choice { spec } if spec.request.kind == ChoiceKind::Unspecified))
                 .count(),
             4,
             "MUL leaves SF/ZF/AF/PF as one fresh unspecified choice each"
@@ -9852,14 +9944,14 @@ mod vm_tests {
         );
         for cid in [regmap::SF, regmap::ZF, regmap::AF, regmap::PF] {
             assert!(
-                wrote_flag(&imul, cid),
+                writes_profiled_flag(&imul, cid),
                 "IMUL materializes profiled flag cid {cid}"
             );
         }
         assert_eq!(
             imul.actions
                 .iter()
-                .filter(|action| matches!(action, SemanticAction::Choice { .. }))
+                .filter(|action| matches!(action, SemanticAction::Choice { spec } if spec.request.kind == ChoiceKind::Unspecified))
                 .count(),
             4,
             "1-op IMUL leaves SF/ZF/AF/PF as one fresh unspecified choice each"
@@ -10456,7 +10548,7 @@ mod vm_tests {
             recorder
                 .actions
                 .iter()
-                .filter(|action| matches!(action, SemanticAction::Choice { .. }))
+                .filter(|action| matches!(action, SemanticAction::Choice { spec } if spec.request.kind == ChoiceKind::Unspecified))
                 .count(),
             1,
             "ordinary logic has exactly one undefined status flag"

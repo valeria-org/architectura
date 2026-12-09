@@ -841,14 +841,15 @@ mod tests {
         ));
 
         let mut value: serde_json::Value = serde_json::from_str(&table_json).unwrap();
-        value["version"]["minor"] = serde_json::json!(1);
+        let current_minor = ARCHSEM_ARTIFACT_VERSION.minor;
+        value["version"]["minor"] = serde_json::json!(current_minor + 1);
         let newer = serde_json::to_string(&value).unwrap();
         assert!(matches!(
             load_decode_table_json(&newer, &ResourceLimits::STANDARD),
             Err(ArtifactLoadError::UnsupportedMinor {
-                supported: 0,
-                found: 1
-            })
+                supported,
+                found
+            }) if supported == current_minor && found == current_minor + 1
         ));
     }
 

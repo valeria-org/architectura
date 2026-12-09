@@ -37,8 +37,8 @@ use architectura_core::{
     BinOp, BinaryMode, ChoiceRequest, CmpOp, CpuMode, DecodeContext, Decoder, EnabledFeatures,
     FaultKind, FpCmp, FpOp, FpUnOp, InsnView, IrEmitter, LiftCtx, MemoryAccessRequest,
     NoDecodeState, NoState, OpaqueInputRole, OpaqueIntrinsic, OpaqueRegisterEffectKind,
-    OpaqueRegisterTarget, RegisterDesc, RegisterId, ResourceLimits, RoundMode, SemanticPathElement,
-    SemanticSiteRef, SemanticSiteRefinement, UnOp,
+    OpaqueRegisterTarget, RegisterDesc, RegisterId, RegisterWritePolicy, ResourceLimits, RoundMode,
+    SemanticPathElement, SemanticSiteRef, SemanticSiteRefinement, UnOp,
 };
 use iced_x86::{Code, Encoder, EncodingKind, Instruction, OpKind, Register};
 use smallvec::SmallVec;
@@ -93,6 +93,14 @@ struct Node {
     image: Option<Vec<Bit>>,
     /// IEEE status origins that reach this value without being gated.
     status: BTreeSet<usize>,
+    /// Element-local status origins for a vector assembled by `insert_element`.
+    elements: Option<ElementStatus>,
+}
+
+#[derive(Clone, Debug)]
+struct ElementStatus {
+    width: u16,
+    origins: Vec<BTreeSet<usize>>,
 }
 
 impl Node {
@@ -169,6 +177,7 @@ impl TaintEmitter {
             bits,
             image: None,
             status,
+            elements: None,
         })
     }
 
@@ -185,6 +194,7 @@ impl TaintEmitter {
             bits,
             image: image.filter(|_| bits <= TRACKED_BITS),
             status,
+            elements: None,
         })
     }
 
@@ -215,6 +225,7 @@ impl TaintEmitter {
             bits: 32,
             image: None,
             status,
+            elements: None,
         })
     }
 
@@ -245,6 +256,30 @@ impl TaintEmitter {
             .copied()
             .filter(|&origin| self.origins[origin].lane != u32::from(lane))
             .collect()
+    }
+
+    fn record_mxcsr_write(&mut self, reg: RegisterDesc, value: usize, cond: Option<usize>) {
+        if reg.id.cid != regmap::MXCSR
+            || cond.is_some_and(|cond| self.nodes[cond].known() == Some(0))
+        {
+            return;
+        }
+        self.writes_status = true;
+        let value_status = &self.nodes[value].status;
+        let mut status = match cond.and_then(|cond| self.nodes[cond].lane_predicate()) {
+            Some(lane) => self.gate(value_status, lane),
+            None => value_status.clone(),
+        };
+        if let Some(cond) = cond {
+            status.extend(&self.nodes[cond].status);
+        }
+        for origin in status {
+            let origin = &self.origins[origin];
+            self.findings
+                .entry(origin.what.clone())
+                .or_default()
+                .insert(origin.lane);
+        }
     }
 }
 
@@ -278,6 +313,10 @@ impl IrEmitter for TaintEmitter {
     // A full-contract backend: guarded faults, requirements, error codes and
     // structured opaque descriptors are all retained, so every route lifts.
     fn preserves_guarded_faults(&self) -> bool {
+        true
+    }
+
+    fn preserves_guarded_register_writes(&self) -> bool {
         true
     }
 
@@ -467,8 +506,9 @@ impl IrEmitter for TaintEmitter {
     }
 
     fn snapshot(&mut self, value: usize, bits: u16) -> usize {
-        let image = self.nodes[value].image.clone();
-        self.with_image(bits, image, &[value])
+        let mut node = self.nodes[value].clone();
+        node.bits = bits;
+        self.push(node)
     }
 
     fn load(&mut self, addr: usize, request: MemoryAccessRequest) -> usize {
@@ -493,17 +533,17 @@ impl IrEmitter for TaintEmitter {
     }
 
     fn write_reg(&mut self, reg: RegisterDesc, value: usize) {
-        if reg.id.cid != regmap::MXCSR {
-            return;
-        }
-        self.writes_status = true;
-        for &origin in &self.nodes[value].status {
-            let origin = &self.origins[origin];
-            self.findings
-                .entry(origin.what.clone())
-                .or_default()
-                .insert(origin.lane);
-        }
+        self.record_mxcsr_write(reg, value, None);
+    }
+
+    fn write_reg_cond_with_policy(
+        &mut self,
+        reg: RegisterDesc,
+        value: usize,
+        cond: usize,
+        _policy: RegisterWritePolicy,
+    ) {
+        self.record_mxcsr_write(reg, value, Some(cond));
     }
 
     fn select(&mut self, cond: usize, if_true: usize, if_false: usize) -> usize {
@@ -584,12 +624,43 @@ impl IrEmitter for TaintEmitter {
         self.fresh(elem_bits.saturating_mul(lanes), &[computed, old, mask])
     }
 
-    fn extract_element(&mut self, vec: usize, _idx: u32, elem_bits: u16) -> usize {
-        self.fresh(elem_bits, &[vec])
+    fn extract_element(&mut self, vec: usize, idx: u32, elem_bits: u16) -> usize {
+        let status = self.nodes[vec]
+            .elements
+            .as_ref()
+            .filter(|elements| elements.width == elem_bits)
+            .and_then(|elements| elements.origins.get(idx as usize))
+            .unwrap_or(&self.nodes[vec].status)
+            .clone();
+        self.push(Node {
+            bits: elem_bits,
+            status,
+            ..Node::default()
+        })
     }
 
-    fn insert_element(&mut self, vec: usize, elem: usize, _idx: u32, total_bits: u16) -> usize {
-        self.fresh(total_bits, &[vec, elem])
+    fn insert_element(&mut self, vec: usize, elem: usize, idx: u32, total_bits: u16) -> usize {
+        let width = self.nodes[elem].bits;
+        if width == 0 || !total_bits.is_multiple_of(width) || idx >= u32::from(total_bits / width) {
+            return self.fresh(total_bits, &[vec, elem]);
+        }
+        let count = usize::from(total_bits / width);
+        let mut origins = self.nodes[vec]
+            .elements
+            .as_ref()
+            .filter(|elements| elements.width == width && elements.origins.len() == count)
+            .map_or_else(
+                || vec![self.nodes[vec].status.clone(); count],
+                |elements| elements.origins.clone(),
+            );
+        origins[idx as usize] = self.nodes[elem].status.clone();
+        let status = origins.iter().flatten().copied().collect();
+        self.push(Node {
+            bits: total_bits,
+            status,
+            elements: Some(ElementStatus { width, origins }),
+            ..Node::default()
+        })
     }
 
     fn broadcast(&mut self, scalar: usize, elem_bits: u16, lanes: u16) -> usize {

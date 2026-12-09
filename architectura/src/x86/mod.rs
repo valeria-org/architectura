@@ -235,7 +235,7 @@ fn near_ibt_notrack(insn: &ValidatedInsn) -> Result<bool, LiftError> {
 /// Lift the CET check for an ordinary target instruction. Schedule it
 /// after instruction fetch and higher-priority checks, before execution. The
 /// caller handles a mode-matching ENDBR, INT1, INT3, and successful
-/// ENCLU[ERESUME] as exempt targets. The target and context address are linear,
+/// `ENCLU[ERESUME]` as exempt targets. The target and context address are linear,
 /// including the code-segment base where applicable.
 pub fn lift_cet_ibt_entry_check<E: IrEmitter>(
     ctx: &mut LiftCtx<E>,
@@ -1926,13 +1926,22 @@ mod iced_tests {
 
     #[test]
     fn fxrestore_long_mode_reads_every_field_before_publishing_state() {
-        for bytes in [&[0x0f, 0xae, 0x09][..], &[0x48, 0x0f, 0xae, 0x09][..]] {
+        for bytes in [
+            &[0x0f, 0xae, 0x09][..],
+            &[0x48, 0x0f, 0xae, 0x09],
+            &[0x67, 0x0f, 0xae, 0x09],
+        ] {
             let (_, result, rec) = try_lift_bytes(bytes);
             assert!(result.is_ok(), "{result:?}");
             let first_write = rec
                 .actions
                 .iter()
-                .position(|action| matches!(action, SemanticAction::WriteReg { .. }))
+                .position(|action| {
+                    matches!(
+                        action,
+                        SemanticAction::WriteReg { .. } | SemanticAction::WriteRegCond { .. }
+                    )
+                })
                 .unwrap();
             assert!(
                 rec.actions[first_write..].iter().all(|action| !matches!(
@@ -1964,13 +1973,10 @@ mod iced_tests {
                 regmap::FPU_DS,
             ] {
                 assert!(rec.actions.iter().any(|action| matches!(
-                    action, SemanticAction::WriteReg { reg, .. } if reg.id.cid == cid
+                    action, SemanticAction::WriteRegCond { reg, .. } if reg.id.cid == cid
                 )));
             }
         }
-        let (_, result, rec) = try_lift_bytes(&[0x67, 0x0f, 0xae, 0x09]);
-        assert!(result.is_err());
-        assert!(rec.actions.is_empty());
     }
 
     fn try_lift_fx_in_mode(
@@ -2124,7 +2130,12 @@ mod iced_tests {
             let first_write = rec
                 .actions
                 .iter()
-                .position(|action| matches!(action, SemanticAction::WriteReg { .. }))
+                .position(|action| {
+                    matches!(
+                        action,
+                        SemanticAction::WriteReg { .. } | SemanticAction::WriteRegCond { .. }
+                    )
+                })
                 .unwrap();
             assert!(
                 rec.actions[first_write..].iter().all(|action| !matches!(
@@ -2206,7 +2217,7 @@ mod iced_tests {
                 regmap::FPU_POINTER_KNOWN_BITS,
             ] {
                 assert!(rec.actions.iter().any(|action| matches!(
-                    action, SemanticAction::WriteReg { reg, .. } if reg.id.cid == cid
+                    action, SemanticAction::WriteRegCond { reg, .. } if reg.id.cid == cid
                 )));
             }
         }
@@ -2267,17 +2278,14 @@ mod iced_tests {
                 .actions
                 .iter()
                 .any(|action| matches!(action, SemanticAction::Intrinsic { .. })));
-            // Both are waiting instructions: a pending unmasked exception is
-            // delivered as #MF before the image is read.
-            let traps: Vec<usize> = rec
+            // Both are waiting instructions. Device availability and pending
+            // unmasked exceptions are checked in that order before reading.
+            let traps: Vec<_> = rec
                 .actions
                 .iter()
                 .enumerate()
                 .filter_map(|(at, action)| match action {
-                    SemanticAction::TrapIf { kind, .. } => {
-                        assert_eq!(kind.name, "#MF");
-                        Some(at)
-                    }
+                    SemanticAction::TrapIf { kind, .. } => Some((at, kind.name.as_ref())),
                     _ => None,
                 })
                 .collect();
@@ -2287,7 +2295,7 @@ mod iced_tests {
                 .position(|action| matches!(action, SemanticAction::Load { .. }))
                 .unwrap();
             assert!(
-                matches!(traps[..], [trap] if trap < first_load),
+                matches!(traps[..], [(nm, "#NM"), (mf, "#MF")] if nm < mf && mf < first_load),
                 "{bytes:02x?}"
             );
             let widths: Vec<u16> = rec
@@ -2397,12 +2405,23 @@ mod iced_tests {
             .instruction;
         assert_eq!(decoded.instruction().code(), Code::Wait);
         assert_eq!(decoded.instruction().len(), 1);
-        // A 64-bit-mode `67` override is refused.
+        // A 64-bit-mode `67` override still reads the protected image
+        // through a 64-bit linear address.
         {
             let (bytes, mode) = (&[0x67, 0xd9, 0x20][..], LONG64);
             let (result, rec) = try_lift_fx_in_mode(bytes, mode);
-            assert!(result.is_err(), "{bytes:02x?}");
-            assert!(rec.actions.is_empty());
+            assert!(result.is_ok(), "{bytes:02x?}: {result:?}");
+            let loads: Vec<_> = rec
+                .actions
+                .iter()
+                .filter_map(|action| match action {
+                    SemanticAction::Load { addr, request, .. } => {
+                        Some((recorded_address(&rec, addr).0, request.address_width_bits))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(loads, [(64, 64); 11]);
         }
     }
 
@@ -2960,7 +2979,7 @@ mod iced_tests {
     fn sha_memory_alignment_depends_on_the_decoder_personality() {
         use crate::x86::decode::IcedX86DecoderWithOptions;
         let context = decode_context(LONG64);
-        // All seven SHA1/SHA256 memory forms, followed by an aligned AES control.
+        // All seven SHA1/SHA256 memory forms, followed by an aligned PAND control.
         for bytes in [
             &[0x0f, 0x38, 0xc8, 0x06][..],
             &[0x0f, 0x38, 0xc9, 0x06],
@@ -2981,11 +3000,8 @@ mod iced_tests {
             assert_eq!(intel.memory_alignment().unwrap().bytes, 16, "{bytes:02x?}");
             assert_eq!(amd.memory_alignment(), None, "{bytes:02x?}");
         }
-        let pand = IcedX86DecoderWithOptions::AMD
-            .decode(&[0x66, 0x0f, 0xdb, 0x06], 0x1000, &context)
-            .unwrap()
-            .instruction;
-        assert_eq!(pand.memory_alignment().unwrap().bytes, 16);
+        let (_, pand_guards, _) = alignment_guards(&[0x66, 0x0f, 0xdb, 0x06], LONG64);
+        assert_eq!(pand_guards, [(15, true)]);
     }
 
     #[test]
@@ -7286,14 +7302,21 @@ mod iced_tests {
             action,
             SemanticAction::Intrinsic { descriptor, args, .. }
                 if descriptor.identity.name == "x86.xsave"
-                    && matches!(args.as_slice(), [_, ValueRef::Reg(lo), ValueRef::Reg(hi), _, _]
-                        if lo.id.cid == regmap::RAX && lo.bits == 32
-                            && hi.id.cid == regmap::RDX && hi.bits == 32)
+                    && descriptor.identity.revision == 2
+                    && args.len() == 6
                     && matches!(descriptor.memory, architectura_core::OpaqueMemoryBehavior::Events(_))
         )));
         assert!(!xsave.actions.iter().any(|action| matches!(
             action,
             SemanticAction::Load { .. } | SemanticAction::Store { .. }
+        )));
+        assert!(xsave.actions.iter().any(|action| matches!(
+            action,
+            SemanticAction::LoadCond { request, .. } if request.data_width_bits == 64
+        )));
+        assert!(xsave.actions.iter().any(|action| matches!(
+            action,
+            SemanticAction::StoreCond { request, .. } if request.data_width_bits == 64
         )));
 
         let (name, cli) = lift_bytes(&[0xFA]);
@@ -7505,6 +7528,7 @@ mod iced_tests {
             .iter()
             .filter_map(|action| match action {
                 SemanticAction::TrapIf { cond, kind }
+                | SemanticAction::TrapIfWithErrorCode { cond, kind, .. }
                     if kind.name == "#GP"
                         && kind.trigger == architectura_core::FaultTrigger::Alignment =>
                 {
@@ -7592,7 +7616,6 @@ mod iced_tests {
             ), // zmm masked store
             (&[0xc5, 0xfc, 0x2b, 0x00][..], LONG64, "VMOVNTPS", 31),
             (&[0x0f, 0x28, 0x00][..], PROT32, "MOVAPS", 15),
-            (&[0x66, 0x0f, 0x38, 0xf8, 0x01][..], LONG64, "MOVDIR64B", 63),
         ] {
             let (name, guards, rec) = alignment_guards(bytes, mode);
             assert_eq!(name, mnemonic, "{bytes:02x?}");
@@ -7636,6 +7659,20 @@ mod iced_tests {
                 "{name}: guard must precede accesses"
             );
         }
+        // MOVDIR64B reads an unaligned source but checks the distinct
+        // destination address before invoking the direct-store operation.
+        let (_, guards, direct) = alignment_guards(&[0x66, 0x0f, 0x38, 0xf8, 0x01], LONG64);
+        assert_eq!(guards, [(63, false)]);
+        let alignment_fault = direct.actions.iter().position(|action| matches!(
+            action,
+            SemanticAction::TrapIfWithErrorCode { kind, error_code: ValueRef::Imm { value: 0, .. }, .. }
+                if kind.trigger == architectura_core::FaultTrigger::Alignment
+        )).unwrap();
+        let direct_store = direct.actions.iter().position(|action| matches!(
+            action,
+            SemanticAction::Intrinsic { descriptor, .. } if descriptor.identity.name == "x86.movdir64b"
+        )).unwrap();
+        assert!(alignment_fault < direct_store);
         // Legacy-SSE m128 forms (exception types 2/4): 16 bytes, waivable by
         // AMD MXCSR.MM.
         for (bytes, mode, mnemonic) in [
@@ -7761,7 +7798,9 @@ mod iced_tests {
             if insn.instruction().code() != code {
                 continue;
             }
-            if insn.memory_alignment().is_none() {
+            if decode::x86_form_memory_alignment(insn.instruction(), iced_x86::DecoderOptions::NONE)
+                .is_none()
+            {
                 continue;
             }
             let audited = coverage::audited_entry_for_form(entry, true);
@@ -7841,7 +7880,13 @@ mod iced_tests {
                 let choices = recording
                     .actions
                     .iter()
-                    .filter(|action| matches!(action, SemanticAction::Choice { .. }))
+                    .filter(|action| {
+                        matches!(
+                            action,
+                            SemanticAction::Choice { spec }
+                                if spec.request.kind == architectura_core::ChoiceKind::Unspecified
+                        )
+                    })
                     .count();
                 assert_eq!(choices, undefined, "{mnemonic} undefined flags");
                 assert!(!recording.actions.iter().any(|action| matches!(
@@ -7889,11 +7934,16 @@ mod iced_tests {
             &[0x27],
             &[0x2f],
             &[0xd4, 0x0a],
-            &[0xd5, 0x0a],
             &[0xd6],
         ] {
             assert_undefined_opcode(bytes, LONG64);
         }
+        // AAD's old opcode is now the leading byte of REX2 in long mode.
+        assert!(IcedX86Decoder
+            .decode(&[0xd5, 0x0a], 0x1000, &decode_context(LONG64))
+            .is_err_and(
+                |error| error.kind == architectura_core::DecoderFailureKind::TruncatedInput
+            ));
     }
 
     fn encode_avx512(instruction: iced_x86::Instruction) -> Vec<u8> {

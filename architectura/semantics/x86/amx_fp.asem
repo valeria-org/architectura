@@ -58,7 +58,8 @@ fragment amx_fp32_final_sum(destination: bits<32>, even: bits<32>, odd: bits<32>
 }
 
 fragment amx_fp16_to_fp32(value: bits<16>) -> (converted) {
-    let widened = fp_convert_ex(value) from bits<16> to bits<32> round(static nearest);
+    // Widening is internal to AMX. Its exception status never reaches MXCSR.
+    let widened = fp_convert_ex(value) from bits<16> to bits<32> round(static nearest) status(widening_status);
     let magnitude = value[14:0];
     let is_nan = cmp ugt(magnitude, (const 0x7c00 : bits<15>));
     let sign = zext(value[15:15]) : bits<32>;

@@ -589,26 +589,33 @@ mod tests {
         forms
     }
 
-    /// Every `.asem` form names an iced `Code` (`decoder "..."`) and declares the
+    /// Every `.asem` form names a catalog encoding (`decoder "..."`) and declares the
     /// execution modes it is admitted in. Across all forms of one decoder
     /// identity, those modes must be exactly the modes the decoder admits the
-    /// code in (`crate::x86::decode::code_admitted_in_mode`: iced's per-mode
-    /// admission, with VEX/EVEX/XOP/MVEX excluded from real-address mode). A
+    /// encoding in. The catalog includes iced codes and supplemental encodings. A
     /// form claiming a mode the decoder rejects describes an encoding that does
     /// not exist; one omitting a mode the decoder admits leaves a decoded
     /// instruction without a form unless the omission is listed above.
     #[test]
     fn asem_form_modes_match_decoder_admission() {
-        let codes: BTreeMap<String, Code> = Code::values()
-            .map(|code| (format!("{code:?}"), code))
+        let catalog: BTreeMap<_, _> = crate::x86::decode::decoder_catalog()
+            .into_iter()
+            .map(|entry| {
+                (
+                    entry.encoding,
+                    [(16, entry.mode16), (32, entry.mode32), (64, entry.mode64)],
+                )
+            })
             .collect();
         let mut declared: BTreeMap<String, (Vec<u16>, Vec<String>)> = BTreeMap::new();
         let mut failures = Vec::new();
         let forms = declared_asem_forms();
         assert!(forms.len() > 1000, "found only {} forms", forms.len());
         for (name, decoder, modes) in forms {
-            if !codes.contains_key(&decoder) {
-                failures.push(format!("{name}: decoder {decoder:?} is not an iced Code"));
+            if !catalog.contains_key(&decoder) {
+                failures.push(format!(
+                    "{name}: decoder {decoder:?} is absent from the catalog"
+                ));
                 continue;
             }
             let (union, names) = declared.entry(decoder).or_default();
@@ -619,10 +626,9 @@ mod tests {
         }
         let mut used_exceptions = Vec::new();
         for (decoder, (modes, names)) in &declared {
-            let code = codes[decoder];
-            let admitted: Vec<u16> = [16, 32, 64]
+            let admitted: Vec<u16> = catalog[decoder]
                 .into_iter()
-                .filter(|&bits| crate::x86::decode::code_admitted_in_mode(code, bits))
+                .filter_map(|(bits, admitted)| admitted.then_some(bits))
                 .collect();
             let extra: Vec<u16> = modes
                 .iter()

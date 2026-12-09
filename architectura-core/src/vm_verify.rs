@@ -8095,6 +8095,7 @@ mod tests {
             | VerifyErrorKind::RecursiveProgramReference
             | VerifyErrorKind::InvalidProgramFidelity(_)
             | VerifyErrorKind::MalformedPreservedForm
+            | VerifyErrorKind::InvalidInstructionPrologue { .. }
             | VerifyErrorKind::InvalidSemanticProgramIdentity { .. } => {
                 ResourceIdentityAndRecursion
             }

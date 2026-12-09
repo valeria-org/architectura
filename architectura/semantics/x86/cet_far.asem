@@ -228,6 +228,9 @@ fragment cet_canonicalize_cpuid_ssp(ssp: bits<64>) -> (canonical) {
     let max_width = read reg MAX_LINEAR_ADDRESS_BITS : bits<8>;
     let width = zext(max_width) : bits<64>;
     let shift = binop sub((const 64 : bits<64>), width) : bits<64>;
+    // The mask keeps the shift defined for every register value. It preserves
+    // the count for the architectural width range of 1 through 64 bits.
+    let shift = binop and(shift, (const 63 : bits<64>)) : bits<64>;
     let shifted = binop shl(ssp, shift) : bits<64>;
     let canonical = binop ashr(shifted, shift) : bits<64>;
 }

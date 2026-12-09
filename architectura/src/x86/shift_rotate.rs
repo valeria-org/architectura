@@ -242,6 +242,7 @@ mod tests {
                 SemanticAction::UnOp { dst, op, a, bits } => {
                     let (input, _) = value_of(a, &temps, &inputs, high_choices);
                     let result = match op {
+                        architectura_core::UnOp::Not => !input,
                         architectura_core::UnOp::Popcnt => {
                             u128::from((input & mask(*bits)).count_ones())
                         }
@@ -296,6 +297,15 @@ mod tests {
                 SemanticAction::WriteReg { reg, value, .. } => {
                     let (value, _) = value_of(value, &temps, &inputs, high_choices);
                     outputs.insert(reg.id, (value & mask(reg.bits), reg.bits));
+                }
+                SemanticAction::WriteRegCond {
+                    reg, value, cond, ..
+                } => {
+                    let (cond, _) = value_of(cond, &temps, &inputs, high_choices);
+                    if cond != 0 {
+                        let (value, _) = value_of(value, &temps, &inputs, high_choices);
+                        outputs.insert(reg.id, (value & mask(reg.bits), reg.bits));
+                    }
                 }
                 other => panic!("unexpected shift-test action: {other:?}"),
             }
@@ -782,16 +792,23 @@ mod tests {
                     && request.scope == ChoiceScope::ProducedValue
                     && request.correlation.is_none()
             }));
-            let has_scalar_profile = matches!(mnemonic, "SHL" | "SAL" | "SHR" | "SAR");
-            assert_eq!(profiles.len(), usize::from(has_scalar_profile));
-            for request in profiles {
-                assert_eq!(request.kind, ChoiceKind::ImplementationDefined);
-                assert_eq!(request.scope, ChoiceScope::MachineProfile);
-                assert_eq!(
-                    request.correlation,
-                    Some(architectura_core::ChoiceKey(8715))
-                );
-            }
+            let expected_keys: &[u64] = match mnemonic {
+                "SHL" | "SAL" | "SHR" | "SAR" => &[8715, 8726],
+                "SHLD" | "SHRD" => &[8723],
+                "ROL" | "ROR" => &[8722],
+                "RCL" | "RCR" => &[8725],
+                _ => unreachable!(),
+            };
+            let mut keys: Vec<_> = profiles
+                .into_iter()
+                .map(|request| {
+                    assert_eq!(request.kind, ChoiceKind::ImplementationDefined);
+                    assert_eq!(request.scope, ChoiceScope::MachineProfile);
+                    request.correlation.expect("profile choice key").0
+                })
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(keys.as_slice(), expected_keys, "{mnemonic}");
             assert!(crate::x86::programs::program_for(mnemonic).is_some());
         }
     }

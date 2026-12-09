@@ -975,18 +975,15 @@ pub(super) fn decode_rm(
     bytes: &mut &[u8],
 ) -> Option<(RmOperand, bool)> {
     let base_extension = ((!p0 & 0x20) >> 2) | ((p0 & 8) << 1);
-    let raw_rm = modrm & 7;
-    let mod_bits = modrm >> 6;
-    if mod_bits == 3 {
-        return Some((RmOperand::Register(raw_rm | base_extension), false));
+    if modrm >> 6 == 3 {
+        return Some((RmOperand::Register((modrm & 7) | base_extension), false));
     }
     let index_extension = ((!p0 & 0x40) >> 3) | ((!p1 & 4) << 2);
     let (memory, ip_relative) = memory_operand(
         prefixes,
         address_bits,
         width,
-        mod_bits,
-        raw_rm,
+        modrm,
         base_extension,
         index_extension,
         bytes,
@@ -998,12 +995,13 @@ fn memory_operand(
     prefixes: &[u8],
     address_bits: u16,
     width: u16,
-    mod_bits: u8,
-    raw_rm: u8,
+    modrm: u8,
     base_extension: u8,
     index_extension: u8,
     bytes: &mut &[u8],
 ) -> Option<(MemoryView, bool)> {
+    let mod_bits = modrm >> 6;
+    let raw_rm = modrm & 7;
     let addr_reg = |id| regmap::gpr(u32::from(id), address_bits);
     let (raw_base, index) = if raw_rm == 4 {
         let (&sib, rest) = bytes.split_first()?;

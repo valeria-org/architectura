@@ -954,6 +954,7 @@ fn x86_is_aligned_vector_move(insn: &Instruction) -> bool {
 ///   `MOVUPD`, `MOVDQU`, `LDDQU` and `PCMPxSTRx`. Narrower scalar/`m64`/`m32`
 ///   forms and all VEX/EVEX non-moves carry no requirement. With the AMD
 ///   personality, legacy SHA1/SHA256 memory operands also allow unaligned access.
+///
 /// FXSAVE/FXRSTOR, CMPXCHG16B, AES, PCLMULQDQ, GFNI and covered packed SSE
 /// arithmetic, comparisons, rounding and conversions author their own checks.
 /// MOVDIR64B aligns the linear ES destination after its explicit source load.
@@ -963,7 +964,6 @@ fn x86_memory_alignment(
     insn: &Instruction,
     decoder_options: u32,
 ) -> Option<architectura_core::MemoryAlignmentRequirement> {
-    use architectura_core::{AlignmentWaiver, MemoryAlignmentRequirement};
     if insn.encoding() == EncodingKind::MVEX {
         return mvex_alignment(insn);
     }
@@ -1083,6 +1083,10 @@ fn x86_memory_alignment(
             | Mnemonic::Punpckhdq
             | Mnemonic::Punpcklqdq
             | Mnemonic::Punpckhqdq
+            | Mnemonic::Packsswb
+            | Mnemonic::Packssdw
+            | Mnemonic::Packuswb
+            | Mnemonic::Packusdw
             | Mnemonic::Paddsb
             | Mnemonic::Paddsw
             | Mnemonic::Paddusb
@@ -1128,6 +1132,15 @@ fn x86_memory_alignment(
         // before memory alignment.
         return None;
     }
+    x86_form_memory_alignment(insn, decoder_options)
+}
+
+/// Classify the memory form before choosing where its alignment check runs.
+pub(super) fn x86_form_memory_alignment(
+    insn: &Instruction,
+    decoder_options: u32,
+) -> Option<architectura_core::MemoryAlignmentRequirement> {
+    use architectura_core::{AlignmentWaiver, MemoryAlignmentRequirement};
     let operand = (0..insn.op_count()).find(|&i| insn.op_kind(i) == OpKind::Memory)?;
     let bytes = u16::try_from(insn.memory_size().size()).ok()?;
     let encoding = insn.encoding();
@@ -3855,9 +3868,14 @@ mod tests {
                 let index = encoding
                     .semantic_index
                     .unwrap_or_else(|| panic!("{} has no semantic route", encoding.encoding));
+                let expected = match encoding.encoding.as_str() {
+                    "APX_INVEPT_R64_M128" => "APX_INVEPT",
+                    "APX_INVVPID_R64_M128" => "APX_INVVPID",
+                    _ => mnemonic,
+                };
                 assert_eq!(
                     X86_SEMANTICS[usize::from(index.get())].mnemonic,
-                    mnemonic,
+                    expected,
                     "{}",
                     encoding.encoding
                 );
@@ -3926,18 +3944,22 @@ mod tests {
                 let index = encoding
                     .semantic_index
                     .unwrap_or_else(|| panic!("{} has no semantic route", encoding.encoding));
+                let expected = match encoding.encoding.as_str() {
+                    "APX_INVPCID_R64_M128" => "APX_INVPCID",
+                    _ => mnemonic,
+                };
                 assert_eq!(
                     X86_SEMANTICS[usize::from(index.get())].mnemonic,
-                    mnemonic,
+                    expected,
                     "{}",
                     encoding.encoding
                 );
                 const FAULT_SENSITIVE_OPAQUE: &[&str] =
                     &["CLI", "STI", "CLTS", "SWAPGS", "STAC", "CLAC"];
                 assert!(
-                    crate::x86::programs::program_for(mnemonic).is_some()
-                        || FAULT_SENSITIVE_OPAQUE.contains(&mnemonic),
-                    "{mnemonic} has neither an authored program nor a reviewed opaque boundary"
+                    crate::x86::programs::program_for(expected).is_some()
+                        || FAULT_SENSITIVE_OPAQUE.contains(&expected),
+                    "{expected} has neither an authored program nor a reviewed opaque boundary"
                 );
             }
         }

@@ -4603,11 +4603,11 @@ template descriptor_table_guest(load: width, idt: width, o16: width, svm: width,
         }
     } else {
         static if idt {
-            expand table_register_image(IDTR_BASE, IDTR_LIMIT) -> (image);
+            expand table_register_image(IDTR_BASE, IDTR_LIMIT) -> (register_image);
         } else {
-            expand table_register_image(GDTR_BASE, GDTR_LIMIT) -> (image);
+            expand table_register_image(GDTR_BASE, GDTR_LIMIT) -> (register_image);
         }
-        store_cond(offset, image, local);
+        store_cond(offset, register_image, local);
     }
     expand exit_descriptor_guest(identity, exit, reflected, reason) -> (host_ip);
     branch exit to indirect(host_ip) mode dynamic;

@@ -91,7 +91,7 @@ pub const IA32_PL0_SSP: u32 = 0x2df;
 pub const IA32_PL1_SSP: u32 = 0x2e0;
 pub const IA32_PL2_SSP: u32 = 0x2e1;
 pub const IA32_PL3_SSP: u32 = 0x2e2;
-/// CPUID.80000008H:EAX[15:8], independent of the current paging mode.
+/// `CPUID.80000008H:EAX[15:8]`, independent of the current paging mode.
 pub const MAX_LINEAR_ADDRESS_BITS: u32 = 0x2e3;
 /// Base of the IA-32e IST shadow-stack pointer table (MSR 0x6a8).
 pub const IA32_INTERRUPT_SSP_TABLE_ADDR: u32 = 0x2e4;

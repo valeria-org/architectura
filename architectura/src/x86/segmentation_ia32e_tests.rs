@@ -48,6 +48,7 @@ fn long_mode() -> Probe {
     let mut probe = protected();
     let r = &mut probe.registers;
     r.insert(regmap::EFER_LMA, 1);
+    r.insert(regmap::MAX_LINEAR_ADDRESS_BITS, 48);
     r.insert(regmap::CR_BASE, 0x8000_0001);
     r.insert(regmap::TR, 0x78);
     r.insert(regmap::TR_BASE, u128::from(TSS64));
@@ -126,24 +127,26 @@ fn segment_faults_carry_their_error_codes() {
 // ── IA-32e system structures ────────────────────────────────────────────────
 
 #[test]
-fn ia32e_lldt_and_ltr_use_16_byte_descriptors() {
-    // LLDT in compatibility mode: the LDT base takes bits 63:32 from the
+fn long_mode_lldt_and_ltr_use_16_byte_descriptors() {
+    // LLDT in 64-bit mode: the LDT base takes bits 63:32 from the
     // descriptor's second half.
     let mut probe = long_mode();
-    cache(&mut probe, 1, 0x08, 0, 0xffff_ffff, CODE_AR);
     probe.keyed_choices.insert(LLDT_CHECKS_UPPER_TYPE, 1);
     probe.registers.insert(regmap::RAX, 0x68);
-    lift(&mut probe, PROT32, &[0x0f, 0x00, 0xd0]).unwrap(); // lldt ax
+    lift(&mut probe, LONG64, &[0x0f, 0x00, 0xd0]).unwrap(); // lldt ax
     assert!(probe.fired.is_empty(), "{:?}", probe.fired);
     assert_eq!(final_value(&probe, regmap::LDTR_BASE), Some(0x1_2345_0000));
     assert_eq!(final_value(&probe, regmap::LDTR_LIMIT), Some(0xfff));
-    // The same LDT outside IA-32e mode is an 8-byte descriptor.
-    let mut probe = long_mode();
-    probe.registers.insert(regmap::EFER_LMA, 0);
-    cache(&mut probe, 1, 0x08, 0, 0xffff_ffff, CODE_AR);
-    probe.registers.insert(regmap::RAX, 0x68);
-    lift(&mut probe, PROT32, &[0x0f, 0x00, 0xd0]).unwrap();
-    assert_eq!(final_value(&probe, regmap::LDTR_BASE), Some(0x2345_0000));
+    // LLDT uses an 8-byte descriptor in both legacy and compatibility modes.
+    for lma in [0, 1] {
+        let mut probe = long_mode();
+        probe.registers.insert(regmap::EFER_LMA, lma);
+        cache(&mut probe, 1, 0x08, 0, 0xffff_ffff, CODE_AR);
+        probe.registers.insert(regmap::RAX, 0x68);
+        lift(&mut probe, PROT32, &[0x0f, 0x00, 0xd0]).unwrap();
+        assert!(probe.fired.is_empty(), "{:?}", probe.fired);
+        assert_eq!(final_value(&probe, regmap::LDTR_BASE), Some(0x2345_0000));
+    }
 
     // LTR in 64-bit mode: an available 64-bit TSS is marked busy.
     let mut probe = long_mode();

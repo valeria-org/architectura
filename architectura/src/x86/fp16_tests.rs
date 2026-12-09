@@ -162,7 +162,7 @@ fn every_fp16_encoding_resolves_to_a_program() {
             entry.mnemonic
         );
         // The remaining numeric specials retain explicit opaque boundaries.
-        let opaque = ["VRNDSCALE", "VSCALEF", "VRCP", "VRSQRT"]
+        let opaque = ["VRCP", "VRSQRT"]
             .iter()
             .any(|prefix| entry.mnemonic.starts_with(prefix));
         let expected = if opaque {
@@ -240,7 +240,7 @@ fn fp16_complex_multiply_rounds_at_every_fma_boundary() {
     let (_, rec) = lift(CORPUS[10].0, LONG64);
     assert_eq!(named(&rec, "fp.mul"), 32);
     assert_eq!(named(&rec, "fp.fma"), 32);
-    assert_eq!(ud_traps(&rec), 1, "the dest/src overlap #UD is guarded");
+    assert_eq!(ud_traps(&rec), 2, "AVX-512 state and dest/src overlap #UDs");
     // iced already refuses `dest == src1` / `dest == src2` as invalid encodings,
     // so the decoder gives the #UD instruction; the program keeps the guard
     // for decoders that admit them.

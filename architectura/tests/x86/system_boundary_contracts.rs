@@ -174,8 +174,8 @@ fn vmx_field_accesses_report_status_through_explicit_flags() {
 #[test]
 fn xrstor_clobbers_mode_visible_xstate_without_destroying_general_purpose_state() {
     let program = generated_system_memory::program_for("XRSTOR").expect("XRSTOR route");
-    let base = opaque(program, &[64, 32, 32]);
-    assert_eq!(fault_names(&base), ["#GP", "#PF", "#SS", "#NM", "#UD"]);
+    let base = opaque(program, &[64, 32, 32, 2, 64, 64, 1, 1, 1, 32, 64]);
+    assert_eq!(fault_names(&base), ["#GP", "#PF", "#SS", "#AC", "#NM"]);
     assert!(base
         .registers
         .iter()

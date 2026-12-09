@@ -56,7 +56,8 @@ fragment bit_scan_386(reverse: width, source: value, index_for_parity: value, ze
 
         // CF and OF are formed from the bits below the highest set bit.
         let leading_index = const sub(dst_width, 1) : bits<dst_width>;
-        let leading_zeroes = binop sub(leading_index, index_for_parity) : bits<dst_width>;
+        let index = binop sub(leading_index, index_for_parity) : bits<dst_width>;
+        let leading_zeroes = binop and(index, leading_index) : bits<dst_width>;
         let normalized = binop shl(source, leading_zeroes) : bits<dst_width>;
         let second_index = const sub(dst_width, 2) : bits<dst_width>;
         let third_index = const sub(dst_width, 3) : bits<dst_width>;

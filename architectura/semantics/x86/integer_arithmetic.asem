@@ -89,7 +89,7 @@ template mul(apx: width, write_flags: width) {
                 let top_index = const sub(dst_width, 1) : bits<dst_width>;
                 let leading_zeroes = unop clz(source) : bits<dst_width>;
                 let highest_bit_index = binop sub(top_index, leading_zeroes) : bits<dst_width>;
-                let partial_shift = select(source_zero, zero, highest_bit_index);
+                let partial_shift = binop and(highest_bit_index, top_index) : bits<dst_width>;
                 let shift_wide = zext(partial_shift) : bits<dst_width_x2>;
                 let partial = binop lshr(product, shift_wide) : bits<dst_width_x2>;
                 let partial_low = trunc(partial) : bits<dst_width>;
