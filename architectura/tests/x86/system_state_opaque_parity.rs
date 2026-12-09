@@ -363,6 +363,7 @@ fn privilege_checks_precede_every_effect() {
 fn system_register_loads_cross_an_opaque_boundary() {
     use architectura::x86::regmap::{ARCH, DR_BASE};
     use architectura_core::vm::{BuildPred, RegRef};
+    use architectura_core::{FaultClass, FaultTrigger};
 
     let control = architectura::x86::programs::program_for("MOV_TO_CR").expect("MOV_TO_CR route");
     assert_eq!(
@@ -422,19 +423,36 @@ fn system_register_loads_cross_an_opaque_boundary() {
         ]
     ));
 
-    for mnemonic in ["MOV_FROM_CR", "MOV_FROM_DR"] {
-        let program = architectura::x86::programs::program_for(mnemonic)
-            .unwrap_or_else(|| panic!("missing {mnemonic} route"));
-        assert!(opaque_contracts(program).is_empty(), "{mnemonic}");
-    }
-    for mnemonic in ["MOV_FROM_DR", "MOV_TO_DR"] {
-        let program = architectura::x86::programs::program_for(mnemonic)
-            .unwrap_or_else(|| panic!("missing {mnemonic} route"));
-        assert!(
-            program.ops.iter().any(
-                |operation| matches!(operation, MicroOpRef::TrapIf { kind, .. } if kind.name == "#DB")
-            ),
-            "{mnemonic} DR7.GD check"
-        );
-    }
+    let read_control =
+        architectura::x86::programs::program_for("MOV_FROM_CR").expect("MOV_FROM_CR route");
+    let read_debug =
+        architectura::x86::programs::program_for("MOV_FROM_DR").expect("MOV_FROM_DR route");
+    assert!(opaque_contracts(read_control).is_empty(), "MOV_FROM_CR");
+    assert!(opaque_contracts(read_debug).is_empty(), "MOV_FROM_DR");
+
+    let has_general_detect_fault = |ops: &[MicroOpRef<'_>]| {
+        ops.iter().any(|op| {
+            matches!(op, MicroOpRef::TrapIf { kind, .. }
+                if kind.name == "#DB"
+                    && kind.trigger == FaultTrigger::Breakpoint
+                    && kind.class == FaultClass::Fault)
+        })
+    };
+    assert!(
+        has_general_detect_fault(debug.ops),
+        "MOV_TO_DR DR7.GD check"
+    );
+    assert!(
+        read_debug.ops.iter().any(|op| matches!(
+            op,
+            MicroOpRef::StaticIf {
+                pred: BuildPred::OperandRegisterInRange { op: 1, first, count: 2 },
+                then,
+                els,
+            } if *first == RegisterId::system(DR_BASE + 4, ARCH)
+                && has_general_detect_fault(then)
+                && has_general_detect_fault(els)
+        )),
+        "MOV_FROM_DR DR7.GD check on both read paths"
+    );
 }

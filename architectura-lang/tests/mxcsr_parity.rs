@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use architectura_core::vm::{
-    EffectSpec, ImmExprRef::Lit, MicroOpRef, MicroOpRef::*, RegRef::Named,
+    EffectSpecRef, ImmExprRef::Lit, MicroOpRef, MicroOpRef::*, RegRef::Named,
 };
 use architectura_core::{
     BinOp as IntegerBinOp, CmpOp, FaultClass, FaultKindRef, FaultTrigger, RegisterId,
@@ -125,7 +125,7 @@ fn assert_load(ops: &[MicroOpRef<'_>]) {
         reg: Named(MXCSR),
         src: written,
         w: Lit(32),
-    }, Return(EffectSpec::FallThrough)] = ops
+    }, Return(EffectSpecRef::FallThrough)] = ops
     else {
         panic!("expected m32 load, reserved-bit check, and MXCSR write: {ops:?}");
     };
@@ -177,7 +177,7 @@ fn assert_store(ops: &[MicroOpRef<'_>]) {
     }, WriteOp {
         op: 0,
         src: written,
-    }, Return(EffectSpec::FallThrough)] = ops
+    }, Return(EffectSpecRef::FallThrough)] = ops
     else {
         panic!("expected MXCSR mask and decoded m32 store: {ops:?}");
     };

@@ -32,7 +32,7 @@ fn all_features(manifest: &ArchManifest) -> Result<EnabledFeatures, String> {
         .map_err(|error| error.to_string())
 }
 
-fn context(
+pub(super) fn context(
     manifest: &ArchManifest,
     mode: architectura_core::CpuMode,
 ) -> Result<DecodeContext<NoDecodeState>, String> {

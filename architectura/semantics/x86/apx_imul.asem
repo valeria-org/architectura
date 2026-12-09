@@ -8,7 +8,7 @@ fragment apx_imul_product(lhs: value, rhs: value, zero_upper: const, update_flag
     let product = snapshot(wide) : bits<dst_width_x2>;
     let result = trunc(product) : bits<dst_width>;
     static if zero_upper {
-        write decoded operand 0 <- result : bits<dst_width> parent bits<64> zero_extend;
+        expand write_apx_zero_upper(result);
     } else {
         write operand 0 <- result;
     }

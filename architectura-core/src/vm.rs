@@ -2478,7 +2478,7 @@ struct SlotUse {
 /// Micro-ops this run may skip: pure ops whose results reach only status-flag
 /// writes the demand suppresses.
 ///
-/// Suppressing a `WriteFlag` (or an `EmitFlagsEntry`, or a `WriteReg` naming
+/// Suppressing a `WriteFlag` (or an `EmitFlagsEntry`, or a register write naming
 /// a declared flag register) removes the write, not the authored computation
 /// feeding it: a shift's carry extraction, a parity popcount, the count-is-zero
 /// merges. This backward liveness pass over the flattened instance sequence
@@ -2757,12 +2757,19 @@ pub(crate) fn leaf_slots<'a>(op: &MicroOpRef<'a>, insn: &dyn InsnView) -> LeafSl
             effect = LeafEffect::Root;
             uses.extend_from_slice(&[src, cond]);
         }
-        MicroOpRef::WriteRegCond { reg, src, cond, .. } => {
-            effect = LeafEffect::Root;
+        MicroOpRef::WriteRegCond { reg, src, cond, w } => {
             uses.extend_from_slice(&[src, cond]);
-            if let RegRef::Indexed { index, .. } = reg {
-                uses.push(index);
-            }
+            effect = match reg {
+                RegRef::Named(id) => LeafEffect::WriteNamedReg { id, w },
+                RegRef::Indexed { index, .. } => {
+                    uses.push(index);
+                    LeafEffect::Root
+                }
+                RegRef::StackPointer
+                | RegRef::DecodedOperand { .. }
+                | RegRef::RebasedOperand { .. }
+                | RegRef::Raw(_) => LeafEffect::Root,
+            };
         }
         MicroOpRef::ApplyWritebackCond { cond, .. } => {
             effect = LeafEffect::Root;

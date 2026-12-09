@@ -13,6 +13,15 @@ fragment require_apx() {
     fault UD when disabled;
 }
 
+// APX NDD and ZU write the full GPR. Only a narrower result needs extension.
+fragment write_apx_zero_upper(result: value) {
+    static if dst_width_eq(64) {
+        write operand 0 <- result;
+    } else {
+        write decoded operand 0 <- result : bits<dst_width> parent bits<64> zero_extend;
+    }
+}
+
 // APX rev. 9 Tables 4.6, 4.9 and 4.12. Bochs checks the starting
 // address, scalar alignment, and the other end of a split access in order.
 // The active predicate gates CFCMOV's address faults as well as its access.

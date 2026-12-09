@@ -536,12 +536,11 @@ fn undefined_flags_choose_a_value_only_when_demanded() {
             })
     };
     // AND uses an unspecified AF and a machine-profile guard for the
-    // optional AF clear. Skipping AF removes the unspecified value and both
-    // writes. The lift still records the guard's machine-profile choice.
+    // optional AF clear. Skipping AF removes both writes and both choices.
     let full = lift(AND_RAX_RBX, FlagDemand::ALL);
     assert_eq!(choices(&full), (1, 1));
     let without_aux = lift(AND_RAX_RBX, FlagDemand::ALL.without(Flag::AuxCarry));
-    assert_eq!(choices(&without_aux), (0, 1));
+    assert_eq!(choices(&without_aux), (0, 0));
     assert!(!written_flags(&without_aux).contains(&Flag::AuxCarry));
     let only_aux = lift(AND_RAX_RBX, FlagDemand::only(Flag::AuxCarry));
     assert_eq!(choices(&only_aux), (1, 1));

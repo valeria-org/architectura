@@ -7,9 +7,9 @@ use architectura_core::{
     AddrSpace, ApproximationDirection, Atomicity, ChoiceKinds, DeterminismClass, FidelityReasons,
     MayFaultPolicy, MemoryAccessClass, MemoryEndian, MemoryEventKind, MemoryOrdering,
     MemoryVolatility, ObservableFacets, OpaqueAddressSpace, OpaqueBitWidth, OpaqueControlBehavior,
-    OpaqueFaultBehavior, OpaqueInputRole, OpaqueIntrinsic, OpaqueMemoryBehavior, OpaqueOutputRole,
-    OpaqueOutputState, OpaqueReasonCode, OpaqueValueRef, RegisterDesc, RegisterId, ResourceLimits,
-    SemanticCoverage, ValidationEvidence,
+    OpaqueFaultBehavior, OpaqueInputRole, OpaqueIntrinsic, OpaqueIntrinsicTemplateRef,
+    OpaqueMemoryBehavior, OpaqueOutputRole, OpaqueOutputState, OpaqueReasonCode, OpaqueValueRef,
+    RegisterDesc, RegisterId, ResourceLimits, SemanticCoverage, ValidationEvidence,
 };
 
 const ROUTES: &[&str] = &[
@@ -414,11 +414,12 @@ fn extended_state_streams_preserve_mask_slots_and_event_shapes() {
         let ops = program.program.ops();
         let index = ops
             .iter()
-            .position(|op| {
-                matches!(op,
-                    MicroOpRef::OpaqueIntrinsic { descriptor, .. }
-                        if descriptor.identity.name == identity
-                )
+            .position(|op| match op {
+                MicroOpRef::OpaqueIntrinsic { descriptor, .. } => match descriptor {
+                    OpaqueIntrinsicTemplateRef::Borrowed(spec) => spec.identity.name == identity,
+                    OpaqueIntrinsicTemplateRef::Owned(spec) => spec.identity.name == identity,
+                },
+                _ => false,
             })
             .expect("primary state transfer");
         let MicroOpRef::OpaqueIntrinsic { args, dsts, .. } = &ops[index] else {

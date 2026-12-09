@@ -1190,12 +1190,14 @@ fn masked_off_memory_elements_are_not_accessed() {
                             };
                             let dense =
                                 name.starts_with("VCOMPRESS") || name.starts_with("VPCOMPRESS");
-                            let endpoint = if !mvex && memory_destination && !vsib {
-                                endpoint_owners(access, size, mask_lanes, dense)
-                            } else {
-                                None
-                            };
+                            let store_probe =
+                                !mvex && memory_destination && !vsib && kind == "probe_write";
+                            let endpoint = store_probe
+                                .then(|| endpoint_owners(access, size, mask_lanes, dense))
+                                .flatten();
                             let allowed = endpoint.unwrap_or_else(|| match access.offset {
+                                // A dynamic store probe must prove it accesses an endpoint.
+                                None if store_probe => 0,
                                 // The shared element: read if any lane is active.
                                 _ if realization == Realization::Broadcast => u64::MAX,
                                 Some(offset) if !vsib => owners(

@@ -90,7 +90,7 @@ fragment prepare_shift_destination(apx: const, ndd: const) -> (bochs) {
 fragment write_shift_destination(ndd: const, result: value, effective_nonzero: value, bochs: value) {
     static if ndd {
         // Even a zero count copies the explicit source and clears the upper bits.
-        write decoded operand 0 <- result : bits<dst_width> parent bits<64> zero_extend;
+        expand write_apx_zero_upper(result);
     } else {
         static if operand_is_memory(0) {
             let address = effective_address operand 0;

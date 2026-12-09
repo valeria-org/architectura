@@ -15,7 +15,7 @@ template apx_cfcmov() {
         let source = read operand 1 : bits<dst_width>;
         let result = select(taken, source, (const 0 : bits<dst_width>));
     }
-    write decoded operand 0 <- result : bits<dst_width> parent bits<64> zero_extend;
+    expand write_apx_zero_upper(result);
     finish fallthrough;
 }
 
@@ -31,7 +31,7 @@ template apx_cfcmov_reverse() {
         store_cond(address, source, taken);
     } else {
         let result = select(taken, source, (const 0 : bits<dst_width>));
-        write decoded operand 0 <- result : bits<dst_width> parent bits<64> zero_extend;
+        expand write_apx_zero_upper(result);
     }
     finish fallthrough;
 }
@@ -58,7 +58,7 @@ template apx_cmov_ndd(suppress_memory: width) {
     }
     let fallback = read operand 1 : bits<dst_width>;
     let result = select(taken, source, fallback);
-    write decoded operand 0 <- result : bits<dst_width> parent bits<64> zero_extend;
+    expand write_apx_zero_upper(result);
     finish fallthrough;
 }
 
@@ -74,7 +74,7 @@ template apx_setcc(zero_upper: width) {
     let result = zext(taken) : bits<8>;
     static if zero_upper {
         static if operand_is_register(0) {
-            write decoded operand 0 <- result : bits<8> parent bits<64> zero_extend;
+            expand write_apx_zero_upper(result);
         } else {
             write operand 0 <- result;
         }

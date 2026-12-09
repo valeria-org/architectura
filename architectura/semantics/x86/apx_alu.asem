@@ -41,7 +41,7 @@ fragment apx_alu_inputs(ndd: const) -> (lhs, rhs) {
 
 fragment apx_alu_write(ndd: const, result: value) {
     static if ndd {
-        write decoded operand 0 <- result : bits<operand_width(0)> parent bits<64> zero_extend;
+        expand write_apx_zero_upper(result);
     } else {
         write operand 0 <- result;
     }

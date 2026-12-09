@@ -1912,6 +1912,9 @@ fn x86_form_contracts(
 }
 
 fn x86_decoder_coverage(report: &CoverageReport) -> Result<DecoderCoverageReport, CoverageError> {
+    use architectura::x86::{decode::IcedX86Decoder, LONG64, X86_MANIFEST};
+    use architectura_core::Decoder;
+
     let mut seen = BTreeSet::new();
     let mut reachable = vec![false; report.entries.len()];
     let mut entries = Vec::new();
@@ -2052,6 +2055,26 @@ fn x86_decoder_coverage(report: &CoverageReport) -> Result<DecoderCoverageReport
         };
         entries.push(entry);
     }
+
+    // iced has one reserved-NOP identity for both the ordinary NOP route and
+    // the adapter's MPX-state-dependent fault route. Decode a reserved BND
+    // register encoding to account for the alternate row without duplicating
+    // the encoding in the catalog.
+    let mpx_invalid = "MPX_INVALID";
+    let contract_error = |reason| CoverageError::DecoderContract {
+        identity: mpx_invalid.to_owned(),
+        reason,
+    };
+    let context = inspect::context(&X86_MANIFEST, LONG64).map_err(contract_error)?;
+    let decoded = IcedX86Decoder
+        .decode(&[0xf3, 0x0f, 0x1a, 0xe0], 0x1000, &context)
+        .map_err(|error| contract_error(error.to_string()))?;
+    if let Some(index) = decoded.instruction.semantic_index()
+        && decoder_target(report, mpx_invalid, index.get())?.mnemonic == mpx_invalid
+    {
+        reachable[usize::from(index.get())] = true;
+    }
+
     Ok(finish_decoder_coverage(
         "iced-x86::Code::values (all executable modes)",
         report,
@@ -4250,9 +4273,9 @@ mod tests {
         let expectations = [
             (
                 "x86",
-                4_936,
+                6_538,
                 0,
-                5_542,
+                7_164,
                 // SLDT/STR/SMSW moved from `explicit_opaque` to `implemented`:
                 // their stores are now modeled as reads of LDTR/TR/CR0 rather
                 // than opaque environment queries, so coverage goes
@@ -4510,7 +4533,9 @@ mod tests {
                 // distinct control/debug-register move rows replace generic MOV:
                 // the reads are faithful and the writes have guest side effects.
                 // SLDT, SMSW, STR, VMREAD and VMWRITE also refine their fidelity.
-                "1ef9a768fe8980e7",
+                // The x86 semantics audit adds APX forms and revises existing
+                // scalar, vector, and system-state contracts.
+                "0b1eaceb24bfdfc8",
                 // The same three rows through the decoder mapping: their nine
                 // `Sldt_*` / `Str_*` / `Smsw_*` encodings relabel opaque ->
                 // faithful. No decoder identity moved. (Prior accepted diffs:
@@ -4645,7 +4670,7 @@ mod tests {
                 // The same 4,936 decoder keys remain. Eight MOV encodings
                 // select the new system-register rows and 80 AVX-512 encodings
                 // acquire the implemented FP contracts.
-                "dcc9713ea6aa13fd",
+                "f8ed74081a698cdf",
                 // The semantics-audit fix waves, on top of the earlier IR-form
                 // audit. Wave one corrected semantic bodies (HADD/HSUB lane
                 // pairing, x86 MIN/MAX select form, 64-bit packed-shift
@@ -4915,7 +4940,7 @@ mod tests {
                 // change executable definitions while preserving all 5,542 keys.
                 // CPU-profile choices change only the bodies of the 14 CMPS/SCAS
                 // profile records and the two FXSAVE records.
-                "2ede6c6f857641f1",
+                "12ce49aa0f956044",
             ),
             (
                 "arm64",
